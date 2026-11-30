@@ -1,0 +1,62 @@
+import { createInterface } from 'node:readline'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+const runtime = process.argv[2], scenario = process.argv[3], args = process.argv.slice(4)
+if (runtime === 'agy') {
+  if (args.includes('--print')) {
+    if (scenario === 'guard-missing') process.exit(0)
+    const directory = args[args.indexOf('--add-dir') + 1]
+    const config = JSON.parse(readFileSync(join(directory, '.agents/hooks.json'), 'utf8'))
+    process.stdout.write('agents-single-chat\tenabled\tPreToolUse\t*\tcommand\t' + config['agents-single-chat'].PreToolUse[0].hooks[0].command + '\n')
+    process.exit(0)
+  }
+  const { serveAgy } = await import('./agy-acp-server.mjs')
+  serveAgy(scenario, args)
+} else {
+if (scenario === 'single-agent' && (!args.includes('--disallowedTools') || !['Agent', 'Task', 'TeamCreate'].every(tool => args.includes(tool)))) process.exit(30)
+const send = event => process.stdout.write(`${JSON.stringify(event)}\n`)
+if (scenario !== 'permission-full' && args.some(arg => arg.includes('skip-permissions') || arg === 'bypassPermissions')) process.exit(2)
+if (scenario.startsWith('permission-')) {
+  const mode = scenario.slice('permission-'.length), full = mode === 'full'
+  if (runtime === 'claude' && args[args.indexOf('--permission-mode') + 1] !== ({ ask: 'default', auto: 'auto', full: 'bypassPermissions' })[mode]) process.exit(9)
+  if (args.includes('--dangerously-skip-permissions') !== full) process.exit(11)
+}
+if (scenario.endsWith('-model') && args[args.indexOf('--model') + 1] !== (scenario === 'selected-model' ? 'agent-model' : 'runtime-model')) process.exit(4)
+if (scenario === 'effort' && args[args.indexOf('--effort') + 1] !== 'high') process.exit(5)
+createInterface({ input: process.stdin }).on('line', line => {
+  const input = JSON.parse(line)
+  if (input.type === 'control_response') {
+    if (scenario === 'single-agent-question') {
+      if (input.response.response.updatedInput?.answers?.['Which fixture?'] !== 'First') process.exit(34)
+      send({ type: 'result', session_id: 'native-cli', subtype: 'success', structured_output: { response: { title: '已答复', reply: '收到用户选择。' } } }); return
+    }
+    if (scenario === 'single-agent-attempt') {
+      if (input.response.response.behavior !== 'deny') process.exit(33)
+      send({ type: 'result', session_id: 'native-cli', subtype: 'success', structured_output: {}, permission_denials: [{ tool_name: 'Agent' }] }); return
+    }
+    if (input.response.request_id !== 'permission-control' || input.response.response.behavior !== 'allow') process.exit(12)
+    send({ type: 'result', session_id: 'native-cli', subtype: 'success', is_error: false, structured_output: { state: 'ready', summary: 'permission answered' } }); return
+  }
+  if (scenario === 'image' && (input.message.content?.[1]?.source?.type !== 'base64' || input.message.content[1].source.data !== 'aW1hZ2U=')) process.exit(6)
+    const offline = scenario.startsWith('offline'), tools = offline ? args[args.indexOf('--tools') + 1].split(',') : ['Read', 'Edit', 'Bash']
+    if (!args.includes('--append-system-prompt') || !scenario.startsWith('permission-') && !args.includes(offline ? 'dontAsk' : 'default')) process.exit(3)
+    if (offline && (!args.includes('--strict-mcp-config') || !args.includes('--no-chrome') || !args.includes('--settings')
+      || !args.includes('--setting-sources=') || tools.some(tool => ['Bash', 'WebFetch', 'WebSearch'].includes(tool)))) process.exit(7)
+    if (scenario === 'offline-resume' && !args.includes('--resume')) process.exit(8)
+    if (scenario !== 'offline-no-init') send({ type: 'system', subtype: 'init', session_id: 'native-cli',
+      tools: scenario === 'offline-unsafe-init' ? [...tools, 'Bash'] : tools,
+      permissionMode: offline ? 'dontAsk' : args[args.indexOf('--permission-mode') + 1], mcp_servers: scenario === 'offline-mcp' ? [{ name: 'unexpected' }] : [] })
+    if (scenario === 'control') { send({ type: 'control_request', request_id: 'permission-control', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'controlled' } } }); return }
+  if (scenario === 'single-agent-attempt') { send({ type: 'control_request', request_id: 'permission-control', request: { subtype: 'can_use_tool', tool_name: 'Agent', input: { prompt: 'must never run' } } }); return }
+  if (scenario === 'single-agent-question') { send({ type: 'control_request', request_id: 'question-control', request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion',
+    input: { questions: [{ question: 'Which fixture?', options: [{ label: 'First' }, { label: 'Second' }], multiSelect: false }] } } }); return }
+    if (scenario === 'token-usage') {
+      for (let i = 0; i < 2; i++) send({ type: 'assistant', session_id: 'native-cli', message: { id: 'same-message',
+        usage: { input_tokens: 20, output_tokens: 10, cache_read_input_tokens: 50, cache_creation_input_tokens: 10 } } })
+    }
+    send({ type: 'assistant', session_id: 'native-cli', message: { content: [{ type: 'tool_use', name: offline && scenario !== 'offline-unsafe-call' ? 'Read' : 'Bash', input: { command: 'echo test' } }] } })
+    send({ type: 'result', session_id: 'native-cli', subtype: 'success', is_error: false, structured_output: { state: 'ready', summary: 'native CLI verified' },
+      ...scenario === 'token-usage' ? { usage: { input_tokens: 40, output_tokens: 20, cache_read_input_tokens: 100, cache_creation_input_tokens: 20 } } : {},
+      permission_denials: scenario === 'denied' ? [{ tool_name: 'Bash' }] : [] })
+})
+}

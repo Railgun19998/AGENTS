@@ -1,0 +1,313 @@
+﻿/** Host-owned memory lifecycle: original retention, scoped retrieval, master compaction and explicit cross-ticket handoffs. */
+import { randomUUID } from 'node:crypto'
+import { z } from 'zod'
+import type { Ticket } from '../core/model.ts'
+import type { Store } from '../app/store.ts'
+import type { Reasoner } from '../executor/adapters/codex-reasoner.ts'
+import type { ReasoningConfiguration } from './configuration-model.ts'
+import { digest } from './engine.ts'
+import { ClusterError, type CommandIdentity, type TaskGroup } from './model.ts'
+import { appendMemory } from './memory-store.ts'
+import { MEMORY_BATCH_CHARS, MEMORY_CONTEXT_CHARS, MEMORY_INSTRUCTIONS, MEMORY_RECENT_ENTRIES, MASTER_MEMORY_SCOPE, MemoryOutputSchema,
+  type MemoryContext, type MemoryEntry, type MemoryJob, type MemorySummary, type MemoryView } from './memory-model.ts'
+
+const version = z.number().int().positive()
+export const CompactMemorySchema = z.object({ expected_version: version, ticket_id: z.string().min(1).optional() }).strict()
+export const MemoryNoteSchema = CompactMemorySchema.extend({ text: z.string().trim().min(1).max(16000) })
+export const HandoffSchema = z.object({ expected_version: version, source_ticket_id: z.string().min(1), target_ticket_id: z.string().min(1),
+  source_ids: z.array(z.number().int().positive()).min(1).max(50) }).strict()
+const ended = (group: TaskGroup) => ['cancelled', 'cancelling', 'completed'].includes(group.stage)
+
+/** Uses the original Store and transaction boundary; model output only creates derived records, never a grant or approval. */
+export class TaskMemory {
+  constructor(private readonly store: Store, private readonly enqueue?: (jobId: string) => void) {}
+  forTicket(ticketId: string): MemoryContext {
+    const ticket = this.store.tickets.get(ticketId)
+    if (!ticket?.cluster) throw new ClusterError(404, 'memory_scope', '此工作项没有集群记忆。')
+    const group = this.group(ticket.cluster.taskGroupId)
+    return this.context(group.id, group.owner, ticketId)
+  }
+  originalForTicket(ticketId: string, seq: number): MemoryEntry {
+    const context = this.forTicket(ticketId)
+    return this.entry(context.task_group_id, seq, this.group(context.task_group_id).owner, ticketId)
+  }
+  private group(id: string, actor?: string): TaskGroup {
+    const group = this.store.cluster.groups.get(id)
+    if (!group) throw new ClusterError(404, 'task_not_found', '任务不存在。')
+    if (actor !== undefined && group.owner !== actor) throw new ClusterError(403, 'not_owner', '只有任务所有者可以读取或修改记忆。')
+    return group
+  }
+  private ticket(group: TaskGroup, id: string, active = false, completedSource = false) {
+    const ticket = this.store.tickets.get(id)
+    if (!ticket?.cluster || ticket.cluster.taskGroupId !== group.id) throw new ClusterError(403, 'memory_scope', '工作项不属于此任务。')
+    const endedAllowed = completedSource && ticket.ended?.by !== 'human' && ['completed', 'merged', 'closed'].includes(ticket.ended?.outcome ?? '')
+    if (active && (ticket.ended && !endedAllowed || !group.ticket_ids.includes(id) || ticket.cluster.planHash !== this.store.cluster.plans.get(group.plan_id ?? '')?.hash))
+      throw new ClusterError(409, 'memory_stale', '工作项已结束或计划已变化，不能交接到旧工作项。')
+    return ticket
+  }
+  /** Imports only existing originals for old databases. Missing historical tool/session data is never fabricated. */
+  seed(id: string): void {
+    this.store.atomic(() => {
+      const group = this.group(id)
+      const hadOriginals = !!this.store.memory.entries.last(id)
+      // Old native reports already exist in Ticket assignments. Import their saved originals once; never infer a project.
+      if (!this.store.get('cluster-report-backfill:' + id)) {
+        for (const row of this.store.db.prepare("SELECT value FROM ticket WHERE json_extract(value,'$.cluster.taskGroupId')=?").all(id)) {
+          const ticket = JSON.parse(String(row.value)) as Ticket
+          for (const assignment of ticket.assignments) if (assignment.report) appendMemory(this.store.memory,
+            { task_group_id: id, scope: ticket.id, key: 'historical-report:' + assignment.id, kind: 'worker.report', actor: 'runtime', role: ticket.cluster!.role,
+              trust: 'context', content: JSON.stringify(assignment.report), at: assignment.report.at, source_ids: [], ticket_id: ticket.id, assignment_id: assignment.id })
+        }
+        this.store.set('cluster-report-backfill:' + id, true)
+      }
+      if (hadOriginals) return
+      const record = (key: string, kind: string, content: string, at: string, trust: 'user' | 'context') => appendMemory(this.store.memory,
+        { task_group_id: id, scope: '', key, kind, actor: trust === 'user' ? group.owner : 'host', trust, content, at, source_ids: [] })
+      record('goal', 'user.goal', group.goal, group.created_at, 'user')
+      let after = 0
+      for (;;) {
+        const events = this.store.cluster.events.list(after, id, 200)
+        for (const event of events) {
+          if (event.type === 'planning.queued' && typeof event.data.feedback === 'string' && event.data.feedback)
+            record('historical-feedback:' + event.seq, 'user.feedback', event.data.feedback, event.at, 'user')
+          after = event.seq
+        }
+        if (events.length < 200) break
+      }
+      const plans = this.store.db.prepare('SELECT value FROM cluster_plan WHERE group_id=? ORDER BY rowid').all(id)
+      for (const row of plans) {
+        const plan = JSON.parse(String(row.value))
+        record('plan:' + plan.id, 'plan', JSON.stringify(plan), plan.created_at, 'context')
+      }
+    })
+  }
+  record(id: string, entry: Omit<MemoryEntry, 'seq' | 'task_group_id' | 'at' | 'hash' | 'source_ids'> & { source_ids?: number[] }): MemoryEntry[] {
+    return this.store.atomic(() => {
+      const group = this.group(id)
+      if (entry.scope && entry.scope !== MASTER_MEMORY_SCOPE) this.ticket(group, entry.scope)
+      return appendMemory(this.store.memory, { ...entry, task_group_id: id, at: new Date().toISOString(), source_ids: entry.source_ids ?? [] })
+    })
+  }
+  /** Runtime adapters call this with the real current binding; stale attempts cannot publish into a replacement's memory. */
+  recordWorker(ticketId: string, assignmentId: string, key: string, kind: string, content: string): MemoryEntry[] {
+    return this.store.atomic(() => {
+      const ticket = this.store.tickets.get(ticketId), binding = ticket?.cluster
+      if (!binding) return []
+      const group = this.group(binding.taskGroupId)
+      this.ticket(group, ticketId, true)
+      if (ended(group) || ticket!.assignments.at(-1)?.id !== assignmentId || ticket!.assignments.at(-1)?.state !== 'running')
+        throw new ClusterError(409, 'memory_stale', '旧执行尝试不能写入当前记忆。')
+      const entries = this.record(group.id, { scope: ticketId, key: 'worker:' + assignmentId + ':' + key, kind, actor: 'runtime', trust: 'context', content,
+        ticket_id: ticketId, assignment_id: assignmentId, role: binding.role, plan_hash: binding.planHash })
+      this.queueCompact(group.id, ticketId)
+      this.queueCompact(group.id)
+      return entries
+    })
+  }
+  private change<T>(id: string, input: { expected_version: number }, identity: CommandIdentity, operation: string, apply: (group: TaskGroup) => T): T {
+    return this.store.atomic(() => {
+      const group = this.group(id, identity.actor)
+      if (!identity.idempotency_key || identity.idempotency_key.length > 200) throw new ClusterError(400, 'idempotency_key_required', '请提供有效的 Idempotency-Key。')
+      const key = 'cluster-memory-command:' + JSON.stringify([identity.actor, identity.idempotency_key])
+      const hash = digest({ id, operation, input }), receipt = this.store.get<{ hash: string; result: T }>(key)
+      if (receipt) {
+        if (receipt.hash !== hash) throw new ClusterError(409, 'idempotency_conflict', '此幂等键已用于其他记忆请求。')
+        return receipt.result
+      }
+      if (group.version !== input.expected_version) throw new ClusterError(409, 'version_conflict', '任务版本已变化，请刷新。')
+      if (ended(group) && !(group.stage === 'completed' && operation === 'compact')) throw new ClusterError(409, 'memory_closed', '任务已停止或结束，记忆保留只读。')
+      this.seed(id)
+      const result = apply(group)
+      this.store.set(key, { hash, result })
+      return result
+    })
+  }
+  note(id: string, input: unknown, identity: CommandIdentity): MemoryEntry[] {
+    const request = MemoryNoteSchema.parse(input)
+    return this.change(id, request, identity, 'note', group => {
+      if (request.ticket_id) this.ticket(group, request.ticket_id, true)
+      return this.record(id, { scope: request.ticket_id ?? '', key: 'owner-note:' + digest(identity.idempotency_key), kind: 'user.note',
+        actor: identity.actor, trust: 'user', content: request.text })
+    })
+  }
+  compact(id: string, input: unknown, identity: CommandIdentity): MemoryJob | undefined {
+    const request = CompactMemorySchema.parse(input)
+    return this.change(id, request, identity, 'compact', group => {
+      if (request.ticket_id) this.ticket(group, request.ticket_id, true)
+      return this.queueCompact(id, request.ticket_id ?? MASTER_MEMORY_SCOPE, true)
+    })
+  }
+  queueCompact(id: string, scope = MASTER_MEMORY_SCOPE, force = false): MemoryJob | undefined {
+    return this.store.atomic(() => {
+      const group = this.group(id)
+      if (['cancelled', 'cancelling'].includes(group.stage)) return
+      this.seed(id)
+      const base = this.store.memory.summaries.latest(id, scope)
+      const pending = this.store.memory.entries.list(id, scope === MASTER_MEMORY_SCOPE ? undefined : scope, base?.through_seq ?? 0, 1000)
+      if (!pending.length || !force && pending.length <= 32 && pending.reduce((sum, entry) => sum + entry.content.length, 0) <= MEMORY_BATCH_CHARS) return
+      const candidates = force ? pending : pending.slice(0, Math.max(1, pending.length - MEMORY_RECENT_ENTRIES))
+      const selected: MemoryEntry[] = []
+      let chars = 0
+      for (const entry of candidates) {
+        if (selected.length && chars + entry.content.length > MEMORY_BATCH_CHARS) break
+        selected.push(entry); chars += entry.content.length
+      }
+      const input_hash = digest({ entries: selected, base })
+      const previous = this.store.memory.jobs.list(id).findLast(job => job.kind === 'compact' && job.scope === scope && job.input_hash === input_hash)
+      if (previous && (['queued', 'running', 'completed'].includes(previous.state) || !force && previous.state === 'failed')) return previous
+      const job: MemoryJob = { id: randomUUID(), task_group_id: id, kind: 'compact', scope, state: 'queued', source_ids: selected.map(entry => entry.seq),
+        ...base ? { base_id: base.id } : {}, input_hash, created_at: new Date().toISOString() }
+      this.store.memory.jobs.save(job)
+      this.enqueue?.(job.id)
+      return job
+    })
+  }
+  handoff(id: string, input: unknown, identity: CommandIdentity): MemoryJob {
+    const request = HandoffSchema.parse(input)
+    return this.change(id, request, identity, 'handoff', group => {
+      const source = this.ticket(group, request.source_ticket_id, true, true), target = this.ticket(group, request.target_ticket_id, true)
+      if (source.id === target.id) throw new ClusterError(400, 'memory_scope', '请选择不同的来源与接收工作项。')
+      const plan = this.store.cluster.plans.get(group.plan_id!)!
+      const reachable = (step: string, seen = new Set<string>()): boolean => {
+        if (seen.has(step)) return false
+        seen.add(step)
+        return (plan.steps.find(item => item.id === step)?.depends_on ?? []).some(dependency => dependency === source.cluster!.stepId || reachable(dependency, seen))
+      }
+      if (!reachable(target.cluster!.stepId)) throw new ClusterError(403, 'memory_dependency', '接收工作项必须在当前计划中依赖来源工作项。')
+      const entries = this.originals(group.id, [...new Set(request.source_ids)])
+      if (entries.some(entry => entry.scope !== source.id && entry.scope !== '')) throw new ClusterError(403, 'memory_scope', '交接引用包含其他工作项的私有记录。')
+      const job: MemoryJob = { id: randomUUID(), task_group_id: id, kind: 'handoff', scope: target.id, state: 'queued', source_ids: entries.map(entry => entry.seq),
+        input_hash: digest({ entries, base: undefined }), source_ticket_id: source.id, target_ticket_id: target.id,
+        plan_hash: plan.hash, created_at: new Date().toISOString() }
+      if (entries.reduce((sum, entry) => sum + entry.content.length, 0) > MEMORY_BATCH_CHARS) throw new ClusterError(400, 'memory_too_large', '单次交接资料过多，请按主题分批选择原文。')
+      this.store.memory.jobs.save(job)
+      this.enqueue?.(job.id)
+      return job
+    })
+  }
+  private originals(id: string, ids: number[]): MemoryEntry[] {
+    return ids.map(seq => {
+      const entry = this.store.memory.entries.get(seq)
+      if (!entry || entry.task_group_id !== id) throw new ClusterError(403, 'memory_scope', '原文引用不属于当前任务。')
+      return entry
+    })
+  }
+  view(id: string, actor: string, after = 0, scope?: string): MemoryView {
+    const group = this.group(id, actor)
+    if (scope) this.ticket(group, scope)
+    this.seed(id)
+    const entries = this.store.memory.entries.list(id, scope, after, 51)
+    return { entries: entries.slice(0, 50), next_seq: entries[Math.min(49, entries.length - 1)]?.seq ?? after, has_more: entries.length > 50,
+      last_seq: this.store.memory.entries.last(id), summaries: this.store.memory.summaries.list(id, scope), jobs: this.store.memory.jobs.list(id).slice(-50).reverse() }
+  }
+  entry(id: string, seq: number, actor: string, ticketId?: string): MemoryEntry {
+    const group = this.group(id, actor), entry = this.originals(id, [seq])[0]!
+    if (ticketId) {
+      this.ticket(group, ticketId)
+      const references = this.store.memory.entries.list(id, ticketId, 0, 10000).filter(item => item.kind === 'handoff').flatMap(item => item.source_ids)
+      const granted = new Set<number>()
+      while (references.length) {
+        const reference = references.pop()!
+        if (granted.has(reference)) continue
+        const source = this.store.memory.entries.get(reference)
+        if (!source || source.task_group_id !== id) continue
+        granted.add(reference)
+        if (source.kind === 'handoff') references.push(...source.source_ids)
+      }
+      const shared = granted.has(seq)
+      if (entry.scope && entry.scope !== ticketId && !shared) throw new ClusterError(403, 'memory_scope', '此工作项没有该原文的交接授权。')
+    }
+    return entry
+  }
+  context(id: string, actor: string, ticketId?: string): MemoryContext {
+    const group = this.group(id, actor)
+    if (ticketId) this.ticket(group, ticketId)
+    this.seed(id)
+    const summaries: MemorySummary[] = [], pending: MemoryEntry[] = []
+    for (const scope of ticketId ? ['', ticketId] : [MASTER_MEMORY_SCOPE]) {
+      const summary = this.store.memory.summaries.latest(id, scope)
+      if (summary) summaries.push(summary)
+      pending.push(...this.store.memory.entries.list(id, scope === MASTER_MEMORY_SCOPE ? undefined : scope, summary?.through_seq ?? 0, 10000))
+    }
+    const recent: MemoryEntry[] = []
+    let size = JSON.stringify(summaries).length + group.goal.length + 2000
+    for (const entry of pending.sort((a, b) => b.seq - a.seq)) {
+      const bytes = JSON.stringify(entry).length
+      if (size + bytes > MEMORY_CONTEXT_CHARS) break
+      recent.unshift(entry); size += bytes
+    }
+    const grant = group.grant_id && this.store.cluster.grants.get(group.grant_id)
+    const activeScope = !ticketId || group.ticket_ids.includes(ticketId) && !this.store.tickets.get(ticketId)?.ended
+    return { schema_version: 1, task_group_id: id, ...ticketId ? { ticket_id: ticketId } : {}, trust: 'context', goal: group.goal,
+      authoritative_state: { version: group.version, stage: group.stage, plan_hash: this.store.cluster.plans.get(group.plan_id ?? '')?.hash,
+        execution_scope_approved: !!grant && !grant.revoked_at && !ended(group) && activeScope }, summaries, recent,
+      omitted: pending.length - recent.length, complete: pending.length === recent.length, read: 'task-groups/' + id + '/memory' }
+  }
+  recover(): void {
+    for (const job of this.store.memory.jobs.list()) if (job.state === 'running') {
+      job.state = 'failed'; job.error = '上次记忆调用中断，结果未确认；原文保留，请明确重试。'; this.store.memory.jobs.save(job)
+    }
+  }
+  cancel(id: string): void {
+    for (const job of this.store.memory.jobs.list(id)) if (job.state === 'queued' || job.state === 'running') {
+      job.state = 'cancelled'; this.store.memory.jobs.save(job)
+    }
+  }
+  /** A separate tool-free call to the configured master; snapshots and base versions are checked again before commit. */
+  async run(jobId: string, reasoner: Reasoner, configuration: ReasoningConfiguration, signal: AbortSignal): Promise<void> {
+    let job = this.store.memory.jobs.get(jobId)
+    if (!job || job.state !== 'queued' || signal.aborted) return
+    const group = this.group(job.task_group_id)
+    if (ended(group) && !(group.stage === 'completed' && job.kind === 'compact')) { this.cancel(group.id); return }
+    job.state = 'running'; this.store.memory.jobs.save(job)
+    const entries = this.originals(group.id, job.source_ids), base = job.base_id ? this.store.memory.summaries.get(job.base_id) : undefined
+    try {
+      if (job.kind === 'handoff') {
+        this.ticket(group, job.source_ticket_id!, true, true); this.ticket(group, job.target_ticket_id!, true)
+        if (this.store.cluster.plans.get(group.plan_id!)?.hash !== job.plan_hash) throw new Error('plan')
+      }
+      if (digest({ entries, base }) !== job.input_hash) throw new Error('snapshot')
+      job.configuration_hash = digest(configuration); this.store.memory.jobs.save(job)
+      const result = await reasoner.run('orchestrator', JSON.stringify({ purpose: job.kind === 'compact' ? 'memory_compaction' : 'memory_handoff',
+        goal: group.goal, target_ticket_id: job.target_ticket_id, previous_summary: base ?? null, originals: entries }), z.toJSONSchema(MemoryOutputSchema), signal,
+      { ...configuration, agent: { ...configuration.agent, agent_md: MEMORY_INSTRUCTIONS, skills: [], prompts: [] } })
+      if (signal.aborted) return
+      const receipt = this.store.memory.jobs.get(jobId)
+      if (!receipt || receipt.state !== 'running') return
+      receipt.raw_output = result.output; this.store.memory.jobs.save(receipt)
+      const output = MemoryOutputSchema.parse(result.output)
+      const allowed = new Set([...job.source_ids, ...base?.items.flatMap(item => item.source_ids) ?? []])
+      if (output.items.some(item => item.source_ids.some(id => !allowed.has(id))) || [...allowed].some(id => !output.items.some(item => item.source_ids.includes(id))))
+        throw new Error('citations')
+      this.store.atomic(() => {
+        job = this.store.memory.jobs.get(jobId)!
+        const current = this.group(group.id)
+        if (job.state !== 'running' || ended(current) && !(current.stage === 'completed' && job.kind === 'compact')) return
+        if (job.kind === 'handoff') {
+          this.ticket(current, job.source_ticket_id!, true, true); this.ticket(current, job.target_ticket_id!, true)
+          if (this.store.cluster.plans.get(current.plan_id!)?.hash !== job.plan_hash) throw new Error('plan')
+          const delivered = this.record(group.id, { scope: job.scope, key: 'handoff:' + job.id, kind: 'handoff', actor: 'orchestrator', role: 'orchestrator',
+            trust: 'context', content: JSON.stringify({ ...output, source_ticket_id: job.source_ticket_id, plan_hash: job.plan_hash,
+              generated_by: { runtime: configuration.agent.runtime, thread_id: result.thread_id, turn_id: result.turn_id } }), source_ids: job.source_ids })
+          job.entry_ids = delivered.map(entry => entry.seq)
+        } else {
+          const latest = this.store.memory.summaries.latest(group.id, job.scope)
+          if (latest?.id !== job.base_id) throw new Error('base')
+          const summary: MemorySummary = { id: randomUUID(), task_group_id: group.id, scope: job.scope, revision: (latest?.revision ?? 0) + 1,
+            ...job.base_id ? { base_id: job.base_id } : {}, through_seq: Math.max(...job.source_ids), source_ids: job.source_ids, input_hash: job.input_hash,
+            hash: digest(output), created_at: new Date().toISOString(), ...output, runtime: configuration.agent.runtime,
+            job_id: job.id, configuration_hash: job.configuration_hash!,
+            model: configuration.agent.model || configuration.runtime.model, thread_id: result.thread_id, turn_id: result.turn_id }
+          this.store.memory.summaries.add(summary); job.summary_id = summary.id
+        }
+        job.state = 'completed'; this.store.memory.jobs.save(job)
+      })
+    } catch {
+      if (signal.aborted) return
+      const current = this.store.memory.jobs.get(jobId)
+      if (current?.state === 'running') {
+        current.state = 'failed'; current.error = '记忆调用失败、引用不完整或版本已变化；原文和旧摘要已保留，可重试。'; this.store.memory.jobs.save(current)
+      }
+    }
+  }
+}

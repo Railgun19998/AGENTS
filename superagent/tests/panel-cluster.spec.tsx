@@ -1,0 +1,924 @@
+// @vitest-environment jsdom
+import { act } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { ClusterPage, RuntimeProfilesPage, TaskDetail } from '../src/client/cluster.tsx'
+import { PanelProvider } from '../src/client/provider.tsx'
+import type { T } from '../src/client/text.ts'
+import { clusterHost } from './fixtures/cluster.ts'
+import { LOCAL_OWNER } from '../src/app/cluster-http.ts'
+import { WorkspacePage } from '../src/client/workspace.tsx'
+import { AgentModelPicker } from '../src/client/agent-model-picker.tsx'
+import { AgentsPage } from '../src/client/agents.tsx'
+import { HarnessSettingsPage } from '../src/client/harness-settings.tsx'
+import { ProjectWorkbench } from '../src/client/project-workbench.tsx'
+import { runtimeModels } from '../src/cluster/runtime-models.ts'
+import { AgentRuntimeModel } from '../src/client/cluster-profiles.tsx'
+import { providerModels } from '../src/executor/adapters/provider-reasoner.ts'
+vi.mock('../src/cluster/runtime-models.ts', () => ({ runtimeModels: vi.fn() }))
+vi.mock('../src/cluster/runtime-usage.ts', () => ({ runtimeUsage: vi.fn().mockRejectedValue(new Error('isolated usage fixture')) }))
+vi.mock('../src/cluster/runtime-account.ts', () => ({ runtimeAccount: vi.fn().mockResolvedValue({ status: 'available', email: 'fixture@example.com', plan: 'plus', detail: 'fixture account', checked_at: '' }) }))
+vi.mock('../src/executor/adapters/provider-reasoner.ts', async importOriginal => ({ ...await importOriginal<typeof import('../src/executor/adapters/provider-reasoner.ts')>(), providerModels: vi.fn() }))
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+let host: ReturnType<typeof clusterHost>, root: Root, container: HTMLDivElement
+const t = ((key: string) => key) as T
+const contents = () => document.body.textContent ?? ''
+const button = (name: string) => [...(document.querySelector('[role="dialog"]') ?? document).querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent?.trim() === name)!
+async function flush() { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) }) }
+async function chooseProjectFolder(path = process.cwd()) {
+  await act(async () => document.querySelector<HTMLButtonElement>('.fc-project-add')!.click()); await flush()
+  await act(async () => {
+    const input = document.querySelector<HTMLInputElement>('[aria-label="文件夹路径"]')!
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, path)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await click('前往'); await click('选择此文件夹')
+}
+async function click(name: string) { expect(button(name)).toBeTruthy(); await act(async () => { button(name).click() }); await flush() }
+async function type(name: string, value: string) {
+  if (name === '模型') {
+    const select = document.querySelector<HTMLSelectElement>('[aria-label="Agent 模型"]')!
+    await act(async () => select.dispatchEvent(new Event('pointerdown', { bubbles: true }))); await flush()
+    await vi.waitFor(() => expect([...select.options].some(option => option.value === value)).toBe(true))
+    await act(async () => { select.value = value; select.dispatchEvent(new Event('change', { bubbles: true })) }); await flush(); return
+  }
+  const label = [...document.querySelectorAll('label')].find(label => [...label.childNodes].filter(node => node.nodeType === Node.TEXT_NODE).map(node => node.textContent).join('').trim() === name)!
+  const field = label.querySelector<HTMLInputElement | HTMLTextAreaElement>('input,textarea')!
+  const prototype = field instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype
+  await act(async () => { Object.getOwnPropertyDescriptor(prototype, 'value')!.set!.call(field, value); field.dispatchEvent(new Event('input', { bubbles: true })) })
+}
+async function render(id?: string) {
+  await act(async () => { root.render(<PanelProvider t={t} loadState={false}><ClusterPage initialId={id} /></PanelProvider>) })
+  await flush()
+}
+
+it('omits group-chat messages from Task Center and keeps the conversation in Agent chat', async () => {
+  const response = await host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: '任务中心展示检查', mode: 'plan' }, { 'idempotency-key': 'task-center-no-chat' })
+  const id = response.body.task.id
+  await vi.waitFor(() => expect(host.store.cluster.groups.get(id)?.stage).toBe('awaiting_plan_approval'))
+  await render(id)
+  expect(contents()).toContain('任务目标'); expect(contents()).toContain('任务记忆')
+  expect(contents()).not.toContain('协作群聊')
+  expect(document.querySelector('.fc-task-conversation')).toBeNull()
+  const plan = document.querySelector<HTMLDetailsElement>('.fc-task-plan')!
+  expect(plan.open).toBe(false)
+  await act(async () => plan.querySelector('summary')!.click())
+  expect(plan.open).toBe(true)
+  expect(plan.textContent).toContain('检查接口')
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><TaskDetail id={id} back={() => {}} chatApprovals /></PanelProvider>))
+  await flush()
+  expect(contents()).toContain('协作群聊')
+})
+beforeEach(() => {
+  vi.mocked(runtimeModels).mockReset().mockResolvedValue({ models: [{ id: 'cli-default', label: 'CLI Default', reasoning_efforts: [{ id: 'low', label: 'Low' }, { id: 'high', label: 'High' }], default_reasoning_effort: 'low' },
+    { id: 'cli-other', label: 'CLI Other', reasoning_efforts: [{ id: 'ultra', label: 'Extended' }], default_reasoning_effort: 'ultra' }], default_model: 'cli-default' })
+  vi.mocked(providerModels).mockReset().mockResolvedValue({ models: ['user-model-from-catalog', 'my-selected-model', 'changed-model'].map(id => ({ id, label: id })), default_model: '' })
+  host = clusterHost()
+  container = document.createElement('div'); document.body.append(container); root = createRoot(container)
+  vi.stubGlobal('fetch', async (input: string, init: RequestInit = {}) => {
+    const headers = Object.fromEntries(new Headers(init.headers).entries())
+    const result = await host.request(init.method ?? 'GET', input, init.body, headers)
+    return new Response(JSON.stringify(result.body), { status: result.status, headers: { 'content-type': 'application/json' } })
+  })
+})
+afterEach(() => { act(() => root.unmount()); container.remove(); host.close(); vi.unstubAllGlobals() })
+
+it('shows persisted project memory below the task list and clears it when switching projects', async () => {
+  const content = '# 项目经验\n\n零值保留，null 表示未测试。'
+  host.store.set('cluster-project-memory:fixture-project', { project_id: 'fixture-project', owner: LOCAL_OWNER,
+    revision: 2, updated_at: new Date().toISOString(), items: [], files: { 'MEMORY.md': content }, rollouts: [],
+    runtime: 'codex', model: '', thread_id: 'saved-memory-thread', turn_id: 'saved-memory-turn' })
+  host.engine.createTaskGroup({ project_id: 'fixture-project', title: '项目内任务', goal: '读取已有记忆' }, { actor: LOCAL_OWNER, idempotency_key: 'memory-list-task' })
+  host.store.cluster.projects.add({ id: 'empty-project', name: '空项目', owner: LOCAL_OWNER, created_at: new Date().toISOString() })
+  async function show(projectId?: string, inbox = false) {
+    await act(async () => root.render(<PanelProvider t={t} loadState={false}><ClusterPage projectId={projectId} inbox={inbox} /></PanelProvider>))
+    await flush()
+  }
+  await show('fixture-project')
+  const memory = document.querySelector<HTMLElement>('[aria-label="项目记忆"]')!
+  expect(memory).toBeTruthy()
+  expect(document.querySelector('.fc-task-list')!.nextElementSibling).toBe(memory)
+  expect(document.querySelector('.fc-overview-stats')).toBeNull()
+  expect(memory.textContent).toContain('项目记忆 · v2')
+  await click('MEMORY.md')
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain(content)
+  await show('empty-project')
+  await vi.waitFor(() => expect(contents()).toContain('尚未整理项目记忆。'))
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
+  expect(contents()).not.toContain('项目记忆 · v2')
+  expect(document.querySelector('.fc-empty')!.nextElementSibling).toBe(document.querySelector('[aria-label="项目记忆"]'))
+  await show('empty-project', true)
+  expect(document.querySelector('[aria-label="项目记忆"]')).toBeNull()
+  expect(document.querySelector('.fc-overview-stats')).toBeTruthy()
+  await show()
+  expect(document.querySelector('[aria-label="项目记忆"]')).toBeNull()
+})
+
+it('creates a legacy task, prepares its scope and starts it with one combined confirmation', async () => {
+  await render()
+  expect(contents()).toContain('开始你的第一个协作任务')
+  await click('给总控下达指令')
+  expect(contents()).not.toContain('任务名称')
+  await type('目标与验收要求', '检查真实管理接口与持久化')
+  await act(async () => document.querySelector<HTMLInputElement>('.fc-mode-switch input')!.click())
+  await click('提交给总控')
+  await vi.waitFor(() => expect(contents()).toContain('等待计划确认'))
+  await vi.waitFor(() => expect(contents()).toContain('准备执行范围'))
+  await type('工作目录', 'C:\\Projects\\cluster-ui-test')
+  await click('保存范围并审阅')
+  expect(host.store.cluster.approvals.list(host.store.cluster.groups.list()[0]!.id)).toEqual([])
+  await click('审阅并确认')
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('native')
+  await click('确认计划并开始执行')
+  await vi.waitFor(() => expect(contents()).toContain('等待处理'))
+  const group = host.store.cluster.groups.list()[0]!
+  expect(host.store.cluster.approvals.list(group.id)).toHaveLength(2)
+  expect(host.store.tickets.get(group.ticket_ids[0]!)?.assignments).toEqual([])
+  expect(contents()).toContain('执行尝试 0 个')
+  expect(contents()).not.toContain('正在执行')
+})
+it('freezes the reviewed hash and disables approval when another client changes the version', async () => {
+  const identity = (key: string) => ({ actor: LOCAL_OWNER, idempotency_key: key })
+  const created = host.engine.createTaskGroup({ title: '并发确认', goal: '版本必须确定' }, identity('create'))
+  const steps = [{ id: 'one', role: 'executor' as const, title: '原计划', acceptance: '检查', depends_on: [] }]
+  let planned = host.engine.saveTaskPlan(created.task.id, { expected_version: 1, steps }, identity('plan'))
+  planned = host.engine.saveTaskEnvelope(created.task.id, { expected_version: planned.task.version, runtime: 'agent_profiles',
+    working_directory: 'C:\\Projects\\stale-review', tools: ['native'], external_data: '当前项目', max_workers: 1 }, identity('prepare'))
+  await render(created.task.id)
+  await click('审阅并确认')
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain(planned.plan!.hash)
+  host.engine.saveTaskPlan(created.task.id, { expected_version: planned.task.version, steps: [{ ...steps[0]!, title: '更新后的计划' }] }, identity('new-plan'))
+  const original = Object.getOwnPropertyDescriptor(document, 'hidden')
+  Object.defineProperty(document, 'hidden', { configurable: true, value: false })
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')) }); await flush()
+  if (original) Object.defineProperty(document, 'hidden', original)
+  else Reflect.deleteProperty(document, 'hidden')
+  await vi.waitFor(() => expect(contents()).toContain('任务版本已变化，请返回后重新审阅'))
+  expect(button('确认计划并开始执行').disabled).toBe(true)
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain(planned.plan!.hash)
+  expect(host.store.cluster.approvals.list(created.task.id)).toEqual([])
+})
+it('uses the capability report to show five providers without desktop applications', async () => {
+  await act(async () => { root.render(<PanelProvider t={t} loadState={false}><RuntimeProfilesPage /></PanelProvider>) })
+  await vi.waitFor(() => expect(document.querySelectorAll('.fc-runtime-grid .fc-card')).toHaveLength(5))
+  expect(contents()).toContain('Codex App Server')
+  expect(contents()).toContain('Google Antigravity · agy')
+  expect(document.querySelectorAll('.fc-runtime-grid .fc-badge')).toHaveLength(5)
+  expect(contents()).not.toContain('ChatGPT')
+})
+it('renders all six reachability receipts without business approval controls', async () => {
+  const created = await host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: '自检' }, { 'idempotency-key': 'self-check-ui' })
+  await vi.waitFor(() => expect(host.store.cluster.groups.get(created.body.task.id)?.stage).toBe('self_checked'))
+  await render(created.body.task.id)
+  expect(document.querySelectorAll('.fc-check-row[data-status="reachable"]')).toHaveLength(6)
+  expect(contents()).toContain('重新自检')
+  expect(document.querySelector('.fc-stage-track')).toBeNull()
+  expect(contents()).not.toContain('审阅并确认')
+})
+it('expands every runtime inline, persists a path, and displays a real failed connection result', async () => {
+  await act(async () => { root.render(<PanelProvider t={t} loadState={false}><RuntimeProfilesPage /></PanelProvider>) }); await flush()
+  for (const card of document.querySelectorAll<HTMLElement>('.fc-profile-card')) {
+    const toggle = card.querySelector<HTMLButtonElement>('button')!
+    await act(async () => toggle.click())
+    expect(toggle.getAttribute('aria-expanded')).toBe('true')
+    expect(card.querySelector('form')).toBeTruthy()
+    await act(async () => toggle.click())
+  }
+  const toggle = [...document.querySelectorAll<HTMLButtonElement>('.fc-profile-toggle')].find(item => item.textContent?.includes('Codex App Server'))!
+  await act(async () => toggle.click())
+  await type('可执行文件路径', 'C:\\missing\\codex.exe')
+  await type('默认模型', 'saved-ui-model')
+  expect(button('检查连接').disabled).toBe(true)
+  await click('保存接入配置')
+  expect(button('检查连接').disabled).toBe(false)
+  await click('检查连接')
+  await vi.waitFor(() => expect(contents()).toContain('检测失败'))
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
+  await act(async () => toggle.click()); await act(async () => toggle.click())
+  expect(document.querySelector<HTMLInputElement>('input')?.value).toBe('C:\\missing\\codex.exe')
+})
+it('saves an API Key from a password field, clears the draft and keeps the saved key on later edits', async () => {
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><RuntimeProfilesPage /></PanelProvider>)); await flush()
+  const toggle = [...document.querySelectorAll<HTMLButtonElement>('.fc-profile-toggle')].find(item => item.textContent?.includes('模型 API'))!
+  await act(async () => toggle.click())
+  expect(document.querySelector('input[type="password"]')).toBeTruthy()
+  expect(contents()).not.toContain('密钥环境变量名')
+  await type('API Key', 'sk-password-field-fixture')
+  expect(button('检查连接').disabled).toBe(true)
+  await click('保存接入配置')
+  expect(document.querySelector<HTMLInputElement>('input[type="password"]')?.value).toBe('')
+  expect(contents()).toContain('已保存密钥。')
+  expect(contents()).not.toContain('sk-password-field-fixture')
+  expect(button('检查连接').disabled).toBe(false)
+  await act(async () => toggle.click()); await act(async () => toggle.click())
+  expect(document.querySelector<HTMLInputElement>('input[type="password"]')?.value).toBe('')
+  await type('默认模型', 'replacement-model')
+  await click('保存接入配置')
+  const profiles = await host.request('GET', 'runtime-profiles')
+  expect(profiles.body.find((profile: { id: string }) => profile.id === 'provider_api').configuration).toMatchObject({ model: 'replacement-model', api_key_saved: true })
+  expect(JSON.stringify(profiles)).not.toContain('sk-password-field-fixture')
+})
+
+it('edits and restores the master dispatch mask from the Agent settings', async () => {
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><RuntimeProfilesPage asAgents /></PanelProvider>)); await flush()
+  const openMaster = () => [...document.querySelectorAll<HTMLButtonElement>('.fc-profile-toggle')].find(item => item.querySelector('strong')?.textContent === '总控')!
+  await act(async () => openMaster().click())
+  const field = () => [...document.querySelectorAll('label')].find(label => label.firstChild?.textContent === '派发任务遮罩文案')!.querySelector('textarea')!
+  expect(field().value).toBe('请开始处理分配的任务。')
+  expect(contents()).not.toContain('答复1（执行成功）')
+  await type('派发任务遮罩文案', '开始行动，等你们的结果。'); await click('保存 Agent 配置')
+  expect((await host.request('GET', 'agent-profiles')).body.find((agent: { id: string }) => agent.id === 'orchestrator').chat_dispatch).toBe('开始行动，等你们的结果。')
+  await click('收起'); await act(async () => openMaster().click())
+  expect(field().value).toBe('开始行动，等你们的结果。')
+})
+
+it('creates an agent with project skills and prompts, without the separate legacy Skill editor', async () => {
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><RuntimeProfilesPage asAgents /></PanelProvider>)); await flush()
+  await click('新建子 Agent')
+  await type('Agent 名称', '测试资料员'); await type('职责描述', '检查来源')
+  await type('模型', 'cli-other'); await type('AGENTS.md', '保留原始资料')
+  await type('答复1（执行成功）', '资料已核对完毕'); await type('答复2（失败或受阻）', '需要总控协助')
+  expect(contents()).not.toContain('Skill 配置'); expect(contents()).not.toContain('添加 Skill')
+  expect(contents()).toContain('启用项目 Skill')
+  await click('添加 Prompt'); await type('Prompt 名称 1', '语言'); await type('Prompt 内容 1', '中文回答')
+  await click('创建子 Agent')
+  const profile = (await host.request('GET', 'agent-profiles')).body.find((agent: { name: string }) => agent.name === '测试资料员')
+  expect(profile).toMatchObject({ model: 'cli-other', agent_md: '保留原始资料', skills: [], prompts: [{ name: '语言', content: '中文回答' }], chat_replies: { success: '资料已核对完毕', failure: '需要总控协助' } })
+  const toggle = [...document.querySelectorAll<HTMLButtonElement>('.fc-profile-toggle')].find(item => item.querySelector('strong')?.textContent === '测试资料员')!
+  await act(async () => toggle.click())
+  const reply = [...document.querySelectorAll('label')].find(label => label.firstChild?.textContent === '答复1（执行成功）')!.querySelector('textarea')!
+  expect(reply.value).toBe('资料已核对完毕')
+  await type('答复1（执行成功）', '新版完成答复')
+  await type('AGENTS.md', '更新后的规则')
+  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="移除 Prompt 1"]')!.click())
+  await click('保存 Agent 配置')
+  expect((await host.request('GET', 'agent-profiles')).body.find((agent: { id: string }) => agent.id === profile.id)).toMatchObject({ agent_md: '更新后的规则', skills: [], prompts: [], chat_replies: { success: '新版完成答复', failure: '需要总控协助' } })
+  await click('删除子 Agent'); await click('确认删除')
+  expect((await host.request('GET', 'agent-profiles')).body.some((agent: { id: string }) => agent.id === profile.id)).toBe(false)
+  expect(contents()).not.toContain('测试资料员')
+})
+it('defaults a new Agent to Codex and selects the API model from its catalog without a custom ID field', async () => {
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><RuntimeProfilesPage asAgents /></PanelProvider>)); await flush()
+  await click('新建子 Agent')
+  const selects = [...document.querySelectorAll<HTMLSelectElement>('.fc-editor-fields select')]
+  const runtimeSelect = selects.find(select => [...select.options].some(option => option.value === 'provider_api'))!
+  expect(runtimeSelect.value).toBe('codex_app_server')
+  await type('Agent 名称', '自定义 API Agent')
+  await act(async () => { runtimeSelect.value = 'provider_api'; runtimeSelect.dispatchEvent(new Event('change', { bubbles: true })) })
+  await type('模型', 'user-model-from-catalog')
+  expect(contents()).not.toContain('自定义模型 ID')
+  expect(document.querySelector<HTMLSelectElement>('[aria-label="模型思考强度"]')!.disabled).toBe(true)
+  expect(contents()).not.toContain('所选运行时的文本会话适配尚未接入')
+  expect(contents()).toContain('使用 AGENTS 本地的文件、搜索、命令、网页读取和提问工具')
+  await click('创建子 Agent')
+  expect((await host.request('GET', 'agent-profiles')).body.find((agent: { name: string }) => agent.name === '自定义 API Agent')).toMatchObject({ runtime: 'provider_api', model: 'user-model-from-catalog' })
+})
+it('allows a custom role, follows runtime and model defaults, and preserves edited AGENTS.md until explicitly refilled', async () => {
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><RuntimeProfilesPage asAgents /></PanelProvider>)); await flush()
+  await click('新建子 Agent')
+  expect(document.querySelector('input[list], datalist')).toBeNull()
+  await type('Agent 名称', '文献专员'); await type('角色', '材料文献核查'); await type('职责描述', '核查原始论文并给出带来源的结论')
+  const md = () => [...document.querySelectorAll('label')].find(label => label.firstChild?.textContent === 'AGENTS.md')!.querySelector('textarea')!.value
+  expect(md()).toContain('材料文献核查'); expect(md()).toContain('Codex App Server')
+  const runtimeSelect = document.querySelector<HTMLSelectElement>('.fc-editor-fields select')!
+  await act(async () => { runtimeSelect.value = 'provider_api'; runtimeSelect.dispatchEvent(new Event('change', { bubbles: true })) })
+  expect(md()).toContain('deepseek-flash'); expect(md()).toContain('AGENTS 本地')
+  await type('模型', 'my-selected-model'); expect(md()).toContain('my-selected-model')
+  await type('AGENTS.md', '用户保留的规则'); await type('模型', 'changed-model')
+  expect(md()).toBe('用户保留的规则')
+  await click('填入默认 AGENTS.md'); expect(md()).toContain('changed-model'); expect(md()).toContain('核查原始论文')
+  await type('AGENTS.md', '最终手写规则'); await click('创建子 Agent')
+  const profile = (await host.request('GET', 'agent-profiles')).body.find((agent: { name: string }) => agent.name === '文献专员')
+  expect(profile).toMatchObject({ role: '材料文献核查', model: 'changed-model', agent_md: '最终手写规则' })
+  expect(contents()).toContain('材料文献核查')
+})
+
+it('saves model-specific effort, restores it on reopen and resets it when changing model or runtime', async () => {
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><RuntimeProfilesPage asAgents /></PanelProvider>)); await flush()
+  const open = async () => { await act(async () => document.querySelector<HTMLButtonElement>('[aria-controls="agent-reporter"]')!.click()); await flush() }
+  await open()
+  await click('重试模型目录')
+  const effort = () => document.querySelector<HTMLSelectElement>('[aria-label="模型思考强度"]')!
+  await vi.waitFor(() => expect(effort().disabled).toBe(false))
+  expect([...effort().options].map(option => option.value)).toEqual(['', 'low', 'high'])
+  expect(effort().selectedOptions[0]!.textContent).toContain('low')
+  expect(document.querySelector('input[list], datalist')).toBeNull(); expect(contents()).not.toContain('自定义模型 ID')
+  await act(async () => { effort().value = 'high'; effort().dispatchEvent(new Event('change', { bubbles: true })) })
+  await click('保存 Agent 配置')
+  expect((await host.request('GET', 'agent-profiles')).body.find((agent: { id: string }) => agent.id === 'reporter').reasoning_effort).toBe('high')
+  await open(); await open()
+  expect(effort().value).toBe('high')
+  await type('模型', 'cli-other')
+  expect(effort().value).toBe(''); expect([...effort().options].map(option => option.value)).toEqual(['', 'ultra'])
+  await act(async () => { effort().value = 'ultra'; effort().dispatchEvent(new Event('change', { bubbles: true })) })
+  const runtime = document.querySelector<HTMLSelectElement>('.fc-editor-fields select')!
+  await act(async () => { runtime.value = 'provider_api'; runtime.dispatchEvent(new Event('change', { bubbles: true })) }); await flush()
+  expect(effort().value).toBe(''); expect(effort().disabled).toBe(true)
+  expect(document.querySelector<HTMLSelectElement>('[aria-label="Agent 模型"]')!.value).toBe('')
+})
+it.each(['claude_cli', 'antigravity_cli', 'dsh'] as const)('automatically loads %s effort choices when connecting a model', async runtime => {
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><RuntimeProfilesPage asAgents /></PanelProvider>)); await flush()
+  await click('新建子 Agent')
+  const runtimeSelect = document.querySelector<HTMLSelectElement>('.fc-editor-fields select')!
+  await act(async () => { runtimeSelect.value = runtime; runtimeSelect.dispatchEvent(new Event('change', { bubbles: true })) }); await flush()
+  await type('Agent 名称', '新接入模型'); await type('模型', 'cli-other')
+  const effort = () => document.querySelector<HTMLSelectElement>('[aria-label="模型思考强度"]')!
+  await vi.waitFor(() => expect([...effort().options].map(option => option.value)).toEqual(['', 'ultra']))
+  await act(async () => { effort().value = 'ultra'; effort().dispatchEvent(new Event('change', { bubbles: true })) })
+  await click('创建子 Agent')
+  expect((await host.request('GET', 'agent-profiles')).body.find((agent: { name: string }) => agent.name === '新接入模型')).toMatchObject({ runtime, model: 'cli-other', reasoning_effort: 'ultra' })
+})
+it('distinguishes unsupported effort from unknown model capabilities', async () => {
+  vi.mocked(runtimeModels).mockResolvedValue({ models: [{ id: 'fixed', label: 'Fixed', reasoning_status: 'unsupported' }, { id: 'unknown', label: 'Unknown', reasoning_status: 'unknown' }], default_model: 'fixed' })
+  const show = async (model: string) => { await act(async () => root.render(<PanelProvider t={t} loadState={false}><AgentRuntimeModel runtime="claude_cli" model={model} onChange={() => {}} /></PanelProvider>)); await flush() }
+  await show('fixed'); await click('重试模型目录'); expect(contents()).toContain('当前模型不支持调节')
+  await show('unknown'); expect(contents()).toContain('尚未查询到可选强度')
+  expect(document.querySelector<HTMLSelectElement>('[aria-label="模型思考强度"]')!.disabled).toBe(true)
+})
+it('queries the unsaved runtime, ignores stale catalogs and preserves an unlisted saved model with its inherited default', async () => {
+  let codex!: (value: any) => void, dsh!: (value: any) => void
+  vi.mocked(runtimeModels).mockImplementation(id => new Promise(resolve => { if (id === 'codex_app_server') codex = resolve; else dsh = resolve }))
+  const show = async (runtime: 'codex_app_server' | 'dsh') => {
+    await act(async () => root.render(<PanelProvider t={t} loadState={false}><AgentRuntimeModel runtime={runtime} model="saved-but-removed" onChange={() => {}} /></PanelProvider>))
+    await flush()
+  }
+  await show('codex_app_server'); expect(runtimeModels).not.toHaveBeenCalled()
+  await click('重试模型目录'); expect(contents()).toContain('正在加载')
+  await show('dsh')
+  await act(async () => dsh({ models: [{ id: 'dsh-only', label: 'DSH own catalog' }], default_model: 'dsh-inherited' })); await flush()
+  expect(contents()).toContain('DSH own catalog'); expect(contents()).toContain('继承默认 · dsh-inherited')
+  await act(async () => codex({ models: [{ id: 'codex-only', label: 'late Codex catalog' }], default_model: 'codex-default' })); await flush()
+  expect(contents()).not.toContain('late Codex catalog')
+  expect(contents()).toContain('saved-but-removed · 未在当前目录中')
+  expect(document.querySelector<HTMLSelectElement>('[aria-label="Agent 模型"]')!.value).toBe('saved-but-removed')
+  expect(host.store.cluster.groups.list()).toHaveLength(0)
+})
+it('shows a failed form catalog and retries an empty catalog without deleting the model', async () => {
+  vi.mocked(runtimeModels).mockRejectedValue(new Error('private failure'))
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><AgentRuntimeModel runtime="antigravity_cli" model="legacy" onChange={() => {}} /></PanelProvider>)); await flush()
+  await click('重试模型目录')
+  expect(contents()).toContain('模型目录读取失败')
+  vi.mocked(runtimeModels).mockResolvedValue({ models: [], default_model: 'agy-default' })
+  await click('重试模型目录')
+  expect(contents()).toContain('空模型列表'); expect(contents()).toContain('agy-default')
+  expect(document.querySelector<HTMLSelectElement>('[aria-label="Agent 模型"]')!.value).toBe('legacy')
+})
+it('keeps cached models and effort on reopen after 24 hours and refreshes only on request', async () => {
+  const fetch = vi.spyOn(globalThis, 'fetch')
+  const show = async (visible: boolean) => {
+    await act(async () => root.render(<PanelProvider t={t} loadState={false}>{visible && <AgentRuntimeModel runtime="codex_app_server" model="cli-default" reasoningEffort="high" onChange={() => {}} />}</PanelProvider>))
+    await flush()
+  }
+  await show(true)
+  await click('重试模型目录')
+  expect(contents()).toContain('CLI Default')
+  await show(false)
+  const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 24 * 60 * 60 * 1000 + 1)
+  let finish!: (value: any) => void
+  vi.mocked(runtimeModels).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  try {
+    await show(true)
+    expect(contents()).toContain('CLI Default'); expect(contents()).not.toContain('正在更新模型列表')
+    expect(contents()).not.toContain('思考强度未读取')
+    expect(document.querySelector<HTMLSelectElement>('[aria-label="模型思考强度"]')!.value).toBe('high')
+    expect(runtimeModels).toHaveBeenCalledTimes(1)
+    await click('重试模型目录')
+    expect(contents()).toContain('正在更新模型列表')
+    await act(async () => finish({ models: [{ id: 'cli-default', label: 'Updated catalog' }], default_model: 'cli-default' })); await flush()
+    expect(contents()).toContain('Updated catalog'); expect(contents()).not.toContain('正在更新模型列表')
+  } finally { now.mockRestore() }
+})
+it('shares simultaneous form reads and reuses the server cache when another Agent opens', async () => {
+  vi.mocked(runtimeModels).mockClear()
+  const fetch = vi.spyOn(globalThis, 'fetch')
+  let finish!: (value: any) => void
+  vi.mocked(runtimeModels).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  const show = async (count: number) => {
+    await act(async () => root.render(<PanelProvider t={t} loadState={false}>{Array.from({ length: count }, (_, index) =>
+      <AgentRuntimeModel key={index} runtime="codex_app_server" model="cli-default" onChange={() => {}} />)}</PanelProvider>))
+    await flush()
+  }
+  await show(2)
+  expect(runtimeModels).not.toHaveBeenCalled()
+  await act(async () => { for (const select of document.querySelectorAll('[aria-label="Agent 模型"]')) select.dispatchEvent(new Event('pointerdown', { bubbles: true })) }); await flush()
+  expect(runtimeModels).toHaveBeenCalledTimes(1)
+  await act(async () => finish({ models: [{ id: 'cli-default', label: 'Shared catalog' }], default_model: 'cli-default' })); await flush()
+  await show(0); await show(1)
+  expect(contents()).toContain('Shared catalog'); expect(runtimeModels).toHaveBeenCalledTimes(1)
+})
+it('retains the last successful list during manual refresh and failure, then replaces it after a retry', async () => {
+  const fetch = vi.spyOn(globalThis, 'fetch')
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><AgentRuntimeModel runtime="codex_app_server" model="cli-default" onChange={() => {}} /></PanelProvider>)); await flush()
+  await click('重试模型目录')
+  let fail!: (error: Error) => void
+  vi.mocked(runtimeModels).mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject }))
+  await click('重试模型目录')
+  expect(contents()).toContain('CLI Default'); expect(contents()).toContain('正在更新模型列表')
+  expect(String(fetch.mock.calls.at(-1)![0])).toContain('refresh=1')
+  await act(async () => fail(new Error('offline'))); await flush()
+  expect(contents()).toContain('上次读取结果'); expect(contents()).toContain('CLI Default')
+  expect(document.querySelector<HTMLSelectElement>('[aria-label="模型思考强度"]')!.disabled).toBe(true)
+  vi.mocked(runtimeModels).mockResolvedValueOnce({ models: [{ id: 'cli-default', label: 'Restored catalog' }], default_model: 'cli-default' })
+  await click('重试模型目录')
+  expect(contents()).toContain('Restored catalog'); expect(contents()).not.toContain('上次读取结果')
+})
+it('installs a shared Skill, saves independent agent selections, and removes references when uninstalled', async () => {
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><RuntimeProfilesPage asAgents /></PanelProvider>)); await flush()
+  await click('Skill'); await click('安装 Skill')
+  await type('项目 Skill 名称', '项目核对'); await type('项目 Skill 描述', '核对来源'); await type('项目 Skill 正文', '保留原始数值')
+  await click('确认安装 Skill')
+  expect(contents()).toContain('已安装 项目核对')
+  const library = (await host.request('GET', 'project-skills')).body
+  const skill = library.items.find((item: { name: string }) => item.name === '项目核对')
+  await click('Agent 配置')
+  async function openAgent(id: string) {
+    const toggle = [...document.querySelectorAll<HTMLButtonElement>('.fc-role-grid .fc-profile-toggle')].find(item => item.getAttribute('aria-controls') === `agent-${id}`)!
+    await act(async () => toggle.click()); await flush()
+  }
+  const choice = () => [...document.querySelectorAll<HTMLInputElement>('.fc-skill-choice input')].find(input => input.closest('label')?.textContent?.includes('项目核对'))!
+  await openAgent('researcher'); expect(choice().checked).toBe(false)
+  await act(async () => choice().click()); await click('保存 Agent 配置'); await click('收起')
+  await openAgent('analyst'); expect(choice().checked).toBe(false); await click('收起')
+  await openAgent('researcher'); expect(choice().checked).toBe(true); await click('收起')
+  const agents = (await host.request('GET', 'agent-profiles')).body
+  expect(agents.find((agent: { id: string }) => agent.id === 'researcher').skill_ids).toEqual([skill.id])
+  await click('Skill')
+  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="卸载 Skill 项目核对"]')!.click())
+  expect(contents()).toContain('取消所有 Agent 对它的启用')
+  await click('保留 Skill')
+  expect((await host.request('GET', 'project-skills')).body.items).toHaveLength(3)
+  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="卸载 Skill 项目核对"]')!.click())
+  await click('确认卸载 Skill')
+  expect((await host.request('GET', 'project-skills')).body.items).toHaveLength(2)
+  expect((await host.request('GET', 'agent-profiles')).body.find((agent: { id: string }) => agent.id === 'researcher').skill_ids).toEqual([])
+  expect(contents()).toContain('已卸载 项目核对')
+})
+
+it('imports a SKILL.md file into a reviewable installation form and reports invalid files', async () => {
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><RuntimeProfilesPage asAgents /></PanelProvider>)); await flush()
+  await click('Skill'); await click('安装 Skill')
+  const upload = document.querySelector<HTMLInputElement>('input[type="file"]')!
+  async function file(text: string) {
+    Object.defineProperty(upload, 'files', { configurable: true, value: [new File([text], 'SKILL.md', { type: 'text/markdown' })] })
+    await act(async () => upload.dispatchEvent(new Event('change', { bubbles: true })))
+  }
+  await file('invalid')
+  await vi.waitFor(() => expect(contents()).toContain('需要 YAML 头部'))
+  await file('---\nname: imported-check\ndescription: Read original data\n---\nKeep null values.')
+  await vi.waitFor(() => expect([...document.querySelectorAll<HTMLInputElement>('input')].some(input => input.value === 'imported-check')).toBe(true))
+  expect((await host.request('GET', 'project-skills')).body.items).toHaveLength(2)
+  await click('确认安装 Skill')
+  expect((await host.request('GET', 'project-skills')).body.items.find((item: { name: string }) => item.name === 'imported-check')).toMatchObject({ content: 'Keep null values.', description: 'Read original data' })
+})
+
+it('keeps explicit reachability checks in the shared group chat and reopens their history', async () => {
+  await act(async () => { root.render(<PanelProvider t={t} loadState={false}><WorkspacePage /></PanelProvider>) }); await flush()
+  expect(contents()).toContain('我们聊些什么？')
+  await click('检查子 Agent 可达性')
+  expect(document.querySelector<HTMLTextAreaElement>('[aria-label="给总控的指令"]')?.value).toBe('自检')
+  await click('发送')
+  await vi.waitFor(() => expect(contents()).toContain('可达性检查已结束'))
+  expect(document.querySelector('.fc-chat-log')?.textContent).toContain('独立会话已返回有效身份回执')
+  expect(host.store.cluster.groups.list()).toHaveLength(1)
+  await click('新聊天')
+  expect(document.querySelectorAll('.fc-recent-commands li')).toHaveLength(1)
+  await act(async () => document.querySelector<HTMLButtonElement>('.fc-recent-commands li button')!.click())
+  await vi.waitFor(() => expect(contents()).toContain('可达性检查已结束'))
+  expect(host.store.cluster.groups.list()).toHaveLength(1)
+})
+
+it('keeps team editing in global Agents and removes it from the task center and inbox', async () => {
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><ClusterPage inbox /></PanelProvider>)); await flush()
+  expect(document.querySelector('[aria-label="Agent 团队配置"]')).toBeNull()
+  await render()
+  expect(document.querySelector('[aria-label="Agent 团队配置"]')).toBeNull()
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><RuntimeProfilesPage asAgents /></PanelProvider>)); await flush()
+  expect(document.querySelector('[aria-label="Agent 团队配置"]')).toBeTruthy()
+})
+
+it('groups collapsible project modules, filters their tasks, and keeps Agents and settings global', async () => {
+  host.store.cluster.projects.add({ id: 'second', name: '项目乙', owner: 'local-owner', created_at: new Date().toISOString() })
+  const identity = () => ({ actor: 'local-owner', idempotency_key: crypto.randomUUID() })
+  host.engine.createTaskGroup({ title: '甲项目独有任务', goal: '甲数据', project_id: 'fixture-project' }, identity())
+  host.engine.createTaskGroup({ title: '乙项目独有任务', goal: '乙数据', project_id: 'second' }, identity())
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><ProjectWorkbench /></PanelProvider>)); await flush()
+  expect(document.querySelectorAll('.fc-nav-project')).toHaveLength(2)
+  expect(document.querySelectorAll('.fc-nav-projects .fc-nav-project-children .fc-nav-project')).toHaveLength(2)
+  expect(document.querySelector('nav')!.textContent).toContain('Agent 对话')
+  expect(document.querySelector('nav')!.textContent).not.toContain('未归属任务与历史')
+  expect(document.querySelectorAll('.fc-nav-project .fc-nav-modules button')).toHaveLength(8)
+  expect(document.querySelectorAll('.fc-nav-modules [aria-label$="Agents"]')).toHaveLength(0)
+  const select = async (label: string) => { await act(async () => document.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!.click()); await flush() }
+  await select('测试项目 · 任务中心')
+  expect(document.querySelector('main')!.textContent).toContain('甲项目独有任务')
+  expect(document.querySelector('main')!.textContent).not.toContain('乙项目独有任务')
+  await select('项目乙 · 任务中心')
+  expect(document.querySelector('main')!.textContent).toContain('乙项目独有任务')
+  expect(document.querySelector('main')!.textContent).not.toContain('甲项目独有任务')
+  const folder = document.querySelector<HTMLDetailsElement>('.fc-nav-project')!
+  await act(async () => folder.querySelector<HTMLElement>('summary')!.click()); expect(folder.open).toBe(false)
+  await act(async () => folder.querySelector<HTMLElement>('summary')!.click()); expect(folder.open).toBe(true)
+  await click('Agents')
+  expect(document.querySelector('main')!.textContent).toContain('Codex App Server')
+  expect(document.querySelector('[aria-label="Agent 团队配置"]')).toBeTruthy()
+  await select('项目乙 · 运行时')
+  expect(document.querySelector('main')!.textContent).toContain('乙项目独有任务')
+  expect(document.querySelector('main')!.textContent).not.toContain('甲项目独有任务')
+})
+
+it('assigns an unassigned legacy task to a user-selected project from its detail page', async () => {
+  const created = host.engine.createTaskGroup({ title: '旧任务', goal: '原始目标保留' }, { actor: 'local-owner', idempotency_key: 'legacy-ui' })
+  await render(created.task.id)
+  expect(contents()).toContain('所属项目：未指定')
+  await click('确认项目归属')
+  await vi.waitFor(() => expect(contents()).toContain('所属项目：测试项目'))
+  expect(host.store.cluster.groups.get(created.task.id)?.project_id).toBe('fixture-project')
+  expect(host.store.memory.entries.list(created.task.id).map(entry => entry.content)).toContain('原始目标保留')
+})
+it('keeps management destinations in the narrow rail and opens both navigation columns together on compact screens', async () => {
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><ProjectWorkbench /></PanelProvider>)); await flush()
+  const rail = document.querySelector<HTMLElement>('[aria-label="功能导航"]')!
+  const history = document.querySelector<HTMLElement>('[aria-label="主要导航"]')!
+  expect(history.textContent).toContain('项目工作空间'); expect(history.textContent).toContain('最近对话')
+  for (const name of ['Agents', '已删除项目', '设置']) {
+    expect(rail.querySelector(`button[aria-label="${name}"]`)?.getAttribute('title')).toBe(name)
+    expect(history.querySelector(`button[aria-label="${name}"]`)).toBeNull()
+  }
+  expect(rail.querySelector('[aria-label="查看模型用量、额度与余额"]')).toBeTruthy()
+  expect(history.querySelector('.fc-usage')).toBeNull()
+  const recent = history.querySelector('.fc-nav-recents')!, note = history.querySelector('.fc-nav-bottom')!
+  expect(note.textContent).toBe('我怎么可能成为你的AGENT？不行不行！（不是不可能？！）')
+  expect(recent.compareDocumentPosition(note) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  expect(rail.textContent).not.toContain('我怎么可能成为')
+  expect(note.querySelector('.fc-sr-only')).toBeNull()
+  const toggle = document.querySelector<HTMLButtonElement>('[aria-label="切换导航"]')!
+  await act(async () => toggle.click())
+  expect(rail.classList.contains('is-open')).toBe(true); expect(history.classList.contains('is-open')).toBe(true)
+  await click('设置')
+  expect(document.querySelector('main')?.textContent).toContain('保存设置')
+  expect(rail.querySelector('[aria-label="设置"]')?.getAttribute('aria-current')).toBe('page')
+  expect(toggle.getAttribute('aria-expanded')).toBe('false')
+  expect(rail.classList.contains('is-open')).toBe(false); expect(history.classList.contains('is-open')).toBe(false)
+  await click('已删除项目'); expect(document.querySelector('main')?.textContent).toContain('暂无已删除项目')
+  await click('Agent 对话'); expect(document.querySelector('main')?.textContent).toContain('我们聊些什么？')
+})
+it('opens ordinary chat with zero projects and sends without a project selector', async () => {
+  host.close(); host = clusterHost(undefined, false)
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><ProjectWorkbench /></PanelProvider>)); await flush()
+  expect(document.querySelector('.fc-composer')).toBeTruthy()
+  expect(document.querySelector('.fc-composer [aria-label="所属项目"]')).toBeNull()
+  await act(async () => {
+    const input = document.querySelector<HTMLTextAreaElement>('[aria-label="给总控的指令"]')!
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, '没有项目也能普通对话')
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await click('发送')
+  await vi.waitFor(() => expect(contents()).toContain('你好，已收到你的消息。'))
+  const chat = host.orchestrator.conversations.list('local-owner')[0]!
+  expect(chat.project_id).toBeUndefined(); expect(chat).not.toHaveProperty('stage')
+  expect(host.store.cluster.groups.list()).toEqual([])
+  expect((await host.request('GET', 'projects')).body).toEqual([])
+})
+
+it('keeps ordinary chat outside existing projects and filters its recent conversation list', async () => {
+  host.engine.createTaskGroup({ project_id: 'fixture-project', title: '项目内的私有任务', goal: '不要自动显示在普通对话' }, { actor: 'local-owner', idempotency_key: 'scoped-chat' })
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><ProjectWorkbench /></PanelProvider>)); await flush()
+  expect(document.querySelector('main')!.textContent).not.toContain('项目内的私有任务')
+  await act(async () => {
+    const input = document.querySelector<HTMLTextAreaElement>('[aria-label="给总控的指令"]')!
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, '独立普通对话')
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await click('发送'); await vi.waitFor(() => expect(contents()).toContain('你好，已收到你的消息。'))
+  expect(host.store.cluster.groups.list().find(task => task.goal === '独立普通对话')?.project_id).toBeUndefined()
+})
+it('searches and switches the composer project without losing its draft, and submits to that project', async () => {
+  host.store.cluster.projects.add({ id: 'second', name: '项目乙', owner: 'local-owner', created_at: new Date().toISOString() })
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><WorkspacePage /></PanelProvider>)); await flush()
+  const field = document.querySelector<HTMLTextAreaElement>('[aria-label="给总控的指令"]')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, '项目内的普通指令')
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+    document.querySelector<HTMLButtonElement>('.fc-project-context > button')!.click()
+  }); await flush()
+  const search = document.querySelector<HTMLInputElement>('[aria-label="搜索项目"]')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(search, '乙')
+    search.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  expect(document.querySelector('.fc-project-menu-list')!.textContent).not.toContain('测试项目')
+  await click('项目乙')
+  expect(field.value).toBe('项目内的普通指令')
+  expect(document.querySelector('.fc-project-context > button')!.textContent).toBe('项目乙')
+  await click('发送')
+  await vi.waitFor(() => expect(contents()).toContain('你好，已收到你的消息。'))
+  expect(host.orchestrator.conversations.list('local-owner')[0]?.project_id).toBe('second')
+  expect(host.store.cluster.groups.list()).toEqual([])
+})
+it('clears the composer project explicitly and sends outside projects while preserving the draft', async () => {
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><WorkspacePage projectId="fixture-project" /></PanelProvider>)); await flush()
+  await act(async () => document.querySelector<HTMLInputElement>('.fc-mode-switch input')!.click())
+  await act(async () => document.querySelector<HTMLButtonElement>('.fc-project-context > button')!.click()); await flush()
+  expect(document.querySelector<HTMLButtonElement>('.fc-project-menu-list button')!.getAttribute('aria-pressed')).toBe('true')
+  await click('不在项目中工作')
+  expect(document.querySelector<HTMLInputElement>('.fc-mode-switch input')!.checked).toBe(false)
+  await act(async () => {
+    const field = document.querySelector<HTMLTextAreaElement>('[aria-label="给总控的指令"]')!
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, '项目外的消息')
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await click('发送')
+  await vi.waitFor(() => expect(contents()).toContain('你好，已收到你的消息。'))
+  expect(host.orchestrator.conversations.list('local-owner')[0]?.project_id).toBeUndefined()
+  expect(host.store.cluster.groups.list()).toEqual([])
+})
+it('creates a project from the composer menu and keeps the instruction draft', async () => {
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><WorkspacePage /></PanelProvider>)); await flush()
+  const field = document.querySelector<HTMLTextAreaElement>('[aria-label="给总控的指令"]')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, '新项目的目标')
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+    document.querySelector<HTMLButtonElement>('.fc-project-context > button')!.click()
+  }); await flush()
+  await click('新建项目'); await type('项目名称', '输入框项目'); await chooseProjectFolder(); await click('创建项目')
+  expect(field.value).toBe('新项目的目标')
+  expect(document.querySelector('.fc-project-context > button')!.textContent).toBe('输入框项目')
+  expect(host.store.cluster.groups.list()).toEqual([])
+})
+it('closes the project menu with Escape or an outside click and keeps planning available', async () => {
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><WorkspacePage /></PanelProvider>)); await flush()
+  const trigger = document.querySelector<HTMLButtonElement>('.fc-project-context > button')!
+  await act(async () => trigger.click()); await flush()
+  await act(async () => document.querySelector<HTMLInputElement>('[aria-label="搜索项目"]')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
+  expect(trigger.getAttribute('aria-expanded')).toBe('false')
+  await act(async () => trigger.click()); await flush()
+  await act(async () => document.body.dispatchEvent(new Event('pointerdown', { bubbles: true })))
+  expect(document.querySelector('.fc-project-menu')).toBeNull()
+  await act(async () => document.querySelector<HTMLInputElement>('.fc-mode-switch input')!.click())
+  expect(button('发送').disabled).toBe(true)
+  expect(contents()).toContain('选择所属项目后')
+})
+
+it('creates and deletes a project from navigation, supports cancelling, and keeps task records in deleted projects', async () => {
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><ProjectWorkbench /></PanelProvider>)); await flush()
+  await click('新建项目'); await type('项目名称', '可删除项目'); await chooseProjectFolder(); await click('创建项目')
+  const project = host.store.cluster.projects.list().find(project => project.name === '可删除项目')!
+  expect(project).toBeTruthy()
+  expect(document.querySelector('[aria-label="可删除项目工作空间"]')?.closest('.fc-nav-project-children')).toBeTruthy()
+  host.engine.createTaskGroup({ project_id: project.id, title: '删除后保留的任务记录', goal: '3 行缺少单位' }, { actor: 'local-owner', idempotency_key: 'archive-ui' })
+  const remove = async () => { await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="删除项目 可删除项目"]')!.click()); await flush() }
+  await remove(); expect(document.querySelector('[role="dialog"]')?.textContent).toContain('任务和记忆保留')
+  await click('取消'); expect(host.store.cluster.projects.get(project.id)?.deleted_at).toBeUndefined()
+  await remove(); await click('确认删除项目')
+  await vi.waitFor(() => expect(document.querySelector('[aria-label="可删除项目工作空间"]')).toBeNull())
+  expect(document.querySelector('.fc-composer')).toBeTruthy()
+  await click('已删除项目'); await click('可删除项目 · 查看记录')
+  await vi.waitFor(() => expect(document.querySelector('main')!.textContent).toContain('删除后保留的任务记录'))
+  expect(document.querySelector('main')!.textContent).not.toContain('给总控下达指令')
+})
+it('opens the reference-style project dialog without inline fields and saves nothing when dismissed', async () => {
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><ProjectWorkbench /></PanelProvider>)); await flush()
+  await click('新建项目')
+  expect(document.querySelector('.fc-project-dialog')).toBeTruthy()
+  expect(document.querySelector('.fc-nav-create')).toBeNull()
+  expect(contents()).toContain('源文件夹'); expect(contents()).toContain('仅限项目的记忆')
+  expect(button('创建项目').disabled).toBe(true)
+  await type('项目名称', '取消创建')
+  expect(button('创建项目').disabled).toBe(true)
+  await chooseProjectFolder()
+  expect(button('创建项目').disabled).toBe(false)
+  expect(host.store.cluster.projects.list()).toHaveLength(1)
+  await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))); await flush()
+  expect(document.querySelector('.fc-project-dialog')).toBeNull()
+  expect(host.store.cluster.projects.list()).toHaveLength(1)
+})
+it('uses the same project dialog in planning and keeps the task draft when its nested dialog is dismissed', async () => {
+  await render(); await click('给总控下达指令'); await type('目标与验收要求', '保留此目标')
+  await act(async () => document.querySelector<HTMLInputElement>('.fc-mode-switch input')!.click()); await flush()
+  expect(document.querySelector('#fc-new-task .fc-project-picker input')).toBeNull()
+  await click('新建项目')
+  expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(2)
+  await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))); await flush()
+  expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(1)
+  expect(document.querySelector<HTMLTextAreaElement>('#fc-new-task textarea')!.value).toBe('保留此目标')
+  expect(document.querySelector<HTMLInputElement>('.fc-mode-switch input')!.checked).toBe(true)
+})
+it('shows frozen master-proposed settings and starts with one confirmation without a settings form', async () => {
+  host.close(); host = clusterHost({ run: async () => ({ thread_id: 'settings-ui', turn_id: 'settings-turn', output: { title: '自动设定项目任务',
+    steps: [{ id: 'one', role: 'analyst', title: '核对输入', acceptance: '核对完整', depends_on: [] }],
+    execution: { runtime: 'agent_profiles', working_directory: process.cwd(), tools: ['native-read-only'], network_access: false, external_data: '本项目资料', max_workers: 2 } } }) })
+  host.store.cluster.projects.save({ ...host.store.cluster.projects.get('fixture-project')!, working_directory: process.cwd() })
+  const created = await host.request('POST', 'task-groups', { goal: '安排核对', project_id: 'fixture-project', mode: 'plan' }, { 'idempotency-key': 'proposal-ui' })
+  await vi.waitFor(() => expect(host.store.cluster.groups.get(created.body.task.id)?.stage).toBe('awaiting_plan_approval'))
+  await render(created.body.task.id)
+  expect(contents()).toContain('执行范围')
+  expect(contents()).toContain(process.cwd())
+  await click('审阅并确认'); await click('确认计划并开始执行')
+  await vi.waitFor(() => expect(contents()).toContain('等待处理'))
+  expect(document.querySelector('.fc-form [type="number"]')).toBeNull()
+  expect(contents()).not.toContain('保存范围并审阅')
+  expect(host.store.cluster.approvals.list(created.body.task.id)).toHaveLength(2)
+  expect(host.store.cluster.groups.get(created.body.task.id)?.grant_id).toBeTruthy()
+})
+it('permanently deletes an archived project only after its exact name is entered, and supports cancelling', async () => {
+  const d = host.engine.createTaskGroup({ title: '彻底删除的任务', goal: '彻底删除的原文', project_id: 'fixture-project' }, { actor: 'local-owner', idempotency_key: 'purge-ui-task' })
+  expect((await host.request('DELETE', 'projects/fixture-project', { expected_version: 1 }, { 'idempotency-key': 'archive-ui-purge' })).status).toBe(200)
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><ProjectWorkbench /></PanelProvider>)); await flush()
+  await click('已删除项目'); await click('彻底删除')
+  expect(button('确认彻底删除').disabled).toBe(true)
+  await type('输入项目名称以确认', '错误名称'); expect(button('确认彻底删除').disabled).toBe(true)
+  await click('取消'); expect(host.store.cluster.groups.get(d.task.id)).toBeTruthy()
+  await click('彻底删除'); await type('输入项目名称以确认', '测试项目')
+  expect(button('确认彻底删除').disabled).toBe(false)
+  await click('确认彻底删除')
+  await vi.waitFor(() => expect(contents()).toContain('暂无已删除项目。'))
+  expect(host.store.cluster.projects.get('fixture-project')).toBeUndefined()
+  expect(host.store.cluster.groups.get(d.task.id)).toBeUndefined(); expect(host.store.memory.entries.list(d.task.id)).toEqual([])
+})
+it('defaults the composer to ordinary replies and retains the explicit planning control', async () => {
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><WorkspacePage /></PanelProvider>)); await flush()
+  expect(document.querySelector<HTMLInputElement>('.fc-mode-switch input')!.checked).toBe(false)
+  await act(async () => {
+    const input = document.querySelector<HTMLTextAreaElement>('[aria-label="给总控的指令"]')!
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, '你好')
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await click('发送')
+  await vi.waitFor(() => expect(contents()).toContain('你好，已收到你的消息。'))
+  expect(document.querySelector('.fc-stage-track')).toBeNull()
+  expect(host.store.cluster.groups.list()).toEqual([])
+  await click('新聊天')
+  expect(button('规划一个新任务')).toBeUndefined()
+  await act(async () => document.querySelector<HTMLInputElement>('.fc-mode-switch input')!.click())
+  expect(document.querySelector<HTMLInputElement>('.fc-mode-switch input')!.checked).toBe(true)
+})
+it('never discovers models on mount, timers or visibility changes, and retains cached choices on remount', async () => {
+  const show = async () => { await act(async () => root.render(<PanelProvider t={t} loadState={false}><AgentModelPicker disabled={false} onBusyChange={() => {}} /></PanelProvider>)); await flush() }
+  await show()
+  expect(runtimeModels).not.toHaveBeenCalled()
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    await act(async () => { await vi.advanceTimersByTimeAsync(120000); document.dispatchEvent(new Event('visibilitychange')) })
+    expect(runtimeModels).not.toHaveBeenCalled()
+    await act(async () => document.querySelector('[aria-label="当前 Agent 模型"]')!.dispatchEvent(new Event('pointerdown', { bubbles: true })))
+    expect(runtimeModels).not.toHaveBeenCalled()
+    expect(document.querySelector('[aria-label="刷新模型列表"]')).toBeNull()
+    await act(async () => { await vi.advanceTimersByTimeAsync(120000); document.dispatchEvent(new Event('visibilitychange')) })
+    expect(runtimeModels).not.toHaveBeenCalled()
+  } finally { vi.useRealTimers() }
+  await host.request('GET', 'agent-profiles/orchestrator/models?refresh=1')
+  await act(async () => root.render(<div />)); await show()
+  expect(document.querySelector<HTMLSelectElement>('[aria-label="当前 Agent 模型"]')!.options).toHaveLength(3)
+  expect(runtimeModels).toHaveBeenCalledTimes(1)
+})
+it('shows the CLI model, saves only allowed choices and restores the selection on remount', async () => {
+  const show = async () => {
+    await act(async () => root.render(<PanelProvider t={t} loadState={false}><WorkspacePage /></PanelProvider>)); await flush()
+  }
+  await show()
+  expect(runtimeModels).not.toHaveBeenCalled()
+  expect(document.querySelector('[aria-label="刷新模型列表"]')).toBeNull()
+  await host.request('GET', 'agent-profiles/orchestrator/models?refresh=1')
+  await act(async () => root.render(<div />)); await show()
+  const select = () => document.querySelector<HTMLSelectElement>('[aria-label="当前 Agent 模型"]')!
+  await vi.waitFor(() => expect(select().disabled).toBe(false))
+  expect(select().selectedOptions[0]!.textContent).toBe('CLI Default')
+  expect([...select().options].map(option => option.value)).toEqual(['', 'cli-default', 'cli-other'])
+  const effort = () => document.querySelector<HTMLSelectElement>('[aria-label="当前 Agent 思考强度"]')!
+  expect([...effort().options].map(option => option.value)).toEqual(['', 'low', 'high'])
+  await act(async () => { effort().value = 'high'; effort().dispatchEvent(new Event('change', { bubbles: true })) })
+  await vi.waitFor(() => expect(effort().value).toBe('high'))
+  expect((await host.request('GET', 'agent-profiles')).body.find((agent: { id: string }) => agent.id === 'orchestrator').reasoning_effort).toBe('high')
+  await act(async () => { select().value = 'cli-other'; select().dispatchEvent(new Event('change', { bubbles: true })) })
+  await vi.waitFor(() => expect(select().value).toBe('cli-other'))
+  expect(effort().value).toBe(''); expect([...effort().options].map(option => option.value)).toEqual(['', 'ultra'])
+  await act(async () => { effort().value = 'ultra'; effort().dispatchEvent(new Event('change', { bubbles: true })) })
+  await vi.waitFor(() => expect(effort().value).toBe('ultra'))
+  expect((await host.request('GET', 'agent-profiles')).body.find((agent: { id: string }) => agent.id === 'orchestrator').model).toBe('cli-other')
+  await act(async () => root.render(<div />)); await show()
+  await vi.waitFor(() => expect(select().value).toBe('cli-other'))
+  expect(effort().value).toBe('ultra')
+  expect(select().selectedOptions[0]!.textContent).toBe('CLI Other')
+  expect(document.querySelector('.fc-composer-actions')!.textContent).not.toContain('普通 Agent')
+})
+it('disables unavailable model choices, shows a retry and preserves legacy Skill data when saving the Agent', async () => {
+  vi.mocked(runtimeModels).mockRejectedValue(new Error('offline'))
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><WorkspacePage /></PanelProvider>)); await flush()
+  expect(document.querySelector<HTMLSelectElement>('[aria-label="当前 Agent 模型"]')!.disabled).toBe(true)
+  expect(document.querySelector('[aria-label="刷新模型列表"]')).toBeNull()
+  expect(contents()).toContain('Agents 设置')
+  vi.mocked(runtimeModels).mockResolvedValue({ models: [{ id: 'restored', label: 'Restored' }], default_model: 'restored' })
+  await host.request('GET', 'agent-profiles/orchestrator/models?refresh=1')
+  await act(async () => root.render(<div />))
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><WorkspacePage /></PanelProvider>)); await flush()
+  expect(document.querySelector<HTMLSelectElement>('[aria-label="当前 Agent 模型"]')!.disabled).toBe(false)
+  const agent = (await host.request('GET', 'agent-profiles')).body.find((agent: { id: string }) => agent.id === 'researcher')
+  const { id, version, ...fields } = agent
+  const legacy = [{ id: 'legacy', name: '原有 Skill', content: '保留旧内容' }]
+  await host.request('PUT', `agent-profiles/${id}`, { ...fields, skills: legacy, expected_version: version }, { 'idempotency-key': 'legacy-skill' })
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><RuntimeProfilesPage asAgents /></PanelProvider>)); await flush()
+  await act(async () => document.querySelector<HTMLButtonElement>('[aria-controls="agent-researcher"]')!.click()); await flush()
+  expect(contents()).not.toContain('Skill 配置')
+  await type('AGENTS.md', '更新规则'); await click('保存 Agent 配置')
+  expect((await host.request('GET', 'agent-profiles')).body.find((agent: { id: string }) => agent.id === id).skills).toEqual(legacy)
+})
+it('saves proxy and reserved LAN port from settings and restores them on remount', async () => {
+  const renderSettings = async () => { await act(async () => root.render(<PanelProvider t={t} loadState={false}><HarnessSettingsPage /></PanelProvider>)); await flush() }
+  await renderSettings()
+  await act(async () => { const select = document.querySelector<HTMLSelectElement>('[aria-label="代理方式"]')!; select.value = 'manual'; select.dispatchEvent(new Event('change', { bubbles: true })) })
+  await type('代理地址', 'http://127.0.0.1:7890'); await type('局域网通信端口', '45123')
+  await click('保存设置')
+  expect((await host.request('GET', 'harness-settings')).body).toMatchObject({ lan_port: 45123, proxy: { mode: 'manual', url: 'http://127.0.0.1:7890' } })
+  await act(async () => root.render(<div />)); await renderSettings()
+  expect(document.querySelector<HTMLInputElement>('input[type="number"]')!.value).toBe('45123')
+  expect(document.querySelector('[aria-label="外观主题"]')).toBeTruthy()
+})
+it('shows real role receipts in Agents and changes task conversations without mixing messages', async () => {
+  const chat = await host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: '普通对话独有内容' }, { 'idempotency-key': 'chat-room' })
+  await vi.waitFor(() => expect(host.store.cluster.groups.get(chat.body.task.id)?.stage).toBe('replied'))
+  const check = await host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: '自检' }, { 'idempotency-key': 'check-room' })
+  await vi.waitFor(() => expect(host.store.cluster.groups.get(check.body.task.id)?.stage).toBe('self_checked'))
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><AgentsPage /></PanelProvider>)); await flush()
+  expect(document.querySelector('.fc-chat-log')!.textContent).toContain('子 Agent 可达性检查已结束')
+  expect(document.querySelector('.fc-chat-log')!.textContent).toContain('独立会话已返回有效身份回执')
+  expect(document.querySelector('.fc-chat-log')!.textContent).not.toContain('普通对话独有内容')
+  await act(async () => document.querySelectorAll<HTMLButtonElement>('.fc-chat-sidebar button')[1]!.click()); await flush()
+  expect(document.querySelector('.fc-chat-log')!.textContent).toContain('普通对话独有内容')
+  expect(document.querySelector('.fc-chat-log')!.textContent).not.toContain('独立会话已返回有效身份回执')
+  expect(document.querySelector('[aria-label="Agent 团队配置"]')).toBeNull()
+})
+it('shows only master-prepared questions and relays the owner answer using the original request id', async () => {
+  const created = await host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: '制作演讲稿', mode: 'plan' }, { 'idempotency-key': 'report-question' })
+  const id = created.body.task.id
+  await vi.waitFor(() => expect(host.store.cluster.groups.get(id)?.stage).toBe('awaiting_plan_approval'))
+  const detail = host.engine.taskGroup(id, 'local-owner'), originalFetch = globalThis.fetch
+  const request = { id: 'original-question', ticket_id: 'worker', assignment_id: 'attempt', method: 'item/tool/requestUserInput',
+    state: 'pending', created_at: new Date().toISOString(), params: { questions: [{ id: 'audience', question: '子 Agent 原始问题', options: [{ label: '项目组' }] }] },
+    communication: { state: 'pending' } as { state: string; reply?: string; questions?: { id: string; question: string }[] } }
+  let answer: unknown
+  vi.stubGlobal('fetch', async (input: string, init: RequestInit = {}) => {
+    if (input.endsWith(`task-groups/${id}`)) return new Response(JSON.stringify({ ...detail, native_requests: request.state === 'pending' ? [request] : [] }), { status: 200 })
+    if (input.endsWith('/native-requests/original-question/respond')) {
+      answer = JSON.parse(String(init.body)); request.state = 'answered'
+      return new Response(JSON.stringify({ answered: request.id }), { status: 200 })
+    }
+    return originalFetch(input, init)
+  })
+  await render(id)
+  expect(contents()).toContain('总控正在整理工作项的问题')
+  expect(contents()).not.toContain('子 Agent 原始问题')
+  request.communication = { state: 'ready', reply: '我需要确认演讲听众。', questions: [{ id: 'audience', question: '汇报面向哪些人？' }] }
+  await act(async () => root.render(<PanelProvider key="master-ready" t={t} loadState={false}><ClusterPage initialId={id} /></PanelProvider>)); await flush()
+  expect(contents()).toContain('汇报面向哪些人？')
+  expect(contents()).not.toContain('子 Agent 原始问题')
+  await type('汇报面向哪些人？', '项目组'); await click('回复总控')
+  expect(answer).toMatchObject({ expected_version: detail.task.version, decision: 'approve', answers: { audience: ['项目组'] } })
+})
+
+it('reviews master memory summaries and opens the exact persisted original from the task panel', async () => {
+  host.close()
+  host = clusterHost({ run: async (_role, text) => {
+    const input = JSON.parse(text)
+    return { thread_id: 'ui-memory-thread', turn_id: 'ui-memory-turn', output: input.purpose
+      ? { items: input.originals.map((entry: { seq: number; content: string }) => ({ category: 'reference', text: entry.content.slice(0, 300), source_ids: [entry.seq] })) }
+      : { title: '记忆界面', steps: [{ id: 'one', role: 'analyst', title: '数据核对', acceptance: '保留零值', depends_on: [] }] } }
+  } })
+  const response = await host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: 'Strength=0 是实测值；null 是未测试。', mode: 'plan' }, { 'idempotency-key': 'memory-ui' })
+  const id = response.body.task.id
+  await vi.waitFor(() => expect(host.store.cluster.groups.get(id)?.planning?.state).toBe('completed'))
+  await render(id)
+  expect(contents()).toContain('任务记忆')
+  const supplement = [...document.querySelectorAll('details')].find(item => item.querySelector('summary')?.textContent === '补充资料')!
+  await act(async () => { supplement.open = true })
+  await type('记忆补充', '所有数值必须保留单位 MPa')
+  await click('保存记忆资料')
+  expect(contents()).toContain('所有数值必须保留单位 MPa')
+  await click('让总控整理记忆')
+  await vi.waitFor(() => expect(host.store.memory.summaries.latest(id, '@master')).toBeTruthy())
+  const original = Object.getOwnPropertyDescriptor(document, 'hidden')
+  Object.defineProperty(document, 'hidden', { configurable: true, value: false })
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')) }); await flush()
+  if (original) Object.defineProperty(document, 'hidden', original)
+  else Reflect.deleteProperty(document, 'hidden')
+  await vi.waitFor(() => expect(contents()).toContain('总控摘要 · v1'))
+  const summary = document.querySelector<HTMLDetailsElement>('.fc-memory-summary')!
+  expect(summary.open).toBe(false)
+  await act(async () => summary.querySelector('summary')!.click())
+  expect(summary.open).toBe(true)
+  const citation = document.querySelector<HTMLButtonElement>('.fc-memory-summary button')!
+  await act(async () => citation.click()); await flush()
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('Strength=0 是实测值；null 是未测试。')
+  expect(host.store.cluster.approvals.list(id)).toEqual([])
+  expect(host.store.tickets.list()).toEqual([])
+})
+it('keeps cancelled task memory readable and removes memory write controls', async () => {
+  const created = host.engine.createTaskGroup({ title: '停止后查阅', goal: '保留原始记录' }, { actor: LOCAL_OWNER, idempotency_key: 'memory-closed' })
+  host.engine.stopTaskGroup(created.task.id, { expected_version: created.task.version }, { actor: LOCAL_OWNER, idempotency_key: 'memory-stop' })
+  await render(created.task.id)
+  expect(contents()).toContain('任务记忆')
+  expect(button('让总控整理记忆').disabled).toBe(true)
+  expect(contents()).not.toContain('保存记忆资料')
+  await click('查看原文 #' + host.store.memory.entries.last(created.task.id))
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('保留原始记录')
+})

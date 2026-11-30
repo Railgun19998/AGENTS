@@ -1,0 +1,62 @@
+import { afterEach, expect, it } from 'vitest'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { CodexReasoner } from '../src/executor/adapters/codex-reasoner.ts'
+
+const directories: string[] = []
+afterEach(() => { for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }) })
+function reasoner(scenario: string, timeout_ms = 5000, timeouts: { startup_timeout_ms?: number; idle_timeout_ms?: number } = {}) {
+  const directory = mkdtempSync(join(tmpdir(), 'codex-protocol-')); directories.push(directory)
+  return new CodexReasoner({ binary: process.execPath, prefix: [resolve('tests/fixtures/codex-server.mjs'), scenario], directory, timeout_ms, ...timeouts })
+}
+it('uses real stdio framing, disables inherited integrations, and consumes only the matching final result', async () => {
+  expect(await reasoner('success').run('researcher', 'ping', {}, new AbortController().signal)).toEqual({
+    output: { role: 'researcher', reply: 'ready' }, thread_id: 'thread-test', turn_id: 'turn-test',
+  })
+})
+it.each([
+  ['unsafe-policy', '只读规划策略'], ['permission', '额外权限'], ['tool', '未授权工具'], ['broken', '无效的协议数据'], ['failed', '未成功结束'],
+])('fails closed for %s', async (scenario, message) => {
+  await expect(reasoner(scenario).run('orchestrator', 'plan', {}, new AbortController().signal)).rejects.toThrow(message)
+})
+it('bounds an unresponsive invocation without automatically retrying', async () => {
+  await expect(reasoner('hang', 600).run('orchestrator', 'plan', {}, new AbortController().signal)).rejects.toThrow('超时')
+})
+it('renews the idle deadline while the matching turn streams progress', async () => {
+  await expect(reasoner('progress', 5000, { idle_timeout_ms: 400 }).run('orchestrator', 'plan', {}, new AbortController().signal))
+    .resolves.toMatchObject({ output: { reply: 'finished' } })
+})
+it('does not let another thread keep a stalled invocation alive', async () => {
+  await expect(reasoner('foreign-progress', 5000, { idle_timeout_ms: 400 }).run('orchestrator', 'plan', {}, new AbortController().signal)).rejects.toThrow('未收到当前轮次响应')
+})
+it('retains an absolute limit even when progress never stops', async () => {
+  await expect(reasoner('endless-progress', 1100, { idle_timeout_ms: 400 }).run('orchestrator', 'plan', {}, new AbortController().signal)).rejects.toThrow('总时限')
+})
+it('bounds setup separately before a turn becomes available', async () => {
+  await expect(reasoner('startup-hang', 5000, { startup_timeout_ms: 600 }).run('orchestrator', 'plan', {}, new AbortController().signal)).rejects.toThrow('启动超时')
+})
+it.each([['quota', '账号使用额度已用尽'], ['network-error', 'HTTP 502']])('reports a safe %s cause without exposing raw diagnostics', async (scenario, cause) => {
+  const failure = await reasoner(scenario).run('orchestrator', 'plan', {}, new AbortController().signal).catch(error => error as Error)
+  expect(failure).toBeInstanceOf(Error); expect((failure as Error).message).toContain(cause)
+  expect((failure as Error).message).not.toMatch(/sk-do-not-show|private\.example|raw secret/)
+})
+it('honors cancellation before spawning a provider', async () => {
+  const abort = new AbortController(); abort.abort()
+  await expect(reasoner('success').run('orchestrator', 'plan', {}, abort.signal)).rejects.toThrow('取消')
+})
+it('starts an ordinary text session with the saved proxy environment and explicit direct-reply instructions', async () => {
+  const result = await reasoner('agent-network').run('orchestrator', 'hello', {}, new AbortController().signal, {
+    runtime: { version: 0, path: '', model: '', api_key_env: '' }, mode: 'agent', proxy: { mode: 'manual', url: 'http://127.0.0.1:7890', no_proxy: 'localhost' },
+    agent: { id: 'orchestrator', version: 0, role: 'orchestrator', name: '总控', description: '', runtime: 'codex_app_server', model: '', enabled: true, agent_md: '', skills: [], prompts: [] },
+  })
+  expect(result.output).toEqual({ role: 'researcher', reply: 'ready' })
+})
+it('applies the saved model, agent.md, skills and prompts to the native thread configuration', async () => {
+  const result = await reasoner('configured').run('researcher', 'ping', {}, new AbortController().signal, {
+    runtime: { version: 1, path: '', model: 'runtime-default', api_key_env: '' },
+    agent: { id: 'researcher', version: 1, role: 'researcher', name: '研究', description: '', runtime: 'codex_app_server', model: 'configured-native-model', enabled: true,
+      reasoning_effort: 'high', agent_md: 'custom-agent-md', skills: [{ id: 'skill', name: 'source', content: 'custom-skill' }], prompts: [{ id: 'prompt', name: 'rule', content: 'custom-prompt' }] },
+  })
+  expect(result.output).toEqual({ role: 'researcher', reply: 'ready' })
+})

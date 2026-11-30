@@ -1,0 +1,61 @@
+/** Contract test double, never a model. Emits real framing and optional approval requests. */
+import { createInterface } from 'node:readline'
+import { appendFileSync, writeFileSync } from 'node:fs'
+const scenario = process.argv[2]
+const permissionScenario = scenario.startsWith('permission-')
+const send = value => process.stdout.write(`${JSON.stringify(value)}\n`)
+let directory = ''
+const finish = () => {
+  writeFileSync(`${directory}/native-result.txt`, 'native tool output')
+  send({ method: 'item/completed', params: { threadId: 'native-thread', item: { id: 'tool', type: 'commandExecution', command: 'fixture-command', exitCode: 0 } } })
+  send({ method: 'item/completed', params: { threadId: 'native-thread', item: { id: 'reply', type: 'agentMessage', phase: 'final_answer', text: JSON.stringify(scenario === 'single-agent-schema'
+    ? { response: { title: '完成', reply: '原生工具已完成。', blocks: null } } : { state: 'ready', summary: '工具执行并检查完成' }) } } })
+  send({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'native-turn', status: 'completed', items: [] } } })
+}
+createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params, result } = JSON.parse(line)
+  if (scenario.startsWith('steer')) appendFileSync(`${process.cwd()}/protocol.jsonl`, JSON.stringify({ pid: process.pid, id, method, params, result }) + '\n')
+  if (method === 'initialize') send({ id, result: {} })
+  if (method === 'config/read') send({ id, result: { config: { mcp_servers: { original: {} }, plugins: { original: {} } } } })
+  if (method === 'thread/start' || method === 'thread/resume') {
+    directory = params.cwd
+    if (scenario === 'single-agent' && (params.config?.features?.multi_agent !== false || params.config.mcp_servers || params.config.plugins || params.config.web_search === 'disabled')) process.exit(35)
+    if (permissionScenario) {
+      const full = scenario === 'permission-full', auto = scenario.startsWith('permission-auto')
+      if (params.sandbox !== (full ? 'danger-full-access' : 'workspace-write') || params.approvalPolicy !== (full ? 'never' : 'on-request') || params.approvalsReviewer !== (auto ? 'auto_review' : 'user')) { send({ id, error: { code: -32003 } }); return }
+      send({ id, result: { thread: { id: 'native-thread' }, approvalPolicy: params.approvalPolicy,
+        approvalsReviewer: scenario === 'permission-auto-unsupported' ? 'user' : params.approvalsReviewer,
+        sandbox: { type: full ? 'dangerFullAccess' : 'workspaceWrite' } } }); return
+    }
+    if ((scenario === 'online' && params.config) || params.config?.features?.shell_tool === false || params.config?.features?.apply_patch_freeform === false || params.baseInstructions || params.ephemeral || params.approvalPolicy !== 'on-request' || !params.developerInstructions.includes('原生工具'))
+      send({ id, error: { code: -32001 } })
+    else send({ id, result: { thread: { id: 'native-thread' }, approvalPolicy: 'on-request', sandbox: { type: params.sandbox === 'read-only' ? 'readOnly' : 'workspaceWrite' } } })
+  }
+  if (method === 'turn/start') {
+    if (scenario === 'single-agent-schema') {
+      const output = params.outputSchema.properties.response
+      if (!output.required.includes('blocks') || !output.properties.blocks.anyOf.some(item => item.type === 'null') || JSON.stringify(output).includes('"oneOf"')) process.exit(36)
+    }
+    if (permissionScenario && params.approvalsReviewer !== (scenario.startsWith('permission-auto') ? 'auto_review' : 'user')) { send({ id, error: { code: -32004 } }); return }
+    if (params.sandboxPolicy.type === 'workspaceWrite' && (params.sandboxPolicy.writableRoots[0] !== directory || params.sandboxPolicy.networkAccess !== ['online', 'single-agent', 'single-agent-schema'].includes(scenario))) { send({ id, error: { code: -32002 } }); return }
+    send({ id, result: { turn: { id: 'native-turn' } } })
+    send({ method: 'item/started', params: { threadId: 'native-thread', item: { id: 'tool', type: 'commandExecution', command: 'fixture-command' } } })
+    if (scenario === 'hang' || scenario.startsWith('steer')) return
+    if (scenario === 'approval') send({ id: 900, method: 'item/commandExecution/requestApproval', params: { threadId: 'native-thread', turnId: 'native-turn', command: 'fixture-command' } })
+    else finish()
+  }
+  if (method === 'turn/steer') {
+    if (params.threadId !== 'native-thread' || params.expectedTurnId !== 'native-turn') { send({ id, error: { code: -32001 } }); return }
+    if (scenario === 'steer-rejected') { send({ id, error: { code: -32001 } }); finish(); return }
+    if (scenario === 'steer-lost') return
+    if (scenario === 'steer-disconnect') { process.exit(0); return }
+    if (scenario === 'steer-approval') {
+      send({ id, result: { turnId: 'native-turn' } })
+      send({ id: 900, method: 'item/commandExecution/requestApproval', params: { threadId: 'native-thread', turnId: 'native-turn', command: 'fixture-command' } })
+      return
+    }
+    // Delay the receipt to exercise concurrent HTTP retries before native acknowledgement.
+    setTimeout(() => { send({ id, result: { turnId: 'native-turn' } }); setTimeout(finish, 30) }, 30)
+  }
+  if (id === 900 && result?.decision === 'accept') finish()
+})

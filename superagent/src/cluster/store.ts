@@ -1,0 +1,62 @@
+/** Additive schema 12 tables in the existing orchestrator database, never a second task store. */
+import type { DatabaseSync } from 'node:sqlite'
+import { TaskAttachments } from './attachments.ts'
+import type { ClusterEvent, ClusterRepository, ExecutionEnvelope, ExecutionGrant, PlanRevision, StageApproval, TaskGroup, TaskGroupDetail, TaskProject } from './model.ts'
+
+export function migrateCluster(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS cluster_attachment (id TEXT PRIMARY KEY, owner TEXT NOT NULL, group_id TEXT, value TEXT NOT NULL, data BLOB NOT NULL, text TEXT, pages TEXT, upload_key TEXT, UNIQUE(owner,upload_key));
+    CREATE INDEX IF NOT EXISTS cluster_attachment_group ON cluster_attachment(group_id);
+    CREATE TABLE IF NOT EXISTS cluster_task_group (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS cluster_plan (id TEXT PRIMARY KEY, group_id TEXT NOT NULL, value TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS cluster_plan_group ON cluster_plan(group_id);
+    CREATE TABLE IF NOT EXISTS cluster_envelope (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS cluster_approval (id TEXT PRIMARY KEY, group_id TEXT NOT NULL, value TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS cluster_approval_group ON cluster_approval(group_id);
+    CREATE TABLE IF NOT EXISTS cluster_grant (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS cluster_event (seq INTEGER PRIMARY KEY AUTOINCREMENT, group_id TEXT NOT NULL, value TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS cluster_event_group ON cluster_event(group_id, seq);
+    CREATE TABLE IF NOT EXISTS cluster_command (actor TEXT NOT NULL, key TEXT NOT NULL, hash TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(actor, key));
+  `)
+}
+export function clusterRepository(db: DatabaseSync): ClusterRepository {
+  const get = <T>(table: string, id: string): T | undefined => {
+    const row = db.prepare(`SELECT value FROM ${table} WHERE id=?`).get(id)
+    return row ? JSON.parse(String(row.value)) as T : undefined
+  }
+  // Table identifiers below are constants owned by this module; values are always bound parameters.
+  const add = (table: string, value: { id: string }) => { db.prepare(`INSERT INTO ${table} (id,value) VALUES (?,?)`).run(value.id, JSON.stringify(value)) }
+  return {
+    attachments: new TaskAttachments(db),
+    // Project identity is metadata in the existing KV store, never a project summary or another memory database.
+    projects: { get: id => {
+      const row = db.prepare('SELECT value FROM kv WHERE key=?').get('cluster-project:' + id)
+      return row ? JSON.parse(String(row.value)) as TaskProject : undefined
+    }, list: () => db.prepare("SELECT value FROM kv WHERE key LIKE 'cluster-project:%' ORDER BY rowid").all().map(row => JSON.parse(String(row.value)) as TaskProject),
+    add: project => { db.prepare('INSERT INTO kv (key,value) VALUES (?,?)').run('cluster-project:' + project.id, JSON.stringify(project)) },
+    save: project => { db.prepare('UPDATE kv SET value=? WHERE key=?').run(JSON.stringify(project), 'cluster-project:' + project.id) } },
+    groups: { get: id => get<TaskGroup>('cluster_task_group', id), save: group => {
+      db.prepare('INSERT INTO cluster_task_group VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(group.id, JSON.stringify(group))
+    }, list: () => db.prepare('SELECT value FROM cluster_task_group ORDER BY rowid DESC').all().map(row => JSON.parse(String(row.value)) as TaskGroup) },
+    plans: { get: id => get<PlanRevision>('cluster_plan', id), add: plan => {
+      db.prepare('INSERT INTO cluster_plan VALUES (?,?,?)').run(plan.id, plan.task_group_id, JSON.stringify(plan))
+    }, count: id => Number(db.prepare('SELECT COUNT(*) AS count FROM cluster_plan WHERE group_id=?').get(id)?.count ?? 0) },
+    envelopes: { get: id => get<ExecutionEnvelope>('cluster_envelope', id), add: envelope => add('cluster_envelope', envelope) },
+    approvals: { add: approval => { db.prepare('INSERT INTO cluster_approval VALUES (?,?,?)').run(approval.id, approval.task_group_id, JSON.stringify(approval)) },
+      list: id => db.prepare('SELECT value FROM cluster_approval WHERE group_id=? ORDER BY rowid').all(id).map(row => JSON.parse(String(row.value)) as StageApproval) },
+    grants: { get: id => get<ExecutionGrant>('cluster_grant', id), add: grant => add('cluster_grant', grant), revoke: (id, at) => {
+      const grant = get<ExecutionGrant>('cluster_grant', id)
+      if (grant && !grant.revoked_at) db.prepare('UPDATE cluster_grant SET value=? WHERE id=?').run(JSON.stringify({ ...grant, revoked_at: at }), id)
+    } },
+    events: { add: event => { db.prepare('INSERT INTO cluster_event (group_id,value) VALUES (?,?)').run(event.task_group_id, JSON.stringify(event)) },
+      list: (seq, id, limit = 200) => db.prepare(`SELECT seq,value FROM cluster_event WHERE seq>? ${id ? 'AND group_id=?' : ''} ORDER BY seq LIMIT ?`)
+        .all(...(id ? [seq, id, limit] : [seq, limit])).map(row => ({ ...JSON.parse(String(row.value)), seq: Number(row.seq) }) as ClusterEvent),
+      recent: (id, limit = 200) => db.prepare('SELECT seq,value FROM cluster_event WHERE group_id=? ORDER BY seq DESC LIMIT ?')
+        .all(id, limit).reverse().map(row => ({ ...JSON.parse(String(row.value)), seq: Number(row.seq) }) as ClusterEvent),
+      lastSeq: () => Number(db.prepare('SELECT IFNULL(MAX(seq),0) AS seq FROM cluster_event').get()?.seq ?? 0) },
+    commands: { get: (actor, key) => {
+      const row = db.prepare('SELECT hash,result FROM cluster_command WHERE actor=? AND key=?').get(actor, key)
+      return row ? { hash: String(row.hash), result: JSON.parse(String(row.result)) as TaskGroupDetail } : undefined
+    }, add: (actor, key, hash, result) => { db.prepare('INSERT INTO cluster_command VALUES (?,?,?,?)').run(actor, key, hash, JSON.stringify(result)) } },
+  }
+}

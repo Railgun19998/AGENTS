@@ -1,0 +1,103 @@
+/** Native chat permissions are bound to one live message, without creating a formal task. */
+import { randomUUID } from 'node:crypto'
+import { mkdirSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { z } from 'zod'
+import type { Store } from '../app/store.ts'
+import { ClusterError } from './model.ts'
+import { permissionMode, type PermissionMode } from './workflow-permissions.ts'
+import { verifyEnvironment } from './project-environment.ts'
+import type { NativeSession } from '../executor/adapters/native-session.ts'
+import { delegationTool } from '../executor/adapters/single-agent.ts'
+
+export interface ChatToolRequest {
+  id: string; message_id: string; method: string; params: Record<string, unknown>
+  state: 'pending' | 'approved' | 'rejected' | 'cancelled'; created_at: string
+}
+export interface ChatToolEvent { type: string; tool?: string; at: string }
+export interface ChatToolState { requests: ChatToolRequest[]; events: ChatToolEvent[] }
+export const ChatToolAnswerSchema = z.object({ decision: z.enum(['approve', 'reject']),
+  answers: z.record(z.string(), z.array(z.string())).optional() }).strict()
+export type ChatToolAnswer = z.infer<typeof ChatToolAnswerSchema>
+const prefix = 'master-chat-tools:'
+/** Owns live native approvals for ordinary messages and invalidates them when that message ends. */
+export class ChatTools {
+  private readonly pending = new Map<string, { conversation: string; owner: string; resolve(value: unknown): void }>()
+  constructor(private readonly store: Store) {}
+  release(messageId: string): void {
+    for (const [id, pending] of this.pending) {
+      const state = this.state(pending.conversation), request = state.requests.find(item => item.id === id)
+      if (request?.message_id !== messageId) continue
+      request.state = 'cancelled'; this.store.set(prefix + pending.conversation, state)
+      this.pending.delete(id); pending.resolve({ decision: 'decline' })
+    }
+  }
+  state(id: string): ChatToolState { return this.store.get<ChatToolState>(prefix + id) ?? { requests: [], events: [] } }
+  answer(id: string, requestId: string, input: ChatToolAnswer, owner: string): void {
+    const body = ChatToolAnswerSchema.parse(input), state = this.state(id), request = state.requests.find(item => item.id === requestId)
+    const pending = this.pending.get(requestId)
+    if (!request || !pending || pending.conversation !== id || pending.owner !== owner || request.state !== 'pending')
+      throw new ClusterError(409, 'chat_request_expired', '此工具请求已结束或不属于当前对话，未重复批准。')
+    request.state = body.decision === 'approve' ? 'approved' : 'rejected'; this.store.set(prefix + id, state)
+    this.pending.delete(requestId)
+    pending.resolve(request.method === 'item/tool/requestUserInput' ? { answers: body.decision === 'approve' ? body.answers ?? {} : {} }
+      : { decision: body.decision === 'approve' ? 'accept' : 'decline' })
+  }
+  recover(): void {
+    for (const key of this.store.keys(prefix)) {
+      const state = this.store.get<ChatToolState>(key)!
+      for (const request of state.requests) if (request.state === 'pending') request.state = 'cancelled'
+      this.store.set(key, state)
+    }
+  }
+  async session(id: string, messageId: string, owner: string, projectId: string | undefined,
+    mode: PermissionMode | undefined, signal: AbortSignal,
+    review?: (method: string, params: Record<string, unknown>) => Promise<boolean>): Promise<NativeSession> {
+    const project = projectId ? this.store.cluster.projects.get(projectId) : undefined
+    if (projectId && (!project || project.deleted_at || project.owner !== owner)) throw new Error('本段对话的项目已不可用，未启动工具。')
+    const directory = resolve(project?.working_directory ?? `.local-cluster/chat-workspaces/${id}`)
+    mkdirSync(directory, { recursive: true })
+    await verifyEnvironment(project?.environment ?? { kind: 'local' }, directory, false, true, signal)
+    const selected = permissionMode(mode)
+    const request: NativeSession['request'] = async (method, params) => {
+      if (signal.aborted) return Promise.reject(new Error('本段对话已停止。'))
+      if (delegationTool(String(params.tool ?? params.tool_name ?? ''))) return Promise.resolve({ decision: 'decline' })
+      if (!['item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'item/tool/requestUserInput'].includes(method))
+        return Promise.reject(new Error('本段对话尚未接入此原生交互协议，未自动批准。'))
+      if (method === 'item/tool/requestUserInput') z.object({ questions: z.array(z.object({ id: z.string().min(1), question: z.string(),
+        options: z.array(z.object({ label: z.string(), description: z.string().optional() }).passthrough()).optional() }).passthrough()).max(32) }).parse(params)
+      if (selected === 'auto' && params.harnessTool && review) {
+        try { if (await review(method, params)) { signal.throwIfAborted(); return { decision: 'accept' } } } catch { signal.throwIfAborted() }
+      }
+      const state = this.state(id), value: ChatToolRequest = { id: randomUUID(), message_id: messageId, method, params,
+        state: 'pending', created_at: new Date().toISOString() }
+      return new Promise((yes, no) => {
+        const cleanup = () => signal.removeEventListener('abort', cancelled)
+        const cancelled = () => {
+          const current = this.state(id), item = current.requests.find(item => item.id === value.id)
+          if (item?.state === 'pending') { item.state = 'cancelled'; this.store.set(prefix + id, current) }
+          this.pending.delete(value.id); cleanup(); no(new Error('本段对话已停止，工具请求已撤销。'))
+        }
+        this.pending.set(value.id, { conversation: id, owner, resolve: answer => { cleanup(); yes(answer) } })
+        state.requests.push(value); this.store.set(prefix + id, state)
+        signal.addEventListener('abort', cancelled, { once: true }); if (signal.aborted) cancelled()
+      })
+    }
+    return { directory, permission_mode: selected, no_subagents: true, read_only: false, network_access: true,
+      environment: project?.environment, request,
+      event: (type, data) => {
+        signal.throwIfAborted()
+        const item = data.item as Record<string, unknown> | undefined
+        const content = (data.message as { content?: { type?: string; name?: string }[] } | undefined)?.content
+        const names = Array.isArray(content) ? content.filter(block => block.type === 'tool_use').map(block => block.name ?? '') : []
+        const tool = String(data.title ?? data.tool ?? data.name ?? item?.type ?? data.kind ?? '')
+        if ([tool, ...names].some(delegationTool) || type.toLowerCase().includes('collabagent')) throw new Error('普通对话禁止子 Agent，已停止调用。')
+        if (type === 'item/started' && ['userMessage', 'agentMessage', 'reasoning', 'plan'].includes(String(item?.type))) return
+        if (type === 'native.tool' && data.type && !names.length) return
+        if (!['native.tool', 'tool.call', 'item/started'].includes(type)) return
+        const state = this.state(id)
+        for (const name of names.length ? names : [tool]) state.events.push({ type, ...(name ? { tool: name } : {}), at: new Date().toISOString() })
+        this.store.set(prefix + id, state)
+      } }
+  }
+}

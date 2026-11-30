@@ -1,0 +1,49 @@
+/** Launch native runtimes in the approved environment and own only their Docker process group. */
+import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import type { ProjectEnvironment } from '../../cluster/model.ts'
+import { environmentOutput } from '../../cluster/project-environment.ts'
+
+const cleanup = new WeakMap<ChildProcess, () => Promise<void>>()
+export function spawnEnvironment(binary: string, args: string[], options: SpawnOptionsWithoutStdio, environment?: ProjectEnvironment): ChildProcessWithoutNullStreams {
+  if (!environment || environment.kind === 'local') return spawn(binary, args, options) as ChildProcessWithoutNullStreams
+  if (environment.kind === 'conda') {
+    if (process.platform !== 'win32') return spawn(environment.executable,
+      ['run', '--prefix', environment.prefix, '--no-capture-output', binary, ...args], options) as ChildProcessWithoutNullStreams
+    // Conda's Windows batch wrapper cannot safely round-trip long Unicode/JSON CLI arguments.
+    // Activate through Conda, then let an owned Node process pass the exact argv without a shell.
+    const base = resolve('.local-cluster/conda-launch'); mkdirSync(base, { recursive: true })
+    const directory = mkdtempSync(join(base, 'session-')), runner = join(directory, 'run.cjs'), payload = join(directory, 'argv.json')
+    writeFileSync(payload, JSON.stringify({ binary, args }), { encoding: 'utf8', mode: 0o600 })
+    writeFileSync(runner, `const {spawn}=require('node:child_process');const {readFileSync}=require('node:fs');
+const {binary,args}=JSON.parse(readFileSync(process.argv[2],'utf8'));
+const child=spawn(binary,args,{stdio:'inherit',windowsHide:true,env:process.env});
+child.once('error',()=>{process.stderr.write('Environment runtime could not start.\\n');process.exitCode=127});
+child.once('close',code=>{process.exitCode=Number.isInteger(code)?code:1});
+`, { encoding: 'utf8', mode: 0o600 })
+    const child = spawn(environment.executable,
+      ['run', '--prefix', environment.prefix, '--no-capture-output', process.execPath, runner, payload], options)
+    cleanup.set(child, async () => { if (dirname(directory) === base) rmSync(directory, { recursive: true, force: true }) })
+    return child as ChildProcessWithoutNullStreams
+  }
+  const marker = `/tmp/agents-${randomUUID()}.pid`
+  const child = spawn(environment.executable, ['exec', '-i', '--workdir', environment.directory, environment.container_id,
+    'setsid', 'sh', '-c', 'umask 077; echo $$ > "$1"; shift; exec "$@"', 'sh', marker, binary, ...args], options)
+  cleanup.set(child, async () => {
+    await environmentOutput(environment.executable, ['exec', environment.container_id, 'sh', '-c',
+      'if [ -f "$1" ]; then read -r p < "$1"; case "$p" in ""|*[!0-9]*) exit 1;; esac; kill -TERM -- "-$p" 2>/dev/null; sleep 0.2; kill -KILL -- "-$p" 2>/dev/null; rm -f -- "$1"; fi', 'sh', marker])
+  })
+  return child as ChildProcessWithoutNullStreams
+}
+export async function cleanupEnvironmentProcess(child: ChildProcess): Promise<void> {
+  const stop = cleanup.get(child)
+  if (stop) { cleanup.delete(child); await stop() }
+}
+export function condaShellCommand(environment: Extract<ProjectEnvironment, { kind: 'conda' }>, command: string): string {
+  const quote = (value: string) => `'${value.replaceAll("'", process.platform === 'win32' ? "''" : "'\\''")}'`
+  const args = ['run', '--prefix', environment.prefix, '--no-capture-output',
+    ...process.platform === 'win32' ? ['powershell.exe', '-NoLogo', '-NoProfile', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')] : ['sh', '-c', command]]
+  return `${process.platform === 'win32' ? '& ' : ''}${[environment.executable, ...args].map(quote).join(' ')}${process.platform === 'win32' ? '; exit $LASTEXITCODE' : ''}`
+}

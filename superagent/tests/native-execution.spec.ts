@@ -1,0 +1,571 @@
+import { afterEach, expect, it, vi } from 'vitest'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { Store } from '../src/app/store.ts'
+import { Effects } from '../src/app/effects.ts'
+import { HealthBoard } from '../src/infra/health.ts'
+import { Engine } from '../src/core/engine.ts'
+import { NativeDispatcher } from '../src/executor/dispatcher.ts'
+import { CodexReasoner, type Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
+import { NativeCli } from '../src/executor/adapters/cli-native.ts'
+import { ClusterSettings } from '../src/cluster/configuration.ts'
+import { ROLES, type AgentRole, type TaskGroupDetail } from '../src/cluster/model.ts'
+import { Orchestrator } from '../src/cluster/orchestrator.ts'
+
+const clean: (() => void | Promise<void>)[] = []
+afterEach(async () => { for (const close of clean.splice(0).reverse()) await close() })
+const identity = () => ({ actor: 'owner', idempotency_key: crypto.randomUUID() })
+const success = () => ({ thread_id: 'permission-thread', turn_id: 'permission-turn', output: { state: 'ready', summary: '权限测试已结束' } })
+it.each(ROLES)('preserves visual blocks and resource snapshots from the %s agent through dispatch, report and collaboration history', async role => {
+  const adapter: Reasoner = { run: async (_role, _input, schema, _signal, config, session) => {
+    expect(JSON.stringify(schema)).toContain('chart_type'); expect(config?.context_protocol).toContain('blocks')
+    writeFileSync(join(session!.directory, 'result.txt'), 'verified artifact')
+    return { ...success(), output: { state: 'ready', summary: '实际成果已检查', blocks: [
+      { type: 'file', source: 'result.txt', name: '结果.txt' },
+      { type: 'chart', title: '数据', chart_type: 'bar', labels: ['实测', '缺失'], series: [{ name: '值', values: [0, null] }] },
+    ] } }
+  } }
+  const h = host(adapter), detail = h.approve(h.create([role])); h.effects.start(); await h.effects.idle()
+  const final = h.engine.taskGroup(detail.task.id, 'owner'), report = h.store.tickets.get(final.work_items[0]!.id)!.assignments.at(-1)!.report!
+  expect(report.blocks?.[0]).toMatchObject({ type: 'file', source: 'result.txt', artifact_id: expect.any(String) })
+  expect(report.blocks?.[1]).toMatchObject({ series: [{ values: [0, null] }] })
+  const event = h.store.cluster.events.list(0, detail.task.id, 1000).find(event => event.type === 'collaboration.reply')!
+  expect(event.data.blocks).toEqual(report.blocks); expect(final.work_items[0]!.blocks).toEqual(report.blocks)
+  expect(h.store.memory.entries.list(detail.task.id).find(entry => entry.kind === 'worker.report')?.content).toContain('artifact_id')
+})
+function host(adapter: Reasoner, reviewer?: Reasoner) {
+  const base = resolve('.cache/native-workspaces'); mkdirSync(base, { recursive: true })
+  const directory = mkdtempSync(join(base, 'cluster-native-')), store = new Store(join(directory, 'state.sqlite'))
+  const effects = new Effects(store, new HealthBoard()), dispatcher = new NativeDispatcher(store, effects, { codex_app_server: adapter, claude_cli: adapter, antigravity_cli: adapter }, undefined, reviewer)
+  const deny = () => { throw new Error('not an authorized source') }
+  const engine = new Engine({ repo: store, policy: () => ({ version: 'native', paused: true, evalTimeoutMs: 1000, gate: () => ({ admissible: false, reason: 'local' }), revalidate: () => true, admitsInferred: () => false }),
+    scope: { scope: () => ({ listened: false, reason: 'local' }) }, assessor: { request: deny }, executor: dispatcher.port, clusterExecution: dispatcher.policy,
+    outbox: { send: deny, status: () => undefined, withdraw: () => {} } })
+  dispatcher.attach(engine)
+  const settings = new ClusterSettings(store)
+  settings.saveRuntime('codex_app_server', { expected_version: 0, path: process.execPath, model: 'snapshot-model', api_key_env: '' }, identity())
+  clean.push(async () => { dispatcher.close(); await effects.drain(); store.close(); rmSync(directory, { recursive: true, force: true }) })
+  const create = (roles: readonly AgentRole[] = ROLES, tools = 'native', agent_id?: string, permission_mode?: 'ask' | 'auto' | 'full') => {
+    let detail = engine.createTaskGroup({ title: '原生工具', goal: '使用原生工具制作并检查文件', ...permission_mode ? { permission_mode } : {} }, identity())
+    detail = engine.saveTaskPlan(detail.task.id, { expected_version: detail.task.version, steps: roles.map((role, index) => ({ id: `s${index}`, role, ...agent_id ? { agent_id } : {}, title: role, acceptance: '真实文件与结果', depends_on: index ? [`s${index - 1}`] : [] })) }, identity())
+    detail = engine.approveTaskStage(detail.task.id, { expected_version: detail.task.version, stage: 'plan', target_hash: detail.plan!.hash, decision: 'approve' }, identity())
+    detail = engine.saveTaskEnvelope(detail.task.id, { expected_version: detail.task.version, runtime: 'agent_profiles', working_directory: directory,
+      tools: [tools], external_data: '仅合成测试资料', max_workers: 1, network_access: false }, identity())
+    return detail
+  }
+  const approve = (detail: TaskGroupDetail) => engine.approveTaskStage(detail.task.id, { expected_version: detail.task.version, stage: 'execution', target_hash: detail.envelope!.hash, decision: 'approve' }, identity())
+  return { directory, store, effects, dispatcher, engine, settings, create, approve }
+}
+function agyPreflightHost(master: Reasoner) {
+  const worker = { run: vi.fn(async () => success()) }, h = host(worker)
+  h.settings.saveRuntime('antigravity_cli', { expected_version: 0, path: process.execPath, model: 'controlled-agy', api_key_env: '' }, identity())
+  const { id, version, ...agent } = h.settings.agents().find(agent => agent.id === 'analyst')!
+  h.settings.saveAgent(id, { ...agent, runtime: 'antigravity_cli', expected_version: version }, identity())
+  const orchestrator = new Orchestrator(h.store, h.engine, master, master, h.effects); clean.push(() => orchestrator.close())
+  return { ...h, worker, orchestrator }
+}
+it.each(['approve', 'reject'] as const)('routes AGY ACP permission %s through the existing workflow request and report', async decision => {
+  const adapter = new NativeCli('antigravity_cli', { binary: process.execPath,
+    prefix: [resolve('tests/fixtures/native-cli-server.mjs'), 'agy', 'approval'], timeout_ms: 5000 })
+  const h = host(adapter)
+  h.settings.saveRuntime('antigravity_cli', { expected_version: 0, path: process.execPath, model: 'controlled-agy', api_key_env: '' }, identity())
+  const { id, version, ...agent } = h.settings.agents().find(agent => agent.id === 'analyst')!
+  h.settings.saveAgent(id, { ...agent, runtime: 'antigravity_cli', expected_version: version }, identity())
+  let detail = h.create(['analyst'], 'native', undefined, 'ask')
+  detail = h.engine.saveTaskEnvelope(detail.task.id, { expected_version: detail.task.version, runtime: 'agent_profiles', working_directory: h.directory,
+    tools: ['native'], external_data: '仅合成协议测试资料', max_workers: 1, network_access: true }, identity())
+  detail = h.approve(detail); h.effects.start()
+  await vi.waitFor(() => expect(h.engine.taskGroup(detail.task.id, 'owner').native_requests).toHaveLength(1))
+  const waiting = h.engine.taskGroup(detail.task.id, 'owner'), request = waiting.native_requests![0]!
+  expect(request.params.arguments).toMatchObject({ CommandLine: 'Write-Output fixture' })
+  h.dispatcher.respond(detail.task.id, request.id, { expected_version: waiting.task.version, decision }, identity())
+  await h.effects.idle()
+  const completed = h.engine.taskGroup(detail.task.id, 'owner')
+  expect(completed.task.stage).toBe(decision === 'approve' ? 'verifying' : 'waiting_input')
+  expect(completed.grant!.scope.permission_mode).toBe('ask')
+  expect(completed.work_items[0]!.outcome).toBe(decision === 'approve' ? 'completed' : undefined)
+  expect(h.store.tickets.get(completed.work_items[0]!.id)!.assignments.at(-1)!.report!.state).toBe(decision === 'approve' ? 'ready' : 'blocked')
+  expect(completed.work_items[0]!.report).not.toContain('结构化输出')
+})
+it('sends AGY preflight failures to the master without launching a worker and deduplicates recovery', async () => {
+  const master = { run: vi.fn<Reasoner['run']>(async (_role, input, _schema, _signal, _config, session) => {
+    const context = JSON.parse(input)
+    expect(session).toBeUndefined()
+    expect(context).toMatchObject({ purpose: 'execution_preflight_failure', reason: expect.stringContaining('AGY 当前尚未支持'),
+      work_items: [{ attempts: 0 }], execution_scope: { network_access: false } })
+    expect(context.execution_scope.bindings[0]).toMatchObject({ agent_id: 'analyst', runtime: 'antigravity_cli' })
+    expect(context.execution_scope.bindings[0].configuration).toBeUndefined()
+    return { thread_id: 'master-preflight', turn_id: 'reply', output: { reply: '文档工作尚未启动：当前 AGY 不能执行本机禁网任务，可调整运行时后重新确认范围。' } }
+  }) }
+  const h = agyPreflightHost(master), detail = h.approve(h.create(['analyst']))
+  expect(detail.work_items[0]?.attempts).toBe(0)
+  expect(detail.events.at(-1)).toMatchObject({ type: 'execution.blocked', data: { reason: expect.stringContaining('AGY 当前尚未支持'), code: 'network_policy_unsupported' } })
+  h.effects.start(); await h.effects.idle()
+  const final = h.engine.taskGroup(detail.task.id, 'owner')
+  expect(final.task.stage).toBe('waiting_input'); expect(final.grant).toEqual(detail.grant)
+  expect(final.task.reply).toContain('尚未启动'); expect(final.task.blocker).toBe(detail.task.blocker)
+  expect(h.store.memory.entries.list(detail.task.id).filter(entry => entry.kind === 'agent.reply')).toHaveLength(1)
+  expect(h.worker.run).not.toHaveBeenCalled()
+  h.orchestrator.recover(); await h.effects.idle()
+  expect(master.run).toHaveBeenCalledTimes(1)
+})
+it('keeps the original refusal and a chat fallback when the master explanation fails, without retrying on recovery', async () => {
+  const master = { run: vi.fn<Reasoner['run']>(async () => { throw new Error('private runtime failure') }) }
+  const h = agyPreflightHost(master), detail = h.approve(h.create(['analyst']))
+  h.effects.start(); await h.effects.idle()
+  const final = h.engine.taskGroup(detail.task.id, 'owner')
+  expect(final.task.blocker).toBe(detail.task.blocker)
+  expect(final.events.at(-1)).toMatchObject({ type: 'orchestrator.notice_failed', data: { reason: expect.stringContaining('原始原因已保留') } })
+  expect(JSON.stringify(final.events)).not.toContain('private runtime failure')
+  h.orchestrator.recover(); await h.effects.idle()
+  expect(master.run).toHaveBeenCalledTimes(1); expect(h.worker.run).not.toHaveBeenCalled()
+})
+it.each(['cancel', 'replan'] as const)('discards late preflight explanations after %s', async change => {
+  let release!: () => void
+  const master: Reasoner = { run: async () => {
+    await new Promise<void>(resolve => { release = resolve })
+    return { thread_id: 'master-preflight', turn_id: 'late', output: { reply: '迟到的旧错误说明' } }
+  } }
+  const h = agyPreflightHost(master), detail = h.approve(h.create(['analyst']))
+  h.effects.start(); await vi.waitFor(() => expect(release).toBeDefined())
+  if (change === 'cancel') h.engine.stopTaskGroup(detail.task.id, { expected_version: detail.task.version }, identity())
+  else h.engine.saveTaskPlan(detail.task.id, { expected_version: detail.task.version,
+    steps: [{ id: 'replacement', role: 'analyst', title: '新计划', acceptance: '新范围另行审阅', depends_on: [] }] }, identity())
+  release(); await h.effects.idle('communication')
+  expect(h.store.memory.entries.list(detail.task.id).some(entry => entry.content.includes('迟到的旧错误说明'))).toBe(false)
+  expect(h.store.cluster.grants.get(detail.grant!.id)?.revoked_at).toBeTruthy()
+  expect(h.worker.run).not.toHaveBeenCalled()
+})
+it('returns the approved member identity for work records even after a profile is renamed', () => {
+  const h = host({ run: async () => success() })
+  const detail = h.approve(h.create(['analyst']))
+  const { id, version, ...fields } = h.settings.agents().find(agent => agent.id === 'analyst')!
+  h.settings.saveAgent(id, { ...fields, name: '后来改名', expected_version: version }, identity())
+  expect(h.engine.taskGroup(detail.task.id, 'owner').work_items[0]).toMatchObject({ agent_id: id, agent_name: fields.name })
+})
+
+it.each(['ask', 'auto', 'full'] as const)('freezes %s permissions in the grant and passes them to every agent', async mode => {
+  const seen: string[] = []
+  const h = host({ run: async (_role, input, _schema, _signal, _configuration, session) => {
+    expect(session?.permission_mode).toBe(mode)
+    expect(JSON.parse(input).approved_scope.permission_mode).toBe(mode)
+    expect(session?.network_access).toBe(mode === 'full')
+    seen.push(_role); return success()
+  } })
+  const detail = h.approve(h.create(['analyst', 'verifier'], 'native-read-only', undefined, mode))
+  h.settings.saveHarness({ expected_version: 0, proxy: { mode: 'direct', url: '', no_proxy: '' }, lan_port: 4179, permission_mode: mode === 'full' ? 'ask' : 'full' }, identity())
+  h.effects.start(); await h.effects.idle()
+  expect(seen).toEqual(['analyst', 'verifier'])
+  expect(h.engine.taskGroup(detail.task.id, 'owner').grant?.scope.permission_mode).toBe(mode)
+  expect(h.engine.taskGroup(detail.task.id, 'owner').envelope?.tools).toEqual([mode === 'full' ? 'native' : 'native-read-only'])
+})
+
+it('asks the owner about an external permission request and grants only that pending operation', async () => {
+  let answer: unknown
+  const h = host({ run: async (_role, _input, _schema, _signal, _configuration, session) => {
+    answer = await session!.request('item/commandExecution/requestApproval', { command: 'controlled-operation', cwd: resolve('.'), additionalPermissions: { network: true } })
+    return success()
+  } })
+  const detail = h.approve(h.create(['analyst'], 'native', undefined, 'ask')); h.effects.start()
+  await vi.waitFor(() => expect(h.engine.taskGroup(detail.task.id, 'owner').native_requests).toHaveLength(1))
+  const pending = h.engine.taskGroup(detail.task.id, 'owner')
+  h.dispatcher.respond(detail.task.id, pending.native_requests![0]!.id, { expected_version: pending.task.version, decision: 'approve' }, identity())
+  await h.effects.idle()
+  expect(answer).toEqual({ decision: 'accept' })
+  expect(h.engine.taskGroup(detail.task.id, 'owner').grant?.scope.network_access).toBe(false)
+})
+
+it('automatically approves a low-risk shared tool request after a tool-free review', async () => {
+  const review = vi.fn<Reasoner['run']>(async (_role, input, _schema, _signal, _config, session) => {
+    expect(session).toBeUndefined(); expect(JSON.parse(input).purpose).toBe('permission_review')
+    return { thread_id: 'review', turn_id: 'review-turn', output: { risk: 'low', decision: 'approve', reason: '范围明确且可恢复。' } }
+  })
+  let answer: unknown
+  const h = host({ run: async (_role, _input, _schema, _signal, _config, session) => {
+    answer = await session!.request('item/commandExecution/requestApproval', { tool: 'pwsh', arguments: { command: 'Write-Output checked' }, cwd: session!.directory, harnessTool: true })
+    return success()
+  } }, { run: review })
+  const detail = h.approve(h.create(['analyst'], 'native', undefined, 'auto')); h.effects.start(); await h.effects.idle()
+  expect(answer).toEqual({ decision: 'accept' }); expect(review).toHaveBeenCalledTimes(1)
+  expect(h.engine.taskGroup(detail.task.id, 'owner').native_requests).toEqual([])
+  expect(h.store.cluster.events.list(0, detail.task.id).some(event => event.type === 'permission.reviewed' && event.data.risk === 'low')).toBe(true)
+})
+
+it.each(['high', 'failed'] as const)('keeps a %s automatic review as a manual request', async kind => {
+  const reviewer: Reasoner = { run: async () => {
+    if (kind === 'failed') throw new Error('review unavailable')
+    return { thread_id: 'review', turn_id: 'review-turn', output: { risk: 'high', decision: 'approve', reason: '有不可恢复的影响。' } }
+  } }
+  let answer: unknown
+  const h = host({ run: async (_role, _input, _schema, _signal, _config, session) => {
+    answer = await session!.request('item/commandExecution/requestApproval', { tool: 'pwsh', arguments: { command: 'controlled high risk' }, harnessTool: true })
+    return success()
+  } }, reviewer)
+  const detail = h.approve(h.create(['analyst'], 'native', undefined, 'auto')); h.effects.start()
+  await vi.waitFor(() => expect(h.engine.taskGroup(detail.task.id, 'owner').native_requests).toHaveLength(1))
+  expect(answer).toBeUndefined()
+  const pending = h.engine.taskGroup(detail.task.id, 'owner')
+  expect(pending.native_requests![0]!.params.review).toBeTruthy()
+  h.dispatcher.respond(detail.task.id, pending.native_requests![0]!.id, { expected_version: pending.task.version, decision: 'reject' }, identity())
+  await h.effects.idle(); expect(answer).toEqual({ decision: 'decline' })
+})
+
+it('does not accept a late automatic review after cancellation revoked the workflow grant', async () => {
+  let finish!: () => void
+  const review = vi.fn<Reasoner['run']>(async () => {
+    await new Promise<void>(resolve => { finish = resolve })
+    return { thread_id: 'review', turn_id: 'review-turn', output: { risk: 'low', decision: 'approve', reason: '可恢复' } }
+  })
+  let accepted = false
+  const h = host({ run: async (_role, _input, _schema, _signal, _config, session) => {
+    await session!.request('item/commandExecution/requestApproval', { tool: 'pwsh', arguments: { command: 'controlled' }, harnessTool: true })
+    accepted = true; return success()
+  } }, { run: review })
+  const detail = h.approve(h.create(['analyst'], 'native', undefined, 'auto')); h.effects.start()
+  await vi.waitFor(() => expect(review).toHaveBeenCalledTimes(1))
+  const current = h.engine.taskGroup(detail.task.id, 'owner')
+  h.engine.stopTaskGroup(detail.task.id, { expected_version: current.task.version }, identity())
+  finish(); await h.effects.idle()
+  expect(accepted).toBe(false)
+  expect(h.engine.taskGroup(detail.task.id, 'owner').task.stage).toBe('cancelled')
+})
+
+it('uses full access without another tool review while retaining the workflow record', async () => {
+  const review = vi.fn<Reasoner['run']>(), answers: unknown[] = []
+  const h = host({ run: async (_role, _input, _schema, _signal, _config, session) => {
+    answers.push(await session!.request('item/fileChange/requestApproval', { grantRoot: resolve('.'), additionalPermissions: { files: true } }))
+    answers.push(await session!.request('item/permissions/requestApproval', { permissions: { network: { enabled: true } } }))
+    return success()
+  } }, { run: review })
+  const detail = h.approve(h.create(['analyst'], 'native', undefined, 'full')); h.effects.start(); await h.effects.idle()
+  expect(answers).toEqual([{ decision: 'accept' }, { permissions: { network: { enabled: true } }, scope: 'turn' }])
+  expect(review).not.toHaveBeenCalled()
+  expect(h.engine.taskGroup(detail.task.id, 'owner').native_requests).toEqual([])
+})
+it('dispatches an approved offline Claude work item without expanding its network grant', async () => {
+  const run = vi.fn<Reasoner['run']>(async (_role, _input, _schema, _signal, configuration, session) => {
+    expect(configuration!.agent.runtime).toBe('claude_cli'); expect(session!.network_access).toBe(false)
+    return { thread_id: 'offline-claude', turn_id: 'turn', output: { state: 'ready', summary: '本地文件验证完成' } }
+  })
+  const h = host({ run }), agent = h.settings.agents().find(agent => agent.role === 'verifier')!
+  const { id, version, ...fields } = agent
+  h.settings.saveAgent(id, { ...fields, runtime: 'claude_cli', expected_version: version }, identity())
+  h.settings.saveRuntime('claude_cli', { expected_version: 0, path: process.execPath, model: 'haiku', api_key_env: '' }, identity())
+  const detail = h.approve(h.create(['verifier'])); h.effects.start(); await h.effects.idle()
+  expect(run).toHaveBeenCalledTimes(1)
+  expect(h.engine.taskGroup(detail.task.id, 'owner').task.stage).toBe('verifying')
+  expect(h.engine.taskGroup(detail.task.id, 'owner').envelope!.network_access).toBe(false)
+})
+it('executes the explicitly selected custom-role Agent and retains its approved instructions after profile deletion', async () => {
+  const run = vi.fn<Reasoner['run']>(async (role, _input, _schema, _signal, config) => {
+    expect(role).toBe('材料文献核查'); expect(config!.agent.name).toBe('第二位核查员'); expect(config!.agent.agent_md).toContain('材料文献核查'); expect(config!.agent.reasoning_effort).toBe('high')
+    return { thread_id: 'chosen-agent', turn_id: 'turn', output: { state: 'ready', summary: '核查完成' } }
+  })
+  const h = host({ run }), base = h.settings.agents().find(agent => agent.role === 'researcher')!
+  const { id: _id, version: _version, ...fields } = base
+  h.settings.saveAgent(undefined, { ...fields, name: '第一位核查员', role: '材料文献核查', agent_md: '' }, identity())
+  const chosen = h.settings.saveAgent(undefined, { ...fields, name: '第二位核查员', role: '材料文献核查', reasoning_effort: 'high', agent_md: '' }, identity())
+  expect(() => h.create(['材料文献核查'])).toThrow('多个同角色')
+  const detail = h.create(['材料文献核查'], 'native', chosen.id)
+  expect(detail.envelope!.bindings![0]!.configuration.agent.id).toBe(chosen.id)
+  h.settings.deleteAgent(chosen.id, { expected_version: chosen.version }, identity())
+  h.approve(detail); h.effects.start(); await h.effects.idle()
+  expect(run).toHaveBeenCalledTimes(1); expect(h.engine.taskGroup(detail.task.id, 'owner').task.stage).toBe('verifying')
+  const exchanges = h.store.cluster.events.list(0, detail.task.id).filter(event => event.type.startsWith('collaboration.'))
+  expect(exchanges.map(event => event.type)).toEqual(['collaboration.command', 'collaboration.reply'])
+  expect(exchanges.every(event => event.data.agent_name === '第二位核查员' && event.data.agent_id === chosen.id)).toBe(true)
+})
+it('publishes a command before execution, then the worker question and reply with their original assignment', async () => {
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const h = host({ run: async (_role, input, _schema, _signal, _config, session) => {
+    const context = JSON.parse(input), events = h.store.cluster.events.list(0, detail.task.id)
+    expect(events.find(event => event.type === 'collaboration.command')?.data.text).toContain(context.work_item.acceptance)
+    await gate
+    const answer = session!.request('item/tool/requestUserInput', { questions: [{ id: 'scope', question: '请总控确认制作范围' }] })
+    // The question is visible in the group chat while the master still prepares the user-facing form.
+    expect(h.store.cluster.events.list(0, detail.task.id).filter(event => event.type === 'collaboration.question')).toHaveLength(1)
+    const pending = h.engine.taskGroup(detail.task.id, 'owner').native_requests![0]!
+    h.dispatcher.respond(detail.task.id, pending.id, { expected_version: h.engine.taskGroup(detail.task.id, 'owner').task.version, decision: 'reject' }, identity())
+    await answer
+    return { thread_id: 'worker-thread', turn_id: 'worker-turn', output: { state: 'ready', summary: '已完成核对，Strength=0，null 保持未测试。Bearer private-test-token' } }
+  } })
+  const detail = h.create(['analyst'])
+  expect(h.store.cluster.events.list(0, detail.task.id).some(event => event.type.startsWith('collaboration.'))).toBe(false)
+  h.approve(detail); h.effects.start()
+  await vi.waitFor(() => expect(h.store.cluster.events.list(0, detail.task.id).some(event => event.type === 'collaboration.command')).toBe(true))
+  expect(h.store.cluster.events.list(0, detail.task.id).some(event => event.type === 'collaboration.reply')).toBe(false)
+  release(); await h.effects.idle('launch')
+  const exchanges = h.store.cluster.events.list(0, detail.task.id).filter(event => event.type.startsWith('collaboration.'))
+  expect(exchanges.map(event => event.type)).toEqual(['collaboration.command', 'collaboration.question', 'collaboration.reply'])
+  expect(new Set(exchanges.map(event => event.data.assignment_id)).size).toBe(1)
+  expect(new Set(exchanges.map(event => event.data.ticket_id))).toEqual(new Set(h.engine.taskGroup(detail.task.id, 'owner').task.ticket_ids))
+  expect(exchanges[1]!.data.text).toBe('请总控确认制作范围')
+  expect(exchanges[2]!.data).toMatchObject({ state: 'ready', thread_id: 'worker-thread', turn_id: 'worker-turn' })
+  expect(exchanges[2]!.data.text).toContain('Strength=0，null 保持未测试。Bearer [redacted]')
+  expect(JSON.stringify(exchanges)).not.toContain('private-test-token')
+})
+it('gives all seven roles native tools, uses immutable profiles, runs the DAG and preserves real results', async () => {
+  const calls: string[] = []
+  const h = host({ run: async (role, input, schema, signal, config, session) => {
+    expect(config!.runtime.model).toBe('snapshot-model')
+    expect(session).toBeDefined(); expect(JSON.parse(input).dependencies).toHaveLength(calls.length ? 1 : 0)
+    expect(session!.read_only).toBe(false)
+    writeFileSync(join(session!.directory, `${role}.txt`), role)
+    calls.push(role); session!.event('session.started', { thread_id: `thread-${role}` })
+    session!.event('item/completed', { item: { type: 'commandExecution', exitCode: 0, aggregatedOutput: 'Bearer secret-test-value' } })
+    return { thread_id: `thread-${role}`, turn_id: 'turn', output: { state: 'ready', summary: `${role} 实际完成` } }
+  } })
+  const detail = h.create(); expect(calls).toEqual([])
+  h.settings.saveRuntime('codex_app_server', { expected_version: 1, path: process.execPath, model: 'changed-after-review', api_key_env: '' }, identity())
+  const approval = h.approve(detail); expect(approval.task.stage).toBe('running'); expect(calls).toEqual([])
+  h.effects.start(); await h.effects.idle('launch')
+  expect(calls).toEqual([...ROLES])
+  const final = h.engine.taskGroup(detail.task.id, 'owner')
+  expect(final.task.stage).toBe('verifying')
+  expect(final.work_items.every(item => item.attempts === 1 && item.outcome === 'completed')).toBe(true)
+  expect(readFileSync(join(h.directory, 'analyst.txt'), 'utf8')).toBe('analyst')
+  expect(readFileSync(join(h.directory, 'reporter.txt'), 'utf8')).toBe('reporter')
+  expect(JSON.stringify(final.events)).not.toContain('secret-test-value')
+  const exchanges = h.store.cluster.events.list(0, detail.task.id).filter(event => event.type.startsWith('collaboration.'))
+  expect(exchanges.filter(event => event.type === 'collaboration.command')).toHaveLength(ROLES.length)
+  expect(exchanges.filter(event => event.type === 'collaboration.reply')).toHaveLength(ROLES.length)
+})
+
+it('records one receipt on actual startup without putting display replies into model input, and records runtime failures', async () => {
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const h = host({ run: async (_role, input, _schema, _signal, _config, session) => {
+    expect(input).not.toContain('自定义答复'); expect(JSON.parse(input).work_item.acceptance).toBe('真实文件与结果')
+    session!.event('session.started', { thread_id: 'started-thread' })
+    session!.event('session.started', { thread_id: 'started-thread' })
+    await gate
+    throw new Error('原生受控故障')
+  } })
+  const { id, version, ...fields } = h.settings.agents().find(agent => agent.id === 'analyst')!
+  h.settings.saveAgent(id, { ...fields, expected_version: version, chat_replies: { success: '自定义答复1', failure: '自定义答复2' } }, identity())
+  const detail = h.approve(h.create(['analyst'])); h.effects.start()
+  const exchanges = () => h.store.cluster.events.list(0, detail.task.id).filter(event => event.type.startsWith('collaboration.'))
+  await vi.waitFor(() => expect(exchanges().map(event => event.type)).toEqual(['collaboration.command', 'collaboration.started']))
+  expect(JSON.parse(String(exchanges()[1]!.data.text))).toEqual({ type: 'session.started', thread_id: 'started-thread' })
+  release(); await h.effects.idle()
+  expect(exchanges().map(event => event.type)).toEqual(['collaboration.command', 'collaboration.started', 'collaboration.reply'])
+  expect(exchanges()[2]!.data).toMatchObject({ state: 'blocked', host_receipt: true, chat_replies: { success: '自定义答复1', failure: '自定义答复2' } })
+  expect(exchanges()[2]!.data.text).toContain('原生受控故障')
+  h.dispatcher.recover()
+  expect(exchanges()).toHaveLength(3)
+})
+it('does not start after a rolled-back execution approval', async () => {
+  const run = vi.fn(); const h = host({ run }); const detail = h.create(['executor'])
+  expect(() => h.store.atomic(() => { h.approve(detail); throw new Error('rollback') })).toThrow('rollback')
+  h.effects.start(); await h.effects.idle()
+  expect(run).not.toHaveBeenCalled(); expect(h.effects.pending('launch')).toBe(false)
+  expect(h.store.cluster.events.list(0, detail.task.id).some(event => event.type.startsWith('collaboration.'))).toBe(false)
+  expect(h.engine.taskGroup(detail.task.id, 'owner').task.stage).toBe('awaiting_execution_approval')
+})
+it('honors an explicit read-only scope for the report-materials role', async () => {
+  const h = host({ run: async (_role, _input, _schema, _signal, _config, session) => {
+    expect(session!.read_only).toBe(true)
+    return { thread_id: 'read-only', turn_id: 'turn', output: { state: 'blocked', summary: '制作演讲稿需要可写范围' } }
+  } })
+  const detail = h.approve(h.create(['reporter'], 'native-read-only')); h.effects.start(); await h.effects.idle()
+  expect(h.engine.taskGroup(detail.task.id, 'owner').task.stage).toBe('waiting_input')
+})
+it('has the master relay a worker question and explain results, with owner replies bound to the original request', async () => {
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const h = host({ run: async (_role, _input, _schema, _signal, _config, session) => {
+    const answer = await session!.request('item/tool/requestUserInput', { questions: [{ id: 'audience', question: '内部原始问题', options: [{ label: '项目组' }] }] })
+    expect(answer).toEqual({ answers: { audience: { answers: ['项目组'] } } })
+    writeFileSync(join(session!.directory, 'speech.md'), '面向项目组的演讲稿')
+    return { thread_id: 'report-materials', turn_id: 'turn', output: { state: 'ready', summary: '内部结果 speech.md' } }
+  } })
+  const master = { run: vi.fn(async (role, input, _schema, _signal, _config, session) => {
+    expect(role).toBe('orchestrator'); expect(session).toBeUndefined()
+    const context = JSON.parse(input)
+    expect(context.purpose).toBe('master_communication')
+    if (context.questions.length) {
+      await gate
+      return { thread_id: 'master-question', turn_id: 'q', output: { reply: '我需要确认汇报听众。', questions: [{ id: 'audience', question: '这次演讲面向哪些人？' }] } }
+    }
+    return { thread_id: 'master-result', turn_id: 'r', output: { reply: '演讲稿已生成于 speech.md，等待成果验收。', questions: [] } }
+  }) } satisfies Reasoner
+  const orchestrator = new Orchestrator(h.store, h.engine, master, master, h.effects); clean.push(() => orchestrator.close())
+  const detail = h.approve(h.create(['reporter'])); h.effects.start()
+  await vi.waitFor(() => expect(master.run).toHaveBeenCalledTimes(1))
+  const initial = h.engine.taskGroup(detail.task.id, 'owner'), pending = initial.native_requests![0]!
+  expect(() => h.dispatcher.respond(detail.task.id, pending.id, { expected_version: initial.task.version, decision: 'approve', answers: { audience: ['冒充用户'] } }, identity())).toThrow('总控整理')
+  release()
+  await vi.waitFor(() => expect(h.engine.taskGroup(detail.task.id, 'owner').native_requests![0]!.communication?.state).toBe('ready'))
+  const current = h.engine.taskGroup(detail.task.id, 'owner')
+  expect(current.native_requests![0]!.communication!.questions).toEqual([{ id: 'audience', question: '这次演讲面向哪些人？' }])
+  expect(() => h.dispatcher.respond(detail.task.id, pending.id, { expected_version: current.task.version, decision: 'approve', answers: {} }, identity())).toThrow('完整回答')
+  const response = { expected_version: current.task.version, decision: 'approve', answers: { audience: ['项目组'] } }, command = identity()
+  expect(() => h.dispatcher.respond(detail.task.id, pending.id, response, { ...command, actor: 'intruder' })).toThrow('所有者')
+  h.dispatcher.respond(detail.task.id, pending.id, response, command)
+  expect(h.dispatcher.respond(detail.task.id, pending.id, response, command)).toEqual({ answered: pending.id })
+  await h.effects.idle()
+  const final = h.engine.taskGroup(detail.task.id, 'owner')
+  expect(final.task).toMatchObject({ stage: 'verifying', reply: '演讲稿已生成于 speech.md，等待成果验收。' })
+  expect(readFileSync(join(h.directory, 'speech.md'), 'utf8')).toContain('项目组')
+  expect(h.store.memory.entries.list(detail.task.id, '').filter(entry => entry.kind === 'agent.reply').every(entry => entry.role === 'orchestrator')).toBe(true)
+  const ticketId = final.task.ticket_ids[0]!, assignmentId = h.store.tickets.get(ticketId)!.assignments.at(-1)!.id
+  h.effects.enqueue('communication', assignmentId, { ticketId, assignmentId }); await h.effects.idle()
+  expect(master.run).toHaveBeenCalledTimes(2)
+})
+it('keeps a worker question internal when the master changes its request identity', async () => {
+  const h = host({ run: async (_role, _input, _schema, _signal, _config, session) => {
+    await session!.request('item/tool/requestUserInput', { questions: [{ id: 'audience', question: '内部问题' }] })
+    return { thread_id: 'worker', turn_id: 'turn', output: { state: 'ready', summary: 'result' } }
+  } })
+  const master: Reasoner = { run: async () => ({ thread_id: 'master', turn_id: 'turn',
+    output: { reply: '无效转达', questions: [{ id: 'foreign', question: '错误问题' }] } }) }
+  const orchestrator = new Orchestrator(h.store, h.engine, master, master, h.effects); clean.push(() => orchestrator.close())
+  const detail = h.approve(h.create(['reporter'])); h.effects.start()
+  await vi.waitFor(() => expect(h.engine.taskGroup(detail.task.id, 'owner').native_requests![0]?.communication?.state).toBe('failed'))
+  const current = h.engine.taskGroup(detail.task.id, 'owner'), request = current.native_requests![0]!
+  expect(request.communication?.questions).toBeUndefined()
+  expect(() => h.dispatcher.respond(detail.task.id, request.id, { expected_version: current.task.version, decision: 'approve', answers: { audience: ['项目组'] } }, identity())).toThrow('总控整理')
+})
+it('discards a late master reply when the task is cancelled', async () => {
+  let release!: () => void
+  const h = host({ run: async () => ({ thread_id: 'worker', turn_id: 'turn', output: { state: 'ready', summary: '内部结果' } }) })
+  const master: Reasoner = { run: async () => { await new Promise<void>(resolve => { release = resolve });
+    return { thread_id: 'master', turn_id: 'turn', output: { reply: '迟到的总控说明', questions: [] } } } }
+  const orchestrator = new Orchestrator(h.store, h.engine, master, master, h.effects); clean.push(() => orchestrator.close())
+  const detail = h.approve(h.create(['reporter'])); h.effects.start()
+  await vi.waitFor(() => expect(release).toBeDefined())
+  const current = h.engine.taskGroup(detail.task.id, 'owner')
+  orchestrator.cancel(detail.task.id)
+  h.engine.stopTaskGroup(detail.task.id, { expected_version: current.task.version }, identity())
+  release(); await h.effects.idle()
+  expect(h.engine.taskGroup(detail.task.id, 'owner').task.reply).toBeUndefined()
+  expect(h.store.memory.entries.list(detail.task.id, '').some(entry => entry.content.includes('迟到的总控说明'))).toBe(false)
+})
+it('keeps a native approval pending, rejects other owners and makes the answered command idempotent', async () => {
+  const h = host({ run: async (role, input, schema, signal, config, session) => {
+    const reply = await session!.request('item/commandExecution/requestApproval', { threadId: 'native', command: 'echo test' })
+    expect(reply).toEqual({ decision: 'accept' })
+    return { thread_id: 'native', turn_id: 'turn', output: { state: 'ready', summary: 'verified' } }
+  } })
+  const detail = h.approve(h.create(['executor'])); h.effects.start()
+  await vi.waitFor(() => expect(h.engine.taskGroup(detail.task.id, 'owner').native_requests).toHaveLength(1))
+  const current = h.engine.taskGroup(detail.task.id, 'owner'), request = current.native_requests![0]!
+  const response = { expected_version: current.task.version, decision: 'approve' as const }, command = identity()
+  expect(() => h.dispatcher.respond(detail.task.id, request.id, response, { ...command, actor: 'intruder' })).toThrow('所有者')
+  h.dispatcher.respond(detail.task.id, request.id, response, command)
+  expect(h.dispatcher.respond(detail.task.id, request.id, response, command)).toEqual({ answered: request.id })
+  await h.effects.idle()
+  expect(() => h.dispatcher.respond(detail.task.id, request.id, { ...response, expected_version: h.engine.taskGroup(detail.task.id, 'owner').task.version }, identity())).toThrow('失效')
+})
+it('shows cancelling until the owned call has actually exited and ignores its late result', async () => {
+  let release!: () => void
+  const h = host({ run: async () => { await new Promise<void>(resolve => { release = resolve }); return { thread_id: 'late', turn_id: 'late', output: { state: 'ready', summary: 'late result' } } } })
+  const detail = h.approve(h.create(['executor'])); h.effects.start()
+  await vi.waitFor(() => expect(release).toBeDefined())
+  const current = h.engine.taskGroup(detail.task.id, 'owner')
+  expect(h.engine.stopTaskGroup(detail.task.id, { expected_version: current.task.version }, identity()).task.stage).toBe('cancelling')
+  release(); await h.effects.idle()
+  const final = h.engine.taskGroup(detail.task.id, 'owner')
+  expect(final.task.stage).toBe('cancelled'); expect(final.grant!.revoked_at).toBeTruthy()
+  expect(JSON.stringify(final)).not.toContain('late result')
+  expect(final.events.some(event => event.type === 'collaboration.reply')).toBe(false)
+})
+it('does not replay a durable starting call after restart recovery', async () => {
+  const run = vi.fn(); const h = host({ run }), detail = h.approve(h.create(['executor']))
+  const ticket = h.store.tickets.get(detail.task.ticket_ids[0]!)!
+  ticket.assignments[0]!.native = { runtime: 'codex_app_server', configuration_hash: 'test', state: 'starting', thread_id: 'existing' }
+  h.store.tickets.save(ticket); h.dispatcher.recover(); h.effects.start(); await h.effects.idle()
+  expect(run).not.toHaveBeenCalled()
+  expect(h.engine.taskGroup(detail.task.id, 'owner').task.blocker).toContain('没有自动重发')
+})
+it('freezes selected project Skill text into the execution package before later uninstall', async () => {
+  const run = vi.fn<Reasoner['run']>(async (role, _input, _schema, _signal, config) => {
+    expect(config!.agent.skills.map(item => item.name)).toEqual(['data-check'])
+    return { thread_id: role, turn_id: 'turn', output: { state: 'ready', summary: 'Verified selected Skill' } }
+  })
+  const h = host({ run })
+  const skill = h.settings.installSkill({ expected_version: 0, name: 'data-check', description: 'Keep measurements', content: 'Keep zero and null distinct.' }, identity())
+  const { id, version, ...agent } = h.settings.agents().find(agent => agent.id === 'executor')!
+  h.settings.saveAgent(id, { ...agent, expected_version: version, skill_ids: [skill.id] }, identity())
+  const detail = h.create(['executor'])
+  expect(detail.envelope!.bindings![0]!.configuration.agent.skills[0]?.content).toBe('Keep zero and null distinct.')
+  h.settings.uninstallSkill(skill.id, { expected_version: 1 }, identity())
+  h.approve(detail); h.effects.start(); await h.effects.idle()
+  expect(run).toHaveBeenCalledOnce()
+})
+
+it('resumes an existing native thread only after an explicit owner command, keeping the previous assignment', async () => {
+  let calls = 0
+  const h = host({ run: async (role, input, schema, signal, config, session) => {
+    calls++
+    if (calls === 1) {
+      session!.event('session.started', { thread_id: 'recover-thread' })
+      return { thread_id: 'recover-thread', turn_id: 'first', output: { state: 'blocked', summary: 'test interruption' } }
+    }
+    expect(session!.resumed_thread).toBe('recover-thread')
+    expect(input).toContain('核对已有文件')
+    return { thread_id: 'recover-thread', turn_id: 'second', output: { state: 'ready', summary: 'resumed and verified' } }
+  } })
+  const detail = h.approve(h.create(['executor'])); h.effects.start(); await h.effects.idle()
+  expect(calls).toBe(1)
+  const blocked = h.engine.taskGroup(detail.task.id, 'owner')
+  expect(blocked.task.stage).toBe('waiting_input')
+  h.engine.resumeTaskExecution(detail.task.id, { expected_version: blocked.task.version }, identity())
+  await h.effects.idle()
+  expect(calls).toBe(2)
+  const final = h.engine.taskGroup(detail.task.id, 'owner')
+  expect(final.work_items[0]!.attempts).toBe(2); expect(final.task.stage).toBe('verifying')
+})
+it('retains native file and command tools under an offline grant, records events and answers native approvals', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'native-codex-')); clean.push(() => rmSync(directory, { recursive: true, force: true }))
+  const adapter = new CodexReasoner({ binary: process.execPath, prefix: [resolve('tests/fixtures/native-codex-server.mjs'), 'approval'] })
+  const events: string[] = [], request = vi.fn(async () => ({ decision: 'accept' }))
+  const result = await adapter.run('executor', 'execute', {}, new AbortController().signal, undefined,
+    { directory, read_only: false, network_access: false, event: type => { events.push(type) }, request })
+  expect(result.output).toEqual({ state: 'ready', summary: '工具执行并检查完成' })
+  expect(request).toHaveBeenCalledOnce(); expect(events).toContain('item/completed')
+  expect(readFileSync(join(directory, 'native-result.txt'), 'utf8')).toBe('native tool output')
+})
+it('waits for the owned native process to exit when a running tool session is cancelled', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'native-stop-')); clean.push(() => rmSync(directory, { recursive: true, force: true }))
+  const adapter = new CodexReasoner({ binary: process.execPath, prefix: [resolve('tests/fixtures/native-codex-server.mjs'), 'hang'] })
+  const abort = new AbortController()
+  await expect(adapter.run('executor', 'execute', {}, abort.signal, undefined,
+    { directory, read_only: false, network_access: false, event: type => { if (type === 'item/started') abort.abort() }, request: async () => ({}) })).rejects.toThrow('取消')
+  // The adapter promise is settled only after child close; cleanup can remove the directory immediately.
+  writeFileSync(join(directory, 'closed.txt'), 'closed')
+})
+it('does not count time waiting for a native approval as runtime silence', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'native-approval-idle-')); clean.push(() => rmSync(directory, { recursive: true, force: true }))
+  const adapter = new CodexReasoner({ binary: process.execPath, prefix: [resolve('tests/fixtures/native-codex-server.mjs'), 'approval'],
+    timeout_ms: 5000, idle_timeout_ms: 200 })
+  const result = await adapter.run('executor', 'execute', {}, new AbortController().signal, undefined,
+    { directory, read_only: false, network_access: false, event: () => {}, request: async () => {
+      await new Promise(resolve => setTimeout(resolve, 700)); return { decision: 'accept' }
+    } })
+  expect(result.output).toEqual({ state: 'ready', summary: '工具执行并检查完成' })
+})
+it('inherits configured native integrations when the approved writable scope allows network tools', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'native-online-')); clean.push(() => rmSync(directory, { recursive: true, force: true }))
+  const adapter = new CodexReasoner({ binary: process.execPath, prefix: [resolve('tests/fixtures/native-codex-server.mjs'), 'online'] })
+  const result = await adapter.run('researcher', 'research', {}, new AbortController().signal, undefined,
+    { directory, read_only: false, network_access: true, event: () => {}, request: async () => ({}) })
+  expect(result.output).toMatchObject({ state: 'ready' })
+})
+it.each(['ask', 'auto', 'full'] as const)('passes %s permissions through the real Codex stdio thread and turn protocol', async mode => {
+  const adapter = new CodexReasoner({ binary: process.execPath, prefix: [resolve('tests/fixtures/native-codex-server.mjs'), `permission-${mode}`], timeout_ms: 5000 })
+  const h = host(adapter), detail = h.approve(h.create(['analyst'], 'native', undefined, mode))
+  h.effects.start(); await h.effects.idle()
+  expect(h.engine.taskGroup(detail.task.id, 'owner').task.stage).toBe('verifying')
+  expect(readFileSync(join(h.directory, 'native-result.txt'), 'utf8')).toBe('native tool output')
+})
+
+it('refuses a Codex runtime that silently ignores automatic review', async () => {
+  const adapter = new CodexReasoner({ binary: process.execPath, prefix: [resolve('tests/fixtures/native-codex-server.mjs'), 'permission-auto-unsupported'], timeout_ms: 5000 })
+  const h = host(adapter), detail = h.approve(h.create(['analyst'], 'native', undefined, 'auto'))
+  h.effects.start(); await h.effects.idle()
+  expect(h.engine.taskGroup(detail.task.id, 'owner').task.stage).toBe('waiting_input')
+  expect(h.engine.taskGroup(detail.task.id, 'owner').task.blocker).toContain('未接受自动风险审查')
+})

@@ -1,0 +1,120 @@
+/** Compact provider ring and account usage popover, shared by every workbench page. */
+import { useEffect, useId, useRef, useState, type CSSProperties } from 'react'
+import { createPortal } from 'react-dom'
+import { usePanel } from './provider.tsx'
+import type { ProviderUsage } from '../cluster/usage-model.ts'
+import { TokenUsageSummary } from './token-usage.tsx'
+import { providerUsageCache, tokenUsageCache } from './usage-cache.ts'
+
+const colors: Record<string, string> = { codex: '#4e83d8', claude: '#d98264', deepseek: '#8070d5', deepseek_dsh: '#8070d5', antigravity: '#42a58b' }
+const color = (id: string) => colors[id] ?? '#7d8c9b'
+function remaining(provider: ProviderUsage): number | undefined {
+  if (provider.status !== 'available') return
+  if (provider.id === 'deepseek' || provider.id === 'deepseek_dsh') {
+    const balance = provider.balances.find(balance => balance.currency === 'CNY') ?? provider.balances[0]
+    if (!balance) return
+    return Math.max(0, Math.min(100, Number(balance.total)))
+  }
+  if (!provider.limits.length) return
+  return Math.min(...provider.limits.map(limit => limit.remaining_percent))
+}
+function UsageRing({ providers }: { providers: ProviderUsage[] }) {
+  const circumference = 2 * Math.PI * 13, count = providers.length, segment = circumference / Math.max(1, count), gap = count > 1 ? 4 : 0
+  return <svg className="fc-usage-ring" viewBox="0 0 36 36" aria-hidden="true">
+    {!count && <circle cx="18" cy="18" r="13" fill="none" stroke="currentColor" strokeWidth="4" opacity=".25" />}
+    {providers.map((provider, index) => {
+      const percent = remaining(provider), available = provider.status === 'available'
+      return <g key={provider.id} data-provider={provider.id} transform={`rotate(${-90 + index * 360 / count} 18 18)`}>
+        <circle cx="18" cy="18" r="13" fill="none" stroke={color(provider.id)} strokeWidth="4" opacity=".2"
+          strokeDasharray={`${segment - gap} ${circumference - segment + gap}`} />
+        {available && <circle cx="18" cy="18" r="13" fill="none" stroke={color(provider.id)} strokeWidth="4"
+          strokeDasharray={`${(segment - gap) * (percent === undefined ? 1 : percent / 100)} ${circumference}`} />}
+        <title>{provider.label}：{percent !== undefined ? `${provider.kind === 'balance' ? '余额显示比例' : '剩余'} ${percent}%` : available ? '按量计费，点击查看余额' : '额度未知'}</title>
+      </g>
+    })}
+    <circle cx="18" cy="18" r="2" fill="currentColor" opacity=".45" />
+  </svg>
+}
+const time = (value: string) => new Date(value).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+const money = (value: string, currency: string) => `${currency === 'CNY' ? '¥' : currency === 'USD' ? '$' : `${currency} `}${value}`
+
+export function ProviderUsageControl({ compact = false }: { compact?: boolean } = {}) {
+  const { call } = usePanel(), pending = useRef(false)
+  const [snapshot, setSnapshot] = useState(providerUsageCache.read)
+  const [tokens, setTokens] = useState(() => tokenUsageCache.read()?.data)
+  const data = snapshot?.data, error = snapshot?.failed
+  const [open, setOpen] = useState(false), [refreshing, setRefreshing] = useState(false)
+  const [tokenRevision, setTokenRevision] = useState(0)
+  const [position, setPosition] = useState({ left: 12, bottom: 72 })
+  const anchor = useRef<HTMLButtonElement>(null), panel = useRef<HTMLDivElement>(null), mounted = useRef(true), id = useId()
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
+  useEffect(() => {
+    if (!open) return
+    const place = () => {
+      const box = anchor.current?.getBoundingClientRect()
+      if (box) setPosition({ left: Math.max(12, Math.min(box.left, window.innerWidth - Math.min(360, window.innerWidth - 24) - 12)), bottom: Math.max(12, window.innerHeight - box.top + 10) })
+    }
+    const close = (event: PointerEvent) => {
+      if (!panel.current?.contains(event.target as Node) && !anchor.current?.contains(event.target as Node)) setOpen(false)
+    }
+    const key = (event: KeyboardEvent) => { if (event.key === 'Escape') { event.preventDefault(); setOpen(false); anchor.current?.focus() } }
+    place(); panel.current?.focus()
+    document.addEventListener('pointerdown', close); document.addEventListener('keydown', key)
+    window.addEventListener('resize', place); window.addEventListener('scroll', place, true)
+    return () => { document.removeEventListener('pointerdown', close); document.removeEventListener('keydown', key); window.removeEventListener('resize', place); window.removeEventListener('scroll', place, true) }
+  }, [open])
+  const providers = data ?? []
+  const refresh = async () => {
+    if (pending.current) return
+    const cached = providerUsageCache.read() ?? snapshot
+    if (cached && Date.now() < cached.nextQuery) { setSnapshot(cached); return }
+    pending.current = true
+    setTokenRevision(value => value + 1)
+    setRefreshing(true)
+    try {
+      const result = await providerUsageCache.load(() => call('GET provider-usage'))
+      if (mounted.current) setSnapshot(result)
+    } finally {
+      pending.current = false
+      if (mounted.current) setRefreshing(false)
+    }
+  }
+  return <div className={'fc-usage' + (compact ? ' is-compact' : '')}>
+    <button ref={anchor} type="button" className="fc-usage-trigger" aria-label="查看模型用量、额度与余额" aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? id : undefined}
+      title={providers.length ? `${providers.length} 个提供商 · 点击查看消耗、额度与余额` : '查看消耗、额度与余额'} onClick={() => { if (!open && !snapshot) void refresh(); setOpen(!open) }}>
+      <UsageRing providers={providers} /><span className={compact ? 'fc-sr-only' : undefined}>用量与额度{tokens ? <>
+        <small>今日 {tokens.today.total_tokens.toLocaleString('zh-CN')} Token</small>
+        <small>累计 {tokens.cumulative.total_tokens.toLocaleString('zh-CN')} Token</small>
+      </> : <small>{refreshing ? '正在查询…' : !data && !error ? '点击查询' : `${providers.length} 个提供商`}</small>}</span>
+    </button>
+    {open && createPortal(<div ref={panel} id={id} className="fc-usage-popover" role="dialog" aria-label="模型用量、额度与余额" tabIndex={-1} style={position}>
+      <header><div><strong>用量与额度</strong><p>整体 Token 消耗与提供商账号额度</p></div><button type="button" aria-label="关闭额度面板" onClick={() => { setOpen(false); anchor.current?.focus() }}>×</button></header>
+      <p className="fc-usage-notice">重新打开时显示上次额度；点击刷新更新，查询至少间隔 5 分钟。</p>
+      {error && <p className="fc-usage-notice" role="status">{data ? '查询失败，当前显示上次查询结果。' : '额度查询失败，请重试。'}<button type="button" disabled={refreshing} onClick={() => void refresh()}>重试</button></p>}
+      {!data && !error && <p className="fc-usage-empty" role="status">正在读取账号额度…</p>}
+      {data && providers.length === 0 && <p className="fc-usage-empty">尚未接入模型提供商，可在 Agents 中配置。</p>}
+      <div className="fc-usage-providers"><TokenUsageSummary revision={tokenRevision} onData={setTokens} />{providers.map(provider => <section className="fc-usage-provider" key={provider.id} aria-label={`${provider.label}额度信息`}>
+        <h3><span className="fc-usage-dot" style={{ background: color(provider.id) }} /><span>{provider.label}</span><small>{provider.kind === 'balance' ? '按量计费' : '订阅额度'}</small></h3>
+        {provider.source && <p className="fc-usage-source">{provider.source}</p>}
+        {provider.models.length > 0 && <p className="fc-usage-models" title={provider.models.join('、')}>已选模型：{provider.models.join('、')}</p>}
+        {provider.status !== 'available' ? <p className="fc-usage-notice"><strong>{provider.status === 'unsupported' ? '暂不支持查询' : '暂时无法查询'}</strong>{provider.detail}</p>
+          : <>
+            {provider.detail && <p className="fc-usage-notice">{provider.detail}</p>}
+            {provider.limits.map(limit => <div className="fc-usage-window" key={limit.id}>
+              <div className="fc-usage-row"><span>{limit.label}</span><strong>剩余 {Number(limit.remaining_percent.toFixed(1))}%</strong></div>
+              <progress value={limit.remaining_percent} max={100} aria-label={`${provider.label} ${limit.label}剩余额度`} style={{ '--usage-color': limit.remaining_percent <= 10 ? '#c65050' : color(provider.id) } as CSSProperties} />
+              {limit.resets_at && <small>{time(limit.resets_at)} 重置</small>}
+            </div>)}
+            {provider.balances.map(balance => <div key={balance.currency} className="fc-usage-balance">
+              <div className="fc-usage-row"><span>可用余额 · {balance.currency}</span><strong>{money(balance.total, balance.currency)}</strong></div>
+              <div className="fc-usage-row"><span>充值余额</span><span>{money(balance.topped_up, balance.currency)}</span></div>
+              <div className="fc-usage-row"><span>赠送余额</span><span>{money(balance.granted, balance.currency)}</span></div>
+            </div>)}
+            {provider.credits && <div className="fc-usage-row"><span>Credits</span><span>{provider.credits.unlimited ? '不限量' : provider.credits.balance === undefined ? '未提供余额' : `${provider.credits.balance} credits`}</span></div>}
+            {provider.checked_at && <p className="fc-usage-updated">更新于 {time(provider.checked_at)}</p>}
+          </>}
+      </section>)}</div>
+      <footer><span>提供商内的模型可能共享限额</span><button type="button" disabled={refreshing} onClick={() => void refresh()}>{refreshing ? '刷新中…' : '刷新'}</button></footer>
+    </div>, document.body)}
+  </div>
+}

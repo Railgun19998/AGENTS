@@ -1,0 +1,122 @@
+/** Live handles never survive a host restart. Receipts live in the task's existing activity log. */
+import { randomUUID } from 'node:crypto'
+import { z } from 'zod'
+import type { Store } from '../app/store.ts'
+import type { Reasoner, LiveTurn } from '../executor/adapters/codex-reasoner.ts'
+import { ClusterError, type CommandIdentity, type RuntimeId } from './model.ts'
+import { digest } from './engine.ts'
+import { AttachmentIds } from './attachments.ts'
+
+export interface SteeringTarget {
+  id: string; agent_id: string; label: string; runtime: RuntimeId; ticket_id?: string; assignment_id?: string
+  thread_id?: string; turn_id?: string; available: boolean; reason: string
+}
+export interface SteeringInput { target_id: string; text: string; attachment_ids?: string[] }
+export interface SteeringReceipt {
+  id: string; task_id: string; actor: string; key: string; hash: string; text: string; target: SteeringTarget
+  state: 'pending' | 'delivered' | 'rejected' | 'unknown'; code: string; message: string
+  attachment_ids?: string[]
+}
+const INPUT = z.object({ target_id: z.string().min(1).max(200), text: z.string().min(1).max(16000).refine(text => !!text.trim()), attachment_ids: AttachmentIds.optional() }).strict()
+const registries = new WeakMap<Store, TaskSteering>()
+export function taskSteering(store: Store): TaskSteering {
+  let registry = registries.get(store)
+  if (!registry) { registry = new TaskSteering(store); registries.set(store, registry) }
+  return registry
+}
+export class TaskSteering {
+  private readonly host = randomUUID()
+  private readonly active = new Map<string, { taskId: string; target: SteeringTarget; validate(): void; turn?: LiveTurn }>()
+  private readonly sending = new Map<string, Promise<SteeringReceipt>>()
+  constructor(private readonly store: Store) {}
+  private owned(id: string, actor: string) {
+    const task = this.store.cluster.groups.get(id)
+    if (!task) throw new ClusterError(404, 'task_missing', '任务不存在。')
+    if (task.owner !== actor) throw new ClusterError(403, 'not_owner', '只有任务所有者可以发送引导。')
+    return task
+  }
+  async run(taskId: string, recipient: Omit<SteeringTarget, 'id' | 'available' | 'reason'>, validate: () => void,
+    adapter: Reasoner, args: Parameters<Reasoner['run']>): ReturnType<Reasoner['run']> {
+    const target: SteeringTarget = { ...recipient, id: `${this.host}:${randomUUID()}`, available: false,
+      reason: adapter.supportsSteering ? '活动轮次正在启动。' : '此运行时尚未验证运行中引导能力。' }
+    const entry = { taskId, target, validate, turn: undefined as LiveTurn | undefined }
+    this.active.set(target.id, entry)
+    const remember = () => this.store.cluster.events.add({ task_group_id: taskId, at: new Date().toISOString(),
+      version: this.store.cluster.groups.get(taskId)!.version, type: 'turn.steering_target', data: { target: { ...target } } })
+    remember()
+    try {
+      return await adapter.run(args[0], args[1], args[2], args[3], args[4], args[5], turn => {
+        entry.turn = turn
+        Object.assign(target, { available: !!turn, reason: turn ? '' : '该轮次已结束。', thread_id: turn?.thread_id, turn_id: turn?.turn_id })
+        if (turn) remember()
+      })
+    } finally { this.active.delete(target.id) }
+  }
+  view(taskId: string, actor: string): { targets: SteeringTarget[]; receipts: SteeringReceipt[] } {
+    this.owned(taskId, actor)
+    const targets = [...this.active.values()].filter(entry => entry.taskId === taskId).map(entry => {
+      try { entry.validate(); return { ...entry.target } }
+      catch (error) { return { ...entry.target, available: false, reason: error instanceof Error ? error.message : '授权已失效。' } }
+    })
+    const receipts = new Map<string, SteeringReceipt>()
+    for (const event of this.store.cluster.events.recent(taskId, 200)) if (event.type.startsWith('steering.')) {
+      const receipt = event.data as unknown as SteeringReceipt
+      receipts.set(receipt.id, receipt)
+    }
+    return { targets, receipts: [...receipts.values()].map(receipt => this.recover(receipt)) }
+  }
+  private record(receipt: SteeringReceipt): SteeringReceipt {
+    this.store.cluster.events.add({ task_group_id: receipt.task_id, at: new Date().toISOString(),
+      version: this.store.cluster.groups.get(receipt.task_id)!.version, type: `steering.${receipt.state}`, data: { ...receipt } })
+    return receipt
+  }
+  private recover(receipt: SteeringReceipt): SteeringReceipt {
+    if (receipt.state !== 'pending' || this.sending.has(receipt.id)) return receipt
+    return this.record({ ...receipt, state: 'unknown', code: 'host_restarted', message: '宿主重启或发送过程已中断，接收结果未知；没有自动重发。' })
+  }
+  async send(taskId: string, input: unknown, identity: CommandIdentity): Promise<SteeringReceipt> {
+    const task = this.owned(taskId, identity.actor), body = INPUT.parse(input)
+    if (!identity.idempotency_key || identity.idempotency_key.length > 200) throw new ClusterError(400, 'idempotency_key_required', '请提供有效幂等键。')
+    const hash = digest({ taskId, ...body })
+    const row = this.store.db.prepare(`SELECT value FROM cluster_event WHERE group_id=? AND json_extract(value,'$.data.key')=?
+      AND json_extract(value,'$.data.actor')=? AND json_extract(value,'$.type') LIKE 'steering.%' ORDER BY seq DESC LIMIT 1`)
+      .get(taskId, identity.idempotency_key, identity.actor)
+    if (row) {
+      const receipt = JSON.parse(String(row.value)).data as SteeringReceipt
+      if (receipt.hash !== hash) throw new ClusterError(409, 'idempotency_conflict', '此幂等键已用于另一条引导。')
+      return this.sending.get(receipt.id) ?? this.recover(receipt)
+    }
+    const entry = this.active.get(body.target_id)
+    const previous = !entry && this.store.db.prepare(`SELECT value FROM cluster_event WHERE group_id=?
+      AND json_extract(value,'$.data.target.id')=? ORDER BY seq DESC LIMIT 1`).get(taskId, body.target_id)
+    const previousTarget = previous ? JSON.parse(String(previous.value)).data.target as SteeringTarget : undefined
+    const receipt: SteeringReceipt = { id: randomUUID(), task_id: taskId, actor: identity.actor, key: identity.idempotency_key, hash,
+      text: body.text, target: entry?.taskId === taskId ? { ...entry.target } : previousTarget ?? { id: body.target_id, agent_id: '', label: '原接收方',
+        runtime: 'codex_app_server', available: false, reason: '原轮次不可用' }, state: 'pending', code: 'sending', message: '正在发送引导。' }
+    let refusal: { code: string; message: string } | undefined
+    if (['cancelled', 'cancelling'].includes(task.stage)) refusal = { code: 'task_cancelled', message: '任务已取消或正在取消，未发送。' }
+    else if (!entry || entry.taskId !== taskId) refusal = body.target_id.startsWith(this.host + ':')
+      ? { code: 'turn_ended', message: '目标轮次已结束，未转交给其他轮次。' }
+      : { code: 'host_restarted', message: '原活动连接已失效或宿主已重启，未发送。' }
+    else {
+      try { entry.validate() } catch (error) { refusal = { code: 'authorization_revoked', message: error instanceof Error ? error.message : '执行授权已撤销。' } }
+      if (!refusal && !entry.turn) refusal = { code: 'steering_unavailable', message: entry.target.reason }
+    }
+    if (refusal) return this.record({ ...receipt, ...refusal, state: 'rejected' })
+    this.store.atomic(() => this.store.cluster.attachments.bind(body.attachment_ids ?? [], taskId, identity.actor))
+    if (body.attachment_ids?.length) receipt.attachment_ids = body.attachment_ids
+    // Persist before writing to stdin. Never put steering into the retrying Effects queue.
+    this.record(receipt)
+    const promise = this.deliver(receipt, entry!.turn!)
+    this.sending.set(receipt.id, promise)
+    try { return await promise } finally { this.sending.delete(receipt.id) }
+  }
+  private async deliver(receipt: SteeringReceipt, turn: LiveTurn): Promise<SteeringReceipt> {
+    let result: Awaited<ReturnType<LiveTurn['steer']>>
+    try { result = receipt.attachment_ids?.length
+      ? await turn.steer(receipt.text, receipt.attachment_ids.map(id => this.store.cluster.attachments.read(id, receipt.actor)))
+      : await turn.steer(receipt.text) }
+    catch { result = { state: 'unknown', code: 'receipt_lost', message: '未收到运行时确认，结果未知；没有自动重发。' } }
+    return this.record({ ...receipt, ...result })
+  }
+}

@@ -1,0 +1,108 @@
+/** Immutable visual resources in the existing SQLite KV store; no live filesystem URLs. */
+import { createHash, randomUUID } from 'node:crypto'
+import { openSync, closeSync, fstatSync, readFileSync, realpathSync } from 'node:fs'
+import { basename, extname, isAbsolute, relative, resolve } from 'node:path'
+import type { Store } from '../app/store.ts'
+import { FileResponse } from '../app/file-response.ts'
+import { family } from '../kv.ts'
+import { ClusterError } from './model.ts'
+import { VisualBlocksSchema, type VisualArtifact, type VisualBlock } from './visual-model.ts'
+
+const artifacts = family<VisualArtifact>('visual-artifact:')
+const MAX_BYTES = 8 * 1024 * 1024
+const types: Record<string, string> = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp',
+  '.svg': 'image/svg+xml', '.pdf': 'application/pdf', '.html': 'text/html', '.txt': 'text/plain', '.csv': 'text/csv', '.json': 'application/json' }
+export interface VisualScope { id: string; owner: string; directory?: string }
+const inside = (root: string, target: string) => { const path = relative(root, target); return path !== '' && !path.startsWith('..') && !isAbsolute(path) }
+function save(store: Store, scope: VisualScope, data: Buffer, name: string, mediaType: string): VisualArtifact {
+  if (!data.length || data.length > MAX_BYTES) throw new Error('成果为空或超过 8 MiB。')
+  const sha256 = createHash('sha256').update(data).digest('hex'), id = randomUUID()
+  const artifact: VisualArtifact = { id, scope_id: scope.id, owner: scope.owner, name: basename(name).replace(/[\x00-\x1f\x7f]/g, '_').slice(0, 200),
+    media_type: mediaType, bytes: data.length, sha256, data: data.toString('base64') }
+  store.set(artifacts(id), artifact); return artifact
+}
+export function readArtifact(store: Store, id: string, scopeId: string, owner: string): VisualArtifact {
+  const resource = store.get(artifacts(id))
+  const task = store.cluster.groups.get(scopeId), chat = store.get<{ owner: string }>('master-chat:' + scopeId)
+  if (!resource || resource.scope_id !== scopeId || resource.owner !== owner || (task?.owner ?? chat?.owner) !== owner)
+    throw new ClusterError(404, 'artifact_missing', '成果不存在或不属于当前对话。')
+  return resource
+}
+export function purgeVisuals(store: Store, scopeId: string): void {
+  for (const key of store.keys(artifacts)) if (store.get(key)?.scope_id === scopeId) store.delete(key)
+}
+function localFile(scope: VisualScope, source: string): { data: Buffer; name: string; mediaType: string } {
+  if (!scope.directory) throw new Error('当前对话没有获准读取本地成果文件。')
+  const root = realpathSync(scope.directory), target = realpathSync(resolve(root, source))
+  if (!inside(root, target) || !inside(root, resolve(root, source))) throw new Error('成果路径超出本次执行目录。')
+  if (relative(root, target).split(/[\\/]/).some(part => /^(?:\.env(?:\..*)?|\.git|\.ssh|\.aws|\.codex|\.agents|\.npmrc|\.pypirc)$/i.test(part)))
+    throw new Error('不能将凭据或内部配置登记为成果。')
+  const fd = openSync(target, 'r')
+  try {
+    const stat = fstatSync(fd)
+    if (!stat.isFile() || stat.size > MAX_BYTES) throw new Error('成果不是普通文件或超过 8 MiB。')
+    // Recheck aliases after opening; snapshots never follow future file replacements.
+    if (realpathSync(target) !== target) throw new Error('成果路径在读取时发生变化。')
+    return { data: readFileSync(fd), name: basename(target), mediaType: types[extname(target).toLowerCase()] ?? 'application/octet-stream' }
+  } finally { closeSync(fd) }
+}
+function imageType(data: Buffer): string | undefined {
+  if (data.subarray(0, 8).toString('hex') === '89504e470d0a1a0a' && data.length >= 24) return 'image/png'
+  if (data[0] === 255 && data[1] === 216 && data[2] === 255) return 'image/jpeg'
+  if (/^GIF8[79]a/.test(data.subarray(0, 6).toString())) return 'image/gif'
+  if (data.subarray(0, 4).toString() === 'RIFF' && data.subarray(8, 12).toString() === 'WEBP') return 'image/webp'
+  if (/^\s*(?:<\?xml[^>]*>\s*)?<svg[\s>]/i.test(data.toString('utf8'))) return 'image/svg+xml'
+}
+/** Invalid resources get a visible per-block failure while the model's text remains available. */
+export function prepareVisuals(store: Store, scope: VisualScope, input: unknown, text = ''): VisualBlock[] | undefined {
+  const parsed: VisualBlock[] = VisualBlocksSchema.parse(input) ?? []
+  let fence: string | undefined
+  for (const line of text.split('\n')) {
+    const marker = /^\s*(`{3,}|~{3,})/.exec(line)?.[1]
+    if (marker) { if (!fence) fence = marker; else if (marker[0] === fence[0] && marker.length >= fence.length) fence = undefined; continue }
+    if (!fence) for (const match of line.matchAll(/!\[([^\]]*)\]\(([^\s)]+)\)/g)) {
+      if (parsed.length < 24 && !parsed.some(block => block.type === 'image' && block.source === match[2])) parsed.push({ type: 'image', source: match[2]!, alt: match[1]!, inline: true })
+    }
+  }
+  if (!parsed.length) return
+  let total = 0
+  return store.atomic(() => parsed.map((block): VisualBlock => {
+    try {
+      if (block.type === 'chart' && block.series.some(series => series.values.length !== block.labels.length)) throw new Error('图表系列与标签数量不一致。')
+      if (block.type === 'html') {
+        const artifact = save(store, scope, Buffer.from(block.code), block.title + '.html', 'text/html')
+        return { ...block, artifact_id: artifact.id }
+      }
+      if (block.type !== 'image' && block.type !== 'file') return block
+      if (block.source.startsWith('artifact:')) {
+        const artifact = readArtifact(store, block.source.slice(9), scope.id, scope.owner)
+        if (block.type === 'image' && !artifact.media_type.startsWith('image/')) throw new Error('所引用成果不是图片。')
+        return block
+      }
+      if (block.type === 'image' && /^https:\/\//.test(block.source)) {
+        const url = new URL(block.source)
+        if (url.username || url.password) throw new Error('图片地址不能包含凭据。')
+        return block
+      }
+      const inline = /^data:([A-Za-z0-9.+-]+\/[A-Za-z0-9.+-]+);base64,([A-Za-z0-9+/]+={0,2})$/.exec(block.source)
+      const file = inline ? { data: Buffer.from(inline[2]!, 'base64'), name: block.type === 'image' ? 'image.' + inline[1]!.split('/')[1]!.replace('svg+xml', 'svg') : block.name, mediaType: inline[1]! }
+        : localFile(scope, block.source)
+      if (inline && file.data.toString('base64') !== inline[2]) throw new Error('成果编码无效。')
+      if (block.type === 'image' && imageType(file.data) !== file.mediaType) throw new Error('图片内容与格式不符。')
+      total += file.data.length
+      if (total > 24 * 1024 * 1024) throw new Error('本条成果合计超过 24 MiB。')
+      const artifact = save(store, scope, file.data, block.type === 'file' ? block.name : file.name, file.mediaType)
+      return { ...block, artifact_id: artifact.id }
+    } catch (error) { return { ...block, error: error instanceof Error ? error.message : '可视化内容无法读取。' } }
+  }))
+}
+export function artifactFile(artifact: VisualArtifact, preview: boolean): FileResponse {
+  const html = preview && artifact.media_type === 'text/html'
+  const policy = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-scripts"
+  const data = Buffer.from(artifact.data, 'base64')
+  // A response header cannot be weakened by meta tags in model-produced HTML.
+  return new FileResponse(html ? Buffer.from('<!doctype html><meta charset="utf-8">' + data.toString('utf8')) : data,
+    { 'content-type': artifact.media_type + (html ? '; charset=utf-8' : ''), 'content-security-policy': policy,
+      'content-disposition': `${preview && (html || artifact.media_type.startsWith('image/')) ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(artifact.name)}`,
+      'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' })
+}

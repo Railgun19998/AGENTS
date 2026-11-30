@@ -1,0 +1,194 @@
+/** Official DSH services shared by its native loop and the direct API tool bridge. */
+import { Context } from '@deepseek-ai/cordis'
+import { randomUUID } from 'node:crypto'
+import { createRequire } from 'node:module'
+import { pathToFileURL } from 'node:url'
+import { existsSync, realpathSync, readdirSync } from 'node:fs'
+import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
+import type { NativeSession } from './native-session.ts'
+import { condaShellCommand } from './environment-process.ts'
+import { containerCommand } from './container-command.ts'
+import { delegationTool } from './single-agent.ts'
+import { registerLocalTools } from './local-tools.ts'
+
+const cli = createRequire(import.meta.resolve('@deepseek-ai/dsh/package.json'))
+const base = createRequire(cli.resolve('@deepseek-ai/dsh-base/package.json'))
+const FILE_TOOLS = ['read', 'write', 'edit', 'list_directory', 'glob', 'grep']
+const COMMAND_TOOLS = ['pwsh', 'bash', 'run_command']
+const BASIC_TOOLS = [...FILE_TOOLS, ...COMMAND_TOOLS, 'web_fetch', 'request_user_input', 'ask_user_question']
+export const dshPackagePath = cli.resolve('@deepseek-ai/dsh/package.json')
+export async function dshPlugin(name: string): Promise<any> {
+  let path: string
+  try { path = cli.resolve(`@deepseek-ai/${name}`) } catch { path = base.resolve(`@deepseek-ai/${name}`) }
+  const module = await import(pathToFileURL(path).href)
+  return module.default ?? module
+}
+export async function mountDsh(ctx: Context, entries: [string, object][]): Promise<void> {
+  const fibers = []
+  for (const [name, config] of entries) fibers.push(ctx.plugin(await dshPlugin(name), config))
+  await Promise.all(fibers)
+}
+/** Canonicalize the deepest existing ancestor, so junctions cannot escape the approved root. */
+export function scopedPath(root: string, input: string, full = false): string {
+  const path = resolve(root, input), tail: string[] = []
+  let parent = path
+  while (!existsSync(parent)) { tail.unshift(basename(parent)); const next = dirname(parent); if (next === parent) throw new Error('路径不可解析'); parent = next }
+  const canonical = resolve(realpathSync(parent), ...tail), delta = relative(realpathSync(root), canonical)
+  if (full) return canonical
+  if (delta === '..' || delta.startsWith(`..${sep}`) || isAbsolute(delta)) throw new Error('路径超出已批准目录')
+  if (delta.split(/[\\/]/).some(part => /^(?:\.git|\.aws|\.codex|\.agents|\.env(?:\..*)?)$/i.test(part))) throw new Error('工具不允许读取或修改密钥和宿主配置目录')
+  return canonical
+}
+
+/** Owns session policy and sandbox services; native DSH and AGENTS API definitions are mounted separately. */
+export class HarnessTools {
+  private calls = 0
+  private closed = false
+  private constructor(readonly ctx: Context, readonly session: NativeSession, private readonly signal: AbortSignal) {}
+  static async create(session: NativeSession, signal: AbortSignal, redact: (value: any) => any = value => value, surface: 'dsh' | 'agents' = 'dsh'): Promise<HarnessTools> {
+    const ctx = new Context(), tools = new HarnessTools(ctx, session, signal)
+    const environmentCalls = new Set<string>()
+    const escalations = new Set<string>(), full = session.permission_mode === 'full'
+    try {
+      const LocalSubprocess = await dshPlugin('dsh-subprocess-local')
+      /** Adds project boundaries to the official search process without changing native search tools. */
+      class ScopedSubprocess extends LocalSubprocess {
+        constructor(context: Context) { super(context) }
+        spawn(spec: any) {
+          if (/^rg(?:\.exe)?$/i.test(basename(spec.argv[0])) && spec.argv[1] === '--no-config') {
+            const separator = spec.argv.indexOf('--'), flags = spec.argv.slice(0, separator < 0 ? undefined : separator)
+            const target = scopedPath(session.directory, separator < 0 ? '.' : spec.argv[separator + 1], full)
+            const exclusions = full ? [] : ['.git', '.aws', '.codex', '.agents', '.env', '.env.*']
+              .flatMap(part => ['--iglob=!' + part, '--iglob=!**/' + part + '/**'])
+            spec = { ...spec, cwd: session.directory, signal: AbortSignal.any([spec.signal, AbortSignal.timeout(30000)]),
+              argv: [...flags, '--no-follow', ...exclusions, '--', relative(session.directory, target) || '.'] }
+          }
+          return super.spawn(spec)
+        }
+      }
+      await ctx.plugin(ScopedSubprocess)
+      await mountDsh(ctx, [
+        ['dsh-session', {}], ['dsh-session-projection', {}],
+        ['dsh-system-prompt', { includeHarnessIdentity: false, includeRuntimeContext: false }], ['dsh-tools', { mode: 'native' }],
+        ['dsh-sandbox-policy', { mode: full ? 'danger-full-access' : session.read_only ? 'read-only' : 'workspace-write', workspaceRoot: session.directory }],
+        ['dsh-fs-sandbox', { cwd: session.directory }], ['dsh-working-directory', {}], ['dsh-shell-env', {}],
+        ['dsh-sandbox-local', {}],
+        [process.platform === 'win32' ? 'dsh-pwsh-sandbox' : 'dsh-bash-sandbox', { cwd: session.directory, timeoutMs: 60000, maxTimeoutMs: 120000,
+          maxOutputBytes: 32768, maxSpillBytes: 32768, graceMs: 1000 }],
+        ...surface === 'dsh' ? [
+          ['dsh-tool-fs', { readMaxBytes: 32768, readLimit: 400 }],
+          [process.platform === 'win32' ? 'dsh-tool-pwsh' : 'dsh-tool-bash', { enableRunInBackground: false, promoteOnTimeout: false }],
+          ['dsh-tool-fs-search', { sampleOverCapGlobResults: false, globMaxResults: 100, grepMaxMatches: 100, grepMaxLineBytes: 1000, rawOutputMaxBytes: 262144 }],
+          ['dsh-user-questions', {}], ['dsh-tool-ask-user', { mode: 'legacy' }],
+        ] as [string, object][] : [],
+        ['dsh-web', {}], ['dsh-web-fetch-http', { maxResponseBytes: 1024 * 1024, maxBodyChars: 24000, timeoutMs: 30000 }],
+        ...surface === 'dsh' ? [['dsh-tool-web', { search: false, fetchMaxOutputChars: 24000 }]] as [string, object][] : [],
+      ])
+      ctx.tools.register({ name: 'list_directory', description: 'List immediate entries in an approved directory.',
+        parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false },
+        output: { schema: { type: 'array', items: { type: 'string' } }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+        execute: async args => {
+          const directory = scopedPath(session.directory, (args as { path: string }).path, full)
+          return readdirSync(directory).filter(name => { try { scopedPath(session.directory, resolve(directory, name), full); return true } catch { return false } }).slice(0, 500)
+        } })
+      if (surface === 'agents') registerLocalTools(ctx, session, input => scopedPath(session.directory, input, full),
+        () => createRequire(base.resolve('@deepseek-ai/dsh-tool-fs-search/package.json'))('@vscode/ripgrep').rgPath)
+      else (ctx as any).on('user-questions/request', async (request: any) => {
+        const questions = request.questions.map((question: any) => ({ ...question, multi_select: question.multiSelect }))
+        if (questions.length > 32 || new Set(questions.map((question: any) => question.id)).size !== questions.length) throw new Error('问题数量或编号无效')
+        const reply = await session.request('item/tool/requestUserInput', { questions }) as { answers?: Record<string, string[]> } | undefined
+        signal.throwIfAborted()
+        return { answers: questions.map((question: any) => {
+          const values = reply?.answers?.[question.id] ?? [], labels = new Set(question.options?.map((option: any) => option.label))
+          const selected = values.filter(value => labels.has(value)), custom = values.filter(value => !labels.has(value)).join('\n')
+          return { id: question.id, selected, ...custom ? { custom } : {} }
+        }) }
+      })
+      if (session.environment && session.environment.kind !== 'local') ctx.tools.register({ name: 'run_command',
+        description: session.environment.kind === 'docker'
+          ? `Run a POSIX shell command inside the selected Docker container, working directory ${session.environment.directory}. File tools use host project paths; command paths are container paths.`
+          : `Run a ${process.platform === 'win32' ? 'PowerShell' : 'POSIX shell'} command in Conda environment ${session.environment.prefix}, within the approved project folder.`,
+        parameters: { type: 'object', properties: { command: { type: 'string', minLength: 1, maxLength: 65536 }, timeout_ms: { type: 'integer', minimum: 1, maximum: 120000 } }, required: ['command'], additionalProperties: false },
+        output: { schema: { type: 'object' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+        execute: async args => { const value = args as { command: string; timeout_ms?: number }
+          if (session.environment?.kind === 'conda') {
+            const id = randomUUID(); environmentCalls.add(id)
+            try {
+              const result = await ctx.tools.execute({ callId: id as never, name: process.platform === 'win32' ? 'pwsh' : 'bash',
+                arguments: { description: 'Run command in approved Conda environment', command: condaShellCommand(session.environment, value.command), timeoutMs: value.timeout_ms ?? 60000 }, signal })
+              if (result.isError) throw new Error(JSON.stringify(result))
+              return result.value
+            } finally { environmentCalls.delete(id) }
+          }
+          const result = await containerCommand(session, value.command, value.timeout_ms ?? 60000, signal)
+          if (result.aborted || result.timedOut || result.exitCode !== 0) throw new Error(JSON.stringify(result))
+          return result },
+      })
+      ctx.on('tools/pre-execute', async (exec, next) => {
+        if (session.no_subagents && delegationTool(exec.name)) return { kind: 'deny', reason: '普通对话禁止子 Agent，未执行委派。' }
+        if (!session.permission_mode || full || environmentCalls.has(exec.callId) || !BASIC_TOOLS.includes(exec.name)) return next()
+        const args = exec.arguments as Record<string, unknown>
+        if (!args || typeof args !== 'object' || Array.isArray(args)) return next()
+        const command = COMMAND_TOOLS.includes(exec.name)
+        let escalation = !!args.sandbox_permissions || session.read_only && ['write', 'edit'].includes(exec.name) || (command || exec.name === 'web_fetch') && !session.network_access
+        for (const key of ['file_path', 'path', 'workdir']) if (typeof args[key] === 'string') {
+          try { scopedPath(session.directory, args[key] as string) } catch { escalation = true }
+        }
+        if (!escalation && !(session.permission_mode === 'auto' && command)) return next()
+        const answer = await session.request(exec.name === 'write' || exec.name === 'edit' ? 'item/fileChange/requestApproval' : 'item/commandExecution/requestApproval',
+          { tool: exec.name, arguments: args, cwd: session.directory, harnessTool: true, escalation }) as { decision?: string } | undefined
+        signal.throwIfAborted()
+        if (answer?.decision !== 'accept') return { kind: 'deny', reason: '操作未获工作流权限批准，未执行。' }
+        if (escalation) escalations.add(exec.callId)
+        return next()
+      })
+      ctx.tools.guard(exec => {
+        try {
+          signal.throwIfAborted()
+          if (tools.closed || ++tools.calls > 128) return '工具调用已结束或超过 128 次限制'
+          if (!BASIC_TOOLS.includes(exec.name)) return '工具未获授权'
+          if (session.environment && session.environment.kind !== 'local' && ['pwsh', 'bash'].includes(exec.name) && !environmentCalls.has(exec.callId)) return '项目已选择执行环境，请使用 run_command；禁止直接在宿主执行命令'
+          if (exec.name === 'run_command' && (!session.environment || session.environment.kind === 'local')) return '没有选择项目执行环境'
+          const args = exec.arguments as Record<string, unknown>
+          if (!args || typeof args !== 'object' || Array.isArray(args)) return '工具参数必须是对象'
+          if (JSON.stringify(args).length > 1024 * 1024) return '工具输入超过大小限制'
+          const expanded = full || escalations.has(exec.callId)
+          if (!expanded && args.sandbox_permissions !== undefined) return '额外沙箱权限超出已批准执行范围，未执行'
+          if (!expanded && session.read_only && ['write', 'edit'].includes(exec.name)) return '已批准范围为只读，禁止修改文件'
+          for (const key of ['file_path', 'path', 'workdir']) if (args[key] !== undefined) {
+            if (typeof args[key] !== 'string') return '路径参数必须是字符串'
+            scopedPath(session.directory, args[key] as string, expanded)
+          }
+          // The shipped Windows runner confines writes, not networking. Never claim an offline command sandbox.
+          if (!expanded && ['pwsh', 'bash'].includes(exec.name) && !session.network_access) return '当前命令沙箱未证明网络隔离；此范围未允许网络，命令未执行'
+          if (!expanded && exec.name === 'web_fetch' && !session.network_access) return '此范围未允许网络，网页未读取'
+          return undefined
+        } catch { return '执行已取消，或路径超出已批准目录 / 指向受保护配置' }
+      })
+      // Scrub the canonical value before official rendering/logging, not merely the public workbench event.
+      ctx.on('tools/execute', async (exec, next) => {
+        if (escalations.delete(exec.callId)) {
+          // A grant applies to this call only; the standing sandbox remains unchanged.
+          const granted = await HarnessTools.create({ ...session, permission_mode: 'full', read_only: false, network_access: true }, signal, redact, surface)
+          const { sandbox_permissions: _, justification: __, ...args } = exec.arguments as Record<string, unknown>
+          try { return redact(await granted.execute(exec.callId, exec.name, args)) } finally { await granted.close() }
+        }
+        return redact(await next())
+      })
+      return tools
+    } catch (error) { await ctx.fiber.dispose(); throw error }
+  }
+  schemas() { return this.ctx.tools.schemas().filter(tool => BASIC_TOOLS.includes(tool.name) && !(this.session.no_subagents && delegationTool(tool.name))
+    && (!this.session.environment || this.session.environment.kind === 'local' || !['pwsh', 'bash'].includes(tool.name))) }
+  async execute(callId: string, name: string, args: unknown) {
+    return this.ctx.tools.execute({ callId: callId as never, name, arguments: args, signal: this.signal })
+  }
+  async close(): Promise<void> { this.closed = true; await this.ctx.fiber.dispose() }
+}
+
+/** Model APIs receive AGENTS-owned definitions independently of Harness native tool plugins. */
+export class AgentsTools {
+  static create(session: NativeSession, signal: AbortSignal, redact?: (value: any) => any) {
+    return HarnessTools.create(session, signal, redact, 'agents')
+  }
+}

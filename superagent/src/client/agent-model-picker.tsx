@@ -1,0 +1,51 @@
+/** The command composer edits the current Agent's model using its native CLI catalog. */
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { usePanel } from './provider.tsx'
+import type { AgentModels } from '../cluster/configuration-model.ts'
+import { useMutation } from './cluster-actions.tsx'
+import { AgentReasoningEffort } from './cluster-profiles.tsx'
+
+export function AgentModelPicker({ disabled, onBusyChange }: { disabled: boolean; onBusyChange: (busy: boolean) => void }) {
+  const { call } = usePanel()
+  const [data, setData] = useState<AgentModels>(), [error, setError] = useState<Error>(), [loading, setLoading] = useState(false)
+  const mounted = useRef(true), pending = useRef(false)
+  const reload = useCallback(async () => {
+    if (pending.current) return
+    pending.current = true
+    setLoading(true)
+    try {
+      const result = await call('GET agent-profiles/:id/models', { id: 'orchestrator' })
+      if (!mounted.current) return
+      setData(previous => result.status === 'unavailable' && previous?.runtime === result.runtime ? { ...result, models: previous.models } : result)
+      setError(result.status === 'unavailable' ? new Error(result.detail) : undefined)
+    } catch (failure) {
+      if (mounted.current) setError(failure instanceof Error ? failure : new Error(String(failure)))
+    } finally {
+      pending.current = false
+      if (mounted.current) setLoading(false)
+    }
+  }, [call])
+  useEffect(() => { mounted.current = true; void reload(); return () => { mounted.current = false } }, [reload])
+  const action = useMutation(() => reload())
+  useEffect(() => { onBusyChange(action.busy); return () => onBusyChange(false) }, [action.busy, onBusyChange])
+  const label = (id: string) => data?.models.find(model => model.id === id)?.label || id
+  const unavailable = !data || !!error || data.status !== 'available' || !data.models.length
+  return <div className="fc-model-picker">
+    <label className="fc-model-control" title="选择模型">
+      <span aria-hidden="true">{!data && !error ? '加载中…' : label(data?.current_model ?? data?.default_model ?? '') || '选择模型'}</span>
+      <select aria-label="当前 Agent 模型" value={data?.configured_model ?? ''} disabled={disabled || action.busy || unavailable || loading && !data} onChange={event => {
+        if (data) void action.mutate('PUT agent-profiles/:id/model', { id: data.agent_id, body: { expected_version: data.version, model: event.target.value } })
+      }}>
+        <option value="">{!data && !error ? '加载中…' : label(data?.default_model ?? '') || '默认模型'}</option>
+        {data?.configured_model && !data.models.some(model => model.id === data.configured_model) && <option disabled value={data.configured_model}>{label(data.current_model)} · 当前配置</option>}
+        {data?.models.map(model => <option key={model.id} value={model.id}>{model.label}</option>)}
+      </select>
+    </label>
+    <AgentReasoningEffort compact label="当前 Agent 思考强度" model={data?.models.find(model => model.id === data.current_model)} defaultEffort={data?.default_reasoning_effort}
+      value={data?.configured_reasoning_effort ?? ''} disabled={disabled || action.busy || unavailable} onChange={value => {
+        if (data) void action.mutate('PUT agent-profiles/:id/model', { id: data.agent_id,
+          body: { expected_version: data.version, model: data.configured_model, reasoning_effort: value } })
+      }} />
+    {(error || data?.status !== 'available' || action.error) && <small role="status">{action.error || error?.message || data?.detail}</small>}
+  </div>
+}

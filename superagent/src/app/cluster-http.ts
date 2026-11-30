@@ -1,0 +1,278 @@
+/** Local-owner routes shared by the DSH panel host and isolated local development host. */
+import { z } from 'zod'
+import { MAX_ATTACHMENT_BYTES, type AttachmentRef, type AttachmentUpload, type ModelAttachment } from '../cluster/attachment-model.ts'
+import type { IncomingHttpHeaders } from 'node:http'
+import type { EngineForCluster } from '../core/engine.ts'
+import { type ApproveStage, type SubmitGoal, type RequestPlan, type SaveEnvelope, type TaskGroup,
+  type TaskGroupDetail, type Versioned, type ClusterEvent, type RuntimeProfile, type TaskMessage, type TaskMessageInput } from '../cluster/model.ts'
+import { ClusterError } from '../cluster/model.ts'
+import { artifactFile, readArtifact } from '../cluster/visuals.ts'
+import type { VisualArtifact } from '../cluster/visual-model.ts'
+import type { FileResponse } from './file-response.ts'
+import type { Store } from './store.ts'
+import { Orchestrator } from '../cluster/orchestrator.ts'
+import type { ProjectMemoryView } from '../cluster/project-memory.ts'
+import { ClusterSettings } from '../cluster/configuration.ts'
+import type { ProviderUsage } from '../cluster/usage-model.ts'
+import { tokenUsage, type TokenUsageReport } from '../cluster/token-usage.ts'
+import type { RuntimeAccount } from '../cluster/runtime-account.ts'
+import type { AgentFields, AgentProfile, RuntimeConfiguration, SaveRuntime, SaveAgent, ProfileVersion, HarnessSettings, SaveHarness } from '../cluster/configuration-model.ts'
+import type { InstallSkill, ProjectSkill, SkillLibrary } from '../cluster/configuration-model.ts'
+import type { MemoryContext, MemoryEntry, MemoryJob, MemoryView } from '../cluster/memory-model.ts'
+import { TaskProjects, projectFolders } from '../cluster/projects.ts'
+import { environmentCatalog } from '../cluster/project-environment.ts'
+import type { EnvironmentCatalog, ProjectEnvironment } from '../cluster/model.ts'
+import type { TaskProject, ProjectFolders } from '../cluster/model.ts'
+import type { HistoryQuery, HistoryResult } from '../cluster/history.ts'
+import type { NativeDispatcher } from '../executor/dispatcher.ts'
+import type { AgentModels, SaveAgentModel, RuntimeCatalog } from '../cluster/configuration-model.ts'
+import { taskSteering, type SteeringInput, type SteeringReceipt, type SteeringTarget } from '../cluster/steering.ts'
+import type { Conversation, ConversationPage, StartConversation, ChatInput, ConversationTaskInput } from '../cluster/conversations.ts'
+import type { ChatToolAnswer } from '../cluster/chat-tools.ts'
+
+interface Mutation { idempotency_key: string }
+export interface ClusterApi {
+  'GET artifacts/:id': { query: { scope_id: string }; response: VisualArtifact }
+  'GET artifacts/:id/preview': { query: { scope_id: string }; response: FileResponse }
+  'GET artifacts/:id/download': { query: { scope_id: string }; response: FileResponse }
+  'GET conversations': { response: { items: Conversation[] } }
+  'POST conversations': Mutation & { body: StartConversation; response: ConversationPage }
+  'GET conversations/:id': { query?: { before_seq?: number }; response: ConversationPage }
+  'POST conversations/:id/messages': Mutation & { body: ChatInput; response: ConversationPage }
+  'POST conversations/:id/tool-requests/:request/respond': Mutation & { body: ChatToolAnswer; response: ConversationPage }
+  'POST conversations/:id/plan': Mutation & { body: ConversationTaskInput; response: ConversationPage }
+  'POST conversations/:id/stop': Mutation & { body: Record<string, never>; response: { stopped: string } }
+  'GET conversations/:id/attachments': { response: AttachmentRef[] }
+  'GET projects/:id/memory': { response: ProjectMemoryView }
+  'GET projects/:id/memory/file': { query: { path: string }; response: { content: string } }
+  'POST attachments': Mutation & { body: AttachmentUpload; response: AttachmentRef }
+  'GET attachments/:id': { response: ModelAttachment }
+  'DELETE attachments/:id': Mutation & { response: { deleted: string } }
+  'GET task-groups/:id/attachments': { response: AttachmentRef[] }
+  'GET projects': { query?: { include_deleted?: '1' }; response: TaskProject[] }
+  'POST projects': Mutation & { body: { name: string; working_directory?: string }; response: TaskProject }
+  'GET project-folders': { query?: { path?: string }; response: ProjectFolders }
+  'GET projects/:id/environments': { response: EnvironmentCatalog }
+  'PUT projects/:id/environment': Mutation & { body: Versioned & { environment: ProjectEnvironment }; response: TaskProject }
+  'DELETE projects/:id': Mutation & { body: Versioned; response: { deleted: string } }
+  'DELETE projects/:id/permanent': Mutation & { body: Versioned & { confirm_name: string }; response: { purged: string } }
+  'PUT task-groups/:id/project': Mutation & { body: Versioned & { project_id: string }; response: TaskGroupDetail }
+  'POST task-groups/:id/history/query': Mutation & { body: HistoryQuery; response: HistoryResult }
+  'GET harness-settings': { response: HarnessSettings }
+  'PUT harness-settings': Mutation & { body: SaveHarness; response: HarnessSettings }
+  'GET task-groups': { query?: { project_id?: string; unassigned?: '1' }; response: { items: TaskGroup[]; last_seq: number } }
+  'POST task-groups': Mutation & { body: SubmitGoal; response: TaskGroupDetail }
+  'GET task-groups/:id': { response: TaskGroupDetail }
+  'GET task-groups/:id/steering': { response: { targets: SteeringTarget[]; receipts: SteeringReceipt[] } }
+  'POST task-groups/:id/steering': Mutation & { body: SteeringInput; response: SteeringReceipt }
+  'POST task-groups/:id/messages': Mutation & { body: TaskMessageInput; response: TaskMessage }
+  'GET task-groups/:id/messages': { response: { items: TaskMessage[] } }
+  'POST task-groups/:id/messages/:messageId/steer': Mutation & { body: { target_id: string }; response: TaskMessage }
+  'POST task-groups/:id/messages/:messageId/withdraw': Mutation & { body: Record<string, never>; response: TaskMessage }
+  'GET task-groups/:id/activity': { query?: { after_event?: number; after_entry?: number; latest?: '1'; before_event?: number; before_entry?: number; view?: 'chat' }; response: {
+    events: ClusterEvent[]; entries: MemoryEntry[]; next_event: number; next_entry: number; has_more: boolean
+    before_event: number; before_entry: number; has_older: boolean
+  } }
+  'POST task-groups/:id/plan-requests': Mutation & { body: RequestPlan; response: TaskGroupDetail }
+  'PUT task-groups/:id/execution': Mutation & { body: SaveEnvelope; response: TaskGroupDetail }
+  'POST task-groups/:id/approvals': Mutation & { body: ApproveStage; response: TaskGroupDetail }
+  'POST task-groups/:id/stop': Mutation & { body: Versioned; response: TaskGroupDetail }
+  'POST task-groups/:id/resume': Mutation & { body: Versioned; response: TaskGroupDetail }
+  'POST task-groups/:id/native-requests/:request/respond': Mutation & { body: Versioned & { decision: 'approve' | 'reject'; answers?: Record<string, string[]> }; response: { answered: string } }
+  'GET task-groups/:id/memory': { query?: { after_seq?: number; ticket_id?: string }; response: MemoryView }
+  'GET task-groups/:id/memory/context': { query?: { ticket_id?: string }; response: MemoryContext }
+  'GET task-groups/:id/memory/entries/:seq': { query?: { ticket_id?: string }; response: MemoryEntry }
+  'POST task-groups/:id/memory/notes': Mutation & { body: Versioned & { text: string; ticket_id?: string }; response: MemoryEntry[] }
+  'POST task-groups/:id/memory/compact': Mutation & { body: Versioned & { ticket_id?: string }; response: { job: MemoryJob | null } }
+  'POST task-groups/:id/memory/handoffs': Mutation & { body: Versioned & { source_ticket_id: string; target_ticket_id: string; source_ids: number[] }; response: MemoryJob }
+  'GET runtime-profiles': { response: RuntimeProfile[] }
+  'GET provider-usage': { query?: { refresh?: '1' }; response: ProviderUsage[] }
+  'GET token-usage': { response: TokenUsageReport }
+  'GET runtime-profiles/:id/account': { query?: { refresh?: '1' }; response: RuntimeAccount }
+  'GET runtime-profiles/:id/models': { query?: { refresh?: '1'; model?: string }; response: RuntimeCatalog }
+  'PUT runtime-profiles/:id': Mutation & { body: SaveRuntime; response: RuntimeConfiguration }
+  'POST runtime-profiles/:id/check': Mutation & { body: ProfileVersion; response: RuntimeConfiguration }
+  'GET agent-profiles': { response: AgentProfile[] }
+  'GET agent-profiles/:id/models': { query?: { refresh?: '1' }; response: AgentModels }
+  'PUT agent-profiles/:id/model': Mutation & { body: SaveAgentModel; response: AgentProfile }
+  'GET project-skills': { response: SkillLibrary }
+  'POST project-skills': Mutation & { body: InstallSkill; response: ProjectSkill }
+  'DELETE project-skills/:id': Mutation & { body: ProfileVersion; response: { deleted: string } }
+  'POST agent-profiles': Mutation & { body: AgentFields; response: AgentProfile }
+  'PUT agent-profiles/:id': Mutation & { body: SaveAgent; response: AgentProfile }
+  'DELETE agent-profiles/:id': Mutation & { body: ProfileVersion; response: { deleted: string } }
+  'GET events': { query?: { after_seq?: number }; response: { items: ClusterEvent[]; last_seq: number; has_more: boolean } }
+}
+export interface ManagementInput {
+  params: Record<string, string>; query: Record<string, string>; body: (maxBytes?: number) => Promise<unknown>; headers: IncomingHttpHeaders
+}
+export type ManagementRoutes = Record<string, (input: ManagementInput) => unknown>
+export const LOCAL_OWNER = 'local-owner'
+export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrator = new Orchestrator(store, engine), secretsFile?: string, native?: NativeDispatcher): ManagementRoutes {
+  const settings = new ClusterSettings(store, secretsFile)
+  const projects = new TaskProjects(store)
+  // This identity is assigned by the loopback host, never taken from a JSON body or a model message.
+  // The future authenticated LAN gateway must supply its verified owner at its own boundary.
+  const identity = (headers: IncomingHttpHeaders) => {
+    const key = headers['idempotency-key']
+    if (typeof key !== 'string') throw new ClusterError(400, 'idempotency_key_required', '请提供 Idempotency-Key 请求头。')
+    return { actor: LOCAL_OWNER, idempotency_key: key }
+  }
+  return {
+    'GET artifacts/:id': ({ params, query }) => readArtifact(store, params.id!, query.scope_id ?? '', LOCAL_OWNER),
+    'GET artifacts/:id/preview': ({ params, query }) => artifactFile(readArtifact(store, params.id!, query.scope_id ?? '', LOCAL_OWNER), true),
+    'GET artifacts/:id/download': ({ params, query }) => artifactFile(readArtifact(store, params.id!, query.scope_id ?? '', LOCAL_OWNER), false),
+    'GET conversations': () => ({ items: orchestrator.conversations.list(LOCAL_OWNER) }),
+    'POST conversations': async ({ body, headers }) => {
+      const result = orchestrator.conversations.start(await body() as StartConversation, identity(headers)); orchestrator.wake(); return result
+    },
+    'GET conversations/:id': ({ params, query }) => orchestrator.conversations.page(params.id!, LOCAL_OWNER, query.before_seq ? Number(query.before_seq) : undefined),
+    'POST conversations/:id/messages': async ({ params, body, headers }) => orchestrator.conversations.send(params.id!, await body() as ChatInput, identity(headers)),
+    'POST conversations/:id/tool-requests/:request/respond': async ({ params, body, headers }) =>
+      orchestrator.conversations.answerTool(params.id!, params.request!, await body() as ChatToolAnswer, identity(headers)),
+    'POST conversations/:id/plan': async ({ params, body, headers }) => {
+      const result = orchestrator.conversations.plan(params.id!, await body() as ConversationTaskInput, identity(headers)); orchestrator.wake(); return result
+    },
+    'POST conversations/:id/stop': ({ params, headers }) => {
+      orchestrator.stopConversation(params.id!, identity(headers)); return { stopped: params.id! }
+    },
+    'GET conversations/:id/attachments': ({ params }) => {
+      const chat = orchestrator.conversations.get(params.id!, LOCAL_OWNER)
+      return store.cluster.attachments.list(chat.task_id ?? chat.id, LOCAL_OWNER)
+    },
+    'POST attachments': async ({ body, headers }) => { const { idempotency_key } = identity(headers); const input = await body(Math.ceil(MAX_ATTACHMENT_BYTES / 3) * 4 + 4096); return store.cluster.attachments.save(input, LOCAL_OWNER, idempotency_key) },
+    'GET attachments/:id': ({ params }) => store.cluster.attachments.read(params.id!, LOCAL_OWNER),
+    'DELETE attachments/:id': ({ params, headers }) => { identity(headers); return store.atomic(() => store.cluster.attachments.remove(params.id!, LOCAL_OWNER)) },
+    'GET task-groups/:id/attachments': ({ params }) => { engine.taskGroup(params.id!, LOCAL_OWNER); return store.cluster.attachments.list(params.id!, LOCAL_OWNER) },
+    'GET projects': ({ query }) => projects.list(LOCAL_OWNER, query.include_deleted === '1'),
+    'GET projects/:id/memory': ({ params }) => orchestrator.projectMemory.view(params.id!, LOCAL_OWNER),
+    'GET projects/:id/memory/file': ({ params, query }) => orchestrator.projectMemory.file(params.id!, LOCAL_OWNER, query.path ?? ''),
+    'GET project-folders': ({ query }) => projectFolders(query.path),
+    'GET projects/:id/environments': ({ params }) => {
+      const project = projects.list(LOCAL_OWNER).find(item => item.id === params.id)
+      if (!project) throw new ClusterError(403, 'project_scope', '项目不存在、已删除或无权使用。')
+      return environmentCatalog(project.working_directory)
+    },
+    'PUT projects/:id/environment': async ({ params, body, headers }) => projects.saveEnvironment(params.id!, await body(), identity(headers)),
+    'POST projects': async ({ body, headers }) => projects.create(await body(), identity(headers)),
+    'DELETE projects/:id': async ({ params, body, headers }) => projects.remove(params.id!, await body(), identity(headers)),
+    'DELETE projects/:id/permanent': async ({ params, body, headers }) => projects.purge(params.id!, await body(), identity(headers)),
+    'PUT task-groups/:id/project': async ({ params, body, headers }) => engine.assignTaskProject(params.id!, await body(), identity(headers)),
+    'POST task-groups/:id/history/query': async ({ params, body }) => orchestrator.history.query(params.id!, LOCAL_OWNER, await body()),
+    'GET harness-settings': () => settings.harness(),
+    'PUT harness-settings': async ({ body, headers }) => settings.saveHarness(await body(), identity(headers)),
+    'GET task-groups/:id/memory': ({ params, query }) => orchestrator.memory.view(params.id!, LOCAL_OWNER,
+      z.coerce.number().int().nonnegative().default(0).parse(query.after_seq), query.ticket_id),
+    'GET task-groups/:id/memory/context': ({ params, query }) => orchestrator.memory.context(params.id!, LOCAL_OWNER, query.ticket_id),
+    'GET task-groups/:id/memory/entries/:seq': ({ params, query }) => orchestrator.memory.entry(params.id!,
+      z.coerce.number().int().positive().parse(params.seq), LOCAL_OWNER, query.ticket_id),
+    'POST task-groups/:id/memory/notes': async ({ params, body, headers }) => {
+      const result = orchestrator.memory.note(params.id!, await body(), identity(headers))
+      orchestrator.memory.queueCompact(params.id!, result[0]?.scope); orchestrator.wake()
+      orchestrator.memory.queueCompact(params.id!)
+      return result
+    },
+    'POST task-groups/:id/memory/compact': async ({ params, body, headers }) => {
+      const job = orchestrator.memory.compact(params.id!, await body(), identity(headers))
+      orchestrator.projectMemory.queue(params.id!, true)
+      orchestrator.wake()
+      return { job: job ?? null }
+    },
+    'POST task-groups/:id/memory/handoffs': async ({ params, body, headers }) => {
+      const result = orchestrator.memory.handoff(params.id!, await body(), identity(headers))
+      orchestrator.wake()
+      return result
+    },
+    'GET task-groups': ({ query }) => store.atomic(() => ({ items: store.cluster.groups.list().filter(task => task.owner === LOCAL_OWNER
+      && (!query.project_id || task.project_id === query.project_id) && (query.unassigned !== '1' || !task.project_id)), last_seq: store.cluster.events.lastSeq() })),
+    'POST task-groups': async ({ body, headers }) => {
+      const result = engine.submitTaskGoal(await body() as SubmitGoal, identity(headers), settings.harness().permission_mode)
+      orchestrator.wake()
+      return result
+    },
+    'GET task-groups/:id': ({ params }) => engine.taskGroup(params.id!, LOCAL_OWNER),
+    'GET task-groups/:id/steering': ({ params }) => taskSteering(store).view(params.id!, LOCAL_OWNER),
+    'POST task-groups/:id/steering': async ({ params, body, headers }) => taskSteering(store).send(params.id!, await body(), identity(headers)),
+    'POST task-groups/:id/messages': async ({ params, body, headers }) => orchestrator.message(params.id!, await body(), identity(headers)),
+    'GET task-groups/:id/messages': ({ params }) => orchestrator.queuedMessages(params.id!, LOCAL_OWNER),
+    'POST task-groups/:id/messages/:messageId/steer': async ({ params, body, headers }) => orchestrator.steerMessage(params.id!, params.messageId!, await body(), identity(headers)),
+    'POST task-groups/:id/messages/:messageId/withdraw': async ({ params, body }) => {
+      z.object({}).strict().parse(await body())
+      return orchestrator.withdrawMessage(params.id!, params.messageId!, LOCAL_OWNER)
+    },
+    'GET task-groups/:id/activity': ({ params, query }) => store.atomic(() => {
+      const detail = engine.taskGroup(params.id!, LOCAL_OWNER)
+      const afterEvent = z.coerce.number().int().nonnegative().default(0).parse(query.after_event)
+      const afterEntry = z.coerce.number().int().nonnegative().default(0).parse(query.after_entry)
+      const beforeEvent = z.coerce.number().int().nonnegative().optional().parse(query.before_event)
+      const beforeEntry = z.coerce.number().int().nonnegative().optional().parse(query.before_entry)
+      const latest = query.latest === '1'
+      const chat = query.view === 'chat'
+      const filter = (table: string) => !chat ? '' : table === 'cluster_event'
+        ? `AND (json_extract(value,'$.type') LIKE 'conversation.%' OR json_extract(value,'$.type') LIKE 'steering.%'
+          OR json_extract(value,'$.type') LIKE 'collaboration.%' OR json_extract(value,'$.type') IN
+           ('planning.queued','self_check.queued','self_check.result','planning.started','planning.failed','plan.revised','execution.prepared','execution.blocked','orchestrator.notice_failed','approval.approved','approval.rejected','task.cancelling','task.cancelled'))`
+        : `AND scope='' AND (json_extract(value,'$.kind') LIKE 'user.%' OR json_extract(value,'$.kind')='plan'
+          OR (json_extract(value,'$.kind')='agent.reply' AND json_extract(value,'$.role')='orchestrator'))`
+      const tail = <T,>(table: string, before: number | undefined): T[] => store.db.prepare(`SELECT seq,value FROM ${table} WHERE group_id=? ${filter(table)}
+        ${before === undefined ? '' : 'AND seq<?'} ORDER BY seq DESC LIMIT 101`).all(...(before === undefined ? [params.id!] : [params.id!, before]))
+        .map(row => ({ ...JSON.parse(String(row.value)), seq: Number(row.seq) }) as T)
+      const forward = <T,>(table: string, after: number): T[] => store.db.prepare(`SELECT seq,value FROM ${table} WHERE group_id=? AND seq>? ${filter(table)} ORDER BY seq LIMIT 101`)
+        .all(params.id!, after).map(row => ({ ...JSON.parse(String(row.value)), seq: Number(row.seq) }) as T)
+      const events = latest ? tail<ClusterEvent>('cluster_event', beforeEvent) : forward<ClusterEvent>('cluster_event', afterEvent)
+      const entries = latest ? tail<MemoryEntry>('cluster_memory_entry', beforeEntry) : forward<MemoryEntry>('cluster_memory_entry', afterEntry)
+      // Old failed tasks stored the reason only on the job. Enrich the latest failure without rewriting history.
+      const failure = detail.events.findLast(event => event.type === 'planning.failed')
+      for (const event of events) if (event.seq === failure?.seq && !event.data.reason && detail.task.planning?.state === 'failed')
+        event.data = { ...event.data, reason: detail.task.planning.error }
+      const blocked = detail.events.findLast(event => event.type === 'execution.blocked')
+      for (const event of events) if (event.seq === blocked?.seq && !event.data.reason && detail.task.stage === 'waiting_input'
+        && !detail.task.paused && event.version === detail.task.version) event.data = { ...event.data, reason: detail.task.blocker }
+      const pageEvents = events.slice(0, 100), pageEntries = entries.slice(0, 100)
+      if (latest) { pageEvents.reverse(); pageEntries.reverse() }
+      return { events: pageEvents, entries: pageEntries, next_event: pageEvents.at(-1)?.seq ?? afterEvent,
+        next_entry: pageEntries.at(-1)?.seq ?? afterEntry, has_more: !latest && (events.length > 100 || entries.length > 100),
+        before_event: pageEvents[0]?.seq ?? beforeEvent ?? 0, before_entry: pageEntries[0]?.seq ?? beforeEntry ?? 0,
+        has_older: latest && (events.length > 100 || entries.length > 100) }
+    }),
+    'POST task-groups/:id/plan-requests': async ({ params, body, headers }) => {
+      const result = engine.requestTaskPlan(params.id!, await body() as RequestPlan, identity(headers))
+      orchestrator.wake()
+      return result
+    },
+    'PUT task-groups/:id/execution': async ({ params, body, headers }) => engine.saveTaskEnvelope(params.id!, await body() as SaveEnvelope, identity(headers)),
+    'POST task-groups/:id/approvals': async ({ params, body, headers }) => engine.approveTaskStage(params.id!, await body() as ApproveStage, identity(headers)),
+    'POST task-groups/:id/stop': async ({ params, body, headers }) => {
+      const result = engine.stopTaskGroup(params.id!, await body() as Versioned, identity(headers))
+      if (engine.taskGroup(params.id!, identity(headers).actor).task.version === result.task.version) orchestrator.cancel(params.id!)
+      return result
+    },
+    'POST task-groups/:id/native-requests/:request/respond': async ({ params, body, headers }) => {
+      if (!native) throw new ClusterError(503, 'native_unavailable', '当前宿主没有原生执行服务。')
+      return native.respond(params.id!, params.request!, await body(), identity(headers))
+    },
+    'POST task-groups/:id/resume': async ({ params, body, headers }) => engine.resumeTaskExecution(params.id!, await body() as Versioned, identity(headers)),
+    'GET runtime-profiles': () => settings.profiles(),
+    'GET provider-usage': ({ query }) => settings.usage(query.refresh === '1'),
+    'GET token-usage': () => tokenUsage(store),
+    'GET runtime-profiles/:id/account': ({ params, query }) => settings.account(params.id!, query.refresh === '1'),
+    'GET runtime-profiles/:id/models': ({ params, query }) => settings.runtimeCatalog(params.id!, query.refresh === '1', query.model),
+    'PUT runtime-profiles/:id': async ({ params, body, headers }) => settings.saveRuntime(params.id!, await body(), identity(headers)),
+    'POST runtime-profiles/:id/check': async ({ params, body, headers }) => settings.checkRuntime(params.id!, await body(), identity(headers)),
+    'GET agent-profiles': () => settings.agents(),
+    'GET agent-profiles/:id/models': ({ params, query }) => settings.agentModels(params.id!, query.refresh === '1'),
+    'PUT agent-profiles/:id/model': async ({ params, body, headers }) => settings.saveAgentModel(params.id!, await body(), identity(headers)),
+    'GET project-skills': () => settings.skills(),
+    'POST project-skills': async ({ body, headers }) => settings.installSkill(await body(), identity(headers)),
+    'DELETE project-skills/:id': async ({ params, body, headers }) => settings.uninstallSkill(params.id!, await body(), identity(headers)),
+    'POST agent-profiles': async ({ body, headers }) => settings.saveAgentProfile(undefined, await body(4 * 1024 * 1024), identity(headers)),
+    'PUT agent-profiles/:id': async ({ params, body, headers }) => settings.saveAgentProfile(params.id!, await body(4 * 1024 * 1024), identity(headers)),
+    'DELETE agent-profiles/:id': async ({ params, body, headers }) => settings.deleteAgent(params.id!, await body(), identity(headers)),
+    'GET events': ({ query }) => store.atomic(() => {
+      const after = z.coerce.number().int().nonnegative().default(0).parse(query.after_seq)
+      const items = store.cluster.events.list(after, undefined, 201)
+      const visible = items.slice(0, 200).filter(event => store.cluster.groups.get(event.task_group_id)?.owner === LOCAL_OWNER)
+      return { items: visible, last_seq: visible.at(-1)?.seq ?? after, has_more: items.length > 200 }
+    }),
+  }
+}

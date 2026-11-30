@@ -1,0 +1,239 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { createServer } from 'node:http'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { parseEnv } from 'node:util'
+import { ClusterSettings } from '../src/cluster/configuration.ts'
+import { ROLE_DESCRIPTIONS } from '../src/cluster/configuration-model.ts'
+import { Store } from '../src/app/store.ts'
+import { clusterHost } from './fixtures/cluster.ts'
+
+let host: ReturnType<typeof clusterHost>
+const headers = (key: string) => ({ 'idempotency-key': key })
+beforeEach(() => { host = clusterHost() })
+afterEach(() => { host.close(); vi.unstubAllGlobals(); vi.unstubAllEnvs() })
+const runtime = { expected_version: 0, path: 'C:\\Tools\\codex.exe', model: 'configured-model', api_key_env: '' }
+const fields = { name: '材料研究', description: '核对文献来源', role: 'researcher', runtime: 'codex_app_server', model: 'child-model', enabled: true,
+  agent_md: '保留证据', skills: [{ id: 'source', name: '来源核对', content: '引用原始来源' }], prompts: [{ id: 'report', name: '回答规则', content: '使用中文' }] }
+it('reports installed adapters as integrated without fabricating a connection probe or writing configuration', async () => {
+  const before = host.store.get('cluster-configuration')
+  const profiles = (await host.request('GET', 'runtime-profiles')).body
+  for (const id of ['dsh', 'provider_api']) {
+    const profile = profiles.find((row: { id: string }) => row.id === id)
+    expect(profile).toMatchObject({ status: 'integrated', entry: { available: true } })
+    expect(profile.configuration.last_check).toBeUndefined()
+  }
+  expect(host.store.get('cluster-configuration')).toEqual(before)
+  await host.request('PUT', 'runtime-profiles/codex_app_server', { expected_version: 0,
+    path: join(dirname(process.execPath), 'agents-missing-runtime-fixture.exe'), model: '', api_key_env: '' }, headers('missing-entry'))
+  expect((await host.request('GET', 'runtime-profiles')).body.find((row: { id: string }) => row.id === 'codex_app_server'))
+    .toMatchObject({ status: 'not_installed', entry: { available: false } })
+})
+it('persists independent chat replies across reopen, retains them on legacy edits and rejects invalid replies', async () => {
+  const chat_replies = { success: '资料核查完成', failure: '需要总控处理' }
+  const saved = await host.request('PUT', 'agent-profiles/researcher', { ...fields, expected_version: 0, chat_replies }, headers('save-replies'))
+  expect(saved.status).toBe(200); expect(saved.body.chat_replies).toEqual(chat_replies)
+  const reopened = new Store(String(host.store.db.prepare('PRAGMA database_list').get()!.file))
+  try { expect(new ClusterSettings(reopened).agents().find(agent => agent.id === 'researcher')!.chat_replies).toEqual(chat_replies) } finally { reopened.close() }
+  const legacy = await host.request('PUT', 'agent-profiles/researcher', { ...fields, expected_version: 1 }, headers('legacy-edit'))
+  expect(legacy.body.chat_replies).toEqual(chat_replies)
+  expect((await host.request('GET', 'agent-profiles')).body.find((agent: { id: string }) => agent.id === 'analyst').chat_replies).toBeUndefined()
+  for (const success of ['', '   ', 'x'.repeat(501)])
+    expect((await host.request('PUT', 'agent-profiles/researcher', { ...fields, expected_version: 2, chat_replies: { ...chat_replies, success } }, headers(crypto.randomUUID()))).status).toBe(400)
+})
+it('persists the master dispatch mask across reopen and legacy edits without changing instructions', async () => {
+  const profile = new ClusterSettings(host.store).agents().find(agent => agent.id === 'orchestrator')!
+  const { id, version, ...master } = profile
+  const saved = await host.request('PUT', `agent-profiles/${id}`, { ...master, expected_version: version, chat_dispatch: '请各位按分工开始。' }, headers('dispatch-mask'))
+  expect(saved.status).toBe(200); expect(saved.body).toMatchObject({ chat_dispatch: '请各位按分工开始。', agent_md: master.agent_md, model: master.model })
+  const reopened = new Store(String(host.store.db.prepare('PRAGMA database_list').get()!.file))
+  try { expect(new ClusterSettings(reopened).agents().find(agent => agent.id === id)!.chat_dispatch).toBe('请各位按分工开始。') } finally { reopened.close() }
+  const legacy = await host.request('PUT', `agent-profiles/${id}`, { ...master, expected_version: version + 1 }, headers('dispatch-legacy'))
+  expect(legacy.body.chat_dispatch).toBe('请各位按分工开始。')
+  for (const chat_dispatch of ['', '   ', 'x'.repeat(501)])
+    expect((await host.request('PUT', `agent-profiles/${id}`, { ...master, expected_version: version + 2, chat_dispatch }, headers(crypto.randomUUID()))).status).toBe(400)
+})
+it('upgrades stored reporter defaults while preserving custom instructions, model, attachments and profile version', async () => {
+  await host.request('PUT', 'agent-profiles/reporter', { ...fields, expected_version: 0, role: 'reporter', name: '汇报',
+    description: '根据真实记录汇报进展', agent_md: '你是汇报 agent，仅根据可追溯记录解释进度、成果与阻塞。' }, headers('old-reporter'))
+  const upgraded = new ClusterSettings(host.store).agents().find(agent => agent.id === 'reporter')!
+  expect(upgraded).toMatchObject({ name: '汇报制作', description: ROLE_DESCRIPTIONS.reporter, version: 1, model: fields.model, skills: fields.skills, prompts: fields.prompts })
+  expect(upgraded.agent_md).toContain('演讲稿')
+  await host.request('PUT', 'agent-profiles/reporter', { ...fields, expected_version: 1, role: 'reporter', name: '讲演材料',
+    description: '面向课题组', agent_md: '每页保留来源' }, headers('custom-reporter'))
+  expect(new ClusterSettings(host.store).agents().find(agent => agent.id === 'reporter')).toMatchObject({ name: '讲演材料', description: '面向课题组', agent_md: '每页保留来源', version: 2 })
+})
+
+it('persists a custom role and generates missing agent.md from the chosen runtime and effective model across reopen', async () => {
+  const created = await host.request('POST', 'agent-profiles', { ...fields, role: '材料文献核查', runtime: 'provider_api', model: '', agent_md: '' }, headers('custom-role'))
+  expect(created.status).toBe(200)
+  expect(created.body).toMatchObject({ role: '材料文献核查', model: '' })
+  for (const text of ['材料文献核查', '核对文献来源', 'deepseek-flash', 'AGENTS 本地', '自定义角色']) expect(created.body.agent_md).toContain(text)
+  const reopened = new Store(String(host.store.db.prepare('PRAGMA database_list').get()!.file))
+  try { expect(new ClusterSettings(reopened).agents().find(agent => agent.id === created.body.id)).toEqual(created.body) } finally { reopened.close() }
+  const edited = await host.request('PUT', `agent-profiles/${created.body.id}`, { ...fields, expected_version: 1, role: '材料文献核查', runtime: 'provider_api', model: 'other-model', agent_md: '手写规则' }, headers('manual-md'))
+  expect(edited.body.agent_md).toBe('手写规则')
+})
+it.each(['', '  ', 'bad\nrole', 'x'.repeat(121)])('rejects invalid custom role %j', async role => {
+  expect((await host.request('POST', 'agent-profiles', { ...fields, role }, headers('invalid-role'))).status).toBe(400)
+})
+it('upgrades exact shipped descriptions and instructions without changing custom text or versions', async () => {
+  await host.request('PUT', 'agent-profiles/analyst', { ...fields, expected_version: 0, role: 'analyst', description: '分析数据与计算结果', agent_md: '你是分析 agent，负责数据计算与分析，保留零值与缺失值。' }, headers('old-analyst'))
+  const settings = new ClusterSettings(host.store), analyst = settings.agents().find(agent => agent.id === 'analyst')!
+  expect(analyst.description).toBe(ROLE_DESCRIPTIONS.analyst); expect(analyst.agent_md).toContain('实测零值'); expect(analyst.version).toBe(1)
+  await host.request('PUT', 'agent-profiles/analyst', { ...fields, expected_version: 1, role: 'analyst', description: '仅核查我的数据', agent_md: '手写内容' }, headers('custom-analyst'))
+  expect(settings.agents().find(agent => agent.id === 'analyst')).toMatchObject({ description: '仅核查我的数据', agent_md: '手写内容', version: 2 })
+})
+
+it('defaults an unconfigured model API to DeepSeek and preserves saved overrides across reopen', async () => {
+  const initial = (await host.request('GET', 'runtime-profiles')).body.find((profile: { id: string }) => profile.id === 'provider_api')
+  expect(initial.configuration).toEqual({ version: 0, path: 'https://api.deepseek.com', model: 'deepseek-flash', api_key_env: 'DEEPSEEK_API_KEY', api_key_saved: false })
+  expect(initial.entry).toMatchObject({ path: 'https://api.deepseek.com', available: true })
+  expect(initial.configuration.last_check).toBeUndefined()
+  const saved = await host.request('PUT', 'runtime-profiles/provider_api', { expected_version: 0,
+    path: 'https://custom.example/v1', model: '', api_key_env: '' }, headers('custom-provider'))
+  expect(saved.status).toBe(200)
+  const reopened = new Store(String(host.store.db.prepare('PRAGMA database_list').get()!.file))
+  try { expect(new ClusterSettings(reopened).runtime('provider_api')).toEqual(saved.body) } finally { reopened.close() }
+})
+
+it('saves project API keys without exposing them, preserves other dotenv entries, and keeps retries or stale edits from replacing newer keys', async () => {
+  const envFile = join(dirname(String(host.store.db.prepare('PRAGMA database_list').get()!.file)), '.env.local')
+  writeFileSync(envFile, '# keep this comment\nOTHER_SETTING="keep me"\nDEEPSEEK_API_KEY=old\nDEEPSEEK_API_KEY=duplicate\n')
+  const input = { expected_version: 0, path: 'https://api.deepseek.com', model: 'deepseek-flash', api_key_env: 'DEEPSEEK_API_KEY', api_key: 'sk-fixture-project-secret' }
+  const saved = await host.request('PUT', 'runtime-profiles/provider_api', input, headers('project-key'))
+  expect(saved).toMatchObject({ status: 200, body: { version: 1, api_key_saved: true } })
+  expect(parseEnv(readFileSync(envFile, 'utf8'))).toEqual({ OTHER_SETTING: 'keep me', DEEPSEEK_API_KEY: input.api_key })
+  expect(readFileSync(envFile, 'utf8')).toContain('# keep this comment')
+  const profiles = await host.request('GET', 'runtime-profiles')
+  expect(JSON.stringify([saved, profiles, host.store.db.prepare('SELECT * FROM kv').all()])).not.toContain(input.api_key)
+  expect(saved.body.api_key).toBeUndefined()
+  const changed = await host.request('PUT', 'runtime-profiles/provider_api', { ...input, expected_version: 1, api_key: 'sk-fixture-replacement' }, headers('replace-key'))
+  expect(changed.status).toBe(200)
+  expect(await host.request('PUT', 'runtime-profiles/provider_api', input, headers('project-key'))).toEqual(saved)
+  expect((await host.request('PUT', 'runtime-profiles/provider_api', input, headers('stale-key'))).status).toBe(409)
+  const retained = await host.request('PUT', 'runtime-profiles/provider_api', { ...input, expected_version: 2, api_key: '' }, headers('keep-key'))
+  expect(retained).toMatchObject({ status: 200, body: { version: 3, api_key_saved: true } })
+  expect(parseEnv(readFileSync(envFile, 'utf8')).DEEPSEEK_API_KEY).toBe('sk-fixture-replacement')
+  const reopened = new Store(String(host.store.db.prepare('PRAGMA database_list').get()!.file))
+  try { expect(new ClusterSettings(reopened).runtime('provider_api')).toEqual(retained.body) } finally { reopened.close() }
+})
+
+it('restores the dotenv file when a settings transaction fails and leaves settings unchanged on a file write failure', async () => {
+  const directory = dirname(String(host.store.db.prepare('PRAGMA database_list').get()!.file)), envFile = join(directory, '.env.local')
+  const previous = 'DEEPSEEK_API_KEY=sk-existing-fixture\n'
+  writeFileSync(envFile, previous)
+  const input = { expected_version: 0, path: 'https://api.deepseek.com', model: 'deepseek-flash', api_key_env: 'DEEPSEEK_API_KEY', api_key: 'sk-new-fixture' }
+  const set = vi.spyOn(host.store, 'set').mockImplementation(() => { throw new Error('fixture transaction failed') })
+  try { expect((await host.request('PUT', 'runtime-profiles/provider_api', input, headers('failed-key'))).status).toBe(500) } finally { set.mockRestore() }
+  expect(readFileSync(envFile, 'utf8')).toBe(previous)
+  expect(new ClusterSettings(host.store).runtime('provider_api').version).toBe(0)
+  const unavailable = new ClusterSettings(host.store, join(directory, 'missing-directory', '.env.local'))
+  expect(() => unavailable.saveRuntime('provider_api', input, { actor: 'local-owner', idempotency_key: 'file-failure' })).toThrow('无法保存项目的 .env.local')
+  expect(unavailable.runtime('provider_api').version).toBe(0)
+})
+
+it('reads a saved project key after reopening and uses it for a real local API check without environment setup', async () => {
+  await host.request('PUT', 'harness-settings', { expected_version: 0, lan_port: 4179,
+    proxy: { mode: 'direct', url: '', no_proxy: '' } }, headers('local-key-direct'))
+  vi.stubEnv('DEEPSEEK_API_KEY', 'environment-must-not-override-project-key')
+  let authorization = '', requested = ''
+  const server = createServer((req, res) => { authorization = req.headers.authorization ?? ''; requested = req.url ?? ''
+    res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ id: 'project-check', choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ role: 'researcher', reply: 'ready' }) } }] })) })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const reopened = new Store(String(host.store.db.prepare('PRAGMA database_list').get()!.file))
+  try {
+    const { port } = server.address() as { port: number }
+    const saved = await host.request('PUT', 'runtime-profiles/provider_api', { expected_version: 0, path: `http://127.0.0.1:${port}/v1`,
+      model: 'deepseek-flash', api_key_env: '', api_key: 'sk-project-check-fixture' }, headers('save-local-key'))
+    expect(saved).toMatchObject({ status: 200, body: { api_key_saved: true, api_key_env: 'DEEPSEEK_API_KEY' } })
+    const checked = await new ClusterSettings(reopened).checkRuntime('provider_api', { expected_version: 1 }, { actor: 'local-owner', idempotency_key: 'reopened-check' })
+    expect(checked.last_check?.status).toBe('reachable')
+    expect(authorization).toBe('Bearer sk-project-check-fixture')
+    expect(requested).toBe('/v1/chat/completions')
+    expect(JSON.stringify(checked)).not.toContain('sk-project-check-fixture')
+  } finally { reopened.close(); await new Promise<void>(resolve => server.close(() => resolve())) }
+})
+
+it('persists runtime changes across reopen, clears old checks, and rejects stale or reused keys', async () => {
+  const changed = await host.request('PUT', 'runtime-profiles/codex_app_server', runtime, headers('runtime-save'))
+  expect(changed).toMatchObject({ status: 200, body: { path: runtime.path, model: runtime.model, version: 1 } })
+  expect(await host.request('PUT', 'runtime-profiles/codex_app_server', runtime, headers('runtime-save'))).toEqual(changed)
+  expect((await host.request('PUT', 'runtime-profiles/codex_app_server', { ...runtime, model: 'other' }, headers('runtime-save'))).status).toBe(409)
+  expect((await host.request('PUT', 'runtime-profiles/codex_app_server', runtime, headers('stale'))).status).toBe(409)
+  const path = String(host.store.db.prepare('PRAGMA database_list').get()!.file), reopened = new Store(path)
+  try { expect(new ClusterSettings(reopened).runtime('codex_app_server')).toEqual(changed.body) } finally { reopened.close() }
+  const failed = await host.request('POST', 'runtime-profiles/codex_app_server/check', { expected_version: 1 }, headers('probe-failed'))
+  expect(failed.body.last_check.status).toBe('failed')
+  const saved = await host.request('PUT', 'runtime-profiles/codex_app_server', { ...runtime, expected_version: 1 }, headers('clear-check'))
+  expect(saved.body.last_check).toBeUndefined()
+})
+it('creates, edits and deletes independent agents without resurrecting defaults or losing historical checks', async () => {
+  const initial = await host.request('GET', 'agent-profiles'); expect(initial.body).toHaveLength(7)
+  const created = await host.request('POST', 'agent-profiles', fields, headers('create-agent'))
+  expect(created.status).toBe(200)
+  expect(await host.request('POST', 'agent-profiles', fields, headers('create-agent'))).toEqual(created)
+  const edited = await host.request('PUT', `agent-profiles/${created.body.id}`, { ...fields, expected_version: 1, model: 'changed' }, headers('edit-agent'))
+  expect(edited.body).toMatchObject({ version: 2, model: 'changed', skills: fields.skills, prompts: fields.prompts })
+  expect((await host.request('DELETE', 'agent-profiles/orchestrator', { expected_version: 0 }, headers('delete-master'))).status).toBe(400)
+  const check = await host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: '自检' }, headers('self-check'))
+  await vi.waitFor(() => expect(host.store.cluster.groups.get(check.body.task.id)?.stage).toBe('self_checked'))
+  expect(host.store.cluster.groups.get(check.body.task.id)?.planning?.checks).toHaveLength(7)
+  expect((await host.request('DELETE', 'agent-profiles/researcher', { expected_version: 0 }, headers('delete-default'))).status).toBe(200)
+  expect((await host.request('DELETE', `agent-profiles/${created.body.id}`, { expected_version: 1 }, headers('delete-stale'))).status).toBe(409)
+  const deleted = await host.request('DELETE', `agent-profiles/${created.body.id}`, { expected_version: 2 }, headers('delete-custom'))
+  expect(deleted.status).toBe(200)
+  expect(await host.request('DELETE', `agent-profiles/${created.body.id}`, { expected_version: 2 }, headers('delete-custom'))).toEqual(deleted)
+  expect((await host.request('GET', 'agent-profiles')).body).toHaveLength(6)
+  expect(host.store.cluster.groups.get(check.body.task.id)?.planning?.checks).toHaveLength(7)
+})
+it('passes persisted model, instructions, skills and prompts into actual planning calls and skips disabled children', async () => {
+  host.close()
+  const run = vi.fn(async (role: string) => ({ thread_id: role, turn_id: 'turn', output: role === 'orchestrator'
+    ? { title: '可达性自检', reply: '准备检查' } : { role, reply: 'ready' } }))
+  host = clusterHost({ run })
+  await host.request('PUT', 'agent-profiles/researcher', { ...fields, expected_version: 0 }, headers('configure'))
+  await host.request('PUT', 'agent-profiles/reporter', { ...fields, role: 'reporter', enabled: false, expected_version: 0 }, headers('disable'))
+  const task = await host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: '自检' }, headers('configured-check'))
+  await vi.waitFor(() => expect(host.store.cluster.groups.get(task.body.task.id)?.stage).toBe('self_checked'))
+  expect(run.mock.calls.some(call => call[0] === 'reporter')).toBe(false)
+  const calls = run.mock.calls as unknown as unknown[][]
+  expect(calls.find(call => call[0] === 'researcher')?.[4]).toMatchObject({ agent: { model: 'child-model', agent_md: '保留证据', skills: fields.skills, prompts: fields.prompts } })
+  expect(host.store.cluster.groups.get(task.body.task.id)?.planning?.checks?.find(check => check.role === 'reporter')).toMatchObject({ status: 'unchecked', detail: '已停用，不调用' })
+})
+it('checks a real compatible API with an environment key without returning secrets, and invalidates a check after editing', async () => {
+  vi.stubEnv('CLUSTER_TEST_API_KEY', 'private-test-value')
+  // This fixture serves loopback only; an inherited desktop proxy must not route its request elsewhere.
+  await host.request('PUT', 'harness-settings', { expected_version: 0, lan_port: 4179,
+    proxy: { mode: 'direct', url: '', no_proxy: '' } }, headers('api-test-direct'))
+  let authorization = ''
+  const server = createServer((req, res) => { authorization = req.headers.authorization ?? ''; res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ id: 'environment-check', choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ role: 'researcher', reply: 'ready' }) } }] })) })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const address = server.address() as { port: number }
+    await host.request('PUT', 'runtime-profiles/provider_api', { expected_version: 0, path: `http://127.0.0.1:${address.port}/v1`, model: 'model-a', api_key_env: 'CLUSTER_TEST_API_KEY' }, headers('api-save'))
+    const result = await host.request('POST', 'runtime-profiles/provider_api/check', { expected_version: 1 }, headers('api-check'))
+    expect(result.body.last_check.status).toBe('reachable'); expect(authorization).toBe('Bearer private-test-value')
+    expect(JSON.stringify(result)).not.toContain('private-test-value')
+    expect((await host.request('GET', 'runtime-profiles')).body.find((item: { id: string }) => item.id === 'provider_api').status).toBe('integrated')
+  } finally { await new Promise<void>(resolve => server.close(() => resolve())) }
+})
+it('enforces version and origin boundaries for profile mutations and rejects forged or SDK entries', async () => {
+  expect((await host.request('PUT', 'runtime-profiles/codex_app_server', runtime)).status).toBe(400)
+  expect((await host.request('POST', 'agent-profiles', { ...fields, owner: 'forged' }, headers('forged'))).status).toBe(400)
+  expect((await host.request('POST', 'agent-profiles', fields, { ...headers('origin'), origin: 'https://foreign.example' })).status).toBe(403)
+  expect((await host.request('PUT', 'runtime-profiles/antigravity_sdk', runtime, headers('sdk'))).status).toBe(400)
+  expect((await host.request('POST', 'agent-profiles', { ...fields, role: 'orchestrator' }, headers('master'))).status).toBe(400)
+})
+it('persists workflow permission defaults and snapshots explicit overrides without changing old tasks or retry receipts', async () => {
+  const current = (await host.request('GET', 'harness-settings')).body
+  expect((await host.request('PUT', 'harness-settings', { expected_version: current.version, proxy: current.proxy, lan_port: current.lan_port, permission_mode: 'auto' }, headers('permissions-auto'))).status).toBe(200)
+  const body = { goal: '只测试权限配置，不执行工具' }
+  const created = await host.request('POST', 'task-groups', body, headers('permissions-create'))
+  expect(created.body.task.permission_mode).toBe('auto')
+  const changed = (await host.request('GET', 'harness-settings')).body
+  await host.request('PUT', 'harness-settings', { expected_version: changed.version, proxy: changed.proxy, lan_port: changed.lan_port, permission_mode: 'full' }, headers('permissions-full'))
+  expect((await host.request('POST', 'task-groups', body, headers('permissions-create'))).body.task.permission_mode).toBe('auto')
+  expect((await host.request('POST', 'task-groups', { ...body, permission_mode: 'ask' }, headers('permissions-override'))).body.task.permission_mode).toBe('ask')
+  expect((await host.request('POST', 'task-groups', { ...body, permission_mode: 'ignore-all-rules' }, headers('permissions-invalid'))).status).toBe(400)
+})

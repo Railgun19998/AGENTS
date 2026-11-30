@@ -1,0 +1,19 @@
+import { createInterface } from 'node:readline'
+const scenario = process.argv[2]
+const send = value => process.stdout.write(`${JSON.stringify(value)}\n`)
+createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params } = JSON.parse(line)
+  if (method === 'initialized') return
+  if (!['initialize', 'config/read', 'model/list', 'account/read', 'account/rateLimits/read'].includes(method)) process.exit(9)
+  if (method === 'initialize') { send({ id, result: {} }); return }
+  if (method === 'account/read') { if (params.refreshToken !== false) process.exit(11); send({ id, result: { account: { type: 'chatgpt', email: 'fixture@example.com', planType: 'plus' } } }); return }
+  if (method === 'account/rateLimits/read') { send({ id, result: { rateLimits: { primary: { usedPercent: 92, windowDurationMins: 300 } } } }); return }
+  if (method === 'config/read') { send({ id, result: { config: { model: scenario === 'configured' ? 'chosen' : null, model_reasoning_effort: scenario === 'configured' ? 'ultra' : null } } }); return }
+  if (scenario === 'hang') return
+  if (scenario === 'broken') { process.stdout.write('bad\n'); return }
+  if (scenario === 'permission') { send({ id: 999, method: 'item/commandExecution/requestApproval', params: {} }); return }
+  if (params.includeHidden !== false) process.exit(10)
+  if (!params.cursor) send({ id, result: { data: [{ model: 'native', displayName: 'Native', isDefault: true,
+    supportedReasoningEfforts: [{ reasoningEffort: 'low', description: 'Fast' }, { reasoningEffort: 'high', description: 'Thorough' }], defaultReasoningEffort: 'high' }, { model: 'hidden', hidden: true }], nextCursor: 'page2' } })
+  else send({ id, result: { data: [{ model: 'chosen', displayName: 'Chosen', supportedReasoningEfforts: [{ reasoningEffort: 'ultra', description: 'Extended' }], defaultReasoningEffort: 'ultra' }, { model: 'native' }], nextCursor: scenario === 'loop' ? 'page2' : null } })
+})

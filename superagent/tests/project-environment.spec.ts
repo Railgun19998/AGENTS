@@ -1,0 +1,127 @@
+/** Project defaults persist independently, while approved execution and process routing remain fixed. */
+import { afterEach, expect, it, vi } from 'vitest'
+import { execFile, execFileSync, spawn } from 'node:child_process'
+import { PassThrough } from 'node:stream'
+import { EventEmitter } from 'node:events'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { tmpdir } from 'node:os'
+import { Store } from '../src/app/store.ts'
+import { clusterHost } from './fixtures/cluster.ts'
+import { TaskProjects } from '../src/cluster/projects.ts'
+import { environmentCatalog, verifyEnvironment, ProjectEnvironmentSchema } from '../src/cluster/project-environment.ts'
+import { spawnEnvironment, cleanupEnvironmentProcess } from '../src/executor/adapters/environment-process.ts'
+import { HarnessTools } from '../src/executor/adapters/dsh-runtime.ts'
+import type { ProjectEnvironment } from '../src/cluster/model.ts'
+
+vi.mock('node:child_process', async original => ({ ...await original<typeof import('node:child_process')>(), execFile: vi.fn(), spawn: vi.fn() }))
+const clean: (() => void)[] = []
+afterEach(() => { for (const release of clean.splice(0).reverse()) release(); vi.unstubAllEnvs(); vi.resetAllMocks() })
+const identity = () => ({ actor: 'local-owner', idempotency_key: crypto.randomUUID() })
+const id = 'a'.repeat(64)
+const docker = (): Extract<ProjectEnvironment, { kind: 'docker' }> => ({ kind: 'docker', executable: process.execPath, container_id: id, directory: '/workspace' })
+function inspection(overrides: object = {}) {
+  return { id, platform: 'linux', running: true, paused: false, privileged: false, readonly: false, network: 'none',
+    mounts: [{ Type: 'bind', Source: process.cwd(), Destination: '/workspace', RW: true }], ...overrides }
+}
+function outputs(answer: (args: string[]) => unknown) {
+  vi.mocked(execFile).mockImplementation(((...args: any[]) => {
+    const value = answer(args[1]); args.at(-1)(null, typeof value === 'string' ? value : JSON.stringify(value), '')
+    return new EventEmitter()
+  }) as any)
+}
+it('saves each project environment with owner/version/idempotency checks and survives reopen', async () => {
+  const host = clusterHost(); clean.push(host.close)
+  const second = new TaskProjects(host.store).create({ name: 'second' }, identity())
+  const request = { expected_version: 1, environment: docker() }, key = identity().idempotency_key
+  const result = await host.request('PUT', 'projects/fixture-project/environment', request, { 'idempotency-key': key })
+  expect(result).toMatchObject({ status: 200, body: { version: 2, environment: docker() } })
+  expect(await host.request('PUT', 'projects/fixture-project/environment', request, { 'idempotency-key': key })).toEqual(result)
+  expect((await host.request('PUT', 'projects/fixture-project/environment', { ...request, environment: { kind: 'local' } }, { 'idempotency-key': key })).status).toBe(409)
+  expect((await host.request('PUT', 'projects/fixture-project/environment', request, { 'idempotency-key': 'stale' })).status).toBe(409)
+  expect(host.store.cluster.projects.get(second.id)?.environment).toBeUndefined()
+  expect(() => new TaskProjects(host.store).saveEnvironment('fixture-project', { ...request, expected_version: 2 }, { ...identity(), actor: 'other' })).toThrow('无权')
+  const reopened = new Store(String(host.store.db.prepare('PRAGMA database_list').get()!.file))
+  try { expect(reopened.cluster.projects.get('fixture-project')?.environment).toEqual(docker()) } finally { reopened.close() }
+})
+it('freezes project environment in the envelope and grant and ignores later project changes', () => {
+  const host = clusterHost(); clean.push(host.close)
+  const projects = new TaskProjects(host.store)
+  const project = host.store.cluster.projects.get('fixture-project')!
+  host.store.cluster.projects.save({ ...project, working_directory: process.cwd() })
+  projects.saveEnvironment(project.id, { expected_version: 1, environment: docker() }, identity())
+  let detail = host.engine.createTaskGroup({ title: 'environment', goal: 'check', project_id: project.id }, identity())
+  detail = host.engine.saveTaskPlan(detail.task.id, { expected_version: detail.task.version, steps: [{ id: 'one', role: 'executor', title: 'run', acceptance: 'check', depends_on: [] }] }, identity())
+  detail = host.engine.approveTaskStage(detail.task.id, { expected_version: detail.task.version, stage: 'plan', target_hash: detail.plan!.hash, decision: 'approve' }, identity())
+  detail = host.engine.saveTaskEnvelope(detail.task.id, { expected_version: detail.task.version, working_directory: process.cwd(), runtime: 'agent_profiles', tools: ['native'], external_data: 'test only', max_workers: 1 }, identity())
+  const envelope = structuredClone(detail.envelope)
+  projects.saveEnvironment(project.id, { expected_version: 2, environment: { kind: 'local' } }, identity())
+  detail = host.engine.approveTaskStage(detail.task.id, { expected_version: detail.task.version, stage: 'execution', target_hash: detail.envelope!.hash, decision: 'approve' }, identity())
+  expect(detail.envelope).toEqual(envelope); expect(detail.grant?.scope.environment).toEqual(docker())
+  expect(host.store.cluster.projects.get(project.id)?.environment).toEqual({ kind: 'local' })
+})
+it('rejects missing mounts, stopped/replaced containers, extra host mounts, network and read-only mismatches', async () => {
+  for (const overrides of [{ mounts: [] }, { platform: 'windows' }, { running: false }, { paused: true }, { id: 'b'.repeat(64) }, { privileged: true }, { network: 'bridge' },
+    { mounts: [...inspection().mounts, { Type: 'bind', Source: 'C:\\Users', Destination: '/outside', RW: true }] }]) {
+    outputs(() => inspection(overrides))
+    await expect(verifyEnvironment(docker(), process.cwd(), false, false)).rejects.toThrow()
+  }
+  outputs(() => inspection())
+  await expect(verifyEnvironment(docker(), process.cwd(), true, false)).rejects.toThrow('只读')
+  await expect(verifyEnvironment(docker(), process.cwd(), false, false)).resolves.toBeUndefined()
+})
+it('rejects command-like container identifiers, relative paths and unrecognized environment fields', () => {
+  for (const value of [{ ...docker(), container_id: '--privileged' }, { ...docker(), directory: '/workspace/../outside' },
+    { ...docker(), directory: '/workspace\nother' }, { kind: 'conda', executable: 'conda', prefix: 'relative' }, { kind: 'local', command: 'anything' }])
+    expect(ProjectEnvironmentSchema.safeParse(value).success).toBe(false)
+})
+it('discovers existing Conda prefixes and only containers that bind this project', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'environment-catalog-')); clean.push(() => rmSync(directory, { recursive: true, force: true })); mkdirSync(join(directory, 'conda-meta'))
+  vi.stubEnv('CONDA_EXE', process.execPath); vi.stubEnv('DOCKER_EXE', process.execPath)
+  outputs(args => args[0] === 'env' ? { envs: [directory, join(directory, 'missing')] } : args[0] === 'ps' ? JSON.stringify({ ID: id, Names: 'project-box', Image: 'python' }) : inspection())
+  const catalog = await environmentCatalog(process.cwd())
+  expect(catalog.conda.environments).toHaveLength(1); expect(catalog.docker.containers[0]?.value).toMatchObject({ container_id: id, directory: '/workspace' })
+  outputs(args => args[0] === 'env' ? { envs: [] } : args[0] === 'ps' ? JSON.stringify({ ID: id }) : inspection({ mounts: [] }))
+  expect((await environmentCatalog(process.cwd())).docker.containers).toEqual([])
+})
+it.runIf(process.platform === 'win32')('round-trips empty, quoted, Unicode and long arguments through the Conda-owned Node launcher', async () => {
+  const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() })
+  vi.mocked(spawn).mockReturnValue(child as any)
+  const values = ['', '中文身份说明', '{"schema":"quoted value"}', 'a&b|c>d', 'x'.repeat(12000)]
+  const launched = spawnEnvironment(process.execPath, ['-e', 'console.log(JSON.stringify({args:process.argv.slice(1),prefix:process.env.CONDA_PREFIX}))', '--', ...values],
+    { cwd: process.cwd() }, { kind: 'conda', executable: process.execPath, prefix: resolve('space prefix') })
+  try {
+    const args = vi.mocked(spawn).mock.calls[0]![1]!
+    const output = execFileSync(process.execPath, args.slice(5), { encoding: 'utf8', windowsHide: true, env: { ...process.env, CONDA_PREFIX: 'selected-environment' } })
+    expect(JSON.parse(output)).toEqual({ args: values, prefix: 'selected-environment' })
+  } finally { await cleanupEnvironmentProcess(launched) }
+})
+it('launches native processes through Conda or Docker with argument boundaries and owns Docker cleanup', async () => {
+  const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() })
+  vi.mocked(spawn).mockReturnValue(child as any)
+  const environment = { kind: 'conda' as const, executable: process.execPath, prefix: resolve('space prefix') }
+  const condaChild = spawnEnvironment('codex', ['app-server', '--stdio'], { cwd: process.cwd() }, environment)
+  const condaArgs = vi.mocked(spawn).mock.calls[0]![1]!
+  if (process.platform === 'win32') {
+    expect(condaArgs.slice(0, 5)).toEqual(['run', '--prefix', environment.prefix, '--no-capture-output', process.execPath])
+    expect(JSON.parse(readFileSync(condaArgs[6]!, 'utf8'))).toEqual({ binary: 'codex', args: ['app-server', '--stdio'] })
+  } else expect(condaArgs).toEqual(['run', '--prefix', environment.prefix, '--no-capture-output', 'codex', 'app-server', '--stdio'])
+  await cleanupEnvironmentProcess(condaChild)
+  const launched = spawnEnvironment('codex', ['app-server', '--stdio'], { cwd: process.cwd() }, docker())
+  const args = vi.mocked(spawn).mock.calls[1]![1]!
+  expect(args.slice(0, 8)).toEqual(['exec', '-i', '--workdir', '/workspace', id, 'setsid', 'sh', '-c'])
+  expect(args.slice(-3)).toEqual(['codex', 'app-server', '--stdio'])
+  outputs(() => '')
+  await cleanupEnvironmentProcess(launched); await cleanupEnvironmentProcess(launched)
+  expect(execFile).toHaveBeenCalledTimes(1)
+  expect(vi.mocked(execFile).mock.calls[0]![1]).toContain(args[10])
+})
+it('never exposes an unscoped host shell as an executable alternative for container work', async () => {
+  const tools = await HarnessTools.create({ directory: process.cwd(), read_only: false, network_access: true, environment: docker(), event: () => {}, request: async () => undefined }, new AbortController().signal)
+  try {
+    expect(tools.schemas().map(tool => tool.name)).toContain('run_command')
+    expect(tools.schemas().map(tool => tool.name)).not.toContain('pwsh')
+    expect((await tools.execute('forged-host-command', 'pwsh', { description: 'bypass', command: 'echo bypass' })).isError).toBe(true)
+    expect(spawn).not.toHaveBeenCalled()
+  } finally { await tools.close() }
+})

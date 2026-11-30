@@ -1,0 +1,151 @@
+/** Official Google agy CLI text sessions. No Python SDK bridge or host tool loop. */
+import { spawn, execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { createInterface } from 'node:readline'
+import type { AgentRole } from '../../cluster/model.ts'
+import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
+import { type Reasoner, type ReasoningResult } from './codex-reasoner.ts'
+import { COMMUNICATION_INSTRUCTIONS, roleInstructions } from '../../cluster/agent-defaults.ts'
+import { runtimeEnvironment } from '../../cluster/network.ts'
+import { runtimeEntry } from '../../cluster/runtime-entry.ts'
+import { stopOwnedProcess } from './native-session.ts'
+import { attachmentText, rejectImages } from '../../cluster/attachments.ts'
+import { cliTokenReporter } from '../../cluster/token-usage.ts'
+
+const execute = promisify(execFile)
+/** Verifies strict mode and a native hook that permits only internal result finalization. */
+export class AgyReasoner implements Reasoner {
+  constructor(private readonly options: { directory?: string; binary?: string; prefix?: string[]; timeout_ms?: number; startup_timeout_ms?: number; idle_timeout_ms?: number } = {}) {}
+  async run(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal, configuration?: ReasoningConfiguration): Promise<ReasoningResult> {
+    if (signal.aborted) throw new Error('总控请求已取消。')
+    const reportUsage = cliTokenReporter(configuration, 'agy')
+    rejectImages(configuration?.attachments, 'Antigravity')
+    input = attachmentText(input, configuration?.attachments)
+    const base = resolve(this.options.directory ?? '.local-cluster/planning')
+    mkdirSync(base, { recursive: true })
+    const directory = mkdtempSync(resolve(base, 'agy-'))
+    const agents = resolve(directory, '.agents/agents'); mkdirSync(agents, { recursive: true })
+    const agent = configuration?.agent
+    const instructions = [agent?.agent_md, ...agent?.skills.map(item => `Skill: ${item.name}\n${item.content}`) ?? [],
+      ...agent?.prompts.map(item => `Prompt: ${item.name}\n${item.content}`) ?? [], roleInstructions(role, agent?.description), COMMUNICATION_INSTRUCTIONS].filter(Boolean).join('\n\n')
+    writeFileSync(resolve(agents, 'cluster-text.md'), `---\nname: cluster-text\ndescription: Text-only cluster planning and diagnostics\nmainAgent: true\nsubagent: false\ntools: [finish]\ninheritMcp: false\nmcpServers: []\nskills: []\nplugins: []\ncommandExecutionPolicy: off\n---\n本次身份为 ${role}。仅输出指定 JSON，禁止业务工具、文件、网络、委派与执行操作。\n${instructions}\n${configuration?.mode === 'agent' ? '本次使用普通 Agent 模式，直接回复用户，不生成正式计划或要求阶段确认。' : ''}\n${configuration?.context_protocol ?? ''}\n结构化结果提交：仅允许原生内部 finish 提交答案。提交参数必须是下方 JSON Schema 要求的对象；对象和数组字段必须保留原类型，不得 JSON.stringify 成字符串。尤其 response 字段要求对象时，直接提交该对象。如果 finish 报参数类型错误，根据原生错误在本轮内修正后重新提交，不能改用其他工具。\nJSON Schema：\n${JSON.stringify(schema)}\n`, 'utf8')
+    // Empty tool lists inherit defaults in the real CLI; its init inventory is not an effective permission list.
+    // Native PreToolUse denial blocks business tools before the host observes their events. The CLI needs finish to submit JSON.
+    const hookCommand = 'node deny-tools.cjs'
+    writeFileSync(resolve(directory, '.agents/deny-tools.cjs'), `let input = ''
+process.stdin.on('data', value => input += value)
+process.stdin.on('end', () => {
+  let decision = 'deny'
+  try { if (JSON.parse(input).toolCall?.name === 'finish') decision = 'allow' } catch {}
+  process.stdout.write(JSON.stringify({ decision, reason: 'AGENTS text sessions permit only internal result finalization.' }) + '\\n')
+})
+`, 'utf8')
+    writeFileSync(resolve(directory, '.agents/hooks.json'), JSON.stringify({ 'cluster-text-guard': {
+      PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: hookCommand, timeout: 5 }] }],
+    } }), 'utf8')
+    const schemaPath = resolve(directory, 'output-schema.json'); writeFileSync(schemaPath, JSON.stringify(schema), 'utf8')
+    const model = agent?.model || configuration?.runtime.model
+    const binary = runtimeEntry('antigravity_cli', configuration?.runtime.path || this.options.binary).path || (process.platform === 'win32' ? 'agy.exe' : 'agy')
+    const env = runtimeEnvironment(configuration?.proxy), prefix = this.options.prefix ?? []
+    const policy = ['--agent', 'cluster-text', '--settings', JSON.stringify({ agentMode: '', toolPermission: 'strict', trustedWorkspaces: [directory],
+      permissions: { deny: ['read_file(*)', 'write_file(*)', 'command(*)', 'unsandboxed(*)', 'mcp(*)', 'read_url(*)', 'execute_url(*)'] } })]
+    try {
+      const options = { cwd: directory, windowsHide: true, env, timeout: Math.min(this.options.timeout_ms ?? 15000, 15000), maxBuffer: 256 * 1024, signal }
+      const { stdout: version } = await execute(binary, [...prefix, '--version'], options)
+      const match = /\b(\d+)\.(\d+)\.(\d+)\b/.exec(version)
+      if (!match || !(+match[1]! > 1 || +match[1]! === 1 && (+match[2]! > 5 || +match[2]! === 5 && +match[3]! >= 20)))
+        throw new Error('Unsupported CLI version')
+      const { stdout } = await execute(binary, [...prefix, ...policy, '--print', '/hooks'], options)
+      if (!stdout.split(/\r?\n/).some(line => line === `cluster-text-guard\tenabled\tPreToolUse\t*\tcommand\t${hookCommand}`)) throw new Error('Missing native deny hook')
+    } catch {
+      if (signal.aborted) throw new Error('总控请求已取消。')
+      throw new Error('AGY 文本策略检查失败，未发送用户目标；需要 CLI 1.5.20 或更新版本及已启用的工具拒绝钩子。')
+    }
+    const totalMs = this.options.timeout_ms ?? 15 * 60000
+    // stream-json has no periodic heartbeat: native thinking can stay silent until a response step completes.
+    // Default to the absolute deadline; callers may explicitly opt into a separate idle deadline.
+    const startupMs = this.options.startup_timeout_ms ?? 30000, idleMs = this.options.idle_timeout_ms
+    const child = spawn(binary,
+      [...prefix, ...policy, '--disable-slash-commands', '--input-format', 'stream-json', '--output-format', 'stream-json',
+        '--json-schema', schemaPath, '--print-timeout', `${Math.ceil(totalMs / 1000)}s`, ...(model ? ['--model', model] : []),
+        ...(agent?.reasoning_effort ? ['--effort', agent.reasoning_effort] : [])],
+      { cwd: directory, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env })
+    const lines = createInterface({ input: child.stdout })
+    let initialized = false, conversation = '', result: ReasoningResult | undefined, failure: Error | undefined, bytes = 0
+    const failedFinishes = new Set<number>()
+    let finishError: string | undefined, failedFinishIndex = -1
+    let reject!: (error: Error) => void
+    const completed = new Promise<ReasoningResult>((yes, no) => {
+      reject = no
+      child.once('close', code => {
+        if (failure) no(failure)
+        else if (code !== 0 || !result) no(new Error(finishError ?? 'AGY 未成功返回结构化文本结果，请检查登录、模型与 CLI 版本。'))
+        else yes(result)
+      })
+    })
+    let stopping: Promise<void> | undefined
+    const stop = (message: string) => { if (!failure) failure = new Error(message); stopping ??= stopOwnedProcess(child) }
+    let idleTimeout: ReturnType<typeof setTimeout> | undefined
+    const withFinishError = (message: string) => finishError ? `${finishError} ${message}` : message
+    const touch = () => {
+      clearTimeout(idleTimeout)
+      if (idleMs !== undefined && initialized && !result && !failure) idleTimeout = setTimeout(() =>
+        stop(withFinishError(`AGY 连续 ${Math.ceil(idleMs / 1000)} 秒未收到当前会话响应，已停止等待；未自动重试。`)), idleMs)
+    }
+    const onAbort = () => stop('总控请求已取消。')
+    signal.addEventListener('abort', onAbort, { once: true })
+    if (signal.aborted) onAbort()
+    const timeout = setTimeout(() => stop(withFinishError(`AGY 调用超时：已达到 ${Math.ceil(totalMs / 1000)} 秒总时限；未自动重试。`)), totalMs)
+    const startupTimeout = setTimeout(() => stop(`AGY 启动超时：${Math.ceil(startupMs / 1000)} 秒内未收到有效初始化，未发送用户目标；请检查入口、账号和连接。`), startupMs)
+    lines.on('line', line => {
+      if (failure) return
+      bytes += Buffer.byteLength(line)
+      if (bytes > 1024 * 1024) { stop('AGY 协议输出超过限制。'); return }
+      try {
+        const event = JSON.parse(line)
+        if (event.event === 'init') {
+          if (initialized || !Array.isArray(event.init?.tools) || event.init.permission_mode !== 'strict' || event.init.agent !== 'cluster-text'
+            || typeof event.conversation_id !== 'string' || !event.conversation_id) { stop('AGY 未接受严格文本策略，未发送用户目标。'); return }
+          initialized = true; conversation = event.conversation_id
+          clearTimeout(startupTimeout); touch()
+          // The native guard was verified before startup; init must confirm that strict mode was accepted.
+          child.stdin.end(`${JSON.stringify({ event: 'user', message: { content: input } })}\n`)
+        } else if (event.event === 'step_update') {
+          const step = event.step_update
+          if (!initialized || step?.conversation_id !== conversation || !['user_input', 'agent_response', 'checkpoint', 'finish'].includes(step?.step_type)
+            || step.tool_info || step.subagent_info || step.tool_name || step.step_type === 'finish' && !['ACTIVE', 'DONE', 'ERROR'].includes(step.state)) {
+            stop('AGY 返回了工具调用或无效会话事件，已终止。'); return
+          }
+          // A failed internal submission can be corrected by the native agent in this same turn.
+          // It never permits business tools, starts another turn, or counts as a successful result.
+          if (step.step_type === 'finish' && step.state === 'ERROR') {
+            if (!Number.isSafeInteger(step.step_index) || step.step_index < 0) { stop('AGY 返回了无效的答案提交事件。'); return }
+            failedFinishes.add(step.step_index); failedFinishIndex = Math.max(failedFinishIndex, step.step_index)
+            const detail = typeof step.error === 'string' ? step.error : step.error?.message
+            finishError = `AGY 结构化答案提交失败${typeof detail === 'string' && detail.trim() ? `：${detail.replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 500)}` : '，内部 finish 尚未成功。'}`
+            if (failedFinishes.size >= 3) stop(`${finishError} 本轮已达到 3 次失败提交上限，未自动重试原任务。`)
+          } else if (step.step_type === 'finish' && step.state === 'DONE' && Number.isSafeInteger(step.step_index) && step.step_index > failedFinishIndex) finishError = undefined
+          if (step.usage && step.state === 'DONE') reportUsage(step.usage, `step:${step.step_index}`)
+          // Only validated progress from this conversation renews the idle deadline, never the total limit.
+          if (['ACTIVE', 'DONE', 'ERROR'].includes(step.state)) touch()
+        } else if (event.event === 'result') {
+          const value = event.result
+          if (initialized && value?.conversation_id === conversation) reportUsage(value.usage)
+          if (!initialized || result || value?.conversation_id !== conversation) { stop('AGY 会话未成功结束。'); return }
+          if (finishError) { stop(finishError); return }
+          if (value.status !== 'SUCCESS') { stop('AGY 会话未成功结束。'); return }
+          const output = value.structured_output ?? JSON.parse(value.response)
+          result = { output, thread_id: conversation, turn_id: `${conversation}:${value.num_turns ?? 1}` }
+          clearTimeout(idleTimeout)
+        } else stop('AGY 返回了不支持的协议事件。')
+      } catch { stop('AGY 返回了无效的结构化协议数据。') }
+    })
+    child.on('error', () => { failure = new Error('AGY 无法启动，请配置 Google 官方 agy 可执行文件路径。'); reject(failure) })
+    child.stdin.on('error', () => stop('AGY 标准输入连接已断开。'))
+    child.stderr.resume()
+    try { return await completed }
+    finally { clearTimeout(timeout); clearTimeout(startupTimeout); clearTimeout(idleTimeout); signal.removeEventListener('abort', onAbort); lines.close(); await (stopping ?? stopOwnedProcess(child)) }
+  }
+}

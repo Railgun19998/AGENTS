@@ -1,0 +1,72 @@
+/** Real CLI framing: init lists the inventory; strict mode and the native hook gate tool execution. */
+import { createInterface } from 'node:readline'
+import { readFileSync, writeFileSync } from 'node:fs'
+const scenario = process.argv[2], args = process.argv.slice(3)
+const send = value => process.stdout.write(`${JSON.stringify(value)}\n`)
+if (args.includes('--version')) { process.stdout.write(scenario === 'old' ? '1.5.19' : '1.5.20'); process.exit(0) }
+const profile = readFileSync('.agents/agents/cluster-text.md', 'utf8')
+const settings = JSON.parse(args[args.indexOf('--settings') + 1])
+if (settings.toolPermission !== 'strict' || settings.agentMode !== '' || !settings.trustedWorkspaces.includes(process.cwd())
+  || !['read_file(*)', 'write_file(*)', 'command(*)', 'unsandboxed(*)', 'mcp(*)', 'read_url(*)', 'execute_url(*)'].every(rule => settings.permissions.deny.includes(rule))) process.exit(6)
+const hooks = JSON.parse(readFileSync('.agents/hooks.json', 'utf8'))
+if (hooks['cluster-text-guard']?.PreToolUse?.[0]?.hooks?.[0]?.command !== 'node deny-tools.cjs') process.exit(7)
+if (args.includes('--print')) {
+  if (args[args.indexOf('--print') + 1] !== '/hooks') process.exit(8)
+  if (scenario !== 'missing-hook') process.stdout.write('cluster-text-guard\tenabled\tPreToolUse\t*\tcommand\tnode deny-tools.cjs\n')
+  process.exit(0)
+}
+if (scenario.endsWith('-model') && args[args.indexOf('--model') + 1] !== (scenario === 'selected-model' ? 'agent-model' : 'runtime-model')) process.exit(4)
+if (scenario.endsWith('-model') && args[args.indexOf('--effort') + 1] !== 'high') process.exit(5)
+if (scenario === 'agent-network' && (args.includes('--mode') || !profile.includes('普通 Agent 模式') || process.env.HTTP_PROXY !== 'http://127.0.0.1:7890' || process.env.no_proxy !== 'localhost')) process.exit(3)
+if (!profile.includes('tools: [finish]') || !profile.includes('inheritMcp: false') || !profile.includes('commandExecutionPolicy: off')
+  || args.includes('--dangerously-skip-permissions') || args.includes('--mode') || !args.includes('--json-schema')) process.exit(2)
+if (['default-timeout', 'long-progress'].includes(scenario) && args[args.indexOf('--print-timeout') + 1] !== '900s') process.exit(9)
+if (scenario === 'startup-hang') { setInterval(() => {}, 1000); await new Promise(() => {}) }
+send({ event: 'init', conversation_id: 'agy-native', init: { tools: ['run_command', 'send_message'], agent: 'cluster-text', permission_mode: scenario === 'unsafe' ? 'request-review' : 'strict' } })
+createInterface({ input: process.stdin }).on('line', line => {
+  const message = JSON.parse(line)
+  writeFileSync('received.txt', message.message.content)
+  if (scenario === 'hang') { setInterval(() => {}, 1000); return }
+  if (scenario === 'silent-success') {
+    send({ event: 'step_update', step_update: { conversation_id: 'agy-native', step_index: 0, step_type: 'user_input', state: 'DONE' } })
+    setTimeout(() => {
+      send({ event: 'step_update', step_update: { conversation_id: 'agy-native', step_index: 2, step_type: 'finish', state: 'DONE' } })
+      send({ event: 'result', result: { conversation_id: 'agy-native', status: 'SUCCESS', num_turns: 1, structured_output: { role: 'researcher', reply: 'ready' } } })
+    }, 700)
+    return
+  }
+  if (['progress', 'long-progress', 'endless-progress', 'foreign-progress', 'invalid-progress'].includes(scenario)) {
+    let count = 0
+    const timer = setInterval(() => {
+      send({ event: 'step_update', step_update: { conversation_id: scenario === 'foreign-progress' ? 'other' : 'agy-native',
+        step_index: 1, step_type: 'agent_response', state: scenario === 'invalid-progress' ? 'unknown' : 'ACTIVE' } })
+      if (++count === (scenario === 'long-progress' ? 95 : 12) && ['progress', 'long-progress'].includes(scenario)) {
+        clearInterval(timer)
+        send({ event: 'step_update', step_update: { conversation_id: 'agy-native', step_index: 2, step_type: 'finish', state: 'DONE' } })
+        send({ event: 'result', result: { conversation_id: 'agy-native', status: 'SUCCESS', num_turns: 1, structured_output: { role: 'researcher', reply: 'ready' } } })
+      }
+    }, scenario === 'long-progress' ? 1000 : 100)
+    return
+  }
+  if (scenario === 'tool') { send({ event: 'step_update', step_update: { conversation_id: 'agy-native', step_type: 'tool', state: 'ACTIVE' } }); return }
+  if (scenario === 'broken') { process.stdout.write('broken\n'); return }
+  const failedFinish = { conversation_id: 'agy-native', step_index: 4, step_type: 'finish', state: 'ERROR',
+    error: { message: "invalid arguments: at '/response': got string, want object" } }
+  if (['finish-recovered', 'finish-unrecovered', 'finish-unrecovered-error', 'finish-stale-done', 'finish-exhausted', 'finish-cancel', 'finish-hang', 'finish-tool-after-error'].includes(scenario)) {
+    send({ event: 'step_update', step_update: failedFinish })
+    if (scenario === 'finish-exhausted') {
+      for (const step_index of [6, 8]) send({ event: 'step_update', step_update: { ...failedFinish, step_index } })
+      setInterval(() => {}, 1000); return
+    }
+    if (scenario === 'finish-cancel' || scenario === 'finish-hang') { setInterval(() => {}, 1000); return }
+    if (scenario === 'finish-tool-after-error') { send({ event: 'step_update', step_update: { conversation_id: 'agy-native', step_type: 'tool', state: 'ACTIVE', tool_name: 'run_command' } }); return }
+    if (scenario === 'finish-recovered') {
+      for (let i = 0; i < 3; i++) send({ event: 'step_update', step_update: failedFinish }) // Repeated updates are one failed attempt.
+      send({ event: 'step_update', step_update: { conversation_id: 'agy-native', step_index: 5, step_type: 'agent_response', state: 'DONE' } })
+    }
+  }
+  if (!scenario.startsWith('finish-unrecovered')) send({ event: 'step_update', step_update: { conversation_id: 'agy-native', step_index: scenario === 'finish-stale-done' ? 3 : 6, step_type: 'finish', state: scenario === 'finish-failed' ? 'ERROR' : 'DONE',
+    ...scenario === 'finish-tool' ? { tool_info: { name: 'run_command' } } : {} } })
+  send({ event: 'result', result: { conversation_id: scenario === 'foreign' ? 'other' : 'agy-native', status: ['failed', 'finish-unrecovered-error'].includes(scenario) ? 'ERROR' : 'SUCCESS', num_turns: 1,
+    structured_output: { role: 'researcher', reply: 'ready' } } })
+})

@@ -1,0 +1,115 @@
+import { afterEach, expect, it, vi } from 'vitest'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { execFile } from 'node:child_process'
+import { clusterHost } from './fixtures/cluster.ts'
+import { NativeCli } from '../src/executor/adapters/cli-native.ts'
+import { CodexReasoner, type Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
+import type { NativeSession } from '../src/executor/adapters/native-session.ts'
+import { agyChatGuard, delegationTool } from '../src/executor/adapters/single-agent.ts'
+import { z } from 'zod'
+import { ChatOutputSchema } from '../src/cluster/schema.ts'
+
+let host: ReturnType<typeof clusterHost> | undefined
+const directories: string[] = []
+const directory = () => { const value = mkdtempSync(join(tmpdir(), 'chat-native-')); directories.push(value); return value }
+const headers = (key: string = crypto.randomUUID()) => ({ 'idempotency-key': key })
+const reply = { output: { response: { title: '普通对话', reply: '已完成。' } }, thread_id: 'fixture', turn_id: 'fixture' }
+const session = (extra: Partial<NativeSession> = {}): NativeSession => ({ directory: directory(), read_only: false, network_access: true,
+  permission_mode: 'ask', no_subagents: true, event: () => {}, request: async () => ({ decision: 'accept' }), ...extra })
+const cli = (runtime: 'claude_cli' | 'antigravity_cli', scenario: string) => new NativeCli(runtime, { binary: process.execPath,
+  prefix: [resolve('tests/fixtures/native-cli-server.mjs'), runtime === 'claude_cli' ? 'claude' : 'agy', scenario], timeout_ms: 5000 })
+const settled = async (id: string) => { await vi.waitFor(() => expect(host!.orchestrator.conversations.page(id, 'local-owner').messages[0]?.state).toBe('replied')); return host!.orchestrator.conversations.page(id, 'local-owner') }
+afterEach(() => { host?.close(); host = undefined; for (const path of directories.splice(0)) rmSync(path, { recursive: true, force: true }) })
+
+it('runs tools in the selected project and exposes actual artifacts without creating a formal task', async () => {
+  const project = directory()
+  const run = vi.fn<Reasoner['run']>(async (_role, text, _schema, _signal, _config, native) => {
+    expect(JSON.parse(text).instruction).toContain('自身工具')
+    expect(native).toMatchObject({ directory: project, permission_mode: 'full', no_subagents: true, read_only: false, network_access: true })
+    writeFileSync(join(native!.directory, 'result.txt'), 'measured zero: 0')
+    native!.event('item/started', { item: { type: 'userMessage' } })
+    native!.event('item/started', { item: { type: 'reasoning' } })
+    native!.event('tool.call', { tool: 'write', arguments: { file_path: 'result.txt' } })
+    return { ...reply, output: { response: { title: '完成', reply: '文件已写入。', blocks: [{ type: 'file', name: 'result.txt', source: 'result.txt' }] } } }
+  })
+  host = clusterHost({ run }); host.store.cluster.projects.add({ id: 'tool-project', name: '工具项目', owner: 'local-owner', created_at: '', working_directory: project })
+  const first = await host.request('POST', 'conversations', { text: '写文件', project_id: 'tool-project', permission_mode: 'full' }, headers())
+  const page = await settled(first.body.conversation.id)
+  expect(run).toHaveBeenCalledTimes(1); expect(host.store.cluster.groups.list()).toEqual([])
+  expect(page.messages[0]?.blocks?.[0]).toMatchObject({ type: 'file', artifact_id: expect.any(String) })
+  expect(page.tools?.events).toMatchObject([{ type: 'tool.call', tool: 'write' }])
+})
+it('waits for a message-bound native approval, accepts an idempotent receipt and returns the real result', async () => {
+  host = clusterHost({ run: async (_role, _text, _schema, _signal, _config, native) => {
+    expect(native?.no_subagents).toBe(true)
+    expect(await native!.request('item/commandExecution/requestApproval', { command: 'synthetic command' })).toEqual({ decision: 'accept' })
+    return reply
+  } })
+  const first = await host.request('POST', 'conversations', { text: '执行', permission_mode: 'ask' }, headers()), id = first.body.conversation.id
+  await vi.waitFor(() => expect(host!.orchestrator.conversations.page(id, 'local-owner').tools?.requests).toHaveLength(1))
+  const request = host.orchestrator.conversations.page(id, 'local-owner').tools!.requests[0]!
+  expect(request).toMatchObject({ state: 'pending', message_id: first.body.messages[0].id })
+  expect((await host.request('POST', `conversations/wrong/tool-requests/${request.id}/respond`, { decision: 'approve' }, headers())).status).toBe(404)
+  const receipt = headers('one-approval')
+  expect((await host.request('POST', `conversations/${id}/tool-requests/${request.id}/respond`, { decision: 'approve' }, receipt)).status).toBe(200)
+  await settled(id)
+  expect((await host.request('POST', `conversations/${id}/tool-requests/${request.id}/respond`, { decision: 'approve' }, receipt)).status).toBe(200)
+  expect((await host.request('POST', `conversations/${id}/tool-requests/${request.id}/respond`, { decision: 'approve' }, headers())).status).toBe(409)
+})
+it('cancels pending requests on stop and rejects a late approval', async () => {
+  host = clusterHost({ run: async (_role, _text, _schema, _signal, _config, native) => { await native!.request('item/fileChange/requestApproval', { tool: 'write' }); return reply } })
+  const first = await host.request('POST', 'conversations', { text: '等待批准' }, headers()), id = first.body.conversation.id
+  await vi.waitFor(() => expect(host!.orchestrator.conversations.page(id, 'local-owner').tools?.requests).toHaveLength(1))
+  const request = host.orchestrator.conversations.page(id, 'local-owner').tools!.requests[0]!
+  await host.request('POST', `conversations/${id}/stop`, {}, headers())
+  expect((await host.request('POST', `conversations/${id}/tool-requests/${request.id}/respond`, { decision: 'approve' }, headers())).status).toBe(409)
+  expect(host.orchestrator.conversations.page(id, 'local-owner').messages[0]).toMatchObject({ state: 'cancelled' })
+})
+it('retains Codex native tools, integrations and networking while disabling native multi-agent tools', async () => {
+  const native = session()
+  const result = await new CodexReasoner({ binary: process.execPath, prefix: [resolve('tests/fixtures/native-codex-server.mjs'), 'single-agent'], timeout_ms: 5000 })
+    .run('orchestrator', 'Use tools yourself.', {}, new AbortController().signal, undefined, native)
+  expect(result.output).toMatchObject({ state: 'ready' })
+  expect(readFileSync(join(native.directory, 'native-result.txt'), 'utf8')).toBe('native tool output')
+})
+it('transports optional chat blocks through Codex strict schemas and restores their absence', async () => {
+  const result = await new CodexReasoner({ binary: process.execPath, prefix: [resolve('tests/fixtures/native-codex-server.mjs'), 'single-agent-schema'], timeout_ms: 5000 })
+    .run('orchestrator', 'Use tools.', z.toJSONSchema(z.object({ response: ChatOutputSchema }).strict()), new AbortController().signal, undefined, session())
+  expect(result.output).toEqual({ response: { title: '完成', reply: '原生工具已完成。' } })
+  expect(ChatOutputSchema.parse((result.output as any).response).blocks).toBeUndefined()
+})
+it('keeps Claude tools enabled and refuses native Agent requests before presenting an approval', async () => {
+  await expect(cli('claude_cli', 'single-agent').run('analyst', 'Use your tools.', {}, new AbortController().signal, undefined, session())).resolves.toMatchObject({ output: { state: 'ready' } })
+  const request = vi.fn()
+  await expect(cli('claude_cli', 'single-agent-attempt').run('analyst', 'Do it yourself.', {}, new AbortController().signal, undefined, session({ request })))
+    .resolves.toMatchObject({ output: { response: { title: '工具权限未获批准' } } })
+  expect(request).not.toHaveBeenCalled()
+})
+it('returns the actual user answer to Claude native AskUserQuestion', async () => {
+  const request = vi.fn(async () => ({ answers: { '0': ['First'] } }))
+  await expect(cli('claude_cli', 'single-agent-question').run('analyst', 'Ask user.', {}, new AbortController().signal, undefined, session({ request })))
+    .resolves.toMatchObject({ output: { response: { reply: '收到用户选择。' } } })
+  expect(request).toHaveBeenCalledWith('item/tool/requestUserInput', expect.objectContaining({ questions: [expect.objectContaining({ id: '0', question: 'Which fixture?' })] }))
+})
+it('sends image bytes over AGY ACP after verifying the single-agent hook', async () => {
+  const configuration = { runtime: { version: 0, path: '', model: '', api_key_env: '' },
+    agent: { id: 'analyst', version: 0, name: '分析', description: '', role: 'analyst', runtime: 'antigravity_cli' as const, model: '', enabled: true, agent_md: '', skills: [], prompts: [] },
+    attachments: [{ id: 'one', name: 'one.png', kind: 'image' as const, media_type: 'image/png', bytes: 5, sha256: 'hash', created_at: '', data: 'aW1hZ2U=' }] }
+  await expect(cli('antigravity_cli', 'image').run('analyst', 'Read image.', {}, new AbortController().signal, configuration, session())).resolves.toMatchObject({ output: { state: 'ready' } })
+  await expect(cli('antigravity_cli', 'no-image').run('analyst', 'Read image.', {}, new AbortController().signal, configuration, session())).rejects.toThrow('未声明支持图片')
+  await expect(cli('antigravity_cli', 'guard-missing').run('analyst', 'Must not be sent.', {}, new AbortController().signal, configuration, session())).rejects.toThrow('未发送用户目标')
+})
+it('enforces AGY hook denials before execution while allowing native file and command tools', async () => {
+  const path = await agyChatGuard(session(), process.execPath, [resolve('tests/fixtures/native-cli-server.mjs'), 'agy', 'single-agent'], undefined, new AbortController().signal)
+  const invoke = async (name: string) => {
+    const child = execFile(process.execPath, [join(path, 'guard.cjs')], { windowsHide: true }, () => {})
+    let output = ''; child.stdout!.on('data', value => output += value)
+    const done = new Promise<void>((yes, no) => { child.once('close', () => yes()); child.once('error', no) })
+    child.stdin!.end(JSON.stringify({ toolCall: { name, args: {} } })); await done; return JSON.parse(output).decision
+  }
+  for (const name of ['invoke_subagent', 'spawn_agent', 'Agent', 'Task', 'teamwork']) expect(await invoke(name)).toBe('deny')
+  for (const name of ['view_file', 'write_to_file', 'run_command', 'search_web', 'task_boundary']) expect(await invoke(name)).toBe('allow')
+  expect(delegationTool('invoke_subagent')).toBe(true)
+})

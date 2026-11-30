@@ -1,0 +1,12 @@
+/** Account quota windows and monetary balances are deliberately different measurements. */
+import type { RuntimeId } from './model.ts'
+
+export interface UsageLimit {
+  id: string; label: string; remaining_percent: number; resets_at?: string
+}
+export interface UsageBalance { currency: string; total: string; granted: string; topped_up: string }
+export interface ProviderUsage {
+  id: string; label: string; runtimes: RuntimeId[]; models: string[]; kind: 'quota' | 'balance'
+  status: 'available' | 'unavailable' | 'unsupported'; source: string; detail: string; checked_at: string
+  limits: UsageLimit[]; balances: UsageBalance[]; credits?: { balance?: string; unlimited: boolean }
+}

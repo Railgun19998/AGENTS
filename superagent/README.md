@@ -1,0 +1,57 @@
+# dsh-superagent
+
+> 本目录是 **AGENTS** 的实现目录。项目整体说明、本地启动和模型接入见[根目录 README](../README.md)及[模型与运行时接入指南](../docs/model-integration.md)。下文保留原 DSH 插件说明与历史开发记录；涉及本机安装、账户及验收的描述仅代表当时记录。
+
+> **Research prototype for reference only, not an official DeepSeek product.** This code grew out of our team's day-to-day development work, with much of the engineering done by coding agents. Treat it as research code, not production-ready software. It may still contain bugs, and its coding style and engineering practices may be inconsistent. Review and adapt it before using it in your own environment.
+>
+> We have adapted it for publication, so it is not identical to our internal version or the implementation described in *Exploring Super-agent Design: Towards a More Autonomous Agent System*. Some designs discussed in the article are directions for future development and are not implemented in this prototype.
+
+dsh-superagent is a proactive coding agent for one GitHub repository, packaged as a bundle for [DeepSeek Harness](https://www.deepseek.com/en/harness/). It listens to GitHub and, optionally, Feishu. When someone allowed asks the agent for work, it opens a work item, works on it in its own agent session and directory, and answers in the original conversation, for example with a pull request. A web panel shows what needs a person.
+
+It is also a way of working with an agent: **take as little human attention as possible, and give as much value as possible.** An agent that can act for a whole team can also waste a whole team's attention, so it acts only when asked or when a rule the team wrote allows it, and speaks only when someone must act or can use a result. [docs/000-philosophy.md](docs/000-philosophy.md) explains the principle and what it asks of the operator.
+
+## Setup
+
+Setup has many steps, so an agent does it with you. Ask your coding agent:
+
+> Read SETUP.md in this repository and set up dsh-superagent with me.
+
+It asks one short question at a time, shows the full plan once, and then installs and configures everything. [SETUP.md](SETUP.md) is what it follows.
+
+## Documentation
+
+The local workspace now provides **新聊天** and **最近对话** for unassigned chats. Project conversations stay in that project's **运行时** view, keeping the main project navigation compact. Ordinary chat is saved independently and creates no task state; enabling **计划模式** explicitly promotes the conversation into a formal task while preserving its context and attachments. All conversations use the existing group-chat display. See [recent-conversation acceptance](docs/acceptance-conversations-2026-11-30.md).
+
+Read the numbered documents in order; each builds only on the ones before it.
+
+- [000 Philosophy](docs/000-philosophy.md)
+- [001 Domain model](docs/001-domain.md)
+- [002 Authorization](docs/002-authorization.md)
+- [003 Execution](docs/003-execution.md)
+- [004 Prompts](docs/004-prompts.md)
+- [005 Panel](docs/005-panel.md)
+- [006 Deployment](docs/006-deployment.md): manual setup, configuration, upgrades and troubleshooting
+- [007 Architecture](docs/007-architecture.md)
+- [008 Cookbook](docs/008-cookbook.md): adding a Source
+
+## Development
+
+`pnpm check` runs the typecheck, the tests and the build.
+
+The local Agent editor loads model catalogs for its current unsaved runtime, retaining inheritance and unlisted saved IDs. DSH uses official native tools; compatible model APIs use AGENTS-owned local file, search, command, public-page fetch and question tools. Both support the master, every built-in worker role and custom roles, while sharing existing scope checks and sandbox services. Codex and agy keep their native loops. Planning, diagnostics and memory calls stay tool-free. Offline host commands, unconfigured web-search backends and external DSH executables remain unsupported. See [basic tools, role verification and limits](docs/acceptance-basic-tools-2026-11-30.md).
+
+Agents now includes a **Skill** section for the shared project library: import a single `SKILL.md` or enter its name, description and body, inspect usage and uninstall. Each Agent independently selects installed skills under **启用项目 Skill** and saves its own configuration. The master can install/uninstall through the host's structured response protocol when explicitly asked, with durable receipts. Definitions stay in this workbench's SQLite KV configuration; bundled GitHub/Feishu definitions are listed initially. Script/resource packages and remote repository downloads are not installed by this text importer. See [Skill management](docs/acceptance-skills-2026-11-27.md).
+
+The Windows cluster increment is documented in [docs/windows-cluster.md](docs/windows-cluster.md), with [configuration acceptance](docs/acceptance-2026-11-27.md) and the earlier [full acceptance report](docs/acceptance-2026-11-26.md). Run `npm run dev:local` to open `http://127.0.0.1:4178`. Use the Workspace composer to give the master a goal, or enter `自检` to probe the configured child agents. Runtime cards expand inline to edit paths and test connections. Agent cards edit the model, agent.md, skills and prompts; child agents can be added, disabled or deleted. Settings persist in the existing SQLite database. Text planning supports Codex App Server and the official Google `agy` CLI. This Windows host has agy 1.5.20 installed with live text connectivity, and now reads its signed-in email/plan, grouped quotas and AI credits; see [AGY account acceptance and limits](docs/acceptance-agy-account-2026-11-29.md). Light, dark and system themes remain available. Approved local work items use native Codex tools; Claude file-only offline execution has separate acceptance, while full agy business tools, approvals and recovery still need live acceptance. LAN access and formal delivery remain pending; desktop application nodes have been removed.
+
+Task memory now retains originals, loads historical context, creates cited master summaries and hands selected facts to dependent roles. See [Task memory](docs/task-memory.md) and the [memory acceptance report](docs/acceptance-memory-2026-11-27.md). The database migrates to schema 13 in the same Store; native execution requires an approved scope and immutable Agent bindings. See [native tool acceptance](docs/acceptance-native-tools-2026-11-27.md).
+
+Ordinary Chat is always available without a project; its conversations retain their own memory and do not query project history. Each project has a collapsible workspace with its own inbox, task center and runtime collaboration records. Agents and Settings are global configuration pages. Formal plans require a project. Projects can be deleted from navigation after confirmation; their tasks and memories remain accessible in Deleted Projects, and recreating the same name uses a separate ID. Legacy tasks remain under the unassigned history entry until the owner assigns one. The master can search same-project task cards and read selected originals on demand, then cite selected conclusions in the receiving worker's task memory. No project summary is generated or automatically loaded. See [project history](docs/project-history.md) and [acceptance](docs/acceptance-project-history-2026-11-27.md).
+
+In Agents → 模型 API, paste the API Key into the password field and save. The local host stores it in the project's `.env.local` as `DEEPSEEK_API_KEY` and reads it immediately for connection checks. Leaving the field empty keeps the saved key. The file is ignored by Git; keys are never returned to the panel or stored in SQLite command receipts. Existing environment-variable configurations remain supported as a fallback.
+
+The Windows cluster's `reporter` role creates presentation decks, speech scripts and supporting report materials within the approved tool scope. The master handles user conversation, relays worker questions through a tool-free session and explains execution results. Internal worker reports remain available in task records. Formal artifact delivery and Office rendering acceptance remain pending. See [the current Windows cluster record](docs/windows-cluster.md).
+
+## License
+
+[MIT](LICENSE)
