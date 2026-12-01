@@ -60,7 +60,7 @@ export class Engine {
   approveTaskStage(id: string, input: ApproveStage, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.approve(id, input, identity)) }
   stopTaskGroup(id: string, input: Versioned, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.stop(id, input, identity)) }
   deleteTaskGroup(id: string, input: Versioned, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.remove(id, input, identity)) }
-  taskGroup(id: string, actor: string) { return this.repo.atomic(() => this.cluster.detail(id, actor)) }
+  taskGroup(id: string, actor: string, includeEvents = true) { return this.repo.atomic(() => this.cluster.detail(id, actor, includeEvents)) }
   submitTaskGoal(input: SubmitGoal, identity: CommandIdentity, defaultPermission?: import('../cluster/workflow-permissions.ts').PermissionMode) { return this.repo.atomic(() => this.cluster.submitGoal(input, identity, defaultPermission)) }
   requestTaskPlan(id: string, input: RequestPlan, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.requestPlan(id, input, identity)) }
   assignTaskProject(id: string, input: unknown, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.assignProject(id, input, identity)) }

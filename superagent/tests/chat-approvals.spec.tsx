@@ -50,7 +50,7 @@ beforeEach(() => {
       return new Response(JSON.stringify({ answered: id }), { status: 200 })
     }
     const response = await host.request(init.method ?? 'GET', path, init.body, Object.fromEntries(headers.entries()))
-    if ((init.method ?? 'GET') === 'GET' && /\/task-groups\/[^/?]+$/.test(path)) response.body.native_requests = native
+    if ((init.method ?? 'GET') === 'GET' && /\/task-groups\/[^/?]+(?:\?.*)?$/.test(path)) response.body.native_requests = native
     if (loseReceipt && init.method === 'POST') { loseReceipt = false; throw new TypeError('lost receipt') }
     return new Response(JSON.stringify(response.body), { status: response.status, headers: { 'content-type': 'application/json' } })
   })
@@ -207,7 +207,7 @@ it('disables decisions while the latest task cannot be refreshed', async () => {
   const detail = planned(); await render(detail.task.id)
   const fetch = globalThis.fetch
   vi.stubGlobal('fetch', async (path: string, init?: RequestInit) => {
-    if (path.endsWith(`/task-groups/${detail.task.id}`)) throw new TypeError('offline')
+    if (new URL(path, 'http://localhost').pathname.endsWith(`/task-groups/${detail.task.id}`)) throw new TypeError('offline')
     return fetch(path, init)
   })
   await refresh()

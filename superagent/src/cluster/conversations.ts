@@ -24,6 +24,7 @@ import { MASTER_CHAT_INSTRUCTIONS, HISTORY_PROTOCOL, RESULT_REPORTING_INSTRUCTIO
 import { persistentReasoner } from './runtime-session.ts'
 import { taskSteering, type SteeringReceipt, type SteeringTarget } from './steering.ts'
 import { bindFileChanges, purgeFileChanges, type FileChangeSummary } from './file-changes.ts'
+import { saveConversationMessage } from './conversation-store.ts'
 
 export interface Conversation {
   id: string; owner: string; title: string; project_id?: string; created_at: string; updated_at: string; next_seq: number
@@ -36,9 +37,11 @@ export interface ConversationMessage {
   blocks?: VisualBlock[]
   file_changes_ref?: string
   permission_mode?: PermissionMode
+  revision?: number
 }
 export interface ConversationPage { conversation: Conversation; messages: ConversationMessage[]; has_older: boolean; tools?: ChatToolState
-  guidance?: { targets: SteeringTarget[]; receipts: SteeringReceipt[] } }
+  guidance?: { targets: SteeringTarget[]; receipts: SteeringReceipt[] }
+  next_revision?: number; next_tool?: number; incremental?: boolean; has_more?: boolean; reset_tools?: boolean }
 export interface ChatInput { text: string; attachment_ids?: string[]; permission_mode?: PermissionMode }
 export interface StartConversation extends ChatInput { project_id?: string; mode?: 'chat' | 'plan'; permission_mode?: z.infer<typeof PermissionModeSchema> }
 export interface ConversationTaskInput extends ChatInput { project_id?: string; permission_mode?: z.infer<typeof PermissionModeSchema> }
@@ -67,6 +70,7 @@ export function purgeConversations(store: Store, projectId: string, owner: strin
     for (const key of store.keys('master-chat-guidance:' + chat.id + ':')) store.delete(key)
     store.delete(chats(chat.id))
   }
+  for (const id of ids) store.delete('master-chat-revision:' + id)
   for (const key of messageKeys) { const message = store.get(key)!; store.db.prepare("DELETE FROM effect WHERE kind='conversation_message' AND key=?").run(message.id); store.delete(key) }
   for (const key of store.keys(commands)) if (ids.has(store.get(key)!.id)) store.delete(key)
 }
@@ -104,10 +108,25 @@ export class Conversations {
   private rows(id: string): ConversationMessage[] {
     return this.store.keys(messages.prefix + id + ':').map(key => this.store.get<ConversationMessage>(key)!).sort((a, b) => a.seq - b.seq)
   }
-  page(id: string, owner: string, before = Number.MAX_SAFE_INTEGER): ConversationPage {
+  private saveMessage(message: ConversationMessage): void {
+    saveConversationMessage(this.store, message)
+  }
+  page(id: string, owner: string, before = Number.MAX_SAFE_INTEGER, afterRevision?: number, afterTool?: number): ConversationPage {
     if (!Number.isSafeInteger(before) || before < 1) throw new ClusterError(400, 'invalid_cursor', '对话分页位置无效。')
-    const conversation = this.get(id, owner), all = this.rows(id).filter(message => message.seq < before)
-    return { conversation, messages: all.slice(-50), has_older: all.length > 50, tools: this.tools.state(id),
+    if ([afterRevision, afterTool].some(value => value !== undefined && (!Number.isSafeInteger(value) || value < 0)))
+      throw new ClusterError(400, 'invalid_cursor', '对话增量位置无效。')
+    const conversation = this.get(id, owner), revision = this.store.get<number>('master-chat-revision:' + id) ?? 0
+    const incremental = afterRevision !== undefined && afterRevision <= revision
+    const prefix = (messages.prefix + id + ':').replace(/[\\%_]/g, match => '\\' + match) + '%'
+    const rows = this.store.db.prepare(incremental
+      ? "SELECT value FROM kv WHERE key LIKE ? ESCAPE '\\' AND COALESCE(value ->> '$.revision',0)>? ORDER BY value ->> '$.revision' LIMIT 51"
+      : "SELECT value FROM kv WHERE key LIKE ? ESCAPE '\\' AND value ->> '$.seq'<? ORDER BY value ->> '$.seq' DESC LIMIT 51")
+      .all(prefix, incremental ? afterRevision! : before).map(row => JSON.parse(String(row.value)) as ConversationMessage)
+    const selected = rows.slice(0, 50), tools = this.tools.state(id), resetTools = afterTool !== undefined && afterTool > tools.events.length
+    return { conversation, messages: incremental ? selected : selected.reverse(), has_older: !incremental && rows.length > 50,
+      tools: { requests: tools.requests, events: tools.events.slice(resetTools ? 0 : afterTool ?? 0) },
+      next_revision: incremental && rows.length > 50 ? selected.at(-1)!.revision : revision,
+      next_tool: tools.events.length, incremental, has_more: incremental && rows.length > 50, ...(resetTools ? { reset_tools: true } : {}),
       ...this.saved(id) && !conversation.task_id ? { guidance: taskSteering(this.store).view(id, owner) } : {} }
   }
   withdraw(id: string, messageId: string, actor: string): ConversationMessage {
@@ -117,7 +136,7 @@ export class Conversations {
     if (message.state === 'withdrawn') return message
     if (message.state !== 'queued') throw new ClusterError(409, 'message_claimed', '消息已开始处理，无法删除。')
     const withdrawn = { ...message, state: 'withdrawn' as const }
-    this.store.atomic(() => { this.store.set(key, withdrawn); this.effects.cancel('conversation_message', messageId) })
+    this.store.atomic(() => { this.saveMessage(withdrawn); this.effects.cancel('conversation_message', messageId) })
     return withdrawn
   }
   async steer(id: string, messageId: string, input: unknown, identity: CommandIdentity): Promise<ConversationMessage> {
@@ -131,7 +150,7 @@ export class Conversations {
       return this.steering.get(messageId)?.promise ?? message
     }
     if (message.state !== 'queued') throw new ClusterError(409, 'message_claimed', '消息已开始处理，无法转为引导。')
-    this.store.set(key, { ...message, state: 'steering', steering_key: identity.idempotency_key, steering_target_id: body.target_id })
+    this.saveMessage({ ...message, state: 'steering', steering_key: identity.idempotency_key, steering_target_id: body.target_id })
     const deliver = async () => {
       try {
         let receipt = await taskSteering(this.store).send(id, { ...body, text: message.text, attachment_ids: message.attachment_ids },
@@ -142,7 +161,7 @@ export class Conversations {
         const result: ConversationMessage = { ...current, state: receipt.state === 'rejected' ? 'queued' : 'steered', steering: receipt,
           error: receipt.state === 'rejected' ? receipt.message : undefined }
         this.store.atomic(() => {
-          this.store.set(key, result)
+          this.saveMessage(result)
           if (result.state === 'queued') this.effects.enqueue('conversation_message', messageId, { conversationId: id, messageId })
           else this.effects.cancel('conversation_message', messageId)
         })
@@ -151,7 +170,7 @@ export class Conversations {
         const current = this.store.get(key)!
         if (current.state !== 'steering') return current
         const result: ConversationMessage = { ...current, state: 'unknown', error: '引导接收结果未知，未自动重发。' }
-        this.store.set(key, result); this.effects.cancel('conversation_message', messageId)
+        this.saveMessage(result); this.effects.cancel('conversation_message', messageId)
         return result
       }
     }
@@ -207,7 +226,7 @@ export class Conversations {
       attachment_ids: input.attachment_ids ?? [], created_at: new Date().toISOString(), state: 'queued' }
     message.permission_mode = input.permission_mode ?? this.defaultPermission?.() ?? 'ask'
     chat.updated_at = message.created_at
-    this.store.set(chats(chat.id), chat); this.store.set(messages(chat.id, message.id), message)
+    this.store.set(chats(chat.id), chat); this.saveMessage(message)
     this.effects.enqueue('conversation_message', message.id, { conversationId: chat.id, messageId: message.id })
   }
   /** Starting a plan is the only chat action that creates a formal task. */
@@ -257,10 +276,10 @@ export class Conversations {
       const message = this.store.get(key)!
       if (message.state === 'steering') {
         message.state = 'unknown'; message.error = '上次引导中断，接收结果未知，未自动重发。'
-        this.store.set(key, message); this.effects.cancel('conversation_message', message.id)
+        this.saveMessage(message); this.effects.cancel('conversation_message', message.id)
       } else if (message.state === 'running') {
         message.state = 'failed'; message.error = '上次回复因服务退出而中断，原消息保留；可发送新消息继续。'
-        this.store.set(key, message); this.effects.cancel('conversation_message', message.id)
+        this.saveMessage(message); this.effects.cancel('conversation_message', message.id)
       } else if (message.state === 'queued') this.effects.enqueue('conversation_message', message.id, { conversationId: message.conversation_id, messageId: message.id })
     }
   }
@@ -268,7 +287,7 @@ export class Conversations {
     this.store.atomic(() => this.command(identity, { stop: id }, () => {
       this.get(id, identity.actor)
       for (const message of this.rows(id)) if (['queued', 'running', 'steering'].includes(message.state)) {
-        message.state = 'cancelled'; this.store.set(messages(id, message.id), message); this.effects.cancel('conversation_message', message.id)
+        message.state = 'cancelled'; this.saveMessage(message); this.effects.cancel('conversation_message', message.id)
       }
       return id
     }))
@@ -277,7 +296,7 @@ export class Conversations {
     reviewer?: (runtime: RuntimeId) => Reasoner) {
     const key = messages(id, messageId), message = this.store.get(key)
     if (!message || message.state !== 'queued') return
-    message.state = 'running'; this.store.set(key, message)
+    message.state = 'running'; this.saveMessage(message)
     let finishFiles: (() => FileChangeSummary | undefined) | undefined
     try {
       const chat = this.get(id, this.saved(id)!.owner), master = settings.agents().find(agent => agent.id === 'orchestrator')!
@@ -344,7 +363,7 @@ export class Conversations {
         if (files) message.file_changes_ref = bindFileChanges(this.store, id, chat.owner, 'chat:' + message.id, files)
         message.blocks = prepareVisuals(this.store, { id, owner: chat.owner,
           ...native.environment?.kind === 'docker' ? {} : { directory: native.directory } }, output.blocks, output.reply)
-        message.state = 'replied'; message.reply = output.reply; message.replied_at = new Date().toISOString(); this.store.set(key, message)
+        message.state = 'replied'; message.reply = output.reply; message.replied_at = new Date().toISOString(); this.saveMessage(message)
         const current = this.get(id, chat.owner); if (message.seq === 1) current.title = output.title
         current.updated_at = message.replied_at; this.store.set(chats(id), current)
       })
@@ -352,14 +371,14 @@ export class Conversations {
       if (signal.aborted || this.store.get(key)?.state !== 'running') return
       message.state = 'failed'; message.error = error instanceof AttachmentError || error instanceof Error && /^(Codex|AGY|模型 API|找不到 Codex|本段对话|所选运行时)/.test(error.message)
         ? error.message : '总控回复失败，请检查运行时、模型或网络配置。原消息已保存。'
-      this.store.set(key, message)
+      this.saveMessage(message)
     } finally {
       const files = finishFiles?.(), saved = this.store.get(key)
       if (files && saved && !saved.file_changes_ref && ['failed', 'cancelled'].includes(saved.state)) {
         const owner = this.saved(id)?.owner
         if (owner) {
           saved.file_changes_ref = bindFileChanges(this.store, id, owner, 'chat:' + messageId, files)
-          this.store.set(key, saved)
+          this.saveMessage(saved)
         }
       }
       this.tools.release(messageId)

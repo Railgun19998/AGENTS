@@ -1,5 +1,5 @@
 /** Task chat keeps delivery receipts on messages and renders actual master replies separately. */
-import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { usePoll } from './api.ts'
 import { usePanel } from './provider.tsx'
 import { Button, Icon, Modal } from './controls.tsx'
@@ -18,6 +18,8 @@ import { MessageContent } from './message-content.tsx'
 import type { VisualBlock } from '../cluster/visual-model.ts'
 import { MessageStatus } from './chat-status.tsx'
 import { FileChangesCard } from './file-changes.tsx'
+import { TaskLiveProvider, taskPollDelay, useTaskLive } from './task-live.tsx'
+import type { Conversation } from '../cluster/conversations.ts'
 
 const EVENTS: Record<string, string> = { 'planning.queued': '已收到指令', 'self_check.queued': '已收到自检指令',
   'planning.started': '开始处理指令', 'planning.failed': '总控调用失败；这条历史记录没有保存具体原因。',
@@ -151,16 +153,25 @@ type Activity = ClusterApi['GET task-groups/:id/activity']['response']
 /** Starts at the newest page, then drains forward pages and prepends older pages without losing live updates. */
 function useConversation(id: string) {
   const { call } = usePanel()
+  const task = useTaskLive(id)
   const create = () => ({ id, initialized: false, events: new Map<number, ClusterEvent>(), entries: new Map<number, MemoryEntry>(),
+    messages: new Map<string, { seq: number; active: boolean }>(),
     communication: undefined as Activity['communication'],
-    next_event: 0, next_entry: 0, before_event: 0, before_entry: 0, has_older: false, loading: false, history_revision: 0 })
+    next_event: 0, next_entry: 0, before_event: 0, before_entry: 0, has_older: false, loading: false, history_revision: 0,
+    snapshot: undefined as { events: ClusterEvent[]; entries: MemoryEntry[]; communication: Activity['communication']; has_older: boolean; history_revision: number } | undefined })
   const ref = useRef(create())
   if (ref.current.id !== id) ref.current = create()
   const feed = ref.current
   const [loading, setLoading] = useState(false), [failure, setFailure] = useState('')
   function merge(page: Activity) {
     feed.communication = page.communication
-    for (const event of page.events) feed.events.set(event.seq, event)
+    for (const event of page.events) {
+      feed.events.set(event.seq, event)
+      const message = event.data as unknown as TaskMessage
+      if (event.type.startsWith('conversation.') && message.id && event.seq > (feed.messages.get(message.id)?.seq ?? 0))
+        feed.messages.set(message.id, { seq: event.seq, active: ['queued', 'running', 'steering'].includes(message.state)
+          || ['pending', 'queued'].includes(message.steering?.state ?? '') })
+    }
     for (const entry of page.entries) feed.entries.set(entry.seq, entry)
     feed.next_event = Math.max(feed.next_event, page.next_event); feed.next_entry = Math.max(feed.next_entry, page.next_entry)
   }
@@ -173,10 +184,15 @@ function useConversation(id: string) {
       do {
         page = await call('GET task-groups/:id/activity', { id, query: { after_event: feed.next_event, after_entry: feed.next_entry, view: 'chat' } })
         merge(page)
+        if (task.data && page.events.some(event => event.version > task.data!.task.version)) await task.reload()
       } while (page.has_more)
     }
-    return { events: [...feed.events.values()].sort((a, b) => a.seq - b.seq), entries: [...feed.entries.values()].sort((a, b) => a.seq - b.seq), communication: feed.communication, has_older: feed.has_older, history_revision: feed.history_revision }
-  }, [id], 1000)
+    const previous = feed.snapshot
+    if (previous && previous.events.length === feed.events.size && previous.entries.length === feed.entries.size
+      && previous.has_older === feed.has_older && previous.history_revision === feed.history_revision
+      && JSON.stringify(previous.communication) === JSON.stringify(feed.communication)) return previous
+    return feed.snapshot = { events: [...feed.events.values()].sort((a, b) => a.seq - b.seq), entries: [...feed.entries.values()].sort((a, b) => a.seq - b.seq), communication: feed.communication, has_older: feed.has_older, history_revision: feed.history_revision }
+  }, [id], () => feed.communication || [...feed.messages.values()].some(message => message.active) ? 1000 : taskPollDelay(task.data))
   async function older(beforeMerge: (revision: number) => void) {
     if (!feed.initialized || !feed.has_older || feed.loading) return false
     feed.loading = true; setLoading(true); setFailure('')
@@ -191,10 +207,15 @@ function useConversation(id: string) {
   }
   return { ...poll, older, loading, failure }
 }
-export function TaskConversation({ id, chatOnly = false, compose = false, approvals = true, title, intro = [], toolEvents }: { id: string; chatOnly?: boolean; compose?: boolean; approvals?: boolean; title?: string; intro?: ChatMessage[]; toolEvents?: ChatToolEvent[] }) {
+type TaskConversationProps = { id: string; chatOnly?: boolean; compose?: boolean; approvals?: boolean; title?: string; intro?: ChatMessage[]; toolEvents?: ChatToolEvent[] }
+const EMPTY_INTRO: ChatMessage[] = []
+export function TaskConversation(props: TaskConversationProps) {
+  return <TaskLiveProvider id={props.id}><TaskConversationContent {...props} /></TaskLiveProvider>
+}
+function TaskConversationContent({ id, chatOnly = false, compose = false, approvals = true, title, intro = EMPTY_INTRO, toolEvents }: TaskConversationProps) {
   const { data, error, reload, older, loading, failure } = useConversation(id)
   const { call } = usePanel(), profiles = usePoll(() => call('GET agent-profiles'), [])
-  const progress = usePoll(() => call('GET task-groups/:id', { id }), [id], 1000)
+  const progress = useTaskLive(id)
   const detail = progress.data?.task.id === id ? progress.data : undefined
   const task = detail?.task
   const planning = task?.stage === 'planning' && ['queued', 'running'].includes(task.planning?.state ?? '') ? task.planning : undefined
@@ -224,15 +245,17 @@ export function TaskConversation({ id, chatOnly = false, compose = false, approv
       })) anchor.current = undefined
     } finally { historyLoading.current = false }
   }
-  const messages = new Map<string, ChatMessage>()
-  const feedback = new Set((data?.events ?? []).flatMap(event => {
-    const message = event.data as unknown as TaskMessage
-    return event.type === 'conversation.replied' && message.control?.planning_id ? ['feedback:' + message.control.planning_id + ':0'] : []
-  }))
-  for (const message of originalMessages((data?.entries ?? []).filter(entry => !feedback.has(entry.key)))) messages.set(message.key, message)
-  for (const event of data?.events ?? []) if (!chatOnly || ['planning.failed', 'self_check.result', 'orchestrator.notice_failed'].includes(event.type) || /^(collaboration|conversation|steering)\./.test(event.type))
-    for (const message of eventMessages(event, profiles.data ?? [])) messages.set(message.key, message)
-  const ordered = [...intro, ...messages.values()].filter(message => !message.pending).sort((a, b) => a.at.localeCompare(b.at) || a.order - b.order)
+  const ordered = useMemo(() => {
+    const messages = new Map<string, ChatMessage>()
+    const feedback = new Set((data?.events ?? []).flatMap(event => {
+      const message = event.data as unknown as TaskMessage
+      return event.type === 'conversation.replied' && message.control?.planning_id ? ['feedback:' + message.control.planning_id + ':0'] : []
+    }))
+    for (const message of originalMessages((data?.entries ?? []).filter(entry => !feedback.has(entry.key)))) messages.set(message.key, message)
+    for (const event of data?.events ?? []) if (!chatOnly || ['planning.failed', 'self_check.result', 'orchestrator.notice_failed'].includes(event.type) || /^(collaboration|conversation|steering)\./.test(event.type))
+      for (const message of eventMessages(event, profiles.data ?? [])) messages.set(message.key, message)
+    return [...intro, ...messages.values()].filter(message => !message.pending).sort((a, b) => a.at.localeCompare(b.at) || a.order - b.order)
+  }, [data, profiles.data, intro, chatOnly])
   return <section className={'fc-conversation' + (compose || chatOnly ? ' is-chat' : '')} aria-label={chatOnly ? 'Agent 对话' : '协作消息'}>
     <div className={'fc-section-heading' + (title ? ' fc-conversation-heading' : '')}>{title ? <h2>{title}</h2> : <h3>协作群聊</h3>}<div className="fc-actions"><Button variant="ghost" size="sm" aria-label="刷新协作消息" title="刷新协作消息" icon={<Icon name="refresh" />} onClick={() => { void refresh() }} /><TaskAttachmentList id={id} toolbar toolEvents={toolEvents} detail={detail} /></div></div>
     {approvals && <ChatApprovals key={'approvals:' + id} id={id} changed={reload} />}
@@ -274,21 +297,32 @@ export function GroupChatMessages({ id, messages }: { id: string; messages: Chat
     </Modal>
   </>
 }
-export function AgentsPage({ projectId, asRuntime = false, renderConversation }: { projectId?: string; asRuntime?: boolean;
+export function AgentsPage({ projectId, asRuntime = false, renderConversation, conversations, reloadConversations }: { projectId?: string; asRuntime?: boolean;
+  conversations?: Conversation[]; reloadConversations?: () => Promise<void>;
   renderConversation?: (id: string | undefined, select: (id?: string) => void) => ReactNode } = {}) {
-  const { call } = usePanel(), groups = usePoll(async () => renderConversation
+  const { call } = usePanel(), groups = usePoll(async () => ({ projectId, conversation: !!renderConversation, ...await (renderConversation
     ? { items: (await call('GET conversations')).items.filter(chat => !projectId || chat.project_id === projectId) }
-    : call('GET task-groups', { query: { project_id: projectId } }), [projectId, !!renderConversation], 1000), agents = usePoll(() => call('GET agent-profiles'), [])
-  const [selected, setSelected] = useState<string>(), [creating, setCreating] = useState(false), [directoryOpen, setDirectoryOpen] = useState(false)
-  const select = (id?: string) => { setSelected(id); setCreating(!id); setDirectoryOpen(false) }
-  const task = groups.data?.items.find(item => item.id === selected) ?? groups.data?.items[0]
+    : call('GET task-groups', { query: { project_id: projectId } })) }), [projectId, !!renderConversation, conversations !== undefined], conversations !== undefined && renderConversation ? null : 1000)
+  const agents = usePoll(() => call('GET agent-profiles'), [])
+  const [selection, setSelection] = useState<{ projectId?: string; id?: string; creating: boolean }>({ projectId, creating: false })
+  const [directoryOpen, setDirectoryOpen] = useState(false)
+  const selected = selection.projectId === projectId ? selection.id : undefined, creating = selection.projectId === projectId && selection.creating
+  const listing = renderConversation && conversations !== undefined ? { items: conversations.filter(chat => !projectId || chat.project_id === projectId) }
+    : groups.data && groups.data.projectId === projectId && groups.data.conversation === !!renderConversation ? groups.data : undefined
+  const select = (id?: string) => {
+    setSelection({ projectId, id, creating: !id }); setDirectoryOpen(false)
+    if (id && !listing?.items.some(item => item.id === id)) void (reloadConversations ?? groups.reload)()
+  }
+  const task = listing?.items.find(item => item.id === selected) ?? listing?.items[0]
+  const conversation = creating || selected || listing ? renderConversation?.(creating ? undefined : selected ?? task?.id, select)
+    : groups.error ? null : <p role="status">正在读取项目会话…</p>
   return <><style>{STYLES}</style><div className={'fc-workspace' + (renderConversation ? ' fc-collaboration-workspace' : '')}>{!renderConversation && <header className="fc-page-heading"><div><p className="fc-eyebrow">COLLABORATION</p><h2>{asRuntime ? '运行时' : 'Agents'}</h2><p>按任务查看总控与各 Agent 的协作消息、资料交接和真实回执。</p></div></header>}
     {groups.error && <Message error>{groups.error.message}</Message>}{agents.error && <Message error>{agents.error.message}</Message>}
     <div className={'fc-agents-layout' + (renderConversation && !directoryOpen ? ' is-directory-collapsed' : '')}><aside className="fc-card fc-chat-sidebar" id="fc-project-conversations" hidden={!!renderConversation && !directoryOpen}><h3>{renderConversation ? '项目对话' : '任务会话'}</h3>
       {renderConversation && <Button variant="outline" icon={<Icon name="plus" />} onClick={() => select()}>新聊天</Button>}
-      {!groups.data && !groups.error && <p>正在读取任务…</p>}{groups.data && !groups.data.items.length && <p>在工作空间提交指令后，会话会出现在这里。</p>}
-      <ul>{groups.data?.items.map(item => <li key={item.id}><button type="button" aria-pressed={!creating && task?.id === item.id} onClick={() => select(item.id)}><Icon name="message" /><span>{'next_seq' in item ? item.title : taskTitle(item)}<small>{'next_seq' in item ? item.task_id ? '任务对话' : '总控对话' : item.planning?.kind === 'diagnostic' ? '故障说明' : item.planning?.kind === 'chat' ? '总控对话' : item.planning?.kind === 'self_check' ? '可达性自检' : '计划任务'}</small></span></button></li>)}</ul>
+      {!listing && !groups.error && <p>正在读取任务…</p>}{listing && !listing.items.length && <p>在工作空间提交指令后，会话会出现在这里。</p>}
+      <ul>{listing?.items.map(item => <li key={item.id}><button type="button" aria-pressed={!creating && (selected ?? task?.id) === item.id} onClick={() => select(item.id)}><Icon name="message" /><span>{'next_seq' in item ? item.title : taskTitle(item)}<small>{'next_seq' in item ? item.task_id ? '任务对话' : '总控对话' : item.planning?.kind === 'diagnostic' ? '故障说明' : item.planning?.kind === 'chat' ? '总控对话' : item.planning?.kind === 'self_check' ? '可达性自检' : '计划任务'}</small></span></button></li>)}</ul>
       <h3>团队成员</h3><p>成员配置在 Agents 管理；此处展示当前名单。</p><ul className="fc-chat-members">{agents.data?.map(agent => <li key={agent.id}><span className="fc-member-dot" data-enabled={agent.enabled} /><span>{agent.name}<small>{roleName(agent.role)}{agent.enabled ? '' : ' · 已停用'}</small></span></li>)}</ul>
-    </aside><div className="fc-card fc-chat-main">{renderConversation && <Button className="fc-directory-toggle" aria-label={directoryOpen ? '收起项目对话' : '展开项目对话'} title={directoryOpen ? '收起项目对话' : '展开项目对话'} aria-expanded={directoryOpen} aria-controls="fc-project-conversations" icon={<Icon name="message" />} onClick={() => setDirectoryOpen(!directoryOpen)} />}{renderConversation ? renderConversation(creating ? undefined : task?.id, select) : task && !('next_seq' in task) ? <><div className="fc-chat-heading"><h3 className="fc-chat-title">{taskTitle(task)}</h3><span className="fc-badge" data-state={task.stage}>{taskStatus(task)}</span></div><TaskConversation key={task.id} id={task.id} compose /></> : <div className="fc-empty"><Icon name="message" size={28} /><h3>等待开始协作</h3><p>选择任务后查看已保存的协作记录。</p></div>}</div></div>
+    </aside><div className="fc-card fc-chat-main">{renderConversation && <Button className="fc-directory-toggle" aria-label={directoryOpen ? '收起项目对话' : '展开项目对话'} title={directoryOpen ? '收起项目对话' : '展开项目对话'} aria-expanded={directoryOpen} aria-controls="fc-project-conversations" icon={<Icon name="message" />} onClick={() => setDirectoryOpen(!directoryOpen)} />}{renderConversation ? conversation : task && !('next_seq' in task) ? <><div className="fc-chat-heading"><h3 className="fc-chat-title">{taskTitle(task)}</h3><span className="fc-badge" data-state={task.stage}>{taskStatus(task)}</span></div><TaskConversation key={task.id} id={task.id} compose /></> : <div className="fc-empty"><Icon name="message" size={28} /><h3>等待开始协作</h3><p>选择任务后查看已保存的协作记录。</p></div>}</div></div>
   </div></>
 }

@@ -894,7 +894,7 @@ it('shows only master-prepared questions and relays the owner answer using the o
     communication: { state: 'pending' } as { state: string; reply?: string; questions?: { id: string; question: string }[] } }
   let answer: unknown
   vi.stubGlobal('fetch', async (input: string, init: RequestInit = {}) => {
-    if (input.endsWith(`task-groups/${id}`)) return new Response(JSON.stringify({ ...detail, native_requests: request.state === 'pending' ? [request] : [] }), { status: 200 })
+    if (new URL(input, 'http://localhost').pathname.endsWith(`task-groups/${id}`)) return new Response(JSON.stringify({ ...detail, native_requests: request.state === 'pending' ? [request] : [] }), { status: 200 })
     if (input.endsWith('/native-requests/original-question/respond')) {
       answer = JSON.parse(String(init.body)); request.state = 'answered'
       return new Response(JSON.stringify({ answered: request.id }), { status: 200 })

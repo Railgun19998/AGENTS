@@ -100,9 +100,10 @@ function CodeBlock({ text, language }: { text: string; language: string }) {
 /** Renders Markdown safely; only the local highlighter generates markup inside fenced code. */
 export function MarkdownLite({ text, className = '', scopeId }: { text: string; className?: string; scopeId?: string }) {
   const { t } = usePanel()
+  const blocks = useMemo(() => markdownBlocks(text), [text])
   const inline = (value: string) => <Inlines parts={inlines(value).map(part => ['text', 'bold', 'link'].includes(part.kind)
     ? { ...part, text: readableMarkers(t, part.text) } : part)} scopeId={scopeId} />
-  return <div className={'dt-md ' + className}>{markdownBlocks(text).map((block, index) => {
+  return <div className={'dt-md ' + className}>{blocks.map((block, index) => {
     if (block.kind === 'code' && block.language === 'mermaid') return <Diagram key={index} code={block.text} />
     if (block.kind === 'math' || block.kind === 'code' && ['math', 'latex'].includes(block.language)) return <MathText key={index} code={block.text} display />
     if (block.kind === 'code') return <CodeBlock key={index} text={block.text} language={block.language} />

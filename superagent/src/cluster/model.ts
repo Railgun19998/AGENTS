@@ -156,7 +156,7 @@ export interface ClusterRepository {
   approvals: { add(approval: StageApproval): void; list(groupId: string): StageApproval[] }
   grants: { get(id: string): ExecutionGrant | undefined; add(grant: ExecutionGrant): void; revoke(id: string, at: string): void }
   events: { add(event: Omit<ClusterEvent, 'seq'>): void; list(afterSeq: number, groupId?: string, limit?: number): ClusterEvent[]
-    recent(groupId: string, limit?: number): ClusterEvent[]; lastSeq(): number }
+    recent(groupId: string, limit?: number): ClusterEvent[]; lastSeq(groupId?: string): number }
   commands: { get(actor: string, key: string): { hash: string; result: TaskGroupDetail } | undefined
     add(actor: string, key: string, hash: string, result: TaskGroupDetail): void }
 }

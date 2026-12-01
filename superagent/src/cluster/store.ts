@@ -60,7 +60,8 @@ export function clusterRepository(db: DatabaseSync): ClusterRepository {
         .all(...(id ? [seq, id, limit] : [seq, limit])).map(row => ({ ...JSON.parse(String(row.value)), seq: Number(row.seq) }) as ClusterEvent),
       recent: (id, limit = 200) => db.prepare('SELECT seq,value FROM cluster_event WHERE group_id=? ORDER BY seq DESC LIMIT ?')
         .all(id, limit).reverse().map(row => ({ ...JSON.parse(String(row.value)), seq: Number(row.seq) }) as ClusterEvent),
-      lastSeq: () => Number(db.prepare('SELECT IFNULL(MAX(seq),0) AS seq FROM cluster_event').get()?.seq ?? 0) },
+      lastSeq: id => Number((id ? db.prepare('SELECT IFNULL(MAX(seq),0) AS seq FROM cluster_event WHERE group_id=?').get(id)
+        : db.prepare('SELECT IFNULL(MAX(seq),0) AS seq FROM cluster_event').get())?.seq ?? 0) },
     commands: { get: (actor, key) => {
       const row = db.prepare('SELECT hash,result FROM cluster_command WHERE actor=? AND key=?').get(actor, key)
       return row ? { hash: String(row.hash), result: JSON.parse(String(row.result)) as TaskGroupDetail } : undefined

@@ -1,5 +1,5 @@
 /** Persistent conversations share the collaboration group chat; only plan mode creates tasks. */
-import { useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { usePanel } from './provider.tsx'
 import { usePoll } from './api.ts'
 import { Button, Icon } from './controls.tsx'
@@ -13,12 +13,13 @@ import { PermissionSelect, usePermissionDraft } from './workflow-permissions.tsx
 import { ChatToolInbox } from './chat-tools.tsx'
 import type { ConversationMessage } from '../cluster/conversations.ts'
 import { QueuedMessage } from './task-steering.tsx'
+import { useConversationPage } from './conversation-feed.ts'
 
 export function WorkspacePage({ projectId, conversationId, onSelect }: { projectId?: string; conversationId?: string; onSelect?: (id?: string) => void } = {}) {
   const [localSelected, setLocalSelected] = useState<string>()
   const selected = onSelect ? conversationId : localSelected
   const select = (id?: string) => { if (onSelect) onSelect(id); else setLocalSelected(id) }
-  const { call } = usePanel(), recent = usePoll(() => call('GET conversations'), [], 1000)
+  const { call } = usePanel(), recent = usePoll(() => call('GET conversations'), [!!onSelect], onSelect ? null : 15000)
   return <><style>{STYLES}</style><div className={'fc-workspace fc-command-workspace' + (selected ? ' has-task' : '')}>
     {selected ? <ConversationView key={selected} id={selected} /> : <>
       <div className="fc-command-hero"><h2>我们聊些什么？</h2></div>
@@ -43,13 +44,13 @@ function chatMessages(messages: ConversationMessage[]): ChatMessage[] {
       source: '对话原文 #' + message.seq, failure: !!message.error }] : [])])
 }
 function ConversationView({ id }: { id: string }) {
-  const { call } = usePanel(), page = usePoll(() => call('GET conversations/:id', { id }), [id], 1000)
+  const { call } = usePanel(), page = useConversationPage(id)
   const [history, setHistory] = useState<ConversationMessage[]>([]), [before, setBefore] = useState<number>(), [hasOlder, setHasOlder] = useState(false)
   const [loadingOlder, setLoadingOlder] = useState(false), [historyError, setHistoryError] = useState('')
   const scroll = useRef<HTMLDivElement>(null), follow = useRef(true), anchor = useRef<{ top: number; height: number }>()
   const action = useMutation(page.reload), chat = page.data?.conversation
-  const rows = [...new Map([...history, ...(page.data?.messages ?? [])].map(message => [message.id, message])).values()].sort((a, b) => a.seq - b.seq)
-  const messages = chatMessages(rows)
+  const rows = useMemo(() => [...new Map([...history, ...(page.data?.messages ?? [])].map(message => [message.id, message])).values()].sort((a, b) => a.seq - b.seq), [history, page.data?.messages])
+  const messages = useMemo(() => chatMessages(rows), [rows])
   useLayoutEffect(() => {
     if (!scroll.current) return
     if (anchor.current) { scroll.current.scrollTop = anchor.current.top + scroll.current.scrollHeight - anchor.current.height; anchor.current = undefined }

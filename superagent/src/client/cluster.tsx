@@ -18,6 +18,7 @@ import { TaskAttachmentList, useAttachmentDraft } from './attachments.tsx'
 import { PermissionSelect, usePermissionDraft } from './workflow-permissions.tsx'
 import { TaskWorkRecords } from './work-records.tsx'
 import { TaskDeliveryPanel } from './task-delivery.tsx'
+import { TaskLiveProvider, useTaskLive } from './task-live.tsx'
 
 export { ROLE_NAMES } from '../cluster/configuration-model.ts'
 const STAGES: Record<GroupStage, string> = { planning: '等待总控规划', awaiting_plan_approval: '等待计划确认', preparing_execution: '待准备执行包',
@@ -97,8 +98,11 @@ function PlanRequest({ detail, changed }: { detail: TaskGroupDetail; changed: ()
   </form>
 }
 export function TaskDetail({ id, back, showGuidance = true, chatApprovals = false }: { id: string; back: () => void; showGuidance?: boolean; chatApprovals?: boolean }) {
+  return <TaskLiveProvider id={id}><TaskDetailContent id={id} back={back} showGuidance={showGuidance} chatApprovals={chatApprovals} /></TaskLiveProvider>
+}
+function TaskDetailContent({ id, back, showGuidance, chatApprovals }: { id: string; back: () => void; showGuidance: boolean; chatApprovals: boolean }) {
   const { call } = usePanel()
-  const { data, error, reload } = usePoll(() => call('GET task-groups/:id', { id }), [id])
+  const { data, error, reload } = useTaskLive(id)
   const agents = usePoll(() => call('GET agent-profiles'), [])
   const action = useMutation(reload), [confirm, setConfirm] = useState<ApprovalStage>(), [editing, setEditing] = useState(false)
   const review = useRef<TaskGroupDetail>()

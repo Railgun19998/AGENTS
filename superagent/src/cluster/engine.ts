@@ -34,13 +34,13 @@ export class ClusterCommands {
     return this.repo.cluster
   }
   private get delivery() { return new TaskDelivery(this.repo, this.now) }
-  detail(id: string, actor: string): TaskGroupDetail {
+  detail(id: string, actor: string, includeEvents = true): TaskGroupDetail {
     const task = this.require(id, actor), r = this.records
     return { task, ...(task.plan_id ? { plan: r.plans.get(task.plan_id) } : {}),
       attachments: r.attachments.list(id, actor), delivery: this.delivery.state(id),
       ...(task.envelope_id ? { envelope: r.envelopes.get(task.envelope_id) } : {}),
       ...(task.grant_id ? { grant: r.grants.get(task.grant_id) } : {}), approvals: r.approvals.list(id),
-      events: r.events.recent(id), last_seq: r.events.lastSeq(),
+      events: includeEvents ? r.events.recent(id) : [], last_seq: r.events.lastSeq(includeEvents ? undefined : id),
       native_requests: task.ticket_ids.flatMap(ticketId => this.repo.tickets.get(ticketId)?.assignments.flatMap(attempt => attempt.native?.requests ?? []) ?? []),
       work_items: task.ticket_ids.flatMap(ticketId => {
         const ticket = this.repo.tickets.get(ticketId)

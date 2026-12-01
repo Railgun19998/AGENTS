@@ -9,6 +9,7 @@ import type { RequestPlan, TaskMessage, TaskMessageInput } from '../cluster/mode
 import { useAttachmentDraft } from './attachments.tsx'
 import { WorkflowPermissionBadge } from './workflow-permissions.tsx'
 import { MessageStatus } from './chat-status.tsx'
+import { taskPollDelay, useTaskLive } from './task-live.tsx'
 
 type Pending = { key: string } & ({ kind: 'plan'; body: RequestPlan } | { kind: 'master'; body: TaskMessageInput } | { kind: 'direct'; body: SteeringInput })
 export function QueuedMessage({ id, message, targets, changed, conversation = false }: { id: string; message: Pick<TaskMessage, 'id' | 'text' | 'state' | 'attachment_ids' | 'error'>; targets: SteeringTarget[]; changed: () => Promise<unknown>; conversation?: boolean }) {
@@ -57,9 +58,9 @@ export function QueuedMessage({ id, message, targets, changed, conversation = fa
 }
 export function GuidanceComposer({ id, changed }: { id: string; changed?: () => Promise<unknown> }) {
   const { call } = usePanel()
-  const { data, error, reload } = usePoll(() => call('GET task-groups/:id/steering', { id }), [id], 1000)
-  const detail = usePoll(() => call('GET task-groups/:id', { id }), [id], 1000)
-  const queue = usePoll(() => call('GET task-groups/:id/messages', { id }), [id], 1000)
+  const detail = useTaskLive(id)
+  const { data, error, reload } = usePoll(() => call('GET task-groups/:id/steering', { id }), [id], () => taskPollDelay(detail.data))
+  const queue = usePoll(() => call('GET task-groups/:id/messages', { id }), [id], () => taskPollDelay(detail.data))
   const [text, setText] = useState(''), [target, setTarget] = useState<SteeringTarget>()
   const [busy, setBusy] = useState(false), [failure, setFailure] = useState(''), [status, setStatus] = useState('')
   const pending = useRef<Pending>(), locked = useRef(false), input = useRef<HTMLTextAreaElement>(null)

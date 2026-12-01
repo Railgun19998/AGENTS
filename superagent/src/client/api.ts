@@ -65,13 +65,17 @@ const same = (a: unknown, b: unknown) => a === b || JSON.stringify(a) === JSON.s
  * Preserves the last successful value across dependency changes and errors, skips state updates when the response is unchanged,
  * and drops stale responses when `deps` or `intervalMs` changes start a new subscription.
  */
-export function usePoll<T>(load: () => Promise<T>, deps: readonly unknown[], intervalMs = 5000) {
+export function usePoll<T>(load: () => Promise<T>, deps: readonly unknown[], intervalMs: number | null | ((value?: T) => number) = 5000) {
   const [state, setState] = useState<{ data?: T; error?: Error }>({})
   const loader = useRef(load)
   loader.current = load
+  const cadence = useRef(intervalMs)
+  cadence.current = intervalMs
   const refresh = useRef<() => Promise<void>>(async () => {})
   useEffect(() => {
+    if (intervalMs === null) { refresh.current = async () => {}; return }
     let active = true
+    let latest: T | undefined
     let timer: ReturnType<typeof setTimeout> | undefined
     // Serialize requests so a manual reload after a mutation runs after the current poll finishes.
     let queue = Promise.resolve()
@@ -79,11 +83,13 @@ export function usePoll<T>(load: () => Promise<T>, deps: readonly unknown[], int
       clearTimeout(timer)
       try {
         const value = await loader.current()
+        latest = value
         if (active) setState(previous => same(previous.data, value) ? previous.error ? { data: previous.data as T } : previous : { data: value })
       } catch (failure) {
         if (active) setState(previous => ({ ...previous, error: failure instanceof Error ? failure : new Error(String(failure)) }))
       } finally {
-        if (active) timer = setTimeout(run, document.hidden ? intervalMs * HIDDEN_FACTOR : intervalMs)
+        const delay = typeof cadence.current === 'function' ? cadence.current(latest) : cadence.current ?? 5000
+        if (active) timer = setTimeout(run, document.hidden ? Math.max(30000, delay * HIDDEN_FACTOR) : delay)
       }
     }
     const run = () => (queue = queue.then(once))
@@ -93,7 +99,7 @@ export function usePoll<T>(load: () => Promise<T>, deps: readonly unknown[], int
     document.addEventListener('visibilitychange', shown)
     return () => { active = false; clearTimeout(timer); document.removeEventListener('visibilitychange', shown) }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [...deps, intervalMs])
+  }, [...deps, typeof intervalMs === 'function' ? 'adaptive' : intervalMs])
   const reload = useCallback(() => refresh.current(), [])
   return { data: state.data, error: state.error, reload }
 }

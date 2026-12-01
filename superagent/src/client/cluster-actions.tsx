@@ -2,9 +2,10 @@
 import { useRef, useState, type ReactNode } from 'react'
 import { usePanel } from './provider.tsx'
 import { Button, Icon } from './controls.tsx'
-import { ApiError, usePoll } from './api.ts'
+import { ApiError } from './api.ts'
 import type { ApiRequest, ApiResponse } from '../app/api.ts'
 import type { ClusterApi } from '../app/cluster-http.ts'
+import { useTaskLive } from './task-live.tsx'
 
 type MutationRoute = { [K in keyof ClusterApi]: K extends `GET ${string}` ? never : K }[keyof ClusterApi]
 export function useMutation(onChanged: () => Promise<unknown>) {
@@ -32,7 +33,7 @@ export function Message({ children, error = false }: { children: ReactNode; erro
 
 /** Stop is an explicit owner command; it never requires another model call or confirmation. */
 export function StopTaskButton({ id, changed, compact = false }: { id: string; changed?: () => Promise<unknown>; compact?: boolean }) {
-  const { call } = usePanel(), { data, reload } = usePoll(() => call('GET task-groups/:id', { id }), [id], 1000)
+  const { call } = usePanel(), { data, reload } = useTaskLive(id)
   const [busy, setBusy] = useState(false), [error, setError] = useState('')
   const locked = useRef(false), pending = useRef<{ version: number; key: string }>()
   const stopping = data?.task.stage === 'cancelling'

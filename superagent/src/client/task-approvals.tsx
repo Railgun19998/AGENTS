@@ -8,6 +8,7 @@ import { roleName } from '../cluster/configuration-model.ts'
 import { taskTitle, type ExecutionScope, type NativeRequest, type TaskGroupDetail } from '../cluster/model.ts'
 import { projectEnvironmentLabel } from './project-environment.tsx'
 import { permissionLabel } from '../cluster/workflow-permissions.ts'
+import { useTaskLive } from './task-live.tsx'
 
 export function EnvelopeEditor({ detail, changed, onBusyChange }: { detail: TaskGroupDetail; changed: () => Promise<unknown>; onBusyChange?: (busy: boolean) => void }) {
   const scope = detail.envelope ?? detail.plan?.execution
@@ -84,7 +85,7 @@ function pendingRequests(detail: TaskGroupDetail): ChatRequest[] {
 
 /** Only the selected conversation opens requests; a reviewed version is never silently replaced. */
 export function ChatApprovals({ id, changed }: { id: string; changed: () => Promise<unknown> }) {
-  const { call } = usePanel(), { data, error, reload } = usePoll(() => call('GET task-groups/:id', { id }), [id], 1000)
+  const { data, error, reload } = useTaskLive(id)
   const [review, setReview] = useState<{ item: ChatRequest; detail: TaskGroupDetail }>()
   const [childBusy, setChildBusy] = useState(false), seen = useRef(new Set<string>())
   const action = useMutation(async () => { await reload(); await changed() })

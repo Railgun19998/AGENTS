@@ -8,6 +8,8 @@ import { PanelProvider } from '../src/client/provider.tsx'
 import type { T } from '../src/client/text.ts'
 import { clusterHost } from './fixtures/cluster.ts'
 import { GuidanceInbox, guidanceAccepted } from '../src/executor/adapters/guidance-inbox.ts'
+import { AgentsPage } from '../src/client/agents.tsx'
+import type { Conversation } from '../src/cluster/conversations.ts'
 vi.mock('../src/cluster/runtime-models.ts', () => ({ runtimeModels: vi.fn(async () => ({ models: [{ id: 'fixture', label: 'Fixture' }], default_model: 'fixture' })) }))
 vi.mock('../src/cluster/runtime-usage.ts', () => ({ runtimeUsage: vi.fn().mockRejectedValue(new Error('fixture')) }))
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -26,11 +28,11 @@ async function render() {
 async function refresh() { await act(async () => document.dispatchEvent(new Event('visibilitychange'))); await flush() }
 beforeEach(() => {
   posts.length = 0; localStorage.clear()
-  host = clusterHost({ run: async (_role, input) => {
+  host = clusterHost({ run: async (_role, input, _schema, _signal, _configuration, native) => {
     const request = JSON.parse(input)
     return { thread_id: 'fixture', turn_id: 'fixture', output: request.mode === 'plan'
       ? { title: '验证计划', steps: [{ id: 'one', agent_id: 'analyst', role: 'analyst', title: '核查数据', acceptance: '保留原始值', depends_on: [] }] }
-      : { title: request.goal === '独立话题' ? '独立话题' : '数据讨论', reply: request.conversation?.length ? '继续：0 是实测值。' : '### 数据说明\n\n0 是实测值，null 是未测试。' } }
+      : { title: request.goal === '独立话题' ? '独立话题' : '数据讨论', reply: native?.resumed_thread || request.conversation?.length ? '继续：0 是实测值。' : '### 数据说明\n\n0 是实测值，null 是未测试。' } }
   } })
   Object.defineProperty(document, 'hidden', { value: false, configurable: true })
   container = document.createElement('div'); document.body.append(container); root = createRoot(container)
@@ -157,4 +159,65 @@ it('keeps project chats out of navigation, reopens them in project Runtime and e
   await vi.waitFor(() => expect(document.querySelector('[aria-label="任务文件与工具记录（1）"]')).toBeTruthy())
   expect(document.querySelector('.fc-chat-tool-inbox')).toBeNull()
   expect(host.orchestrator.conversations.list('local-owner')).toHaveLength(1)
+})
+
+function projectChats(): Conversation[] {
+  host.store.cluster.projects.add({ id: 'other-project', name: '第二项目', owner: 'local-owner', created_at: new Date().toISOString() })
+  return ['fixture-project', 'other-project'].map((project_id, index) => {
+    const chat: Conversation = { id: 'runtime-chat-' + index, title: '项目会话 ' + index, project_id, owner: 'local-owner', next_seq: 0,
+      created_at: new Date().toISOString(), updated_at: new Date().toISOString() }
+    host.store.set('master-chat:' + chat.id, chat); return chat
+  })
+}
+it('uses the shared project list immediately when switching Runtime pages without flashing a new-chat composer', async () => {
+  projectChats()
+  const original = globalThis.fetch, reads: string[] = []
+  vi.stubGlobal('fetch', (path: string, init?: RequestInit) => { reads.push(path); return original(path, init) })
+  await render()
+  const initial = reads.filter(path => path === '/orchestrator/api/conversations').length
+  const flashes: string[] = []
+  const observer = new MutationObserver(() => { if (document.querySelector('.fc-chat-main .fc-command-hero')) flashes.push('new-chat') })
+  observer.observe(container, { childList: true, subtree: true })
+  for (const project of ['测试项目', '第二项目', '测试项目', '第二项目']) {
+    await click(project + ' · 运行时')
+    expect(document.querySelector('.fc-command-hero')).toBeNull()
+    const expected = project === '测试项目' ? '项目会话 0' : '项目会话 1'
+    expect(document.querySelector('.fc-conversation-heading')?.textContent).toContain(expected)
+    expect(document.querySelector('.fc-chat-sidebar')?.textContent).not.toContain(project === '测试项目' ? '项目会话 1' : '项目会话 0')
+  }
+  observer.disconnect(); expect(flashes).toEqual([])
+  expect(reads.filter(path => path === '/orchestrator/api/conversations')).toHaveLength(initial)
+})
+it('shows loading until the correct project list arrives and discards a late response after rapid switching', async () => {
+  const chats = projectChats(), original = globalThis.fetch
+  const pending: (() => Promise<void>)[] = []
+  vi.stubGlobal('fetch', (path: string, init?: RequestInit) => path === '/orchestrator/api/conversations'
+    ? new Promise<Response>(resolve => { pending.push(async () => resolve(await original(path, init))) }) : original(path, init))
+  const renderer = vi.fn((id: string | undefined) => <p data-conversation={id}>{id ?? '错误的新聊天'}</p>)
+  const show = async (id: string) => { await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}>
+    <AgentsPage projectId={id} asRuntime renderConversation={renderer} /></PanelProvider>)); await flush() }
+  await show(chats[0]!.project_id!)
+  expect(renderer).not.toHaveBeenCalled(); expect(container.textContent).toContain('正在读取项目会话')
+  await act(async () => { await pending.shift()!() }); await flush()
+  expect(container.querySelector('[data-conversation]')?.getAttribute('data-conversation')).toBe(chats[0]!.id)
+  renderer.mockClear(); await show(chats[1]!.project_id!)
+  expect(renderer).not.toHaveBeenCalled(); expect(container.querySelector('[data-conversation]')).toBeNull()
+  await show(chats[0]!.project_id!)
+  await act(async () => { await pending.shift()!() }); await flush()
+  expect(container.querySelector('[data-conversation]')?.getAttribute('data-conversation')).toBe(chats[0]!.id)
+  await act(async () => { await pending.shift()!() }); await flush()
+  expect(container.querySelector('[data-conversation]')?.getAttribute('data-conversation')).toBe(chats[0]!.id)
+  expect(renderer.mock.calls.every(([id]) => id === chats[0]!.id)).toBe(true)
+})
+it('opens new chat only for an explicit request or a loaded empty project, and scopes that choice to the project', async () => {
+  const chats = projectChats(), renderer = vi.fn((id: string | undefined) => <p data-conversation={id}>{id ?? '主动新聊天'}</p>)
+  const show = async (projectId: string, rows = chats) => { await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}>
+    <AgentsPage projectId={projectId} conversations={rows} asRuntime renderConversation={renderer} /></PanelProvider>)); await flush() }
+  await show(chats[0]!.project_id!)
+  await act(async () => container.querySelector<HTMLButtonElement>('.fc-chat-sidebar button')!.click()); await flush()
+  expect(container.textContent).toContain('主动新聊天')
+  await show(chats[1]!.project_id!)
+  expect(container.querySelector('[data-conversation]')?.getAttribute('data-conversation')).toBe(chats[1]!.id)
+  await show('empty-project', [])
+  expect(container.textContent).toContain('主动新聊天')
 })

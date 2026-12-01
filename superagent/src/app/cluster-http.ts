@@ -45,7 +45,7 @@ export interface ClusterApi {
   'GET artifacts/:id/download': { query: { scope_id: string }; response: FileResponse }
   'GET conversations': { response: { items: Conversation[] } }
   'POST conversations': Mutation & { body: StartConversation; response: ConversationPage }
-  'GET conversations/:id': { query?: { before_seq?: number }; response: ConversationPage }
+  'GET conversations/:id': { query?: { before_seq?: number; after_revision?: number; after_tool?: number }; response: ConversationPage }
   'POST conversations/:id/messages': Mutation & { body: ChatInput; response: ConversationPage }
   'POST conversations/:id/messages/:messageId/steer': Mutation & { body: { target_id: string }; response: ConversationMessage }
   'POST conversations/:id/messages/:messageId/withdraw': Mutation & { body: Record<string, never>; response: ConversationMessage }
@@ -73,7 +73,7 @@ export interface ClusterApi {
   'PUT harness-settings': Mutation & { body: SaveHarness; response: HarnessSettings }
   'GET task-groups': { query?: { project_id?: string; unassigned?: '1' }; response: { items: TaskGroup[]; last_seq: number } }
   'POST task-groups': Mutation & { body: SubmitGoal; response: TaskGroupDetail }
-  'GET task-groups/:id': { response: TaskGroupDetail }
+  'GET task-groups/:id': { query?: { view?: 'live' }; response: TaskGroupDetail }
   'GET task-groups/:id/steering': { response: { targets: SteeringTarget[]; receipts: SteeringReceipt[] } }
   'POST task-groups/:id/steering': Mutation & { body: SteeringInput; response: SteeringReceipt }
   'POST task-groups/:id/messages': Mutation & { body: TaskMessageInput; response: TaskMessage }
@@ -148,7 +148,9 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
     'POST conversations': async ({ body, headers }) => {
       const result = orchestrator.conversations.start(await body() as StartConversation, identity(headers)); orchestrator.wake(); return result
     },
-    'GET conversations/:id': ({ params, query }) => orchestrator.conversations.page(params.id!, LOCAL_OWNER, query.before_seq ? Number(query.before_seq) : undefined),
+    'GET conversations/:id': ({ params, query }) => orchestrator.conversations.page(params.id!, LOCAL_OWNER,
+      query.before_seq === undefined ? undefined : Number(query.before_seq), query.after_revision === undefined ? undefined : Number(query.after_revision),
+      query.after_tool === undefined ? undefined : Number(query.after_tool)),
     'POST conversations/:id/messages': async ({ params, body, headers }) => orchestrator.conversations.send(params.id!, await body() as ChatInput, identity(headers)),
     'POST conversations/:id/messages/:messageId/steer': async ({ params, body, headers }) => orchestrator.conversations.steer(params.id!, params.messageId!, await body(), identity(headers)),
     'POST conversations/:id/messages/:messageId/withdraw': ({ params }) => orchestrator.conversations.withdraw(params.id!, params.messageId!, LOCAL_OWNER),
@@ -214,7 +216,7 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
       orchestrator.wake()
       return result
     },
-    'GET task-groups/:id': ({ params }) => engine.taskGroup(params.id!, LOCAL_OWNER),
+    'GET task-groups/:id': ({ params, query }) => engine.taskGroup(params.id!, LOCAL_OWNER, query.view !== 'live'),
     'DELETE task-groups/:id': async ({ params, body, headers }) => engine.deleteTaskGroup(params.id!, await body() as Versioned, identity(headers)),
     'GET task-groups/:id/steering': ({ params }) => taskSteering(store).view(params.id!, LOCAL_OWNER),
     'POST task-groups/:id/steering': async ({ params, body, headers }) => taskSteering(store).send(params.id!, await body(), identity(headers)),

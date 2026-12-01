@@ -6,6 +6,10 @@ Local Markdown file links render filename labels with full hover targets. Same-o
 
 ## Core classes and glue
 
+Task conversations and task details share one event-free `GET task-groups/:id?view=live` snapshot; historical events remain in the existing activity pages. Terminal tasks and idle ordinary chats poll every 15 seconds, while active work polls every second. Ordinary chat uses persistent per-conversation message revisions plus append-only tool offsets, including asynchronous steering confirmations, and retains fresh approval state on every read. The stable `local-ui.js` module URL uses gzip and ETag revalidation; content-hashed visual chunks are immutable. Message content and Markdown parsing reuse unchanged inputs. API responses stay uncached and commands retain version checks. Validation and the separate synthetic/live measurements are recorded in `docs/acceptance-performance-2026-12-01.md`.
+
+Project Runtime pages reuse the shell conversation list and scope selection and asynchronous results to the project. An unknown list renders a loading state instead of mounting a new-chat composer; only an explicit new-chat action or a loaded empty project may do so. A newly created conversation opens by its returned ID before list refresh. Queued/running messages and communication keep completed-task inboxes polling quickly until the follow-up ends.
+
 Completed formal tasks keep the existing master inbox. The host offers `replan` for explicit new work or edits after delivery; greetings and result questions leave the completed task unchanged. The versioned Engine plan request accepts nonempty completed-task feedback or attachments and creates a fresh reviewed round in the same TaskGroup. It preserves project/mode, immutable artifacts, checks, approval events and prior reply file snapshots, while invalidating the current manifest and never restoring old grants or tickets. Scope and plan approval remain required before new workers launch. The 180-check regression and deployment boundaries are recorded in `docs/acceptance-completed-task-2026-12-01.md`.
 
 The shared AGY ACP adapter validates session ownership and receives setup configuration before ignoring pre-prompt history updates. Replayed tool calls, old answers and old mode changes cannot become a current tool violation or answer. Tool-free checks apply after that history filter; current tool events and permission requests still fail closed. Native deny hooks and delegation restrictions remain unchanged. Text-only and image-bearing resumption, live same-session greeting/speech checks and the separately retained failure sample are documented in `docs/acceptance-agy-history-2026-12-01.md`.
@@ -456,6 +460,9 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `src/executor/adapters/contract.ts` | Reserved business execution capability and receipt ports; Google agy CLI configuration |
 | `src/sources/local.ts` | Server-owned local requests as native Triggers; goal text grants no stage authority |
 | `src/app/cluster-http.ts`, `local-host.ts` | Local task API contracts and routes; isolated loopback development host reusing the original Engine, Store and HTTP boundary |
+| `src/app/local-assets.ts` | Stable JavaScript module entry with ETag revalidation, gzip and immutable content-hashed chunks; HTML and private APIs remain uncached |
+| `src/client/task-live.tsx`, `conversation-feed.ts` | Shared event-free task snapshots, adaptive polling and revision-based ordinary-chat updates with append-only tool cursors |
+| `src/cluster/conversation-store.ts` | Persistent ordinary-chat revision counters covering replies, cancellation and asynchronous steering receipts |
 | `src/client/cluster.tsx`, `fluent.css`, `local.tsx`, `local.css` | Shared task pages, reviewed-version dialogs, Fluent web styling, single-body chat bubbles with internal Markdown code/table scrolling, and the isolated development shell |
 | `src/client/work-records.tsx` | Full task event pagination and incremental polling, with saved member identity, collapsible counts, shared workflow records and a chronological view |
 | `src/client/task-approvals.tsx` | Shared combined plan/execution review, legacy scope preparation with tool networking enabled by default and native request dialogs with frozen versions and both target hashes |
@@ -622,6 +629,7 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 
 | Test | Covers |
 | --- | --- |
+| `tests/performance-http.spec.ts`, `tests/performance-ui.spec.tsx`, `tests/local-assets.spec.ts` | Lean task data and ownership, shared/adaptive polling, old-message reply updates, paginated revisions, tool offsets, Markdown reuse, content versions, gzip and conditional asset responses |
 | `tests/visuals.spec.ts`, `tests/visual-conversation.spec.tsx` | Visual persistence, resource boundaries, local Markdown snapshots, formal plan visuals, independent chats and worker originals |
 | `tests/file-links.spec.ts`, `tests/file-links-ui.spec.tsx` | Local file hyperlink labels, Chinese/space/parenthesis paths, project and owner boundaries, same-origin navigation, preview bytes and download fallback |
 | `tests/attachments.spec.ts`, `tests/attachment-workspace.spec.tsx` | Real database/HTTP upload and ownership, idempotency, cross-task rejection, reopen persistence, chat-to-plan images and task-chat feedback, image-only PDF rendering, limits, Codex vision framing and React upload/preview/paste/drop flows |

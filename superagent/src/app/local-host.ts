@@ -1,6 +1,5 @@
 /** Local Windows host. Text reasoning follows Agent runtime selection; native execution remains gated. */
 import { createServer } from 'node:http'
-import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Engine } from '../core/engine.ts'
@@ -14,6 +13,7 @@ import { AgyReasoner } from '../executor/adapters/agy-reasoner.ts'
 import { Effects } from './effects.ts'
 import { HealthBoard } from '../infra/health.ts'
 import { NativeDispatcher } from '../executor/dispatcher.ts'
+import { LocalAssets } from './local-assets.ts'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const port = Number(process.env.CLUSTER_LOCAL_PORT ?? 4178)
@@ -32,6 +32,7 @@ const handle = managementHandler(clusterRoutes(store, engine, orchestrator, reso
 native.recover(); effects.start()
 const tick = setInterval(() => effects.kick(), 1000)
 orchestrator.recover()
+const assets = new LocalAssets(resolve(root, 'app'))
 const html = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>Agent Cluster · 本地协作工作台</title></head><body><div id="root"></div><script type="module" src="/local-ui.js"></script></body></html>'
 const server = createServer((req, res) => {
   const path = new URL(req.url ?? '/', 'http://localhost').pathname
@@ -42,12 +43,7 @@ const server = createServer((req, res) => {
   const headers = { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer',
     'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob: https:; frame-src 'self' about:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'" }
   if (path === '/' || path === '/index.html') { res.writeHead(200, { ...headers, 'content-type': 'text/html; charset=utf-8' }); res.end(html) }
-  else if (path === '/local-ui.js') { res.writeHead(200, { ...headers, 'content-type': 'text/javascript; charset=utf-8' }); res.end(readFileSync(resolve(root, 'app', 'local-ui.js'))) }
-  else if (/^\/visual-[A-Za-z0-9_.-]+\.js$/.test(path)) {
-    try { const data = readFileSync(resolve(root, 'app', path.slice(1))); res.writeHead(200, { ...headers, 'content-type': 'text/javascript; charset=utf-8' }); res.end(data) }
-    catch { res.writeHead(404); res.end() }
-  }
-  else { res.writeHead(404); res.end() }
+  else if (!assets.serve(path, req, res, headers)) { res.writeHead(404); res.end() }
 })
 server.on('error', error => {
   console.error(error.message); clearInterval(tick); native.close(); orchestrator.close()

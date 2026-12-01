@@ -22,14 +22,14 @@ const modules = [{ id: 'inbox', label: '待处理事项', icon: 'inbox' }, { id:
 export function ProjectWorkbench() {
   const { call } = usePanel(), { data: projects, error, reload } = usePoll(() => call('GET projects'), [])
   const [selection, setSelection] = useState<{ projectId?: string; page: string; conversationId?: string }>({ page: 'chat' })
-  const conversations = usePoll(() => call('GET conversations'), [], 1000)
+  const conversations = usePoll(() => call('GET conversations'), [], 15000)
   const [menu, setMenu] = useState(false), [creating, setCreating] = useState(false)
   const action = useMutation(reload)
   const [deleting, setDeleting] = useState<TaskProject>()
   const current = projects?.find(project => project.id === selection.projectId)
   const projectId = current?.id, page = selection.page
   const go = (page: string, id = projectId) => { setSelection({ projectId: page === 'chat' ? undefined : id, page }); setMenu(false); document.getElementById('fc-content')?.focus() }
-  const openChat = (conversationId?: string) => { setSelection({ page: 'chat', conversationId }); setMenu(false); document.getElementById('fc-content')?.focus() }
+  const openChat = (conversationId?: string) => { setSelection({ page: 'chat', conversationId }); setMenu(false); void conversations.reload(); document.getElementById('fc-content')?.focus() }
   const chatLinks = () => conversations.data?.items.filter(chat => !chat.project_id).map(chat => <button type="button" key={chat.id}
     className="fc-nav-conversation" title={chat.title} aria-label={`打开对话：${chat.title}`} aria-current={selection.conversationId === chat.id ? 'page' : undefined}
     onClick={() => openChat(chat.id)}><Icon name="message" size={15} /><span>{chat.title}</span></button>)
@@ -75,7 +75,7 @@ export function ProjectWorkbench() {
         : page === 'deleted' ? <DeletedProjects /> : page === 'chat' || !projectId ? <WorkspacePage conversationId={selection.conversationId} onSelect={openChat} />
           : page === 'workspace' ? <WorkspacePage projectId={projectId} conversationId={selection.conversationId} onSelect={id => { setSelection({ projectId, page: 'workspace', conversationId: id }); void conversations.reload() }} />
             : page === 'environment' ? <ProjectEnvironmentPage project={current!} changed={reload} />
-            : page === 'runtimes' ? <AgentsPage projectId={projectId} asRuntime renderConversation={(id, select) => <WorkspacePage key={id ?? 'new'} projectId={projectId} conversationId={id} onSelect={select} />} /> : <ClusterPage projectId={projectId} inbox={page === 'inbox'} compose={() => go('workspace')} />}</div>
+            : page === 'runtimes' ? <AgentsPage projectId={projectId} asRuntime conversations={conversations.data?.items} reloadConversations={conversations.reload} renderConversation={(id, select) => <WorkspacePage key={id ?? 'new'} projectId={projectId} conversationId={id} onSelect={select} />} /> : <ClusterPage projectId={projectId} inbox={page === 'inbox'} compose={() => go('workspace')} />}</div>
       <footer className="fc-shell-footer">本地开发版 · 成果验收后确认交付 · 局域网功能开发中</footer>
     </main>
     {creating && <CreateProjectDialog close={() => setCreating(false)} changed={reload} created={project => { setCreating(false); go('workspace', project.id) }} />}

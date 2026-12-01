@@ -9,6 +9,7 @@ import { AttachmentIds } from './attachments.ts'
 import type { Conversation, ConversationMessage } from './conversations.ts'
 import { appendMemory } from './memory-store.ts'
 import { MASTER_MEMORY_SCOPE } from './memory-model.ts'
+import { saveConversationMessage } from './conversation-store.ts'
 
 export interface SteeringTarget {
   id: string; agent_id: string; label: string; runtime: RuntimeId; ticket_id?: string; assignment_id?: string
@@ -89,7 +90,7 @@ export class TaskSteering {
         const messageId = receipt.key.slice('queue-steer:'.length).split(':')[0]!
         const key = 'master-chat-message:' + receipt.task_id + ':' + messageId
         const chatMessage = this.store.get<ConversationMessage>(key)
-        if (chatMessage?.state === 'steered' && chatMessage.steering?.id === receipt.id) this.store.set(key, { ...chatMessage, steering: receipt })
+        if (chatMessage?.state === 'steered' && chatMessage.steering?.id === receipt.id) saveConversationMessage(this.store, { ...chatMessage, steering: receipt })
         const row = this.store.db.prepare(`SELECT value FROM cluster_event WHERE group_id=? AND json_extract(value,'$.type') LIKE 'conversation.%'
           AND json_extract(value,'$.data.id')=? ORDER BY seq DESC LIMIT 1`).get(receipt.task_id, messageId)
         const message = row ? JSON.parse(String(row.value)).data : undefined
