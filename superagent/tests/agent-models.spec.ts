@@ -14,7 +14,7 @@ const catalog = { models: [{ id: 'native-default', label: 'Native Default', reas
 beforeEach(() => { host = clusterHost(); vi.mocked(runtimeModels).mockReset().mockResolvedValue(catalog); vi.mocked(providerModels).mockReset().mockResolvedValue(catalog) })
 afterEach(() => { host.close(); vi.restoreAllMocks() })
 
-it.each(['codex_app_server', 'antigravity_cli', 'claude_cli', 'dsh', 'provider_api'] as const)('keeps %s passive until manual refresh and restores its catalog after restart and expiry', async runtime => {
+it.each(['codex_app_server', 'antigravity_cli', 'claude_cli', 'dsh', 'provider_api', 'local_api'] as const)('keeps %s passive until manual refresh and restores its catalog after restart and expiry', async runtime => {
   const settings = new ClusterSettings(host.store)
   expect(await settings.runtimeCatalog(runtime, false, 'allowed')).toMatchObject({ status: 'unavailable' })
   expect(runtimeModels).not.toHaveBeenCalled(); expect(providerModels).not.toHaveBeenCalled()

@@ -2,12 +2,12 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, statSync } from 'node:fs'
 import { delimiter, isAbsolute, join } from 'node:path'
-import type { RuntimeId, RuntimeProfile } from './model.ts'
+import { isApiRuntime, type RuntimeId, type RuntimeProfile } from './model.ts'
 import { createRequire } from 'node:module'
 
 const cache = new Map<string, { at: number; path: string }>()
 export function runtimeEntry(id: RuntimeId, configured = ''): NonNullable<RuntimeProfile['entry']> {
-  if (id === 'provider_api') return { path: configured, source: configured ? 'configuration' : 'missing', available: !!configured }
+  if (isApiRuntime(id)) return { path: configured, source: configured ? 'configuration' : 'missing', available: !!configured }
   if (id === 'dsh' && !configured) {
     try { return { path: createRequire(import.meta.url).resolve('@deepseek-ai/dsh/package.json'), source: 'environment', available: true } }
     catch { return { path: '', source: 'missing', available: false } }

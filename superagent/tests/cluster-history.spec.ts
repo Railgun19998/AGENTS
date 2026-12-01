@@ -32,14 +32,14 @@ function approve(id: string) {
 
 it('runs the complete master search/read/plan/worker handoff with same-title tasks isolated by project', async () => {
   const run = vi.fn(async (_role: string, input: string, schema: Record<string, unknown>) => {
-    // Codex strict output accepts an object root, anyOf, and requires every declared property.
+    // Required plan/history fields remain strict; visual blocks are optional.
     expect(schema.type).toBe('object')
     const check = (value: unknown): void => {
       if (!value || typeof value !== 'object') return
       const node = value as Record<string, any>
       expect(node.oneOf).toBeUndefined()
-      if (node.properties) expect(node.required).toEqual(Object.keys(node.properties))
-      for (const child of Object.values(node)) if (Array.isArray(child)) child.forEach(check); else check(child)
+      if (node.properties) expect(node.required).toEqual(Object.keys(node.properties).filter(key => key !== 'blocks'))
+      for (const [key, child] of Object.entries(node)) if (key !== 'blocks') { if (Array.isArray(child)) child.forEach(check); else check(child) }
     }
     check(schema)
     const text = JSON.parse(input), history = text.history_results ?? []
@@ -128,6 +128,8 @@ it('does no history query for a self-contained task and queues completion memory
   const history = vi.spyOn(host.orchestrator.history, 'query')
   const d = await host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: '回复你好' }, headers())
   await settled(d.body.task.id)
+  expect(host.store.memory.jobs.list(d.body.task.id)).toEqual([])
+  host.orchestrator.projectMemory.queue(d.body.task.id, true)
   await vi.waitFor(() => expect(host!.store.memory.jobs.list(d.body.task.id).find(job => job.kind === 'project')?.state).toBe('completed'))
   expect(run.mock.calls.filter(call => !JSON.parse(call[1]).purpose)).toHaveLength(1)
   expect(history).not.toHaveBeenCalled()

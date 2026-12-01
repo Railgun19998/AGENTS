@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import type { Store } from '../app/store.ts'
 import type { EngineForCluster } from '../core/engine.ts'
 import { CodexReasoner, type Reasoner } from '../executor/adapters/codex-reasoner.ts'
-import { ROLES, ClusterError, type CommandIdentity, type TaskMessage, type RuntimeId, type AgentRole, type TaskGroup, type Reachability } from './model.ts'
+import { ROLES, ClusterError, isApiRuntime, type CommandIdentity, type TaskMessage, type RuntimeId, type AgentRole, type TaskGroup, type Reachability } from './model.ts'
 import { digest } from './engine.ts'
 import { AttachmentIds } from './attachments.ts'
 import { ChatOutputSchema, GeneratedPlanSchema, PlanningOutputSchema, ExecutionProposalSchema } from './schema.ts'
@@ -74,7 +74,7 @@ export class Orchestrator {
   private reasonerFor(runtime: RuntimeId, chat = false): Reasoner {
     if (chat && (runtime === 'antigravity_cli' || runtime === 'claude_cli')) return meteredReasoner(this.store, new NativeCli(runtime))
     if (runtime === 'claude_cli') return meteredReasoner(this.store, new NativeCli(runtime))
-    if (runtime === 'provider_api') return meteredReasoner(this.store, this.provider)
+    if (isApiRuntime(runtime)) return meteredReasoner(this.store, this.provider)
     if (runtime === 'dsh') return meteredReasoner(this.store, this.dsh)
     if (runtime === 'antigravity_cli') return meteredReasoner(this.store, this.agy)
     if (runtime === 'codex_app_server') return meteredReasoner(this.store, this.reasoner)
@@ -89,10 +89,7 @@ export class Orchestrator {
     this.memory = new TaskMemory(store, jobId => this.memoryEffects.enqueue('memory', jobId, { jobId }))
     this.projectMemory = new ProjectMemory(store, this.memory, jobId => this.memoryEffects.enqueue('memory', jobId, { jobId }), () => {
       const settings = this.settings()
-      return ['provider_api', 'dsh'].flatMap(id => {
-        const secret = settings.providerKey(settings.runtime(id as 'provider_api' | 'dsh'))
-        return secret ? [secret] : []
-      })
+      return settings.providerSecrets()
     })
     this.stopMemoryListener = engine.onTaskSettled(id => { this.projectMemory.queue(id); this.queueDeliveryNotice(id) })
     this.memoryTimer = setInterval(() => this.maintainMemory(), 60000)
@@ -132,12 +129,19 @@ export class Orchestrator {
     }), { limit: () => this.closed ? 0 : MAX_ACTIVE_CALLS, ordered: true, quiet: true, scope: ({ taskId }) => taskId,
       ready: ({ taskId }) => this.available(taskId) && ![...this.messageSteering.values()].some(entry => entry.taskId === taskId) })
     this.memoryEffects.handle('conversation_message', async ({ conversationId, messageId }) => {
-      await this.withActive(conversationId, signal => this.conversations.run(conversationId, messageId, runtime => this.reasonerFor(runtime, true), this.settings(), signal, this.projectMemory,
-        runtime => this.reasonerFor(runtime)), messageId)
+      await this.withActive(conversationId, async signal => {
+        try { await this.conversations.run(conversationId, messageId, runtime => this.reasonerFor(runtime, true), this.settings(), signal, this.projectMemory,
+          runtime => this.reasonerFor(runtime)) }
+        finally { if (!this.closed) this.projectMemory.queue(conversationId) }
+      }, messageId)
     }, { limit: () => this.closed ? 0 : MAX_ACTIVE_CALLS, ordered: true, quiet: true, scope: ({ conversationId }) => conversationId,
       ready: ({ conversationId }) => this.available(conversationId) && !this.conversations.isSteering(conversationId) })
     if (!effects) this.memoryEffects.start()
     for (const group of store.cluster.groups.list()) this.memory.seed(group.id)
+    for (const key of store.keys('master-chat:')) {
+      const chat = store.get<{ id: string }>(key)!
+      this.memory.seed(chat.id); this.projectMemory.queue(chat.id)
+    }
   }
   recover(): void {
     if (this.closed) return
@@ -191,7 +195,8 @@ export class Orchestrator {
     }
   }
   private busyTask(id: string): boolean {
-    if (this.active.has(id) || taskSteering(this.store).view(id, this.store.cluster.groups.get(id)?.owner ?? '').targets.length) return true
+    const owner = this.store.cluster.groups.get(id)?.owner ?? this.store.cluster.conversations?.get(id)?.owner ?? ''
+    if (this.active.has(id) || taskSteering(this.store).view(id, owner).targets.length) return true
     const states = new Map<unknown, unknown>()
     for (const event of this.store.cluster.events.recent(id, 200).reverse()) if (event.type.startsWith('conversation.') && !states.has(event.data.id))
       states.set(event.data.id, event.data.state)
@@ -601,7 +606,7 @@ export class Orchestrator {
       this.store.atomic(() => {
         const latest = current()
         if (!latest || recorded('communication-reply:')) return
-        const settings = this.settings(), secrets = ['provider_api', 'dsh'].map(id => settings.providerKey(settings.runtime(id as 'provider_api' | 'dsh')) ?? '')
+        const settings = this.settings(), secrets = settings.providerSecrets()
         const { reason, diagnostic } = planningError(error, 'runtime', undefined, secrets)
         const message = '任务已完成，但总控收尾汇报失败：' + reason + '。交付结果保留，可向总控询问成果。'
         this.memory.record(latest.id, { scope: MASTER_MEMORY_SCOPE, key: 'communication-reply:' + key, kind: 'communication.failed',
@@ -698,7 +703,7 @@ export class Orchestrator {
         if (latest.request) { latest.request.communication = { state: 'failed' }; this.store.tickets.save(latest.ticket) }
         latest.group.blocker = '总控暂时无法整理执行结果或问题，请检查总控配置并通过反馈调整继续。'
         latest.group.version++; this.store.cluster.groups.save(latest.group)
-        const settings = this.settings(), secrets = ['provider_api', 'dsh'].map(id => settings.providerKey(settings.runtime(id as 'provider_api' | 'dsh')) ?? '')
+        const settings = this.settings(), secrets = settings.providerSecrets()
         const { reason, diagnostic } = planningError(error, 'runtime', undefined, secrets)
         this.store.cluster.events.add({ task_group_id: group.id, at: new Date().toISOString(), version: latest.group.version,
           type: 'orchestrator.notice_failed', data: { reason, diagnostic, ticket_id: ticket!.id, assignment_id: assignment.id } })
@@ -713,10 +718,7 @@ export class Orchestrator {
     try {
       const settings = this.settings(), profiles = settings.agents()
       runtime = profiles.find(agent => agent.id === 'orchestrator')?.runtime
-      for (const id of ['provider_api', 'dsh'] as const) {
-        const secret = settings.providerKey(settings.runtime(id))
-        if (secret) secrets.push(secret)
-      }
+      secrets.push(...settings.providerSecrets())
       const children = profiles.filter((agent): agent is typeof agent & { role: Exclude<AgentRole, 'orchestrator'> } => agent.role !== 'orchestrator')
       if (job.kind === 'self_check') for (const agent of children) this.engine.recordTaskCheck(group.id, job.id,
         { role: agent.role, agent_id: agent.id, agent_name: agent.name, runtime: agent.runtime, status: 'unchecked', detail: agent.enabled ? '等待总控探测' : '已停用，不调用' })
@@ -834,7 +836,7 @@ export class Orchestrator {
             const output = z.object({ role: z.literal(role), reply: z.literal('ready') }).strict().parse(response.output)
             check = { role: output.role, runtime: agent.runtime, status: 'reachable', detail: '独立会话已返回有效身份回执。',
               thread_id: response.thread_id, turn_id: response.turn_id }
-          } catch { check = { role, runtime: agent.runtime, status: 'unreachable', detail: !['codex_app_server', 'antigravity_cli', 'provider_api'].includes(agent.runtime) ? '所选运行时的文本会话适配尚未接入。' : '未收到有效回执：账号、网络、模型、超时、策略或身份校验失败。' } }
+          } catch { check = { role, runtime: agent.runtime, status: 'unreachable', detail: !isApiRuntime(agent.runtime) && !['codex_app_server', 'antigravity_cli', 'claude_cli', 'dsh'].includes(agent.runtime) ? '所选运行时的文本会话适配尚未接入。' : '未收到有效回执：账号、网络、模型、超时、策略或身份校验失败。' } }
           if (signal.aborted || this.closed) return
           this.engine.recordTaskCheck(group.id, job.id, { ...check, agent_id: agent.id, agent_name: agent.name, checked_at: new Date().toISOString(), duration_ms: Date.now() - start })
         }

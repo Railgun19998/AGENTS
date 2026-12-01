@@ -53,7 +53,7 @@ export function ProjectWorkbench() {
       <Button variant="ghost" onClick={() => setCreating(true)} icon={<Icon name="plus" />}>新建项目</Button>
       {(error || action.error) && <Message error>{error?.message ?? action.error}</Message>}
       {projects?.map(project => <details key={project.id} className="fc-nav-project">
-        <summary aria-label={`${project.name}工作空间`} onClick={() => setSelection({ projectId: project.id, page: 'workspace' })}>
+        <summary aria-label={`${project.name}工作空间`} onClick={() => go('runtimes', project.id)}>
           <Icon name="folder" /><span>{project.name}</span><Icon name="chevron-right" size={14} />
         </summary>
         <div className="fc-nav-modules">{modules.map(item => <button type="button" key={item.id} aria-label={`${project.name} · ${item.label}`}
@@ -70,12 +70,12 @@ export function ProjectWorkbench() {
     </nav>
     {menu && <button className="fc-nav-scrim" aria-label="关闭导航" onClick={() => setMenu(false)} />}
     <main id="fc-content" tabIndex={-1} className="fc-content">
-      {current && !['chat', 'settings', 'agents', 'deleted', 'runtimes'].includes(page) && <div className="fc-section-heading fc-project-heading"><h1>{current.name}</h1><Button variant="outline" onClick={() => go('workspace')}>新任务</Button></div>}
+      {current && !['chat', 'settings', 'agents', 'deleted', 'runtimes'].includes(page) && <div className="fc-section-heading fc-project-heading"><h1>{current.name}</h1><div className="fc-actions"><Button variant="outline" icon={<Icon name="history" />} onClick={() => go('runtimes')}>历史对话</Button><Button variant="outline" onClick={() => go('workspace')}>新任务</Button></div></div>}
       <div key={`${projectId}:${page}`}>{page === 'settings' ? <HarnessSettingsPage /> : page === 'agents' ? <RuntimeProfilesPage asAgents />
         : page === 'deleted' ? <DeletedProjects /> : page === 'chat' || !projectId ? <WorkspacePage conversationId={selection.conversationId} onSelect={openChat} />
-          : page === 'workspace' ? <WorkspacePage projectId={projectId} conversationId={selection.conversationId} onSelect={id => { setSelection({ projectId, page: 'workspace', conversationId: id }); void conversations.reload() }} />
+          : page === 'workspace' ? <WorkspacePage projectId={projectId} conversationId={selection.conversationId} onSelect={id => { setSelection({ projectId, page: id ? 'runtimes' : 'workspace', conversationId: id }); void conversations.reload() }} />
             : page === 'environment' ? <ProjectEnvironmentPage project={current!} changed={reload} />
-            : page === 'runtimes' ? <AgentsPage projectId={projectId} asRuntime conversations={conversations.data?.items} reloadConversations={conversations.reload} renderConversation={(id, select) => <WorkspacePage key={id ?? 'new'} projectId={projectId} conversationId={id} onSelect={select} />} /> : <ClusterPage projectId={projectId} inbox={page === 'inbox'} compose={() => go('workspace')} />}</div>
+            : page === 'runtimes' ? <AgentsPage projectId={projectId} asRuntime initialConversationId={selection.conversationId} conversations={conversations.data?.items} reloadConversations={conversations.reload} renderConversation={(id, select) => <WorkspacePage key={id ?? 'new'} projectId={projectId} conversationId={id} onSelect={select} />} /> : <ClusterPage projectId={projectId} inbox={page === 'inbox'} compose={() => go('workspace')} />}</div>
       <footer className="fc-shell-footer">本地开发版 · 成果验收后确认交付 · 局域网功能开发中</footer>
     </main>
     {creating && <CreateProjectDialog close={() => setCreating(false)} changed={reload} created={project => { setCreating(false); go('workspace', project.id) }} />}

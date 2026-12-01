@@ -7,7 +7,7 @@ import type { EngineForCluster } from '../core/engine.ts'
 import type { Reasoner } from '../executor/adapters/codex-reasoner.ts'
 import { family } from '../kv.ts'
 import { digest } from './engine.ts'
-import { ClusterError, type CommandIdentity, type RuntimeId } from './model.ts'
+import { ClusterError, isApiRuntime, type CommandIdentity, type RuntimeId } from './model.ts'
 import type { ClusterSettings } from './configuration.ts'
 import { AttachmentError, AttachmentIds } from './attachments.ts'
 import { ChatOutputSchema } from './schema.ts'
@@ -60,7 +60,16 @@ export function purgeConversations(store: Store, projectId: string, owner: strin
   const messageKeys = store.keys(messages).filter(key => ids.has(store.get(key)!.conversation_id))
   if (messageKeys.some(key => ['queued', 'running', 'steering'].includes(store.get(key)!.state)))
     throw new ClusterError(409, 'project_busy', '项目仍有正在处理的对话，请先停止回复。')
+  if (owned.some(chat => store.memory.jobs.list(chat.id).some(job => job.state === 'running')))
+    throw new ClusterError(409, 'project_busy', '项目仍有正在整理的对话记忆，请稍后再彻底删除。')
   for (const chat of owned) {
+    for (const job of store.memory.jobs.list(chat.id)) {
+      store.db.prepare("DELETE FROM effect WHERE kind='memory' AND key=?").run(job.id)
+      store.db.prepare('DELETE FROM cluster_memory_job WHERE id=?').run(job.id)
+    }
+    for (const table of ['cluster_memory_entry', 'cluster_memory_summary']) store.db.prepare(`DELETE FROM ${table} WHERE group_id=?`).run(chat.id)
+    store.delete('cluster-memory-candidate:' + chat.id)
+    store.delete('master-chat-memory-index:' + chat.id)
     purgeFileChanges(store, chat.id)
     store.delete('master-chat-tools:' + chat.id)
     for (const key of store.keys('cluster-runtime-session:' + chat.id + ':')) store.delete(key)
@@ -73,6 +82,10 @@ export function purgeConversations(store: Store, projectId: string, owner: strin
   for (const id of ids) store.delete('master-chat-revision:' + id)
   for (const key of messageKeys) { const message = store.get(key)!; store.db.prepare("DELETE FROM effect WHERE kind='conversation_message' AND key=?").run(message.id); store.delete(key) }
   for (const key of store.keys(commands)) if (ids.has(store.get(key)!.id)) store.delete(key)
+  for (const key of store.keys('cluster-memory-command:')) {
+    const result = store.get<{ result?: { task_group_id?: string } }>(key)?.result
+    if (result?.task_group_id && ids.has(result.task_group_id)) store.delete(key)
+  }
 }
 
 export class Conversations {
@@ -247,7 +260,7 @@ export class Conversations {
       appendMemory(this.store.memory, { task_group_id: taskId, scope: MASTER_MEMORY_SCOPE, key: 'source-conversation', kind: 'conversation.context',
         actor: chat.owner, trust: 'context', content: JSON.stringify({ conversation_id: id, messages: context }), at: new Date().toISOString(), source_ids: [] })
       if (chat.history_task_id) {
-        for (const entry of this.store.memory.entries.list(chat.history_task_id, undefined, 0, Number.MAX_SAFE_INTEGER).filter(entry => !entry.scope && (entry.kind.startsWith('user.') || entry.kind === 'agent.reply')))
+        for (const entry of this.store.memory.entries.list(chat.history_task_id, undefined, 0, Number.MAX_SAFE_INTEGER).filter(entry => !entry.scope && !entry.key.startsWith('chat-') && (entry.kind.startsWith('user.') || entry.kind === 'agent.reply')))
           appendMemory(this.store.memory, { ...entry, task_group_id: taskId, key: 'source-chat:' + entry.seq, source_ids: [] })
         // Legacy task records keep their original attachment bindings.
         for (const file of this.store.cluster.attachments.list(chat.id, chat.owner)) {
@@ -258,12 +271,13 @@ export class Conversations {
         }
       } else this.store.db.prepare('UPDATE cluster_attachment SET group_id=? WHERE group_id=? AND owner=?').run(taskId, chat.id, chat.owner)
       chat.task_id = taskId; chat.updated_at = new Date().toISOString(); this.store.set(chats(id), chat)
+      this.store.delete('cluster-memory-candidate:' + id)
       return id
     }))
     return this.page(id, identity.actor)
   }
   private context(chat: Conversation, before = Number.MAX_SAFE_INTEGER) {
-    const legacy = chat.history_task_id ? this.store.memory.entries.list(chat.history_task_id, undefined, 0, Number.MAX_SAFE_INTEGER).filter(entry => !entry.scope && (entry.kind.startsWith('user.') || entry.kind === 'agent.reply'))
+    const legacy = chat.history_task_id ? this.store.memory.entries.list(chat.history_task_id, undefined, 0, Number.MAX_SAFE_INTEGER).filter(entry => !entry.scope && !entry.key.startsWith('chat-') && (entry.kind.startsWith('user.') || entry.kind === 'agent.reply'))
       .map(entry => ({ role: entry.kind.startsWith('user.') ? 'user' : 'assistant', text: entry.content })) : []
     return [...legacy, ...this.rows(chat.id).filter(message => message.seq < before && !['withdrawn', 'unknown', 'steering'].includes(message.state)
       && (message.state !== 'steered' || message.steering?.state === 'delivered')).flatMap(message => [
@@ -311,7 +325,7 @@ export class Conversations {
           return review.decision === 'approve' && review.risk !== 'high'
         } : undefined)
       finishFiles = native.finish_files
-      if (master.runtime === 'provider_api' && JSON.stringify(context).length > 180000)
+      if (isApiRuntime(master.runtime) && JSON.stringify(context).length > 180000)
         throw new Error('模型 API 暂未实现上下文压缩，本段对话输入过长；请新建聊天并交接必要资料，原文保留。')
       const history = new ProjectHistory(this.store, projectMemory), historyResults: { request: unknown; result: unknown }[] = []
       const skillResults: { request: unknown; result: unknown }[] = []

@@ -19,7 +19,7 @@ import { ClusterSettings } from '../cluster/configuration.ts'
 import type { ProviderUsage } from '../cluster/usage-model.ts'
 import { tokenUsage, type TokenUsageReport } from '../cluster/token-usage.ts'
 import type { RuntimeAccount } from '../cluster/runtime-account.ts'
-import type { AgentFields, AgentProfile, RuntimeConfiguration, SaveRuntime, SaveAgent, ProfileVersion, HarnessSettings, SaveHarness } from '../cluster/configuration-model.ts'
+import type { AgentFields, AgentProfile, RuntimeConfiguration, SaveRuntime, CreateLocalRuntime, SaveAgent, ProfileVersion, HarnessSettings, SaveHarness } from '../cluster/configuration-model.ts'
 import type { InstallSkill, ProjectSkill, SkillLibrary } from '../cluster/configuration-model.ts'
 import type { MemoryContext, MemoryEntry, MemoryJob, MemoryView } from '../cluster/memory-model.ts'
 import { TaskProjects, projectFolders } from '../cluster/projects.ts'
@@ -47,6 +47,7 @@ export interface ClusterApi {
   'POST conversations': Mutation & { body: StartConversation; response: ConversationPage }
   'GET conversations/:id': { query?: { before_seq?: number; after_revision?: number; after_tool?: number }; response: ConversationPage }
   'POST conversations/:id/messages': Mutation & { body: ChatInput; response: ConversationPage }
+  'POST conversations/:id/memory/retry': Mutation & { body: { expected_revision: number }; response: { job: MemoryJob } }
   'POST conversations/:id/messages/:messageId/steer': Mutation & { body: { target_id: string }; response: ConversationMessage }
   'POST conversations/:id/messages/:messageId/withdraw': Mutation & { body: Record<string, never>; response: ConversationMessage }
   'POST conversations/:id/tool-requests/:request/respond': Mutation & { body: ChatToolAnswer; response: ConversationPage }
@@ -98,6 +99,7 @@ export interface ClusterApi {
   'POST task-groups/:id/memory/compact': Mutation & { body: Versioned & { ticket_id?: string }; response: { job: MemoryJob | null } }
   'POST task-groups/:id/memory/handoffs': Mutation & { body: Versioned & { source_ticket_id: string; target_ticket_id: string; source_ids: number[] }; response: MemoryJob }
   'GET runtime-profiles': { response: RuntimeProfile[] }
+  'POST runtime-profiles': Mutation & { body: CreateLocalRuntime; response: RuntimeProfile }
   'GET provider-usage': { query?: { refresh?: '1' }; response: ProviderUsage[] }
   'GET token-usage': { response: TokenUsageReport }
   'GET runtime-profiles/:id/account': { query?: { refresh?: '1' }; response: RuntimeAccount }
@@ -152,6 +154,7 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
       query.before_seq === undefined ? undefined : Number(query.before_seq), query.after_revision === undefined ? undefined : Number(query.after_revision),
       query.after_tool === undefined ? undefined : Number(query.after_tool)),
     'POST conversations/:id/messages': async ({ params, body, headers }) => orchestrator.conversations.send(params.id!, await body() as ChatInput, identity(headers)),
+    'POST conversations/:id/memory/retry': async ({ params, body, headers }) => ({ job: orchestrator.projectMemory.retryConversation(params.id!, await body(), identity(headers)) }),
     'POST conversations/:id/messages/:messageId/steer': async ({ params, body, headers }) => orchestrator.conversations.steer(params.id!, params.messageId!, await body(), identity(headers)),
     'POST conversations/:id/messages/:messageId/withdraw': ({ params }) => orchestrator.conversations.withdraw(params.id!, params.messageId!, LOCAL_OWNER),
     'POST conversations/:id/tool-requests/:request/respond': async ({ params, body, headers }) =>
@@ -280,6 +283,7 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
     },
     'POST task-groups/:id/resume': async ({ params, body, headers }) => engine.resumeTaskExecution(params.id!, await body() as Versioned, identity(headers)),
     'GET runtime-profiles': () => settings.profiles(),
+    'POST runtime-profiles': async ({ body, headers }) => settings.createLocalRuntime(await body(), identity(headers)),
     'GET provider-usage': ({ query }) => settings.usage(query.refresh === '1'),
     'GET token-usage': () => tokenUsage(store),
     'GET runtime-profiles/:id/account': ({ params, query }) => settings.account(params.id!, query.refresh === '1'),

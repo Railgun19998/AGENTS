@@ -8,7 +8,7 @@ import type { Ticket } from '../core/model.ts'
 import type { Store } from '../app/store.ts'
 import { Effects, Later } from '../app/effects.ts'
 import { ClusterSettings } from '../cluster/configuration.ts'
-import { ClusterError, type CommandIdentity, type ExecutionEnvelope, type NativeRequest } from '../cluster/model.ts'
+import { ClusterError, isApiRuntime, isLocalRuntime, type CommandIdentity, type ExecutionEnvelope, type NativeRequest, type RuntimeId } from '../cluster/model.ts'
 import { digest } from '../cluster/engine.ts'
 import { projectDirectory } from '../cluster/paths.ts'
 import { runtimeEntry } from '../cluster/runtime-entry.ts'
@@ -52,6 +52,7 @@ export class NativeDispatcher {
   private readonly active = new Map<string, { taskId: string; abort: AbortController }>()
   private readonly requests = new Map<string, { resolve(value: unknown): void; reject(error: Error): void }>()
   private closed = false
+  private adapter(runtime: RuntimeId) { return this.adapters[runtime] ?? (isLocalRuntime(runtime) ? this.adapters.provider_api : undefined) }
   constructor(private readonly store: Store, private readonly effects: Effects,
     adapters?: Partial<Record<string, Reasoner>>, secretsFile?: string, private readonly riskReviewer?: Reasoner) {
     this.settings = new ClusterSettings(store, secretsFile)
@@ -76,7 +77,7 @@ export class NativeDispatcher {
           if (!agent) throw new ClusterError(409, 'agent_unavailable', `没有匹配步骤“${step.title}”的已启用 Agent；请检查角色与运行时配置。`)
           const runtime = this.settings.runtime(agent.runtime)
           // Resolve PATH now so later changes cannot silently select a different executable.
-          const entry = scope.environment?.kind === 'docker' && !['provider_api', 'dsh'].includes(agent.runtime)
+          const entry = scope.environment?.kind === 'docker' && !isApiRuntime(agent.runtime) && agent.runtime !== 'dsh'
             ? { path: ({ codex_app_server: 'codex', antigravity_cli: 'agy', claude_cli: 'claude' } as Record<string, string>)[agent.runtime]! }
             : runtimeEntry(agent.runtime, runtime.path)
           return { step_id: step.id, configuration: { agent: this.settings.resolveAgentSkills(agent), runtime: { ...runtime, path: entry.path }, proxy: this.settings.harness().proxy } }
@@ -87,11 +88,11 @@ export class NativeDispatcher {
           && [...this.active.values()].some(item => item.taskId === ticket.cluster!.taskGroupId))
           throw new ClusterError(409, 'pause_in_progress', '正在停止原生调用，请等待退出后恢复。')
         const config = this.binding(ticket, envelope)
-        if (!this.adapters[config.agent.runtime]) throw new ClusterError(409, 'native_runtime_unsupported',
+        if (!this.adapter(config.agent.runtime)) throw new ClusterError(409, 'native_runtime_unsupported',
           config.agent.runtime === 'provider_api' ? '模型 API 没有 CLI 原生工具；请为该角色选择已接入的原生运行时。' : '当前宿主尚未接入该原生运行时，未派发；请检查 Agent 的运行时配置。')
-        if (config.agent.runtime === 'provider_api' && (!config.runtime.path || !(config.agent.model || config.runtime.model)))
+        if (isApiRuntime(config.agent.runtime) && (!config.runtime.path || !(config.agent.model || config.runtime.model)))
           throw new ClusterError(409, 'model_required', '模型 API 请先配置地址和模型，未派发。')
-        if (config.agent.runtime !== 'provider_api' && !(envelope.environment?.kind === 'docker' && config.agent.runtime !== 'dsh') && (!config.runtime.path || !isAbsolute(config.runtime.path) || !runtimeEntry(config.agent.runtime, config.runtime.path).available))
+        if (!isApiRuntime(config.agent.runtime) && !(envelope.environment?.kind === 'docker' && config.agent.runtime !== 'dsh') && (!config.runtime.path || !isAbsolute(config.runtime.path) || !runtimeEntry(config.agent.runtime, config.runtime.path).available))
           throw new ClusterError(409, 'runtime_missing', `找不到 ${config.agent.runtime} 的原生可执行文件，请重新准备执行范围以固定实际入口。`)
         if (config.agent.runtime === 'antigravity_cli' && !envelope.network_access && envelope.environment?.kind !== 'docker') throw new ClusterError(409, 'network_policy_unsupported', 'AGY 当前尚未支持本机 / Conda 的工具禁网执行，请选择支持此范围的运行时或环境。')
         let directory: string
@@ -211,7 +212,7 @@ export class NativeDispatcher {
       let review: z.infer<typeof RISK_REVIEW> | undefined
       try {
         const master = this.settings.agents().find(agent => agent.id === 'orchestrator')!
-        const reviewer = this.riskReviewer ?? this.adapters[master.runtime]
+        const reviewer = this.riskReviewer ?? this.adapter(master.runtime)
         if (!reviewer) throw new Error('Reviewer unavailable')
         const signal = AbortSignal.any([this.active.get(assignmentId)!.abort.signal, AbortSignal.timeout(60000)])
         const result = await reviewer.run('orchestrator', JSON.stringify({ purpose: 'permission_review', goal: group.goal, scope: envelope,
@@ -300,7 +301,7 @@ export class NativeDispatcher {
     const abort = new AbortController(); this.active.set(assignmentId, { taskId: group.id, abort })
     let files: ReturnType<typeof observeFileChanges> | undefined
     try {
-      const configuration = this.binding(ticket, envelope), adapter = this.adapters[configuration.agent.runtime]!
+      const configuration = this.binding(ticket, envelope), adapter = this.adapter(configuration.agent.runtime)!
       this.store.atomic(() => {
         const fresh = this.current(ticketId, assignmentId)!
         fresh.assignments.at(-1)!.native = { runtime: configuration.agent.runtime, configuration_hash: digest(configuration), state: 'starting' }
@@ -316,7 +317,7 @@ export class NativeDispatcher {
       })
       const memory = new TaskMemory(this.store).context(group.id, group.owner, ticket.id)
       if (!memory.complete) throw new Error('工作项记忆需要先整理，未使用截断上下文执行。')
-      const directory = envelope.environment?.kind === 'docker' && !['dsh', 'provider_api'].includes(configuration.agent.runtime) ? envelope.environment.directory : envelope.working_directory
+      const directory = envelope.environment?.kind === 'docker' && !isApiRuntime(configuration.agent.runtime) && configuration.agent.runtime !== 'dsh' ? envelope.environment.directory : envelope.working_directory
       const instruction = `${assignment.resumeThreadId ? '本次为用户明确要求恢复原生会话。先核对已有文件与原生历史，不要重复已完成的外部操作。' : ''}完成本工作项并实际验证；结果与问题交给总控，最终返回 state 和 summary，需可视化时另加 blocks。summary 列出本工作项实际创建或修改的文件路径、变更类型及用途，说明已完成事项、实际检查结果和未完成或未验证事项；文件清单包括代码、配置、文档等实际改动，不限于最终交付文件，无文件变更或无遗留事项时明确说明，不编造路径和完成状态。ready 仅表示此工作项结束，不代表正式交付已完成。制作角色必须在 delivery.files 列出最终文件的项目内相对路径与 name，delivery.checks 返回空数组；纯文本成果将保存 summary 快照。验证角色不得制作或修改被验收成果；按批准范围运行校验命令和测试，仅在计划明确允许时生成独立验收报告，任务要求不新建文件时直接在回报中给出结论；delivery.files 返回空数组，逐项独立检查 delivery_candidates 的确定版本，在 delivery.checks 原样填写 artifact_id、sha256，以及 status、method、evidence。只有实际检查通过才能填写 passed；证据须包含检查方法、实际结果与未验证边界。报告类成果可核查 report_text，文件成果使用获准工具读取 path 并核对摘要。缺陷填 failed，未完成填 pending，不适用填 not_applicable；后两者不会自动通过。`
       const delivery = new TaskDelivery(this.store, () => new Date().toISOString())
       const deliveryCandidates = delivery.candidates(group.id).map(artifact => ({ ...artifact,

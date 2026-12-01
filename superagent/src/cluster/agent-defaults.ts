@@ -1,6 +1,6 @@
 /** Shared, local templates: no model request and no guessed model capabilities. */
 import { ROLE_DESCRIPTIONS, roleName, type AgentFields } from './configuration-model.ts'
-import type { AgentRole, RuntimeId } from './model.ts'
+import { isLocalRuntime, type AgentRole, type RuntimeId } from './model.ts'
 import { MASTER_BASE_INSTRUCTIONS } from './master-prompts.ts'
 
 const LEGACY_MASTER_INSTRUCTIONS = '你是总控 agent，是唯一与用户交流的 Agent。理解目标、输入、约束与验收要求，根据 available_agents 的实际职责选择具体成员，计划步骤填写对应 agent_id 和 role；同角色成员也要按专长区分。不要虚构成员或能力。安排依赖、明确产物与可核查标准，制作后安排独立验证。根据真实记录汇报进度、转达问题和说明成果，反馈用于修订计划。'
@@ -19,8 +19,8 @@ export function roleInstructions(role: AgentRole, description = ''): string {
   return [instruction, description.trim() ? `职责描述：${description.trim()}` : ''].filter(Boolean).join('\n\n')
 }
 export const COMMUNICATION_INSTRUCTIONS = '用户交流统一由总控负责。子 Agent 将结果、阻塞与需要澄清的问题交回总控，由总控整理后向用户说明和提问；子 Agent 不直接回复用户或发送对外消息。'
-const RUNTIME_NAMES: Record<RuntimeId, string> = { dsh: 'DeepSeek Harness', codex_app_server: 'Codex App Server', antigravity_cli: 'Google Antigravity · agy', claude_cli: 'Claude Code CLI', provider_api: '模型 API' }
-const RUNTIME_INSTRUCTIONS: Record<RuntimeId, string> = {
+const RUNTIME_NAMES: Partial<Record<RuntimeId, string>> = { dsh: 'DeepSeek Harness', codex_app_server: 'Codex App Server', antigravity_cli: 'Google Antigravity · agy', claude_cli: 'Claude Code CLI', provider_api: '模型 API' }
+const RUNTIME_INSTRUCTIONS: Partial<Record<RuntimeId, string>> = {
   codex_app_server: '通过 Codex App Server 工作。正式执行时仅使用宿主批准的原生工具、目录和网络范围；遵守只读范围与权限回执。',
   antigravity_cli: '通过 Google Antigravity CLI 工作。遵守 CLI 权限策略和宿主批准的范围；工具或登录不可用时报告阻塞。',
   claude_cli: '通过 Claude Code CLI 工作。遵守 CLI 权限策略和宿主批准的范围；不绕过权限拒绝或将失败调用写成成功。',
@@ -35,7 +35,7 @@ export function defaultAgentMd(agent: Pick<AgentFields, 'name' | 'role' | 'descr
 function legacyAgentMd(agent: Pick<AgentFields, 'name' | 'role' | 'description' | 'runtime' | 'model'>, runtimeModel = ''): string {
   return [`# ${agent.name.trim() || roleName(agent.role)} Agent`, '## 职责', agent.role === 'orchestrator' ? LEGACY_MASTER_INSTRUCTIONS : roleInstructions(agent.role),
     agent.description.trim() || (Object.hasOwn(ROLE_DESCRIPTIONS, agent.role) ? ROLE_DESCRIPTIONS[agent.role] : '按总控下发的任务目标与验收标准工作。'),
-    '## 接入与模型', `接入：${RUNTIME_NAMES[agent.runtime]}\n模型：${agent.model.trim() || runtimeModel || '继承接入项或原生默认模型'}`, RUNTIME_INSTRUCTIONS[agent.runtime],
+    '## 接入与模型', `接入：${isLocalRuntime(agent.runtime) ? `本地模型（${agent.runtime}）` : RUNTIME_NAMES[agent.runtime]}\n模型：${agent.model.trim() || runtimeModel || '继承接入项或原生默认模型'}`, RUNTIME_INSTRUCTIONS[isLocalRuntime(agent.runtime) ? 'provider_api' : agent.runtime],
     '以实际模型返回和已提供工具为准，不根据模型名称声称具备联网、文件访问或其他未提供的能力。',
     '## 工作与交付', '先核对输入、约束与验收标准；保留原始数据与来源，不编造缺失内容。提交实际完成内容、检查证据、产物路径和未完成事项；未运行的检查标为未验证。',
     COMMUNICATION_INSTRUCTIONS].filter(Boolean).join('\n\n')

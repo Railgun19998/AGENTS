@@ -91,6 +91,23 @@ it('self-checks mixed runtimes with each Agent model and a separate API request 
   expect(cli.mock.calls.map(call => call[0])).toEqual(['executor', 'document_builder', 'verifier', 'reporter'])
   expect(new Set(detail.task.planning?.checks?.map(check => check.thread_id)).size).toBe(6)
 })
+it('uses an added local endpoint for the master and worker self-check without a cloud key or CLI fallback', async () => {
+  const local = settings.createLocalRuntime({ label: '本地推理', path: settings.runtime('provider_api').path, model: 'local-default' }, identity('local-endpoint'))
+  for (const id of ['orchestrator', 'researcher']) {
+    const { version, id: _id, ...fields } = settings.agents().find(agent => agent.id === id)!
+    settings.saveAgent(id, { ...fields, runtime: local.id, model: id === 'orchestrator' ? 'local-master' : '', expected_version: version }, identity(`local-${id}`))
+  }
+  respond = body => {
+    const role = /本次身份为 (\w+)/.exec(body.messages[0].content)![1]
+    return role === 'orchestrator' ? { title: '本地模型自检', reply: '准备检查' } : { role, reply: 'ready' }
+  }
+  const detail = await submit('自检')
+  expect(detail.task.stage).toBe('self_checked')
+  expect(requests.map(request => request.body.model)).toEqual(['local-master', 'local-default'])
+  expect(requests.every(request => request.key === undefined)).toBe(true)
+  expect(detail.task.planning?.checks?.find(check => check.agent_id === 'researcher')).toMatchObject({ runtime: local.id, status: 'reachable' })
+  expect(cli.mock.calls.map(call => call[0])).not.toContain('researcher')
+})
 it('surfaces an API failure without calling a different runtime, saving a plan or granting tools', async () => {
   select('orchestrator', 'unavailable-model'); status = 401
   const detail = await submit('失败检查', 'plan')

@@ -147,6 +147,23 @@ it('shows persisted project memory below the task list and clears it when switch
   await show()
   expect(document.querySelector('[aria-label="项目记忆"]')).toBeNull()
 })
+it('shows the 5000-character ordinary-chat policy and retries a failed chat from project memory', async () => {
+  const id = crypto.randomUUID(), at = new Date(Date.now() - 7 * 60 * 60 * 1000).toISOString()
+  host.store.set('master-chat:' + id, { id, owner: LOCAL_OWNER, project_id: 'fixture-project', title: '长聊天', created_at: at, updated_at: at, next_seq: 1 })
+  host.store.set('master-chat-message:' + id + ':one', { id: 'one', conversation_id: id, seq: 1, created_at: at, replied_at: at,
+    text: '长聊天资料'.repeat(1000), reply: '零值保留', state: 'replied', attachment_ids: [] })
+  host.store.set('master-chat-revision:' + id, 1); host.orchestrator.memory.seed(id)
+  host.store.memory.jobs.save({ id: 'failed-chat-memory', task_group_id: id, kind: 'project', scope: '@project', state: 'failed',
+    archive: true, trigger: 'idle', task_ids: [id], source_ids: [], input_hash: 'old-generation', created_at: at, error: '上次整理失败' })
+  const retry = vi.spyOn(host.orchestrator.projectMemory, 'retryConversation')
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><ClusterPage projectId="fixture-project" /></PanelProvider>)); await flush()
+  expect(contents()).toContain('5000 字符'); expect(contents()).toContain('停止交流至少 6 小时')
+  expect(contents()).toContain('上次整理失败'); await click('重试对话记忆')
+  await vi.waitFor(() => expect(retry).toHaveBeenCalledOnce())
+  expect(retry.mock.calls[0]?.slice(0, 2)).toEqual([id, { expected_revision: 1 }])
+  expect(host.store.memory.jobs.list(id).filter(job => job.archive && job.trigger === 'manual')).toHaveLength(1)
+  expect(host.store.cluster.groups.list()).toEqual([])
+})
 
 it('creates a legacy task, prepares its scope and starts it with one combined confirmation', async () => {
   await render()
@@ -192,13 +209,36 @@ it('freezes the reviewed hash and disables approval when another client changes 
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain(planned.plan!.hash)
   expect(host.store.cluster.approvals.list(created.task.id)).toEqual([])
 })
-it('uses the capability report to show five providers without desktop applications', async () => {
+it('uses the capability report to show six runtimes including local models', async () => {
   await act(async () => { root.render(<PanelProvider t={t} loadState={false}><RuntimeProfilesPage /></PanelProvider>) })
-  await vi.waitFor(() => expect(document.querySelectorAll('.fc-runtime-grid .fc-card')).toHaveLength(5))
+  await vi.waitFor(() => expect(document.querySelectorAll('.fc-runtime-grid .fc-card')).toHaveLength(6))
   expect(contents()).toContain('Codex App Server')
   expect(contents()).toContain('Google Antigravity · agy')
-  expect(document.querySelectorAll('.fc-runtime-grid .fc-badge')).toHaveLength(5)
+  expect(document.querySelectorAll('.fc-runtime-grid .fc-badge')).toHaveLength(6)
+  expect(contents()).toContain('本地模型')
   expect(contents()).not.toContain('ChatGPT')
+})
+it('adds and renames a local interface and selects it for the master through the rendered controls', async () => {
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><RuntimeProfilesPage asAgents /></PanelProvider>)); await flush()
+  await click('添加本地模型接口')
+  await type('接口名称', '本地测试接口'); await type('API 基础地址', 'http://127.0.0.1:1234/v1'); await type('默认模型', 'loaded-model')
+  await click('保存本地模型接口')
+  await vi.waitFor(() => expect(document.querySelectorAll('.fc-runtime-grid .fc-card')).toHaveLength(7))
+  const local = (await host.request('GET', 'runtime-profiles')).body.find((profile: any) => profile.label === '本地测试接口')
+  expect(local.configuration).toMatchObject({ path: 'http://127.0.0.1:1234/v1', model: 'loaded-model' })
+  const toggle = [...document.querySelectorAll<HTMLButtonElement>('.fc-profile-toggle')].find(item => item.textContent?.includes('本地测试接口'))!
+  await act(async () => toggle.click()); await flush()
+  expect(contents()).toContain('API Key（可选）')
+  await type('接口名称', '本地接口新名称'); await click('保存接入配置')
+  await vi.waitFor(() => expect(toggle.textContent).toContain('本地接口新名称'))
+  await act(async () => toggle.click())
+  const master = [...document.querySelectorAll<HTMLButtonElement>('.fc-profile-toggle')].find(item => item.textContent?.includes('总控'))!
+  await act(async () => master.click()); await flush()
+  const select = [...document.querySelectorAll('label')].find(label => label.firstChild?.textContent === '运行时')!.querySelector('select')!
+  await vi.waitFor(() => expect([...select.options].some(option => option.value === local.id && option.textContent === '本地接口新名称')).toBe(true))
+  await act(async () => { select.value = local.id; select.dispatchEvent(new Event('change', { bubbles: true })) }); await flush()
+  await click('保存 Agent 配置')
+  await vi.waitFor(() => expect(host.store.get<any>('cluster-configuration').agents.find((agent: any) => agent.id === 'orchestrator').runtime).toBe(local.id))
 })
 it('renders all six reachability receipts without business approval controls', async () => {
   const created = await host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: '自检' }, { 'idempotency-key': 'self-check-ui' })

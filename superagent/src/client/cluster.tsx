@@ -6,7 +6,7 @@ import { Button, Icon, Input, Modal } from './controls.tsx'
 import { taskTitle, type ApprovalStage, type GroupStage, type TaskGroup, type TaskGroupDetail } from '../cluster/model.ts'
 import { roleName } from '../cluster/configuration-model.ts'
 import { Message, StopTaskButton, useMutation } from './cluster-actions.tsx'
-import { AgentProfilesSection, RuntimeCard } from './cluster-profiles.tsx'
+import { AgentProfilesSection, RuntimeCard, AddLocalRuntime } from './cluster-profiles.tsx'
 import { ProjectSkillsSection } from './cluster-skills.tsx'
 import { MemoryPanel, ProjectMemoryPanel } from './cluster-memory.tsx'
 import { TaskConversation } from './agents.tsx'
@@ -196,7 +196,7 @@ export function RuntimeProfilesPage({ asAgents = false }: { asAgents?: boolean }
   return <><style>{STYLES}</style><div className="fc-workspace"><header className="fc-page-heading"><div><p className="fc-eyebrow">{asAgents ? 'AGENTS' : 'RUNTIMES'}</p><h2>{asAgents ? 'Agents' : '运行时'}</h2><p>查看实际接入路径、配置模型并检查连接。</p></div></header>{error && <Message error>{error.message}</Message>}
     {asAgents && <div className="fc-actions fc-agents-sections" aria-label="Agents 设置项"><Button variant={section === 'agents' ? 'primary' : 'outline'} aria-pressed={section === 'agents'} onClick={() => setSection('agents')}>Agent 配置</Button><Button variant={section === 'skills' ? 'primary' : 'outline'} aria-pressed={section === 'skills'} onClick={() => setSection('skills')}>Skill</Button></div>}
     {asAgents && (section === 'skills' ? <ProjectSkillsSection /> : <AgentProfilesSection />)}
-    {(!asAgents || section === 'agents') && <>{!data && !error && <Message>正在读取能力记录…</Message>}<div className="fc-runtime-grid">{data?.map(profile => <RuntimeCard key={profile.id} profile={profile} changed={reload} />)}</div></>}</div></>
+    {(!asAgents || section === 'agents') && <>{!data && !error && <Message>正在读取能力记录…</Message>}<AddLocalRuntime changed={reload} /><div className="fc-runtime-grid">{data?.map(profile => <RuntimeCard key={profile.id} profile={profile} changed={reload} />)}</div></>}</div></>
 }
 
 /** Keep local approvals ahead of the upstream health and history sections on the default home. */

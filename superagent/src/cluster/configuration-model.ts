@@ -31,9 +31,10 @@ export interface ConnectionCheck {
   status: 'reachable' | 'available' | 'failed' | 'unsupported'; detail: string; checked_at: string; duration_ms: number
 }
 export interface RuntimeFields { path: string; model: string; api_key_env: string }
-export interface RuntimeConfiguration extends RuntimeFields { version: number; last_check?: ConnectionCheck; api_key_saved?: boolean }
+export interface RuntimeConfiguration extends RuntimeFields { version: number; last_check?: ConnectionCheck; api_key_saved?: boolean; label?: string; api_key_optional?: boolean }
 export interface ProfileVersion { expected_version: number }
-export interface SaveRuntime extends RuntimeFields, ProfileVersion { api_key?: string }
+export interface SaveRuntime extends RuntimeFields, ProfileVersion { api_key?: string; label?: string }
+export interface CreateLocalRuntime { label: string; path: string; model: string }
 export interface SaveAgent extends AgentFields, ProfileVersion {}
 export interface SaveAgentModel extends ProfileVersion { model: string; reasoning_effort?: string }
 export interface RuntimeModel { id: string; label: string; reasoning_efforts?: { id: string; label: string }[]; default_reasoning_effort?: string

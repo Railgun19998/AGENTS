@@ -72,7 +72,7 @@ it.each(['normalize', 'repair'])('uses program-first API worker report %s withou
   expect((scope.event as any).mock.calls.filter(([type, data]: any[]) => type === 'native.tool' && data.status === 'completed')).toHaveLength(1)
   if (mode === 'repair') { expect(requests[2].tools).toBeUndefined(); expect(requests[2].messages.at(-1).content).toContain('output_format_correction') }
 })
-it('runs the complete API tool protocol with real DSH files and sandboxed commands, preserving reasoning and exact IDs', async () => {
+it.each(['provider_api', 'local_api', 'local_api_00000000-0000-4000-8000-000000000001'] as const)('runs the complete %s tool protocol with real files and sandboxed commands, preserving reasoning and exact IDs', async runtime => {
   const { directory } = workspace(), scope = session(directory)
   const calls: [string, object][] = [
     ['write', { file_path: 'result.txt', content: 'alpha' }],
@@ -90,9 +90,10 @@ it('runs the complete API tool protocol with real DSH files and sandboxed comman
     }
     return { ...completion(round, calls[round++]), usage: { prompt_tokens: 100, completion_tokens: 20 } }
   })
-  const selectedConfig = config(url); selectedConfig.agent.reasoning_effort = 'high'
+  const selectedConfig = config(url); selectedConfig.agent.reasoning_effort = 'high'; selectedConfig.agent.runtime = runtime
+  if (runtime !== 'provider_api') selectedConfig.runtime.api_key_optional = true
   selectedConfig.on_token_usage = vi.fn()
-  const result = await new ProviderReasoner({ apiKey: () => 'never-in-prompt' }).run('executor', '闭环', {}, new AbortController().signal, selectedConfig, scope)
+  const result = await new ProviderReasoner({ apiKey: () => runtime === 'provider_api' ? 'never-in-prompt' : undefined }).run('executor', '闭环', {}, new AbortController().signal, selectedConfig, scope)
   expect(result.output).toMatchObject({ state: 'ready' }); expect(round).toBe(5)
   expect(vi.mocked(selectedConfig.on_token_usage).mock.calls.map(([usage]) => usage.counts?.total_tokens)).toEqual([120, 120, 120, 120, 120])
   expect(readFileSync(join(directory, 'result.txt'), 'utf8')).toBe('beta')
@@ -308,9 +309,9 @@ it('runs API local commands in the real write sandbox and terminates an in-fligh
   expect(existsSync(join(directory, 'late.txt'))).toBe(false)
 }, 25000)
 
-it.each([...ROLES, '材料工程师'])('lets the model API act as %s with local tools and the selected model', async role => {
+it.each([...ROLES, '材料工程师'].flatMap(role => (['provider_api', 'local_api', 'local_api_00000000-0000-4000-8000-000000000001'] as const).map(runtime => ({ role, runtime }))))('lets $runtime act as $role with local tools and the selected model', async ({ role, runtime }) => {
   const { directory } = workspace(), scope = session(directory), configuration = config('')
-  configuration.agent.role = role; configuration.agent.description = 'role-specific instructions'
+  configuration.agent.role = role; configuration.agent.description = 'role-specific instructions'; configuration.agent.runtime = runtime
   let round = 0
   configuration.runtime.path = await endpoint(body => {
     expect(body.model).toBe('selected'); expect(body.messages[0].content).toContain(role)

@@ -4,13 +4,12 @@ import { usePoll, type Call } from './api.ts'
 import { usePanel } from './provider.tsx'
 import { Button, Icon, Input } from './controls.tsx'
 import { Message, useMutation } from './cluster-actions.tsx'
-import { ROLES, RUNTIME_IDS, type RuntimeProfile } from '../cluster/model.ts'
+import { ROLES, RUNTIME_PROFILES, isApiRuntime, isLocalRuntime, type RuntimeProfile } from '../cluster/model.ts'
 import { ROLE_NAMES, ROLE_DESCRIPTIONS, DEFAULT_CHAT_REPLIES, DEFAULT_CHAT_DISPATCH, roleName, type AgentProfile, type AgentFields, type ProfileText } from '../cluster/configuration-model.ts'
 import { defaultAgentMd } from '../cluster/agent-defaults.ts'
 import { AgentSkillSelection } from './cluster-skills.tsx'
 import type { RuntimeCatalog, RuntimeModel } from '../cluster/configuration-model.ts'
 
-const RUNTIME_NAMES = ['DeepSeek Harness', 'Codex App Server', 'Google Antigravity · agy', 'Claude Code CLI', '模型 API']
 const time = (at: string) => new Date(at).toLocaleString('zh-CN', { hour12: false })
 const CHECK_NAMES = { reachable: '已接通', available: '入口可用', failed: '检测失败', unsupported: '暂不支持此检查' }
 const ENTRY_NAMES = { configuration: '手动配置', environment: '环境变量', path: 'PATH 自动发现', missing: '未发现入口' }
@@ -19,13 +18,13 @@ export function RuntimeCard({ profile, changed }: { profile: RuntimeProfile; cha
   const [open, setOpen] = useState(false)
   const check = profile.configuration?.last_check
   const missing = profile.status === 'not_installed' || profile.entry?.available === false
-  const status = missing ? profile.id === 'provider_api' ? '待配置接入地址' : '未安装 / 入口不可用' : profile.status === 'integrated' ? '已接入' : '待接入'
+  const status = missing ? isApiRuntime(profile.id) ? '待配置接入地址' : '未安装 / 入口不可用' : profile.status === 'integrated' ? '已接入' : '待接入'
   return <section className={`fc-card fc-profile-card${open ? ' is-expanded' : ''}`}>
     <button type="button" className="fc-profile-toggle" aria-expanded={open} aria-controls={`runtime-${profile.id}`} onClick={() => setOpen(!open)}>
       <div className="fc-section-heading"><Icon name="session" /><span className="fc-badge">{status}</span></div>
       <h3>{profile.label}</h3><p>{profile.detail}</p>
       <small className="fc-field-note" aria-label="连接检测状态">{check ? `上次连接检测：${CHECK_NAMES[check.status]}` : '连接未检查'}</small>
-      <div className="fc-runtime-entry"><small>{profile.id === 'provider_api' ? '接入地址' : '当前接入路径'} · {ENTRY_NAMES[profile.entry?.source ?? 'missing']}{profile.entry?.path && !profile.entry.available ? ' · 路径不可用' : ''}</small><code>{profile.entry?.path || '尚未配置或未在 PATH 中找到'}</code></div>
+      <div className="fc-runtime-entry"><small>{isApiRuntime(profile.id) ? '接入地址' : '当前接入路径'} · {ENTRY_NAMES[profile.entry?.source ?? 'missing']}{profile.entry?.path && !profile.entry.available ? ' · 路径不可用' : ''}</small><code>{profile.entry?.path || '尚未配置或未在 PATH 中找到'}</code></div>
       <span className="fc-profile-link">{open ? '收起配置' : '配置路径与检查连接'}<Icon name={open ? 'chevron-up' : 'chevron-down'} /></span>
     </button>
     {open && <div id={`runtime-${profile.id}`} className="fc-profile-body"><RuntimeEditor key={profile.id} profile={profile} changed={changed} /></div>}
@@ -34,12 +33,13 @@ export function RuntimeCard({ profile, changed }: { profile: RuntimeProfile; cha
 function RuntimeEditor({ profile, changed }: { profile: RuntimeProfile; changed: () => Promise<unknown> }) {
   const [saved, setSaved] = useState(profile.configuration ?? { path: '', model: '', api_key_env: '', version: 0 })
   const [path, setPath] = useState(saved.path), [model, setModel] = useState(saved.model), [apiKey, setApiKey] = useState('')
+  const [label, setLabel] = useState(saved.label || profile.label)
   const [notice, setNotice] = useState('')
-  const action = useMutation(changed), dirty = path !== saved.path || model !== saved.model || !!apiKey
+  const action = useMutation(changed), dirty = path !== saved.path || model !== saved.model || !!apiKey || label !== (saved.label || profile.label)
   async function submit(event: FormEvent) {
     event.preventDefault(); setNotice('')
     const result = await action.mutate('PUT runtime-profiles/:id', { id: profile.id, body: { expected_version: saved.version, path, model,
-      api_key_env: saved.api_key_env, ...(apiKey ? { api_key: apiKey } : {}) } })
+      api_key_env: saved.api_key_env, ...isLocalRuntime(profile.id) ? { label } : {}, ...(apiKey ? { api_key: apiKey } : {}) } })
     if (result) { setSaved(result); setPath(result.path); setModel(result.model); setApiKey(''); setNotice('接入配置已保存。') }
   }
   async function check() {
@@ -47,21 +47,36 @@ function RuntimeEditor({ profile, changed }: { profile: RuntimeProfile; changed:
     const result = await action.mutate('POST runtime-profiles/:id/check', { id: profile.id, body: { expected_version: saved.version } })
     if (result) setSaved(result)
   }
-  const api = profile.id === 'provider_api'
+  const api = isApiRuntime(profile.id), local = isLocalRuntime(profile.id)
   return <form className="fc-form" onSubmit={event => { void submit(event) }}>
+    {local && <label>接口名称<Input required value={label} maxLength={120} disabled={action.busy} onChange={event => setLabel(event.target.value)} /></label>}
     <label>{api ? 'API 基础地址' : '可执行文件路径'}<Input value={path} disabled={action.busy} maxLength={2048} onChange={event => { setPath(event.target.value); setNotice('') }} placeholder={api ? 'https://api.deepseek.com' : profile.id === 'antigravity_cli' ? 'Google 官方 agy.exe 路径；留空从 PATH 查找' : '填写完整路径，留空使用系统默认入口'} /></label>
     {!path && profile.entry?.path && <p className="fc-field-note">留空时使用：<code>{profile.entry.path}</code>（{ENTRY_NAMES[profile.entry.source]}）</p>}
     {['codex_app_server', 'claude_cli', 'antigravity_cli'].includes(profile.id) && <RuntimeAccountInfo id={profile.id} version={saved.version} dirty={path !== saved.path} />}
-    <label>默认模型<Input value={model} disabled={action.busy} maxLength={200} onChange={event => { setModel(event.target.value); setNotice('') }} placeholder="留空使用运行时默认模型" /></label>
+    {local && <p className="fc-field-note">填写 OpenAI 兼容服务的基础地址，例如 Ollama：http://127.0.0.1:11434/v1，LM Studio：http://127.0.0.1:1234/v1。模型请求直连此地址；工具仍按会话权限调度。</p>}
+    <label>默认模型<Input value={model} disabled={action.busy} maxLength={200} onChange={event => { setModel(event.target.value); setNotice('') }} placeholder={local ? '填写服务中已安装或已加载的模型 ID' : '留空使用运行时默认模型'} /></label>
     {api && <p className="fc-field-note" role="note">API 模型暂未实现上下文压缩。长对话或大量工具输出可能达到所选模型的上下文上限；届时请新建会话并交接必要资料。后台任务记忆和项目记忆仍可整理，不能代替当前会话的上下文压缩。</p>}
-    {api && <label>API Key<Input type="password" autoComplete="new-password" spellCheck={false} maxLength={4096} value={apiKey} disabled={action.busy} onChange={event => { setApiKey(event.target.value); setNotice('') }} placeholder={saved.api_key_saved ? '已保存，留空保留原密钥' : '粘贴 DeepSeek API Key'} /><small>{saved.api_key_saved ? '已保存密钥。' : '尚未保存密钥。'}密钥保存在本项目的 .env.local 文件中，保存后立即生效；留空保留原密钥。</small></label>}
-    <p className="fc-field-note">{['codex_app_server', 'antigravity_cli', 'provider_api', 'dsh'].includes(profile.id) ? '检查连接将使用已保存的模型发起一次真实文本调用，可能产生少量用量。保存后对新会话生效。' : '检查 --version 响应；业务会话和工具接入仍待实现。'}</p>
+    {api && <label>{local ? 'API Key（可选）' : 'API Key'}<Input type="password" autoComplete="new-password" spellCheck={false} maxLength={4096} value={apiKey} disabled={action.busy} onChange={event => { setApiKey(event.target.value); setNotice('') }} placeholder={saved.api_key_saved ? '已保存，留空保留原密钥' : local ? '服务要求认证时填写' : '粘贴 DeepSeek API Key'} /><small>{saved.api_key_saved ? '已保存密钥。' : local ? '未配置认证密钥。' : '尚未保存密钥。'}密钥保存在本项目的 .env.local 文件中，保存后立即生效；留空保留原密钥。</small></label>}
+    <p className="fc-field-note">{api || ['codex_app_server', 'antigravity_cli', 'dsh'].includes(profile.id) ? '检查连接将使用已保存的模型发起一次真实文本调用，可能产生少量用量。保存后对新会话生效。' : '检查 --version 响应；业务会话和工具接入仍待实现。'}</p>
     {profile.id === 'dsh' && <p className="fc-field-note">留空使用本项目内的官方 DSH 宿主；当前不驱动其他外部 dsh 可执行文件。模型由此处默认值或 Agent 指定值决定。密钥按 api_key_env 或项目 DEEPSEEK_API_KEY 读取。</p>}
     {dirty && <p className="fc-field-note">有未保存的更改，请先保存再检查连接。</p>}
     {notice && <Message>{notice}</Message>}{action.error && <Message error>{action.error}</Message>}
     {saved.last_check && <div className="fc-connection-result" role="status" data-status={saved.last_check.status}><strong>{CHECK_NAMES[saved.last_check.status]}</strong><p>{saved.last_check.detail}</p><small>{time(saved.last_check.checked_at)} · {saved.last_check.duration_ms} ms{dirty ? ' · 对应上次保存的配置' : ''}</small></div>}
     <div className="fc-actions"><Button variant="primary" type="submit" disabled={action.busy}>{action.busy ? '正在处理…' : '保存接入配置'}</Button><Button variant="outline" disabled={action.busy || dirty} onClick={() => { void check() }}>检查连接</Button></div>
   </form>
+}
+export function AddLocalRuntime({ changed }: { changed: () => Promise<unknown> }) {
+  const [open, setOpen] = useState(false), [label, setLabel] = useState(''), [path, setPath] = useState('http://127.0.0.1:1234/v1'), [model, setModel] = useState('')
+  const action = useMutation(changed)
+  return <section className="fc-card"><Button variant="outline" icon={<Icon name="plus" />} onClick={() => setOpen(!open)}>添加本地模型接口</Button>
+    {open && <form className="fc-form" onSubmit={event => { event.preventDefault(); void action.mutate('POST runtime-profiles', { body: { label, path, model } }).then(result => { if (result) { setOpen(false); setLabel(''); setModel('') } }) }}>
+      <label>接口名称<Input required maxLength={120} value={label} disabled={action.busy} onChange={event => setLabel(event.target.value)} placeholder="例如 LM Studio 或第二台模型服务" /></label>
+      <label>API 基础地址<Input required maxLength={2048} value={path} disabled={action.busy} onChange={event => setPath(event.target.value)} /></label>
+      <label>默认模型<Input maxLength={200} value={model} disabled={action.busy} onChange={event => setModel(event.target.value)} placeholder="服务中已安装或已加载的模型 ID" /></label>
+      {action.error && <Message error>{action.error}</Message>}
+      <Button type="submit" variant="primary" disabled={action.busy}>保存本地模型接口</Button>
+    </form>}
+  </section>
 }
 function RuntimeAccountInfo({ id, version, dirty }: { id: RuntimeProfile['id']; version: number; dirty: boolean }) {
   const { call } = usePanel(), force = useRef(false), [busy, setBusy] = useState(false)
@@ -198,12 +213,12 @@ function AgentEditor({ profile, changed, close }: { profile?: AgentProfile; chan
     <fieldset className="fc-editor-fields" disabled={action.busy}><div className="fc-form-grid"><label>Agent 名称<Input required maxLength={120} value={fields.name} onChange={event => update('name', event.target.value)} /></label>
       <label>角色<Input required maxLength={120} autoComplete="off" value={roleName(fields.role)} disabled={master} onChange={event => updateRole(event.target.value)} placeholder="输入角色名称" /></label></div>
     <label>职责描述<textarea rows={3} maxLength={1000} value={fields.description} onChange={event => update('description', event.target.value)} placeholder="说明擅长处理的任务、所需输入和交付成果，供总控选择成员" /></label>
-    <div className="fc-form-grid"><label>运行时<select value={fields.runtime} onChange={event => { update('runtime', event.target.value as AgentFields['runtime']); update('model', ''); update('reasoning_effort', '') }}>{RUNTIME_IDS.map((runtime, index) => <option key={runtime} value={runtime}>{RUNTIME_NAMES[index]}</option>)}</select></label>
+    <div className="fc-form-grid"><label>运行时<select value={fields.runtime} onChange={event => { update('runtime', event.target.value as AgentFields['runtime']); update('model', ''); update('reasoning_effort', '') }}>{(runtimes.data ?? RUNTIME_PROFILES).map(runtime => <option key={runtime.id} value={runtime.id}>{runtime.label}</option>)}</select></label>
       <AgentRuntimeModel runtime={fields.runtime} model={fields.model} onChange={value => { update('model', value); update('reasoning_effort', '') }}
         reasoningEffort={fields.reasoning_effort} onReasoningEffortChange={value => update('reasoning_effort', value)} /></div>
-    {!['codex_app_server', 'antigravity_cli', 'provider_api', 'dsh'].includes(fields.runtime) && <Message>所选运行时的文本会话适配尚未接入。配置可以保存，自检会如实显示不可达。</Message>}
+    {!isApiRuntime(fields.runtime) && !['codex_app_server', 'antigravity_cli', 'dsh'].includes(fields.runtime) && <Message>所选运行时的文本会话适配尚未接入。配置可以保存，自检会如实显示不可达。</Message>}
     {fields.runtime === 'dsh' && <Message>可担任总控、预设或自定义角色，使用 Harness 自带的文件、搜索、命令、网页读取和提问工具。工具按本次会话权限启用；网页搜索还需配置搜索服务。</Message>}
-    {fields.runtime === 'provider_api' && <Message>可担任总控、预设或自定义角色，使用 AGENTS 本地的文件、搜索、命令、网页读取和提问工具。所选模型需支持工具调用；工具按本次会话权限启用。API 模型暂未实现上下文压缩，长会话达到上限时需要新建会话并交接必要资料。</Message>}
+    {isApiRuntime(fields.runtime) && <Message>可担任总控、预设或自定义角色，使用 AGENTS 本地的文件、搜索、命令、网页读取和提问工具。所选模型需支持工具调用；工具按本次会话权限启用。API 模型暂未实现上下文压缩，长会话达到上限时需要新建会话并交接必要资料。</Message>}
     <label className="fc-checkbox"><input type="checkbox" checked={fields.enabled} disabled={master} onChange={event => update('enabled', event.target.checked)} />启用此 Agent</label>
     {master && <fieldset className="fc-text-entries"><legend>群聊展示文案</legend>
       <p className="fc-field-note">总控派发任务时在群聊显示这句话，点击消息可查看完整任务指令。</p>

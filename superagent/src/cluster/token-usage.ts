@@ -4,6 +4,7 @@ import type { Store } from '../app/store.ts'
 import { family } from '../kv.ts'
 import type { Reasoner } from '../executor/adapters/codex-reasoner.ts'
 import type { ReasoningConfiguration } from './configuration-model.ts'
+import { isLocalRuntime } from './model.ts'
 
 export interface TokenCounts { input_tokens: number; output_tokens: number; total_tokens: number }
 export interface TokenUsageUpdate {
@@ -72,6 +73,7 @@ export function tokenProvider(configuration: ReasoningConfiguration): { id: stri
   if (runtime === 'claude_cli') return { id: 'anthropic', label: 'Anthropic' }
   if (runtime === 'antigravity_cli') return { id: 'google', label: 'Google' }
   if (runtime === 'dsh') return { id: 'deepseek', label: 'DeepSeek' }
+  if (isLocalRuntime(runtime)) return { id: runtime, label: configuration.runtime.label || '本地模型' }
   let host = ''
   try { host = new URL(configuration.runtime.path).hostname.toLowerCase() } catch { /* Invalid endpoints never produce attributed tokens. */ }
   if (host === 'api.deepseek.com') return { id: 'deepseek', label: 'DeepSeek' }

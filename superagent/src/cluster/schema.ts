@@ -6,6 +6,8 @@ import { AttachmentIds } from './attachments.ts'
 import { PermissionModeSchema } from './workflow-permissions.ts'
 import { VisualBlocksSchema } from './visual-model.ts'
 
+export const RuntimeIdSchema = z.union([z.enum(RUNTIME_IDS), z.templateLiteral(['local_api_', z.uuid()])])
+
 const text = (max: number) => z.string().trim().min(1).max(max)
 const version = z.number().int().positive()
 export const AgentRoleSchema = text(120).regex(/^[^\x00-\x1f\x7f]+$/, '角色不能包含换行或控制字符')
@@ -51,7 +53,7 @@ export const PlanningOutputSchema = z.object({ title: GeneratedPlanSchema.shape.
   agent_id: text(100),
   references: z.array(HistoryReferenceSchema).max(6),
 })).min(1).max(50) }).strict()
-export const EnvelopeSchema = z.object({ expected_version: version, runtime: z.enum([...RUNTIME_IDS, 'agent_profiles']),
+export const EnvelopeSchema = z.object({ expected_version: version, runtime: z.union([RuntimeIdSchema, z.literal('agent_profiles')]),
   working_directory: text(1024).refine(projectDirectory, '请使用 Windows 项目绝对路径，不能使用个人目录根、磁盘根或 AppData'),
   tools: z.array(text(120)).max(32), external_data: text(2000), max_workers: z.number().int().min(1).max(8),
   network_access: z.boolean().default(true),

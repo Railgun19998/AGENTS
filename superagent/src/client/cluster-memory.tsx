@@ -77,12 +77,13 @@ export function MemoryPanel({ detail }: { detail: TaskGroupDetail }) {
 
 export function ProjectMemoryPanel({ id, standalone = false }: { id: string; standalone?: boolean }) {
   const { call } = usePanel(), [content, setContent] = useState(''), [readError, setReadError] = useState('')
-  const { data, error } = usePoll(() => call('GET projects/:id/memory', { id }), [id])
+  const { data, error, reload } = usePoll(() => call('GET projects/:id/memory', { id }), [id])
+  const action = useMutation(reload)
   const size = (value: number) => `${(value / 1024).toFixed(1)} KiB`
   const revision = data?.revision ? ` · v${data.revision}` : ''
   const contentView = <>
-    <p>任务结束后由总控自动整理。工作项结束与正式交付分别记录，原始资料保留。</p>
-    {error && <Message error>{error.message}</Message>}{readError && <Message error>{readError}</Message>}
+    <p>任务收尾后等待空闲整理；项目普通聊天正文累计至少 5000 字符、停止交流至少 6 小时后，由总控筛选有价值的内容。原始聊天始终保留。</p>
+    {error && <Message error>{error.message}</Message>}{(readError || action.error) && <Message error>{readError || action.error}</Message>}
     {!data && !error && <p>正在读取项目记忆…</p>}
     {data && <><p>{data.revision ? `已保存 ${size(data.total_bytes)} / ${size(data.limits.total)}` : '尚未整理项目记忆。'} · 索引上限 {size(data.limits.summary)} · 手册上限 {size(data.limits.handbook)}</p>
       {data.export_error && <Message error>{data.export_error}</Message>}
@@ -92,7 +93,13 @@ export function ProjectMemoryPanel({ id, standalone = false }: { id: string; sta
           .catch(error => setReadError(error instanceof Error ? error.message : String(error)))
       }}>{file.path}</Button> · {size(file.bytes)}</li>)}</ul>
       <p className="fc-muted">{data.directory}</p>
-      {data.jobs.slice(0, 3).map(job => <p key={job.id}>项目记忆 · {STATES[job.state]}{job.error && `：${job.error}`}</p>)}
+      {data.jobs.slice(0, 3).map(job => <div key={job.id}><p>项目记忆 · {STATES[job.state]}{job.error && `：${job.error}`}</p>
+        {job.state === 'failed' && job.conversation_id && <Button variant="outline" disabled={action.busy} onClick={() => {
+          setReadError('')
+          void call('GET conversations/:id', { id: job.conversation_id! }).then(page => action.mutate('POST conversations/:id/memory/retry', {
+            id: job.conversation_id!, body: { expected_revision: page.next_revision ?? 0 } }))
+            .catch(error => setReadError(error instanceof Error ? error.message : String(error)))
+        }}>重试对话记忆</Button>}</div>)}
     </>}
     <Modal open={!!content} onClose={() => setContent('')} title="项目记忆文件" closeLabel="关闭项目记忆" className="fc-dialog"><pre className="fc-memory-text">{content}</pre></Modal>
   </>

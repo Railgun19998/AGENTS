@@ -8,6 +8,7 @@ import type { ReasoningConfiguration } from './configuration-model.ts'
 import { digest } from './engine.ts'
 import { ClusterError, type CommandIdentity, type TaskGroup } from './model.ts'
 import { appendMemory } from './memory-store.ts'
+import { memorySubject, seedConversationMemory, type MemorySubject } from './memory-source.ts'
 import { MEMORY_BATCH_CHARS, MEMORY_INSTRUCTIONS, MASTER_MEMORY_SCOPE, MemoryOutputSchema,
   type MemoryContext, type MemoryEntry, type MemoryJob, type MemorySummary, type MemoryView } from './memory-model.ts'
 
@@ -16,7 +17,7 @@ export const CompactMemorySchema = z.object({ expected_version: version, ticket_
 export const MemoryNoteSchema = CompactMemorySchema.extend({ text: z.string().trim().min(1).max(16000) })
 export const HandoffSchema = z.object({ expected_version: version, source_ticket_id: z.string().min(1), target_ticket_id: z.string().min(1),
   source_ids: z.array(z.number().int().positive()).min(1).max(50) }).strict()
-const ended = (group: TaskGroup) => ['cancelled', 'cancelling', 'completed'].includes(group.stage)
+const ended = (group: { stage: string }) => ['cancelled', 'cancelling', 'completed'].includes(group.stage)
 
 /** Uses the original Store and transaction boundary; model output only creates derived records, never a grant or approval. */
 export class TaskMemory {
@@ -37,6 +38,11 @@ export class TaskMemory {
     if (actor !== undefined && group.owner !== actor) throw new ClusterError(403, 'not_owner', '只有任务所有者可以读取或修改记忆。')
     return group
   }
+  private subject(id: string): MemorySubject {
+    const source = memorySubject(this.store, id)
+    if (!source) throw new ClusterError(404, 'memory_scope', '记忆来源不存在或已删除。')
+    return source
+  }
   private ticket(group: TaskGroup, id: string, active = false, completedSource = false) {
     const ticket = this.store.tickets.get(id)
     if (!ticket?.cluster || ticket.cluster.taskGroupId !== group.id) throw new ClusterError(403, 'memory_scope', '工作项不属于此任务。')
@@ -48,6 +54,10 @@ export class TaskMemory {
   /** Imports only existing originals for old databases. Missing historical tool/session data is never fabricated. */
   seed(id: string): void {
     this.store.atomic(() => {
+      if (this.store.cluster.conversations?.get(id)) {
+        seedConversationMemory(this.store, id)
+        if (!this.store.cluster.groups.get(id)) return
+      }
       const group = this.group(id)
       const hadOriginals = !!this.store.memory.entries.last(id)
       // Old native reports already exist in Ticket assignments. Import their saved originals once; never infer a project.
@@ -139,7 +149,7 @@ export class TaskMemory {
     // Automatic recording never starts a model call. Idle maintenance owns automatic extraction.
     if (!force) return
     return this.store.atomic(() => {
-      const group = this.group(id)
+      const group = this.subject(id)
       if (['cancelled', 'cancelling'].includes(group.stage)) return
       const active = this.store.memory.jobs.list(id).findLast(job => !job.archive && job.kind === 'compact' && job.scope === scope && ['queued', 'running'].includes(job.state))
       if (active) return active
@@ -258,14 +268,16 @@ export class TaskMemory {
     if (job.parent_job_id && this.store.memory.jobs.get(job.parent_job_id)?.state !== 'running') {
       job.state = 'cancelled'; this.store.memory.jobs.save(job); return
     }
-    const group = this.group(job.task_group_id)
+    const group = this.subject(job.task_group_id)
     if (ended(group) && !(group.stage === 'completed' && job.kind === 'compact')) { this.cancel(group.id); return }
     job.state = 'running'; this.store.memory.jobs.save(job)
     const entries = this.originals(group.id, job.source_ids), base = job.base_id ? this.store.memory.summaries.get(job.base_id) : undefined
-    const generation = { version: group.version, last: this.store.memory.entries.last(group.id), event: this.store.cluster.events.recent(group.id, 1)[0]?.seq }
+    const generation = () => digest({ source: memorySubject(this.store, group.id), last: this.store.memory.entries.last(group.id),
+      event: this.store.cluster.events.recent(group.id, 1)[0]?.seq })
+    const started = generation()
     try {
       if (job.kind === 'handoff') {
-        this.ticket(group, job.source_ticket_id!, true, true); this.ticket(group, job.target_ticket_id!, true)
+        this.ticket(this.group(group.id), job.source_ticket_id!, true, true); this.ticket(this.group(group.id), job.target_ticket_id!, true)
         if (this.store.cluster.plans.get(group.plan_id!)?.hash !== job.plan_hash) throw new Error('plan')
       }
       if (digest({ entries, base }) !== job.input_hash) throw new Error('snapshot')
@@ -276,8 +288,7 @@ export class TaskMemory {
       if (signal.aborted) return
       const receipt = this.store.memory.jobs.get(jobId)
       if (!receipt || receipt.state !== 'running') return
-      if (job.parent_job_id && (this.group(group.id).version !== generation.version || this.store.memory.entries.last(group.id) !== generation.last
-        || this.store.cluster.events.recent(group.id, 1)[0]?.seq !== generation.event)) {
+      if (job.parent_job_id && generation() !== started) {
         receipt.state = 'cancelled'; this.store.memory.jobs.save(receipt); return
       }
       receipt.raw_output = result.output; this.store.memory.jobs.save(receipt)
@@ -287,10 +298,10 @@ export class TaskMemory {
         throw new Error('citations')
       this.store.atomic(() => {
         job = this.store.memory.jobs.get(jobId)!
-        const current = this.group(group.id)
+        const current = this.subject(group.id)
         if (job.state !== 'running' || ended(current) && !(current.stage === 'completed' && job.kind === 'compact')) return
         if (job.kind === 'handoff') {
-          this.ticket(current, job.source_ticket_id!, true, true); this.ticket(current, job.target_ticket_id!, true)
+          this.ticket(this.group(group.id), job.source_ticket_id!, true, true); this.ticket(this.group(group.id), job.target_ticket_id!, true)
           if (this.store.cluster.plans.get(current.plan_id!)?.hash !== job.plan_hash) throw new Error('plan')
           const delivered = this.record(group.id, { scope: job.scope, key: 'handoff:' + job.id, kind: 'handoff', actor: 'orchestrator', role: 'orchestrator',
             trust: 'context', content: JSON.stringify({ ...output, source_ticket_id: job.source_ticket_id, plan_hash: job.plan_hash,

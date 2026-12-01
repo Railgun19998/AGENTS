@@ -2,8 +2,10 @@
 export const ROLES = ['orchestrator', 'researcher', 'executor', 'analyst', 'document_builder', 'verifier', 'reporter'] as const
 export type BuiltinAgentRole = typeof ROLES[number]
 export type AgentRole = string
-export const RUNTIME_IDS = ['dsh', 'codex_app_server', 'antigravity_cli', 'claude_cli', 'provider_api'] as const
-export type RuntimeId = typeof RUNTIME_IDS[number]
+export const RUNTIME_IDS = ['dsh', 'codex_app_server', 'antigravity_cli', 'claude_cli', 'provider_api', 'local_api'] as const
+export type RuntimeId = typeof RUNTIME_IDS[number] | `local_api_${string}`
+export const isLocalRuntime = (id: string): id is 'local_api' | `local_api_${string}` => id === 'local_api' || id.startsWith('local_api_')
+export const isApiRuntime = (id: string): id is 'provider_api' | 'local_api' | `local_api_${string}` => id === 'provider_api' || isLocalRuntime(id)
 export type ApprovalStage = 'plan' | 'execution' | 'delivery'
 export type GroupStage = 'planning' | 'awaiting_plan_approval' | 'preparing_execution' | 'awaiting_execution_approval'
   | 'waiting_input' | 'running' | 'verifying' | 'awaiting_delivery_approval' | 'delivering' | 'completed' | 'cancelling' | 'cancelled' | 'self_checked' | 'replied'
@@ -108,6 +110,7 @@ export const RUNTIME_PROFILES: RuntimeProfile[] = [
   { id: 'antigravity_cli', label: 'Google Antigravity · agy', status: 'integrated', detail: '文本检查与原生工具执行适配已实现；沿用 CLI 权限策略，真实安装、账号及业务能力待验收。' },
   { id: 'claude_cli', label: 'Claude Code CLI', status: 'integrated', detail: '已实现原生工具执行适配；沿用 CLI 权限策略，权限拒绝不计为成功，真实账号调用待验收。' },
   { id: 'provider_api', label: '模型 API', status: 'integrated', detail: '使用用户配置的兼容 API 和模型；支持文本流程与批准范围内的本地工具循环，不切换到 DSH 模型路径。' },
+  { id: 'local_api', label: '本地模型', status: 'integrated', detail: '连接 Ollama、LM Studio 等 OpenAI 兼容服务；与模型 API 使用相同的工具调度和权限流程，可添加多个独立接口。' },
 ]
 
 export interface CommandIdentity { actor: string; idempotency_key: string }
@@ -147,6 +150,8 @@ export function taskStatus(task: TaskGroup): string {
 
 /** All writes are called inside the SAME repository transaction as native Ticket mutations. */
 export interface ClusterRepository {
+  /** Read-only access to existing ordinary conversations for scoped memory references. */
+  conversations?: { get(id: string): import('./conversations.ts').Conversation | undefined }
   deliveries: import('./delivery-model.ts').DeliveryRepository
   attachments: import('./attachments.ts').TaskAttachments
   projects: { get(id: string): TaskProject | undefined; list(): TaskProject[]; add(project: TaskProject): void; save(project: TaskProject): void }

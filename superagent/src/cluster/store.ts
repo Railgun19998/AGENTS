@@ -27,6 +27,10 @@ export function clusterRepository(db: DatabaseSync): ClusterRepository {
   // Table identifiers below are constants owned by this module; values are always bound parameters.
   const add = (table: string, value: { id: string }) => { db.prepare(`INSERT INTO ${table} (id,value) VALUES (?,?)`).run(value.id, JSON.stringify(value)) }
   return {
+    conversations: { get: id => {
+      const row = db.prepare('SELECT value FROM kv WHERE key=?').get('master-chat:' + id)
+      return row ? JSON.parse(String(row.value)) : undefined
+    } },
     deliveries: {
       visual: id => { const row = db.prepare('SELECT value FROM kv WHERE key=?').get('visual-artifact:' + id); return row ? JSON.parse(String(row.value)) : undefined },
       get: id => { const row = db.prepare('SELECT value FROM kv WHERE key=?').get('cluster-delivery:' + id); return row ? JSON.parse(String(row.value)) : undefined },

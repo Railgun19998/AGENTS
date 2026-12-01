@@ -297,14 +297,14 @@ export function GroupChatMessages({ id, messages }: { id: string; messages: Chat
     </Modal>
   </>
 }
-export function AgentsPage({ projectId, asRuntime = false, renderConversation, conversations, reloadConversations }: { projectId?: string; asRuntime?: boolean;
+export function AgentsPage({ projectId, asRuntime = false, initialConversationId, renderConversation, conversations, reloadConversations }: { projectId?: string; asRuntime?: boolean; initialConversationId?: string;
   conversations?: Conversation[]; reloadConversations?: () => Promise<void>;
   renderConversation?: (id: string | undefined, select: (id?: string) => void) => ReactNode } = {}) {
   const { call } = usePanel(), groups = usePoll(async () => ({ projectId, conversation: !!renderConversation, ...await (renderConversation
     ? { items: (await call('GET conversations')).items.filter(chat => !projectId || chat.project_id === projectId) }
     : call('GET task-groups', { query: { project_id: projectId } })) }), [projectId, !!renderConversation, conversations !== undefined], conversations !== undefined && renderConversation ? null : 1000)
   const agents = usePoll(() => call('GET agent-profiles'), [])
-  const [selection, setSelection] = useState<{ projectId?: string; id?: string; creating: boolean }>({ projectId, creating: false })
+  const [selection, setSelection] = useState<{ projectId?: string; id?: string; creating: boolean }>({ projectId, id: initialConversationId, creating: false })
   const [directoryOpen, setDirectoryOpen] = useState(false)
   const selected = selection.projectId === projectId ? selection.id : undefined, creating = selection.projectId === projectId && selection.creating
   const listing = renderConversation && conversations !== undefined ? { items: conversations.filter(chat => !projectId || chat.project_id === projectId) }
@@ -323,6 +323,6 @@ export function AgentsPage({ projectId, asRuntime = false, renderConversation, c
       {!listing && !groups.error && <p>正在读取任务…</p>}{listing && !listing.items.length && <p>在工作空间提交指令后，会话会出现在这里。</p>}
       <ul>{listing?.items.map(item => <li key={item.id}><button type="button" aria-pressed={!creating && (selected ?? task?.id) === item.id} onClick={() => select(item.id)}><Icon name="message" /><span>{'next_seq' in item ? item.title : taskTitle(item)}<small>{'next_seq' in item ? item.task_id ? '任务对话' : '总控对话' : item.planning?.kind === 'diagnostic' ? '故障说明' : item.planning?.kind === 'chat' ? '总控对话' : item.planning?.kind === 'self_check' ? '可达性自检' : '计划任务'}</small></span></button></li>)}</ul>
       <h3>团队成员</h3><p>成员配置在 Agents 管理；此处展示当前名单。</p><ul className="fc-chat-members">{agents.data?.map(agent => <li key={agent.id}><span className="fc-member-dot" data-enabled={agent.enabled} /><span>{agent.name}<small>{roleName(agent.role)}{agent.enabled ? '' : ' · 已停用'}</small></span></li>)}</ul>
-    </aside><div className="fc-card fc-chat-main">{renderConversation && <Button className="fc-directory-toggle" aria-label={directoryOpen ? '收起项目对话' : '展开项目对话'} title={directoryOpen ? '收起项目对话' : '展开项目对话'} aria-expanded={directoryOpen} aria-controls="fc-project-conversations" icon={<Icon name="message" />} onClick={() => setDirectoryOpen(!directoryOpen)} />}{renderConversation ? conversation : task && !('next_seq' in task) ? <><div className="fc-chat-heading"><h3 className="fc-chat-title">{taskTitle(task)}</h3><span className="fc-badge" data-state={task.stage}>{taskStatus(task)}</span></div><TaskConversation key={task.id} id={task.id} compose /></> : <div className="fc-empty"><Icon name="message" size={28} /><h3>等待开始协作</h3><p>选择任务后查看已保存的协作记录。</p></div>}</div></div>
+    </aside><div className="fc-card fc-chat-main">{renderConversation && <Button className="fc-directory-toggle" aria-label={directoryOpen ? '收起项目对话' : '展开项目对话'} title={directoryOpen ? '收起项目对话' : '展开项目对话'} aria-expanded={directoryOpen} aria-controls="fc-project-conversations" icon={<Icon name="history" />} onClick={() => setDirectoryOpen(!directoryOpen)}>历史对话</Button>}{renderConversation ? conversation : task && !('next_seq' in task) ? <><div className="fc-chat-heading"><h3 className="fc-chat-title">{taskTitle(task)}</h3><span className="fc-badge" data-state={task.stage}>{taskStatus(task)}</span></div><TaskConversation key={task.id} id={task.id} compose /></> : <div className="fc-empty"><Icon name="message" size={28} /><h3>等待开始协作</h3><p>选择任务后查看已保存的协作记录。</p></div>}</div></div>
   </div></>
 }

@@ -7,7 +7,7 @@ import { z } from 'zod'
 import { record, family } from '../kv.ts'
 import type { Store } from '../app/store.ts'
 import { digest } from './engine.ts'
-import { ClusterError, ROLES, RUNTIME_IDS, RUNTIME_PROFILES, type RuntimeId, type RuntimeProfile, type CommandIdentity } from './model.ts'
+import { ClusterError, ROLES, RUNTIME_PROFILES, isApiRuntime, isLocalRuntime, type RuntimeId, type RuntimeProfile, type CommandIdentity } from './model.ts'
 import { ROLE_DESCRIPTIONS, ROLE_NAMES, type AgentProfile, type ClusterConfiguration, type RuntimeConfiguration,
   type ConnectionCheck, type ReasoningConfiguration, type HarnessSettings } from './configuration-model.ts'
 import { CodexReasoner, ROLE_INSTRUCTIONS } from '../executor/adapters/codex-reasoner.ts'
@@ -21,7 +21,7 @@ import { InstallSkillSchema } from './skills.ts'
 import type { SkillLibrary, ProjectSkill } from './configuration-model.ts'
 import type { AgentModels, RuntimeModels, RuntimeCatalog } from './configuration-model.ts'
 import { runtimeModels } from './runtime-models.ts'
-import { AgentRoleSchema } from './schema.ts'
+import { AgentRoleSchema, RuntimeIdSchema } from './schema.ts'
 import { PermissionModeSchema } from './workflow-permissions.ts'
 import { defaultAgentMd, masterAgentMd, LEGACY_DESCRIPTIONS, LEGACY_INSTRUCTIONS } from './agent-defaults.ts'
 import { DshReasoner } from '../executor/adapters/dsh-reasoner.ts'
@@ -38,7 +38,7 @@ const version = z.number().int().nonnegative()
 const text = (max: number) => z.string().trim().max(max)
 const attachment = z.object({ id: text(100).min(1), name: text(120).min(1), content: z.string().max(16000) }).strict()
 const attachments = z.array(attachment).max(32).refine(items => new Set(items.map(item => item.id)).size === items.length, '条目 ID 不能重复')
-export const AgentSchema = z.object({ name: text(120).min(1), description: text(1000), role: AgentRoleSchema, runtime: z.enum(RUNTIME_IDS),
+export const AgentSchema = z.object({ name: text(120).min(1), description: text(1000), role: AgentRoleSchema, runtime: RuntimeIdSchema,
   model: text(200), enabled: z.boolean(), agent_md: z.string().max(32000), skills: attachments, prompts: attachments,
   skill_ids: z.array(text(100).min(1)).max(32).refine(ids => new Set(ids).size === ids.length, 'Skill 不能重复启用').optional(),
   reasoning_effort: text(80).optional(),
@@ -46,8 +46,17 @@ export const AgentSchema = z.object({ name: text(120).min(1), description: text(
   chat_dispatch: text(500).min(1).optional() }).strict()
 export const SaveAgentSchema = AgentSchema.extend({ expected_version: version })
 export const SaveRuntimeSchema = z.object({ expected_version: version, path: text(2048), model: text(200),
+  label: text(120).min(1).optional(),
   api_key_env: z.string().trim().regex(/^(?:[A-Za-z_][A-Za-z0-9_]{0,127})?$/, '请填写环境变量名，不能填写密钥本身'),
   api_key: text(4096).regex(/^[A-Za-z0-9._~+/=-]*$/, 'API Key 格式无效，请仅粘贴密钥内容。').optional() }).strict()
+export const CreateLocalRuntimeSchema = z.object({ label: text(120).min(1), path: text(2048).min(1), model: text(200) }).strict()
+const localKeyName = (id: RuntimeId) => `AGENTS_${id.toUpperCase().replaceAll('-', '_')}_KEY`
+function validateEndpoint(path: string) {
+  let url: URL
+  try { url = new URL(path) } catch { throw new ClusterError(400, 'invalid_endpoint', '请输入有效的模型 API 基础地址。') }
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash)
+    throw new ClusterError(400, 'invalid_endpoint', 'API 地址须使用 HTTP(S)，且不能包含凭据、查询参数或片段。')
+}
 export const ProfileVersionSchema = z.object({ expected_version: version }).strict()
 export const SaveAgentModelSchema = ProfileVersionSchema.extend({ model: text(200), reasoning_effort: text(80).optional() })
 export const SaveHarnessSchema = z.object({ expected_version: version, permission_mode: PermissionModeSchema.optional(), lan_port: z.number().int().min(1024).max(65535), proxy: z.object({ mode: z.enum(['environment', 'direct', 'manual']),
@@ -97,7 +106,7 @@ export class ClusterSettings {
     }
     if (cached && (cached.until === Infinity || !fresh && (cachedOnly || cached.until > Date.now()))) return cached.result
     if (cachedOnly && !fresh) throw new Error('请手动读取模型目录。')
-    const result = agent.runtime === 'provider_api' ? providerModels(runtime, proxy, this.providerKey(runtime))
+    const result = isApiRuntime(agent.runtime) ? providerModels(runtime, isLocalRuntime(agent.runtime) ? { ...DEFAULT_PROXY, mode: 'direct' } : proxy, this.providerKey(runtime))
       : agent.runtime === 'antigravity_cli' ? runtimeModels(agent.runtime, runtime, proxy, agent.model) : runtimeModels(agent.runtime, runtime, proxy)
     // Keep independent runtime/configuration entries and share even slow in-flight reads.
     this.modelCatalogs.delete(key)
@@ -121,10 +130,10 @@ export class ClusterSettings {
   }
   /** Query the form's runtime without saving or mutating any Agent. */
   async runtimeCatalog(id: string, fresh = false, selectedModel = ''): Promise<RuntimeCatalog> {
-    const runtime = z.enum(RUNTIME_IDS).parse(id), configuration = this.runtime(runtime)
+    const runtime = RuntimeIdSchema.parse(id), configuration = this.runtime(runtime)
     const model = text(200).parse(selectedModel)
     const base = { runtime, default_model: configuration.model, models: [] }
-    if (!['codex_app_server', 'antigravity_cli', 'claude_cli', 'provider_api', 'dsh'].includes(runtime))
+    if (!isApiRuntime(runtime) && !['codex_app_server', 'antigravity_cli', 'claude_cli', 'dsh'].includes(runtime))
       return { ...base, status: 'unsupported', detail: '该运行时尚未提供模型目录。' }
     try {
       const catalog = await this.catalog({ runtime, model } as AgentProfile, fresh, true)
@@ -138,7 +147,7 @@ export class ClusterSettings {
     const agent = this.agent(id), runtime = this.runtime(agent.runtime)
     const base = { agent_id: id, version: agent.version, runtime: agent.runtime, configured_model: agent.model,
       current_model: agent.model || runtime.model, default_model: runtime.model, configured_reasoning_effort: agent.reasoning_effort || '', models: [] }
-    if (!['codex_app_server', 'antigravity_cli', 'claude_cli', 'provider_api', 'dsh'].includes(agent.runtime))
+    if (!isApiRuntime(agent.runtime) && !['codex_app_server', 'antigravity_cli', 'claude_cli', 'dsh'].includes(agent.runtime))
       return { ...base, status: 'unsupported', detail: '该运行时尚未接入模型列表，请在 Agents 中配置。' }
     try {
       const catalog = await this.catalog(agent, fresh, true)
@@ -146,7 +155,7 @@ export class ClusterSettings {
       const defaultModel = runtime.model || catalog.default_model
       return { ...base, ...catalog, default_model: defaultModel, current_model: agent.model || defaultModel,
         status: 'available', detail: '按当前接入返回的列表选择；保存后用于该 Agent 的后续调用。' }
-    } catch { return { ...base, status: 'unavailable', detail: !fresh ? '尚无模型目录缓存，请在 Agents 设置中更新模型列表。' : agent.runtime === 'provider_api' ? '无法读取 API 模型列表，请检查接入地址、登录和网络后重试。' : '无法读取 CLI 模型列表，请检查接入路径、登录和网络后重试。' } }
+    } catch { return { ...base, status: 'unavailable', detail: !fresh ? '尚无模型目录缓存，请在 Agents 设置中更新模型列表。' : isApiRuntime(agent.runtime) ? '无法读取 API 模型列表，请检查接入地址、登录和网络后重试。' : '无法读取 CLI 模型列表，请检查接入路径、登录和网络后重试。' } }
   }
   async saveAgentModel(id: string, input: unknown, identity: CommandIdentity): Promise<AgentProfile> {
     const { expected_version, model, reasoning_effort } = SaveAgentModelSchema.parse(input)
@@ -155,14 +164,14 @@ export class ClusterSettings {
     const agent = this.agent(id), runtime = this.runtime(agent.runtime), harness = this.harness()
     this.check(agent.version, expected_version)
     const effort = reasoning_effort ?? (model === agent.model ? agent.reasoning_effort : '')
-    if (!['codex_app_server', 'antigravity_cli', 'claude_cli', 'provider_api', 'dsh'].includes(agent.runtime)) throw new ClusterError(400, 'models_unsupported', '该运行时尚未接入模型列表。')
+    if (!isApiRuntime(agent.runtime) && !['codex_app_server', 'antigravity_cli', 'claude_cli', 'dsh'].includes(agent.runtime)) throw new ClusterError(400, 'models_unsupported', '该运行时尚未接入模型列表。')
     let catalog: RuntimeModels
-    try { catalog = agent.runtime === 'provider_api' && !effort ? { models: [], default_model: runtime.model }
-      : await this.catalog({ ...agent, model }, false, true); if (agent.runtime !== 'provider_api' && !catalog.models.length) throw new Error('CLI 未返回可选模型。') }
+    try { catalog = isApiRuntime(agent.runtime) && !effort ? { models: [], default_model: runtime.model }
+      : await this.catalog({ ...agent, model }, false, true); if (!isApiRuntime(agent.runtime) && !catalog.models.length) throw new Error('CLI 未返回可选模型。') }
     catch { throw new ClusterError(503, 'models_unavailable', '模型目录不可用，请先在 Agents 设置中更新模型列表。') }
     const effective = model || runtime.model || catalog.default_model
-    if (agent.runtime === 'provider_api' && !effective) throw new ClusterError(400, 'model_required', '请填写模型 ID，或先配置接入项的默认模型。')
-    if (agent.runtime !== 'provider_api' && effective && !catalog.models.some(item => item.id === effective)) throw new ClusterError(400, 'model_unavailable', '所选模型不在当前 CLI 的可选列表中，请刷新后重新选择。')
+    if (isApiRuntime(agent.runtime) && !effective) throw new ClusterError(400, 'model_required', '请填写模型 ID，或先配置接入项的默认模型。')
+    if (!isApiRuntime(agent.runtime) && effective && !catalog.models.some(item => item.id === effective)) throw new ClusterError(400, 'model_unavailable', '所选模型不在当前 CLI 的可选列表中，请刷新后重新选择。')
     this.checkReasoningEffort(effective, effort, catalog)
     return this.change(`agent-model:${id}`, input, identity, settings => {
       const current = this.agent(id)
@@ -212,7 +221,13 @@ export class ClusterSettings {
     })] }
   }
   runtime(id: string): RuntimeConfiguration {
-    const runtime = z.enum(RUNTIME_IDS).parse(id)
+    const runtime = RuntimeIdSchema.parse(id)
+    if (isLocalRuntime(runtime)) {
+      const saved = this.read().runtimes[runtime]
+      if (!saved && runtime !== 'local_api') throw new ClusterError(404, 'runtime_not_found', '该本地模型接口不存在。')
+      const configuration = saved ?? { version: 0, path: 'http://127.0.0.1:11434/v1', model: '', api_key_env: localKeyName(runtime), label: '本地模型' }
+      return { ...configuration, api_key_env: localKeyName(runtime), api_key_optional: true, api_key_saved: !!this.secrets.read(localKeyName(runtime)) }
+    }
     const configuration = this.read().runtimes[runtime] ?? (runtime === 'provider_api'
       ? { version: 0, path: 'https://api.deepseek.com', model: 'deepseek-flash', api_key_env: 'DEEPSEEK_API_KEY' }
       : { version: 0, path: '', model: '', api_key_env: '' })
@@ -222,10 +237,30 @@ export class ClusterSettings {
     return { ...configuration, ...last_check ? { last_check } : {}, api_key_saved: !!this.secrets.read(configuration.api_key_env || 'DEEPSEEK_API_KEY') }
   }
   profiles(): RuntimeProfile[] {
-    return RUNTIME_PROFILES.map(profile => {
+    const additional = Object.keys(this.read().runtimes).filter(id => isLocalRuntime(id) && id !== 'local_api').map(id => ({
+      ...RUNTIME_PROFILES.find(profile => profile.id === 'local_api')!, id: id as RuntimeId,
+    }))
+    return [...RUNTIME_PROFILES, ...additional].map(profile => {
       const configuration = this.runtime(profile.id), entry = runtimeEntry(profile.id, configuration.path)
-      return { ...profile, configuration, entry, status: profile.status === 'integrated' && !entry.available ? 'not_installed' : profile.status }
+      return { ...profile, label: isLocalRuntime(profile.id) ? configuration.label || '本地模型' : profile.label, configuration, entry, status: profile.status === 'integrated' && !entry.available ? 'not_installed' : profile.status }
     })
+  }
+  createLocalRuntime(input: unknown, identity: CommandIdentity): RuntimeProfile {
+    const fields = CreateLocalRuntimeSchema.parse(input)
+    validateEndpoint(fields.path)
+    return this.change('local-runtime:new', input, identity, settings => {
+      if (Object.keys(settings.runtimes).filter(id => isLocalRuntime(id) && id !== 'local_api').length >= 31)
+        throw new ClusterError(400, 'runtime_limit', '最多配置 32 个本地模型接口。')
+      const id = `local_api_${randomUUID()}` as const
+      const configuration = settings.runtimes[id] = { ...fields, version: 1, api_key_env: localKeyName(id), api_key_optional: true }
+      return { ...RUNTIME_PROFILES.find(profile => profile.id === 'local_api')!, id, label: fields.label, configuration,
+        entry: runtimeEntry(id, fields.path) }
+    })
+  }
+  /** Include every configured API key when sanitizing host diagnostics and memory. */
+  providerSecrets(): string[] {
+    const ids = new Set<RuntimeId>(['provider_api', 'dsh', 'local_api', ...Object.keys(this.read().runtimes).filter(isLocalRuntime)])
+    return [...new Set([...ids].map(id => this.providerKey(this.runtime(id))).filter((key): key is string => !!key))]
   }
   account(id: string, fresh = false): Promise<RuntimeAccount> {
     const runtime = z.enum(['codex_app_server', 'claude_cli', 'antigravity_cli']).parse(id), configuration = this.runtime(runtime), proxy = this.harness().proxy
@@ -315,21 +350,20 @@ export class ClusterSettings {
     if (actual !== expected) throw new ClusterError(409, 'version_conflict', '配置版本已变化，请重新展开以读取最新配置，再保存。')
   }
   saveRuntime(id: string, input: unknown, identity: CommandIdentity): RuntimeConfiguration {
-    const runtime = z.enum(RUNTIME_IDS).parse(id), { expected_version, api_key, ...fields } = SaveRuntimeSchema.parse(input)
-    if (api_key && runtime !== 'provider_api') throw new ClusterError(400, 'invalid_secret_target', 'API Key 仅适用于模型 API。')
+    const runtime = RuntimeIdSchema.parse(id), { expected_version, api_key, ...fields } = SaveRuntimeSchema.parse(input)
+    if (api_key && !isApiRuntime(runtime)) throw new ClusterError(400, 'invalid_secret_target', 'API Key 仅适用于模型 API。')
+    if (isLocalRuntime(runtime)) fields.api_key_env = localKeyName(runtime)
     if (runtime === 'provider_api' && api_key && !fields.api_key_env) fields.api_key_env = 'DEEPSEEK_API_KEY'
-    if (runtime === 'provider_api' && fields.path) {
-      let url: URL
-      try { url = new URL(fields.path) } catch { throw new ClusterError(400, 'invalid_endpoint', '请输入有效的模型 API 基础地址。') }
-      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new ClusterError(400, 'invalid_endpoint', 'API 地址须使用 HTTP(S)，且不能包含凭据、查询参数或片段。')
-    }
+    if (isApiRuntime(runtime) && fields.path) validateEndpoint(fields.path)
     let rollback: (() => void) | undefined
     try {
       return this.change(`runtime:${runtime}`, input, identity, settings => {
-        this.check(this.runtime(runtime).version, expected_version)
+        const current = this.runtime(runtime)
+        this.check(current.version, expected_version)
+        if (isLocalRuntime(runtime)) fields.label ??= current.label
         if (api_key) rollback = this.secrets.save(fields.api_key_env, api_key)
-        const configuration = settings.runtimes[runtime] = { ...fields, version: expected_version + 1 }
-        return runtime === 'provider_api' ? { ...configuration, api_key_saved: !!this.secrets.read(fields.api_key_env || 'DEEPSEEK_API_KEY') } : configuration
+        const configuration = settings.runtimes[runtime] = { ...fields, ...isLocalRuntime(runtime) ? { api_key_optional: true } : {}, version: expected_version + 1 }
+        return isApiRuntime(runtime) ? { ...configuration, api_key_saved: !!this.secrets.read(fields.api_key_env || 'DEEPSEEK_API_KEY') } : configuration
       })
     } catch (error) { rollback?.(); throw error }
   }
@@ -361,6 +395,7 @@ export class ClusterSettings {
       if (existing) this.check(existing.version, (parsed as z.infer<typeof SaveAgentSchema>).expected_version)
       if ((id === 'orchestrator' && (parsed.role !== 'orchestrator' || !parsed.enabled)) || (id !== 'orchestrator' && parsed.role === 'orchestrator')) throw new ClusterError(400, 'invalid_master', '保留唯一且启用的总控；新建 Agent 请选择子角色。')
       const fields = AgentSchema.parse(Object.fromEntries(Object.entries(parsed).filter(([name]) => name !== 'expected_version')))
+      this.runtime(fields.runtime)
       if (!fields.chat_replies && existing?.chat_replies) fields.chat_replies = existing.chat_replies
       if (!fields.chat_dispatch && existing?.chat_dispatch) fields.chat_dispatch = existing.chat_dispatch
       if (!fields.agent_md.trim()) fields.agent_md = defaultAgentMd(fields, this.runtime(fields.runtime).model)
@@ -384,7 +419,7 @@ export class ClusterSettings {
   }
   reasoning(agent: AgentProfile): ReasoningConfiguration {
     if (!agent.enabled) throw new Error('总控请求的 Agent 已停用。')
-    if (!['codex_app_server', 'antigravity_cli', 'claude_cli', 'provider_api', 'dsh'].includes(agent.runtime)) throw new Error('所选运行时的文本会话适配尚未接入。')
+    if (!isApiRuntime(agent.runtime) && !['codex_app_server', 'antigravity_cli', 'claude_cli', 'dsh'].includes(agent.runtime)) throw new Error('所选运行时的文本会话适配尚未接入。')
     return { agent: this.resolveAgentSkills(agent), runtime: this.runtime(agent.runtime), proxy: this.harness().proxy }
   }
   /** Host-only credential lookup; never include this value in ReasoningConfiguration or receipts. */
@@ -393,7 +428,7 @@ export class ClusterSettings {
     return this.secrets.read(name) ?? (configuration.api_key_env ? process.env[name] : undefined)
   }
   async checkRuntime(id: string, input: unknown, identity: CommandIdentity): Promise<RuntimeConfiguration> {
-    const runtime = z.enum(RUNTIME_IDS).parse(id), { expected_version } = ProfileVersionSchema.parse(input)
+    const runtime = RuntimeIdSchema.parse(id), { expected_version } = ProfileVersionSchema.parse(input)
     const hash = digest({ operation: `probe:${runtime}`, input }), previous = this.previous(identity, hash)
     if (previous !== undefined) return previous as RuntimeConfiguration
     const pendingKey = JSON.stringify([identity.actor, identity.idempotency_key]), pending = this.probes.get(pendingKey)
@@ -422,7 +457,7 @@ export class ClusterSettings {
           new AbortController().signal, { runtime: configuration, proxy: this.harness().proxy, agent: { ...this.agents().find(agent => agent.id === 'orchestrator')!, runtime: id, role: 'researcher', model: '', agent_md: '', skills: [], prompts: [] } })
         z.object({ role: z.literal('researcher'), reply: z.literal('ready') }).strict().parse(output.output)
         status = 'reachable'; detail = `接入成功：${id === 'antigravity_cli' ? 'Google 官方 agy CLI' : 'App Server'} 与模型已返回有效文本回执。业务工具、审批与恢复仍待验收。`
-      } else if (id === 'provider_api' || id === 'dsh') {
+      } else if (isApiRuntime(id) || id === 'dsh') {
         const adapter = id === 'dsh' ? new DshReasoner({ apiKey: runtime => this.providerKey(runtime), timeout_ms: 30000 })
           : new ProviderReasoner({ apiKey: runtime => this.providerKey(runtime), timeout_ms: 20000 })
         const result = await meteredReasoner(this.store, adapter).run('researcher', '连接检查。仅回复 JSON：role 为 researcher，reply 为 ready。',
@@ -439,7 +474,7 @@ export class ClusterSettings {
         status = 'available'; detail = '可执行入口已响应版本检查；当前通用任务适配尚未接入，不能派发业务任务。'
       }
     } catch (error) { detail = id === 'codex_app_server' || id === 'antigravity_cli' ? '连接未成功：请检查官方可执行路径、账号、模型、网络、无工具策略或超时；未派发业务任务。'
-      : id === 'provider_api' ? error instanceof Error && error.message.startsWith('模型 API ') ? error.message : '模型 API 连接未成功：未收到有效身份回执，请检查密钥、地址、模型、网络和超时。' : '路径或入口检查失败：请检查文件是否存在、是否为可执行文件及运行权限。' }
+      : isApiRuntime(id) ? error instanceof Error && error.message.startsWith('模型 API ') ? error.message : '模型 API 连接未成功：未收到有效身份回执，请检查密钥、地址、模型、网络和超时。' : '路径或入口检查失败：请检查文件是否存在、是否为可执行文件及运行权限。' }
     return { status, detail, checked_at: new Date().toISOString(), duration_ms: Date.now() - start }
   }
 }

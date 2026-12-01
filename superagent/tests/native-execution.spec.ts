@@ -67,7 +67,7 @@ it.each(ROLES)('preserves visual blocks and resource snapshots from the %s agent
 function host(adapter: Reasoner, reviewer?: Reasoner) {
   const base = resolve('.cache/native-workspaces'); mkdirSync(base, { recursive: true })
   const directory = mkdtempSync(join(base, 'cluster-native-')), store = new Store(join(directory, 'state.sqlite'))
-  const effects = new Effects(store, new HealthBoard()), dispatcher = new NativeDispatcher(store, effects, { codex_app_server: adapter, claude_cli: adapter, antigravity_cli: adapter }, undefined, reviewer)
+  const effects = new Effects(store, new HealthBoard()), dispatcher = new NativeDispatcher(store, effects, { codex_app_server: adapter, claude_cli: adapter, antigravity_cli: adapter, provider_api: adapter }, undefined, reviewer)
   const deny = () => { throw new Error('not an authorized source') }
   const engine = new Engine({ repo: store, policy: () => ({ version: 'native', paused: true, evalTimeoutMs: 1000, gate: () => ({ admissible: false, reason: 'local' }), revalidate: () => true, admitsInferred: () => false }),
     scope: { scope: () => ({ listened: false, reason: 'local' }) }, assessor: { request: deny }, executor: dispatcher.port, clusterExecution: dispatcher.policy,
@@ -87,6 +87,27 @@ function host(adapter: Reasoner, reviewer?: Reasoner) {
   const approve = (detail: TaskGroupDetail) => engine.approveTaskStage(detail.task.id, { expected_version: detail.task.version, stage: 'execution', target_hash: detail.envelope!.hash, decision: 'approve' }, identity())
   return { directory, store, effects, dispatcher, engine, settings, create, approve }
 }
+it.each(['default', 'additional'])('dispatches the %s local interface with its approved endpoint, model and tool permissions', async kind => {
+  const run = vi.fn<Reasoner['run']>(async (_role, _input, _schema, _signal, config, session) => {
+    expect(config!.runtime.path).toBe('http://127.0.0.1:11434/v1')
+    expect(config!.runtime.model).toBe('local-snapshot')
+    expect(config!.runtime.api_key_optional).toBe(true)
+    expect(session).toMatchObject({ read_only: true, network_access: false })
+    expect(session!.resumed_thread).toBeUndefined()
+    return success()
+  })
+  const h = host({ run }), local = kind === 'additional' ? h.settings.createLocalRuntime({ label: '第二个本地接口', path: 'http://127.0.0.1:11434/v1', model: 'local-snapshot' }, identity()).id : 'local_api'
+  if (local === 'local_api') h.settings.saveRuntime(local, { expected_version: 0, path: 'http://127.0.0.1:11434/v1', model: 'local-snapshot', api_key_env: '' }, identity())
+  const { id, version, ...fields } = h.settings.agents().find(agent => agent.id === 'executor')!
+  h.settings.saveAgent(id, { ...fields, runtime: local, model: 'chosen-local-model', expected_version: version }, identity())
+  const prepared = h.create(['executor'], 'native-read-only')
+  h.settings.saveRuntime(local, { expected_version: 1, path: 'http://127.0.0.1:1234/v1', model: 'later-model', api_key_env: '' }, identity())
+  const approved = h.approve(prepared); h.effects.start(); await h.effects.idle()
+  const final = h.engine.taskGroup(approved.task.id, 'owner')
+  expect(run).toHaveBeenCalledTimes(1)
+  expect(run.mock.calls[0]![4]!.agent.model).toBe('chosen-local-model')
+  expect(final.work_items[0]).toMatchObject({ runtime: local, outcome: 'completed' })
+})
 function agyPreflightHost(master: Reasoner) {
   const worker = { run: vi.fn(async () => success()) }, h = host(worker)
   h.settings.saveRuntime('antigravity_cli', { expected_version: 0, path: process.execPath, model: 'controlled-agy', api_key_env: '' }, identity())

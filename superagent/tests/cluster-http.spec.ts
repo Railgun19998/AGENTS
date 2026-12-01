@@ -44,8 +44,9 @@ it('returns 409 on stale or cross-stage approval and exposes persisted, ordered 
 it('reports adapter integration independently of local entry availability and exposes the official Google agy interface', async () => {
   const result = await host.request('GET', 'runtime-profiles')
   expect(result.status).toBe(200)
-  expect(result.body).toHaveLength(5)
+  expect(result.body).toHaveLength(6)
   const profiles = result.body as unknown as { id: string; status: string; entry: { available: boolean }; configuration: { last_check?: unknown } }[]
+  expect(profiles.some(profile => profile.id === 'local_api')).toBe(true)
   expect(profiles.every(profile => profile.status === (profile.entry.available ? 'integrated' : 'not_installed'))).toBe(true)
   expect(profiles.every(profile => profile.configuration.last_check === undefined)).toBe(true)
   expect(profiles.some(profile => profile.id === 'antigravity_sdk')).toBe(false)

@@ -17,7 +17,10 @@ let host: ReturnType<typeof clusterHost>, root: Root, container: HTMLDivElement
 const posts: string[] = []
 const flush = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) }) }
 const button = (name: string) => [...document.querySelectorAll<HTMLButtonElement>('button')].find(item => item.getAttribute('aria-label') === name || item.textContent?.trim() === name)!
-async function click(name: string) { expect(button(name)).toBeTruthy(); await act(async () => button(name).click()); await flush() }
+async function click(name: string) {
+  const element = button(name) ?? [...document.querySelectorAll('summary')].find(item => item.getAttribute('aria-label') === name)
+  expect(element).toBeTruthy(); await act(async () => element!.click()); await flush()
+}
 async function type(text: string) {
   const field = document.querySelector<HTMLTextAreaElement>('[aria-label="给总控的指令"]')!
   await act(async () => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, text); field.dispatchEvent(new Event('input', { bubbles: true })) })
@@ -119,6 +122,68 @@ it('adds recent chats to the sidebar, reopens them after remount, and never show
   expect(document.querySelector('.fc-chat-log')?.textContent).toContain('请继续')
   expect(document.querySelector('.fc-chat-log')?.textContent).not.toContain('独立话题')
   expect(host.orchestrator.conversations.list('local-owner')).toHaveLength(2)
+})
+it('restores an ordinary project chat from the project entry after leaving and remounting', async () => {
+  await render(); await click('测试项目工作空间')
+  await type('项目中保留 0 与 null 的区别'); await click('发送指令')
+  await vi.waitFor(() => expect(document.querySelector('.fc-chat-log h3')?.textContent).toBe('数据说明'))
+  const original = host.orchestrator.conversations.list('local-owner')[0]!
+  expect(original.project_id).toBe('fixture-project'); expect(original.task_id).toBeUndefined()
+  await click('Agent 对话'); await click('测试项目工作空间')
+  expect(document.querySelector('.fc-chat-log')?.textContent).toContain('项目中保留 0 与 null 的区别')
+  expect(document.querySelector('.fc-command-hero')).toBeNull()
+  expect(button('展开项目对话').textContent).toContain('历史对话')
+  await act(async () => root.render(<div />)); await render(); await click('测试项目工作空间')
+  expect(document.querySelector('.fc-chat-log')?.textContent).toContain('项目中保留 0 与 null 的区别')
+  await type('请继续'); await click('发送指令')
+  await vi.waitFor(() => expect(host.orchestrator.conversations.page(original.id, 'local-owner').messages).toHaveLength(2))
+  await vi.waitFor(() => expect(document.querySelector('.fc-chat-log')?.textContent).toContain('继续：0 是实测值。'))
+  expect(host.store.cluster.groups.list()).toEqual([])
+  expect(host.orchestrator.conversations.list('local-owner')).toHaveLength(1)
+})
+it('opens the visible project history and continues an older ordinary chat without mixing other projects', async () => {
+  host.store.cluster.projects.add({ id: 'other-project', name: '第二项目', owner: 'local-owner', created_at: new Date().toISOString() })
+  const chats: Conversation[] = []
+  for (const [text, project_id] of [['项目旧话题', 'fixture-project'], ['项目新话题', 'fixture-project'], ['别的项目', 'other-project'], ['项目外聊天', undefined]] as const) {
+    const result = await host.request('POST', 'conversations', { text, project_id }, { 'idempotency-key': crypto.randomUUID() })
+    const id = result.body.conversation.id as string
+    await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages[0]?.state).toBe('replied'))
+    const saved = host.store.get<Conversation>('master-chat:' + id)!
+    saved.title = text; saved.updated_at = new Date(Date.now() + chats.length * 1000).toISOString()
+    host.store.set('master-chat:' + id, saved); chats.push(saved)
+  }
+  await render(); await click('测试项目工作空间')
+  expect(document.querySelector('.fc-chat-log')?.textContent).toContain('项目新话题')
+  await click('展开项目对话')
+  const directory = document.querySelector<HTMLElement>('.fc-chat-sidebar')!
+  expect(directory.hidden).toBe(false)
+  expect(directory.textContent).toContain('项目旧话题'); expect(directory.textContent).toContain('项目新话题')
+  expect(directory.textContent).not.toContain('别的项目'); expect(directory.textContent).not.toContain('项目外聊天')
+  await click('项目旧话题总控对话')
+  expect(document.querySelector('.fc-chat-log')?.textContent).toContain('项目旧话题')
+  expect(directory.hidden).toBe(true)
+  await type('接着旧话题聊'); await click('发送指令')
+  await vi.waitFor(() => expect(host.orchestrator.conversations.page(chats[0]!.id, 'local-owner').messages).toHaveLength(2))
+  expect(host.orchestrator.conversations.page(chats[1]!.id, 'local-owner').messages).toHaveLength(1)
+  expect(host.store.cluster.groups.list()).toEqual([])
+})
+it('opens the newly created chat with its history controls even when the shared list is stale', async () => {
+  projectChats()
+  await render(); await click('测试项目 · 任务中心'); await click('新任务')
+  expect(document.querySelector('.fc-command-hero')).toBeTruthy()
+  expect(button('历史对话')).toBeTruthy()
+  const original = globalThis.fetch
+  let release!: () => Promise<void>
+  vi.stubGlobal('fetch', (path: string, init?: RequestInit) => path === '/orchestrator/api/conversations' && init?.method === 'GET'
+    ? new Promise<Response>(resolve => { release = async () => resolve(await original(path, init)) }) : original(path, init))
+  await type('从新任务入口开始普通聊天'); await click('发送指令')
+  await vi.waitFor(() => expect(document.querySelector('.fc-chat-log h3')?.textContent).toBe('数据说明'))
+  expect(button('展开项目对话')).toBeTruthy()
+  const chat = host.orchestrator.conversations.list('local-owner').find(item => item.next_seq === 1)!
+  expect(document.querySelector('.fc-chat-log')?.textContent).toContain('从新任务入口开始普通聊天')
+  await act(async () => release()); await flush()
+  expect(document.querySelector('.fc-chat-log')?.textContent).toContain('从新任务入口开始普通聊天')
+  expect(chat.task_id).toBeUndefined(); expect(host.store.cluster.groups.list()).toEqual([])
 })
 it('keeps project chats out of navigation, reopens them in project Runtime and enables plans in the same group view', async () => {
   await render()

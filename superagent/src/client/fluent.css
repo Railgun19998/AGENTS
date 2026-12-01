@@ -491,11 +491,11 @@
 .fc-collaboration-workspace .fc-chat-sidebar { padding: 12px; }
 .fc-collaboration-workspace .fc-chat-sidebar button span { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .fc-collaboration-workspace .fc-chat-sidebar button small { display: none; }
-.fc-collaboration-workspace .fc-directory-toggle { position: absolute; top: 4px; left: 0; z-index: 2; width: 36px; padding: 5px; justify-content: center; }
+.fc-collaboration-workspace .fc-directory-toggle { position: absolute; top: 4px; left: 0; z-index: 2; width: 100px; padding: 5px; justify-content: center; }
 .fc-workspace .fc-conversation-heading, .is-chat > .fc-conversation-heading { flex-shrink: 0; min-height: 44px; padding: 4px 0 8px; gap: 12px; border: 0; flex-wrap: nowrap; }
 .fc-workspace .fc-conversation-heading h2 { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 15px; line-height: 24px; font-weight: 600; letter-spacing: normal; }
 .fc-conversation-heading > .fc-actions { flex-shrink: 0; gap: 4px; margin: 0; }
-.fc-collaboration-workspace .fc-conversation-heading { padding-left: 44px; }
+.fc-collaboration-workspace .fc-conversation-heading { padding-left: 108px; }
 .is-chat .fc-conversation-scroll { background: var(--fc-surface); padding: 0 clamp(12px, 3vw, 32px) 24px; }
 .is-chat .fc-chat-log { width: 100%; max-width: 800px; margin: 28px auto 12px; gap: 28px; }
 .is-chat .fc-chat-avatar { display: none; }

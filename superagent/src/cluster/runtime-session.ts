@@ -2,10 +2,11 @@
 import type { Store } from '../app/store.ts'
 import type { Reasoner } from '../executor/adapters/codex-reasoner.ts'
 import { digest } from './engine.ts'
+import { isApiRuntime } from './model.ts'
 
 export function persistentReasoner(store: Store, scope: string, reasoner: Reasoner): Reasoner {
   return { supportsSteering: reasoner.supportsSteering, async run(role, input, schema, signal, configuration, session, observe) {
-    if (!configuration || configuration.agent.runtime === 'provider_api')
+    if (!configuration || isApiRuntime(configuration.agent.runtime))
       return reasoner.run(role, input, schema, signal, configuration, session, observe)
     const binding = digest({ role, runtime: configuration.agent.runtime, path: configuration.runtime.path, agent: configuration.agent.id,
       model: configuration.agent.model || configuration.runtime.model, directory: session?.directory, environment: session?.environment,

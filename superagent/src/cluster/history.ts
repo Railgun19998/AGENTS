@@ -6,6 +6,7 @@ import { ClusterError, type HistoryReference, type TaskGroup } from './model.ts'
 import { appendMemory } from './memory-store.ts'
 import { MASTER_MEMORY_SCOPE, type MemoryEntry } from './memory-model.ts'
 import type { ProjectMemory, ProjectMemoryMatch } from './project-memory.ts'
+import { memorySubject, type MemorySubject } from './memory-source.ts'
 
 export const HistoryQuerySchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('search_history'), query: z.string().trim().min(1).max(200), offset: z.number().int().min(0).max(10000) }).strict(),
@@ -13,12 +14,12 @@ export const HistoryQuerySchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('read_history'), task_id: z.string().min(1).max(100), source_ids: z.array(z.number().int().positive()).min(1).max(6) }).strict(),
 ])
 export type HistoryQuery = z.infer<typeof HistoryQuerySchema>
-export interface HistoryCard { task_id: string; title: string; status: string; reports: { seq: number; kind: string; preview: string }[] }
+export interface HistoryCard { task_id: string; title: string; status: string; kind?: 'conversation'; reports: { seq: number; kind: string; preview: string }[] }
 export type HistoryResult = { items: HistoryCard[]; next_offset: number | null; memory_matches?: ProjectMemoryMatch[] } | { task: Omit<HistoryCard, 'reports'>; records: { seq: number; kind: string; preview: string }[]; next_seq: number | null }
   | { entries: MemoryEntry[] }
 
-export function historySource(repo: Pick<Repositories, 'cluster' | 'memory'>, current: Pick<TaskGroup, 'id' | 'owner' | 'project_id'>, sourceId: string): TaskGroup {
-  const source = repo.cluster?.groups.get(sourceId)
+export function historySource(repo: Pick<Repositories, 'cluster' | 'memory'>, current: Pick<TaskGroup, 'id' | 'owner' | 'project_id'>, sourceId: string): MemorySubject {
+  const source = memorySubject(repo, sourceId)
   if (!current.project_id || !source || source.id === current.id || source.owner !== current.owner || source.project_id !== current.project_id)
     throw new ClusterError(403, 'history_scope', '只能查询当前任务所属项目的其他任务；未归属的旧任务需由用户指定项目。')
   return source
@@ -38,20 +39,23 @@ export function referenceEntries(repo: Pick<Repositories, 'cluster' | 'memory'>,
 export class ProjectHistory {
   constructor(private readonly store: Store, private readonly memory?: ProjectMemory) {}
   query(currentId: string, actor: string, input: unknown): HistoryResult {
-    const request = HistoryQuerySchema.parse(input), current = this.store.cluster.groups.get(currentId)
-      ?? this.store.get<Pick<TaskGroup, 'id' | 'owner' | 'project_id'>>('master-chat:' + currentId)
+    const request = HistoryQuerySchema.parse(input), current = memorySubject(this.store, currentId)
     if (!current || current.owner !== actor) throw new ClusterError(403, 'history_scope', '无权查询此任务的历史。')
     if (!current.project_id) throw new ClusterError(403, 'history_scope', '请先由用户指定任务所属项目。')
     if (request.action === 'search_history') {
       // SQL filters project and owner BEFORE touching originals. Literal substring matching avoids wildcard injection.
-      const rows = this.store.db.prepare(`SELECT g.value FROM cluster_task_group g
+      const rows = this.store.db.prepare(`SELECT g.id FROM (
+        SELECT id,value FROM cluster_task_group WHERE json_extract(value,'$.deleted_at') IS NULL
+        UNION ALL SELECT json_extract(value,'$.id'),value FROM kv WHERE key GLOB 'master-chat:*'
+          AND json_extract(value,'$.task_id') IS NULL AND json_extract(value,'$.history_task_id') IS NULL
+      ) g
         WHERE g.id<>? AND json_extract(g.value,'$.project_id')=? AND json_extract(g.value,'$.owner')=?
-        AND (instr(lower(json_extract(g.value,'$.title') || ' ' || json_extract(g.value,'$.goal')),lower(?))>0
+        AND (instr(lower(json_extract(g.value,'$.title') || ' ' || COALESCE(json_extract(g.value,'$.goal'),'')),lower(?))>0
           OR EXISTS (SELECT 1 FROM cluster_memory_entry e WHERE e.group_id=g.id AND json_extract(e.value,'$.kind')<>'history.query'
-            AND instr(lower(json_extract(e.value,'$.content')),lower(?))>0)) ORDER BY g.rowid DESC LIMIT 6 OFFSET ?`)
+            AND instr(lower(json_extract(e.value,'$.content')),lower(?))>0)) ORDER BY json_extract(g.value,'$.updated_at') DESC,g.id DESC LIMIT 6 OFFSET ?`)
         .all(current.id, current.project_id, actor, request.query, request.query, request.offset)
       const items = rows.slice(0, 5).map(row => {
-        const group = JSON.parse(String(row.value)) as TaskGroup
+        const group = memorySubject(this.store, String(row.id))!
         return { ...this.card(group), reports: this.records(group.id, request.query, 0, 3).map(this.preview) }
       })
       const matches = request.offset === 0 ? this.memory?.search(current.project_id, actor, request.query) : undefined
@@ -73,7 +77,8 @@ export class ProjectHistory {
         actor: 'orchestrator', role: 'orchestrator', trust: 'context', at: new Date().toISOString(), content: JSON.stringify({ request, result }), source_ids: [], ...thread })
     })
   }
-  private card(group: TaskGroup): Omit<HistoryCard, 'reports'> { return { task_id: group.id, title: group.title, status: group.stage } }
+  private card(group: MemorySubject): Omit<HistoryCard, 'reports'> { return { task_id: group.id, title: group.title, status: group.stage,
+    ...(group.conversation ? { kind: 'conversation' as const } : {}) } }
   private preview(entry: MemoryEntry) { return { seq: entry.seq, kind: entry.kind, preview: entry.content.slice(0, 500) } }
   private records(id: string, query: string, after: number, limit: number): MemoryEntry[] {
     return this.store.db.prepare(`SELECT seq,value FROM cluster_memory_entry WHERE group_id=? AND seq>? AND json_extract(value,'$.kind')<>'history.query'

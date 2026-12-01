@@ -1,7 +1,7 @@
 /** OpenAI-compatible inference with AGENTS local tools. Credentials stay outside prompts and results. */
 import { randomUUID } from 'node:crypto'
 import { fetch } from 'undici'
-import type { AgentRole } from '../../cluster/model.ts'
+import { isLocalRuntime, type AgentRole } from '../../cluster/model.ts'
 import type { ProxySettings, ReasoningConfiguration, RuntimeConfiguration, RuntimeModels } from '../../cluster/configuration-model.ts'
 import { DEFAULT_PROXY, networkDispatcher } from '../../cluster/network.ts'
 import { type Reasoner, type ReasoningResult } from './codex-reasoner.ts'
@@ -24,7 +24,7 @@ async function request(runtime: RuntimeConfiguration, proxy: ProxySettings | und
   const url = new URL(`${runtime.path.replace(/\/+$/, '')}/${path}`)
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash)
     throw new ProviderError('模型 API 基础地址无效，请检查接入配置。')
-  if (runtime.api_key_env && !key) throw new ProviderError('模型 API 缺少密钥，请先保存 API Key。')
+  if (runtime.api_key_env && !key && !runtime.api_key_optional) throw new ProviderError('模型 API 缺少密钥，请先保存 API Key。')
   const dispatcher = networkDispatcher(proxy ?? DEFAULT_PROXY)
   try {
     const response = await fetch(url, { method: body === undefined ? 'GET' : 'POST', redirect: 'error', signal, dispatcher,
@@ -116,7 +116,8 @@ export class ProviderReasoner implements Reasoner {
           messages.push({ role: 'user', content: images.length ? [{ type: 'text', text }, ...images.map(file => ({ type: 'image_url', image_url: { url: imageUrl(file) } }))] : text })
         }
         if (JSON.stringify(messages).length > 2 * 1024 * 1024 + imageChars) throw new ProviderError('模型 API 工具上下文超过限制，未自动重试。')
-        const response = await request(runtime, configuration?.proxy, key, 'chat/completions', combined, {
+        const proxy = agent && isLocalRuntime(agent.runtime) ? { ...DEFAULT_PROXY, mode: 'direct' as const } : configuration?.proxy
+        const response = await request(runtime, proxy, key, 'chat/completions', combined, {
           model, messages, ...agent?.reasoning_effort ? { reasoning_effort: agent.reasoning_effort } : {},
           ...definitions && !correcting ? { tools: definitions.map(tool => ({ type: 'function', function: tool })), tool_choice: 'auto' } : {},
           ...session ? {} : { response_format: { type: 'json_object' } }, stream: false, max_tokens: 16384,
