@@ -52,7 +52,7 @@ export function ProjectWorkbench() {
       <div className="fc-nav-project-children">
       <Button variant="ghost" onClick={() => setCreating(true)} icon={<Icon name="plus" />}>新建项目</Button>
       {(error || action.error) && <Message error>{error?.message ?? action.error}</Message>}
-      {projects?.map(project => <details key={project.id} className="fc-nav-project" open>
+      {projects?.map(project => <details key={project.id} className="fc-nav-project">
         <summary aria-label={`${project.name}工作空间`} onClick={() => setSelection({ projectId: project.id, page: 'workspace' })}>
           <Icon name="folder" /><span>{project.name}</span><Icon name="chevron-right" size={14} />
         </summary>
@@ -76,7 +76,7 @@ export function ProjectWorkbench() {
           : page === 'workspace' ? <WorkspacePage projectId={projectId} conversationId={selection.conversationId} onSelect={id => { setSelection({ projectId, page: 'workspace', conversationId: id }); void conversations.reload() }} />
             : page === 'environment' ? <ProjectEnvironmentPage project={current!} changed={reload} />
             : page === 'runtimes' ? <AgentsPage projectId={projectId} asRuntime renderConversation={(id, select) => <WorkspacePage key={id ?? 'new'} projectId={projectId} conversationId={id} onSelect={select} />} /> : <ClusterPage projectId={projectId} inbox={page === 'inbox'} compose={() => go('workspace')} />}</div>
-      <footer className="fc-shell-footer">本地开发版 · 原生工具按执行范围授权 · 文件交付与 LAN 待验收</footer>
+      <footer className="fc-shell-footer">本地开发版 · 成果验收后确认交付 · 局域网功能开发中</footer>
     </main>
     {creating && <CreateProjectDialog close={() => setCreating(false)} changed={reload} created={project => { setCreating(false); go('workspace', project.id) }} />}
     <Modal open={!!deleting} title={`删除项目“${deleting?.name ?? ''}”`} closeLabel="关闭" onClose={() => { if (!action.busy) setDeleting(undefined) }}

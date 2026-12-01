@@ -8,7 +8,7 @@ import type { ReasoningConfiguration } from './configuration-model.ts'
 import { digest } from './engine.ts'
 import { ClusterError, type CommandIdentity, type TaskGroup } from './model.ts'
 import { appendMemory } from './memory-store.ts'
-import { MEMORY_BATCH_CHARS, MEMORY_CONTEXT_CHARS, MEMORY_INSTRUCTIONS, MEMORY_RECENT_ENTRIES, MASTER_MEMORY_SCOPE, MemoryOutputSchema,
+import { MEMORY_BATCH_CHARS, MEMORY_INSTRUCTIONS, MASTER_MEMORY_SCOPE, MemoryOutputSchema,
   type MemoryContext, type MemoryEntry, type MemoryJob, type MemorySummary, type MemoryView } from './memory-model.ts'
 
 const version = z.number().int().positive()
@@ -99,8 +99,6 @@ export class TaskMemory {
         throw new ClusterError(409, 'memory_stale', '旧执行尝试不能写入当前记忆。')
       const entries = this.record(group.id, { scope: ticketId, key: 'worker:' + assignmentId + ':' + key, kind, actor: 'runtime', trust: 'context', content,
         ticket_id: ticketId, assignment_id: assignmentId, role: binding.role, plan_hash: binding.planHash })
-      this.queueCompact(group.id, ticketId)
-      this.queueCompact(group.id)
       return entries
     })
   }
@@ -137,15 +135,19 @@ export class TaskMemory {
       return this.queueCompact(id, request.ticket_id ?? MASTER_MEMORY_SCOPE, true)
     })
   }
-  queueCompact(id: string, scope = MASTER_MEMORY_SCOPE, force = false): MemoryJob | undefined {
+  queueCompact(id: string, scope = MASTER_MEMORY_SCOPE, force = false, parentId?: string): MemoryJob | undefined {
+    // Automatic recording never starts a model call. Idle maintenance owns automatic extraction.
+    if (!force) return
     return this.store.atomic(() => {
       const group = this.group(id)
       if (['cancelled', 'cancelling'].includes(group.stage)) return
+      const active = this.store.memory.jobs.list(id).findLast(job => !job.archive && job.kind === 'compact' && job.scope === scope && ['queued', 'running'].includes(job.state))
+      if (active) return active
       this.seed(id)
       const base = this.store.memory.summaries.latest(id, scope)
       const pending = this.store.memory.entries.list(id, scope === MASTER_MEMORY_SCOPE ? undefined : scope, base?.through_seq ?? 0, 1000)
       if (!pending.length || !force && pending.length <= 32 && pending.reduce((sum, entry) => sum + entry.content.length, 0) <= MEMORY_BATCH_CHARS) return
-      const candidates = force ? pending : pending.slice(0, Math.max(1, pending.length - MEMORY_RECENT_ENTRIES))
+      const candidates = pending
       const selected: MemoryEntry[] = []
       let chars = 0
       for (const entry of candidates) {
@@ -156,6 +158,7 @@ export class TaskMemory {
       const previous = this.store.memory.jobs.list(id).findLast(job => job.kind === 'compact' && job.scope === scope && job.input_hash === input_hash)
       if (previous && (['queued', 'running', 'completed'].includes(previous.state) || !force && previous.state === 'failed')) return previous
       const job: MemoryJob = { id: randomUUID(), task_group_id: id, kind: 'compact', scope, state: 'queued', source_ids: selected.map(entry => entry.seq),
+        trigger: parentId ? 'idle' : 'manual', ...(parentId ? { parent_job_id: parentId } : {}),
         ...base ? { base_id: base.id } : {}, input_hash, created_at: new Date().toISOString() }
       this.store.memory.jobs.save(job)
       this.enqueue?.(job.id)
@@ -227,15 +230,10 @@ export class TaskMemory {
     for (const scope of ticketId ? ['', ticketId] : [MASTER_MEMORY_SCOPE]) {
       const summary = this.store.memory.summaries.latest(id, scope)
       if (summary) summaries.push(summary)
-      pending.push(...this.store.memory.entries.list(id, scope === MASTER_MEMORY_SCOPE ? undefined : scope, summary?.through_seq ?? 0, 10000))
+      pending.push(...this.store.memory.entries.list(id, scope === MASTER_MEMORY_SCOPE ? undefined : scope, summary?.through_seq ?? 0, Number.MAX_SAFE_INTEGER))
     }
-    const recent: MemoryEntry[] = []
-    let size = JSON.stringify(summaries).length + group.goal.length + 2000
-    for (const entry of pending.sort((a, b) => b.seq - a.seq)) {
-      const bytes = JSON.stringify(entry).length
-      if (size + bytes > MEMORY_CONTEXT_CHARS) break
-      recent.unshift(entry); size += bytes
-    }
+    // Native runtimes carry and compact their own transcript; never trim task history at a fixed character budget.
+    const recent = pending.sort((a, b) => a.seq - b.seq)
     const grant = group.grant_id && this.store.cluster.grants.get(group.grant_id)
     const activeScope = !ticketId || group.ticket_ids.includes(ticketId) && !this.store.tickets.get(ticketId)?.ended
     return { schema_version: 1, task_group_id: id, ...ticketId ? { ticket_id: ticketId } : {}, trust: 'context', goal: group.goal,
@@ -257,10 +255,14 @@ export class TaskMemory {
   async run(jobId: string, reasoner: Reasoner, configuration: ReasoningConfiguration, signal: AbortSignal): Promise<void> {
     let job = this.store.memory.jobs.get(jobId)
     if (!job || job.state !== 'queued' || signal.aborted) return
+    if (job.parent_job_id && this.store.memory.jobs.get(job.parent_job_id)?.state !== 'running') {
+      job.state = 'cancelled'; this.store.memory.jobs.save(job); return
+    }
     const group = this.group(job.task_group_id)
     if (ended(group) && !(group.stage === 'completed' && job.kind === 'compact')) { this.cancel(group.id); return }
     job.state = 'running'; this.store.memory.jobs.save(job)
     const entries = this.originals(group.id, job.source_ids), base = job.base_id ? this.store.memory.summaries.get(job.base_id) : undefined
+    const generation = { version: group.version, last: this.store.memory.entries.last(group.id), event: this.store.cluster.events.recent(group.id, 1)[0]?.seq }
     try {
       if (job.kind === 'handoff') {
         this.ticket(group, job.source_ticket_id!, true, true); this.ticket(group, job.target_ticket_id!, true)
@@ -270,10 +272,14 @@ export class TaskMemory {
       job.configuration_hash = digest(configuration); this.store.memory.jobs.save(job)
       const result = await reasoner.run('orchestrator', JSON.stringify({ purpose: job.kind === 'compact' ? 'memory_compaction' : 'memory_handoff',
         goal: group.goal, target_ticket_id: job.target_ticket_id, previous_summary: base ?? null, originals: entries }), z.toJSONSchema(MemoryOutputSchema), signal,
-      { ...configuration, agent: { ...configuration.agent, agent_md: MEMORY_INSTRUCTIONS, skills: [], prompts: [] } })
+      { ...configuration, prompt_purpose: 'memory', mode: undefined, context_protocol: undefined, agent: { ...configuration.agent, agent_md: MEMORY_INSTRUCTIONS, skills: [], prompts: [] } })
       if (signal.aborted) return
       const receipt = this.store.memory.jobs.get(jobId)
       if (!receipt || receipt.state !== 'running') return
+      if (job.parent_job_id && (this.group(group.id).version !== generation.version || this.store.memory.entries.last(group.id) !== generation.last
+        || this.store.cluster.events.recent(group.id, 1)[0]?.seq !== generation.event)) {
+        receipt.state = 'cancelled'; this.store.memory.jobs.save(receipt); return
+      }
       receipt.raw_output = result.output; this.store.memory.jobs.save(receipt)
       const output = MemoryOutputSchema.parse(result.output)
       const allowed = new Set([...job.source_ids, ...base?.items.flatMap(item => item.source_ids) ?? []])

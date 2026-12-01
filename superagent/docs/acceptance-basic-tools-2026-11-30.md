@@ -61,3 +61,9 @@
 新增用例先复现 7 项失败；修复及补充检查不支持用例后，配置 / HTTP / 状态界面的 3 文件 49 项通过，另 2 项卡片展开与保存交互通过。证据分别为 `.cache/runtime-status-before.json`、`.cache/runtime-status-tests.json`、`.cache/runtime-status-panel-tests.json`。类型检查和本机构建通过；未重跑全部业务工具模型验收。
 
 17:20（香港时间）更新 4178，新进程 94268；20 张业务表、密钥摘要和 schema 14 保持。17:21 独立无头 Edge 在 1197px 与 390px 页面实测 DSH 卡片均显示“已接入”和“连接未检查”，无横向溢出，截图已目视核对，没有提交写请求或控制用户桌面。实际提供的网页脚本与候选哈希一致，五条运行时 API 状态均为 integrated。证据为 `.cache/runtime-status-host.json`、`.cache/runtime-status-update-after.json`，截图位于 `.cache/runtime-status-visual-1796030482684/`。
+
+## 文档收尾
+
+根开发文档、Windows 记录、架构模块与测试说明、README 和本验收记录共 5 份文档同步。正文补齐 DSH / API 工具归属、角色范围、状态字段与显示映射、主动连接检查、当前完成情况及 AC78–AC80；旧版本静态状态与工具限制保留为历史，不覆盖当前合同。
+
+独立 6 项文档测试通过，证据 `.cache/basic-tools-docs-final.json`；193 个本地链接、20 个代码围栏、冲突标记、UTF-8 替换字符和 10 份既有功能 / 部署证据路径核对通过，见 `.cache/basic-tools-doc-sync-final.json`。本次只同步文档，没有重启服务、修改配置或调用模型；未把先前各组合数量累加为全仓通过。

@@ -3,10 +3,64 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { Store } from '../src/app/store.ts'
 import { clusterHost } from './fixtures/cluster.ts'
 import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
+import { GuidanceInbox, guidanceAccepted } from '../src/executor/adapters/guidance-inbox.ts'
 let host: ReturnType<typeof clusterHost>
 afterEach(() => host?.close())
 const headers = (key: string = crypto.randomUUID()) => ({ 'idempotency-key': key })
 const reply = (text = '已记住 0 是实测值。') => ({ thread_id: 'chat-thread', turn_id: 'chat-turn', output: { title: '数值讨论', reply: text } })
+it('guides an ordinary chat once, updates its confirmation and withdraws unsent text without creating tasks', async () => {
+  const inbox = new GuidanceInbox()
+  let finish!: () => void
+  const steer = vi.fn(async (text: string) => inbox.enqueue(text))
+  const run = vi.fn<Reasoner['run']>(async (_role, text, _schema, signal, _config, _session, observe) => {
+    if (JSON.parse(text).goal === '原聊天') {
+      observe?.({ thread_id: 'original-chat', turn_id: 'original-turn', delivery: 'next_step', steer })
+      await new Promise<void>(resolve => { finish = resolve; signal.addEventListener('abort', () => resolve(), { once: true }) })
+      observe?.(undefined)
+    }
+    return reply()
+  })
+  host = clusterHost({ supportsSteering: true, run })
+  const first = await host.request('POST', 'conversations', { text: '原聊天' }, headers()), id = first.body.conversation.id
+  await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+  const second = await host.request('POST', `conversations/${id}/messages`, { text: '补充要求' }, headers()), message = second.body.messages.at(-1)
+  const third = await host.request('POST', `conversations/${id}/messages`, { text: '删除的草稿' }, headers()), withdrawn = third.body.messages.at(-1)
+  const target = host.orchestrator.conversations.page(id, 'local-owner').guidance!.targets.find(target => target.available)!
+  const path = `conversations/${id}/messages/${message.id}/steer`, key = headers('guide-once')
+  const [a, b] = await Promise.all([host.request('POST', path, { target_id: target.id }, key), host.request('POST', path, { target_id: target.id }, key)])
+  expect(a).toEqual(b); expect(a.body).toMatchObject({ state: 'steered', steering: { state: 'queued' } })
+  expect(steer).toHaveBeenCalledOnce()
+  for (const input of inbox.take()) input.confirm(guidanceAccepted)
+  await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages[1]?.steering?.state).toBe('delivered'))
+  expect((await host.request('POST', path, { target_id: target.id }, key)).body.steering.state).toBe('delivered')
+  expect((await host.request('POST', path, { target_id: 'changed' }, key)).status).toBe(409)
+  expect((await host.request('POST', `conversations/${id}/messages/${withdrawn.id}/withdraw`, {}, headers())).body.state).toBe('withdrawn')
+  finish()
+  await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages[0]?.state).toBe('replied'))
+  await host.request('POST', `conversations/${id}/messages`, { text: '下一轮' }, headers()); await settled(id)
+  const context = JSON.parse(run.mock.calls[1]![1]).conversation
+  expect(context).toEqual([])
+  expect(run.mock.calls[1]![5]?.resumed_thread).toBe('chat-thread')
+  expect(JSON.stringify(host.orchestrator.conversations.page(id, 'local-owner').messages)).toContain('补充要求')
+  expect(run).toHaveBeenCalledTimes(2); expect(host.store.cluster.groups.list()).toEqual([])
+})
+it('rejects another chat recipient and cancels queued ordinary-chat messages without redirecting them', async () => {
+  const finishes: (() => void)[] = [], steer = vi.fn(async () => guidanceAccepted)
+  host = clusterHost({ supportsSteering: true, run: async (_role, _text, _schema, signal, _config, _session, observe) => {
+    observe?.({ thread_id: crypto.randomUUID(), turn_id: 'same-call', steer })
+    await new Promise<void>(resolve => { finishes.push(resolve); signal.addEventListener('abort', () => resolve(), { once: true }) }); return reply()
+  } })
+  const a = await host.request('POST', 'conversations', { text: '甲' }, headers()), aid = a.body.conversation.id
+  const b = await host.request('POST', 'conversations', { text: '乙' }, headers()), bid = b.body.conversation.id
+  await vi.waitFor(() => expect(finishes).toHaveLength(2))
+  const pending = await host.request('POST', `conversations/${aid}/messages`, { text: '只能留在甲' }, headers()), message = pending.body.messages.at(-1)
+  const target = host.orchestrator.conversations.page(bid, 'local-owner').guidance!.targets[0]!
+  expect((await host.request('POST', `conversations/${aid}/messages/${message.id}/steer`, { target_id: target.id }, headers())).body).toMatchObject({ state: 'queued', steering: { state: 'rejected' } })
+  expect(steer).not.toHaveBeenCalled()
+  await host.request('POST', `conversations/${aid}/stop`, {}, headers()); await host.request('POST', `conversations/${bid}/stop`, {}, headers())
+  for (const finish of finishes) finish()
+  expect(host.orchestrator.conversations.page(aid, 'local-owner').messages.map(message => message.state)).toEqual(['cancelled', 'cancelled'])
+})
 async function settled(id: string) {
   await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages.at(-1)?.state).toBe('replied'))
   return host.orchestrator.conversations.page(id, 'local-owner')
@@ -21,8 +75,8 @@ it('saves a chat, continues it with exact originals, reopens it and creates no t
   await host.request('POST', `conversations/${id}/messages`, { text: '请复述区别' }, headers())
   const page = await settled(id)
   expect(page.messages).toHaveLength(2)
-  expect(run.mock.calls[1]![1]).toContain('0 是实测值；null 表示未测试。')
-  expect(run.mock.calls[1]![1]).toContain('已记住 0 是实测值。')
+  expect(run.mock.calls[1]![5]?.resumed_thread).toBe('chat-thread')
+  expect(page.messages[0]).toMatchObject({ text: '0 是实测值；null 表示未测试。', reply: '已记住 0 是实测值。' })
   expect(run.mock.calls[1]![4]?.mode).toBe('agent')
   expect(host.store.cluster.groups.list()).toEqual([])
   expect(host.store.memory.jobs.list()).toEqual([])
@@ -57,6 +111,78 @@ it('sorts recent chats by their last exchange and isolates owners and projects',
   expect((await host.request('GET', 'conversations/foreign')).status).toBe(404)
   expect((await host.request('POST', 'conversations', { text: '越权', project_id: 'missing' }, headers())).status).toBe(403)
   expect((await host.request('GET', 'conversations')).body.items).toHaveLength(2)
+})
+it('runs project and unassigned chats independently while keeping each chat in order', async () => {
+  let finish!: (value: ReturnType<typeof reply>) => void
+  const run = vi.fn<Reasoner['run']>(async (_role, text) => JSON.parse(text).goal === '项目第一轮'
+    ? new Promise(resolve => { finish = resolve }) : reply('独立回复'))
+  host = clusterHost({ run })
+  const first = await host.request('POST', 'conversations', { text: '项目第一轮', project_id: 'fixture-project' }, headers())
+  const id = first.body.conversation.id
+  await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+  // A long same-chat backlog must not hide another chat behind a fixed query window.
+  for (let i = 0; i < 20; i++) await host.request('POST', `conversations/${id}/messages`, { text: `项目后续${i}` }, headers())
+  const other = await host.request('POST', 'conversations', { text: '项目外独立问题' }, headers())
+  try {
+    await settled(other.body.conversation.id)
+    expect(run.mock.calls.map(call => JSON.parse(call[1]).goal)).toEqual(['项目第一轮', '项目外独立问题'])
+    expect(host.orchestrator.conversations.page(id, 'local-owner').messages.at(-1)?.state).toBe('queued')
+  } finally { finish(reply('第一轮结果')) }
+  await settled(id)
+  const followup = JSON.parse(run.mock.calls.find(call => JSON.parse(call[1]).goal === '项目后续0')![1])
+  expect(followup.conversation).toEqual([])
+  expect(run.mock.calls.find(call => JSON.parse(call[1]).goal === '项目后续0')![5]?.resumed_thread).toBe('chat-thread')
+  expect(followup.conversation.some((entry: { text: string }) => entry.text === '项目外独立问题')).toBe(false)
+})
+it('stops only the selected chat and closes all remaining concurrent calls on shutdown', async () => {
+  const calls: { goal: string; signal: AbortSignal; finish(value: ReturnType<typeof reply>): void }[] = []
+  host = clusterHost({ run: (_role, text, _schema, signal) => new Promise(resolve => calls.push({ goal: JSON.parse(text).goal, signal, finish: resolve })) })
+  const a = await host.request('POST', 'conversations', { text: '甲' }, headers())
+  const b = await host.request('POST', 'conversations', { text: '乙' }, headers())
+  try {
+    await vi.waitFor(() => expect(calls).toHaveLength(2))
+    await host.request('POST', `conversations/${a.body.conversation.id}/stop`, {}, headers())
+    expect(calls[0]!.signal.aborted).toBe(true)
+    expect(calls[1]!.signal.aborted).toBe(false)
+    host.orchestrator.close()
+    expect(calls[1]!.signal.aborted).toBe(true)
+  } finally { for (const call of calls) call.finish(reply()) }
+})
+it('limits simultaneous master calls and starts another chat as soon as a slot is free', async () => {
+  const calls: { signal: AbortSignal; finish(value: ReturnType<typeof reply>): void }[] = []
+  host = clusterHost({ run: (_role, _text, _schema, signal) => new Promise(resolve => calls.push({ signal, finish: resolve })) })
+  const ids: string[] = []
+  for (let i = 0; i < 8; i++) ids.push((await host.request('POST', 'conversations', { text: `并发${i}` }, headers())).body.conversation.id)
+  try {
+    await vi.waitFor(() => expect(calls).toHaveLength(7))
+    expect(host.orchestrator.conversations.page(ids[7]!, 'local-owner').messages[0]?.state).toBe('queued')
+    calls[1]!.finish(reply())
+    await vi.waitFor(() => expect(calls).toHaveLength(8))
+    expect(calls[0]!.signal.aborted).toBe(false)
+  } finally { for (const call of calls) call.finish(reply()) }
+  for (const id of ids) await settled(id)
+})
+it('answers another chat while background memory for a project task is still running', async () => {
+  let finish!: () => void
+  host = clusterHost({ run: async (_role, text) => {
+    const input = JSON.parse(text)
+    if (input.purpose === 'memory_compaction') {
+      await new Promise<void>(resolve => { finish = resolve })
+      return { ...reply(), output: { items: input.originals.map((entry: { seq: number; content: string }) => ({ category: 'reference', text: entry.content, source_ids: [entry.seq] })) } }
+    }
+    if (input.purpose === 'project_memory_consolidation') return { ...reply(), output: { items: [] } }
+    return reply()
+  } })
+  const task = await host.request('POST', 'task-groups', { goal: '项目记忆来源', project_id: 'fixture-project', mode: 'agent' }, headers())
+  await vi.waitFor(() => expect(host.store.cluster.groups.get(task.body.task.id)?.stage).toBe('replied'))
+  host.orchestrator.projectMemory.queue(task.body.task.id, true)
+  await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+  try {
+    const other = await host.request('POST', 'conversations', { text: '独立聊天' }, headers())
+    await settled(other.body.conversation.id)
+    expect(host.store.memory.jobs.list().some(job => job.state === 'running')).toBe(true)
+  } finally { finish() }
+  await vi.waitFor(() => expect(host.store.memory.jobs.list().some(job => job.state === 'running')).toBe(false))
 })
 it('creates a plan only on explicit promotion, brings context and attachments, and keeps one recent entry', async () => {
   host = clusterHost()

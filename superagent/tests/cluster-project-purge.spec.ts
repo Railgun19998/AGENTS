@@ -45,7 +45,8 @@ it('purges all owned task generations, memory, summaries, jobs, native records a
     thread_id: 'synthetic-thread', turn_id: 'synthetic-turn', job_id: 'purge-job', configuration_hash: 'config' })
   host.store.db.prepare('INSERT INTO outbox (id,value) VALUES (?,?)').run('purge-reply', JSON.stringify({ id: 'purge-reply', ticketId: secondTicket, text: secret, kind: 'notice', status: 'pending' }))
   for (const [kind, key, value] of [['memory', 'purge-job', { jobId: 'purge-job' }], ['launch', 'purge-launch', { ticketId: secondTicket }], ['reply', 'purge-reply', {}],
-    ['master_message', 'purge-master-message', { taskId: d.task.id, messageId: 'pending-message' }]] as const)
+    ['master_message', 'purge-master-message', { taskId: d.task.id, messageId: 'pending-message' }],
+    ['communication', 'purge-delivery-notice', { taskId: d.task.id, planId: revised.plan!.id, manifestHash: 'purge-manifest' }]] as const)
     host.store.db.prepare('INSERT INTO effect (kind,key,value,seq,due,since) VALUES (?,?,?,?,?,?)').run(kind, key, JSON.stringify(value), 1000, Date.now() + 600000, at)
   const config = new ClusterSettings(host.store).read(); host.store.set('cluster-configuration', config)
   const otherBefore = host.engine.taskGroup(otherTask.task.id, 'local-owner'), otherMemory = host.store.memory.entries.list(otherTask.task.id)

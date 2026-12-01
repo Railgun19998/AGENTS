@@ -81,7 +81,7 @@ export function ProviderUsageControl({ compact = false }: { compact?: boolean } 
   }
   return <div className={'fc-usage' + (compact ? ' is-compact' : '')}>
     <button ref={anchor} type="button" className="fc-usage-trigger" aria-label="查看模型用量、额度与余额" aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? id : undefined}
-      title={providers.length ? `${providers.length} 个提供商 · 点击查看消耗、额度与余额` : '查看消耗、额度与余额'} onClick={() => { if (!open && !snapshot) void refresh(); setOpen(!open) }}>
+      title={providers.length ? `${providers.length} 个提供商 · 点击查看消耗、额度与余额` : '查看消耗、额度与余额'} onClick={() => { if (!open) void refresh(); setOpen(!open) }}>
       <UsageRing providers={providers} /><span className={compact ? 'fc-sr-only' : undefined}>用量与额度{tokens ? <>
         <small>今日 {tokens.today.total_tokens.toLocaleString('zh-CN')} Token</small>
         <small>累计 {tokens.cumulative.total_tokens.toLocaleString('zh-CN')} Token</small>
@@ -89,7 +89,7 @@ export function ProviderUsageControl({ compact = false }: { compact?: boolean } 
     </button>
     {open && createPortal(<div ref={panel} id={id} className="fc-usage-popover" role="dialog" aria-label="模型用量、额度与余额" tabIndex={-1} style={position}>
       <header><div><strong>用量与额度</strong><p>整体 Token 消耗与提供商账号额度</p></div><button type="button" aria-label="关闭额度面板" onClick={() => { setOpen(false); anchor.current?.focus() }}>×</button></header>
-      <p className="fc-usage-notice">重新打开时显示上次额度；点击刷新更新，查询至少间隔 5 分钟。</p>
+      <p className="fc-usage-notice">打开时自动刷新额度，查询至少间隔 5 分钟；间隔内显示上次结果。</p>
       {error && <p className="fc-usage-notice" role="status">{data ? '查询失败，当前显示上次查询结果。' : '额度查询失败，请重试。'}<button type="button" disabled={refreshing} onClick={() => void refresh()}>重试</button></p>}
       {!data && !error && <p className="fc-usage-empty" role="status">正在读取账号额度…</p>}
       {data && providers.length === 0 && <p className="fc-usage-empty">尚未接入模型提供商，可在 Agents 中配置。</p>}

@@ -28,13 +28,25 @@ export function readArtifact(store: Store, id: string, scopeId: string, owner: s
     throw new ClusterError(404, 'artifact_missing', '成果不存在或不属于当前对话。')
   return resource
 }
+export function listArtifacts(store: Store, scopeId: string, owner: string): Omit<VisualArtifact, 'data' | 'owner'>[] {
+  const task = store.cluster.groups.get(scopeId), chat = store.get<{ owner: string }>('master-chat:' + scopeId)
+  if ((task?.owner ?? chat?.owner) !== owner) throw new ClusterError(404, 'artifact_missing', '成果不存在或不属于当前对话。')
+  return store.keys(artifacts).flatMap(key => {
+    const resource = store.get(key)
+    if (!resource || resource.scope_id !== scopeId || resource.owner !== owner) return []
+    const { data, owner: _owner, ...file } = resource
+    return [file]
+  })
+}
 export function purgeVisuals(store: Store, scopeId: string): void {
   for (const key of store.keys(artifacts)) if (store.get(key)?.scope_id === scopeId) store.delete(key)
 }
-function localFile(scope: VisualScope, source: string): { data: Buffer; name: string; mediaType: string } {
+export function localFile(scope: VisualScope, source: string): { data: Buffer; name: string; mediaType: string; path: string } {
   if (!scope.directory) throw new Error('当前对话没有获准读取本地成果文件。')
-  const root = realpathSync(scope.directory), target = realpathSync(resolve(root, source))
-  if (!inside(root, target) || !inside(root, resolve(root, source))) throw new Error('成果路径超出本次执行目录。')
+  const root = realpathSync(scope.directory), candidate = resolve(root, source)
+  if (!inside(root, candidate)) throw new Error('成果路径超出本次执行目录。')
+  const target = realpathSync(candidate)
+  if (!inside(root, target)) throw new Error('成果路径超出本次执行目录。')
   if (relative(root, target).split(/[\\/]/).some(part => /^(?:\.env(?:\..*)?|\.git|\.ssh|\.aws|\.codex|\.agents|\.npmrc|\.pypirc)$/i.test(part)))
     throw new Error('不能将凭据或内部配置登记为成果。')
   const fd = openSync(target, 'r')
@@ -43,7 +55,7 @@ function localFile(scope: VisualScope, source: string): { data: Buffer; name: st
     if (!stat.isFile() || stat.size > MAX_BYTES) throw new Error('成果不是普通文件或超过 8 MiB。')
     // Recheck aliases after opening; snapshots never follow future file replacements.
     if (realpathSync(target) !== target) throw new Error('成果路径在读取时发生变化。')
-    return { data: readFileSync(fd), name: basename(target), mediaType: types[extname(target).toLowerCase()] ?? 'application/octet-stream' }
+    return { data: readFileSync(fd), name: basename(target), mediaType: types[extname(target).toLowerCase()] ?? 'application/octet-stream', path: relative(root, target) }
   } finally { closeSync(fd) }
 }
 function imageType(data: Buffer): string | undefined {

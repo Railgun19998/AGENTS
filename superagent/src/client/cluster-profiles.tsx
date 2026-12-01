@@ -53,6 +53,7 @@ function RuntimeEditor({ profile, changed }: { profile: RuntimeProfile; changed:
     {!path && profile.entry?.path && <p className="fc-field-note">留空时使用：<code>{profile.entry.path}</code>（{ENTRY_NAMES[profile.entry.source]}）</p>}
     {['codex_app_server', 'claude_cli', 'antigravity_cli'].includes(profile.id) && <RuntimeAccountInfo id={profile.id} version={saved.version} dirty={path !== saved.path} />}
     <label>默认模型<Input value={model} disabled={action.busy} maxLength={200} onChange={event => { setModel(event.target.value); setNotice('') }} placeholder="留空使用运行时默认模型" /></label>
+    {api && <p className="fc-field-note" role="note">API 模型暂未实现上下文压缩。长对话或大量工具输出可能达到所选模型的上下文上限；届时请新建会话并交接必要资料。后台任务记忆和项目记忆仍可整理，不能代替当前会话的上下文压缩。</p>}
     {api && <label>API Key<Input type="password" autoComplete="new-password" spellCheck={false} maxLength={4096} value={apiKey} disabled={action.busy} onChange={event => { setApiKey(event.target.value); setNotice('') }} placeholder={saved.api_key_saved ? '已保存，留空保留原密钥' : '粘贴 DeepSeek API Key'} /><small>{saved.api_key_saved ? '已保存密钥。' : '尚未保存密钥。'}密钥保存在本项目的 .env.local 文件中，保存后立即生效；留空保留原密钥。</small></label>}
     <p className="fc-field-note">{['codex_app_server', 'antigravity_cli', 'provider_api', 'dsh'].includes(profile.id) ? '检查连接将使用已保存的模型发起一次真实文本调用，可能产生少量用量。保存后对新会话生效。' : '检查 --version 响应；业务会话和工具接入仍待实现。'}</p>
     {profile.id === 'dsh' && <p className="fc-field-note">留空使用本项目内的官方 DSH 宿主；当前不驱动其他外部 dsh 可执行文件。模型由此处默认值或 Agent 指定值决定。密钥按 api_key_env 或项目 DEEPSEEK_API_KEY 读取。</p>}
@@ -202,7 +203,7 @@ function AgentEditor({ profile, changed, close }: { profile?: AgentProfile; chan
         reasoningEffort={fields.reasoning_effort} onReasoningEffortChange={value => update('reasoning_effort', value)} /></div>
     {!['codex_app_server', 'antigravity_cli', 'provider_api', 'dsh'].includes(fields.runtime) && <Message>所选运行时的文本会话适配尚未接入。配置可以保存，自检会如实显示不可达。</Message>}
     {fields.runtime === 'dsh' && <Message>可担任总控、预设或自定义角色，使用 Harness 自带的文件、搜索、命令、网页读取和提问工具。工具按本次会话权限启用；网页搜索还需配置搜索服务。</Message>}
-    {fields.runtime === 'provider_api' && <Message>可担任总控、预设或自定义角色，使用 AGENTS 本地的文件、搜索、命令、网页读取和提问工具。所选模型需支持工具调用；工具按本次会话权限启用。</Message>}
+    {fields.runtime === 'provider_api' && <Message>可担任总控、预设或自定义角色，使用 AGENTS 本地的文件、搜索、命令、网页读取和提问工具。所选模型需支持工具调用；工具按本次会话权限启用。API 模型暂未实现上下文压缩，长会话达到上限时需要新建会话并交接必要资料。</Message>}
     <label className="fc-checkbox"><input type="checkbox" checked={fields.enabled} disabled={master} onChange={event => update('enabled', event.target.checked)} />启用此 Agent</label>
     {master && <fieldset className="fc-text-entries"><legend>群聊展示文案</legend>
       <p className="fc-field-note">总控派发任务时在群聊显示这句话，点击消息可查看完整任务指令。</p>

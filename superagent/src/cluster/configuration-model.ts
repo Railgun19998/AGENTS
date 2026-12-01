@@ -50,7 +50,13 @@ export interface ProxySettings { mode: 'environment' | 'direct' | 'manual'; url:
 export interface HarnessSettings { version: number; proxy: ProxySettings; lan_port: number; permission_mode?: import('./workflow-permissions.ts').PermissionMode }
 export interface SaveHarness extends ProfileVersion { proxy: ProxySettings; lan_port: number; permission_mode?: import('./workflow-permissions.ts').PermissionMode }
 export interface ClusterConfiguration { runtimes: Partial<Record<RuntimeId, RuntimeConfiguration>>; agents: AgentProfile[]; harness?: HarnessSettings; skill_library?: SkillLibrary }
+export type MasterPromptPurpose = 'chat' | 'plan' | 'task_message' | 'diagnostic' | 'preflight_failure' | 'result' | 'self_check'
+  | 'memory' | 'project_memory' | 'permission_review' | 'format_correction'
 export interface ReasoningConfiguration { runtime: RuntimeConfiguration; agent: AgentProfile; proxy?: ProxySettings; mode?: 'agent' | 'plan'; context_protocol?: string
+  /** Host-selected scene, independent of a task's persistent workflow mode. Never changes execution permissions. */
+  prompt_purpose?: MasterPromptPurpose
+  /** Invocation-local native text history; never enables execution tools or enters approved snapshots. */
+  text_session?: { id?: string; key: string; started: (id: string) => void }
   attachments?: import('./attachment-model.ts').ModelAttachment[]
   /** Invocation-local callback; never persisted in approved configuration snapshots. */
   on_token_usage?: (update: import('./token-usage.ts').TokenUsageUpdate) => void }

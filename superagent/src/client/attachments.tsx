@@ -2,8 +2,14 @@
 import { useEffect, useId, useRef, useState, type ClipboardEvent, type DragEvent } from 'react'
 import { usePanel } from './provider.tsx'
 import { usePoll } from './api.ts'
-import { Button, Icon } from './controls.tsx'
+import { Button, Icon, Modal } from './controls.tsx'
+import { ChatToolRecords } from './chat-tools.tsx'
+import type { ChatToolEvent } from '../cluster/chat-tools.ts'
 import { ATTACHMENT_ACCEPT, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, type AttachmentRef, type ModelAttachment } from '../cluster/attachment-model.ts'
+import type { TaskGroupDetail } from '../cluster/model.ts'
+import type { VisualArtifact } from '../cluster/visual-model.ts'
+import { artifactUrl } from './visuals.tsx'
+import { currentDeliveryArtifacts, DeliveryResults } from './task-delivery.tsx'
 interface Draft { key: string; file: File; ref?: AttachmentRef; preview?: string; error?: string; uploading: boolean }
 const dataUrl = (file: File) => new Promise<string>((resolve, reject) => {
   const reader = new FileReader(); reader.onerror = () => reject(new Error('无法读取文件，请重新选择。'))
@@ -84,26 +90,43 @@ function SavedAttachment({ file }: { file: AttachmentRef }) {
       : <pre>{value.text}</pre>}</div>}
   </li>
 }
-export function TaskAttachmentList({ id, conversation = false, toolbar = false }: { id: string; conversation?: boolean; toolbar?: boolean }) {
+export function TaskAttachmentList({ id, conversation = false, toolbar = false, toolEvents = [], detail }: { id: string; conversation?: boolean; toolbar?: boolean; toolEvents?: ChatToolEvent[]; detail?: TaskGroupDetail }) {
   const { call } = usePanel(), { data, error } = usePoll(() => conversation ? call('GET conversations/:id/attachments', { id }) : call('GET task-groups/:id/attachments', { id }), [id, conversation])
+  const outputs = usePoll(() => call('GET artifacts', { query: { scope_id: id } }), [id])
+  const [preview, setPreview] = useState<Omit<VisualArtifact, 'data' | 'owner'>>()
+  const results = currentDeliveryArtifacts(detail?.delivery)
+  const historyCount = detail?.delivery?.artifacts.filter(item => !results.some(current => current.id === item.id)).length ?? 0
+  const files = outputs.data?.filter(file => !detail?.delivery?.artifacts.some(result => result.sha256 === file.sha256 && result.name === file.name)) ?? []
   const [open, setOpen] = useState(false), root = useRef<HTMLDivElement>(null), trigger = useRef<HTMLButtonElement>(null), panelId = useId()
-  useEffect(() => setOpen(false), [id, conversation])
+  useEffect(() => { setOpen(false); setPreview(undefined) }, [id, conversation])
   useEffect(() => {
     if (!open) return
-    const outside = (event: PointerEvent) => { if (!root.current?.contains(event.target as Node)) setOpen(false) }
-    const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setOpen(false); trigger.current?.focus() } }
+    const outside = (event: PointerEvent) => { if (!root.current?.contains(event.target as Node) && !(event.target as Element).closest('[role="dialog"]')) setOpen(false) }
+    const escape = (event: KeyboardEvent) => { if (event.key === 'Escape' && !document.querySelector('.dt-modal-root')) { event.preventDefault(); event.stopPropagation(); setOpen(false); trigger.current?.focus() } }
     document.addEventListener('pointerdown', outside); document.addEventListener('keydown', escape)
     return () => { document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', escape) }
   }, [open])
-  if (!data?.length && !error) return null
-  const title = conversation ? '对话附件' : '任务附件'
-  if (!toolbar) return <details className="fc-task-attachments"><summary>{title}（{data?.length ?? 0}）</summary>{error && <p role="alert">{error.message}</p>}
-    <ul className="fc-attachments">{data?.map(file => <SavedAttachment key={file.id} file={file} />)}</ul></details>
+  if (!data?.length && !results.length && !historyCount && !files.length && !toolEvents.length && !error && !outputs.error && !detail?.delivery?.legacy_import_issues?.length) return null
+  const title = (conversation ? '对话文件' : '任务文件') + (toolEvents.length ? '与工具记录' : '')
+  const count = (data?.length ?? 0) + results.length + historyCount + files.length + toolEvents.length
+  const content = <>{(error || outputs.error) && <p role="alert">{error?.message ?? outputs.error?.message}</p>}
+    {!!data?.length && <section className="fc-file-group"><h4>输入文件（{data.length}）</h4><ul className="fc-attachments">{data.map(file => <SavedAttachment key={file.id} file={file} />)}</ul></section>}
+    {(!!results.length || !!historyCount || !!files.length || !!detail?.delivery?.legacy_import_issues?.length) && <section className="fc-file-group"><h4>输出文件（{results.length + historyCount + files.length}）</h4>
+      {!!files.length && <ul className="fc-attachments">{files.map(file => <li key={file.id}><span><strong>{file.name}</strong><small>{(file.bytes / 1024).toFixed(1)} KiB</small></span>
+        {/^(?:text\/|image\/|application\/(?:pdf|json)$)/.test(file.media_type) && <Button onClick={() => setPreview(file)}>预览</Button>}
+        <a href={artifactUrl(file.id, id, 'download')} download={file.name}>下载原文件</a></li>)}</ul>}
+      {detail && <DeliveryResults detail={detail} compact />}
+    </section>}
+    <ChatToolRecords events={toolEvents} /></>
+  const filePreview = <Modal open={!!preview} onClose={() => setPreview(undefined)} title={preview?.name ?? '文件预览'} closeLabel="关闭" className="fc-dialog">
+    {preview && <iframe title={preview.name} src={artifactUrl(preview.id, id)} sandbox="allow-scripts" style={{ width: '100%', height: '65vh', border: 0 }} />}
+  </Modal>
+  if (!toolbar) return <details className="fc-task-attachments"><summary>{title}（{count}）</summary>{content}{filePreview}</details>
   return <div className="fc-task-files" ref={root}>
-    <button ref={trigger} type="button" className="dt-btn dt-btn-ghost fc-attachment-trigger" aria-label={`${title}（${data?.length ?? 0}）`} title={`${title}（${data?.length ?? 0}）`} aria-haspopup="dialog" aria-expanded={open} aria-controls={panelId} onClick={() => setOpen(!open)}><Icon name="file" /><span>{error ? '!' : data?.length}</span></button>
-    {open && <div id={panelId} className="fc-attachment-menu" role="dialog" aria-label={title}><header><strong>{title}（{data?.length ?? 0}）</strong><Button aria-label="关闭附件列表" icon={<Icon name="close" />} onClick={() => { setOpen(false); trigger.current?.focus() }} /></header>
-      {error && <p role="alert">{error.message}</p>}
-      <ul className="fc-attachments">{data?.map(file => <SavedAttachment key={file.id} file={file} />)}</ul>
+    <button ref={trigger} type="button" className="dt-btn dt-btn-ghost fc-attachment-trigger" aria-label={`${title}（${count}）`} title={`${title}（${count}）`} aria-haspopup="dialog" aria-expanded={open} aria-controls={panelId} onClick={() => setOpen(!open)}><Icon name="file" /><span>{error || outputs.error ? '!' : count}</span></button>
+    {open && <div id={panelId} className="fc-attachment-menu" role="dialog" aria-label={title}><header><strong>{title}（{count}）</strong><Button aria-label="关闭附件列表" icon={<Icon name="close" />} onClick={() => { setOpen(false); trigger.current?.focus() }} /></header>
+      {content}
     </div>}
+    {filePreview}
   </div>
 }

@@ -6,15 +6,19 @@ import type { Reasoner, LiveTurn } from '../executor/adapters/codex-reasoner.ts'
 import { ClusterError, type CommandIdentity, type RuntimeId } from './model.ts'
 import { digest } from './engine.ts'
 import { AttachmentIds } from './attachments.ts'
+import type { Conversation, ConversationMessage } from './conversations.ts'
+import { appendMemory } from './memory-store.ts'
+import { MASTER_MEMORY_SCOPE } from './memory-model.ts'
 
 export interface SteeringTarget {
   id: string; agent_id: string; label: string; runtime: RuntimeId; ticket_id?: string; assignment_id?: string
   thread_id?: string; turn_id?: string; available: boolean; reason: string
+  delivery?: LiveTurn['delivery']
 }
 export interface SteeringInput { target_id: string; text: string; attachment_ids?: string[] }
 export interface SteeringReceipt {
   id: string; task_id: string; actor: string; key: string; hash: string; text: string; target: SteeringTarget
-  state: 'pending' | 'delivered' | 'rejected' | 'unknown'; code: string; message: string
+  state: 'pending' | 'queued' | 'delivered' | 'rejected' | 'unknown'; code: string; message: string
   attachment_ids?: string[]
 }
 const INPUT = z.object({ target_id: z.string().min(1).max(200), text: z.string().min(1).max(16000).refine(text => !!text.trim()), attachment_ids: AttachmentIds.optional() }).strict()
@@ -28,9 +32,11 @@ export class TaskSteering {
   private readonly host = randomUUID()
   private readonly active = new Map<string, { taskId: string; target: SteeringTarget; validate(): void; turn?: LiveTurn }>()
   private readonly sending = new Map<string, Promise<SteeringReceipt>>()
+  private readonly confirming = new Map<string, Promise<SteeringReceipt>>()
+  confirmed(receipt: SteeringReceipt): Promise<SteeringReceipt> { return this.confirming.get(receipt.id) ?? Promise.resolve(this.recover(receipt)) }
   constructor(private readonly store: Store) {}
   private owned(id: string, actor: string) {
-    const task = this.store.cluster.groups.get(id)
+    const task = this.store.cluster.groups.get(id) ?? this.store.get<Conversation>('master-chat:' + id)
     if (!task) throw new ClusterError(404, 'task_missing', '任务不存在。')
     if (task.owner !== actor) throw new ClusterError(403, 'not_owner', '只有任务所有者可以发送引导。')
     return task
@@ -41,13 +47,16 @@ export class TaskSteering {
       reason: adapter.supportsSteering ? '活动轮次正在启动。' : '此运行时尚未验证运行中引导能力。' }
     const entry = { taskId, target, validate, turn: undefined as LiveTurn | undefined }
     this.active.set(target.id, entry)
-    const remember = () => this.store.cluster.events.add({ task_group_id: taskId, at: new Date().toISOString(),
-      version: this.store.cluster.groups.get(taskId)!.version, type: 'turn.steering_target', data: { target: { ...target } } })
+    const remember = () => {
+      const task = this.store.cluster.groups.get(taskId)
+      if (task) this.store.cluster.events.add({ task_group_id: taskId, at: new Date().toISOString(),
+        version: task.version, type: 'turn.steering_target', data: { target: { ...target } } })
+    }
     remember()
     try {
       return await adapter.run(args[0], args[1], args[2], args[3], args[4], args[5], turn => {
         entry.turn = turn
-        Object.assign(target, { available: !!turn, reason: turn ? '' : '该轮次已结束。', thread_id: turn?.thread_id, turn_id: turn?.turn_id })
+        Object.assign(target, { available: !!turn, reason: turn ? '' : '该轮次已结束。', thread_id: turn?.thread_id, turn_id: turn?.turn_id, delivery: turn?.delivery ?? 'native' })
         if (turn) remember()
       })
     } finally { this.active.delete(target.id) }
@@ -63,15 +72,48 @@ export class TaskSteering {
       const receipt = event.data as unknown as SteeringReceipt
       receipts.set(receipt.id, receipt)
     }
+    for (const key of this.store.keys('master-chat-guidance:' + taskId + ':')) {
+      const receipt = this.store.get<SteeringReceipt>(key)!
+      receipts.set(receipt.id, receipt)
+    }
     return { targets, receipts: [...receipts.values()].map(receipt => this.recover(receipt)) }
   }
   private record(receipt: SteeringReceipt): SteeringReceipt {
-    this.store.cluster.events.add({ task_group_id: receipt.task_id, at: new Date().toISOString(),
-      version: this.store.cluster.groups.get(receipt.task_id)!.version, type: `steering.${receipt.state}`, data: { ...receipt } })
-    return receipt
+    return this.store.atomic(() => {
+      const task = this.store.cluster.groups.get(receipt.task_id)
+      if (task) this.store.cluster.events.add({ task_group_id: receipt.task_id, at: new Date().toISOString(),
+        version: task.version, type: `steering.${receipt.state}`, data: { ...receipt } })
+      else if (this.store.get('master-chat:' + receipt.task_id)) this.store.set('master-chat-guidance:' + receipt.task_id + ':' + receipt.id, receipt)
+      else return receipt
+      if (receipt.key.startsWith('queue-steer:')) {
+        const messageId = receipt.key.slice('queue-steer:'.length).split(':')[0]!
+        const key = 'master-chat-message:' + receipt.task_id + ':' + messageId
+        const chatMessage = this.store.get<ConversationMessage>(key)
+        if (chatMessage?.state === 'steered' && chatMessage.steering?.id === receipt.id) this.store.set(key, { ...chatMessage, steering: receipt })
+        const row = this.store.db.prepare(`SELECT value FROM cluster_event WHERE group_id=? AND json_extract(value,'$.type') LIKE 'conversation.%'
+          AND json_extract(value,'$.data.id')=? ORDER BY seq DESC LIMIT 1`).get(receipt.task_id, messageId)
+        const message = row ? JSON.parse(String(row.value)).data : undefined
+        if (message?.state === 'steered' && message.steering?.id === receipt.id) {
+          this.store.cluster.events.add({ task_group_id: receipt.task_id, at: new Date().toISOString(), version: task!.version,
+            type: 'conversation.steered', data: { ...message, steering: receipt } })
+          if (receipt.state === 'delivered') appendMemory(this.store.memory, { task_group_id: receipt.task_id, scope: MASTER_MEMORY_SCOPE,
+            key: 'conversation-user:' + messageId, kind: 'conversation.user', actor: receipt.actor, trust: 'user', content: receipt.text,
+            at: new Date().toISOString(), source_ids: [] })
+        }
+      }
+      if (task && receipt.key.startsWith('conversation-forward:')) {
+        const messageId = receipt.key.slice('conversation-forward:'.length)
+        const row = this.store.db.prepare(`SELECT value FROM cluster_event WHERE group_id=? AND json_extract(value,'$.type') LIKE 'conversation.%'
+          AND json_extract(value,'$.data.id')=? ORDER BY seq DESC LIMIT 1`).get(receipt.task_id, messageId)
+        const message = row ? JSON.parse(String(row.value)).data : undefined
+        if (message?.forwarded?.id === receipt.id) this.store.cluster.events.add({ task_group_id: task.id, at: new Date().toISOString(),
+          version: task.version, type: 'conversation.' + message.state, data: { ...message, forwarded: receipt } })
+      }
+      return receipt
+    })
   }
   private recover(receipt: SteeringReceipt): SteeringReceipt {
-    if (receipt.state !== 'pending' || this.sending.has(receipt.id)) return receipt
+    if (!['pending', 'queued'].includes(receipt.state) || this.sending.has(receipt.id) || this.confirming.has(receipt.id)) return receipt
     return this.record({ ...receipt, state: 'unknown', code: 'host_restarted', message: '宿主重启或发送过程已中断，接收结果未知；没有自动重发。' })
   }
   async send(taskId: string, input: unknown, identity: CommandIdentity): Promise<SteeringReceipt> {
@@ -81,8 +123,10 @@ export class TaskSteering {
     const row = this.store.db.prepare(`SELECT value FROM cluster_event WHERE group_id=? AND json_extract(value,'$.data.key')=?
       AND json_extract(value,'$.data.actor')=? AND json_extract(value,'$.type') LIKE 'steering.%' ORDER BY seq DESC LIMIT 1`)
       .get(taskId, identity.idempotency_key, identity.actor)
-    if (row) {
-      const receipt = JSON.parse(String(row.value)).data as SteeringReceipt
+    const saved = row ? JSON.parse(String(row.value)).data as SteeringReceipt
+      : this.store.keys('master-chat-guidance:' + taskId + ':').map(key => this.store.get<SteeringReceipt>(key)!).find(receipt => receipt.key === identity.idempotency_key && receipt.actor === identity.actor)
+    if (saved) {
+      const receipt = saved
       if (receipt.hash !== hash) throw new ClusterError(409, 'idempotency_conflict', '此幂等键已用于另一条引导。')
       return this.sending.get(receipt.id) ?? this.recover(receipt)
     }
@@ -94,7 +138,7 @@ export class TaskSteering {
       text: body.text, target: entry?.taskId === taskId ? { ...entry.target } : previousTarget ?? { id: body.target_id, agent_id: '', label: '原接收方',
         runtime: 'codex_app_server', available: false, reason: '原轮次不可用' }, state: 'pending', code: 'sending', message: '正在发送引导。' }
     let refusal: { code: string; message: string } | undefined
-    if (['cancelled', 'cancelling'].includes(task.stage)) refusal = { code: 'task_cancelled', message: '任务已取消或正在取消，未发送。' }
+    if ('stage' in task && ['cancelled', 'cancelling'].includes(task.stage)) refusal = { code: 'task_cancelled', message: '任务已取消或正在取消，未发送。' }
     else if (!entry || entry.taskId !== taskId) refusal = body.target_id.startsWith(this.host + ':')
       ? { code: 'turn_ended', message: '目标轮次已结束，未转交给其他轮次。' }
       : { code: 'host_restarted', message: '原活动连接已失效或宿主已重启，未发送。' }
@@ -117,6 +161,13 @@ export class TaskSteering {
       ? await turn.steer(receipt.text, receipt.attachment_ids.map(id => this.store.cluster.attachments.read(id, receipt.actor)))
       : await turn.steer(receipt.text) }
     catch { result = { state: 'unknown', code: 'receipt_lost', message: '未收到运行时确认，结果未知；没有自动重发。' } }
-    return this.record({ ...receipt, ...result })
+    const { confirmation, ...status } = result
+    const saved = this.record({ ...receipt, ...status })
+    if (confirmation) {
+      const waiting = confirmation.then(result => this.record({ ...saved, ...result }), () => this.record({ ...saved,
+        state: 'unknown', code: 'receipt_lost', message: '补充输入的接收结果未知；没有自动重发。' })).finally(() => this.confirming.delete(receipt.id))
+      this.confirming.set(receipt.id, waiting)
+    }
+    return saved
   }
 }

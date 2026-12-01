@@ -68,6 +68,40 @@ it('continues ordinary conversation with original messages and replies in contex
   expect(entries.filter(entry => entry.kind === 'agent.reply')).toHaveLength(2)
   expect(entries.find(entry => entry.kind === 'user.feedback')?.content).toBe('复述这个区别')
 })
+it.each(['failed', 'diagnostic', 'replied'] as const)('answers chat in a %s planning task without changing it, then accepts an explicit plan adjustment', async state => {
+  host.close()
+  const run = vi.fn<Reasoner['run']>(async (_role, text) => {
+    const input = JSON.parse(text)
+    return result(input.purpose === 'task_message'
+      ? { reply: input.message === '和我随便说一句话' ? '今天也可以轻松一点。' : '正在申请调整本任务计划。', forward: null,
+          control: input.message === '跳过研究步骤，改为核查已有成果' ? 'replan' : null }
+      : { title: '核查已有成果', steps: [{ id: 'verify', role: 'verifier', title: '核查已有成果', acceptance: '核对文件', depends_on: [] }] })
+  })
+  host = clusterHost({ run })
+  const created = await host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: '检查总控和子 Agent', mode: 'plan' }, headers())
+  const first = await settled(created.body.task.id), task = host.store.cluster.groups.get(first.task.id)!
+  task.stage = state === 'replied' ? 'replied' : 'planning'
+  task.planning!.kind = state === 'diagnostic' ? 'diagnostic' : 'plan'
+  task.planning!.state = state === 'failed' ? 'failed' : 'completed'
+  task.planning!.error = 'Codex 连续 180 秒未收到当前轮次响应。'
+  if (state === 'diagnostic') task.planning!.retry_kind = 'plan'
+  host.store.cluster.groups.save(task)
+  const before = structuredClone(task)
+  const said = await host.request('POST', `task-groups/${task.id}/messages`, { text: '和我随便说一句话' }, headers())
+  const latest = (id: string) => host.store.cluster.events.recent(task.id).filter(event => event.type.startsWith('conversation.') && event.data.id === id).at(-1)?.data
+  await vi.waitFor(() => expect(latest(said.body.id)).toMatchObject({ state: 'replied', reply: '今天也可以轻松一点。' }))
+  expect(host.store.cluster.groups.get(task.id)).toEqual(before)
+  expect(host.store.cluster.plans.count(task.id)).toBe(1)
+  const input = JSON.parse(run.mock.calls.find(call => JSON.parse(call[1]).purpose === 'task_message')![1])
+  expect(input.available_controls).toContain('replan')
+  expect(input.planning_failure).toBe(task.planning!.error)
+  const changed = await host.request('POST', `task-groups/${task.id}/messages`, { text: '跳过研究步骤，改为核查已有成果' }, headers())
+  await vi.waitFor(() => expect(latest(changed.body.id)).toMatchObject({ state: 'replied', control: { action: 'replan' } }))
+  await vi.waitFor(() => expect(host.store.cluster.groups.get(task.id)?.stage).toBe('awaiting_plan_approval'))
+  expect(host.store.cluster.plans.count(task.id)).toBe(2)
+  expect(host.store.cluster.groups.list()).toHaveLength(1)
+  expect(host.engine.taskGroup(task.id, 'local-owner').grant).toBeUndefined()
+})
 it.each([undefined, 'agent'] as const)('allows %s ordinary conversation with no project ever created, retains follow-up and reload, and never queries project history', async mode => {
   host.close()
   const run = vi.fn<Reasoner['run']>(async (_role, input) => result({ title: '独立对话', reply: JSON.parse(input).feedback ? '0 是实测值，仍已记住。' : '已记住：0 是实测值。' }))

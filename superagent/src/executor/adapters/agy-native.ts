@@ -8,23 +8,25 @@ import type { ReasoningConfiguration } from '../../cluster/configuration-model.t
 import type { ReasoningResult } from './codex-reasoner.ts'
 import { spawnEnvironment } from './environment-process.ts'
 import { stopOwnedProcess, type NativeSession } from './native-session.ts'
-import { attachmentImages, AttachmentError } from '../../cluster/attachments.ts'
+import { attachmentImages, attachmentText, AttachmentError } from '../../cluster/attachments.ts'
 import { agyChatGuard, delegationTool } from './single-agent.ts'
+import { GuidanceInbox, guidanceAccepted } from './guidance-inbox.ts'
 
 export async function agyNative(input: string, schema: Record<string, unknown>, signal: AbortSignal,
   configuration: ReasoningConfiguration | undefined, session: NativeSession,
-  options: { binary?: string; prefix?: string[]; timeout_ms?: number }): Promise<ReasoningResult> {
+  options: { binary?: string; prefix?: string[]; timeout_ms?: number; tool_free?: boolean }, observe?: Parameters<import('./codex-reasoner.ts').Reasoner['run']>[6]): Promise<ReasoningResult> {
   const mode = session.permission_mode ?? 'ask', full = mode === 'full'
   const nativeMode = session.read_only && !full ? 'plan' : mode === 'ask' ? 'default' : 'auto'
   const binary = session.environment?.kind === 'docker' ? 'agy' : options.binary || runtimeEntry('antigravity_cli', configuration?.runtime.path).path
-  const guard = session.no_subagents ? await agyChatGuard(session, binary, options.prefix ?? [], configuration, signal) : undefined
+  const guard = session.no_subagents && !options.tool_free ? await agyChatGuard(session, binary, options.prefix ?? [], configuration, signal) : undefined
   const child = spawnEnvironment(binary, [...options.prefix ?? [], 'acp', ...guard ? ['--add-dir', guard] : [], ...full ? ['--dangerously-skip-permissions'] : ['--sandbox']],
     { cwd: session.directory, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: runtimeEnvironment(configuration?.proxy) }, session.environment)
   const closed = new Promise<void>(resolve => child.once('close', () => resolve()))
   const lines = createInterface({ input: child.stdout })
   let sequence = 0, bytes = 0, thread = session.resumed_thread ?? '', prompting = false, terminal = false, answer = '', messageId = ''
-  let failure: Error | undefined, denied = false, configOptions: any[] = []
+  let failure: Error | undefined, denied = false, denialSummary = '', configOptions: any[] = []
   const pending = new Map<number, { resolve(value: any): void; reject(error: Error): void }>()
+  const guidance = new GuidanceInbox()
   const permissions = new Set<string | number>(), tools = new Map<string, Record<string, any>>()
   const fail = (message: string) => {
     if (terminal) return
@@ -56,6 +58,10 @@ export async function agyNative(input: string, schema: Record<string, unknown>, 
         send({ id: message.id, error: { code: -32601, message: 'Unsupported client request' } })
         fail('原生 AGY 请求了未接入的客户端能力，未自动批准。'); return
       }
+      if (options.tool_free) {
+        send({ id: message.id, result: { outcome: { outcome: 'cancelled' } } })
+        fail('AGY 无工具推理请求了业务工具，已终止。'); return
+      }
       const params = message.params
       if (!thread || params?.sessionId !== thread) { fail('原生会话编号不匹配。'); return }
       if (!prompting || !params.toolCall?.toolCallId || !Array.isArray(params.options)) { fail('原生 AGY 权限请求无效。'); return }
@@ -64,14 +70,26 @@ export async function agyNative(input: string, schema: Record<string, unknown>, 
       const tool = { ...tools.get(params.toolCall.toolCallId), ...params.toolCall }
       const once = params.options.find((option: any) => option.kind === 'allow_once' && typeof option.optionId === 'string')
       const reject = params.options.find((option: any) => option.kind === 'reject_once' && typeof option.optionId === 'string')
-      const respond = (accepted: boolean) => {
+      const respond = (accepted: boolean, reason = '宿主审批未批准本次操作。') => {
         if (terminal || signal.aborted) return
         denied ||= !accepted
+        if (!accepted) {
+          const operation = JSON.stringify({ tool: tool.name ?? tool.title ?? tool.kind, arguments: tool.rawInput ?? {}, locations: tool.locations ?? [] },
+            (key, value) => /authorization|api.?key|password|secret|access.?token/i.test(key) ? '[redacted]' : value)
+          denialSummary = `原因：${reason}\n操作：${operation.slice(0, 4000)}`
+          record('permission.rejected', { native_request_id: String(message.id), tool_call_id: tool.toolCallId,
+            tool: tool.name ?? tool.title ?? tool.kind, kind: tool.kind, arguments: tool.rawInput ?? {}, locations: tool.locations ?? [], reason })
+        }
         const option = accepted ? once : reject
         send({ id: message.id, result: { outcome: option ? { outcome: 'selected', optionId: option.optionId } : { outcome: 'cancelled' } } })
       }
-      if (!once || session.no_subagents && delegationTool(String(tool.name ?? tool.title ?? ''))
-        || session.read_only && !full && !['read', 'search', 'think'].includes(tool.kind)) { respond(false); return }
+      if (!once) { respond(false, '运行时未提供单次允许选项，不能替换为永久授权；未发起人工审批。'); return }
+      if (session.no_subagents && delegationTool(String(tool.name ?? tool.title ?? ''))) {
+        respond(false, '当前会话禁止子 Agent 委派；未发起人工审批。'); return
+      }
+      if (session.read_only && !full && !['read', 'search', 'think'].includes(tool.kind)) {
+        respond(false, '已批准的执行范围为原生工具只读，此工具需要执行或修改能力；未发起人工审批。'); return
+      }
       void Promise.resolve().then(() => session.request(tool.kind === 'edit' ? 'item/fileChange/requestApproval' : 'item/commandExecution/requestApproval',
         { tool: tool.title ?? tool.kind, arguments: tool.rawInput ?? {}, locations: tool.locations ?? [],
           cwd: session.directory, native_request_id: String(message.id) })).then((value: any) => respond(value?.decision === 'accept'),
@@ -97,6 +115,9 @@ export async function agyNative(input: string, schema: Record<string, unknown>, 
       }
     }
     if (!prompting) return // Loading a session replays history; it is not this turn's answer.
+    if (options.tool_free && ['tool_call', 'tool_call_update'].includes(update?.sessionUpdate)) {
+      fail('AGY 无工具推理返回了业务工具调用，已终止。'); return
+    }
     if (update?.sessionUpdate === 'current_mode_update' && update.currentModeId !== nativeMode) {
       fail('原生 AGY 改变了已批准的权限模式，已停止调用。'); return
     }
@@ -148,25 +169,44 @@ export async function agyNative(input: string, schema: Record<string, unknown>, 
     if (failure) throw failure
     clearTimeout(startup); prompting = true
     const turnId = `${thread}:${randomUUID()}`
-    const result = await rpc('session/prompt', { sessionId: thread, prompt: [{ type: 'text', text:
+    observe?.({ thread_id: thread, turn_id: turnId, delivery: 'next_turn', steer: async (text, attachments) => {
+      if (terminal || signal.aborted) return { state: 'rejected', code: 'turn_ended', message: '原 AGY 调用已结束。' }
+      if (attachmentImages(attachments).length && init.agentCapabilities?.promptCapabilities?.image !== true)
+        throw new AttachmentError('AGY 当前会话不支持图片补充输入。')
+      return guidance.enqueue(text, attachments)
+    } })
+    let prompt: any[] = [{ type: 'text', text:
       `${input}\n\n最终只返回符合以下 JSON Schema 的 JSON 对象，不要 Markdown 围栏或额外文字。权限被拒绝时如实报告：\n${JSON.stringify(schema)}` },
-      ...images.map(file => ({ type: 'image', mimeType: file.media_type, data: file.data }))] })
-    try { configuration?.on_token_usage?.({ id: turnId, kind: 'request', counts: agyTokens({
-      total_tokens: result?.usage?.totalTokens, output_tokens: result?.usage?.outputTokens }) }) }
-    catch { throw new Error('原生 AGY Token 用量无法保存，调用已停止。') }
-    if (failure) throw failure
-    if (result?.stopReason !== 'end_turn') throw new Error('原生 AGY 本轮未成功结束，未自动重试。')
+      ...images.map(file => ({ type: 'image', mimeType: file.media_type, data: file.data }))]
+    let result: any
+    for (let round = 0; ; round++) {
+      signal.throwIfAborted()
+      if (round >= 32) throw new Error('AGY 补充输入已达到本次调用上限。')
+      answer = ''; messageId = ''
+      const supplemental = round ? guidance.take() : []
+      if (round) prompt = supplemental.flatMap(item => [{ type: 'text', text: attachmentText(item.text, item.attachments) },
+        ...attachmentImages(item.attachments).map(file => ({ type: 'image', mimeType: file.media_type, data: file.data }))])
+      result = await rpc('session/prompt', { sessionId: thread, prompt })
+      if (failure) throw failure
+      if (result?.stopReason !== 'end_turn') throw new Error('原生 AGY 本轮未成功结束，未自动重试。')
+      for (const item of supplemental) item.confirm(guidanceAccepted)
+      try { configuration?.on_token_usage?.({ id: `${turnId}:${round}`, kind: 'request', counts: agyTokens({
+        total_tokens: result?.usage?.totalTokens, output_tokens: result?.usage?.outputTokens }) }) }
+      catch { throw new Error('原生 AGY Token 用量无法保存，调用已停止。') }
+      if (!guidance.waiting) break
+    }
     let output: unknown
     if (denied) {
-      const summary = 'AGY 原生工具权限请求未获批准；被拒绝的操作未执行。请核对工具请求与记录；未自动重放。'
+      const summary = `AGY 原生工具权限请求未获批准；被拒绝的操作未执行。\n${denialSummary}\n请核对工具请求与记录；未自动重放。`
       output = session.no_subagents ? { response: { title: '工具权限未获批准', reply: summary } } : { state: 'blocked', summary }
     }
-    else try { output = JSON.parse(answer) } catch { throw new Error('原生 AGY 最终报告未返回有效 JSON；未自动重放已执行工具。') }
+    else output = answer
     record('native.result', { thread_id: thread, usage: result.usage ?? null })
     if (failure) throw failure
     terminal = true
     return { output, thread_id: thread, turn_id: turnId }
   } finally {
+    observe?.(undefined); guidance.close()
     terminal = true; clearTimeout(timeout); clearTimeout(startup); signal.removeEventListener('abort', onAbort)
     lines.close(); await stopOwnedProcess(child); await closed
   }

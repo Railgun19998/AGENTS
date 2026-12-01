@@ -7,6 +7,7 @@ import { ProjectWorkbench } from '../src/client/project-workbench.tsx'
 import { PanelProvider } from '../src/client/provider.tsx'
 import type { T } from '../src/client/text.ts'
 import { clusterHost } from './fixtures/cluster.ts'
+import { GuidanceInbox, guidanceAccepted } from '../src/executor/adapters/guidance-inbox.ts'
 vi.mock('../src/cluster/runtime-models.ts', () => ({ runtimeModels: vi.fn(async () => ({ models: [{ id: 'fixture', label: 'Fixture' }], default_model: 'fixture' })) }))
 vi.mock('../src/cluster/runtime-usage.ts', () => ({ runtimeUsage: vi.fn().mockRejectedValue(new Error('fixture')) }))
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -40,17 +41,58 @@ beforeEach(() => {
   })
 })
 afterEach(() => { act(() => root.unmount()); container.remove(); host.close(); vi.unstubAllGlobals() })
+it('shows ordinary-chat queued guidance above the composer and updates its delivery receipt', async () => {
+  host.close()
+  const inbox = new GuidanceInbox()
+  let finish!: () => void
+  host = clusterHost({ supportsSteering: true, run: async (_role, _text, _schema, signal, _config, _native, observe) => {
+    observe?.({ thread_id: 'original-chat', turn_id: 'original-turn', delivery: 'next_step', steer: async text => inbox.enqueue(text) })
+    await new Promise<void>(resolve => { finish = resolve; signal.addEventListener('abort', () => resolve(), { once: true }) })
+    return { thread_id: 'original-chat', turn_id: 'original-turn', output: { title: '引导对话', reply: '已结合补充要求。' } }
+  } })
+  await render(); await type('原问题'); await click('发送指令')
+  await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+  await type('补充要求'); await click('发送指令'); await refresh()
+  const queue = document.querySelector('[aria-label="待发送消息"]')!
+  expect(queue.textContent).toContain('补充要求')
+  expect(queue.compareDocumentPosition(document.querySelector('[aria-label="群聊消息"]')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  expect(button('引导').disabled).toBe(false)
+  await click('引导'); await refresh()
+  expect(document.body.textContent).toContain('等待下一步接收')
+  await act(async () => { for (const input of inbox.take()) input.confirm(guidanceAccepted) }); await refresh()
+  expect(document.body.textContent).toContain('已送达运行时')
+  expect(posts.filter(path => path.endsWith('/steer'))).toHaveLength(1)
+  expect(host.store.cluster.groups.list()).toEqual([])
+  finish(); await flush()
+})
 it('shows native chat approvals inline and resumes the same reply after one approval', async () => {
   host.close()
   host = clusterHost({ run: async (_role, _input, _schema, _signal, _configuration, native) => {
+    native!.event('tool.call', { tool: 'Bash' })
     await native!.request('item/commandExecution/requestApproval', { tool: 'Bash', command: 'synthetic command' })
     return { thread_id: 'same-chat', turn_id: 'one', output: { response: { title: '工具对话', reply: '本次工具已完成。' } } }
   } })
   await render(); await type('执行合成命令'); await click('发送指令')
   await vi.waitFor(async () => { await refresh(); expect(document.body.textContent).toContain('工具需要批准') })
+  const tools = document.querySelector<HTMLButtonElement>('[aria-label="对话文件与工具记录（1）"]')!
+  expect(tools).toBeTruthy()
+  expect(tools.getAttribute('aria-expanded')).toBe('false')
+  expect(document.querySelector('.fc-chat-tool-inbox')?.textContent).not.toContain('工具记录')
+  expect(document.querySelector('.fc-attachment-menu')).toBeNull()
+  await act(async () => tools.click())
+  const records = document.querySelector<HTMLDetailsElement>('.fc-attachment-menu details')!
+  expect(records.querySelector('summary')?.textContent).toBe('工具记录（1）')
+  expect(records.open).toBe(false)
+  expect(records.querySelector('li')?.textContent).toBe('Bash')
+  await act(async () => records.querySelector('summary')!.click())
+  expect(records.open).toBe(true)
+  await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
+  expect(document.activeElement).toBe(tools)
   await click('允许本次')
   await vi.waitFor(async () => { await refresh(); expect(document.body.textContent).toContain('本次工具已完成。') })
   expect(document.body.textContent).not.toContain('工具需要批准')
+  expect(document.querySelector('.fc-chat-tool-inbox')).toBeNull()
+  expect(document.querySelector('[aria-label="对话文件与工具记录（1）"]')).toBeTruthy()
   expect(host.store.cluster.groups.list()).toEqual([])
   expect(posts.some(path => path.includes('/tool-requests/') && path.endsWith('/respond'))).toBe(true)
 })
@@ -96,6 +138,10 @@ it('keeps project chats out of navigation, reopens them in project Runtime and e
   expect(document.querySelector<HTMLElement>('.fc-chat-sidebar')?.hidden).toBe(false)
   await click('收起项目对话')
   expect(document.querySelector<HTMLTextAreaElement>('[aria-label="给总控的指令"]')?.value).toBe('保留草稿')
+  const chat = host.orchestrator.conversations.list('local-owner')[0]!
+  host.store.set('master-chat-tools:' + chat.id, { requests: [], events: [{ type: 'tool.call', tool: 'Read', at: new Date().toISOString() }] })
+  await refresh()
+  expect(document.querySelector('[aria-label="对话文件与工具记录（1）"]')).toBeTruthy()
   await type('按前面的讨论制定验证计划')
   await act(async () => document.querySelector<HTMLInputElement>('.fc-mode-switch input')!.click())
   await click('发送指令')
@@ -103,7 +149,12 @@ it('keeps project chats out of navigation, reopens them in project Runtime and e
   await refresh()
   expect(document.querySelectorAll('.fc-chat-log')).toHaveLength(1)
   expect(document.querySelector('.fc-chat-log')?.textContent).toContain('解释 0 与 null')
-  expect(document.querySelector('.fc-chat-log')?.textContent).toContain('核查数据')
+  expect(document.querySelector('.fc-chat-log')?.textContent).toContain('已保存工作计划，点击查看详情。')
+  await act(async () => document.querySelector<HTMLButtonElement>('.fc-message-mask')!.click())
+  expect(document.querySelector('[aria-label="消息原文"]')?.textContent).toContain('核查数据')
+  await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
   expect(document.querySelector('[aria-label="消息接收方"]')).toBeTruthy()
+  await vi.waitFor(() => expect(document.querySelector('[aria-label="任务文件与工具记录（1）"]')).toBeTruthy())
+  expect(document.querySelector('.fc-chat-tool-inbox')).toBeNull()
   expect(host.orchestrator.conversations.list('local-owner')).toHaveLength(1)
 })

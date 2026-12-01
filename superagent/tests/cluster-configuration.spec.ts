@@ -4,6 +4,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { parseEnv } from 'node:util'
 import { ClusterSettings } from '../src/cluster/configuration.ts'
+import { defaultAgentMd } from '../src/cluster/agent-defaults.ts'
 import { ROLE_DESCRIPTIONS } from '../src/cluster/configuration-model.ts'
 import { Store } from '../src/app/store.ts'
 import { clusterHost } from './fixtures/cluster.ts'
@@ -15,6 +16,17 @@ afterEach(() => { host.close(); vi.unstubAllGlobals(); vi.unstubAllEnvs() })
 const runtime = { expected_version: 0, path: 'C:\\Tools\\codex.exe', model: 'configured-model', api_key_env: '' }
 const fields = { name: '材料研究', description: '核对文献来源', role: 'researcher', runtime: 'codex_app_server', model: 'child-model', enabled: true,
   agent_md: '保留证据', skills: [{ id: 'source', name: '来源核对', content: '引用原始来源' }], prompts: [{ id: 'report', name: '回答规则', content: '使用中文' }] }
+it('reads a compact master default without rewriting persisted profiles or worker configuration', async () => {
+  const stored = new ClusterSettings(host.store).read(), master = stored.agents.find(agent => agent.id === 'orchestrator')!
+  Object.assign(master, { runtime: 'antigravity_cli', model: 'native-test-model',
+    agent_md: readFileSync(new URL('./fixtures/legacy-master-agent.md', import.meta.url), 'utf8').trimEnd() })
+  host.store.set('cluster-configuration', stored)
+  const before = structuredClone(host.store.get('cluster-configuration'))
+  const read = (await host.request('GET', 'agent-profiles')).body
+  expect(read.find((agent: { id: string }) => agent.id === master.id).agent_md).toBe(defaultAgentMd(master))
+  expect(read.filter((agent: { id: string }) => agent.id !== master.id)).toEqual(stored.agents.filter(agent => agent.id !== master.id))
+  expect(host.store.get('cluster-configuration')).toEqual(before)
+})
 it('reports installed adapters as integrated without fabricating a connection probe or writing configuration', async () => {
   const before = host.store.get('cluster-configuration')
   const profiles = (await host.request('GET', 'runtime-profiles')).body

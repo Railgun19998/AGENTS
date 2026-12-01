@@ -361,11 +361,12 @@ it('rejects foreign forwarding targets and keeps the error on the original messa
   expect(protocol(h).filter(row => row.method === 'turn/steer')).toHaveLength(0)
 })
 
-it('rejects new messages after cancellation, enforces ownership and ignores late master output', async () => {
+it('cancels old messages durably, enforces ownership and accepts new chat after cancellation', async () => {
   let finish!: () => void
+  let calls = 0
   const h = host({ run: async () => {
-    await new Promise<void>(resolve => { finish = resolve })
-    return { thread_id: 'inbox', turn_id: 'reply', output: { reply: '不应出现的迟到回复', forward: null } }
+    if (++calls === 1) await new Promise<void>(resolve => { finish = resolve })
+    return { thread_id: 'inbox', turn_id: 'reply', output: { reply: calls === 1 ? '不应出现的迟到回复' : '当前任务保持停止', forward: null } }
   } })
   const d = h.start(); await ready(h, d.task.id)
   expect(() => h.orchestrator.message(d.task.id, { text: '越权' }, { ...identity(), actor: 'intruder' })).toThrow()
@@ -377,7 +378,12 @@ it('rejects new messages after cancellation, enforces ownership and ignores late
   finish(); await h.effects.idle('master_message'); await h.effects.idle('launch')
   expect(message(h, d.task.id, receipt.id).state).toBe('cancelled')
   expect(h.store.memory.entries.list(d.task.id).some(entry => entry.content.includes('不应出现的迟到回复'))).toBe(false)
-  expect((await h.request('POST', `task-groups/${d.task.id}/messages`, { text: '任务已经停止' }, { 'idempotency-key': 'after-stop' })).status).toBe(409)
+  const before = h.engine.taskGroup(d.task.id, 'local-owner')
+  const said = await h.request('POST', `task-groups/${d.task.id}/messages`, { text: '任务已经停止' }, { 'idempotency-key': 'after-stop' })
+  expect(said.status).toBe(200)
+  await h.effects.idle('master_message')
+  expect(message(h, d.task.id, said.body.id)).toMatchObject({ state: 'replied', reply: '当前任务保持停止' })
+  expect(h.engine.taskGroup(d.task.id, 'local-owner')).toMatchObject({ task: before.task, grant: before.grant, work_items: before.work_items })
 })
 
 it.each(['ended', 'revoked'] as const)('does not redirect a master forwarding decision when the original target is %s', async change => {

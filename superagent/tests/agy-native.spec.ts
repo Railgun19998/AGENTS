@@ -22,13 +22,22 @@ it('waits for host approval and grants only the requested operation over the sam
   await expect(result).resolves.toMatchObject({ thread_id: 'native-cli', output: { state: 'ready', summary: 'approved command completed' } })
 })
 it('reports a permission denial as blocked even when the native final answer is plain text', async () => {
-  const result = await run('denied', session({ request: async () => ({ decision: 'decline' }) }))
-  expect(result.output).toMatchObject({ state: 'blocked', summary: expect.stringContaining('权限') })
+  const event = vi.fn(), result = await run('denied', session({ event, request: async () => ({ decision: 'decline' }) }))
+  expect(result.output).toMatchObject({ state: 'blocked', summary: expect.stringContaining('宿主审批未批准本次操作') })
+  expect(result.output).toMatchObject({ summary: expect.stringContaining('Write-Output fixture') })
+  expect(event).toHaveBeenCalledWith('permission.rejected', expect.objectContaining({ native_request_id: 'permission-1', reason: '宿主审批未批准本次操作。' }))
 })
 it('never substitutes a persistent grant when allow_once is unavailable', async () => {
   const request = vi.fn()
   await expect(run('missing-once', session({ request }))).resolves.toMatchObject({ output: { state: 'blocked' } })
   expect(request).not.toHaveBeenCalled()
+  const result = await run('missing-once')
+  expect(result.output).toMatchObject({ summary: expect.stringContaining('未提供单次允许选项') })
+})
+it('redacts sensitive parameter fields in the denial summary', async () => {
+  const result = await run('denied-sensitive', session({ request: async () => ({ decision: 'decline' }) }))
+  expect(JSON.stringify(result.output)).not.toContain('synthetic-sensitive-value')
+  expect(JSON.stringify(result.output)).toContain('[redacted]')
 })
 it('cancels a pending approval without accepting its late answer', async () => {
   const controller = new AbortController()
@@ -49,9 +58,10 @@ it('rejects a permission request belonging to another session', async () => {
   expect(request).not.toHaveBeenCalled()
 })
 it('does not approve execution tools in a read-only session', async () => {
-  const request = vi.fn()
-  await expect(run('read-only', session({ request, read_only: true }))).resolves.toMatchObject({ output: { state: 'blocked' } })
+  const request = vi.fn(), event = vi.fn()
+  await expect(run('read-only', session({ request, event, read_only: true }))).resolves.toMatchObject({ output: { state: 'blocked', summary: expect.stringContaining('未发起人工审批') } })
   expect(request).not.toHaveBeenCalled()
+  expect(event).toHaveBeenCalledWith('permission.rejected', expect.objectContaining({ kind: 'execute', reason: expect.stringContaining('执行范围为原生工具只读') }))
 })
 it.each([['malformed', '协议数据'], ['invalid-answer', '最终报告'], ['rpc-error', '协议请求失败（-32603）']] as const)(
   'distinguishes %s from permission denial', async (scenario, message) => {

@@ -105,7 +105,7 @@ it('refreshes on request and keeps the last successful readings visibly stale if
   expect(call.mock.calls.filter(([route]) => route === 'GET provider-usage')).toHaveLength(2)
   expect(document.body.textContent).toContain('当前显示上次查询结果'); expect(document.body.textContent).toContain('剩余 8%')
 })
-it('never queries on mount, timers, visibility changes or reopening cached readings; refresh obeys 300 seconds', async () => {
+it('only queries on opening or refresh after 300 seconds, never on mount, timers or visibility changes', async () => {
   let now = Date.now(); vi.spyOn(Date, 'now').mockImplementation(() => now)
   await render()
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
@@ -124,7 +124,7 @@ it('never queries on mount, timers, visibility changes or reopening cached readi
   await act(async () => { await vi.advanceTimersByTimeAsync(600000); document.dispatchEvent(new Event('visibilitychange')) })
   expect(count()).toBe(1)
   await act(async () => trigger().click()); await act(async () => trigger().click())
-  expect(count()).toBe(1)
+  expect(count()).toBe(2)
   await act(async () => refreshButton().click())
   expect(count()).toBe(2)
 })
@@ -141,17 +141,27 @@ it('keeps compact rail usage passive until clicked and preserves the cached read
   await act(async () => refreshButton().click()); await flush()
   expect(count()).toBe(1)
 })
-it('restores persisted readings across remounts and keeps them on reopening even after the cooldown expires', async () => {
+it.each([false, true])('restores persisted readings and refreshes on opening at the cooldown boundary (compact: %s)', async compact => {
   let now = Date.now(); vi.spyOn(Date, 'now').mockImplementation(() => now)
-  await render(); await act(async () => trigger().click())
+  await render(compact); await act(async () => trigger().click())
   expect(JSON.parse(localStorage.getItem('agents.provider-usage.v1')!).data).toEqual(rows)
-  call.mockClear(); await remount()
+  call.mockClear(); act(() => root.unmount()); root = createRoot(container); await render(compact)
   expect(document.querySelectorAll('[data-provider]')).toHaveLength(3)
   expect(call).not.toHaveBeenCalled()
-  now += 600000
+  now += 299999
   await act(async () => trigger().click())
   expect(document.body.textContent).toContain('剩余 8%')
   expect(call.mock.calls.filter(([route]) => route === 'GET provider-usage')).toHaveLength(0)
+  await act(async () => trigger().click())
+  now += 1
+  call.mockImplementation(async (route: string) => route === 'GET provider-usage'
+    ? [{ ...rows[0], limits: [{ ...rows[0]!.limits[0]!, remaining_percent: 42 }] }, ...rows.slice(1)]
+    : { date: '2026-11-29', timezone: 'Asia/Hong_Kong', today: { total_tokens: 0 }, cumulative: { total_tokens: 0 }, providers: [] })
+  await act(async () => trigger().click())
+  expect(call.mock.calls.filter(([route]) => route === 'GET provider-usage')).toHaveLength(1)
+  expect(document.body.textContent).toContain('剩余 42%')
+  expect(document.body.textContent).not.toContain('剩余 8%')
+  expect(document.body.textContent).toContain('打开时自动刷新额度')
   await act(async () => refreshButton().click())
   expect(call.mock.calls.filter(([route]) => route === 'GET provider-usage')).toHaveLength(1)
 })
@@ -166,7 +176,8 @@ it('restores cooldowns and failed refresh feedback after remount while preservin
   expect(document.body.textContent).toContain('¥0.00')
   now += 299999; await act(async () => refreshButton().click())
   expect(call.mock.calls.filter(([route]) => route === 'GET provider-usage')).toHaveLength(0)
-  now += 1; await act(async () => refreshButton().click())
+  await act(async () => trigger().click())
+  now += 1; await act(async () => trigger().click())
   expect(call.mock.calls.filter(([route]) => route === 'GET provider-usage')).toHaveLength(1)
 })
 it('shares a pending request across remounts and persists its result even if the initiating view was removed', async () => {

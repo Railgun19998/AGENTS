@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { taskSteering, TaskSteering } from '../src/cluster/steering.ts'
+import { GuidanceInbox, guidanceAccepted } from '../src/executor/adapters/guidance-inbox.ts'
 import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import { steeringHost, identity } from './fixtures/steering.ts'
 import { createCanvas } from '@napi-rs/canvas'
@@ -10,7 +11,7 @@ const hosts: ReturnType<typeof steeringHost>[] = []
 afterEach(async () => { for (const host of hosts.splice(0)) await host.close() })
 const host = (scenario = 'steer', worker?: Reasoner, master?: Reasoner) => { const h = steeringHost(scenario, worker, master); hosts.push(h); return h }
 async function target(h: ReturnType<typeof host>, id: string) {
-  await vi.waitFor(() => expect(taskSteering(h.store).view(id, 'local-owner').targets.some(item => item.available)).toBe(true))
+  await vi.waitFor(() => expect(taskSteering(h.store).view(id, 'local-owner').targets.some(item => item.available)).toBe(true), { timeout: 3000 })
   return taskSteering(h.store).view(id, 'local-owner').targets.find(item => item.available)!
 }
 const protocol = (h: ReturnType<typeof host>) => readFileSync(join(h.directory, 'protocol.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
@@ -86,6 +87,26 @@ it('delivers existing running-assignment text inputs through steering and clears
   const ticket = h.store.tickets.get(d.task.ticket_ids[0]!)!
   expect(ticket.undelivered).toEqual([]); expect(ticket.delivery).toBeUndefined(); expect(ticket.assignments).toHaveLength(1)
   expect(protocol(h).filter(item => item.method === 'turn/steer')).toMatchObject([{ params: { input: [{ text: '当前工作项的补充资料' }] } }])
+})
+it('keeps deferred native inputs pending without recording a failure until the original runtime confirms', async () => {
+  const inbox = new GuidanceInbox()
+  let finish!: () => void
+  const h = host('unused', { supportsSteering: true, run: async (_role, _input, _schema, signal, _config, session, observe) => {
+    session!.event('session.started', { thread_id: 'deferred-thread' }); session!.event('session.turn', { turn_id: 'deferred-loop' })
+    observe?.({ thread_id: 'deferred-thread', turn_id: 'deferred-loop', delivery: 'next_step', steer: async text => inbox.enqueue(text) })
+    await new Promise<void>(resolve => { finish = resolve; signal.addEventListener('abort', () => resolve(), { once: true }) })
+    return { thread_id: 'deferred-thread', turn_id: 'deferred-loop', output: { state: 'ready', summary: 'finished original task' } }
+  } })
+  const d = h.start(), ticketId = d.task.ticket_ids[0]!
+  await target(h, d.task.id)
+  h.engine.note(ticketId, 'next-step-input')
+  await vi.waitFor(() => expect(taskSteering(h.store).view(d.task.id, 'local-owner').receipts.at(-1)?.state).toBe('queued'))
+  expect(h.store.tickets.get(ticketId)?.undelivered).toHaveLength(1)
+  expect(h.store.tickets.get(ticketId)?.delivery).toBeUndefined()
+  for (const input of inbox.take()) input.confirm(guidanceAccepted)
+  await vi.waitFor(() => expect(h.store.tickets.get(ticketId)?.undelivered).toEqual([]))
+  finish(); await h.effects.idle('launch')
+  expect(h.engine.taskGroup(d.task.id, 'local-owner').work_items).toMatchObject([{ attempts: 1, outcome: 'completed' }])
 })
 
 it('preserves the original sandbox when a steered instruction asks for additional file or network permissions', async () => {

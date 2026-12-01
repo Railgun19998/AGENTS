@@ -1,5 +1,5 @@
 /** Persistent conversations share the collaboration group chat; only plan mode creates tasks. */
-import { useLayoutEffect, useRef, useState, type FormEvent } from 'react'
+import { useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { usePanel } from './provider.tsx'
 import { usePoll } from './api.ts'
 import { Button, Icon } from './controls.tsx'
@@ -12,6 +12,7 @@ import { TaskAttachmentList, useAttachmentDraft } from './attachments.tsx'
 import { PermissionSelect, usePermissionDraft } from './workflow-permissions.tsx'
 import { ChatToolInbox } from './chat-tools.tsx'
 import type { ConversationMessage } from '../cluster/conversations.ts'
+import { QueuedMessage } from './task-steering.tsx'
 
 export function WorkspacePage({ projectId, conversationId, onSelect }: { projectId?: string; conversationId?: string; onSelect?: (id?: string) => void } = {}) {
   const [localSelected, setLocalSelected] = useState<string>()
@@ -31,11 +32,14 @@ export function WorkspacePage({ projectId, conversationId, onSelect }: { project
   </div></>
 }
 function chatMessages(messages: ConversationMessage[]): ChatMessage[] {
+  const delivery = { pending: '正在发送', queued: '等待下一步接收', delivered: '已送达运行时', rejected: '未送达', unknown: '接收结果未知' }
   return messages.flatMap(message => [{ key: 'chat:' + message.id, order: message.seq * 2, at: message.created_at, author: '你', recipient: '总控',
     text: message.text, user: true, kind: '用户消息', source: '对话原文 #' + message.seq, busy: message.state === 'running',
-    status: message.state === 'queued' ? '排队中' : message.state === 'running' ? '总控正在回复' : message.state === 'cancelled' ? '已停止回复' : undefined },
+    pending: ['queued', 'steering', 'withdrawn'].includes(message.state),
+    status: message.state === 'steered' && message.steering ? delivery[message.steering.state] : message.state === 'queued' ? '排队中' : message.state === 'steering' ? '正在引导'
+      : message.state === 'withdrawn' ? '已删除排队消息' : message.state === 'running' ? '总控正在回复' : message.state === 'cancelled' ? '已停止回复' : message.state === 'unknown' ? '接收结果未知' : undefined },
     ...(message.reply || message.error ? [{ key: 'reply:' + message.id, order: message.seq * 2 + 1, at: message.replied_at ?? message.created_at,
-      author: message.error ? '系统' : '总控', text: message.reply ?? message.error!, blocks: message.blocks, scopeId: message.conversation_id, kind: message.error ? '回复失败' : '总控回复',
+      author: message.error ? '系统' : '总控', text: message.reply ?? message.error!, blocks: message.blocks, scopeId: message.conversation_id, fileChangesRef: message.file_changes_ref, kind: message.error ? '回复失败' : '总控回复',
       source: '对话原文 #' + message.seq, failure: !!message.error }] : [])])
 }
 function ConversationView({ id }: { id: string }) {
@@ -63,24 +67,27 @@ function ConversationView({ id }: { id: string }) {
     finally { setLoadingOlder(false) }
   }
   const olderAvailable = before === undefined ? page.data?.has_older : hasOlder
-  const busy = rows.some(message => ['queued', 'running'].includes(message.state))
-  return <>{!chat?.task_id && !chat?.history_task_id && <header className="fc-section-heading fc-conversation-heading"><h2>{chat?.title ?? '正在读取对话…'}</h2><div className="fc-actions"><Button aria-label="刷新协作消息" title="刷新协作消息" icon={<Icon name="refresh" />} onClick={() => { void page.reload() }} /><TaskAttachmentList id={id} conversation toolbar /></div></header>}
+  const busy = rows.some(message => ['queued', 'running', 'steering'].includes(message.state))
+  return <>{!chat?.task_id && !chat?.history_task_id && <header className="fc-section-heading fc-conversation-heading"><h2>{chat?.title ?? '正在读取对话…'}</h2><div className="fc-actions"><Button aria-label="刷新协作消息" title="刷新协作消息" icon={<Icon name="refresh" />} onClick={() => { void page.reload() }} /><TaskAttachmentList id={id} conversation toolbar toolEvents={page.data?.tools?.events} /></div></header>}
     {(page.error || action.error || historyError) && <Message error>{page.error?.message ?? (action.error || historyError)}</Message>}
     {olderAvailable && <Button variant="ghost" disabled={loadingOlder} onClick={() => { void older() }}>加载更早消息</Button>}
     {chat && <>
       {!chat.task_id && <ChatToolInbox id={id} tools={page.data?.tools} changed={page.reload} />}
-      {chat.task_id || chat.history_task_id ? <TaskConversation key={chat.task_id ?? chat.history_task_id} id={(chat.task_id ?? chat.history_task_id)!} chatOnly compose={!!chat.task_id} approvals={!!chat.task_id} title={chat.title} intro={messages} />
+      {chat.task_id || chat.history_task_id ? <TaskConversation key={chat.task_id ?? chat.history_task_id} id={(chat.task_id ?? chat.history_task_id)!} chatOnly compose={!!chat.task_id} approvals={!!chat.task_id} title={chat.title} intro={messages} toolEvents={page.data?.tools?.events} />
         : <section className="fc-conversation is-chat" aria-label="Agent 对话">
           <div className="fc-conversation-scroll" ref={scroll} onScroll={event => { const el = event.currentTarget; follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64 }}>
             <GroupChatMessages id={id} messages={messages} />
           </div>
         </section>}
-      {!chat.task_id && <ChatComposer id={id} projectId={chat.project_id} busy={busy} created={() => {}} changed={async () => { follow.current = true; await page.reload() }} stop={() => { void action.mutate('POST conversations/:id/stop', { id, body: {} }) }} />}
+      {!chat.task_id && <ChatComposer id={id} projectId={chat.project_id} busy={busy} created={() => {}} changed={async () => { follow.current = true; await page.reload() }}
+        queue={rows.some(message => ['queued', 'steering'].includes(message.state)) && <ol className="fc-message-queue" aria-label="待发送消息">{rows.filter(message => ['queued', 'steering'].includes(message.state)).map(message =>
+          <QueuedMessage key={message.id} id={id} message={message} targets={page.data?.guidance?.targets ?? []} conversation changed={page.reload} />)}</ol>}
+        stop={() => { void action.mutate('POST conversations/:id/stop', { id, body: {} }) }} />}
     </>}
   </>
 }
-function ChatComposer({ id, projectId, created, changed = async () => {}, busy = false, stop }: {
-  id?: string; projectId?: string; created: (id: string) => void; changed?: () => Promise<unknown>; busy?: boolean; stop?: () => void
+function ChatComposer({ id, projectId, created, changed = async () => {}, busy = false, stop, queue }: {
+  id?: string; projectId?: string; created: (id: string) => void; changed?: () => Promise<unknown>; busy?: boolean; stop?: () => void; queue?: ReactNode
 }) {
   const [project, setProject] = useState(projectId ?? ''), [text, setText] = useState(''), [planning, setPlanning] = useState(false), [modelBusy, setModelBusy] = useState(false)
   const action = useMutation(changed), attachments = useAttachmentDraft(action.busy), permissions = usePermissionDraft()
@@ -99,7 +106,7 @@ function ChatComposer({ id, projectId, created, changed = async () => {}, busy =
       : await action.mutate('POST conversations', { body: { ...input, ...(project ? { project_id: project } : {}), mode: planning ? 'plan' : 'chat', ...(planning ? { permission_mode: permissions.value } : {}) } })
     if (result) { attachments.clear(); setText(''); setPlanning(false); created(result.conversation.id) }
   }
-  return <div className="fc-command-input"><form className="fc-composer fc-chat-composer" aria-label="群聊消息" onDragOver={attachments.onDragOver} onDrop={attachments.onDrop} onSubmit={event => { void submit(event) }}>
+  return <div className="fc-command-input">{queue}<form className="fc-composer fc-chat-composer" aria-label="群聊消息" onDragOver={attachments.onDragOver} onDrop={attachments.onDrop} onSubmit={event => { void submit(event) }}>
     <textarea aria-label="给总控的指令" rows={2} required={!attachments.hasFiles} maxLength={16000} value={text} disabled={action.busy} onPaste={attachments.onPaste}
       onChange={event => setText(event.target.value)} placeholder={planning ? '描述需要总控安排的任务…' : '和总控聊聊…'} onKeyDown={event => {
         if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit() }

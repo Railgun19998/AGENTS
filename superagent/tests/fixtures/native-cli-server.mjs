@@ -14,7 +14,7 @@ if (runtime === 'agy') {
   serveAgy(scenario, args)
 } else {
 if (scenario === 'single-agent' && (!args.includes('--disallowedTools') || !['Agent', 'Task', 'TeamCreate'].every(tool => args.includes(tool)))) process.exit(30)
-const send = event => process.stdout.write(`${JSON.stringify(event)}\n`)
+const send = event => process.stdout.write(`${JSON.stringify(scenario === 'offline-resume' && event.session_id ? { ...event, session_id: 'previous-thread' } : event)}\n`)
 if (scenario !== 'permission-full' && args.some(arg => arg.includes('skip-permissions') || arg === 'bypassPermissions')) process.exit(2)
 if (scenario.startsWith('permission-')) {
   const mode = scenario.slice('permission-'.length), full = mode === 'full'
@@ -38,6 +38,23 @@ createInterface({ input: process.stdin }).on('line', line => {
     send({ type: 'result', session_id: 'native-cli', subtype: 'success', is_error: false, structured_output: { state: 'ready', summary: 'permission answered' } }); return
   }
   if (scenario === 'image' && (input.message.content?.[1]?.source?.type !== 'base64' || input.message.content[1].source.data !== 'aW1hZ2U=')) process.exit(6)
+  if (scenario.startsWith('guidance')) {
+    if (input.uuid) {
+      if (input.session_id !== 'native-cli' || !args.includes('--replay-user-messages')) process.exit(41)
+      if (scenario !== 'guidance-no-ack') send({ ...input, session_id: scenario === 'guidance-foreign' ? 'other-session' : 'native-cli' })
+      send({ type: 'result', session_id: 'native-cli', subtype: 'success', structured_output: { state: 'ready', summary: input.message.content, pid: process.pid } })
+    } else {
+      send({ type: 'system', subtype: 'init', session_id: 'native-cli', tools: ['Read'], mcp_servers: [], permissionMode: args[args.indexOf('--permission-mode') + 1] })
+    }
+    return
+  }
+  if (scenario === 'text-only' || scenario === 'text-image') {
+    if (args[args.indexOf('--tools') + 1] !== '' || !args.includes('--strict-mcp-config') || !args.includes('--setting-sources=')) process.exit(42)
+    if (scenario === 'text-image' && (input.message.content.length !== 4 || input.message.content.slice(1).some(block => block.source?.type !== 'base64'
+      || block.source.media_type !== 'image/png') || input.message.content[1].source.data !== 'aW1hZ2U=')) process.exit(43)
+    send({ type: 'system', subtype: 'init', session_id: 'native-cli', tools: ['StructuredOutput'], mcp_servers: [], permissionMode: 'dontAsk' })
+    send({ type: 'result', session_id: 'native-cli', subtype: 'success', structured_output: { reply: 'tool-free text' } }); return
+  }
     const offline = scenario.startsWith('offline'), tools = offline ? args[args.indexOf('--tools') + 1].split(',') : ['Read', 'Edit', 'Bash']
     if (!args.includes('--append-system-prompt') || !scenario.startsWith('permission-') && !args.includes(offline ? 'dontAsk' : 'default')) process.exit(3)
     if (offline && (!args.includes('--strict-mcp-config') || !args.includes('--no-chrome') || !args.includes('--settings')

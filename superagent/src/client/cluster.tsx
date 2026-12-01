@@ -17,11 +17,12 @@ import { GuidanceComposer } from './task-steering.tsx'
 import { TaskAttachmentList, useAttachmentDraft } from './attachments.tsx'
 import { PermissionSelect, usePermissionDraft } from './workflow-permissions.tsx'
 import { TaskWorkRecords } from './work-records.tsx'
+import { TaskDeliveryPanel } from './task-delivery.tsx'
 
 export { ROLE_NAMES } from '../cluster/configuration-model.ts'
 const STAGES: Record<GroupStage, string> = { planning: '等待总控规划', awaiting_plan_approval: '等待计划确认', preparing_execution: '待准备执行包',
   awaiting_execution_approval: '等待执行确认', waiting_input: '等待处理', running: '正在执行', verifying: '待成果验收',
-  awaiting_delivery_approval: '等待交付确认', delivering: '正在交付', completed: '已完成', cancelling: '正在停止', cancelled: '已取消', self_checked: '自检已结束', replied: '已回复' }
+  awaiting_delivery_approval: '正在整理成果', delivering: '正在交付', completed: '已完成', cancelling: '正在停止', cancelled: '已取消', self_checked: '自检已结束', replied: '已回复' }
 const date = (at: string) => new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(at))
 const actionable = (task: TaskGroup) => !['completed', 'cancelled', 'self_checked', 'replied'].includes(task.stage)
 const STAGE_NAMES: Record<ApprovalStage, string> = { plan: '计划确认', execution: '执行确认', delivery: '交付确认' }
@@ -31,6 +32,19 @@ function Status({ task }: { task: TaskGroup }) {
     : task.stage === 'planning' && ['queued', 'running'].includes(task.planning?.state ?? '')
       ? task.planning?.kind === 'self_check' ? '总控正在自检' : task.planning?.kind === 'chat' ? '总控正在回复' : '总控正在规划' : STAGES[task.stage]
   return <span className="fc-badge" data-state={task.stage}><span aria-hidden="true" />{label}</span>
+}
+function DeleteTaskButton({ task, changed }: { task: TaskGroup; changed: () => Promise<unknown> }) {
+  const [removing, setRemoving] = useState<TaskGroup>()
+  const action = useMutation(changed)
+  if (actionable(task) || task.deleted_at) return null
+  return <><Button variant="outline" size="sm" aria-label={`删除任务：${task.title}`} disabled={action.busy} onClick={() => setRemoving(task)}>删除</Button>
+    <Modal open={!!removing} onClose={() => { if (!action.busy) setRemoving(undefined) }} title="删除任务" closeLabel="关闭" className="fc-dialog"
+      footer={<><Button variant="outline" disabled={action.busy} onClick={() => setRemoving(undefined)}>保留任务</Button><Button variant="primary" disabled={action.busy} onClick={() => {
+        if (removing) void action.mutate('DELETE task-groups/:id', { id: removing.id, body: { expected_version: removing.version } }).then(result => { if (result) setRemoving(undefined) })
+      }}>{action.busy ? '正在删除…' : '确认删除'}</Button></>}>
+      <p>删除“{removing?.title}”？删除后将从任务中心及关联对话列表移除，保留历史记录、项目记忆和已生成的文件。</p>
+      {action.error && <Message error>{action.error}</Message>}
+    </Modal></>
 }
 function NewTask({ close, changed, created, projectId }: { close: () => void; changed: () => Promise<unknown>; created: (id: string) => void; projectId?: string }) {
   const [goal, setGoal] = useState('')
@@ -93,7 +107,7 @@ export function TaskDetail({ id, back, showGuidance = true, chatApprovals = fals
   const reviewed = review.current ?? data
   const currentStage = task.stage === 'awaiting_plan_approval' ? 'plan' : task.stage === 'awaiting_execution_approval' ? 'execution' : undefined
   const approved = (stage: ApprovalStage) => approvals.some(item => item.stage === stage && item.decision === 'approve'
-    && item.target_hash === (stage === 'plan' ? plan?.hash : stage === 'execution' ? envelope?.hash : undefined))
+    && item.target_hash === (stage === 'plan' ? plan?.hash : stage === 'execution' ? envelope?.hash : data.delivery?.manifest?.hash))
   async function decision(value: 'approve' | 'reject') {
     const selected = value === 'approve' ? review.current : data
     if (!selected) return
@@ -106,18 +120,18 @@ export function TaskDetail({ id, back, showGuidance = true, chatApprovals = fals
   }
   return <div className="fc-detail">
     <Button variant="ghost" icon={<Icon name="chevron-left" />} onClick={back}>返回任务列表</Button>
-    <header className="fc-detail-heading"><div><p className="fc-eyebrow">任务详情 · 版本 {task.version}</p><h2>{taskTitle(task)}</h2></div><Status task={task} /></header>
+    <header className="fc-detail-heading"><div><p className="fc-eyebrow">任务详情 · 版本 {task.version}</p><h2>{taskTitle(task)}</h2></div><div className="fc-actions"><Status task={task} /><TaskAttachmentList id={id} toolbar detail={data} /></div></header>
     <TaskProject task={task} changed={reload} />
-    {task.planning?.kind !== 'chat' && <TaskAttachmentList id={id} />}
     {error && <Message error>刷新失败：{error.message}。以下为上次读取的数据。</Message>}
     {action.error && <Message error>{action.error}</Message>}
-    {(!task.planning || task.planning.kind === 'plan') && <ol className="fc-stage-track" aria-label="三阶段确认">{(['plan', 'execution', 'delivery'] as const).map((stage, index) => <li key={stage} data-complete={approved(stage)} aria-current={currentStage === stage ? 'step' : undefined}>
+    {(!task.planning || task.planning.kind === 'plan') && <ol className="fc-stage-track" aria-label="计划与执行确认">{(['plan', 'execution'] as const).map((stage, index) => <li key={stage} data-complete={approved(stage)} aria-current={currentStage === stage ? 'step' : undefined}>
       <span className="fc-stage-number">{approved(stage) ? <Icon name="decision" /> : index + 1}</span><span>{STAGE_NAMES[stage]}<small>{approved(stage) ? '已确认当前版本' : currentStage === stage ? '等待你的确认' : '尚未放行'}</small></span>
     </li>)}</ol>}
     {task.planning?.kind !== 'chat' && <section className="fc-card"><h3>任务目标</h3><p className="fc-preserve">{task.goal}</p></section>}
     {chatApprovals && <section className="fc-card"><TaskConversation key={id} id={id} chatOnly approvals /></section>}
     {task.planning?.kind !== 'chat' && <MemoryPanel key={`memory:${id}`} detail={data} />}
     {task.blocker && <Message>{task.stage === 'waiting_input' && data.work_items.some(item => item.attempts) && !task.blocker.startsWith('总控') ? '任务等待处理，请查看总控说明或提交反馈。' : task.blocker}</Message>}
+    {!chatApprovals && <TaskDeliveryPanel detail={data} changed={reload} showResults={false} />}
     {task.planning?.kind === 'self_check' && <section className="fc-card"><h3>子 Agent 可达性自检</h3><p>按本次处理时的 Agent 配置逐项探测独立文本会话。可达只证明本次能响应；业务工具和执行能力仍需独立验收。</p><div className="fc-check-grid">
       {task.planning.checks?.map(check => <div key={check.agent_id ?? check.role} className="fc-check-row" data-status={check.status}><strong>{check.agent_name ?? roleName(check.role)}</strong><span>{check.status === 'reachable' ? '可达' : check.status === 'unreachable' ? '不可达' : '未检查'}</span><p>{check.detail}</p>{check.duration_ms !== undefined && <small>{check.duration_ms} ms · {check.checked_at && date(check.checked_at)}</small>}</div>)}
       {!task.planning.checks?.length && <p>等待总控读取子 Agent 配置…</p>}</div></section>}
@@ -141,6 +155,7 @@ export function TaskDetail({ id, back, showGuidance = true, chatApprovals = fals
       <div className="fc-actions"><Button variant="outline" disabled={action.busy} onClick={() => { void decision('reject') }}>退回修改</Button><Button variant="primary" disabled={action.busy || !!error} onClick={() => { review.current = data; setConfirm(currentStage) }}>审阅并确认</Button></div></section>}
     <TaskWorkRecords key={`records:${id}`} detail={data} agents={agents.data} />
     {actionable(task) && <div className="fc-task-footer"><span className="fc-muted">工作项 {data.work_items.length} 个 · 执行尝试 {data.work_items.reduce((sum, item) => sum + item.attempts, 0)} 个</span><StopTaskButton id={id} changed={reload} /></div>}
+    {!actionable(task) && <div className="fc-task-footer"><DeleteTaskButton task={task} changed={async () => { back() }} /></div>}
     <Modal open={!!confirm} onClose={() => { if (!action.busy) setConfirm(undefined) }} title={`确认${confirm ? STAGE_NAMES[confirm] : ''}`} closeLabel="关闭" className="fc-dialog"
       footer={<><Button variant="outline" disabled={action.busy} onClick={() => setConfirm(undefined)}>返回</Button><Button variant="primary" disabled={action.busy || !!error || task.version !== reviewed.task.version} onClick={() => { void decision('approve') }}>{action.busy ? '正在提交…' : confirm === 'plan' ? '确认计划并开始执行' : '授权并开始执行'}</Button></>}>
       <p><strong>{reviewed.task.title}</strong> · 版本 {reviewed.task.version}</p>
@@ -165,7 +180,7 @@ export function ClusterPage({ initialId, inbox = false, compose, projectId, canC
     <div className="fc-section-heading"><h3>{inbox ? '需要你的操作' : '全部任务'}<span className="fc-count">{shown.length}</span></h3><div className="fc-list-tools"><Input type="search" aria-label="搜索任务" placeholder="搜索任务" icon={<Icon name="search" />} value={query} onChange={event => setQuery(event.target.value)} />{!inbox && <select aria-label="任务状态" value={filter} onChange={event => setFilter(event.target.value)}><option value="all">全部状态</option><option value="active">进行中</option><option value="cancelled">已取消</option></select>}<Button variant="outline" aria-label="刷新任务" icon={<Icon name="refresh" />} onClick={() => { void reload() }} /></div></div>
     {error && <Message error>{error.message}<Button variant="outline" size="sm" onClick={() => { void reload() }}>重新连接</Button></Message>}
     {!data && !error && <Message>正在读取任务…</Message>}
-    {!!shown.length && <ul className="fc-task-list">{shown.map(task => <li key={task.id}><button type="button" className="fc-task-row" onClick={() => setId(task.id)}><span className="fc-task-symbol"><Icon name={task.stage === 'waiting_input' ? 'blocked' : 'review'} size={22} /></span><span className="fc-task-content"><strong>{task.title}</strong><span>{task.blocker ?? task.goal}</span><small>{date(task.updated_at)} · 版本 {task.version} · 工作项 {task.ticket_ids.length} 个</small></span><span className="fc-task-status"><Status task={task} /><span className="fc-task-link">{task.stage === 'planning' ? '查看总控进度' : task.stage.startsWith('awaiting_') ? '审阅确认' : '查看任务'} <Icon name="chevron-right" size={14} /></span></span></button></li>)}</ul>}
+    {!!shown.length && <ul className="fc-task-list">{shown.map(task => <li key={task.id} className="fc-task-row fc-task-item"><button type="button" className="fc-task-open" onClick={() => setId(task.id)}><span className="fc-task-symbol"><Icon name={task.stage === 'waiting_input' ? 'blocked' : 'review'} size={22} /></span><span className="fc-task-content"><strong>{task.title}</strong><span>{task.blocker ?? task.goal}</span><small>{date(task.updated_at)} · 版本 {task.version} · 工作项 {task.ticket_ids.length} 个</small></span><span className="fc-task-status"><Status task={task} /><span className="fc-task-link">{task.stage === 'planning' ? '查看总控进度' : task.stage.startsWith('awaiting_') ? '审阅确认' : '查看任务'} <Icon name="chevron-right" size={14} /></span></span></button>{canCreate && <DeleteTaskButton task={task} changed={reload} />}</li>)}</ul>}
     {data && !shown.length && <section className="fc-empty"><span className="fc-empty-icon"><Icon name={tasks.length ? 'inbox' : 'plus'} size={28} /></span><h3>{query ? '没有匹配的任务' : tasks.length ? '当前没有待处理任务' : canCreate ? '开始你的第一个协作任务' : '此项目没有任务记录'}</h3><p>{query ? '尝试更换关键词或状态筛选。' : tasks.length ? '新的确认和问题会出现在这里。' : canCreate ? '描述目标，由总控安排团队和计划，在每个阶段明确确认。' : '项目已从工作空间移除。'}</p>{!tasks.length && canCreate && <Button variant="primary" onClick={() => compose ? compose() : setCreating(true)}>给总控下达指令</Button>}</section>}
     {!inbox && projectId && <ProjectMemoryPanel key={projectId} id={projectId} standalone />}
     {creating && <NewTask close={() => setCreating(false)} changed={reload} created={setId} projectId={projectId ?? undefined} />}

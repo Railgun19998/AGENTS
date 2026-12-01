@@ -15,6 +15,20 @@ it('uses real stdio framing, disables inherited integrations, and consumes only 
     output: { role: 'researcher', reply: 'ready' }, thread_id: 'thread-test', turn_id: 'turn-test',
   })
 })
+it('keeps text sessions durable and resumes their exact thread without enabling tools', async () => {
+  const started: string[] = []
+  const configuration = { runtime: { version: 0, path: '', model: '', api_key_env: '' },
+    agent: { id: 'orchestrator', version: 0, role: 'orchestrator' as const, name: '总控', description: '', runtime: 'codex_app_server' as const,
+      model: '', enabled: true, agent_md: '', skills: [], prompts: [] },
+    text_session: { key: 'task', started: (id: string) => { started.push(id) } } }
+  await reasoner('persistent-start').run('orchestrator', 'first', {}, new AbortController().signal, configuration)
+  await reasoner('persistent-resume').run('orchestrator', 'rework', {}, new AbortController().signal,
+    { ...configuration, text_session: { ...configuration.text_session, id: started[0] } })
+  expect(started).toEqual(['thread-test', 'thread-test'])
+})
+it('accepts native context-compaction lifecycle events in a tool-free text session', async () => {
+  await expect(reasoner('context-compaction').run('orchestrator', 'continue', {}, new AbortController().signal)).resolves.toMatchObject({ thread_id: 'thread-test' })
+})
 it.each([
   ['unsafe-policy', '只读规划策略'], ['permission', '额外权限'], ['tool', '未授权工具'], ['broken', '无效的协议数据'], ['failed', '未成功结束'],
 ])('fails closed for %s', async (scenario, message) => {

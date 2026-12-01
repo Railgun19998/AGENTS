@@ -56,7 +56,8 @@ it('feeds earlier feedback and durable memory back into later planning calls', a
     await vi.waitFor(() => expect(host!.store.cluster.groups.get(id)?.planning?.state).toBe('completed'))
   }
   const prompt = JSON.parse(run.mock.calls.at(-1)![1])
-  expect(JSON.stringify(prompt.memory_context)).toContain('所有图表必须保留单位 MPa')
+  expect(prompt.memory_context.continued_session).toBe(true)
+  expect(host.orchestrator.memory.context(id, 'local-owner').recent.some(entry => entry.content === '所有图表必须保留单位 MPa')).toBe(true)
   expect(prompt.memory_context.trust).toBe('context')
   expect(detail(id).approvals).toEqual([])
 })
@@ -68,17 +69,18 @@ it('retains exact long Unicode originals through chunking and deduplicates owner
   expect(() => memory.note(id, { ...body, text: 'different' }, identity('unicode'))).toThrow('幂等键')
   expect(() => host!.store.memory.entries.add({ ...first[0]!, hash: 'different' })).toThrow('reused')
 })
-it('automatically compacts long history through the original Effects table and preserves source links', async () => {
+it('retains long active history without automatic model calls and preserves manual extraction links', async () => {
   const id = await create()
   for (let n = 0; n < 4; n++) await host!.request('POST', `task-groups/${id}/memory/notes`,
     { expected_version: detail(id).task.version, text: '第' + n + '项约束：' + '原始资料。'.repeat(1400) }, { 'idempotency-key': 'long-' + n })
-  await vi.waitFor(() => expect(host!.store.memory.summaries.latest(id, '@master')?.revision).toBeGreaterThan(0))
+  expect(host!.store.memory.jobs.list(id)).toEqual([])
+  await manualCompact(id)
   await vi.waitFor(() => expect(host!.store.memory.jobs.list(id).filter(job => job.state === 'running' || job.state === 'queued')).toEqual([]))
   expect(host!.orchestrator.memory.context(id, 'local-owner').complete).toBe(true)
   const summary = host!.store.memory.summaries.latest(id, '@master')!
   expect(summary.thread_id).toBe('master-memory-session')
   expect(summary.items.every(item => item.source_ids.every(seq => host!.store.memory.entries.get(seq)?.task_group_id === id))).toBe(true)
-  expect(host!.store.memory.entries.list(id, undefined, 0, 100)).toHaveLength(11)
+  expect(host!.store.memory.entries.list(id, undefined, 0, 100)).toHaveLength(7)
   expect(host!.store.memory.entries.list(id, '@master').some(entry => entry.kind === 'model.output')).toBe(true)
 })
 it('keeps earlier summary versions, original inputs and native provenance after repeated compaction', async () => {
@@ -129,10 +131,14 @@ it('rejects a late result based on a superseded summary version', async () => {
   let finish!: (value: ReasoningResult) => void, input = ''
   const pending = memory.run(first.id, { run: async (_role, text) => { input = text; return new Promise(resolve => { finish = resolve }) } }, config(), new AbortController().signal)
   memory.note(id, { expected_version: detail(id).task.version, text: '新记录' }, identity('new'))
-  const second = await manualCompact(id)
+  const queued = memory.compact(id, { expected_version: detail(id).task.version }, identity('coalesced'))!
+  expect(queued.id).toBe(first.id)
+  host!.store.memory.summaries.add({ id: 'newer-summary', task_group_id: id, scope: '@master', revision: 1, through_seq: 0,
+    source_ids: [], input_hash: '', hash: '', created_at: new Date().toISOString(), items: [], runtime: 'codex_app_server', model: '',
+    thread_id: '', turn_id: '', job_id: 'other', configuration_hash: '' })
   finish(await summarise('orchestrator', input, {}, new AbortController().signal)); await pending
   expect(host!.store.memory.jobs.get(first.id)?.state).toBe('failed')
-  expect(host!.store.memory.summaries.latest(id, '@master')?.id).toBe(second.summary_id)
+  expect(host!.store.memory.summaries.latest(id, '@master')?.id).toBe('newer-summary')
 })
 it('hands cited facts to a dependent role without leaking other private ticket history', async () => {
   const id = await create(), [source, target, other] = await tickets(id), memory = host!.orchestrator.memory

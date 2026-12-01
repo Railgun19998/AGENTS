@@ -40,7 +40,7 @@ export interface Reachability {
 export interface PlanningJob {
   id: string; kind: 'plan' | 'self_check' | 'chat' | 'diagnostic'; state: 'queued' | 'running' | 'failed' | 'completed' | 'cancelled'; feedback: string
   retry_kind?: 'plan' | 'self_check' | 'chat'
-  error?: string; checks?: Reachability[]
+  error?: string; diagnostic?: import('./planning-error.ts').PlanningDiagnostic; checks?: Reachability[]
 }
 export interface ExecutionScope {
   permission_mode?: import('./workflow-permissions.ts').PermissionMode
@@ -76,11 +76,14 @@ export interface TaskGroup {
   /** Absent on legacy tasks until their owner explicitly assigns a project. */
   project_id?: string
   reply?: string
+  /** Removed from task and conversation lists; historical sources remain available. */
+  deleted_at?: string
 }
 export interface ClusterEvent {
   seq: number; task_group_id: string; type: string; at: string; version: number; data: Record<string, unknown>
 }
 export interface TaskGroupDetail {
+  delivery?: import('./delivery-model.ts').TaskDeliveryState
   attachments?: import('./attachment-model.ts').AttachmentRef[]
   task: TaskGroup; plan?: PlanRevision; envelope?: ExecutionEnvelope; grant?: ExecutionGrant; approvals: StageApproval[]
   events: ClusterEvent[]; last_seq: number
@@ -120,7 +123,7 @@ export interface TaskMessage {
   forwarded?: import('./steering.ts').SteeringReceipt
   steering?: import('./steering.ts').SteeringReceipt
   steering_key?: string; steering_target_id?: string
-  control?: { action: 'replan' | 'resume' | 'pause' | 'stop' | 'approve_plan' | 'approve_plan_and_execution' | 'approve_execution' | 'reject_plan' | 'reject_execution'; version: number; planning_id?: string }
+  control?: { action: 'replan' | 'resume' | 'pause' | 'stop' | 'approve_plan' | 'approve_plan_and_execution' | 'approve_execution' | 'reject_plan' | 'reject_execution' | 'approve_delivery' | 'reject_delivery'; version: number; planning_id?: string }
 }
 export interface SavePlan extends Versioned { steps: PlanStep[]; execution?: ExecutionScope }
 export interface SaveEnvelope extends Versioned, ExecutionScope {}
@@ -138,12 +141,13 @@ export function taskStatus(task: TaskGroup): string {
     return task.planning?.kind === 'self_check' ? '总控正在自检' : task.planning?.kind === 'chat' ? '总控正在回复' : '总控正在规划'
   }
   return ({ awaiting_plan_approval: '等待计划确认', preparing_execution: '待准备执行包', awaiting_execution_approval: '等待执行确认',
-    waiting_input: '等待处理', running: '正在执行', verifying: '待成果验收', awaiting_delivery_approval: '等待交付确认', delivering: '正在交付',
+    waiting_input: '等待处理', running: '正在执行', verifying: '待成果验收', awaiting_delivery_approval: '正在整理成果', delivering: '正在交付',
     completed: '已完成', cancelling: '正在停止', cancelled: '已取消', self_checked: '自检已结束', replied: '已回复' })[task.stage]
 }
 
 /** All writes are called inside the SAME repository transaction as native Ticket mutations. */
 export interface ClusterRepository {
+  deliveries: import('./delivery-model.ts').DeliveryRepository
   attachments: import('./attachments.ts').TaskAttachments
   projects: { get(id: string): TaskProject | undefined; list(): TaskProject[]; add(project: TaskProject): void; save(project: TaskProject): void }
   groups: { get(id: string): TaskGroup | undefined; save(group: TaskGroup): void; list(): TaskGroup[] }

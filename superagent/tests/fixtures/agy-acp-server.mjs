@@ -6,7 +6,7 @@ export function serveAgy(scenario, args) {
   if (args.includes('--dangerously-skip-permissions') !== full || args.includes('--sandbox') === full) process.exit(21)
   const send = value => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\n')
   const configOptions = [{ id: 'thought_level', type: 'select', currentValue: 'high', options: [{ value: 'high', name: 'High' }] }]
-  let promptId, sessionId = 'native-cli', mode, model, effort
+  let promptId, sessionId = 'native-cli', mode, model, effort, prompts = 0
   const update = value => send({ method: 'session/update', params: { sessionId: scenario === 'foreign' ? 'wrong-session' : sessionId, update: value } })
   const finish = text => {
     update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
@@ -33,20 +33,28 @@ export function serveAgy(scenario, args) {
       effort = p.value
       send({ id: message.id, result: { configOptions: configOptions.map(o => ({ ...o, currentValue: effort })) } })
     } else if (message.method === 'session/prompt') {
+      if (scenario === 'guidance') {
+        if (p.sessionId !== sessionId) process.exit(40)
+        prompts++; promptId = message.id
+        if (prompts === 1) setTimeout(() => finish('{"state":"ready","summary":"initial"}'), 100)
+        else finish(JSON.stringify({ state: 'ready', summary: p.prompt[0].text, prompts, pid: process.pid }))
+        return
+      }
       if (scenario === 'image' && (p.prompt[1]?.type !== 'image' || p.prompt[1].mimeType !== 'image/png' || p.prompt[1].data !== 'aW1hZ2U=')) process.exit(31)
       if (scenario === 'single-agent' && !args.includes('--add-dir')) process.exit(32)
       promptId = message.id
-      if (!mode || !p.prompt[0].text.includes('本次身份：analyst') || !p.prompt[0].text.includes('JSON Schema')) process.exit(23)
+      if (!mode || !['analyst', 'verifier'].some(role => p.prompt[0].text.includes(`本次身份：${role}`)) || !p.prompt[0].text.includes('JSON Schema')) process.exit(23)
       if (scenario.endsWith('-model') && model !== (scenario === 'selected-model' ? 'agent-model' : 'runtime-model')) process.exit(24)
       if (scenario === 'effort' && (model !== 'runtime-model' || effort !== 'high')) process.exit(25)
       if (scenario === 'rpc-error') { send({ id: message.id, error: { code: -32603, message: 'secret=never-expose' } }); return }
       if (scenario === 'malformed') { process.stdout.write('not JSON\n'); return }
       if (scenario === 'mode-drift') { update({ sessionUpdate: 'current_mode_update', currentModeId: 'auto' }); return }
       update({ sessionUpdate: 'tool_call', toolCallId: 'read-1', kind: 'read', title: 'Read fixture' })
-      if (['approval', 'denied', 'missing-once', 'cancel', 'foreign-permission', 'read-only'].includes(scenario)) {
+      if (['approval', 'denied', 'denied-sensitive', 'missing-once', 'cancel', 'foreign-permission', 'read-only'].includes(scenario)) {
         send({ id: 'permission-1', method: 'session/request_permission', params: {
           sessionId: scenario === 'foreign-permission' ? 'wrong' : sessionId,
-          toolCall: { toolCallId: 'command-1', kind: 'execute', title: 'Inspect fixture', rawInput: { CommandLine: 'Write-Output fixture', Cwd: p.cwd } },
+          toolCall: { toolCallId: 'command-1', kind: 'execute', title: 'Inspect fixture', rawInput: { CommandLine: 'Write-Output fixture', Cwd: p.cwd,
+            ...scenario === 'denied-sensitive' ? { password: 'synthetic-sensitive-value' } : {} } },
           options: [{ optionId: 'persist-all', kind: 'allow_always', name: 'Always' },
             ...scenario === 'missing-once' ? [] : [{ optionId: 'one-operation', kind: 'allow_once', name: 'Once' }],
             { optionId: 'no', kind: 'reject_once', name: 'Reject' }] } })

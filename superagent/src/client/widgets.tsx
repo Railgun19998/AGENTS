@@ -2,7 +2,7 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { SetupProblem } from '../setup.ts'
 import { Button, Icon, InfoTip, Modal, StateDot, type DotState, type IconName } from './controls.tsx'
-import { inlines, linkify, markdownBlocks, type Inline } from './markdown.ts'
+import { inlines, isLocalFileLink, linkify, markdownBlocks, type Inline } from './markdown.ts'
 import { Diagram, MathText, VisualImage } from './visuals.tsx'
 import { useAction, usePanel, usePanelData } from './provider.tsx'
 import { settingsRoute, type SettingsGroup } from './route.ts'
@@ -48,7 +48,10 @@ export function KeyValues({ rows }: { rows: [string, ReactNode][] }) {
 function Inlines({ parts, scopeId }: { parts: Inline[]; scopeId?: string }) {
   return <>{parts.map((part, index) => part.kind === 'bold' ? <strong key={index}>{part.text}</strong>
     : part.kind === 'code' ? <code key={index} className="dt-code">{part.text}</code>
-    : part.kind === 'link' ? <a key={index} className="dt-inline-link" href={part.url} title={part.url} {...external}>{part.text}</a>
+    : part.kind === 'link' ? isLocalFileLink(part.url)
+      ? scopeId ? <a key={index} className="dt-inline-link" href={`/orchestrator/api/file-links/preview?scope_id=${encodeURIComponent(scopeId)}&path=${encodeURIComponent(part.url)}`} title={part.url} {...external}>{part.text}</a>
+        : <span key={index} title={part.url}>{part.text}</span>
+      : <a key={index} className="dt-inline-link" href={part.url} title={part.url} {...external}>{part.text}</a>
     : part.kind === 'image' ? <VisualImage key={index} source={part.url} alt={part.text} scopeId={scopeId} />
     : part.kind === 'math' ? <MathText key={index} code={part.text} />
     : <Fragment key={index}>{part.text}</Fragment>)}</>

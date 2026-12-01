@@ -2,14 +2,30 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { taskSteering } from '../src/cluster/steering.ts'
-import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
+import type { Reasoner, LiveTurn } from '../src/executor/adapters/codex-reasoner.ts'
 import { steeringHost, identity } from './fixtures/steering.ts'
+import { GuidanceInbox, guidanceAccepted } from '../src/executor/adapters/guidance-inbox.ts'
 
 const hosts: ReturnType<typeof steeringHost>[] = []
+it('persists queued guidance and later updates the promoted task message without repeating delivery', async () => {
+  const inbox = new GuidanceInbox(), { h, id, target, message, steer, finish } = await busyMaster()
+  steer.mockImplementationOnce(async text => inbox.enqueue(text))
+  const input = { target_id: target.id }, command = identity()
+  const accepted = await h.orchestrator.steerMessage(id, message.id, input, command)
+  expect(accepted).toMatchObject({ state: 'steered', steering: { state: 'queued' } })
+  expect(taskSteering(h.store).view(id, 'local-owner').receipts.at(-1)?.state).toBe('queued')
+  expect(h.store.memory.entries.list(id).some(entry => entry.content === message.text)).toBe(false)
+  for (const input of inbox.take()) input.confirm(guidanceAccepted)
+  await vi.waitFor(() => expect(h.store.cluster.events.recent(id).filter(event => event.type === 'conversation.steered').at(-1)?.data.steering).toMatchObject({ state: 'delivered' }))
+  expect(h.store.memory.entries.list(id).filter(entry => entry.content === message.text)).toHaveLength(1)
+  const replay = await taskSteering(h.store).send(id, { target_id: target.id, text: message.text }, { actor: 'local-owner', idempotency_key: accepted.steering!.key })
+  expect(replay.state).toBe('delivered'); expect(steer).toHaveBeenCalledOnce()
+  finish(); await h.effects.idle()
+})
 afterEach(async () => { for (const h of hosts.splice(0)) await h.close() })
 async function busyMaster(state: 'delivered' | 'unknown' | 'rejected' = 'delivered') {
   let finish!: () => void
-  const steer = vi.fn(async () => ({ state, code: state, message: '受控回执' }))
+  const steer = vi.fn<LiveTurn['steer']>(async () => ({ state, code: state, message: '受控回执' }))
   const run = vi.fn<Reasoner['run']>(async (_r, input, _s, signal, _c, _session, observe) => {
     if (JSON.parse(input).purpose === 'task_message') return { thread_id: 'master', turn_id: 'reply', output: { reply: '排队处理完成', forward: null } }
     observe?.({ thread_id: 'original-master', turn_id: 'original-turn', steer })
@@ -90,6 +106,20 @@ it('keeps rejected steering queued for normal master processing', async () => {
   expect(run.mock.calls.filter(row => JSON.parse(row[1]).purpose === 'task_message').map(row => JSON.parse(row[1]).message))
     .toEqual([message.text, second.text])
 })
+it('does not pause another conversation while steering delivery is awaiting acknowledgement', async () => {
+  const { h, id, target, message, steer, run, finish } = await busyMaster()
+  let acknowledge!: () => void
+  steer.mockImplementationOnce(() => new Promise(resolve => { acknowledge = () => resolve({ state: 'delivered', code: 'delivered', message: '已接收' }) }))
+  const delivery = h.orchestrator.steerMessage(id, message.id, { target_id: target.id }, identity())
+  await vi.waitFor(() => expect(acknowledge).toBeTypeOf('function'))
+  run.mockImplementationOnce(async () => ({ thread_id: 'outside', turn_id: 'outside', output: { title: '独立对话', reply: '正常回复' } }))
+  try {
+    const other = await h.request('POST', 'conversations', { text: '引导期间的其他对话' }, { 'idempotency-key': 'outside-chat' })
+    await vi.waitFor(() => expect(h.orchestrator.conversations.page(other.body.conversation.id, 'local-owner').messages[0]?.state).toBe('replied'))
+    expect(h.orchestrator.queuedMessages(id, 'local-owner').items[0]?.state).toBe('steering')
+  } finally { acknowledge(); await delivery; finish() }
+  await h.effects.idle()
+})
 
 it('does not requeue unknown delivery or replay a durable interrupted promotion after recovery', async () => {
   const { h, id, target, message, steer, run, finish } = await busyMaster('unknown')
@@ -120,14 +150,14 @@ it('promotes to an explicitly selected native worker, preserving one task, attem
   const run = vi.fn<Reasoner['run']>(async (_r, input, _s, signal) => {
     if (JSON.parse(input).purpose === 'master_communication') return { thread_id: 'communication', turn_id: 'reply', output: { reply: '已完成', questions: [] } }
     await new Promise<void>(resolve => { finish = resolve; signal.addEventListener('abort', () => resolve(), { once: true }) })
-    return { thread_id: 'master', turn_id: 'reply', output: { title: '占用总控', reply: '完成' } }
+    return { thread_id: 'master', turn_id: 'reply', output: { reply: '完成', forward: null } }
   })
   const h = steeringHost('steer', undefined, { run }); hosts.push(h)
-  await h.request('POST', 'task-groups', { goal: '占用总控' }, { 'idempotency-key': 'busy' })
-  await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
   const d = h.start(), id = d.task.id
   await vi.waitFor(() => expect(taskSteering(h.store).view(id, 'local-owner').targets.some(t => t.available)).toBe(true))
   const target = taskSteering(h.store).view(id, 'local-owner').targets.find(t => t.available)!
+  h.orchestrator.message(id, { text: '本任务的总控长回复' }, identity())
+  await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
   const csv = await h.store.cluster.attachments.save({ name: 'values.csv', data: Buffer.from('score\n407').toString('base64') }, 'local-owner')
   const message = h.orchestrator.message(id, { text: '对照附件补充对比表', attachment_ids: [csv.id] }, identity())
   const grant = h.store.cluster.grants.get(d.task.grant_id!)
@@ -144,5 +174,5 @@ it('promotes to an explicitly selected native worker, preserving one task, attem
   expect(h.engine.taskGroup(id, 'local-owner').work_items).toMatchObject([{ attempts: 1, outcome: 'completed' }])
   expect(h.store.cluster.grants.get(grant!.id)).toEqual(grant)
   finish(); await h.effects.idle()
-  expect(run.mock.calls.filter(row => JSON.parse(row[1]).purpose === 'task_message')).toHaveLength(0)
+  expect(run.mock.calls.filter(row => JSON.parse(row[1]).purpose === 'task_message').map(row => JSON.parse(row[1]).message)).toEqual(['本任务的总控长回复'])
 })

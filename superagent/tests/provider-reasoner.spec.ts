@@ -2,13 +2,14 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { createServer, type Server, type RequestListener } from 'node:http'
 import { ProviderReasoner, providerModels } from '../src/executor/adapters/provider-reasoner.ts'
 import type { ReasoningConfiguration } from '../src/cluster/configuration-model.ts'
+import type { LiveTurn } from '../src/executor/adapters/codex-reasoner.ts'
 
 let server: Server | undefined
 afterEach(async () => { server?.closeAllConnections(); if (server) await new Promise<void>(resolve => server!.close(() => resolve())); server = undefined })
 const proxy = { mode: 'direct' as const, url: '', no_proxy: '' }
 const schema = { type: 'object', properties: { reply: { type: 'string' } }, required: ['reply'] }
 const completion = (output: unknown) => ({ id: 'supplier-completion-id', choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify(output) } }] })
-it('sends image bytes and labelled PDF pages as vision input and reports a rejecting model without retry', async () => {
+it.each(['plan', 'task_message'] as const)('sends image bytes and labelled PDF pages in %s and reports a rejecting model without retry', async purpose => {
   let captured: any, count = 0, reject = false
   const url = await endpoint(async (req, res) => {
     const chunks = []; for await (const chunk of req) chunks.push(chunk)
@@ -16,16 +17,40 @@ it('sends image bytes and labelled PDF pages as vision input and reports a rejec
     res.statusCode = reject ? 400 : 200; res.end(JSON.stringify(reject ? {} : completion({ reply: 'seen' })))
   })
   const config = configuration(url)
+  config.prompt_purpose = purpose; config.mode = 'plan'
   config.attachments = [{ id: 'scan', name: 'scan.pdf', media_type: 'application/pdf', bytes: 1, sha256: 'hash', created_at: '', kind: 'pdf', data: 'cGRm',
     pages: [{ page: 1, data: 'aW1hZ2UtMQ==', width: 100, height: 100, text: '' }, { page: 2, data: 'aW1hZ2UtMg==', width: 100, height: 100, text: '' }] }]
   const adapter = new ProviderReasoner({ apiKey: () => 'fixture' })
   await adapter.run('orchestrator', '识别扫描件', schema, new AbortController().signal, config)
   expect(captured.messages[1].content).toHaveLength(3)
+  expect(captured.model).toBe('user-selected-model')
+  expect(captured.tools).toBeUndefined()
   expect(captured.messages[1].content[0].text).toContain('scan.pdf · 第 2 页')
   expect(captured.messages[1].content[1]).toEqual({ type: 'image_url', image_url: { url: 'data:image/png;base64,aW1hZ2UtMQ==' } })
   reject = true
   await expect(adapter.run('orchestrator', '识别扫描件', schema, new AbortController().signal, config)).rejects.toThrow('拒绝图片 / PDF 页面输入')
   expect(count).toBe(2)
+})
+it('keeps later image guidance out of the text-only context limit in a planning call', async () => {
+  let captured: any, count = 0, active: LiveTurn | undefined
+  const url = await endpoint(async (req, res) => {
+    const chunks = []; for await (const chunk of req) chunks.push(chunk)
+    captured = JSON.parse(Buffer.concat(chunks).toString()); count++
+    if (count === 1) await new Promise(yes => setTimeout(yes, 100))
+    res.end(JSON.stringify(completion({ reply: 'seen' })))
+  })
+  const config = configuration(url); config.prompt_purpose = 'plan'; config.mode = 'plan'
+  const running = new ProviderReasoner({ apiKey: () => 'fixture' }).run('orchestrator', 'Start planning', schema, new AbortController().signal, config, undefined,
+    turn => { if (turn) active = turn })
+  await vi.waitFor(() => expect(active).toBeDefined())
+  const data = Buffer.alloc(2 * 1024 * 1024, 1).toString('base64')
+  const delivery = await active!.steer('Read the added image', [{ id: 'late', name: 'late.png', kind: 'image', media_type: 'image/png', data,
+    bytes: 2 * 1024 * 1024, sha256: 'hash', created_at: '' }])
+  await expect(delivery.confirmation).resolves.toMatchObject({ state: 'delivered' })
+  await expect(running).resolves.toMatchObject({ output: { reply: 'seen' } })
+  expect(count).toBe(2)
+  expect(captured.messages.at(-1).content[1].image_url.url).toBe('data:image/png;base64,' + data)
+  expect(captured.tools).toBeUndefined()
 })
 async function endpoint(handler: RequestListener) {
   server = createServer(handler)
@@ -93,7 +118,7 @@ it('uses the chosen endpoint, key and arbitrary Agent model with instructions, J
   for (const text of ['自定义总控说明', '保留证据', '使用中文', '保留历史引用', 'JSON Schema', '普通 Agent 模式']) expect(request.messages[0].content).toContain(text)
   expect(JSON.stringify([request, config, result])).not.toContain('fixture-secret')
   expect(result).toMatchObject({ output: { reply: '已收到' }, turn_id: 'supplier-completion-id' })
-  expect(result.thread_id).toMatch(/^api-/); expect(adapter.supportsSteering).toBe(false)
+  expect(result.thread_id).toMatch(/^api-/); expect(adapter.supportsSteering).toBe(true)
 })
 it('inherits the runtime model only when the Agent model is blank, without inventing a provider default', async () => {
   let model = ''
@@ -140,7 +165,7 @@ it('validates nested anyOf, array members and unknown fields instead of acceptin
     { type: 'object', additionalProperties: false, properties: { steps: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 } } }, required: ['steps'] },
     { type: 'object', additionalProperties: false, properties: { reply: { type: 'string', minLength: 1 } }, required: ['reply'] },
   ] } }, required: ['response'] }
-  const outputs = [{ response: '{"reply":"wrong type"}' }, { response: { steps: ['valid', 7], extra: true } }, { response: { reply: 'corrected' } }]
+  const outputs = [{ response: 'not an encoded object' }, { response: { steps: ['valid', 7], extra: true } }, { response: { reply: 'corrected' } }]
   const url = await endpoint((_req, res) => res.end(JSON.stringify(completion(outputs[requests++]))))
   const result = await new ProviderReasoner({ apiKey: () => 'fixture' }).run('orchestrator', 'test', strictSchema, new AbortController().signal, configuration(url))
   expect(requests).toBe(3); expect(result.output).toEqual(outputs[2])
@@ -196,4 +221,38 @@ it('cancels a pending HTTP request and times out without retries', async () => {
 it('fetches dynamic API model IDs without a hardcoded model list', async () => {
   const url = await endpoint((_req, res) => res.end(JSON.stringify({ data: [{ id: 'new-model-2030' }, { id: 'custom-finetune' }] })))
   expect((await providerModels(configuration(url).runtime, proxy, 'fixture')).models.map(item => item.id)).toEqual(['new-model-2030', 'custom-finetune'])
+})
+it('consumes guidance in the existing API loop and confirms it only after the next response', async () => {
+  const inputs: any[] = []
+  let release!: () => void, live: import('../src/executor/adapters/codex-reasoner.ts').LiveTurn | undefined
+  const url = await endpoint(async (req, res) => {
+    const chunks = []; for await (const chunk of req) chunks.push(chunk)
+    inputs.push(JSON.parse(Buffer.concat(chunks).toString()))
+    if (inputs.length === 1) await new Promise<void>(resolve => { release = resolve })
+    res.end(JSON.stringify(completion({ reply: inputs.length === 1 ? 'initial' : 'supplement-marker' })))
+  })
+  const adapter = new ProviderReasoner({ apiKey: () => 'fixture' })
+  const running = adapter.run('orchestrator', 'original', schema, new AbortController().signal, configuration(url), undefined, turn => { if (turn) live = turn })
+  await vi.waitFor(() => expect(release).toBeTypeOf('function'))
+  const delivery = await live!.steer('supplement-marker')
+  expect(delivery.state).toBe('queued'); expect(inputs).toHaveLength(1)
+  release()
+  await expect(delivery.confirmation).resolves.toMatchObject({ state: 'delivered' })
+  expect((await running).output).toEqual({ reply: 'supplement-marker' })
+  expect(inputs).toHaveLength(2)
+  expect(inputs[1].messages.filter((message: any) => message.content === 'supplement-marker')).toHaveLength(1)
+  expect(inputs[1].messages).toContainEqual({ role: 'assistant', content: '{"reply":"initial"}' })
+  expect((await live!.steer('too late')).state).toBe('rejected')
+})
+it('does not send queued API guidance after the original call is cancelled', async () => {
+  let live: import('../src/executor/adapters/codex-reasoner.ts').LiveTurn | undefined, requests = 0
+  const url = await endpoint((_req, _res) => { requests++ })
+  const abort = new AbortController(), adapter = new ProviderReasoner({ apiKey: () => 'fixture' })
+  const running = adapter.run('orchestrator', 'original', schema, abort.signal, configuration(url), undefined, turn => { if (turn) live = turn })
+  const failed = expect(running).rejects.toThrow('取消')
+  await vi.waitFor(() => expect(requests).toBe(1))
+  const delivery = await live!.steer('never sent'); abort.abort()
+  await failed
+  await expect(delivery.confirmation).resolves.toMatchObject({ state: 'rejected' })
+  expect(requests).toBe(1)
 })

@@ -2,6 +2,8 @@
 
 This document explains what the agents read, what a team can edit, and when changes take effect. It builds on [000 Philosophy](000-philosophy.md) through [003 Execution](003-execution.md). Prompt text is written in English.
 
+Scope: the sections below describe the upstream DSH/GitHub/Feishu Session prompts managed by `src/app/prompts.ts`. The AGENTS Windows local workbench has a separate master assembly path in `src/cluster/master-prompts.ts` and `src/executor/adapters/agent-instructions.ts`, documented in the workspace development guide and `docs/windows-cluster.md`. Its editable AGENTS.md field is only the profile's `agent_md`; shared rules, invocation scenes, runtime constraints, schemas and context are supplied separately. The local master does not load `prompts/orchestrator.md` or `prompts/dispatch.md` through this upstream composition path.
+
 ## What a team writes
 
 A team can edit three team sections, add skills, and override every built-in system-prompt part. Most defaults live under `prompts/` and `skills/`. Tool descriptions, notices and cards remain in code and cannot be edited through prompt settings.

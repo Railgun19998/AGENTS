@@ -1,0 +1,150 @@
+// @vitest-environment jsdom
+import { act, useState } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { PanelProvider } from '../src/client/provider.tsx'
+import { TaskDeliveryPanel } from '../src/client/task-delivery.tsx'
+import { ChatApprovals } from '../src/client/task-approvals.tsx'
+import { TaskAttachmentList } from '../src/client/attachments.tsx'
+import { TaskConversation } from '../src/client/agents.tsx'
+import { prepareVisuals } from '../src/cluster/visuals.ts'
+import type { TaskGroupDetail } from '../src/cluster/model.ts'
+import type { T } from '../src/client/text.ts'
+import { clusterHost } from './fixtures/cluster.ts'
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+let h: ReturnType<typeof clusterHost>, root: Root, container: HTMLDivElement, detail: TaskGroupDetail
+let posts: any[], loseReceipt: boolean, changed: () => Promise<void>
+const click = async (label: string) => {
+  const button = [...document.querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent?.trim() === label)!
+  expect(button).toBeTruthy(); await act(async () => button.click()); await flush()
+}
+async function flush() { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) }) }
+function View({ chat = false }: { chat?: boolean }) {
+  const [current, setCurrent] = useState(detail)
+  changed = async () => { setCurrent(h.engine.taskGroup(detail.task.id, 'local-owner')) }
+  return <PanelProvider loadState={false} t={((key: string) => key) as T}>{chat
+    ? <ChatApprovals id={detail.task.id} changed={changed} /> : <TaskDeliveryPanel detail={current} changed={changed} />}</PanelProvider>
+}
+beforeEach(() => {
+  h = clusterHost(); posts = []; loseReceipt = false
+  detail = h.engine.createTaskGroup({ title: '最终成果', goal: '核查真实文件' }, { actor: 'local-owner', idempotency_key: crypto.randomUUID() })
+  const planHash = 'sha256:' + '1'.repeat(64), manifestHash = 'sha256:' + '2'.repeat(64)
+  detail.task.stage = 'awaiting_delivery_approval'; detail.task.plan_id = 'delivery-plan'; detail.task.ticket_ids = ['maker', 'checker']
+  h.store.cluster.groups.save(detail.task)
+  h.store.cluster.plans.add({ id: 'delivery-plan', task_group_id: detail.task.id, revision: 1, hash: planHash, created_at: '', steps: [] })
+  const artifact = { id: 'result-file', name: '核查结果.txt', revision: 1, sha256: '3'.repeat(64), bytes: 5, media_type: 'text/plain',
+    ticket_id: 'maker', assignment_id: 'make-attempt', agent_id: 'executor', plan_hash: planHash, created_at: '' }
+  h.store.cluster.deliveries.save(detail.task.id, { artifacts: [artifact], checks: [{ artifact_id: artifact.id, sha256: artifact.sha256, status: 'passed', method: '核对需求', evidence: '已保留零值与缺失值',
+    id: 'check', ticket_id: 'checker', assignment_id: 'check-attempt', agent_id: 'verifier', plan_hash: planHash, created_at: '' }],
+    manifest: { id: 'manifest', hash: manifestHash, plan_hash: planHash, artifact_ids: [artifact.id], check_ids: ['check'], created_at: '' } })
+  for (const [id, assignment] of [['maker', 'make-attempt'], ['checker', 'check-attempt']]) h.store.tickets.save({ id: id!, title: id!, decisionId: '', mandate: {} as any, channels: [], inputs: [], undelivered: [],
+    assignments: [{ id: assignment!, state: 'ended', createdAt: '', report: { state: 'ready', summary: '已检查', at: '' } }], origin: { triggerId: detail.task.trigger_id, triggerIds: [detail.task.trigger_id] }, ended: { outcome: 'completed', by: 'executor', at: '' }, createdAt: '', updatedAt: '' })
+  detail = h.engine.taskGroup(detail.task.id, 'local-owner')
+  container = document.createElement('div'); document.body.append(container); root = createRoot(container)
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit = {}) => {
+    const headers = new Headers(init.headers), body = init.body ? JSON.parse(String(init.body)) : undefined
+    if (init.method === 'POST') posts.push({ url, body, key: headers.get('idempotency-key') })
+    const result = await h.request(init.method ?? 'GET', url, init.body, Object.fromEntries(headers.entries()))
+    if (loseReceipt && init.method === 'POST') { loseReceipt = false; throw new TypeError('lost reply') }
+    return new Response(JSON.stringify(result.body), { status: result.status, headers: { 'content-type': 'application/json' } })
+  })
+})
+afterEach(() => { act(() => root.unmount()); container.remove(); h.close(); vi.unstubAllGlobals() })
+it('shows completed files and evidence without a delivery confirmation action', async () => {
+  detail.task.stage = 'completed'; detail.delivery!.manifest!.completed_at = new Date().toISOString()
+  await act(async () => root.render(<View />))
+  expect(container.textContent).toContain('核查结果.txt'); expect(container.textContent).toContain('任务已完成')
+  expect(container.querySelector('a')!.getAttribute('href')).toContain('/results/result-file/download')
+  expect(container.textContent).not.toContain('确认交付'); expect(document.querySelector('[role="dialog"]')).toBeNull()
+  expect(posts).toEqual([])
+})
+it('never opens a delivery approval modal for a legacy pending snapshot', async () => {
+  await act(async () => root.render(<View chat />)); await flush()
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
+  expect(container.textContent).not.toContain('确认正式交付'); expect(posts).toEqual([])
+})
+it('shows the actual verification blocker and still allows necessary rework', async () => {
+  detail.task.stage = 'verifying'; detail.task.blocker = '本轮成果缺少独立验收记录'
+  await act(async () => root.render(<View />))
+  expect(container.textContent).toContain('本轮成果缺少独立验收记录')
+  expect(container.textContent).toContain('交给总控安排返工或补充验收')
+  expect(container.textContent).not.toContain('确认交付')
+})
+it('keeps archived results downloadable from the toolbar before the next round has any files', async () => {
+  detail.task.stage = 'planning'; delete detail.delivery!.manifest
+  detail.delivery!.archived_artifact_ids = detail.delivery!.artifacts.map(item => item.id)
+  await act(async () => root.render(<PanelProvider loadState={false} t={((key: string) => key) as T}><TaskAttachmentList id={detail.task.id} toolbar detail={detail} /></PanelProvider>)); await flush()
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="任务文件（1）"]')!.click())
+  expect(container.textContent).toContain('历史成果版本')
+  expect(container.textContent).toContain('本轮尚未登记新成果')
+  expect(container.querySelector('a')!.getAttribute('href')).toContain('/results/result-file/download')
+})
+it('keeps completed output files in the chat toolbar with preview, download and immutable verification evidence', async () => {
+  detail.task.stage = 'completed'; h.store.cluster.groups.save(detail.task)
+  detail.delivery!.manifest!.confirmed_at = new Date().toISOString(); h.store.cluster.deliveries.save(detail.task.id, detail.delivery!)
+  const input = await h.request('POST', 'attachments', { name: '输入.txt', data: btoa('input') }, { 'idempotency-key': crypto.randomUUID() })
+  h.store.cluster.attachments.bind([input.body.id], detail.task.id, 'local-owner')
+  await act(async () => root.render(<PanelProvider loadState={false} t={((key: string) => key) as T}><TaskConversation id={detail.task.id} title="最终成果" chatOnly /></PanelProvider>))
+  await flush()
+  expect(container.querySelector('[aria-label="成果与交付"]')).toBeNull()
+  expect(container.querySelector('.fc-delivery-results')).toBeNull()
+  const trigger = container.querySelector<HTMLButtonElement>('[aria-label="任务文件（2）"]')!
+  expect(trigger.closest('.fc-conversation-heading')).toBeTruthy()
+  await act(async () => trigger.click()); await flush()
+  const menu = container.querySelector('.fc-attachment-menu')!
+  expect(menu.textContent).toContain('输入文件（1）'); expect(menu.textContent).toContain('输出文件（1）')
+  expect(menu.textContent).toContain('核查结果.txt'); expect(menu.textContent).toContain('已保留零值与缺失值')
+  expect(menu.querySelector<HTMLDetailsElement>('.fc-hash')!.open).toBe(false)
+  expect(menu.querySelector<HTMLAnchorElement>('a[download="核查结果.txt"]')!.getAttribute('href')).toContain('/results/result-file/download')
+  const preview = [...menu.querySelectorAll<HTMLButtonElement>('button')].filter(button => button.textContent === '预览').at(-1)!
+  await act(async () => preview.click())
+  expect(document.querySelector('iframe')!.getAttribute('sandbox')).toBe('allow-scripts')
+  await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
+  expect(document.querySelector('iframe')).toBeNull(); expect(container.querySelector('.fc-attachment-menu')).toBeTruthy()
+  await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
+  expect(container.querySelector('.fc-attachment-menu')).toBeNull()
+  expect(h.engine.taskGroup(detail.task.id, 'local-owner').delivery!.manifest!.hash).toBe(detail.delivery!.manifest!.hash)
+})
+it.each(['success', 'failure'] as const)('shows only animated running completion progress, hides queued work and clears it on %s', async outcome => {
+  detail.task.stage = 'completed'; h.store.cluster.groups.save(detail.task)
+  const status = vi.spyOn(h.orchestrator, 'communicationStatus').mockReturnValue({ task_id: detail.task.id, kind: 'delivery', state: 'queued' })
+  await act(async () => root.render(<PanelProvider loadState={false} t={((key: string) => key) as T}><TaskConversation id={detail.task.id} title="交付任务" chatOnly /></PanelProvider>))
+  await flush()
+  expect(container.querySelector('.fc-task-progress')).toBeNull()
+  expect(container.textContent).not.toContain('等待整理收尾答复')
+  status.mockReturnValue({ task_id: detail.task.id, kind: 'delivery', state: 'running' })
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click()); await flush()
+  expect(container.querySelector('[role="status"]')?.textContent).toBe('总控正在整理收尾答复')
+  expect(container.querySelectorAll('.fc-task-progress .is-active .fc-status-dots i')).toHaveLength(3)
+  status.mockReturnValue(undefined)
+  if (outcome === 'success') h.orchestrator.memory.record(detail.task.id, { scope: '', key: 'completion-progress-result',
+    kind: 'agent.reply', role: 'orchestrator', actor: 'orchestrator', trust: 'context', content: '正式交付已完成。' })
+  else h.store.cluster.events.add({ task_group_id: detail.task.id, at: new Date().toISOString(), version: detail.task.version,
+    type: 'orchestrator.notice_failed', data: { source: 'delivery.completed', reason: '总控收尾回复合成失败，交付结果保留。' } })
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click()); await flush()
+  expect(container.querySelector('.fc-task-progress')).toBeNull()
+  expect(container.textContent).toContain(outcome === 'success' ? '正式交付已完成。' : '总控收尾回复合成失败')
+  expect(h.engine.taskGroup(detail.task.id, 'local-owner').task.stage).toBe('completed')
+  status.mockRestore()
+})
+it('offers output-only ordinary chat files from persisted resources and counts a delivered visual file once', async () => {
+  const chatId = crypto.randomUUID(), at = new Date().toISOString()
+  h.store.set('master-chat:' + chatId, { id: chatId, owner: 'local-owner', title: '文件对话', created_at: at, updated_at: at, next_seq: 0 })
+  const blocks = prepareVisuals(h.store, { id: chatId, owner: 'local-owner' }, [{ type: 'file', name: '普通成果.json', source: 'data:application/json;base64,' + btoa('{"value":0}') }])!
+  const renderFiles = async () => {
+    await act(async () => root.render(<PanelProvider loadState={false} t={((key: string) => key) as T}><TaskAttachmentList key={chatId} id={chatId} conversation toolbar /></PanelProvider>)); await flush()
+  }
+  await renderFiles()
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="对话文件（1）"]')!.click())
+  expect(container.textContent).toContain('输出文件（1）'); expect(container.textContent).not.toContain('输入文件')
+  expect(container.querySelector('a')!.getAttribute('href')).toContain(blocks[0]!.artifact_id)
+  await click('预览'); expect(document.querySelector('iframe')!.getAttribute('src')).toContain('scope_id=' + chatId)
+  await act(async () => root.render(<div />)); await renderFiles()
+  expect(container.querySelector('[aria-label="对话文件（1）"]')).toBeTruthy()
+  const artifact = detail.delivery!.artifacts[0]!
+  const visual = prepareVisuals(h.store, { id: detail.task.id, owner: 'local-owner' }, [{ type: 'file', name: artifact.name, source: 'data:text/plain;base64,' + btoa('same') }])!
+  artifact.sha256 = h.store.get<any>('visual-artifact:' + visual[0]!.artifact_id)!.sha256
+  await act(async () => root.render(<PanelProvider loadState={false} t={((key: string) => key) as T}><TaskAttachmentList key={detail.task.id} id={detail.task.id} toolbar detail={detail} /></PanelProvider>)); await flush()
+  expect(container.querySelector('[aria-label="任务文件（1）"]')).toBeTruthy()
+})

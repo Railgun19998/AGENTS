@@ -1,42 +1,66 @@
 /** Native tool loops follow the owner's frozen workflow permission mode. */
 import { spawnEnvironment } from './environment-process.ts'
 import { createInterface } from 'node:readline'
+import { mkdirSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { randomUUID } from 'node:crypto'
 import type { AgentRole } from '../../cluster/model.ts'
 import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
 import { runtimeEnvironment } from '../../cluster/network.ts'
 import { runtimeEntry } from '../../cluster/runtime-entry.ts'
 import { type Reasoner, type ReasoningResult } from './codex-reasoner.ts'
-import { COMMUNICATION_INSTRUCTIONS, roleInstructions } from '../../cluster/agent-defaults.ts'
+import { agentInstructions } from './agent-instructions.ts'
 import { EXECUTION_INSTRUCTIONS, stopOwnedProcess, type NativeSession } from './native-session.ts'
 import { attachmentImages, attachmentText } from '../../cluster/attachments.ts'
 import { cliTokenReporter } from '../../cluster/token-usage.ts'
 import { claudeOfflineEnvironment, claudeOfflinePolicy } from './claude-offline.ts'
 import { agyNative } from './agy-native.ts'
 import { SINGLE_AGENT_INSTRUCTIONS, CLAUDE_DELEGATION_TOOLS, delegationTool } from './single-agent.ts'
+import { GuidanceInbox, guidanceAccepted, type GuidanceInput } from './guidance-inbox.ts'
+import { formattedRun } from './output-format.ts'
+import { AgyReasoner } from './agy-reasoner.ts'
 
 /** Streams the official CLI's own tools and retains its permission decisions and session identity. */
 export class NativeCli implements Reasoner {
+  readonly supportsSteering = true
   constructor(private readonly runtime: 'claude_cli' | 'antigravity_cli',
     private readonly options: { binary?: string; prefix?: string[]; timeout_ms?: number } = {}) {}
   async run(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal,
-    configuration?: ReasoningConfiguration, session?: NativeSession): Promise<ReasoningResult> {
-    if (!session || signal.aborted) throw new Error('原生执行会话未授权或已取消。')
+    configuration?: ReasoningConfiguration, session?: NativeSession, observe?: Parameters<Reasoner['run']>[6]): Promise<ReasoningResult> {
+    return formattedRun(schema, signal, this.options.timeout_ms ?? 30 * 60000, configuration, session,
+      abort => this.runRaw(role, input, schema, abort, configuration, session, observe),
+      (report, abort, config) => this.runtime === 'antigravity_cli'
+        ? new AgyReasoner({ ...this.options, environment: session?.environment }).runRaw(role, report, schema, abort, config)
+        : this.runRaw(role, report, schema, abort, config, undefined, undefined, session))
+  }
+  private async runRaw(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal,
+    configuration?: ReasoningConfiguration, session?: NativeSession, observe?: Parameters<Reasoner['run']>[6], textContext?: Pick<NativeSession, 'directory' | 'environment'>): Promise<ReasoningResult> {
+    if (signal.aborted) throw new Error('原生执行会话已取消。')
+    const textOnly = !session
+    if (!session) {
+      if (this.runtime !== 'claude_cli') throw new Error('原生执行会话未授权。')
+      const directory = resolve(textContext?.directory ?? '.local-cluster/planning'); mkdirSync(directory, { recursive: true })
+      session = { directory, resumed_thread: configuration?.text_session?.id, environment: textContext?.environment, no_subagents: true, read_only: true, network_access: false,
+        event: (type, data) => { if (type === 'session.started' && typeof data.thread_id === 'string') configuration?.text_session?.started(data.thread_id) },
+        request: async () => ({ decision: 'decline' }) }
+    }
     const agy = this.runtime === 'antigravity_cli', model = configuration?.agent.model || configuration?.runtime.model
     const mode = session.permission_mode ?? 'ask', full = mode === 'full'
-    const offline = !agy && !full && !session.network_access && session.environment?.kind !== 'docker' ? claudeOfflinePolicy(session) : undefined
+    const offline = !textOnly && !agy && !full && !session.network_access && session.environment?.kind !== 'docker' ? claudeOfflinePolicy(session) : undefined
     input = attachmentText(input, configuration?.attachments)
     const agent = configuration?.agent
-    const instructions = [EXECUTION_INSTRUCTIONS, `本次身份：${role}`, agent?.agent_md,
-      ...agent?.skills.map(item => `Skill: ${item.name}\n${item.content}`) ?? [], ...agent?.prompts.map(item => `Prompt: ${item.name}\n${item.content}`) ?? [],
-      roleInstructions(role, agent?.description), COMMUNICATION_INSTRUCTIONS, offline?.instructions,
-      session.no_subagents ? SINGLE_AGENT_INSTRUCTIONS : '', configuration?.context_protocol].filter(Boolean).join('\n\n')
-    if (agy) return agyNative(`${instructions}\n\n${input}`, schema, signal, configuration, session, this.options)
+    const instructions = [textOnly ? '仅进行文本推理，禁止业务工具、文件、命令、网络和委派。' : EXECUTION_INSTRUCTIONS,
+      `本次身份：${role}`, agentInstructions(role, configuration), offline?.instructions,
+      !textOnly && session.no_subagents ? SINGLE_AGENT_INSTRUCTIONS : '', configuration?.context_protocol].filter(Boolean).join('\n\n')
+    if (agy) return agyNative(`${instructions}\n\n${input}`, schema, signal, configuration, session, this.options, observe)
     const reportUsage = cliTokenReporter(configuration, 'claude')
     const args = ['--print', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json', '--json-schema', JSON.stringify(schema),
-        ...offline ? offline.args : ['--permission-mode', full ? 'bypassPermissions' : session.read_only ? 'plan' : mode === 'auto' ? 'auto' : 'default',
+        ...textOnly ? ['--tools', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--setting-sources=',
+          '--settings', '{"disableAllHooks":true,"autoMemoryEnabled":false}', '--no-chrome', '--disable-slash-commands', '--permission-mode', 'dontAsk'] : offline ? offline.args : ['--permission-mode', full ? 'bypassPermissions' : session.read_only ? 'plan' : mode === 'auto' ? 'auto' : 'default',
           ...full ? ['--dangerously-skip-permissions'] : session.permission_mode ? ['--permission-prompt-tool', 'stdio'] : []],
         '--append-system-prompt', instructions, ...session.resumed_thread ? ['--resume', session.resumed_thread] : []]
     if (session.no_subagents) args.push('--disallowedTools', ...CLAUDE_DELEGATION_TOOLS)
+    if (observe) args.push('--replay-user-messages')
     if (model) args.push('--model', model)
     if (agent?.reasoning_effort) args.push('--effort', agent.reasoning_effort)
     const binary = session.environment?.kind === 'docker' ? 'claude' : this.options.binary || runtimeEntry(this.runtime, configuration?.runtime.path).path
@@ -46,6 +70,8 @@ export class NativeCli implements Reasoner {
     const closed = new Promise<number | null>(resolve => child.once('close', resolve))
     const lines = createInterface({ input: child.stdout })
     let result: ReasoningResult | undefined, failure: Error | undefined, bytes = 0, thread = '', initialized = false, stopping: Promise<void> | undefined
+    const guidance = new GuidanceInbox(), guided = new Map<string, GuidanceInput>()
+    let inputClosed = false, guidanceCount = 0
     const fail = (message: string) => { failure ??= new Error(message); stopping ??= stopOwnedProcess(child) }
     const onAbort = () => fail('原生调用已取消。')
     signal.addEventListener('abort', onAbort, { once: true }); if (signal.aborted) onAbort()
@@ -59,6 +85,11 @@ export class NativeCli implements Reasoner {
       if (bytes > 32 * 1024 * 1024) { fail('原生协议输出超过限制。'); return }
       try {
         const event = JSON.parse(line)
+        if (textOnly && event.type === 'system' && event.subtype === 'init' && (event.permissionMode !== 'dontAsk' || !Array.isArray(event.tools)
+          || event.tools.some((tool: string) => tool !== 'StructuredOutput') || event.mcp_servers?.length)) { fail('Claude 未接受无工具文本策略。'); return }
+        if (textOnly && (event.type === 'control_request' || event.type === 'assistant' && event.message?.content?.some((block: any) => block.type === 'tool_use' && block.name !== 'StructuredOutput'))) {
+          fail('Claude 文本调用尝试使用业务工具，已阻止。'); return
+        }
         if (session.no_subagents && event.type === 'assistant' && event.message?.content?.some((block: { type?: string; name?: string }) =>
           block.type === 'tool_use' && delegationTool(block.name ?? ''))) { fail('普通对话禁止子 Agent，已停止调用。'); return }
         if (!offline && session.permission_mode && event.type === 'system' && event.subtype === 'init') {
@@ -81,8 +112,25 @@ export class NativeCli implements Reasoner {
         }
         const sessionId = event.session_id
         if (sessionId) {
+          if (session.resumed_thread && sessionId !== session.resumed_thread) { fail('原生会话编号不匹配。'); return }
           if (thread && thread !== sessionId) { fail('原生会话编号不匹配。'); return }
-          if (!thread) { thread = sessionId; session.event('session.started', { thread_id: thread }) }
+          if (!thread) {
+            thread = sessionId; session.event('session.started', { thread_id: thread })
+            observe?.({ thread_id: thread, turn_id: `${thread}:stream`, delivery: 'native', steer: async (text, attachments) => {
+              if (failure || signal.aborted || inputClosed) return { state: 'rejected', code: 'turn_ended', message: '原 Claude 输入轮次已结束。' }
+              const delivery = guidance.enqueue(text, attachments)
+              if (delivery.state !== 'queued') return delivery
+              const item = guidance.take()[0]!, uuid = randomUUID(), images = attachmentImages(attachments)
+              guided.set(uuid, item); guidanceCount++
+              child.stdin.write(JSON.stringify({ type: 'user', uuid, session_id: thread, parent_tool_use_id: null, message: { role: 'user', content: images.length
+                ? [{ type: 'text', text: attachmentText(text, attachments) }, ...images.map(file => ({ type: 'image', source: { type: 'base64', media_type: file.media_type, data: file.data } }))]
+                : attachmentText(text, attachments) } }) + '\n')
+              return delivery
+            } })
+          }
+        }
+        if (event.type === 'user' && event.session_id === thread && guided.has(event.uuid)) {
+          guided.get(event.uuid)!.confirm(guidanceAccepted); guided.delete(event.uuid)
         }
         if (['assistant', 'user', 'system'].includes(event.type)) {
           if (event.type === 'assistant' && event.message?.usage && event.message?.id) reportUsage(event.message.usage, event.message.id)
@@ -91,14 +139,14 @@ export class NativeCli implements Reasoner {
         else if (event.type === 'result') {
           const value = event
           reportUsage(value?.usage)
-          if (result || offline && !initialized || value.is_error || value.subtype !== 'success') { fail('原生 CLI 未成功结束。'); return }
-          const output = value.structured_output ?? JSON.parse(value.result)
+          if (result && !guidanceCount || offline && !initialized || value.is_error || value.subtype !== 'success') { fail('原生 CLI 未成功结束。'); return }
+          const output = value.structured_output ?? value.result
           const refused = 'Claude 原生权限策略拒绝了部分工具；被拒绝的操作未执行，请核对工具记录。'
           result = { output: value.permission_denials?.length ? session.no_subagents
             ? { response: { title: '工具权限未获批准', reply: refused } } : { state: 'blocked', summary: refused } : output,
             thread_id: thread, turn_id: `${thread}:${value.uuid ?? value.num_turns ?? 1}` }
           session.event('native.result', { thread_id: thread, usage: value.usage ?? null })
-          child.stdin.end()
+          if (!inputClosed) { inputClosed = true; observe?.(undefined); child.stdin.end() }
         } else if (event.type === 'control_request') {
           if (event.request?.subtype !== 'can_use_tool' || typeof event.request_id !== 'string') { fail('CLI 请求了未支持的交互协议。'); return }
           const request = event.request
@@ -137,6 +185,6 @@ export class NativeCli implements Reasoner {
       if (failure) throw failure
       if (code !== 0 || !result || !thread) throw new Error('原生 CLI 没有有效的成功回执。')
       return result
-    } finally { clearTimeout(timeout); signal.removeEventListener('abort', onAbort); lines.close(); await (stopping ?? stopOwnedProcess(child)); offline?.close() }
+    } finally { observe?.(undefined); guidance.close(); clearTimeout(timeout); signal.removeEventListener('abort', onAbort); lines.close(); await (stopping ?? stopOwnedProcess(child)); offline?.close() }
   }
 }

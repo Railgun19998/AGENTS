@@ -1,53 +1,12 @@
 # AGENTS
 
-AGENTS 是一个本地多 Agent 工作台，使用总控 Agent 理解需求、组织任务，并把研究、实现、分析、文档制作、验证与汇报工作分配给不同 Agent。各 Agent 可以选择不同模型和运行时；总控统一向用户沟通，工作过程、审批、原文和记忆保存在本地。
+AGENTS 是一个本地多 Agent 工作台：与总控交流需求，由总控安排不同 Agent 协作完成任务。
 
-项目基于 SuperAgent / DeepSeek Harness 的代码继续开发。`superagent/` 是实现目录，AGENTS 是本项目名称。原有 DSH 插件、GitHub / 飞书来源接入与本地工作台共用部分模块，但启动本地工作台不会自动启动这些来源监听器。
+[记忆合同](superagent/docs/project-memory.md)。
 
-## 功能与工作逻辑
+## 安装与启动
 
-- **聊天与任务**：普通聊天独立保存；显式开启计划模式后，生成带角色、依赖和验收标准的正式任务。
-- **受控执行**：确认计划与执行范围后，固定 Agent 配置、工作目录、工具、网络和环境，再派发工作项。执行支持本机、Conda 与 Docker，具体能力取决于运行时。
-- **协作与反馈**：保留子 Agent 工作记录、问题、真实工具事件及审批；运行中引导绑定具体会话，收到回执后才表示已送达。
-- **记忆与资料**：任务原文保留在 SQLite；总控整理任务摘要和带来源的项目经验，再向指定工作项交接所需资料。
-- **配置与展示**：支持自定义角色、提示词、项目 Skill 文本库、模型目录、附件、Markdown、公式、图表和成果预览。
-- **用量**：记录 AGENTS 发起的模型调用 Token；提供商额度按需查询，至少间隔 300 秒，并保留缓存。Token 统计不等于账户账单或剩余额度。
-
-## 整体架构
-
-```mermaid
-flowchart TD
-    UI[React 本地工作台] --> HTTP[HTTP API / local-host]
-    HTTP --> CHAT[Conversations / Orchestrator]
-    CHAT --> PLAN[计划与执行范围确认]
-    PLAN --> ENGINE[Cluster Engine / Core Engine]
-    ENGINE --> QUEUE[持久 Effects 队列]
-    QUEUE --> DISPATCH[NativeDispatcher]
-    CHAT --> MODELS[模型与运行时适配层]
-    DISPATCH --> MODELS
-    MODELS --> RUNTIME[Codex / agy / Claude / DSH / 兼容模型 API]
-    HTTP --> STORE[SQLite Store / KV]
-    ENGINE --> STORE
-    QUEUE --> STORE
-    STORE --> MEMORY[任务记忆 / 项目记忆]
-```
-
-| 位置 | 职责 |
-| --- | --- |
-| `superagent/src/client/` | React 页面、聊天、Agent 配置、审批、模型与用量展示 |
-| `superagent/src/app/` | 本地 HTTP 宿主、API、SQLite Store、迁移和持久副作用队列 |
-| `superagent/src/cluster/` | 会话、总控、任务组、执行授权、配置、附件、记忆和用量 |
-| `superagent/src/core/` | Ticket / Assignment 等工作项状态机、调度与领域约束 |
-| `superagent/src/executor/` | 正式任务派发、运行时适配、工具、审批及进程生命周期 |
-| `superagent/prompts/`、`superagent/skills/` | 提示词模板与随源码提供的 Skill 定义 |
-| `superagent/src/sources/`、`superagent/src/index.ts` | 保留的 DSH 插件与外部来源接入路径 |
-| `superagent/tests/` | Vitest 单元、协议、界面与集成测试；包含虚构凭证夹具 |
-
-权威状态在 SQLite 中，运行时事件经宿主写入工作记录；原始日志与模型自述不能替代成功回执。项目记忆的 Markdown 镜像可以重建。API 密钥单独保存在项目 `.env.local`，不保存在 SQLite 配置回执中。
-
-## 本地运行
-
-环境要求以 [package.json](superagent/package.json) 为准：Node.js `^22.19.0 || >=24.0.0`，pnpm `11.7.0`。当前主要开发与验收环境是 Windows；原生依赖、Conda、Docker 和各模型 CLI 需要使用者按需安装。
+准备 Node.js `^22.19.0 || >=24.0.0` 和 pnpm `11.7.0`，在项目根目录打开终端：
 
 ```powershell
 cd superagent
@@ -56,62 +15,51 @@ pnpm local:build
 pnpm local:serve
 ```
 
-打开 `http://127.0.0.1:4178`。构建后也可在项目根目录双击 `启动AGENTS.cmd`，复用或后台启动本地服务。`pnpm-workspace.yaml` 中保留了原生依赖构建脚本的待审阅项；首次安装时需核对并明确其构建权限。
+浏览器打开 <http://127.0.0.1:4178>。
 
-在 **Agents** 中配置运行时入口、模型、API 地址和密钥。CLI 运行时使用用户自己安装并登录的 CLI；项目不附带任何账户登录信息。仅需使用的运行时才需要安装，连接检查可能产生真实模型用量。
+首次安装如遇依赖构建权限提示，请检查 [pnpm-workspace.yaml](superagent/pnpm-workspace.yaml) 的 `allowBuilds` 配置后重试。完成安装和构建后，Windows 用户以后可直接双击根目录的 `启动AGENTS.cmd`，后台启动服务并打开页面。
 
-模型 API 的 `path` 是基础地址：适配器在其后拼接 `/models` 与 `/chat/completions`。服务要求 `/v1` 时，基础地址应包含 `/v1`；不要填写完整的聊天请求路径。可复制 [`.env.example`](superagent/.env.example) 为 `superagent/.env.local` 后自行填写，或在界面的密码输入框中保存。密钥文件为本机明文配置，应由使用者保护访问权限。
+## 配置模型
 
-## 接入新模型
+打开 **Agents**，配置总控使用的运行时和模型：
 
-**使用已有运行时中的新模型**：在 Agents 中更新模型列表并选择；兼容模型 API 也可填写模型 ID。推理强度只采用接口实际返回的能力，未提供时保持未知，不按模型名字猜测。
+- **CLI 运行时**：先安装并登录对应 CLI，再填写可执行文件路径；已加入 PATH 时可留空。
+- **兼容模型 API**：填写 API 基础地址、模型 ID 和密钥。基础地址按服务要求包含 `/v1`，不要填写完整的 `/chat/completions` 路径。密钥可直接在界面的密码框中保存，也可参考 [配置示例](superagent/.env.example) 填入 `superagent/.env.local`。
 
-**使用兼容 API 的新服务**：配置基础地址、模型 ID 和密钥。已有适配器使用 Chat Completions、JSON 输出与可选 function tools；普通文本、工具、图像、推理强度需分别验证。当前通用 API 适配器使用非流式请求，不支持直接引导，不能仅因接口宣称兼容就视为全部能力可用。
+保存配置后检查连接。只需配置准备使用的运行时；连接检查会调用模型，可能产生用量。
 
-**新增协议或 CLI 运行时**：需要编写适配器并登记到实际调用链，至少覆盖以下内容。
+## 添加子 Agent
 
-| 适配功能 | 要求 |
-| --- | --- |
-| 配置与发现 | 运行时 ID、可执行入口或 URL、模型继承、模型目录、密钥读取与连接检查 |
-| 文本协议 | 实现 `Reasoner.run`，按传入 JSON Schema 返回结构化结果与真实会话 ID |
-| 工具与执行 | 接入正式派发器及会话范围，映射工具事件、审批、只读、网络及环境策略 |
-| 会话控制 | 支持取消与所建进程清理；如提供直接引导，绑定实际轮次并返回送达状态 |
-| 观测与恢复 | 错误脱敏、Token 归集、可选额度读取、恢复状态与幂等；不自动重放未知副作用 |
-| 验收 | 协议测试、范围约束、失败与取消、主控及子角色测试，再单列真实账户验收 |
+1. 打开 **Agents → Agent 配置**，点击「新建子 Agent」。
+2. 填写名称、角色和职责描述，例如“资料调研员”，说明它负责查找资料、整理来源，供总控安排分工。
+3. 选择运行时和模型；模型可保留「继承默认」。`AGENTS.md` 会自动填入默认内容，可按需修改，并勾选需要的 Skill 或补充 Prompt。
+4. 保持「启用此 Agent」勾选，点击「创建子 Agent」保存。
 
-详细接口、修改位置和接入清单见 [模型与运行时接入指南](docs/model-integration.md)。各运行时的规划、普通聊天与正式执行路径并不完全相同，尚未支持的能力应明确显示不可用。
+创建后，在计划模式下告诉总控希望如何分工，并在确认计划前检查参与成员。以后点击该 Agent 的卡片即可修改配置；修改用于新会话，已确认的执行配置保持原样。
 
-## 开发与验证
+## 添加与启用 Skill
 
-在 `superagent/` 中运行：
+1. 打开 **Agents → Skill**，点击「安装 Skill」。
+2. 导入单个 `SKILL.md` 文件，或手动填写 Skill 名称、描述和正文。
+3. 检查内容后，点击「确认安装 Skill」，将其加入共享 Skill 库。
+4. 回到 **Agents → Agent 配置**，打开需要使用它的 Agent 卡片，在「启用项目 Skill」中勾选该 Skill，再点击「保存 Agent 配置」。保存后用于该 Agent 的新会话。
 
-```powershell
-pnpm typecheck
-pnpm test
-pnpm build
-pnpm local:build
-```
+安装后需为各 Agent 单独选择启用。导入仅包含 Skill 文本；如有配套脚本或资源文件，需自行放到任务的实际工作目录。
 
-`pnpm check` 组合类型检查、测试与插件构建。本地宿主构建为单独命令。历史验收中记录过 Windows 兼容性导致的全量测试失败，不能将定向测试通过视作全量通过；当前结果应以实际运行输出为准。外部模型、真实账户、沙箱环境与交付流程需分别验收。
+## 开始使用
 
-## 源码上传准备
+1. **普通聊天**：在总控对话中直接发送消息；需要提供文件时，点击输入框的加号添加附件。
+2. **发起任务**：选择或新建项目，开启输入框旁的「计划模式」，描述目标、要求和期望交付物。
+3. **确认并执行**：查看总控生成的计划，检查参与成员，并按提示确认计划与执行范围，包括工作目录、工具、联网和执行环境。
+4. **跟进与查看结果**：在项目的「运行时」查看协作对话、补充要求和回复审批；在「任务中心」查看任务进度与结果。
+5. **查看成果**：制作步骤登记成果版本，验证 Agent 独立检查。本轮全部通过后任务自动完成，由总控整理结果，无需交付确认。文件和验收证据可在右上角文件列表查看；需要修改时直接在原群聊提出要求，总控安排下一轮待确认计划。
 
-本项目提供不联网的准备脚本：
+任务自动完成后，总控在群聊汇报成果、实际检查和未验证事项。生成时显示“总控正在整理收尾答复”和动态圆点，排队时不显示提示；失败会显示原因，已完成结果保留。
 
-```powershell
-node tools/prepare-github.mjs
-node tools/prepare-github.mjs --check
-```
+交付后可以继续在原群聊提出修改或新工作，总控会安排下一轮待确认计划；问候和成果追问仍正常回复。新一轮执行按现有流程确认，旧成果和聊天记录保留。
 
-它按允许清单生成 `.github-upload/AGENTS/`，排除原 Git 历史、密钥、登录状态、数据库、缓存、日志、依赖和构建文件，并检查已知本机密钥及常见凭证模式。清单、逐文件 SHA-256 与扫描报告位于 `.github-upload/`，便于上传前复核。重新生成会替换该脚本自己的源码副本；如果副本内已存在 Git 仓库，脚本会拒绝覆盖。
+不同对话最多 7 路总控调用并行，同一对话连续发送的消息仍按顺序处理；后台记忆也占总控槽位。普通聊天和任务群聊的排队消息卡片均可「引导」或删除。引导会送到所选活动会话；需要等待下一步骤的接入先显示「等待下一步接收」，确认后才显示送达。任务群聊可明确选择同任务的子 Agent，普通聊天只联系本聊天总控。
 
-脚本不会创建提交或上传 GitHub。后续上传应使用这个干净副本，避免把开发目录原有历史带入远端。扫描有明确覆盖范围，不能替代新增文件时的人工审阅。
+开发和模型接入说明见 [开发文档](开发文档.md) 与 [模型接入指南](docs/model-integration.md)。
 
-## 更多文档与来源
-
-- [开发文档](开发文档.md)：本地工作台实现与阶段记录。
-- [Windows 工作台说明](superagent/docs/windows-cluster.md)、[架构索引](superagent/docs/007-architecture.md)。
-- [任务记忆](superagent/docs/task-memory.md)、[项目记忆](superagent/docs/project-memory.md)。
-- [原 DSH 插件说明](superagent/README.md)、[原插件安装说明](superagent/SETUP.md)：其中插件安装步骤与本地宿主启动步骤不同。
-
-保留上游 [MIT License](LICENSE) 和原始版权声明；上游研究原型的说明见实现目录 README。历史验收文档中的本机证据文件不随源码发布，历史通过记录也不代表新环境已验证。
+本项目基于 SuperAgent / DeepSeek Harness 继续开发，保留上游 [MIT License](LICENSE) 和版权声明。

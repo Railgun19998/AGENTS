@@ -1,0 +1,74 @@
+import { expect, it } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { agentInstructions } from '../src/executor/adapters/agent-instructions.ts'
+import { defaultAgentMd, masterAgentMd, roleInstructions, COMMUNICATION_INSTRUCTIONS } from '../src/cluster/agent-defaults.ts'
+import { MASTER_BASE_INSTRUCTIONS, masterControlInstructions } from '../src/cluster/master-prompts.ts'
+import { ROLE_DESCRIPTIONS, type ReasoningConfiguration } from '../src/cluster/configuration-model.ts'
+
+const legacy = readFileSync(new URL('./fixtures/legacy-master-agent.md', import.meta.url), 'utf8').trimEnd()
+const configuration = (): ReasoningConfiguration => ({ runtime: { version: 0, path: '', model: '', api_key_env: '' },
+  agent: { id: 'orchestrator', version: 1, role: 'orchestrator', name: '总控', description: ROLE_DESCRIPTIONS.orchestrator!,
+    enabled: true, runtime: 'antigravity_cli', model: 'native-test-model', agent_md: legacy, skills: [], prompts: [] } })
+
+it('recognizes the complete old generated default without mutating the profile or copying model metadata into instructions', () => {
+  const config = configuration(), before = structuredClone(config), text = agentInstructions('orchestrator', config)
+  expect(masterAgentMd(config.agent)).toBe(defaultAgentMd(config.agent))
+  expect(config).toEqual(before)
+  expect(text.split(MASTER_BASE_INSTRUCTIONS)).toHaveLength(2)
+  expect(text).not.toContain('native-test-model')
+  expect(text).not.toContain('计划步骤填写对应 agent_id')
+  expect(text).not.toContain(COMMUNICATION_INSTRUCTIONS)
+})
+
+it('preserves custom text and deliberate repeated instructions verbatim, including attachments', () => {
+  const config = configuration()
+  config.agent.agent_md = '猫猫风格\n\n' + MASTER_BASE_INSTRUCTIONS
+  config.agent.skills = [{ id: 's', name: '来源', content: '原文 0 / null' }]
+  config.agent.prompts = [{ id: 'p', name: '语言', content: '简体中文' }]
+  const text = agentInstructions('orchestrator', config)
+  expect(text).toContain(config.agent.agent_md)
+  expect(text).toContain(config.agent.description)
+  expect(text).toContain('Skill: 来源\n原文 0 / null')
+  expect(text).toContain('Prompt: 语言\n简体中文')
+  expect(masterAgentMd({ ...config.agent, agent_md: legacy + '\n保留这一行手写要求' })).toBe(legacy + '\n保留这一行手写要求')
+})
+
+it('does not guess that a stale or edited profile is a shipped default', () => {
+  const config = configuration()
+  expect(masterAgentMd({ ...config.agent, description: '用户改了职责' })).toBe(legacy)
+  expect(masterAgentMd({ ...config.agent, model: 'another-model' })).toBe(legacy)
+})
+
+it.each(['researcher', 'executor', 'analyst', 'document_builder', 'verifier', 'reporter', '材料核查'])('keeps the full %s worker assembly unchanged', role => {
+  const config = configuration()
+  Object.assign(config.agent, { role, agent_md: '手写专业规则', description: '核对试验条件', skills: [{ id: 's', name: '资料', content: '实测值' }] })
+  const before = [config.agent.agent_md, 'Skill: 资料\n实测值', roleInstructions(role, config.agent.description), COMMUNICATION_INSTRUCTIONS].join('\n\n')
+  expect(agentInstructions(role, config)).toBe(before)
+})
+
+it.each(['memory', 'project_memory', 'format_correction'] as const)('isolates %s instructions from persona, skills and planning', prompt_purpose => {
+  const config = configuration()
+  config.prompt_purpose = prompt_purpose
+  config.agent.agent_md = '只处理本轮给定资料'
+  config.agent.skills = [{ id: 's', name: '无关工具', content: '不要泄漏到专用会话' }]
+  expect(agentInstructions('orchestrator', config)).toBe('只处理本轮给定资料')
+})
+
+it.each(['permission_review', 'self_check'] as const)('gives %s a dedicated role without the saved planning/persona instructions', prompt_purpose => {
+  const config = configuration(); config.prompt_purpose = prompt_purpose
+  const text = agentInstructions('orchestrator', config)
+  expect(text).not.toContain(legacy)
+  expect(text).not.toContain(MASTER_BASE_INSTRUCTIONS)
+  expect(text).toContain(prompt_purpose === 'permission_review' ? '风险审查器' : '可达性检查')
+})
+
+it('includes only the host-offered task controls, preserving the approval and resume distinctions', () => {
+  const stopped = masterControlInstructions(['replan'])!
+  expect(stopped).toContain('重启已停止任务')
+  expect(stopped).not.toContain('approve_')
+  expect(stopped).not.toContain('resume：')
+  const approval = masterControlInstructions(['approve_plan', 'approve_plan_and_execution'])!
+  expect(approval).toContain('暂不执行')
+  expect(approval).toContain('且已准备执行范围')
+  expect(masterControlInstructions([])).toBeUndefined()
+})

@@ -1,6 +1,38 @@
 import { expect, it } from 'vitest'
 import { resolve } from 'node:path'
 import { NativeCli } from '../src/executor/adapters/cli-native.ts'
+import type { LiveTurn } from '../src/executor/adapters/codex-reasoner.ts'
+it.each(['claude_cli', 'antigravity_cli'] as const)('delivers guidance through the original %s process and session', async runtime => {
+  let ready!: (turn: LiveTurn) => void
+  const active = new Promise<LiveTurn>(resolve => { ready = resolve })
+  const adapter = new NativeCli(runtime, { binary: process.execPath, prefix: [resolve('tests/fixtures/native-cli-server.mjs'), runtime === 'claude_cli' ? 'claude' : 'agy', 'guidance'], timeout_ms: 4000 })
+  const starts: string[] = []
+  const running = adapter.run('analyst', 'original', {}, new AbortController().signal, undefined,
+    { directory: resolve('.'), read_only: false, network_access: true, event: type => { starts.push(type) }, request: async () => ({}) }, turn => { if (turn) ready(turn) })
+  const turn = await active, receipt = await turn.steer('supplement-marker')
+  expect(receipt.state).toBe('queued')
+  await expect(receipt.confirmation).resolves.toMatchObject({ state: 'delivered' })
+  const result = await running
+  expect(result.thread_id).toBe('native-cli')
+  expect(result.output).toMatchObject({ summary: 'supplement-marker', pid: expect.any(Number) })
+  expect(starts.filter(type => type === 'session.started')).toHaveLength(1)
+  if (runtime === 'antigravity_cli') expect(result.output).toMatchObject({ prompts: 2 })
+  expect((await turn.steer('too late')).state).toBe('rejected')
+})
+it('keeps Claude guidance unknown when stdout never acknowledges the submitted message', async () => {
+  let ready!: (turn: LiveTurn) => void
+  const active = new Promise<LiveTurn>(resolve => { ready = resolve })
+  const adapter = new NativeCli('claude_cli', { binary: process.execPath, prefix: [resolve('tests/fixtures/native-cli-server.mjs'), 'claude', 'guidance-no-ack'], timeout_ms: 4000 })
+  const running = adapter.run('analyst', 'original', {}, new AbortController().signal, undefined,
+    { directory: resolve('.'), read_only: false, network_access: true, event: () => {}, request: async () => ({}) }, turn => { if (turn) ready(turn) })
+  const receipt = await (await active).steer('supplement-marker')
+  await running
+  await expect(receipt.confirmation).resolves.toMatchObject({ state: 'unknown' })
+})
+it('keeps Claude planning tool-free without an execution session', async () => {
+  const adapter = new NativeCli('claude_cli', { binary: process.execPath, prefix: [resolve('tests/fixtures/native-cli-server.mjs'), 'claude', 'text-only'], timeout_ms: 4000 })
+  expect((await adapter.run('orchestrator', 'plan', {}, new AbortController().signal)).output).toEqual({ reply: 'tool-free text' })
+})
 it.each([false, true])('executes Claude file tools with network disabled, read_only=%s', async read_only => {
   const events: { type: string; data: Record<string, unknown> }[] = []
   const adapter = new NativeCli('claude_cli', { binary: process.execPath, prefix: [resolve('tests/fixtures/native-cli-server.mjs'), 'claude', 'offline-resume'] })

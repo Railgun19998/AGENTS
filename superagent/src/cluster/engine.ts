@@ -10,6 +10,7 @@ import { localTrigger } from '../sources/local.ts'
 import { ApprovalSchema, AssignProjectSchema, ChatOutputSchema, CreateTaskSchema, EnvelopeSchema, GeneratedPlanSchema, GoalSchema, PlanSchema, RequestPlanSchema, VersionSchema } from './schema.ts'
 import { referenceEntries } from './history.ts'
 import { permissionMode, type PermissionMode } from './workflow-permissions.ts'
+import { TaskDelivery } from './delivery.ts'
 import { ClusterError, type ApproveStage, type ClusterRepository, type CommandIdentity, type CreateTask, type ExecutionEnvelope,
   type PlanRevision, type SaveEnvelope, type SavePlan, type TaskGroup, type TaskGroupDetail, type Versioned, type SubmitGoal, type RequestPlan, type Reachability } from './model.ts'
 
@@ -32,10 +33,11 @@ export class ClusterCommands {
     if (!this.repo.cluster) throw new ClusterError(503, 'cluster_unavailable', '当前存储未启用本地任务扩展。')
     return this.repo.cluster
   }
+  private get delivery() { return new TaskDelivery(this.repo, this.now) }
   detail(id: string, actor: string): TaskGroupDetail {
     const task = this.require(id, actor), r = this.records
     return { task, ...(task.plan_id ? { plan: r.plans.get(task.plan_id) } : {}),
-      attachments: r.attachments.list(id, actor),
+      attachments: r.attachments.list(id, actor), delivery: this.delivery.state(id),
       ...(task.envelope_id ? { envelope: r.envelopes.get(task.envelope_id) } : {}),
       ...(task.grant_id ? { grant: r.grants.get(task.grant_id) } : {}), approvals: r.approvals.list(id),
       events: r.events.recent(id), last_seq: r.events.lastSeq(),
@@ -51,7 +53,7 @@ export class ClusterCommands {
   }
   private require(id: string, actor: string): TaskGroup {
     const group = this.records.groups.get(id)
-    if (!group) throw new ClusterError(404, 'task_not_found', '任务不存在。')
+    if (!group || group.deleted_at) throw new ClusterError(404, 'task_not_found', '任务不存在或已删除。')
     if (group.owner !== actor) throw new ClusterError(403, 'not_owner', '只有任务所有者可以进行此操作。')
     return group
   }
@@ -75,7 +77,7 @@ export class ClusterCommands {
     group.updated_at = this.now()
     this.records.groups.save(group)
     this.records.events.add({ task_group_id: group.id, at: group.updated_at, version: group.version, type, data })
-    if (['verifying', 'completed', 'replied', 'self_checked'].includes(group.stage)) this.settled?.(group.id)
+    if (!group.deleted_at && ['verifying', 'awaiting_delivery_approval', 'completed', 'replied', 'self_checked'].includes(group.stage)) this.settled?.(group.id)
   }
   create(input: CreateTask, identity: CommandIdentity): TaskGroupDetail {
     const request = CreateTaskSchema.parse(input)
@@ -131,8 +133,8 @@ export class ClusterCommands {
     const request = RequestPlanSchema.parse(input)
     return this.command(identity, `request-plan:${id}`, request, () => {
       const group = this.require(id, identity.actor)
-      this.check(group, request.expected_version, ['planning', 'awaiting_plan_approval', 'preparing_execution', 'awaiting_execution_approval', 'waiting_input', 'running', 'verifying', 'self_checked', 'replied', 'cancelled'])
-      const restarting = group.stage === 'cancelled'
+      this.check(group, request.expected_version, ['planning', 'awaiting_plan_approval', 'preparing_execution', 'awaiting_execution_approval', 'waiting_input', 'running', 'verifying', 'awaiting_delivery_approval', 'self_checked', 'replied', 'cancelled', 'completed'])
+      const restarting = group.stage === 'cancelled' || group.stage === 'completed'
       if (restarting && !request.feedback.trim() && !request.attachment_ids?.length)
         throw new ClusterError(400, 'message_required', '请发送新消息以重新唤起此任务。')
       if (group.planning?.state === 'queued' || group.planning?.state === 'running') throw new ClusterError(409, 'planner_busy', '总控正在处理此任务，请等待结果。')
@@ -146,6 +148,8 @@ export class ClusterCommands {
       if (group.ticket_ids.length) appendMemory(this.repo.memory, { task_group_id: id, scope: MASTER_MEMORY_SCOPE,
         key: 'execution-before-plan:' + group.version, kind: 'execution.snapshot', actor: 'host', trust: 'context',
         content: JSON.stringify({ plan_id: group.plan_id, work_items: this.detail(id, identity.actor).work_items }), at: this.now(), source_ids: [] })
+      if (['verifying', 'awaiting_delivery_approval'].includes(group.stage)) this.delivery.importLegacy(group)
+      this.delivery.invalidate(id, group.stage === 'completed')
       if (group.grant_id) this.records.grants.revoke(group.grant_id, this.now())
       for (const ticketId of group.ticket_ids) this.stopTicket(ticketId)
       group.ticket_ids = []; group.version++; group.stage = 'planning'
@@ -191,19 +195,20 @@ export class ClusterCommands {
     if (blocks?.length) appendMemory(this.repo.memory, { task_group_id: id, scope: '', key: 'plan-visual:' + jobId, kind: 'agent.reply', actor: 'orchestrator',
       role: 'orchestrator', trust: 'context', content: '工作计划：' + result.title, blocks, at: this.now(), source_ids: [], thread_id: source.thread_id, turn_id: source.turn_id })
   }
-  planningFailure(id: string, jobId: string, message: string): void {
+  planningFailure(id: string, jobId: string, message: string, diagnostic?: import('./planning-error.ts').PlanningDiagnostic): void {
     const group = this.records.groups.get(id)
     if (group?.stage !== 'planning' || group.planning?.id !== jobId || group.planning.state !== 'running') return
     group.planning.state = 'failed'; group.planning.error = message; group.blocker = message; group.version++
+    if (diagnostic) group.planning.diagnostic = diagnostic
     if (group.title === '总控正在创建任务…') group.title = group.goal.slice(0, 160)
-    this.event(group, 'planning.failed', { job_id: jobId, reason: message })
+    this.event(group, 'planning.failed', { job_id: jobId, reason: message, ...(diagnostic ? { diagnostic } : {}) })
     this.rememberPlanningFailure(group)
   }
   private rememberPlanningFailure(group: TaskGroup): void {
     if (group.planning?.state !== 'failed' || !group.planning.error) return
     appendMemory(this.repo.memory, { task_group_id: group.id, scope: '', key: 'planning-failure:' + group.planning.id,
       kind: 'planning.failure', actor: 'host', trust: 'context', at: group.updated_at, source_ids: [],
-      content: `总控调用失败：${group.planning.error}\n这是宿主记录的调用故障，不能据此认定任务已完成或授权执行。` })
+      content: `总控调用失败：${group.planning.error}\n这是宿主记录的调用故障，不能据此认定任务已完成或授权执行。${group.planning.diagnostic ? '\n脱敏诊断：' + JSON.stringify(group.planning.diagnostic) : ''}` })
   }
   recordCheck(id: string, jobId: string, check: Reachability): void {
     const group = this.records.groups.get(id)
@@ -269,8 +274,16 @@ export class ClusterCommands {
       const group = this.require(id, identity.actor)
       const stages = { plan: 'awaiting_plan_approval', execution: 'awaiting_execution_approval', delivery: 'awaiting_delivery_approval' } as const
       this.check(group, request.expected_version, [stages[request.stage]])
-      // M4 must provide a verified, immutable delivery manifest before this gate can open.
-      if (request.stage === 'delivery') throw new ClusterError(409, 'delivery_not_ready', '尚无经过验证的交付清单，不能确认交付。')
+      if (request.stage === 'delivery') {
+        this.delivery.confirm(group, request.target_hash, identity.actor, request.decision)
+        this.records.approvals.add({ id: randomUUID(), task_group_id: id, ...request, actor: identity.actor, at: this.now() })
+        group.version++; delete group.blocker
+        group.stage = request.decision === 'approve' ? 'completed' : 'verifying'
+        if (request.decision === 'reject') group.blocker = '交付已退回，请向总控说明修改要求，安排返工及重新验收。'
+        if (request.decision === 'approve' && group.grant_id) this.records.grants.revoke(group.grant_id, this.now())
+        this.event(group, `delivery.${request.decision === 'approve' ? 'completed' : 'rejected'}`, { hash: request.target_hash, actor: identity.actor })
+        return id
+      }
       const target = request.stage === 'plan' ? this.records.plans.get(group.plan_id!) : this.records.envelopes.get(group.envelope_id!)
       if (!target || target.hash !== request.target_hash) throw new ClusterError(409, 'target_conflict', '确认对象已失效，请检查最新版本。')
       const prepared = group.envelope_id && this.records.envelopes.get(group.envelope_id)
@@ -333,7 +346,7 @@ export class ClusterCommands {
     const request = VersionSchema.parse(input)
     return this.command(identity, `stop:${id}`, request, () => {
       const group = this.require(id, identity.actor)
-      this.check(group, request.expected_version, ['planning', 'awaiting_plan_approval', 'preparing_execution', 'awaiting_execution_approval', 'waiting_input', 'replied', 'running', 'verifying'])
+      this.check(group, request.expected_version, ['planning', 'awaiting_plan_approval', 'preparing_execution', 'awaiting_execution_approval', 'waiting_input', 'replied', 'running', 'verifying', 'awaiting_delivery_approval'])
       if (group.grant_id) this.records.grants.revoke(group.grant_id, this.now())
       const hadWork = group.ticket_ids.some(ticketId => this.repo.tickets.get(ticketId)?.assignments.some(assignment => assignment.state !== 'ended'))
       for (const ticketId of group.ticket_ids) this.stopTicket(ticketId)
@@ -344,6 +357,26 @@ export class ClusterCommands {
       this.event(group, group.stage === 'cancelled' ? 'task.cancelled' : 'task.cancelling')
       return id
     })
+  }
+  /** Hide a settled task without destroying project history, citations or files. */
+  remove(id: string, input: Versioned, identity: CommandIdentity): { deleted: string } {
+    const request = VersionSchema.parse(input), { actor, idempotency_key: key } = identity
+    if (!actor || !key || key.length > 200) throw new ClusterError(400, 'idempotency_key_required', '变更请求必须携带有效的 Idempotency-Key。')
+    const hash = digest({ operation: `delete:${id}`, input: request }), previous = this.records.commands.get(actor, key)
+    if (previous) {
+      if (previous.hash !== hash) throw new ClusterError(409, 'idempotency_conflict', '此幂等键已用于其他请求。')
+      return { deleted: previous.result.task.id }
+    }
+    const group = this.require(id, actor)
+    this.check(group, request.expected_version, ['cancelled', 'completed', 'self_checked', 'replied'])
+    if (['queued', 'running'].includes(group.planning?.state ?? '') || this.repo.tickets.list().some(ticket =>
+      ticket.cluster?.taskGroupId === id && ticket.assignments.some(assignment => assignment.state !== 'ended')))
+      throw new ClusterError(409, 'task_busy', '任务仍在处理中，请先停止任务，等待停止完成后再删除。')
+    const result = this.detail(id, actor)
+    group.deleted_at = this.now(); group.version++
+    this.event(group, 'task.deleted')
+    this.records.commands.add(actor, key, hash, { ...result, task: group, events: this.records.events.recent(id), last_seq: this.records.events.lastSeq() })
+    return { deleted: id }
   }
   /** Rechecked at every native Assignment creation, launch and follow-up delivery. Fail closed until M2 is verified. */
   assertExecution(ticket: Ticket): void {
@@ -366,7 +399,7 @@ export class ClusterCommands {
   /** Dispatch dependencies only after their native work items have ended successfully. */
   dispatch(id: string): void {
     const group = this.records.groups.get(id)
-    if (!group || group.paused || !this.execution || !['running', 'waiting_input'].includes(group.stage)) return
+    if (!group || group.paused || !this.execution || !['running', 'waiting_input', 'awaiting_delivery_approval'].includes(group.stage)) return
     const tickets = group.ticket_ids.map(ticketId => this.repo.tickets.get(ticketId)!)
     const stalled = tickets.find(ticket => !ticket.ended && ['blocked', 'failed'].includes(ticket.assignments.at(-1)?.report?.state ?? ''))
     if (stalled) {
@@ -382,7 +415,17 @@ export class ClusterCommands {
       return
     }
     if (tickets.every(ticket => ticket.ended?.outcome === 'completed')) {
-      group.stage = 'verifying'; group.blocker = '原生工作项已结束；文件成果与正式交付仍需独立验收。'; group.version++
+      group.stage = 'verifying'; group.version++
+      try {
+        group.blocker = this.delivery.prepare(group)
+        if (!group.blocker) this.delivery.complete(group)
+      }
+      catch (error) { group.blocker = error instanceof Error ? error.message : '成果登记或验收未完成。' }
+      if (!group.blocker) {
+        group.stage = 'completed'; delete group.blocker
+        if (group.grant_id) this.records.grants.revoke(group.grant_id, this.now())
+        this.event(group, 'delivery.completed', { hash: this.delivery.state(id).manifest!.hash, automatic: true })
+      }
       this.event(group, 'execution.finished'); return
     }
     group.stage = 'running'; delete group.blocker
@@ -394,6 +437,15 @@ export class ClusterCommands {
         tickets.find(item => item.cluster?.stepId === dependency)?.ended?.outcome === 'completed')) this.launchTicket?.(ticket.id)
     }
     group.version++; this.event(group, 'execution.scheduled')
+  }
+  /** Called only by the native dispatcher while this exact assignment is authorized. */
+  recordOutput(ticketId: string, assignmentId: string, output: { summary: string; delivery?: unknown; blocks?: import('./visual-model.ts').VisualBlock[] }): void {
+    const ticket = this.repo.tickets.get(ticketId)
+    if (!ticket?.cluster || ticket.assignments.at(-1)?.id !== assignmentId || ticket.ended) throw new ClusterError(409, 'delivery_source_expired', '成果来源工作项已失效。')
+    this.assertExecution(ticket)
+    this.delivery.capture(ticket, assignmentId, output)
+    const group = this.records.groups.get(ticket.cluster.taskGroupId)!
+    this.event(group, 'delivery.recorded', { ticket_id: ticketId, assignment_id: assignmentId })
   }
   cancelled(id: string): void {
     const group = this.records.groups.get(id)

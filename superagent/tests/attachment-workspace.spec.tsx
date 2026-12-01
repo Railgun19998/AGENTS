@@ -40,7 +40,7 @@ it('uploads through the actual HTTP boundary, submits a file-only message and re
   expect(host.store.cluster.groups.list()).toEqual([])
   expect(host.store.cluster.attachments.inputs(chat.id, 'local-owner')[0]?.text).toContain('from-file,407')
   await flush()
-  const attachments = document.querySelector<HTMLButtonElement>('[aria-label="对话附件（1）"]')!
+  const attachments = document.querySelector<HTMLButtonElement>('[aria-label="对话文件（1）"]')!
   expect(attachments.closest('.fc-conversation-heading')).toBeTruthy()
   expect(attachments.getAttribute('aria-expanded')).toBe('false')
   expect(document.querySelector('.fc-attachment-menu')).toBeNull()
@@ -53,6 +53,21 @@ it('uploads through the actual HTTP boundary, submits a file-only message and re
   await act(async () => attachments.click())
   await act(async () => document.querySelector('textarea')!.dispatchEvent(new Event('pointerdown', { bubbles: true })))
   expect(document.querySelector('.fc-attachment-menu')).toBeNull()
+  host.store.set('master-chat-tools:' + chat.id, { requests: [], events: [
+    { type: 'tool.call', tool: 'Read', at: new Date().toISOString() },
+    { type: 'tool.call', tool: 'Write', at: new Date().toISOString() },
+  ] })
+  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click()); await flush()
+  expect(attachments.getAttribute('aria-label')).toBe('对话文件与工具记录（3）')
+  expect(attachments.querySelector('span')?.textContent).toBe('3')
+  expect(document.querySelector('.fc-chat-tool-inbox')).toBeNull()
+  await act(async () => attachments.click())
+  const panel = document.querySelector('.fc-attachment-menu')!
+  expect(panel.querySelector('.fc-attachments')?.textContent).toContain('sample.csv')
+  expect(panel.querySelector('summary')?.textContent).toBe('工具记录（2）')
+  expect(panel.querySelectorAll('details li')).toHaveLength(2)
+  expect(panel.querySelector<HTMLDetailsElement>('details')!.open).toBe(false)
+  await act(async () => document.querySelector('textarea')!.dispatchEvent(new Event('pointerdown', { bubbles: true })))
   const field = document.querySelector<HTMLFormElement>('.fc-chat-composer')!
   await drop([new File(['followup'], 'more.txt')], field)
   await act(async () => button('发送').click()); await flush()

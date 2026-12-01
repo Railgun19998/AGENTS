@@ -9,25 +9,31 @@ export type Block = { kind: 'heading'; level: number; text: string } | { kind: '
 function shortUrl(url: string): string {
   try {
     const parsed = new URL(url)
+    if (parsed.protocol === 'file:') return decodeURIComponent(parsed.pathname.split('/').filter(Boolean).at(-1) ?? url)
     const path = parsed.pathname.length > 24 ? `${parsed.pathname.slice(0, 24)}…` : parsed.pathname
     return `${parsed.host}${path === '/' ? '' : path}`
   } catch (error) { void error /* Not a URL after all; show it as written. */; return url }
 }
 /** Splits plain text into text and bare-URL link nodes, excluding trailing sentence punctuation from URLs. */
 export function linkify(text: string): Inline[] {
-  return text.split(/(https?:\/\/[^\s)，。]*[^\s)，。.,;:!?'"])/).filter(Boolean).map((part): Inline => /^https?:\/\//.test(part)
+  return text.split(/((?:https?:\/\/|file:\/\/\/)[^\s)，。]*[^\s)，。.,;:!?'"])/i).filter(Boolean).map((part): Inline => /^(?:https?:\/\/|file:\/\/\/)/i.test(part)
     ? { kind: 'link', text: shortUrl(part), url: part } : { kind: 'text', text: part })
 }
+export function isLocalFileLink(url: string): boolean {
+  return /^file:\/\/(?:\/|localhost\/)/i.test(url) || /^[a-z]:[\\/]/i.test(url)
+}
 export function inlines(text: string): Inline[] {
-  return text.split(/(\*\*[^*]+\*\*|`[^`]+`|!\[[^\]]*\]\([^\s)]+\)|\[[^\]]+\]\(https?:\/\/[^)\s]+\)|\\\([^\n]+?\\\)|(?<![\\$])\$(?![\s$])[^$\n]*?[^\s$\n]\$(?!\d))/).flatMap((part): Inline[] => {
+  return text.split(/(\*\*[^*]+\*\*|`[^`]+`|!\[[^\]]*\]\([^\s)]+\)|\[[^\]]+\]\((?:<[^<>\n]+>|(?:[^()\n]|\([^()\n]*\))+)\)|\\\([^\n]+?\\\)|(?<![\\$])\$(?![\s$])[^$\n]*?[^\s$\n]\$(?!\d))/).flatMap((part): Inline[] => {
     if (/^\*\*[^*]+\*\*$/.test(part)) return [{ kind: 'bold', text: part.slice(2, -2) }]
     if (/^`[^`]+`$/.test(part)) return [{ kind: 'code', text: part.slice(1, -1) }]
     const image = /^!\[([^\]]*)\]\(([^\s)]+)\)$/.exec(part)
     if (image) return [{ kind: 'image', text: image[1]!, url: image[2]! }]
     if (part.startsWith('\\(') && part.endsWith('\\)')) return [{ kind: 'math', text: part.slice(2, -2) }]
     if (part.startsWith('$') && part.endsWith('$') && part.length > 2) return [{ kind: 'math', text: part.slice(1, -1) }]
-    const link = /^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/.exec(part)
-    return link ? [{ kind: 'link', text: link[1]!, url: link[2]! }] : linkify(part)
+    const link = /^\[([^\]]+)\]\((.+)\)$/.exec(part)
+    const url = link?.[2]?.replace(/^<(.+)>$/, '$1')
+    return link && url && (/^https?:\/\/\S+$/i.test(url) || isLocalFileLink(url))
+      ? [{ kind: 'link', text: link[1]!, url }] : linkify(part)
   })
 }
 function cells(line: string): string[] {

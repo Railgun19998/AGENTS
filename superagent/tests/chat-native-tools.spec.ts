@@ -25,8 +25,11 @@ afterEach(() => { host?.close(); host = undefined; for (const path of directorie
 
 it('runs tools in the selected project and exposes actual artifacts without creating a formal task', async () => {
   const project = directory()
-  const run = vi.fn<Reasoner['run']>(async (_role, text, _schema, _signal, _config, native) => {
-    expect(JSON.parse(text).instruction).toContain('自身工具')
+  const run = vi.fn<Reasoner['run']>(async (_role, text, _schema, _signal, config, native) => {
+    const input = JSON.parse(text)
+    expect(input.instruction).toContain('自身工具')
+    expect(input.delivery_instruction).toBeUndefined(); expect(input.delegation_instruction).toBeUndefined()
+    expect(config?.prompt_purpose).toBe('chat')
     expect(native).toMatchObject({ directory: project, permission_mode: 'full', no_subagents: true, read_only: false, network_access: true })
     writeFileSync(join(native!.directory, 'result.txt'), 'measured zero: 0')
     native!.event('item/started', { item: { type: 'userMessage' } })

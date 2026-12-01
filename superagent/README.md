@@ -1,5 +1,7 @@
 # dsh-superagent
 
+AGENTS memory now follows idle background extraction: native conversations remain continuous within a task/work item, eligible sources wait six idle hours, and task summaries are merged in same-project batches. API models have no context compaction yet; the runtime and Agent editors explain this limit. See [memory behavior](docs/project-memory.md).
+
 > 本目录是 **AGENTS** 的实现目录。项目整体说明、本地启动和模型接入见[根目录 README](../README.md)及[模型与运行时接入指南](../docs/model-integration.md)。下文保留原 DSH 插件说明与历史开发记录；涉及本机安装、账户及验收的描述仅代表当时记录。
 
 > **Research prototype for reference only, not an official DeepSeek product.** This code grew out of our team's day-to-day development work, with much of the engineering done by coding agents. Treat it as research code, not production-ready software. It may still contain bugs, and its coding style and engineering practices may be inconsistent. Review and adapt it before using it in your own environment.
@@ -22,6 +24,8 @@ It asks one short question at a time, shows the full plan once, and then install
 
 The local workspace now provides **新聊天** and **最近对话** for unassigned chats. Project conversations stay in that project's **运行时** view, keeping the main project navigation compact. Ordinary chat is saved independently and creates no task state; enabling **计划模式** explicitly promotes the conversation into a formal task while preserving its context and attachments. All conversations use the existing group-chat display. See [recent-conversation acceptance](docs/acceptance-conversations-2026-11-30.md).
 
+Independent conversation/task scopes share up to seven master-call slots; each scope stays serial, and background memory also occupies a slot with its own one-job limit. Queued cards in ordinary chats and task conversations support guidance and withdrawal. Codex uses native steering, Claude acknowledges original-stream UUIDs, DSH confirms native inbox claims, compatible APIs consume input before their next request, and AGY continues the original process/session after its current native turn. Deferred input stays **等待下一步接收** until confirmed; unknown delivery is never replayed. See [runtime guidance and concurrency acceptance](docs/acceptance-all-runtime-guidance-2026-11-30.md).
+
 Read the numbered documents in order; each builds only on the ones before it.
 
 - [000 Philosophy](docs/000-philosophy.md)
@@ -39,6 +43,8 @@ Read the numbered documents in order; each builds only on the ones before it.
 `pnpm check` runs the typecheck, the tests and the build.
 
 The local Agent editor loads model catalogs for its current unsaved runtime, retaining inheritance and unlisted saved IDs. DSH uses official native tools; compatible model APIs use AGENTS-owned local file, search, command, public-page fetch and question tools. Both support the master, every built-in worker role and custom roles, while sharing existing scope checks and sandbox services. Codex and agy keep their native loops. Planning, diagnostics and memory calls stay tool-free. Offline host commands, unconfigured web-search backends and external DSH executables remain unsupported. See [basic tools, role verification and limits](docs/acceptance-basic-tools-2026-11-30.md).
+
+Runtime cards show **已接入** for an implemented adapter with an available entry. Saved connection results appear separately, including an unchecked state; missing executables or API addresses retain their own labels. Listing runtimes does not perform inference or create a successful check. Account, model, tool and delivery acceptance remain separate from adapter integration.
 
 Agents now includes a **Skill** section for the shared project library: import a single `SKILL.md` or enter its name, description and body, inspect usage and uninstall. Each Agent independently selects installed skills under **启用项目 Skill** and saves its own configuration. The master can install/uninstall through the host's structured response protocol when explicitly asked, with durable receipts. Definitions stay in this workbench's SQLite KV configuration; bundled GitHub/Feishu definitions are listed initially. Script/resource packages and remote repository downloads are not installed by this text importer. See [Skill management](docs/acceptance-skills-2026-11-27.md).
 

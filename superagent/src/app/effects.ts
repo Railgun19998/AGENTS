@@ -16,6 +16,7 @@ export interface EffectPayloads {
   /** Let the master explain a native result or relay a worker question using a tool-free session. */
   communication: { ticketId: string; assignmentId: string; requestId?: string }
     | { taskId: string; version: number; planId: string; grantId: string; reason: string }
+    | { taskId: string; planId: string; manifestHash: string }
   /** A user message to the master; claiming it never changes the approved worker execution. */
   master_message: { taskId: string; messageId: string }
   /** Build an Eval's candidate card and relay it to the main Session; the key is the Eval ID. */
@@ -40,13 +41,17 @@ interface Handler<K extends EffectKind> {
   retry: readonly [number, number]
   /** Effects run one at a time in queue order, and a failed one holds back later rows of the same kind. */
   ordered: boolean
+  /** Ordered queues may run independent scopes concurrently, preserving FIFO and retry order within each scope. */
+  scope?: (payload: EffectPayloads[K]) => string
+  /** Checked immediately before each dispatch, including after another handler has claimed shared capacity. */
+  ready?: (payload: EffectPayloads[K]) => boolean
   /** When true, repeated failures do not mark the effect kind's health entry as `error` (used when failures are already surfaced on a ticket). */
   quiet: boolean
 }
-type Options<K extends EffectKind> = Partial<Pick<Handler<K>, 'limit' | 'retry' | 'ordered' | 'quiet'>>
+type Options<K extends EffectKind> = Partial<Pick<Handler<K>, 'limit' | 'retry' | 'ordered' | 'scope' | 'ready' | 'quiet'>>
 /** `seq` preserves the row's queue position; `generation` increments on payload updates so a running attempt does not delete a newer payload. */
 interface Row { key: string; value: string; seq: number; generation: number; attempts: number; due: number }
-type Task = { kind: EffectKind; key: string; done: Promise<void> }
+type Task = { kind: EffectKind; key: string; scope?: string; done: Promise<void> }
 
 /**
  * Durable SQLite-backed queue that persists side effects inside command transactions and dispatches them after commit.
@@ -76,14 +81,16 @@ export class Effects {
   handle<K extends EffectKind>(kind: K, run: Handler<K>['run'], options: Options<K> = {}): void {
     if (this.handlers.has(kind)) throw new Error(`The ${kind} effects already have a handler`)
     this.health.set(kind, this.board.claim(kind))
-    const { limit = () => 1, retry = [2000, 60_000], ordered = false, quiet = false } = options
-    this.handlers.set(kind, { run, limit: ordered ? () => Math.min(1, limit()) : limit, retry, ordered, quiet } as unknown as Handler<never>)
+    const { limit = () => 1, retry = [2000, 60_000], ordered = false, scope, ready, quiet = false } = options
+    this.handlers.set(kind, { run, limit: ordered && !scope ? () => Math.min(1, limit()) : limit, retry, ordered, scope, ready, quiet } as unknown as Handler<never>)
     this.report(kind)
     this.kick()
   }
   pending(kind: EffectKind, key?: string): boolean {
     return key === undefined ? !!this.store.db.prepare('SELECT 1 FROM effect WHERE kind = ? LIMIT 1').get(kind) : !!this.store.db.prepare('SELECT 1 FROM effect WHERE kind = ? AND key = ?').get(kind, key)
   }
+  /** Live execution state; unlike a persisted start marker, it cannot remain running after restart. */
+  running(kind: EffectKind, key: string): boolean { return [...this.tasks].some(task => task.kind === kind && task.key === key) }
   /** Drops a queued row by kind and key; if it is already running, that attempt finishes normally. */
   cancel(kind: EffectKind, key: string): void {
     this.store.db.prepare('DELETE FROM effect WHERE kind = ? AND key = ?').run(kind, key)
@@ -113,16 +120,29 @@ export class Effects {
     if (!this.started || this.stopped) return
     for (const [kind, handler] of this.handlers) {
       try {
-        const running = new Set([...this.tasks].filter(task => task.kind === kind).map(task => task.key))
+        const tasks = [...this.tasks].filter(task => task.kind === kind)
+        const running = new Set(tasks.map(task => task.key))
         // Ordered kinds block behind their oldest row even when it is not yet due; limit() is queried only after ready rows exist.
-        const rows = (handler.ordered
+        const rows = (handler.scope
+          ? this.store.db.prepare('SELECT key, value, seq, generation, attempts, due FROM effect WHERE kind = ? ORDER BY seq').all(kind)
+          : handler.ordered
           ? this.store.db.prepare('SELECT key, value, seq, generation, attempts, due FROM effect WHERE kind = ? ORDER BY seq LIMIT 1').all(kind)
           : this.store.db.prepare('SELECT key, value, seq, generation, attempts, due FROM effect WHERE kind = ? AND due <= ? ORDER BY seq LIMIT ?')
             .all(kind, this.now(), 16 + running.size)) as unknown as Row[]
-        const ready = handler.ordered && running.size ? [] : rows.filter(row => row.due <= this.now() && !running.has(row.key))
+        const scopes = new Set(tasks.flatMap(task => task.scope === undefined ? [] : [task.scope]))
+        const ready = handler.ordered && !handler.scope && running.size ? [] : rows.filter(row => {
+          if (handler.scope) {
+            const scope = handler.scope(JSON.parse(row.value) as never)
+            if (scopes.has(scope)) return false
+            scopes.add(scope)
+          }
+          return row.due <= this.now() && !running.has(row.key)
+        })
         let room = ready.length ? handler.limit() - running.size : 0
         for (const row of ready) {
-          if (room-- <= 0) break
+          if (room <= 0) break
+          if (handler.ready && !handler.ready(JSON.parse(row.value) as never)) continue
+          room--
           this.run(kind, handler, row)
         }
         if (this.broken.delete(kind)) this.report(kind)
@@ -130,7 +150,7 @@ export class Effects {
     }
   }
   private run(kind: EffectKind, handler: Handler<never>, row: Row): void {
-    const task: Task = { kind, key: row.key, done: Promise.resolve() }
+    const task: Task = { kind, key: row.key, scope: handler.scope?.(JSON.parse(row.value) as never), done: Promise.resolve() }
     task.done = this.attempt(kind, handler, row)
       .catch((error: unknown) => { this.failed(kind, error) })
       .finally(() => { this.tasks.delete(task); this.kick() })

@@ -9,6 +9,7 @@ import { permissionMode, type PermissionMode } from './workflow-permissions.ts'
 import { verifyEnvironment } from './project-environment.ts'
 import type { NativeSession } from '../executor/adapters/native-session.ts'
 import { delegationTool } from '../executor/adapters/single-agent.ts'
+import { observeFileChanges } from './file-changes.ts'
 
 export interface ChatToolRequest {
   id: string; message_id: string; method: string; params: Record<string, unknown>
@@ -83,10 +84,12 @@ export class ChatTools {
         signal.addEventListener('abort', cancelled, { once: true }); if (signal.aborted) cancelled()
       })
     }
-    return { directory, permission_mode: selected, no_subagents: true, read_only: false, network_access: true,
+    const files = observeFileChanges(this.store, id, owner, { directory, environment: project?.environment })
+    return { directory, permission_mode: selected, no_subagents: true, read_only: false, network_access: true, finish_files: files.finish,
       environment: project?.environment, request,
       event: (type, data) => {
         signal.throwIfAborted()
+        files.event(type, data)
         const item = data.item as Record<string, unknown> | undefined
         const content = (data.message as { content?: { type?: string; name?: string }[] } | undefined)?.content
         const names = Array.isArray(content) ? content.filter(block => block.type === 'tool_use').map(block => block.name ?? '') : []

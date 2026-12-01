@@ -27,6 +27,13 @@ export function clusterRepository(db: DatabaseSync): ClusterRepository {
   // Table identifiers below are constants owned by this module; values are always bound parameters.
   const add = (table: string, value: { id: string }) => { db.prepare(`INSERT INTO ${table} (id,value) VALUES (?,?)`).run(value.id, JSON.stringify(value)) }
   return {
+    deliveries: {
+      visual: id => { const row = db.prepare('SELECT value FROM kv WHERE key=?').get('visual-artifact:' + id); return row ? JSON.parse(String(row.value)) : undefined },
+      get: id => { const row = db.prepare('SELECT value FROM kv WHERE key=?').get('cluster-delivery:' + id); return row ? JSON.parse(String(row.value)) : undefined },
+      save: (id, state) => { db.prepare('INSERT INTO kv (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run('cluster-delivery:' + id, JSON.stringify(state)) },
+      file: id => { const row = db.prepare('SELECT value FROM kv WHERE key=?').get('cluster-delivery-file:' + id); return row ? JSON.parse(String(row.value)) : undefined },
+      addFile: file => { db.prepare('INSERT INTO kv (key,value) VALUES (?,?)').run('cluster-delivery-file:' + file.id, JSON.stringify(file)) },
+    },
     attachments: new TaskAttachments(db),
     // Project identity is metadata in the existing KV store, never a project summary or another memory database.
     projects: { get: id => {

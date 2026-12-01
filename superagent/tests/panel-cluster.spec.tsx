@@ -84,6 +84,39 @@ beforeEach(() => {
 })
 afterEach(() => { act(() => root.unmount()); container.remove(); host.close(); vi.unstubAllGlobals() })
 
+it('deletes a cancelled task from the list after confirmation and keeps it removed on remount', async () => {
+  const owner = () => ({ actor: LOCAL_OWNER, idempotency_key: crypto.randomUUID() })
+  const created = host.engine.createTaskGroup({ title: '可删除任务', goal: '删除入口验收' }, owner())
+  host.engine.stopTaskGroup(created.task.id, { expected_version: created.task.version }, owner())
+  const active = host.engine.createTaskGroup({ title: '进行中任务', goal: '继续保留' }, owner())
+  await render()
+  expect(document.querySelectorAll('.fc-task-open button')).toHaveLength(0)
+  expect(document.querySelectorAll('[aria-label^="删除任务："]')).toHaveLength(1)
+  const remove = () => document.querySelector<HTMLButtonElement>('[aria-label="删除任务：可删除任务"]')!
+  await act(async () => remove().click()); await flush()
+  await click('保留任务')
+  expect(host.store.cluster.groups.get(created.task.id)?.deleted_at).toBeUndefined()
+  await act(async () => remove().click()); await flush(); await click('确认删除')
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
+  expect(document.querySelector('.fc-task-list')!.textContent).not.toContain('可删除任务')
+  expect(document.querySelector('.fc-count')!.textContent).toBe('1')
+  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="刷新任务"]')!.click()); await flush()
+  await act(async () => root.render(<div />)); await render()
+  expect(contents()).not.toContain('可删除任务')
+  expect(host.store.cluster.groups.get(active.task.id)?.deleted_at).toBeUndefined()
+})
+
+it('returns to the task list after deletion from task details', async () => {
+  const owner = () => ({ actor: LOCAL_OWNER, idempotency_key: crypto.randomUUID() })
+  const created = host.engine.createTaskGroup({ title: '详情删除任务', goal: '详情删除验收' }, owner())
+  host.engine.stopTaskGroup(created.task.id, { expected_version: created.task.version }, owner())
+  await render(created.task.id)
+  await click('删除'); await click('确认删除')
+  expect(document.querySelector('.fc-detail')).toBeNull()
+  expect(document.querySelector('.fc-task-list')).toBeNull()
+  expect(contents()).toContain('开始你的第一个协作任务')
+})
+
 it('shows persisted project memory below the task list and clears it when switching projects', async () => {
   const content = '# 项目经验\n\n零值保留，null 表示未测试。'
   host.store.set('cluster-project-memory:fixture-project', { project_id: 'fixture-project', owner: LOCAL_OWNER,
@@ -203,6 +236,7 @@ it('saves an API Key from a password field, clears the draft and keeps the saved
   const toggle = [...document.querySelectorAll<HTMLButtonElement>('.fc-profile-toggle')].find(item => item.textContent?.includes('模型 API'))!
   await act(async () => toggle.click())
   expect(document.querySelector('input[type="password"]')).toBeTruthy()
+  expect(contents()).toContain('API 模型暂未实现上下文压缩')
   expect(contents()).not.toContain('密钥环境变量名')
   await type('API Key', 'sk-password-field-fixture')
   expect(button('检查连接').disabled).toBe(true)
@@ -481,7 +515,8 @@ it('keeps explicit reachability checks in the shared group chat and reopens thei
   await vi.waitFor(() => expect(contents()).toContain('可达性检查已结束'))
   expect(document.querySelector('.fc-chat-log')?.textContent).toContain('独立会话已返回有效身份回执')
   expect(host.store.cluster.groups.list()).toHaveLength(1)
-  await click('新聊天')
+  // The new-chat control lives in the workbench sidebar; remount its child here to model that navigation.
+  await act(async () => { root.render(<PanelProvider t={t} loadState={false}><WorkspacePage key="new-chat" /></PanelProvider>) }); await flush()
   expect(document.querySelectorAll('.fc-recent-commands li')).toHaveLength(1)
   await act(async () => document.querySelector<HTMLButtonElement>('.fc-recent-commands li button')!.click())
   await vi.waitFor(() => expect(contents()).toContain('可达性检查已结束'))
@@ -504,6 +539,7 @@ it('groups collapsible project modules, filters their tasks, and keeps Agents an
   host.engine.createTaskGroup({ title: '乙项目独有任务', goal: '乙数据', project_id: 'second' }, identity())
   await act(async () => root.render(<PanelProvider t={t} loadState={false}><ProjectWorkbench /></PanelProvider>)); await flush()
   expect(document.querySelectorAll('.fc-nav-project')).toHaveLength(2)
+  expect(document.querySelectorAll('.fc-nav-project[open]')).toHaveLength(0)
   expect(document.querySelectorAll('.fc-nav-projects .fc-nav-project-children .fc-nav-project')).toHaveLength(2)
   expect(document.querySelector('nav')!.textContent).toContain('Agent 对话')
   expect(document.querySelector('nav')!.textContent).not.toContain('未归属任务与历史')
@@ -517,8 +553,8 @@ it('groups collapsible project modules, filters their tasks, and keeps Agents an
   expect(document.querySelector('main')!.textContent).toContain('乙项目独有任务')
   expect(document.querySelector('main')!.textContent).not.toContain('甲项目独有任务')
   const folder = document.querySelector<HTMLDetailsElement>('.fc-nav-project')!
-  await act(async () => folder.querySelector<HTMLElement>('summary')!.click()); expect(folder.open).toBe(false)
   await act(async () => folder.querySelector<HTMLElement>('summary')!.click()); expect(folder.open).toBe(true)
+  await act(async () => folder.querySelector<HTMLElement>('summary')!.click()); expect(folder.open).toBe(false)
   await click('Agents')
   expect(document.querySelector('main')!.textContent).toContain('Codex App Server')
   expect(document.querySelector('[aria-label="Agent 团队配置"]')).toBeTruthy()
@@ -748,7 +784,7 @@ it('defaults the composer to ordinary replies and retains the explicit planning 
   await vi.waitFor(() => expect(contents()).toContain('你好，已收到你的消息。'))
   expect(document.querySelector('.fc-stage-track')).toBeNull()
   expect(host.store.cluster.groups.list()).toEqual([])
-  await click('新聊天')
+  await act(async () => { root.render(<PanelProvider t={t} loadState={false}><WorkspacePage key="new-chat" /></PanelProvider>) }); await flush()
   expect(button('规划一个新任务')).toBeUndefined()
   await act(async () => document.querySelector<HTMLInputElement>('.fc-mode-switch input')!.click())
   expect(document.querySelector<HTMLInputElement>('.fc-mode-switch input')!.checked).toBe(true)
@@ -903,6 +939,8 @@ it('reviews master memory summaries and opens the exact persisted original from 
   else Reflect.deleteProperty(document, 'hidden')
   await vi.waitFor(() => expect(contents()).toContain('总控摘要 · v1'))
   const summary = document.querySelector<HTMLDetailsElement>('.fc-memory-summary')!
+  const history = [...document.querySelectorAll<HTMLDetailsElement>('details')].find(item => item.querySelector('summary')?.textContent?.startsWith('记忆整理与交接记录'))!
+  expect(history.open).toBe(false)
   expect(summary.open).toBe(false)
   await act(async () => summary.querySelector('summary')!.click())
   expect(summary.open).toBe(true)

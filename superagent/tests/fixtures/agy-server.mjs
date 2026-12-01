@@ -15,6 +15,7 @@ if (args.includes('--print')) {
   if (scenario !== 'missing-hook') process.stdout.write('cluster-text-guard\tenabled\tPreToolUse\t*\tcommand\tnode deny-tools.cjs\n')
   process.exit(0)
 }
+if (scenario === 'persistent-resume' && args[args.indexOf('--conversation') + 1] !== 'agy-native') process.exit(24)
 if (scenario.endsWith('-model') && args[args.indexOf('--model') + 1] !== (scenario === 'selected-model' ? 'agent-model' : 'runtime-model')) process.exit(4)
 if (scenario.endsWith('-model') && args[args.indexOf('--effort') + 1] !== 'high') process.exit(5)
 if (scenario === 'agent-network' && (args.includes('--mode') || !profile.includes('普通 Agent 模式') || process.env.HTTP_PROXY !== 'http://127.0.0.1:7890' || process.env.no_proxy !== 'localhost')) process.exit(3)
@@ -26,6 +27,14 @@ send({ event: 'init', conversation_id: 'agy-native', init: { tools: ['run_comman
 createInterface({ input: process.stdin }).on('line', line => {
   const message = JSON.parse(line)
   writeFileSync('received.txt', message.message.content)
+  if (scenario === 'persistent-resume') send({ event: 'step_update', step_update: {
+    conversation_id: 'agy-native', step_index: 3, step_type: 'system_message', state: 'DONE' } })
+  if (scenario === 'guidance') {
+    const guided = message.message.content.includes('supplement-marker')
+    setTimeout(() => send({ event: 'result', result: { conversation_id: 'agy-native', status: 'SUCCESS', num_turns: guided ? 2 : 1,
+      structured_output: { role: 'researcher', reply: guided ? 'supplement-marker' : 'initial', pid: process.pid } } }), guided ? 0 : 100)
+    return
+  }
   if (scenario === 'hang') { setInterval(() => {}, 1000); return }
   if (scenario === 'silent-success') {
     send({ event: 'step_update', step_update: { conversation_id: 'agy-native', step_index: 0, step_type: 'user_input', state: 'DONE' } })

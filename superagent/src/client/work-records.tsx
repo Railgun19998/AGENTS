@@ -7,6 +7,7 @@ import { usePanel } from './provider.tsx'
 import { Button } from './controls.tsx'
 
 const EVENT_NAMES: Record<string, string> = { 'task.created': '已创建任务', 'task.project_assigned': '已关联项目',
+  'delivery.recorded': '已登记成果或验收证据', 'delivery.completed': '用户已确认交付并完成任务', 'delivery.rejected': '用户已退回交付',
   'plan.revised': '已保存计划版本', 'execution.prepared': '已保存执行范围', 'execution.scheduled': '已安排执行',
   'execution.blocked': '执行等待处理', 'execution.finished': '工作项执行已结束', 'execution.resuming': '正在恢复执行',
   'steering.pending': '正在发送引导', 'steering.delivered': '引导已送达运行时', 'steering.rejected': '引导未送达',

@@ -107,5 +107,5 @@ export function attachmentImages(attachments: ModelAttachment[] = []): ModelAtta
     media_type: 'image/png', data: page.data, text: undefined, pages: undefined }))) }
 export const imageUrl = (file: ModelAttachment) => `data:${file.media_type};base64,${file.data}`
 export function rejectImages(attachments: ModelAttachment[] | undefined, runtime: string): void {
-  if (attachmentImages(attachments).length) throw new AttachmentError(`附件图片输入尚未接入 ${runtime}。请选择支持图片输入的 Codex 或模型 API；未将文件名视为已识图。`)
+  if (attachmentImages(attachments).length) throw new AttachmentError(`附件图片输入尚未接入 ${runtime}。请选择支持图片输入的运行时和视觉模型；未将文件名视为已识图。`)
 }

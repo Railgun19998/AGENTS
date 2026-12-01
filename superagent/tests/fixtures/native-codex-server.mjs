@@ -3,13 +3,22 @@ import { createInterface } from 'node:readline'
 import { appendFileSync, writeFileSync } from 'node:fs'
 const scenario = process.argv[2]
 const permissionScenario = scenario.startsWith('permission-')
+const workerSchema = scenario.startsWith('worker-schema-')
 const send = value => process.stdout.write(`${JSON.stringify(value)}\n`)
 let directory = ''
+const strictSchema = schema => !schema || typeof schema !== 'object' || !schema.oneOf
+  && (!schema.properties || schema.additionalProperties === false && Object.keys(schema.properties).every(key => schema.required?.includes(key)))
+  && Object.values(schema).every(strictSchema)
 const finish = () => {
   writeFileSync(`${directory}/native-result.txt`, 'native tool output')
   send({ method: 'item/completed', params: { threadId: 'native-thread', item: { id: 'tool', type: 'commandExecution', command: 'fixture-command', exitCode: 0 } } })
   send({ method: 'item/completed', params: { threadId: 'native-thread', item: { id: 'reply', type: 'agentMessage', phase: 'final_answer', text: JSON.stringify(scenario === 'single-agent-schema'
-    ? { response: { title: '完成', reply: '原生工具已完成。', blocks: null } } : { state: 'ready', summary: '工具执行并检查完成' }) } } })
+    ? { response: { title: '完成', reply: '原生工具已完成。', blocks: null } } : { state: 'ready', summary: '工具执行并检查完成', ...workerSchema ? {
+      blocks: scenario === 'worker-schema-null' ? null : [
+        { type: 'file', source: 'native-result.txt', name: '结果.txt' },
+        { type: 'chart', chart_type: 'bar', title: '实测数据', labels: ['零值', '未测试'], series: [{ name: '强度', values: [0, null] }] },
+      ],
+    } : {} }) } } })
   send({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'native-turn', status: 'completed', items: [] } } })
 }
 createInterface({ input: process.stdin }).on('line', line => {
@@ -32,6 +41,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     else send({ id, result: { thread: { id: 'native-thread' }, approvalPolicy: 'on-request', sandbox: { type: params.sandbox === 'read-only' ? 'readOnly' : 'workspaceWrite' } } })
   }
   if (method === 'turn/start') {
+    if (workerSchema && (!strictSchema(params.outputSchema) || !params.outputSchema.properties.blocks.anyOf?.some(item => item.type === 'null'))) process.exit(36)
     if (scenario === 'single-agent-schema') {
       const output = params.outputSchema.properties.response
       if (!output.required.includes('blocks') || !output.properties.blocks.anyOf.some(item => item.type === 'null') || JSON.stringify(output).includes('"oneOf"')) process.exit(36)

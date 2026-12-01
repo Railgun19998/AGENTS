@@ -253,7 +253,7 @@ export function managementHandler(table: ManagementRoutes, port: number, ready: 
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
       const url = new URL(req.url ?? '/', 'http://localhost')
       if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }
-      const visualNavigation = req.method === 'GET' && /^\/orchestrator\/api\/artifacts\/[a-f0-9-]{36}\/(?:preview|download)$/.test(url.pathname)
+      const visualNavigation = req.method === 'GET' && /^\/orchestrator\/api\/(?:(?:artifacts\/[a-f0-9-]{36}|task-groups\/[a-zA-Z0-9_-]{1,100}\/results\/[a-f0-9-]{36})\/(?:preview|download)|file-links\/preview)$/.test(url.pathname)
         && req.headers['sec-fetch-site'] === 'same-origin' && sameOrigin({ headers: { ...req.headers, 'x-orchestrator-request': '1' } }, port)
       if (!sameOrigin(req, port) && !visualNavigation) { json(res, 403, { error: 'Same-origin management request required' }); return }
       try {

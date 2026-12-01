@@ -6,6 +6,9 @@ import { LlmAdapter, ToolCallId, type GenerateOptions, type StreamChunk } from '
 import { DshInProcess } from '../src/executor/adapters/dsh-reasoner.ts'
 import { ROLES } from '../src/cluster/model.ts'
 import type { ReasoningConfiguration } from '../src/cluster/configuration-model.ts'
+import type { LiveTurn } from '../src/executor/adapters/codex-reasoner.ts'
+import { z } from 'zod'
+import { VisualBlocksSchema } from '../src/cluster/visual-model.ts'
 
 // Replace only the model transport. The official Agent loop, tool plugins and filesystem execute normally.
 vi.mock('../src/executor/adapters/dsh-runtime.ts', async original => {
@@ -16,12 +19,15 @@ vi.mock('../src/executor/adapters/dsh-runtime.ts', async original => {
   } }
 })
 const observed: GenerateOptions[] = [], directories: string[] = []
+const reportOutputs: string[] = []
+let holdFirst: (() => Promise<void>) | undefined
 /** Deterministic model stream drives the real native tool loop in isolated role workspaces. */
 class FixtureAdapter extends LlmAdapter {
   private round = 0
   providerInfo(id: string) { return { id, name: 'Controlled transport' } }
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     observed.push(options)
+    if (holdFirst && !this.round) await holdFirst()
     const calls = [['glob', { pattern: '*.ts' }], ['grep', { pattern: 'role-marker', include: '*.ts' }], ['write', { file_path: 'role.txt', content: 'native-role-result' }]] as const
     const call = options.tools?.length ? calls[this.round++] : undefined
     if (call) {
@@ -31,7 +37,7 @@ class FixtureAdapter extends LlmAdapter {
       yield { type: 'block-end', index: 0, block: { type: 'tool-call', id, name: call[0], arguments: arguments_ } }
       yield { type: 'finish', reason: { kind: 'tool-calls' } }
     } else {
-      const text = JSON.stringify(options.tools?.length ? { state: 'ready', summary: 'checked native tools' } : { role: 'text', reply: 'checked text role' })
+      const text = reportOutputs.shift() ?? JSON.stringify(options.tools?.length ? { state: 'ready', summary: 'checked native tools' } : { role: 'text', reply: 'checked text role' })
       yield { type: 'block-start', index: 0, blockType: 'text' }
       yield { type: 'text-delta', index: 0, text }
       yield { type: 'block-end', index: 0, block: { type: 'text', text } }
@@ -39,12 +45,49 @@ class FixtureAdapter extends LlmAdapter {
     }
   }
 }
-afterEach(() => { observed.length = 0; for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }) })
+afterEach(() => { holdFirst = undefined; observed.length = 0; reportOutputs.length = 0; for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }) })
 function configuration(role: string): ReasoningConfiguration {
   return { runtime: { version: 0, path: '', model: 'runtime-default', api_key_env: '' }, proxy: { mode: 'direct', url: '', no_proxy: '' },
     agent: { id: 'role-agent', version: 0, name: role, role, description: 'Role-specific duty', runtime: 'dsh', model: 'selected-role-model',
       agent_md: 'Configured agent instructions', enabled: true, skills: [], prompts: [] } }
 }
+it.each(['normalize', 'repair'])('uses program-first report %s in the real DSH loop without replaying tools', async mode => {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-format-')); directories.push(directory)
+  writeFileSync(join(directory, 'sample.ts'), 'role-marker')
+  const chart = { type: 'chart', chart_type: 'bar', title: '数据', labels: ['零值', '未测试'], series: [{ name: '强度', values: [0, null] }] }
+  const expected = { state: 'ready', summary: 'checked native tools', blocks: [chart] }
+  if (mode === 'normalize') reportOutputs.push('```json\n' + JSON.stringify({ ...expected, blocks: JSON.stringify([chart]) }) + '\n```')
+  else reportOutputs.push(JSON.stringify({ state: 'ready', blocks: [chart] }), JSON.stringify(expected))
+  const schema = z.toJSONSchema(z.object({ state: z.enum(['ready', 'blocked', 'failed']), summary: z.string(), blocks: VisualBlocksSchema }).strict())
+  const event = vi.fn()
+  const result = await new DshInProcess({ apiKey: () => undefined, sessionsDirectory: join(directory, 'sessions'), timeout_ms: 10000 })
+    .run('executor', 'Execute once.', schema, new AbortController().signal, configuration('executor'),
+      { directory, read_only: false, network_access: true, event, request: async () => ({}) })
+  expect(result.output).toEqual(expected)
+  expect(observed).toHaveLength(mode === 'normalize' ? 4 : 5)
+  if (mode === 'repair') expect(observed.at(-1)?.tools ?? []).toHaveLength(0)
+  expect(event.mock.calls.filter(([type, value]) => type === 'native.tool' && value.status === 'completed')).toHaveLength(3)
+})
+it('uses the real DSH next-step inbox without restarting or replaying completed tools', async () => {
+  let release!: () => void, ready!: (turn: LiveTurn) => void
+  holdFirst = () => new Promise<void>(resolve => { release = resolve })
+  const active = new Promise<LiveTurn>(resolve => { ready = resolve })
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-guidance-')); directories.push(directory)
+  writeFileSync(join(directory, 'sample.ts'), 'role-marker')
+  const events = vi.fn(), running = new DshInProcess({ apiKey: () => undefined, sessionsDirectory: join(directory, 'sessions'), timeout_ms: 10000 })
+    .run('analyst', 'original', {}, new AbortController().signal, configuration('analyst'),
+      { directory, read_only: false, network_access: true, no_subagents: true, event: events, request: async () => ({}) }, turn => { if (turn) ready(turn) })
+  const turn = await active
+  await vi.waitFor(() => expect(release).toBeTypeOf('function'))
+  const delivery = await turn.steer('supplement-marker')
+  expect(delivery.state).toBe('queued'); release()
+  await expect(delivery.confirmation).resolves.toMatchObject({ state: 'delivered' })
+  const result = await running
+  expect(result.thread_id).toBe(turn.thread_id)
+  expect(JSON.stringify(observed[1]?.messages)).toContain('supplement-marker')
+  expect(observed).toHaveLength(4)
+  expect(events.mock.calls.filter(([type]) => type === 'session.started')).toHaveLength(1)
+})
 it.each([...ROLES, '材料工程师'])('lets DSH act as %s through its official loop and native tools', async role => {
   const directory = mkdtempSync(join(tmpdir(), 'dsh-role-')); directories.push(directory)
   writeFileSync(join(directory, 'sample.ts'), 'role-marker')

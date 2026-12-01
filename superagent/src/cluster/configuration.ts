@@ -23,7 +23,7 @@ import type { AgentModels, RuntimeModels, RuntimeCatalog } from './configuration
 import { runtimeModels } from './runtime-models.ts'
 import { AgentRoleSchema } from './schema.ts'
 import { PermissionModeSchema } from './workflow-permissions.ts'
-import { defaultAgentMd, LEGACY_DESCRIPTIONS, LEGACY_INSTRUCTIONS } from './agent-defaults.ts'
+import { defaultAgentMd, masterAgentMd, LEGACY_DESCRIPTIONS, LEGACY_INSTRUCTIONS } from './agent-defaults.ts'
 import { DshReasoner } from '../executor/adapters/dsh-reasoner.ts'
 import { runtimeUsage, type UsageSource } from './runtime-usage.ts'
 import type { ProviderUsage } from './usage-model.ts'
@@ -71,12 +71,13 @@ export class ClusterSettings {
     this.secrets = new RuntimeSecrets(secretsFile ?? join(dirname(String(store.db.prepare('PRAGMA database_list').get()!.file)), '.env.local'))
   }
   read(): ClusterConfiguration {
-    const settings = this.store.get(key) ?? { runtimes: {}, agents: ROLES.map(role => ({ id: role, version: 0, role, name: ROLE_NAMES[role]!,
+    const settings: ClusterConfiguration = this.store.get(key) ?? { runtimes: {}, agents: ROLES.map(role => ({ id: role, version: 0, role, name: ROLE_NAMES[role]!,
       description: ROLE_DESCRIPTIONS[role]!, runtime: 'codex_app_server', model: '', enabled: true, agent_md: ROLE_INSTRUCTIONS[role]!, skills: [], prompts: [] })) }
     return { ...settings, agents: settings.agents.map(agent => ({ ...agent,
       name: agent.role === 'reporter' && agent.name === '汇报' ? ROLE_NAMES.reporter! : agent.name,
       description: Object.hasOwn(LEGACY_DESCRIPTIONS, agent.role) && LEGACY_DESCRIPTIONS[agent.role]!.includes(agent.description) ? ROLE_DESCRIPTIONS[agent.role]! : agent.description,
-      agent_md: Object.hasOwn(LEGACY_INSTRUCTIONS, agent.role) && LEGACY_INSTRUCTIONS[agent.role]!.includes(agent.agent_md) ? ROLE_INSTRUCTIONS[agent.role]! : agent.agent_md })) }
+      agent_md: agent.role === 'orchestrator' ? masterAgentMd(agent, settings.runtimes[agent.runtime]?.model)
+        : Object.hasOwn(LEGACY_INSTRUCTIONS, agent.role) && LEGACY_INSTRUCTIONS[agent.role]!.includes(agent.agent_md) ? ROLE_INSTRUCTIONS[agent.role]! : agent.agent_md })) }
   }
   agents(): AgentProfile[] { return this.read().agents }
   private agent(id: string): AgentProfile {
@@ -274,7 +275,10 @@ export class ClusterSettings {
       for (const [key, entry] of this.usageCache) if (entry.until <= Date.now()) this.usageCache.delete(key)
       const entry = { until: Infinity, result }
       this.usageCache.set(key, entry)
-      void result.then(() => { if (this.usageCache.get(key) === entry) entry.until = Date.now() + 300000 })
+      void result.then(reading => {
+        if (this.usageCache.get(key) === entry) entry.until = Date.now() + 300000
+        if (reading.status === 'available') this.store.set('cluster-memory-quota:' + row.id, reading)
+      })
       return result
     }))
   }
@@ -380,7 +384,7 @@ export class ClusterSettings {
   }
   reasoning(agent: AgentProfile): ReasoningConfiguration {
     if (!agent.enabled) throw new Error('总控请求的 Agent 已停用。')
-    if (!['codex_app_server', 'antigravity_cli', 'provider_api', 'dsh'].includes(agent.runtime)) throw new Error('所选运行时的文本会话适配尚未接入。')
+    if (!['codex_app_server', 'antigravity_cli', 'claude_cli', 'provider_api', 'dsh'].includes(agent.runtime)) throw new Error('所选运行时的文本会话适配尚未接入。')
     return { agent: this.resolveAgentSkills(agent), runtime: this.runtime(agent.runtime), proxy: this.harness().proxy }
   }
   /** Host-only credential lookup; never include this value in ReasoningConfiguration or receipts. */

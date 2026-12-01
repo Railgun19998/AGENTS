@@ -13,6 +13,7 @@ import { projectDirectory } from './paths.ts'
 import { ProjectEnvironmentSchema } from './project-environment.ts'
 import { purgeConversations } from './conversations.ts'
 import { purgeVisuals } from './visuals.ts'
+import { purgeFileChanges } from './file-changes.ts'
 
 /** Browse one folder at a time; selecting it never creates, scans recursively or modifies files. */
 export function projectFolders(value?: string): ProjectFolders {
@@ -125,7 +126,10 @@ export class TaskProjects {
       const db = this.store.db
       purgeConversations(this.store, id, identity.actor)
       for (const group of groups) {
+        for (const artifact of this.store.cluster.deliveries.get(group.id)?.artifacts ?? []) this.store.delete('cluster-delivery-file:' + artifact.id)
+        this.store.delete('cluster-delivery:' + group.id)
         purgeVisuals(this.store, group.id)
+        purgeFileChanges(this.store, group.id)
         const jobs = this.store.memory.jobs.list(group.id)
         for (const job of jobs) db.prepare("DELETE FROM effect WHERE kind='memory' AND key=?").run(job.id)
         for (const table of ['cluster_attachment', 'cluster_memory_entry', 'cluster_memory_summary', 'cluster_memory_job', 'cluster_plan', 'cluster_approval', 'cluster_event'])
@@ -139,7 +143,10 @@ export class TaskProjects {
         db.prepare('DELETE FROM trigger WHERE id=?').run(group.trigger_id)
         db.prepare("DELETE FROM effect WHERE kind='assessment' AND json_extract(value,'$.triggerId')=?").run(group.trigger_id)
         db.prepare("DELETE FROM effect WHERE kind='master_message' AND json_extract(value,'$.taskId')=?").run(group.id)
+        db.prepare("DELETE FROM effect WHERE kind='communication' AND json_extract(value,'$.taskId')=?").run(group.id)
         this.store.delete('cluster-report-backfill:' + group.id)
+        this.store.delete('cluster-memory-candidate:' + group.id)
+        for (const key of this.store.keys('cluster-runtime-session:' + group.id + ':')) this.store.delete(key)
         db.prepare('DELETE FROM cluster_task_group WHERE id=?').run(group.id)
       }
       for (const ticket of tickets) {

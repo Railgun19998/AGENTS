@@ -1,0 +1,40 @@
+/** Real Engine/SQLite fixture; native model calls remain controlled by the test. */
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { Store } from '../../src/app/store.ts'
+import { Effects } from '../../src/app/effects.ts'
+import { HealthBoard } from '../../src/infra/health.ts'
+import { NativeDispatcher } from '../../src/executor/dispatcher.ts'
+import type { Reasoner } from '../../src/executor/adapters/codex-reasoner.ts'
+import { Engine } from '../../src/core/engine.ts'
+import { ClusterSettings } from '../../src/cluster/configuration.ts'
+import type { PlanStep, TaskGroupDetail } from '../../src/cluster/model.ts'
+
+export const deliveryIdentity = () => ({ actor: 'local-owner', idempotency_key: crypto.randomUUID() })
+export function deliveryHost(adapter: Reasoner) {
+  const base = resolve('.cache/delivery-workspaces'); mkdirSync(base, { recursive: true })
+  const directory = mkdtempSync(join(base, 'acceptance-')), filename = join(directory, 'orchestrator.sqlite'), store = new Store(filename)
+  const effects = new Effects(store, new HealthBoard()), dispatcher = new NativeDispatcher(store, effects,
+    { codex_app_server: adapter, claude_cli: adapter, antigravity_cli: adapter, provider_api: adapter, dsh: adapter })
+  const deny = () => { throw new Error('Not authorized in this test') }
+  const engine = new Engine({ repo: store, clusterExecution: dispatcher.policy, executor: dispatcher.port,
+    policy: () => ({ version: 'test', paused: true, evalTimeoutMs: 1000, gate: () => ({ admissible: false, reason: 'local' }), revalidate: () => true, admitsInferred: () => false }),
+    scope: { scope: () => ({ listened: false, reason: 'local' }) }, assessor: { request: deny }, outbox: { send: deny, status: () => undefined, withdraw: () => {} } })
+  dispatcher.attach(engine)
+  const settings = new ClusterSettings(store)
+  settings.saveRuntime('codex_app_server', { expected_version: 0, path: process.execPath, model: 'controlled', api_key_env: '' }, deliveryIdentity())
+  store.cluster.projects.add({ id: 'delivery-project', name: '交付测试', owner: 'local-owner', created_at: new Date().toISOString(), working_directory: directory })
+  function prepare(steps: PlanStep[] = [
+    { id: 'build', role: 'executor', title: '制作成果', acceptance: '生成实际文件', depends_on: [] },
+    { id: 'verify', role: 'verifier', title: '独立验收', acceptance: '核对文件及需求', depends_on: ['build'] },
+  ], existing?: TaskGroupDetail, tools = ['native']) {
+    let detail = existing ?? engine.createTaskGroup({ title: '完整交付', goal: '制作并独立核查成果，通过后自动完成并由总控汇报', project_id: 'delivery-project' }, deliveryIdentity())
+    detail = engine.saveTaskPlan(detail.task.id, { expected_version: detail.task.version, steps }, deliveryIdentity())
+    detail = engine.approveTaskStage(detail.task.id, { expected_version: detail.task.version, stage: 'plan', target_hash: detail.plan!.hash, decision: 'approve' }, deliveryIdentity())
+    detail = engine.saveTaskEnvelope(detail.task.id, { expected_version: detail.task.version, runtime: 'agent_profiles', working_directory: directory,
+      tools, network_access: true, external_data: '仅合成验收内容', max_workers: 1 }, deliveryIdentity())
+    return engine.approveTaskStage(detail.task.id, { expected_version: detail.task.version, stage: 'execution', target_hash: detail.envelope!.hash, decision: 'approve' }, deliveryIdentity())
+  }
+  return { store, engine, dispatcher, effects, directory, filename, settings, prepare,
+    async close() { dispatcher.close(); await effects.drain(); store.close(); rmSync(directory, { recursive: true, force: true }) } }
+}

@@ -4,6 +4,8 @@ import type { ProjectEnvironment } from '../../cluster/model.ts'
 import { cleanupEnvironmentProcess } from './environment-process.ts'
 
 export interface NativeSession {
+  /** Host-owned file observation is finalized even when the native call fails. */
+  finish_files?: () => import('../../cluster/file-changes.ts').FileChangeSummary | undefined
   /** Chat-only restriction; formal work retains its existing runtime policy. */
   no_subagents?: boolean
   permission_mode?: import('../../cluster/workflow-permissions.ts').PermissionMode

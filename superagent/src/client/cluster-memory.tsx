@@ -28,6 +28,7 @@ export function MemoryPanel({ detail }: { detail: TaskGroupDetail }) {
     if (await action.mutate('POST task-groups/:id/memory/notes', { id: detail.task.id, body: { ...body, text: note } })) setNote('')
   }
   const latest = data?.summaries.filter((item, index, all) => all.findIndex(other => other.scope === item.scope) === index) ?? []
+  const latestJob = data?.jobs.find(job => !job.parent_job_id && job.kind !== 'handoff')
   return <section className="fc-card fc-memory" aria-label="任务记忆">
     <div className="fc-section-heading"><div><h3>任务记忆</h3><p>总控整理要点，原始资料保留，可随时回查。</p></div>
       <Button variant="outline" size="sm" disabled={['cancelled', 'cancelling'].includes(detail.task.stage) || closed && !!scope || action.busy || !data?.entries.length} onClick={() => {
@@ -45,8 +46,10 @@ export function MemoryPanel({ detail }: { detail: TaskGroupDetail }) {
         <code>{summary.hash}</code><p>原生会话：{summary.thread_id}</p>
         <ul>{data?.summaries.filter(item => item.scope === summary.scope).map(item => <li key={item.id}>v{item.revision} · 截至 #{item.through_seq} · {item.created_at}</li>)}</ul></details>
     </details>) : data && <p>尚未生成摘要；当前使用已保存的原始资料。</p>}
-    {!!data?.jobs.length && <details open={data.jobs.some(job => job.state === 'queued' || job.state === 'running')}><summary>记忆整理与交接记录</summary>
-      <ul>{data.jobs.slice(0, 10).map(job => <li key={job.id}>{job.kind === 'project' ? '项目记忆整理' : job.kind === 'compact' ? '记忆整理' : '角色资料交接'} · {STATES[job.state]}{job.error && <p role="alert">{job.error}</p>}</li>)}</ul></details>}
+    <p className="fc-field-note">任务停止活跃至少 6 小时后，后台筛选并抽取任务记忆，再按项目批量合并。执行中的上下文由原生运行时管理。</p>
+    {latestJob?.state === 'failed' && <Message error>上次记忆整理未成功，原文和旧记忆已保留。展开记录查看原因，可点击“让总控整理记忆”明确重试。</Message>}
+    {!!data?.jobs.length && <details><summary>记忆整理与交接记录{data.jobs.some(job => !job.parent_job_id && ['queued', 'running'].includes(job.state)) ? ' · 正在更新' : ''}</summary>
+      <ul>{data.jobs.filter(job => !job.parent_job_id).slice(0, 10).map(job => <li key={job.id}>{job.kind === 'project' ? '项目记忆批量合并' : job.archive ? '任务记忆后台抽取' : job.kind === 'compact' ? job.trigger === 'manual' ? '手动整理' : '记忆整理' : '角色资料交接'} · {STATES[job.state]} · {new Date(job.created_at).toLocaleString('zh-CN')}{job.error && <p role="alert">{job.error}</p>}</li>)}</ul></details>}
     {detail.task.project_id && <ProjectMemoryPanel id={detail.task.project_id} />}
     <details><summary>原始资料 · 已记录至 #{data?.last_seq ?? 0}</summary><ul className="fc-memory-originals">
       {data?.entries.map(entry => <li key={entry.seq}>

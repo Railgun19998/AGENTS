@@ -3,6 +3,7 @@ import { clusterHost } from './fixtures/cluster.ts'
 import { CHILD_ROLES, Orchestrator } from '../src/cluster/orchestrator.ts'
 import type { Reasoner, ReasoningResult } from '../src/executor/adapters/codex-reasoner.ts'
 import { EnvelopeSchema, ExecutionProposalSchema } from '../src/cluster/schema.ts'
+import { planningError } from '../src/cluster/planning-error.ts'
 
 let host: ReturnType<typeof clusterHost> | undefined
 afterEach(() => { host?.close(); host = undefined })
@@ -92,6 +93,28 @@ it('deduplicates concurrent goal submission and preserves the original command r
   const responses = await Promise.all([host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: '报告', mode: 'plan' }, headers('same')), host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: '报告', mode: 'plan' }, headers('same'))])
   expect(responses[0]).toEqual(responses[1]); await settled(responses[0]!.body.task.id)
   expect(run).toHaveBeenCalledTimes(1); expect(host.store.cluster.groups.list()).toHaveLength(1)
+})
+it('lets another task plan, reply and chat while one task is still planning', async () => {
+  let finish!: (value: ReasoningResult) => void
+  const run = vi.fn<Reasoner['run']>(async (_role, text) => {
+    const input = JSON.parse(text)
+    if (input.goal === '长规划') return new Promise(resolve => { finish = resolve })
+    return result(input.purpose === 'task_message' ? { reply: '另一任务回复', forward: null }
+      : input.mode === 'plan' ? plan : { title: '独立对话', reply: '独立回复' })
+  })
+  host = clusterHost({ run })
+  const slow = await host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: '长规划', mode: 'plan' }, headers('slow'))
+  await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+  try {
+    const other = await host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: '另一规划', mode: 'plan' }, headers('other'))
+    await settled(other.body.task.id)
+    host.orchestrator.message(other.body.task.id, { text: '另一任务后续问题' }, owner('other-message'))
+    await vi.waitFor(() => expect(host!.store.cluster.events.recent(other.body.task.id).some(event => event.type === 'conversation.replied')).toBe(true))
+    const chat = await host.request('POST', 'conversations', { text: '项目外聊天' }, headers('outside'))
+    await vi.waitFor(() => expect(host!.orchestrator.conversations.page(chat.body.conversation.id, 'local-owner').messages[0]?.state).toBe('replied'))
+    expect(host.store.cluster.groups.get(slow.body.task.id)?.planning?.state).toBe('running')
+  } finally { finish(result(plan)) }
+  await settled(slow.body.task.id)
 })
 it.each([
   { ...plan, approvals: ['forged'] },
@@ -234,6 +257,100 @@ it('persists a failed call, explains it without replanning, and resumes only thr
   expect(detail.task.stage).toBe('awaiting_plan_approval'); expect(detail.task.planning?.kind).toBe('plan')
   expect(JSON.parse(run.mock.calls[2]![1]).goal).toBe('长任务原目标')
   expect(detail.approvals).toEqual([])
+})
+
+it.each([['猫猫你在吗', '重新安排原任务'], ['猫猫不要规划了', '猫猫，继续处理原任务']])('keeps a stopped plan unchanged after %s, then accepts an explicit replan', async (text, reopenText) => {
+  const run = vi.fn<Reasoner['run']>(async (_role, input, schema, _signal, configuration) => {
+    const body = JSON.parse(input)
+    if (body.purpose === 'task_message') {
+      expect(body.stage).toBe('cancelled')
+      expect(body.stopped_task_instruction).toContain('旧目标')
+      expect(configuration?.prompt_purpose).toBe('task_message')
+      expect(body.control_instructions).toContain('replan：')
+      expect(body.control_instructions).not.toContain('resume：')
+      expect(body.delivery_instruction).toBeUndefined()
+      expect(JSON.stringify(schema.properties)).not.toContain('approve_delivery')
+      return result({ reply: body.message === reopenText ? '正在申请重新安排。' : '在的，保持停止。', forward: null,
+        control: body.message === reopenText ? 'replan' : null })
+    }
+    return result(plan)
+  })
+  host = clusterHost({ run }); const id = await create(); const first = await settled(id)
+  await host.request('POST', `task-groups/${id}/stop`, { expected_version: first.task.version }, headers('stop-before-chat'))
+  const before = structuredClone(host.store.cluster.groups.get(id)), count = host.store.cluster.plans.count(id)
+  const latest = (messageId: string) => host!.store.cluster.events.recent(id).filter(event => event.type.startsWith('conversation.') && event.data.id === messageId).at(-1)?.data
+  const said = await host.request('POST', `task-groups/${id}/messages`, { text }, headers('stopped-chat'))
+  expect(said.status).toBe(200)
+  await vi.waitFor(() => expect(latest(said.body.id)).toMatchObject({ state: 'replied', reply: '在的，保持停止。' }))
+  expect(host.store.cluster.groups.get(id)).toEqual(before); expect(host.store.cluster.plans.count(id)).toBe(count)
+  expect(await host.request('POST', `task-groups/${id}/messages`, { text }, headers('stopped-chat'))).toMatchObject({ body: { id: said.body.id } })
+  const reopened = await host.request('POST', `task-groups/${id}/messages`, { text: reopenText }, headers('explicit-reopen'))
+  await vi.waitFor(() => expect(latest(reopened.body.id)).toMatchObject({ state: 'replied', control: { action: 'replan' } }))
+  await vi.waitFor(() => expect(host!.store.cluster.groups.get(id)?.stage).toBe('awaiting_plan_approval'))
+  expect(host.store.cluster.plans.count(id)).toBe(count + 1)
+  expect(host.engine.taskGroup(id, 'local-owner').grant).toBeUndefined()
+})
+
+it('retains generic runtime failures, nested codes and redacted diagnostic metadata across HTTP and memory', async () => {
+  const secret = 'private-provider-credential-value'
+  const run: Reasoner['run'] = async () => { throw new Error('fetch failed Authorization: Bearer ' + secret, {
+    cause: Object.assign(new Error('Cannot reach upstream token=' + secret), { code: 'ECONNRESET' }),
+  }) }
+  host = clusterHost({ run }); const id = await create(), detail = await settled(id)
+  expect(detail.task.planning?.error).toContain('总控运行时调用失败：fetch failed')
+  expect(detail.task.planning?.error).toContain('ECONNRESET')
+  expect(detail.task.planning?.diagnostic).toMatchObject({ phase: 'runtime', runtime: 'codex_app_server', name: 'Error',
+    causes: [{ code: 'ECONNRESET', message: expect.stringContaining('[REDACTED]') }] })
+  const http = await host.request('GET', `task-groups/${id}`)
+  const failure = detail.events.findLast(event => event.type === 'planning.failed')!
+  expect(failure.data.diagnostic).toEqual(detail.task.planning?.diagnostic)
+  const memories = host.store.memory.entries.list(id).filter(entry => entry.kind === 'planning.failure')
+  expect(memories[0]!.content).toContain('ECONNRESET')
+  expect(JSON.stringify([http.body, memories])).not.toContain(secret)
+  expect(detail.grant).toBeUndefined(); expect(detail.plan).toBeUndefined()
+})
+
+it('discards a stopped-task reply if another request has already reopened that task', async () => {
+  let finish!: () => void
+  host = clusterHost({ run: async (_role, input) => {
+    if (JSON.parse(input).purpose === 'task_message') {
+      await new Promise<void>(resolve => { finish = resolve })
+      return result({ reply: '迟到的重启决定', forward: null, control: 'replan' })
+    }
+    return result(plan)
+  } })
+  const id = await create(), first = await settled(id)
+  await host.request('POST', `task-groups/${id}/stop`, { expected_version: first.task.version }, headers('stop-late'))
+  const stopped = host.store.cluster.groups.get(id)!
+  const said = await host.request('POST', `task-groups/${id}/messages`, { text: '重新安排' }, headers('slow-reply'))
+  await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+  await host.request('POST', `task-groups/${id}/plan-requests`, { expected_version: stopped.version, feedback: '按新的要求重新安排' }, headers('newer-request'))
+  finish()
+  await vi.waitFor(() => expect(host!.store.cluster.events.recent(id).findLast(event => event.data.id === said.body.id)?.type).toBe('conversation.cancelled'))
+  await settled(id)
+  expect(host.store.cluster.plans.count(id)).toBe(2)
+  expect(host.store.memory.entries.list(id).some(entry => entry.content === '迟到的重启决定')).toBe(false)
+})
+
+it('distinguishes output validation and host postprocessing failures without losing the cause', async () => {
+  host = clusterHost({ run: async () => result({ title: '不完整计划', steps: [] }) })
+  let detail = await settled(await create())
+  expect(detail.task.planning?.diagnostic).toMatchObject({ phase: 'output', issues: expect.any(Array) })
+  expect(detail.task.planning?.error).toContain('格式或依赖无效')
+  host.close()
+  host = clusterHost({ run: async () => result({ title: '无成员计划', steps: [{ ...plan.steps[0], agent_id: 'missing' }] }) })
+  detail = await settled(await create())
+  expect(detail.task.planning?.error).toContain('计划未指定唯一可用的 Agent')
+  expect(detail.task.planning?.diagnostic?.phase).toBe('output')
+})
+
+it('bounds error details, removes configured secrets and handles cyclic causes', () => {
+  const error = new Error('known-credential https://user:password@example.com/ token=hidden-token ' + 'x'.repeat(3000))
+  error.cause = error
+  const saved = planningError(error, 'prepare', undefined, ['known-credential'])
+  expect(saved.diagnostic.message.length).toBeLessThanOrEqual(1600)
+  expect(saved.diagnostic.causes).toEqual([])
+  expect(JSON.stringify(saved)).not.toMatch(/known-credential|user:password|hidden-token/)
 })
 
 it('shows a historical failure reason without rewriting events and retains it before replacing the old job', async () => {

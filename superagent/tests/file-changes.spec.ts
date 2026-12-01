@@ -1,0 +1,193 @@
+import { afterEach, expect, it, vi } from 'vitest'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { createHash } from 'node:crypto'
+import { clusterHost } from './fixtures/cluster.ts'
+import { bindFileChanges, fileChanges, observeFileChanges, purgeFileChanges } from '../src/cluster/file-changes.ts'
+import { linkedFile } from '../src/cluster/file-links.ts'
+import { appendMemory } from '../src/cluster/memory-store.ts'
+import { deliveryHost } from './fixtures/task-delivery.ts'
+
+let h: ReturnType<typeof clusterHost> | undefined
+const directories: string[] = []
+const directory = () => { mkdirSync(resolve('.cache'), { recursive: true }); const path = mkdtempSync(resolve('.cache', 'agents-changes-')); directories.push(path); return path }
+afterEach(() => { h?.close(); h = undefined; for (const path of directories.splice(0)) rmSync(path, { recursive: true, force: true }) })
+function setup() {
+  h = clusterHost()
+  const root = directory(), task = h.engine.createTaskGroup({ title: '自动文件清单', goal: '核查文件' }, { actor: 'local-owner', idempotency_key: crypto.randomUUID() }).task
+  return { root, id: task.id, observe: () => observeFileChanges(h!.store, task.id, 'local-owner', { directory: root }) }
+}
+it('observes script outputs, text edits, deletions and binary bytes, with exact net changes across runs', () => {
+  const { root, id, observe } = setup()
+  writeFileSync(join(root, 'edit.txt'), 'first\nold\nlast\n')
+  writeFileSync(join(root, 'deleted.txt'), 'remove\n')
+  const first = observe()
+  writeFileSync(join(root, 'edit.txt'), 'first\nnew\nlast\n')
+  writeFileSync(join(root, 'created.txt'), '0\nnull\n')
+  writeFileSync(join(root, 'binary.bin'), Buffer.from([0, 1, 2]))
+  unlinkSync(join(root, 'deleted.txt')); first.finish(); first.finish()
+  const rows = fileChanges(h!.store, id, 'local-owner').files
+  expect(rows).toMatchObject([
+    { path: 'binary.bin', kind: 'added', bytes: 3 }, { path: 'created.txt', kind: 'added', added: 2, removed: 0 },
+    { path: 'deleted.txt', kind: 'deleted', added: 0, removed: 1 }, { path: 'edit.txt', kind: 'modified', added: 1, removed: 1 },
+  ])
+  expect(rows[0]!.added).toBeUndefined()
+  expect(rows[3]!.diff).toContain('-old\n+new')
+  const next = observe()
+  writeFileSync(join(root, 'edit.txt'), 'first\nold\nlast\n')
+  unlinkSync(join(root, 'created.txt')); next.finish()
+  expect(fileChanges(h!.store, id, 'local-owner').files.map(file => file.path)).toEqual(['binary.bin', 'deleted.txt'])
+})
+it('supplements generated directories from native events without using model-reported file lists', () => {
+  const { root, id, observe } = setup()
+  mkdirSync(join(root, '.cache')); writeFileSync(join(root, '.cache', 'check.mjs'), 'old\n')
+  const changes = observe()
+  changes.event('item/started', { item: { type: 'fileChange', changes: [{ path: '.cache/check.mjs' }] } })
+  writeFileSync(join(root, '.cache', 'check.mjs'), 'new\n')
+  changes.event('tool.call', { arguments: { file_path: 'script.txt' } })
+  writeFileSync(join(root, 'script.txt'), 'actual output')
+  changes.finish()
+  expect(fileChanges(h!.store, id, 'local-owner').files).toMatchObject([
+    { path: '.cache/check.mjs', kind: 'modified', added: 1, removed: 1 }, { path: 'script.txt', kind: 'added' },
+  ])
+})
+it('does not follow directory aliases, enumerate credentials or accept external tool paths', () => {
+  const { root, id, observe } = setup(), outside = directory()
+  mkdirSync(join(root, '.aws')); writeFileSync(join(root, '.aws', 'credentials'), 'sensitive')
+  writeFileSync(join(root, '.env.local'), 'sensitive'); writeFileSync(join(outside, 'outside.txt'), 'before')
+  symlinkSync(outside, join(root, 'alias'), process.platform === 'win32' ? 'junction' : 'dir')
+  const changes = observe()
+  changes.event('item/started', { item: { changes: [{ path: join(outside, 'outside.txt') }, { path: '.env.local' }, { path: 'alias/outside.txt' }] } })
+  writeFileSync(join(root, '.env.local'), 'updated secret'); writeFileSync(join(outside, 'outside.txt'), 'after')
+  writeFileSync(join(root, 'safe.txt'), 'real')
+  changes.finish()
+  expect(fileChanges(h!.store, id, 'local-owner').files.map(file => file.path)).toEqual(['safe.txt'])
+  expect(readFileSync(join(outside, 'outside.txt'), 'utf8')).toBe('after')
+})
+it('preserves owner boundaries and exposes only public metadata, then removes records on purge', async () => {
+  const { root, id, observe } = setup(), changes = observe()
+  writeFileSync(join(root, '__proto__'), 'a\n'); changes.finish()
+  expect(fileChanges(h!.store, id, 'local-owner').files[0]?.path).toBe('__proto__')
+  expect(() => fileChanges(h!.store, id, 'someone-else')).toThrow('不属于')
+  expect((await h!.request('GET', 'file-changes?scope_id=missing')).status).toBe(404)
+  const result = await h!.request('GET', 'file-changes?scope_id=' + id)
+  expect(result.status).toBe(200); expect(result.body.scope_id).toBe(id)
+  expect(result.body.files[0]).not.toHaveProperty('diff')
+  expect((await h!.request('GET', 'file-changes?scope_id=' + id + '&details=1')).body.files[0].diff).toContain('+a')
+  expect(result.body).not.toHaveProperty('base'); expect(result.body).not.toHaveProperty('owner'); expect(JSON.stringify(result.body)).not.toContain(root.replaceAll('\\', '\\\\'))
+  bindFileChanges(h!.store, id, 'local-owner', 'reply')
+  purgeFileChanges(h!.store, id)
+  expect(fileChanges(h!.store, id, 'local-owner').files).toEqual([])
+  expect(() => fileChanges(h!.store, id, 'local-owner', true, 'reply')).toThrow('不存在')
+})
+it.each([false, true])('automatically observes actual ordinary-chat writes even when the call fails (%s)', async failure => {
+  const root = directory()
+  const run = vi.fn(async (_role, input, _schema, _signal, _config, native) => {
+    const request = JSON.parse(input)
+    expect(request.reporting_instruction).toContain('不再逐项重复文件路径')
+    writeFileSync(join(native.directory, 'output.txt'), 'actual output')
+    if (failure) throw new Error('synthetic failure')
+    return { output: { response: { title: '实际写入', reply: '已生成文件。' } }, thread_id: 'fixture', turn_id: 'fixture' }
+  })
+  h = clusterHost({ run })
+  h.store.cluster.projects.add({ id: 'changes-project', name: '文件观察', owner: 'local-owner', working_directory: root, created_at: '' })
+  const created = await h.request('POST', 'conversations', { project_id: 'changes-project', text: '生成文件', permission_mode: 'full' }, { 'idempotency-key': crypto.randomUUID() })
+  const id = created.body.conversation.id
+  await vi.waitFor(() => expect(h!.orchestrator.conversations.page(id, 'local-owner').messages[0]?.state).toBe(failure ? 'failed' : 'replied'))
+  expect(run).toHaveBeenCalledTimes(1)
+  expect(fileChanges(h.store, id, 'local-owner').files).toMatchObject([{ path: 'output.txt', kind: 'added' }])
+  const ref = h.orchestrator.conversations.page(id, 'local-owner').messages[0]!.file_changes_ref
+  expect(ref).toBe('chat:' + created.body.messages[0].id)
+  expect(fileChanges(h.store, id, 'local-owner', true, ref).files).toMatchObject([{ path: 'output.txt', kind: 'added' }])
+})
+it('binds ordinary-chat changes to their own reply, leaves follow-up chat empty, and freezes the old diff', async () => {
+  const root = directory()
+  let calls = 0
+  h = clusterHost({ run: async (_role, _input, _schema, _signal, _config, native) => {
+    calls++
+    if (calls === 1) writeFileSync(join(native!.directory, 'first.txt'), 'first\n')
+    if (calls === 3) { writeFileSync(join(native!.directory, 'first.txt'), 'updated\n'); writeFileSync(join(native!.directory, 'second.txt'), 'second\n') }
+    return { thread_id: 'chat', turn_id: 'turn-' + calls, output: { response: { title: '文件观察', reply: '第 ' + calls + ' 次答复' } } }
+  } })
+  h.store.cluster.projects.add({ id: 'turn-project', name: '分轮文件', owner: 'local-owner', created_at: '', working_directory: root })
+  const created = await h.request('POST', 'conversations', { text: '写文件', project_id: 'turn-project' }, { 'idempotency-key': crypto.randomUUID() })
+  const id = created.body.conversation.id
+  const settled = async (seq: number) => { await vi.waitFor(() => expect(h!.orchestrator.conversations.page(id, 'local-owner').messages.at(-1)?.state).toBe('replied')); return h!.orchestrator.conversations.page(id, 'local-owner').messages[seq - 1]! }
+  const first = await settled(1), frozen = fileChanges(h.store, id, 'local-owner', true, first.file_changes_ref)
+  await h.request('POST', `conversations/${id}/messages`, { text: '解释一下' }, { 'idempotency-key': crypto.randomUUID() })
+  expect((await settled(2)).file_changes_ref).toBeUndefined()
+  await h.request('POST', `conversations/${id}/messages`, { text: '继续修改' }, { 'idempotency-key': crypto.randomUUID() })
+  const third = await settled(3)
+  expect(third.file_changes_ref).not.toBe(first.file_changes_ref)
+  expect(fileChanges(h.store, id, 'local-owner', true, first.file_changes_ref)).toEqual(frozen)
+  const thirdFiles = fileChanges(h.store, id, 'local-owner', true, third.file_changes_ref).files
+  expect(thirdFiles).toMatchObject([{ path: 'first.txt', kind: 'modified', added: 1, removed: 1 }, { path: 'second.txt', kind: 'added' }])
+  expect(thirdFiles[0]!.diff).toContain('-first\n+updated')
+})
+it('keeps reply snapshots and their original directory stable across later observations and rejects cross-reply paths', async () => {
+  const { root, id, observe } = setup(), first = observe()
+  writeFileSync(join(root, 'first.txt'), 'original\n'); first.finish()
+  const ref = bindFileChanges(h!.store, id, 'local-owner', 'delivery:first')!
+  const frozen = fileChanges(h!.store, id, 'local-owner', true, ref)
+  const laterRoot = directory(), later = observeFileChanges(h!.store, id, 'local-owner', { directory: laterRoot })
+  writeFileSync(join(laterRoot, 'first.txt'), 'other directory\n'); writeFileSync(join(laterRoot, 'second.txt'), 'new\n'); later.finish()
+  bindFileChanges(h!.store, id, 'local-owner', ref)
+  expect(fileChanges(h!.store, id, 'local-owner', true, ref)).toEqual(frozen)
+  expect(linkedFile(h!.store, id, 'local-owner', 'first.txt', ref).data.toString()).toBe('original\n')
+  expect(() => linkedFile(h!.store, id, 'local-owner', 'second.txt', ref)).toThrow('不属于')
+  expect(() => fileChanges(h!.store, id, 'other-owner', true, ref)).toThrow('不属于')
+  expect((await h!.request('GET', `file-changes?scope_id=${id}&reply_id=${encodeURIComponent(ref)}&details=1`)).body.files).toEqual(frozen.files)
+  expect((await h!.request('GET', `file-changes?scope_id=missing&reply_id=${encodeURIComponent(ref)}`)).status).toBe(404)
+})
+it('reuses the existing preview route for an observed standalone workspace', () => {
+  const { root, id, observe } = setup(), changes = observe()
+  writeFileSync(join(root, '报告 (终稿).txt'), 'Strength=0\nmissing=null'); changes.finish()
+  expect(linkedFile(h!.store, id, 'local-owner', '报告 (终稿).txt').data.toString()).toBe('Strength=0\nmissing=null')
+  expect(() => linkedFile(h!.store, id, 'local-owner', '../outside.txt')).toThrow('文件无法读取')
+})
+it('includes registered results without inventing disk changes or replacing their frozen preview', () => {
+  const { id } = setup()
+  h!.store.cluster.deliveries.save(id, { artifacts: [{ id: 'frozen', name: '报告.pdf', path: 'output/报告.pdf', bytes: 15, revision: 1,
+    media_type: 'application/pdf', sha256: '0'.repeat(64), ticket_id: 'maker', assignment_id: 'attempt', agent_id: 'agent', plan_hash: 'plan', created_at: '' }], checks: [] })
+  expect(fileChanges(h!.store, id, 'local-owner').files).toEqual([{ path: 'output/报告.pdf', kind: 'registered', bytes: 15,
+    artifact: { task_id: id, id: 'frozen', name: '报告.pdf' } }])
+})
+it('observes real dispatched work items without counting its own SQLite writes as user files', async () => {
+  const native = deliveryHost({ run: async (role, input, _schema, _signal, _config, session) => {
+    const candidates = JSON.parse(input).delivery_candidates
+    if (role !== 'verifier') writeFileSync(join(session!.directory, 'result.txt'), 'Strength=0\nuntested=null\n')
+    return { thread_id: role, turn_id: crypto.randomUUID(), output: { state: 'ready', summary: '受控文件检查完成', delivery: role !== 'verifier'
+      ? { files: [{ path: 'result.txt', name: '结果.txt' }], checks: [] }
+      : { files: [], checks: candidates.map((file: { id: string; sha256: string }) => ({ artifact_id: file.id, sha256: file.sha256,
+        status: 'passed', method: '核对测试文件', evidence: '保留实测零值和未测试标记。' })) } } }
+  } })
+  try {
+    const task = native.prepare(); native.effects.start(); await native.effects.idle()
+    const summary = fileChanges(native.store, task.task.id, 'local-owner')
+    expect(summary.files.map(file => file.path)).toEqual(['result.txt'])
+    expect(summary.files[0]).toMatchObject({ kind: 'added', added: 2, removed: 0, artifact: { task_id: task.task.id } })
+    expect(native.engine.taskGroup(task.task.id, 'local-owner').task.stage).toBe('completed')
+  } finally { await native.close() }
+})
+it.each([11999, 12000, 12001, 24001])('retains exact Unicode text with the new storage boundary (%s characters)', size => {
+  const { id } = setup(), content = '字'.repeat(size - 2) + '🙂'
+  const entry = { task_group_id: id, scope: '', key: 'long', kind: 'agent.reply', actor: 'orchestrator', trust: 'context' as const,
+    at: new Date().toISOString(), content, source_ids: [] }
+  const saved = appendMemory(h!.store.memory, entry)
+  expect(saved.map(part => part.content).join('')).toBe(content)
+  expect(saved.every(part => part.content.length <= 12000)).toBe(true)
+  expect(saved.map(part => part.key)).toEqual(Array.from({ length: Math.ceil(size / 12000) }, (_, index) => 'long:' + index * 12000))
+  expect(appendMemory(h!.store.memory, entry)).toEqual(saved)
+})
+it('keeps historical 6000-character chunk identities on a repeated append after upgrading', () => {
+  const { id } = setup(), content = '原始数值0与null\n'.repeat(1500)
+  const entry = { task_group_id: id, scope: '', key: 'legacy', kind: 'agent.reply', actor: 'orchestrator', trust: 'context' as const,
+    at: '', content, source_ids: [] }
+  const saved = []
+  for (let offset = 0; offset < content.length; offset += 6000) {
+    const part = content.slice(offset, offset + 6000)
+    saved.push(h!.store.memory.entries.add({ ...entry, key: 'legacy:' + offset, content: part, hash: 'sha256:' + createHash('sha256').update(part).digest('hex') }))
+  }
+  expect(appendMemory(h!.store.memory, entry)).toEqual(saved)
+  expect(saved.map(part => part.content).join('')).toBe(content)
+})

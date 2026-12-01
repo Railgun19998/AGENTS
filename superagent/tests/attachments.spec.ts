@@ -5,7 +5,6 @@ import { clusterHost } from './fixtures/cluster.ts'
 import { scanPdf } from './fixtures/scan-pdf.ts'
 import { attachmentImages, attachmentText } from '../src/cluster/attachments.ts'
 import { CodexReasoner } from '../src/executor/adapters/codex-reasoner.ts'
-import { AgyReasoner } from '../src/executor/adapters/agy-reasoner.ts'
 import { DshReasoner } from '../src/executor/adapters/dsh-reasoner.ts'
 import { resolve } from 'node:path'
 import type { ReasoningConfiguration } from '../src/cluster/configuration-model.ts'
@@ -64,6 +63,33 @@ it('binds originals to one task atomically, preserves them after reopen and rese
   finally { reopened.close() }
   expect(JSON.stringify(host.store.cluster.events.recent(current.task.id))).not.toContain(text().data)
 })
+it('carries original images from ordinary chat into a formal plan and accepts task-chat image feedback without execution', async () => {
+  const calls: ReasoningConfiguration[] = []
+  host = clusterHost({ run: async (_role, _input, _schema, _signal, configuration) => {
+    calls.push(configuration!)
+    return { thread_id: 'vision-task', turn_id: 'turn', output: configuration?.prompt_purpose === 'plan'
+      ? { title: 'Image plan', steps: [{ id: 'one', role: 'analyst', title: 'Read image', acceptance: 'Verify supplied source', depends_on: [] }] }
+      : configuration?.prompt_purpose === 'task_message' ? { reply: 'Read supplied image', forward: null }
+        : { title: 'Image conversation', reply: 'Read supplied image' } }
+  } })
+  const source = createCanvas(10, 10).toBuffer('image/png').toString('base64')
+  const first = await host.request('POST', 'attachments', { name: 'first.png', data: source }, headers())
+  const chat = await host.request('POST', 'conversations', { project_id: 'fixture-project', text: 'Read image', attachment_ids: [first.body.id] }, headers())
+  const id = chat.body.conversation.id
+  await vi.waitFor(() => expect(host!.orchestrator.conversations.page(id, 'local-owner').messages[0]?.state).toBe('replied'))
+  const promoted = await host.request('POST', `conversations/${id}/plan`, { text: 'Make a formal plan' }, headers())
+  expect(promoted.status).toBe(200)
+  const taskId = promoted.body.conversation.task_id
+  await vi.waitFor(() => expect(host!.store.cluster.groups.get(taskId)?.stage).toBe('awaiting_plan_approval'))
+  expect(calls.find(call => call.prompt_purpose === 'plan')?.attachments).toMatchObject([{ id: first.body.id, data: source }])
+  const second = await host.request('POST', 'attachments', { name: 'second.png', data: source }, headers())
+  const receipt = await host.request('POST', `task-groups/${taskId}/messages`, { text: 'Read another image', attachment_ids: [second.body.id] }, headers())
+  expect(receipt.status).toBe(200)
+  await vi.waitFor(() => expect(host!.store.cluster.events.recent(taskId).some(event => event.type === 'conversation.replied' && event.data.id === receipt.body.id)).toBe(true))
+  expect(calls.find(call => call.prompt_purpose === 'task_message')?.attachments).toMatchObject([{ id: second.body.id, data: source }])
+  const detail = host.engine.taskGroup(taskId, 'local-owner')
+  expect(detail.grant).toBeUndefined(); expect(detail.work_items).toEqual([])
+})
 it('renders every page of an image-only scan PDF and carries page sources into the vision payload', async () => {
   host = clusterHost()
   const source = scanPdf(), uploaded = await host.request('POST', 'attachments', { name: '扫描件.pdf', data: source.toString('base64') }, headers())
@@ -98,6 +124,5 @@ it('sends real image blocks through Codex stdio and rejects known text-only mode
     directory: resolve('.cache/attachment-codex-test'), timeout_ms: 5000 })
   expect((await adapter('image').run('orchestrator', '看图', {}, new AbortController().signal, configuration)).output).toEqual({ role: 'researcher', reply: 'ready' })
   await expect(adapter('text-model').run('orchestrator', '看图', {}, new AbortController().signal, configuration)).rejects.toThrow('不支持图片')
-  await expect(new AgyReasoner().run('orchestrator', '看图', {}, new AbortController().signal, configuration)).rejects.toThrow('尚未接入')
   await expect(new DshReasoner({ apiKey: () => undefined }).run('orchestrator', '看图', {}, new AbortController().signal, configuration)).rejects.toThrow('尚未接入')
 })

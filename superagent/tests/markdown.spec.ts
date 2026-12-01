@@ -41,7 +41,7 @@ it('reads bold, inline code and links, and shows a bare address by its host and 
   expect(linkify('<b>**not bold**</b>')).toEqual([{ kind: 'text', text: '<b>**not bold**</b>' }])
 })
 
-it('keeps a link to anything but a web address as text, and leaves the punctuation after a bare address out of it', () => {
+it('keeps unsafe link schemes as text, and leaves the punctuation after a bare address out of it', () => {
   for (const text of ['[x](javascript:alert(1))', '[x](data:text/html,<b>hi</b>)']) {
     expect(inlines(text).every(part => part.kind === 'text')).toBe(true)
     expect(inlines(text).map(part => part.text).join('')).toBe(text)
@@ -50,4 +50,16 @@ it('keeps a link to anything but a web address as text, and leaves the punctuati
     { kind: 'text', text: 'See ' }, { kind: 'link', text: 'example.com/a', url: 'https://example.com/a' }, { kind: 'text', text: '. Then (' },
     { kind: 'link', text: 'example.com/b', url: 'https://example.com/b' }, { kind: 'text', text: ') and ' },
     { kind: 'link', text: 'example.com/c', url: 'https://example.com/c' }, { kind: 'text', text: '?' }])
+})
+
+it('reads local file links as a filename while preserving Chinese, spaces and parentheses in the destination', () => {
+  const path = 'file:///C:/Users/test-user/Documents/示例项目/_agent_health_check_20261130/01_research_audit.md'
+  expect(inlines(`[01_research_audit.md](${path})`)).toEqual([{ kind: 'link', text: '01_research_audit.md', url: path }])
+  for (const path of ['file:///C:/项目/报告 (终稿).md', 'C:/项目/报告 (终稿).md', 'C:\\项目\\报告 (终稿).md']) {
+    expect(inlines(`[报告](<${path}>)`)).toEqual([{ kind: 'link', text: '报告', url: path }])
+    expect(inlines(`[报告](${path})`)).toEqual([{ kind: 'link', text: '报告', url: path }])
+  }
+  expect(linkify(`结果 ${path}。`)).toEqual([{ kind: 'text', text: '结果 ' }, { kind: 'link', text: '01_research_audit.md', url: path }, { kind: 'text', text: '。' }])
+  expect(inlines('`' + path + '`')).toEqual([{ kind: 'code', text: path }])
+  expect(inlines('[远端](file://server/share/secret.txt)')).toEqual([{ kind: 'text', text: '[远端](file://server/share/secret.txt)' }])
 })

@@ -41,6 +41,35 @@ export async function cleanupEnvironmentProcess(child: ChildProcess): Promise<vo
   const stop = cleanup.get(child)
   if (stop) { cleanup.delete(child); await stop() }
 }
+/** Bounded metadata output from the same approved environment as the runtime. */
+export async function captureEnvironment(binary: string, args: string[], options: SpawnOptionsWithoutStdio & { timeout: number; signal: AbortSignal }, environment?: ProjectEnvironment): Promise<{ stdout: string }> {
+  options.signal.throwIfAborted()
+  const child = spawnEnvironment(binary, args, { ...options, signal: undefined, stdio: ['pipe', 'pipe', 'pipe'] }, environment)
+  const closed = new Promise<void>(resolve => child.once('close', () => resolve()))
+  let reject!: (error: Error) => void, bytes = 0
+  const chunks: Buffer[] = []
+  const output = new Promise<{ stdout: string }>((yes, no) => {
+    reject = no
+    child.stdout.on('data', (chunk: Buffer) => {
+      bytes += chunk.length
+      if (bytes > 256 * 1024) no(new Error('Runtime metadata output limit'))
+      else chunks.push(chunk)
+    })
+    child.once('error', no)
+    child.once('close', code => code === 0 ? yes({ stdout: Buffer.concat(chunks).toString('utf8') }) : no(new Error('Runtime metadata command failed')))
+  })
+  const abort = () => reject(new Error('Runtime metadata cancelled'))
+  options.signal.addEventListener('abort', abort, { once: true })
+  const timer = setTimeout(abort, options.timeout)
+  child.stderr.resume(); child.stdin.end()
+  try { if (options.signal.aborted) abort(); return await output }
+  finally {
+    clearTimeout(timer); options.signal.removeEventListener('abort', abort)
+    // Use the existing owner cleanup without a static import cycle.
+    const { stopOwnedProcess } = await import('./native-session.ts')
+    await stopOwnedProcess(child); await closed
+  }
+}
 export function condaShellCommand(environment: Extract<ProjectEnvironment, { kind: 'conda' }>, command: string): string {
   const quote = (value: string) => `'${value.replaceAll("'", process.platform === 'win32' ? "''" : "'\\''")}'`
   const args = ['run', '--prefix', environment.prefix, '--no-capture-output',

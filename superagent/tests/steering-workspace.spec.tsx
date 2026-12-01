@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { WorkspacePage } from '../src/client/workspace.tsx'
+import { ProjectWorkbench } from '../src/client/project-workbench.tsx'
 import { PanelProvider } from '../src/client/provider.tsx'
 import type { T } from '../src/client/text.ts'
 import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
@@ -18,13 +19,13 @@ const requests: { path: string; body: any; key: string | null }[] = []
 let loseReceipt = false
 afterEach(async () => { if (root) act(() => root.unmount()); container?.remove(); if (h) await h.close(); vi.unstubAllGlobals(); requests.length = 0; loseReceipt = false })
 async function flush() { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) }) }
-const button = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent?.trim() === label)!
+const button = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('button')].find(item => item.getAttribute('aria-label') === label || item.textContent?.trim() === label)!
 async function click(label: string) { expect(button(label)).toBeTruthy(); await act(async () => button(label).click()); await flush() }
 async function type(label: string, text: string) {
   const input = document.querySelector<HTMLTextAreaElement>(`textarea[aria-label="${label}"]`)!
   await act(async () => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, text); input.dispatchEvent(new Event('input', { bubbles: true })) })
 }
-async function render() {
+async function render(withSidebar = false) {
   container = document.createElement('div'); document.body.append(container); root = createRoot(container)
   vi.stubGlobal('fetch', async (path: string, init: RequestInit = {}) => {
     const headers = new Headers(init.headers), body = init.body ? JSON.parse(String(init.body)) : undefined
@@ -33,9 +34,9 @@ async function render() {
     if (loseReceipt && init.method === 'POST' && path.endsWith('/steering')) { loseReceipt = false; throw new TypeError('lost HTTP receipt') }
     return new Response(JSON.stringify(result.body), { status: result.status, headers: { 'content-type': 'application/json' } })
   })
-  await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}><WorkspacePage /></PanelProvider>))
+  await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}>{withSidebar ? <ProjectWorkbench /> : <WorkspacePage />}</PanelProvider>))
   await flush()
-  await act(async () => document.querySelector<HTMLButtonElement>('.fc-recent-commands li button')!.click()); await flush()
+  await act(async () => document.querySelector<HTMLButtonElement>(withSidebar ? '[aria-label^="打开对话："]' : '.fc-recent-commands li button')!.click()); await flush()
 }
 async function ready(id: string, count = 1) {
   await vi.waitFor(() => expect(taskSteering(h.store).view(id, 'local-owner').targets.filter(item => item.available)).toHaveLength(count))
@@ -66,7 +67,7 @@ it('stops the owned process directly from the composer while a draft remains edi
 })
 
 it('steers a held Codex turn on one connection and creates an independent chat from New Chat', async () => {
-  h = steeringHost(); const d = h.start(); await ready(d.task.id); await render()
+  h = steeringHost(); const d = h.start(); await ready(d.task.id); await render(true)
   expect(document.querySelector<HTMLSelectElement>('[aria-label="消息接收方"]')!.value).toBe('master')
   await choose(taskSteering(h.store).view(d.task.id, 'local-owner').targets[0]!.id)
   await type('给子 Agent 的消息', '继续当前任务，但最后加一张对比表')

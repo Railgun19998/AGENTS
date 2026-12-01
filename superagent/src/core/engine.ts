@@ -59,16 +59,20 @@ export class Engine {
   saveTaskEnvelope(id: string, input: SaveEnvelope, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.saveEnvelope(id, input, identity)) }
   approveTaskStage(id: string, input: ApproveStage, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.approve(id, input, identity)) }
   stopTaskGroup(id: string, input: Versioned, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.stop(id, input, identity)) }
+  deleteTaskGroup(id: string, input: Versioned, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.remove(id, input, identity)) }
   taskGroup(id: string, actor: string) { return this.repo.atomic(() => this.cluster.detail(id, actor)) }
   submitTaskGoal(input: SubmitGoal, identity: CommandIdentity, defaultPermission?: import('../cluster/workflow-permissions.ts').PermissionMode) { return this.repo.atomic(() => this.cluster.submitGoal(input, identity, defaultPermission)) }
   requestTaskPlan(id: string, input: RequestPlan, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.requestPlan(id, input, identity)) }
   assignTaskProject(id: string, input: unknown, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.assignProject(id, input, identity)) }
   beginTaskPlanning(id: string, jobId: string) { return this.repo.atomic(() => this.cluster.beginPlanning(id, jobId)) }
   finishTaskPlanning(id: string, jobId: string, output: unknown, source: NonNullable<PlanRevision['generated_by']>, blocks?: import('../cluster/visual-model.ts').VisualBlock[]) { return this.repo.atomic(() => this.cluster.finishPlanning(id, jobId, output, source, blocks)) }
-  failTaskPlanning(id: string, jobId: string, message: string) { return this.repo.atomic(() => this.cluster.planningFailure(id, jobId, message)) }
+  failTaskPlanning(id: string, jobId: string, message: string, diagnostic?: import('../cluster/planning-error.ts').PlanningDiagnostic) { return this.repo.atomic(() => this.cluster.planningFailure(id, jobId, message, diagnostic)) }
   recordTaskCheck(id: string, jobId: string, check: Reachability) { return this.repo.atomic(() => this.cluster.recordCheck(id, jobId, check)) }
   authorizeTicketExecution(ticket: Ticket) { this.cluster.assertExecution(ticket) }
   dispatchTaskGroup(id: string) { this.repo.atomic(() => this.cluster.dispatch(id)) }
+  recordTaskOutput(ticketId: string, assignmentId: string, output: { summary: string; delivery?: unknown; blocks?: import('../cluster/visual-model.ts').VisualBlock[] }) {
+    this.repo.atomic(() => this.cluster.recordOutput(ticketId, assignmentId, output))
+  }
   taskGroupCancelled(id: string) { this.repo.atomic(() => this.cluster.cancelled(id)) }
   resumeTaskExecution(id: string, input: Versioned, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.resume(id, input, identity)) }
   pauseTaskExecution(id: string, input: Versioned, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.pause(id, input, identity)) }
@@ -299,8 +303,8 @@ export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadCl
 export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'>
 /** What people ask of the Engine, through the panel or the main Session. */
 export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
-export type EngineForCluster = Pick<Engine, 'onTaskSettled' | 'createTaskGroup' | 'saveTaskPlan' | 'saveTaskEnvelope' | 'approveTaskStage' | 'stopTaskGroup' | 'taskGroup' | 'assignTaskProject'
-  | 'submitTaskGoal' | 'requestTaskPlan' | 'beginTaskPlanning' | 'finishTaskPlanning' | 'failTaskPlanning' | 'recordTaskCheck' | 'resumeTaskExecution' | 'pauseTaskExecution'>
+export type EngineForCluster = Pick<Engine, 'onTaskSettled' | 'createTaskGroup' | 'saveTaskPlan' | 'saveTaskEnvelope' | 'approveTaskStage' | 'stopTaskGroup' | 'deleteTaskGroup' | 'taskGroup' | 'assignTaskProject'
+  | 'submitTaskGoal' | 'requestTaskPlan' | 'beginTaskPlanning' | 'finishTaskPlanning' | 'failTaskPlanning' | 'recordTaskCheck' | 'resumeTaskExecution' | 'pauseTaskExecution' | 'dispatchTaskGroup'>
 /** What Settings tells the Engine. */
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */

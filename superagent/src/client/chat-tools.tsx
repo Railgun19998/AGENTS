@@ -25,9 +25,12 @@ function Request({ id, request, changed }: { id: string; request: ChatToolReques
   </section>
 }
 export function ChatToolInbox({ id, tools, changed }: { id: string; tools?: ChatToolState; changed: () => Promise<unknown> }) {
-  if (!tools?.events.length && !tools?.requests.some(request => request.state === 'pending')) return null
+  if (!tools?.requests.some(request => request.state === 'pending')) return null
   return <div className="fc-chat-tool-inbox">{tools?.requests.filter(request => request.state === 'pending').map(request => <Request key={request.id} id={id} request={request} changed={changed} />)}
-    {!!tools?.events.length && <details className="fc-stage"><summary>工具记录（{tools.events.length}）</summary>
-      <ul>{tools.events.map((event, index) => <li key={index}>{event.tool || event.type}</li>)}</ul>
-    </details>}</div>
+  </div>
+}
+export function ChatToolRecords({ events }: { events: ChatToolState['events'] }) {
+  return events.length ? <details className="fc-stage"><summary>工具记录（{events.length}）</summary>
+    <ul>{events.map((event, index) => <li key={index}>{event.tool || event.type}</li>)}</ul>
+  </details> : null
 }

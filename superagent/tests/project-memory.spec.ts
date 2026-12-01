@@ -29,11 +29,14 @@ async function create(project = 'fixture-project', goal: string = crypto.randomU
   const response = await host.request('POST', 'task-groups', { project_id: project, goal, mode: 'agent' }, { 'idempotency-key': crypto.randomUUID() })
   expect(response.status).toBe(200)
   const id = response.body.task.id as string
+  await vi.waitFor(() => expect(host!.store.cluster.groups.get(id)?.stage).toBe('replied'))
+  expect(host.store.memory.jobs.list(id)).toEqual([])
+  host.orchestrator.projectMemory.queue(id, true)
   await vi.waitFor(() => expect(host!.store.memory.jobs.list(id).findLast(job => job.kind === 'project')?.state).toBe(expected))
   return id
 }
 
-it('automatically finishes a short task, including its recent tail, and writes cited project files', async () => {
+it('explicitly extracts a short task, including its recent tail, and writes cited project files', async () => {
   const spy = vi.fn(run); host = clusterHost({ run: spy })
   const id = await create(), memory = host.orchestrator.projectMemory, view = memory.view('fixture-project', 'local-owner')
   expect(host.orchestrator.memory.context(id, 'local-owner').recent).toEqual([])
@@ -49,7 +52,7 @@ it('automatically finishes a short task, including its recent tail, and writes c
   const call = spy.mock.calls.find(call => JSON.parse(call[1]).purpose === 'project_memory_consolidation')!
   expect(call[4]?.agent.skills).toEqual([]); expect(call[4]?.agent.prompts).toEqual([])
   expect(host.engine.taskGroup(id, 'local-owner').grant).toBeUndefined()
-  expect(memory.queue(id)?.state).toBe('completed')
+  expect(memory.queue(id, true)?.state).toBe('completed')
   expect(memory.view('fixture-project', 'local-owner').revision).toBe(1)
 })
 
@@ -108,6 +111,8 @@ it('rejects a late result after the task reopens, without overwriting the saved 
   waiting = true
   const response = await host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: '下一轮', mode: 'agent' }, { 'idempotency-key': crypto.randomUUID() })
   const id = response.body.task.id
+  await vi.waitFor(() => expect(host!.store.cluster.groups.get(id)?.stage).toBe('replied'))
+  host.orchestrator.projectMemory.queue(id, true)
   await vi.waitFor(() => expect(input).not.toBe(''))
   const group = host.store.cluster.groups.get(id)!
   host.store.cluster.groups.save({ ...group, stage: 'planning', version: group.version + 1 })
@@ -136,7 +141,7 @@ it('can finish completed task memory while keeping notes closed and supports exp
   host.store.cluster.groups.save({ ...detail.task, stage: 'completed' })
   const memory = new TaskMemory(host.store), project = new ProjectMemory(host.store, memory, () => {})
   const settings = new ClusterSettings(host.store), config = settings.reasoning(settings.agents()[0]!)
-  const job = project.queue(detail.task.id)!
+  const job = project.queue(detail.task.id, true)!
   await project.run(job.id, { run: async () => { throw new Error('offline') } }, config, new AbortController().signal)
   expect(host.store.memory.jobs.get(job.id)?.state).toBe('failed')
   expect(() => memory.note(detail.task.id, { expected_version: detail.task.version, text: '不应写入' }, identity())).toThrow('只读')
@@ -172,6 +177,8 @@ it('queues completion memory in the same transaction, so rolled-back stage chang
   expect(host.store.memory.jobs.list(task.id)).toEqual([])
   expect(host.store.db.prepare("SELECT count(*) AS n FROM effect WHERE kind='memory'").get()?.n).toBe(0)
   finish()
+  expect(host.store.memory.jobs.list(task.id)).toEqual([])
+  host.orchestrator.projectMemory.queue(task.id, true)
   await vi.waitFor(() => expect(host!.store.memory.jobs.list(task.id).find(job => job.kind === 'project')?.state).toBe('completed'))
 })
 
@@ -180,7 +187,10 @@ it('automatically consolidates successful native work items without claiming for
   try {
     native.store.cluster.projects.add({ id: 'fixture-project', name: '原生项目', owner: 'local-owner', created_at: new Date().toISOString() })
     const detail = native.start(['executor', 'analyst'], false, 'fixture-project')
-    await vi.waitFor(() => expect(native.store.memory.jobs.list(detail.task.id).find(job => job.kind === 'project')?.state).toBe('completed'), { timeout: 15000 })
+    await vi.waitFor(() => expect(native.store.cluster.groups.get(detail.task.id)?.stage).toBe('verifying'), { timeout: 15000 })
+    expect(native.store.memory.jobs.list(detail.task.id)).toEqual([])
+    native.orchestrator.projectMemory.queue(detail.task.id, true)
+    await vi.waitFor(() => expect(native.store.memory.jobs.list(detail.task.id).find(job => job.kind === 'project')?.state).toBe('completed'))
     const after = native.engine.taskGroup(detail.task.id, 'local-owner')
     expect(after.task.stage).toBe('verifying')
     expect(after.work_items.every(item => item.outcome === 'completed')).toBe(true)

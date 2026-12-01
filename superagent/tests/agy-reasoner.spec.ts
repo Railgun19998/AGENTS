@@ -4,12 +4,35 @@ import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { AgyReasoner } from '../src/executor/adapters/agy-reasoner.ts'
+import type { LiveTurn } from '../src/executor/adapters/codex-reasoner.ts'
 const directories: string[] = []
+it('continues queued guidance in the same strict tool-free AGY process', async () => {
+  let ready!: (turn: LiveTurn) => void
+  const active = new Promise<LiveTurn>(resolve => { ready = resolve })
+  const { reasoner } = fixture('guidance', 4000)
+  const running = reasoner.run('researcher', 'original', {}, new AbortController().signal, undefined, undefined, turn => { if (turn) ready(turn) })
+  const turn = await active, delivery = await turn.steer('supplement-marker')
+  expect(delivery.state).toBe('queued')
+  await expect(delivery.confirmation).resolves.toMatchObject({ state: 'delivered' })
+  expect(await running).toMatchObject({ thread_id: 'agy-native', turn_id: 'agy-native:2', output: { reply: 'supplement-marker', pid: expect.any(Number) } })
+  expect((await turn.steer('too late')).state).toBe('rejected')
+})
 afterEach(() => { vi.restoreAllMocks(); for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }) })
 function fixture(scenario: string, timeout_ms = 3000, timeouts: { startup_timeout_ms?: number; idle_timeout_ms?: number } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'agy-protocol-')); directories.push(directory)
   return { directory, reasoner: new AgyReasoner({ directory, binary: process.execPath, prefix: [resolve('tests/fixtures/agy-server.mjs'), scenario], timeout_ms, ...timeouts }) }
 }
+it('restores the saved strict text conversation and keeps its guarded workspace', async () => {
+  const { directory, reasoner } = fixture('persistent-resume')
+  const started = vi.fn()
+  await expect(reasoner.run('orchestrator', 'rework', {}, new AbortController().signal, {
+    runtime: { version: 0, path: '', model: '', api_key_env: '' },
+    agent: { id: 'orchestrator', version: 0, role: 'orchestrator', name: '总控', description: '', runtime: 'antigravity_cli', model: '', enabled: true, agent_md: '', skills: [], prompts: [] },
+    text_session: { id: 'agy-native', key: 'stable', started },
+  })).resolves.toMatchObject({ thread_id: 'agy-native' })
+  expect(started).toHaveBeenCalledWith('agy-native')
+  expect(existsSync(join(directory, 'agy-stable', '.agents', 'hooks.json'))).toBe(true)
+})
 it('accepts the real init inventory only after verifying strict mode and a native tool-denial hook', async () => {
   const { directory, reasoner } = fixture('success')
   expect(await reasoner.run('researcher', 'ping', {}, new AbortController().signal)).toEqual({ output: { role: 'researcher', reply: 'ready' }, thread_id: 'agy-native', turn_id: 'agy-native:1' })

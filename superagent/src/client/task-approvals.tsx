@@ -61,6 +61,8 @@ export function NativeRequestCard({ request, detail, changed, onBusyChange }: { 
     {action.error && <Message error>{action.error}</Message>}</section>
 }
 
+import { TaskDeliveryPanel } from './task-delivery.tsx'
+
 type RequestKind = 'plan' | 'execution' | 'prepare' | 'native'
 interface ChatRequest { key: string; title: string; kind: RequestKind; request?: NativeRequest }
 function pendingRequests(detail: TaskGroupDetail): ChatRequest[] {
@@ -121,6 +123,7 @@ export function ChatApprovals({ id, changed }: { id: string; changed: () => Prom
     </>
   }
   return <>
+    {data && <TaskDeliveryPanel detail={data} changed={async () => { await reload(); await changed() }} showResults={false} />}
     {!!requests.length && <div className="fc-chat-approvals" aria-label="群聊待确认请求">{requests.map(item => <div className="fc-approval-bar" key={item.key}>
       <strong><Icon name="shield" /> {item.title}</strong><Button variant="outline" size="sm" disabled={busy} onClick={() => { if (data) { seen.current.add(item.key); setReview({ item, detail: data }) } }}>查看请求</Button>
     </div>)}</div>}

@@ -26,6 +26,7 @@ export function memoryRepository(db: DatabaseSync): MemoryRepository {
         return stored
       },
       get: seq => { const row = db.prepare('SELECT seq,value FROM cluster_memory_entry WHERE seq=?').get(seq); return row ? entries([row])[0] : undefined },
+      find: (group, key) => { const row = db.prepare('SELECT seq,value FROM cluster_memory_entry WHERE group_id=? AND entry_key=?').get(group, key); return row ? entries([row])[0] : undefined },
       list: (group, scope, after = 0, limit = 200) => entries(scope === undefined
         ? db.prepare('SELECT seq,value FROM cluster_memory_entry WHERE group_id=? AND seq>? ORDER BY seq LIMIT ?').all(group, after, limit)
         : db.prepare('SELECT seq,value FROM cluster_memory_entry WHERE group_id=? AND scope=? AND seq>? ORDER BY seq LIMIT ?').all(group, scope, after, limit)),
@@ -44,7 +45,7 @@ export function memoryRepository(db: DatabaseSync): MemoryRepository {
       get: id => { const row = db.prepare('SELECT value FROM cluster_memory_job WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as MemoryJob : undefined },
       save: job => { db.prepare('INSERT INTO cluster_memory_job VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(job.id, job.task_group_id, JSON.stringify(job)) },
       list: group => (group === undefined ? db.prepare('SELECT value FROM cluster_memory_job ORDER BY rowid').all()
-        : db.prepare('SELECT value FROM cluster_memory_job WHERE group_id=? ORDER BY rowid').all(group)).map(row => JSON.parse(String(row.value)) as MemoryJob),
+        : db.prepare("SELECT j.value FROM cluster_memory_job j WHERE j.group_id=? OR EXISTS (SELECT 1 FROM json_each(j.value,'$.task_ids') task WHERE task.value=?) ORDER BY j.rowid").all(group, group)).map(row => JSON.parse(String(row.value)) as MemoryJob),
     },
   }
 }
@@ -52,10 +53,13 @@ export function memoryRepository(db: DatabaseSync): MemoryRepository {
 export function appendMemory(repository: MemoryRepository | undefined, entry: Omit<MemoryEntry, 'seq' | 'hash'>): MemoryEntry[] {
   if (!repository) return []
   const entries: MemoryEntry[] = []
-  for (let offset = 0; offset < entry.content.length || offset === 0; offset += 6000) {
-    const content = entry.content.slice(offset, offset + 6000)
+  // A retry of an existing original keeps its old chunk keys and hashes after upgrading.
+  const first = repository.entries.find?.(entry.task_group_id, entry.key + ':0')
+  const chunkSize = first?.content.length === 6000 ? 6000 : 12000
+  for (let offset = 0; offset < entry.content.length || offset === 0; offset += chunkSize) {
+    const content = entry.content.slice(offset, offset + chunkSize)
     const blocks = offset === 0 ? entry.blocks : undefined
-    entries.push(repository.entries.add({ ...entry, blocks, key: entry.key + ':' + offset, content,
+    entries.push(repository.entries.add({ ...entry, blocks, file_changes_ref: offset === 0 ? entry.file_changes_ref : undefined, key: entry.key + ':' + offset, content,
       hash: 'sha256:' + createHash('sha256').update(blocks?.length ? JSON.stringify({ content, blocks }) : content).digest('hex') }))
   }
   return entries

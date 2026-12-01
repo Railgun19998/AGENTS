@@ -17,6 +17,36 @@ const clean: (() => void | Promise<void>)[] = []
 afterEach(async () => { for (const close of clean.splice(0).reverse()) await close() })
 const identity = () => ({ actor: 'owner', idempotency_key: crypto.randomUUID() })
 const success = () => ({ thread_id: 'permission-thread', turn_id: 'permission-turn', output: { state: 'ready', summary: '权限测试已结束' } })
+it.each(['null', 'visual'])('transports Codex worker %s blocks through strict schemas and the master reply', async kind => {
+  const adapter = new CodexReasoner({ binary: process.execPath, prefix: [resolve('tests/fixtures/native-codex-server.mjs'), `worker-schema-${kind}`], timeout_ms: 5000 })
+  const h = host(adapter)
+  const master = { run: vi.fn<Reasoner['run']>(async (_role, input) => {
+    const context = JSON.parse(input)
+    expect(context.purpose).toBe('master_communication')
+    const blocks = context.work_items[0].blocks
+    if (kind === 'visual') {
+      expect(blocks[0]).toMatchObject({ type: 'file', artifact_id: expect.any(String) })
+      expect(blocks[1].series[0].values).toEqual([0, null])
+    } else expect(blocks).toBeUndefined()
+    return { thread_id: 'master', turn_id: 'reply', output: { reply: '成果已生成，等待验收。', questions: [], ...kind === 'visual' ? {
+      blocks: [{ type: 'file', source: `artifact:${blocks[0].artifact_id}`, name: blocks[0].name }, blocks[1]],
+    } : {} } }
+  }) } satisfies Reasoner
+  const orchestrator = new Orchestrator(h.store, h.engine, master, master, h.effects); clean.push(() => orchestrator.close())
+  const detail = h.approve(h.create(['executor'])); h.effects.start(); await h.effects.idle()
+  const final = h.engine.taskGroup(detail.task.id, 'owner')
+  expect(final.task.stage).toBe('verifying'); expect(final.task.reply).toBe('成果已生成，等待验收。')
+  expect(final.work_items[0]!.outcome).toBe('completed'); expect(master.run).toHaveBeenCalledTimes(1)
+  const report = h.store.tickets.get(final.work_items[0]!.id)!.assignments.at(-1)!.report!
+  const reply = h.store.memory.entries.list(detail.task.id, '').find(entry => entry.kind === 'agent.reply' && entry.actor === 'orchestrator')!
+  expect(reply.content).toBe(final.task.reply)
+  if (kind === 'visual') {
+    expect(report.blocks![0]).toMatchObject({ artifact_id: expect.any(String) })
+    expect(reply.blocks![0]).toMatchObject({ source: `artifact:${report.blocks![0]!.artifact_id}` })
+    expect(reply.blocks![1]).toEqual(report.blocks![1])
+    expect(JSON.stringify(reply.blocks)).not.toContain('"error"')
+  } else { expect(report.blocks).toBeUndefined(); expect(reply.blocks).toBeUndefined() }
+})
 it.each(ROLES)('preserves visual blocks and resource snapshots from the %s agent through dispatch, report and collaboration history', async role => {
   const adapter: Reasoner = { run: async (_role, _input, schema, _signal, config, session) => {
     expect(JSON.stringify(schema)).toContain('chart_type'); expect(config?.context_protocol).toContain('blocks')
@@ -65,14 +95,17 @@ function agyPreflightHost(master: Reasoner) {
   const orchestrator = new Orchestrator(h.store, h.engine, master, master, h.effects); clean.push(() => orchestrator.close())
   return { ...h, worker, orchestrator }
 }
-it.each(['approve', 'reject'] as const)('routes AGY ACP permission %s through the existing workflow request and report', async decision => {
+it.each([
+  { role: 'analyst', decision: 'approve' }, { role: 'analyst', decision: 'reject' },
+  { role: 'verifier', decision: 'approve' }, { role: 'verifier', decision: 'reject' },
+] as const)('routes AGY ACP $decision for $role through the existing workflow request and report', async ({ role, decision }) => {
   const adapter = new NativeCli('antigravity_cli', { binary: process.execPath,
     prefix: [resolve('tests/fixtures/native-cli-server.mjs'), 'agy', 'approval'], timeout_ms: 5000 })
   const h = host(adapter)
   h.settings.saveRuntime('antigravity_cli', { expected_version: 0, path: process.execPath, model: 'controlled-agy', api_key_env: '' }, identity())
-  const { id, version, ...agent } = h.settings.agents().find(agent => agent.id === 'analyst')!
+  const { id, version, ...agent } = h.settings.agents().find(agent => agent.id === role)!
   h.settings.saveAgent(id, { ...agent, runtime: 'antigravity_cli', expected_version: version }, identity())
-  let detail = h.create(['analyst'], 'native', undefined, 'ask')
+  let detail = h.create([role], 'native', undefined, 'ask')
   detail = h.engine.saveTaskEnvelope(detail.task.id, { expected_version: detail.task.version, runtime: 'agent_profiles', working_directory: h.directory,
     tools: ['native'], external_data: '仅合成协议测试资料', max_workers: 1, network_access: true }, identity())
   detail = h.approve(detail); h.effects.start()
@@ -87,6 +120,8 @@ it.each(['approve', 'reject'] as const)('routes AGY ACP permission %s through th
   expect(completed.work_items[0]!.outcome).toBe(decision === 'approve' ? 'completed' : undefined)
   expect(h.store.tickets.get(completed.work_items[0]!.id)!.assignments.at(-1)!.report!.state).toBe(decision === 'approve' ? 'ready' : 'blocked')
   expect(completed.work_items[0]!.report).not.toContain('结构化输出')
+  if (decision === 'reject') expect(completed.events).toContainEqual(expect.objectContaining({ type: 'native.permission.rejected',
+    data: expect.objectContaining({ reason: '宿主审批未批准本次操作。', arguments: { CommandLine: 'Write-Output fixture' } }) }))
 })
 it('sends AGY preflight failures to the master without launching a worker and deduplicates recovery', async () => {
   const master = { run: vi.fn<Reasoner['run']>(async (_role, input, _schema, _signal, _config, session) => {
@@ -145,11 +180,12 @@ it('returns the approved member identity for work records even after a profile i
   expect(h.engine.taskGroup(detail.task.id, 'owner').work_items[0]).toMatchObject({ agent_id: id, agent_name: fields.name })
 })
 
-it.each(['ask', 'auto', 'full'] as const)('freezes %s permissions in the grant and passes them to every agent', async mode => {
+it.each(['ask', 'auto', 'full'] as const)('freezes %s permissions and the approved tool scope for every role', async mode => {
   const seen: string[] = []
   const h = host({ run: async (_role, input, _schema, _signal, _configuration, session) => {
     expect(session?.permission_mode).toBe(mode)
     expect(JSON.parse(input).approved_scope.permission_mode).toBe(mode)
+    expect(session?.read_only).toBe(mode !== 'full')
     expect(session?.network_access).toBe(mode === 'full')
     seen.push(_role); return success()
   } })
@@ -312,7 +348,7 @@ it('gives all seven roles native tools, uses immutable profiles, runs the DAG an
     expect(config!.runtime.model).toBe('snapshot-model')
     expect(session).toBeDefined(); expect(JSON.parse(input).dependencies).toHaveLength(calls.length ? 1 : 0)
     expect(session!.read_only).toBe(false)
-    writeFileSync(join(session!.directory, `${role}.txt`), role)
+    if (role !== 'verifier') writeFileSync(join(session!.directory, `${role}.txt`), role)
     calls.push(role); session!.event('session.started', { thread_id: `thread-${role}` })
     session!.event('item/completed', { item: { type: 'commandExecution', exitCode: 0, aggregatedOutput: 'Bearer secret-test-value' } })
     return { thread_id: `thread-${role}`, turn_id: 'turn', output: { state: 'ready', summary: `${role} 实际完成` } }

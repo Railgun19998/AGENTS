@@ -7,12 +7,21 @@ import { parseEnv } from 'node:util'
 import { homedir } from 'node:os'
 
 const root = realpathSync(resolve(dirname(fileURLToPath(import.meta.url)), '..'))
-const outputParent = join(root, '.github-upload')
+// Use --batch 2026-12-01-090000 to retain earlier exports and published repositories.
+let check = false, batch
+for (let index = 2; index < process.argv.length; index++) {
+  const argument = process.argv[index]
+  if (argument === '--check') check = true
+  else if (argument === '--batch' && batch === undefined) {
+    batch = process.argv[++index]
+    if (!batch || !/^[a-z0-9][a-z0-9_-]{0,79}$/i.test(batch)) throw new Error('Invalid batch name.')
+  } else throw new Error('Only --check and --batch NAME are supported.')
+}
+const exportsRoot = join(root, '.github-upload')
+const outputParent = batch ? join(exportsRoot, batch) : exportsRoot
 const output = join(outputParent, 'AGENTS')
-const check = process.argv.includes('--check')
-if (process.argv.slice(2).some(arg => arg !== '--check')) throw new Error('Only --check is supported.')
 const sha256 = content => createHash('sha256').update(content).digest('hex')
-const topFiles = ['README.md', '\u5f00\u53d1\u6587\u6863.md', '\u542f\u52a8AGENTS.cmd', 'LICENSE', '.gitignore',
+const topFiles = ['README.md', '\u5f00\u53d1\u6587\u6863.md', '\u9879\u76ee\u4ecb\u7ecd.md', '\u542f\u52a8AGENTS.cmd', 'LICENSE', '.gitignore',
   'docs/model-integration.md', 'tools/prepare-github.mjs']
 const implementationFiles = ['.gitignore', '.env.example', 'LICENSE', 'README.md', 'SETUP.md', 'package.json',
   'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'cordis.patch.yml', 'tsconfig.json', 'tsdown.config.ts',
@@ -78,7 +87,7 @@ function scan(file, content) {
 }
 
 // Reject redirected output parents before any write or recursive removal.
-for (const directory of [outputParent, output]) {
+for (const directory of [exportsRoot, outputParent, output]) {
   if (existsSync(directory) && (lstatSync(directory).isSymbolicLink() || realpathSync(directory) !== directory)) {
     throw new Error('Output directory must be a real directory inside this project.')
   }
@@ -118,7 +127,8 @@ if (check) {
   const previous = JSON.parse(readFileSync(join(outputParent, 'manifest.json'), 'utf8'))
   if (JSON.stringify(previous.files) !== JSON.stringify(files)) throw new Error('Export differs from its reviewed manifest. Regenerate and review before upload.')
 } else {
-  if (relative(root, output) !== join('.github-upload', 'AGENTS')) throw new Error('Unsafe output path.')
+  const expectedOutput = batch ? join('.github-upload', batch, 'AGENTS') : join('.github-upload', 'AGENTS')
+  if (relative(root, output) !== expectedOutput) throw new Error('Unsafe output path.')
   if (existsSync(output)) {
     if (!existsSync(join(outputParent, 'manifest.json')) || existsSync(join(output, '.git'))) {
       throw new Error('Refusing to replace unrecognized output or an initialized repository.')

@@ -8,6 +8,8 @@ import { ROLES } from '../src/cluster/model.ts'
 import { ProviderReasoner } from '../src/executor/adapters/provider-reasoner.ts'
 import type { ReasoningConfiguration } from '../src/cluster/configuration-model.ts'
 import type { NativeSession } from '../src/executor/adapters/native-session.ts'
+import { z } from 'zod'
+import { VisualBlocksSchema } from '../src/cluster/visual-model.ts'
 
 const clean: (() => void | Promise<void>)[] = []
 afterEach(async () => { for (const close of clean.splice(0).reverse()) await close() })
@@ -49,6 +51,27 @@ const completion = (round: number, tool?: [string, object], id = `call-${round}`
     ...tool ? { tool_calls: [{ id, type: 'function', function: { name: tool[0], arguments: JSON.stringify(tool[1]) } }] } : {} },
 }] })
 
+it.each(['normalize', 'repair'])('uses program-first API worker report %s without repeating its tool', async mode => {
+  const { directory } = workspace(), requests: any[] = []
+  const chart = { type: 'chart', chart_type: 'bar', title: '数据', labels: ['零值', '未测试'], series: [{ name: '强度', values: [0, null] }] }
+  const expected = { state: 'ready', summary: '文件已写入', blocks: [chart] }
+  const url = await endpoint(body => {
+    requests.push(body)
+    if (requests.length === 1) return completion(0, ['write', { file_path: 'once.txt', content: 'one execution' }])
+    const result = completion(requests.length)
+    result.choices[0]!.message.content = requests.length === 2
+      ? mode === 'normalize' ? '```json\n' + JSON.stringify({ ...expected, blocks: JSON.stringify([chart]) }) + '\n```' : JSON.stringify({ state: 'ready', blocks: [chart] })
+      : JSON.stringify(expected)
+    return result
+  })
+  const schema = z.toJSONSchema(z.object({ state: z.enum(['ready', 'blocked', 'failed']), summary: z.string(), blocks: VisualBlocksSchema }).strict())
+  const scope = session(directory)
+  const result = await new ProviderReasoner({ apiKey: () => 'fixture' }).run('executor', 'Write once.', schema, new AbortController().signal, config(url), scope)
+  expect(result.output).toEqual(expected); expect(requests).toHaveLength(mode === 'normalize' ? 2 : 3)
+  expect(readFileSync(join(directory, 'once.txt'), 'utf8')).toBe('one execution')
+  expect((scope.event as any).mock.calls.filter(([type, data]: any[]) => type === 'native.tool' && data.status === 'completed')).toHaveLength(1)
+  if (mode === 'repair') { expect(requests[2].tools).toBeUndefined(); expect(requests[2].messages.at(-1).content).toContain('output_format_correction') }
+})
 it('runs the complete API tool protocol with real DSH files and sandboxed commands, preserving reasoning and exact IDs', async () => {
   const { directory } = workspace(), scope = session(directory)
   const calls: [string, object][] = [
@@ -96,7 +119,7 @@ it('does not replay a business tool when its final response has invalid JSON', a
     const result = completion(1); result.choices[0]!.message.content = 'not JSON'; return result
   })
   await expect(new ProviderReasoner({ apiKey: () => 'key' }).run('executor', '', {}, new AbortController().signal, config(url), scope)).rejects.toThrow('未重放已执行工具')
-  expect(count).toBe(2); expect(readFileSync(join(directory, 'once.txt'), 'utf8')).toBe('once')
+  expect(count).toBe(4); expect(readFileSync(join(directory, 'once.txt'), 'utf8')).toBe('once')
   expect(vi.mocked(scope.event).mock.calls.filter(([type, value]) => type === 'native.tool' && value.status === 'started')).toHaveLength(1)
 })
 it('corrects a native chat final response without re-executing tools or offering them in the correction round', async () => {

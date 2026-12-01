@@ -34,6 +34,13 @@ it('snapshots local files and inline images with unchanged source, persists acro
   expect(prepareVisuals(h.store, { id: h.scope.id, owner: h.scope.owner }, [{ type: 'file', source: 'artifact:' + original.id, name: '再次下载' }])![0]?.error).toBeUndefined()
   const fetched = await h.request('GET', `artifacts/${original.id}?scope_id=${h.scope.id}`)
   expect(fetched.status).toBe(200); expect(fetched.body.sha256).toBe(original.sha256)
+  const listed = await h.request('GET', `artifacts?scope_id=${h.scope.id}`)
+  expect(listed.status).toBe(200); expect(listed.body).toHaveLength(2)
+  expect(listed.body.find((file: any) => file.id === original.id)).toMatchObject({ name: original.name, bytes: original.bytes, sha256: original.sha256 })
+  expect(listed.body.every((file: any) => !('data' in file) && !('owner' in file))).toBe(true)
+  expect((await h.request('GET', 'artifacts?scope_id=other-task')).status).toBe(404)
+  const other = h.engine.createTaskGroup({ title: '其他会话', goal: '保持文件隔离' }, { actor: 'local-owner', idempotency_key: crypto.randomUUID() }).task
+  expect((await h.request('GET', `artifacts?scope_id=${other.id}`)).body).toEqual([])
 })
 it('rejects traversal, credential files, symlink escapes and local reads in a text-only chat without losing other blocks', () => {
   const h = setup(), outside = join(h.directory, 'outside'), project = join(h.directory, 'project')

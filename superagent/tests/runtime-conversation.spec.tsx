@@ -64,6 +64,33 @@ it.each(['master', 'worker', 'forwarded'])('animates only the in-progress %s rec
   expect(document.querySelector('.fc-chat-log')?.textContent).toContain(kind === 'master' ? '总控已回复' : '已送达运行时')
 })
 
+it.each([
+  ['plan', '总控正在规划'], ['chat', '总控正在回复'], ['self_check', '总控正在自检'], ['diagnostic', '总控正在分析故障'],
+] as const)('shows current %s progress in project chat and removes it when the call ends', async (kind, label) => {
+  const id = await chat(), task = host.store.cluster.groups.get(id)!
+  task.stage = 'planning'; task.planning!.kind = kind; task.planning!.state = 'queued'
+  host.store.cluster.groups.save(task)
+  await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}><TaskConversation id={id} chatOnly approvals={false} /></PanelProvider>))
+  await flush()
+  const refresh = async () => {
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click()); await flush()
+  }
+  expect(document.querySelector('.fc-task-progress')?.textContent).toBe('总控已接收 · 等待处理')
+  expect(document.querySelector('.fc-task-progress .fc-status-dots')).toBeNull()
+  task.planning!.state = 'running'; host.store.cluster.groups.save(task); await refresh()
+  expect(document.querySelector('.fc-task-progress')?.textContent).toBe(label)
+  expect(document.querySelectorAll('.fc-task-progress .fc-status-dots i')).toHaveLength(3)
+  // Reopening must use persisted state even though the start event is hidden in chatOnly mode.
+  await act(async () => root.render(<div />))
+  await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}><TaskConversation id={id} chatOnly approvals={false} /></PanelProvider>))
+  await flush(); expect(document.querySelector('.fc-task-progress')?.textContent).toBe(label)
+  for (const state of ['completed', 'failed', 'cancelled'] as const) {
+    task.planning!.state = state; host.store.cluster.groups.save(task); await refresh()
+    expect(document.querySelector('.fc-task-progress')).toBeNull()
+    expect(document.querySelector('.fc-status-dots')).toBeNull()
+  }
+})
+
 it('shows preflight reasons and master-unavailable fallbacks from the chat activity API', async () => {
   const id = await chat(), task = host.store.cluster.groups.get(id)!
   const reason = 'AGY 当前尚未支持本机 / Conda 的工具禁网执行'
@@ -160,6 +187,91 @@ it.each([false, true])('renders master and original-dialog Markdown while preser
   expect(host.store.memory.entries.get(saved[0]!.seq)?.content).toBe(text)
 })
 
+it.each([false, true])('keeps a split plan behind one detail entry and preserves its full source (chatOnly=%s)', async chatOnly => {
+  const id = await chat(), plan = { id: 'internal-plan', task_group_id: id, revision: 2, hash: 'sha256:internal-plan',
+    steps: Array.from({ length: 4 }, (_, index) => ({ id: 'step-' + index, title: '核查步骤 ' + index, role: 'researcher',
+      acceptance: '保留验收证据。'.repeat(500), depends_on: index ? ['step-' + (index - 1)] : [] })) }
+  const raw = JSON.stringify(plan), saved = host.orchestrator.memory.record(id, { scope: '', key: 'plan:' + plan.id, kind: 'plan',
+    actor: 'orchestrator', role: 'orchestrator', trust: 'context', content: raw })
+  expect(saved.length).toBeGreaterThan(1)
+  await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}><TaskConversation id={id} chatOnly={chatOnly} approvals={false} /></PanelProvider>))
+  await flush()
+  const log = document.querySelector('.fc-chat-log')!
+  expect(log.querySelectorAll('.fc-message-mask')).toHaveLength(1)
+  expect(log.textContent).toContain('已保存工作计划，点击查看详情。')
+  expect(log.textContent).not.toContain('internal-plan'); expect(log.textContent).not.toContain('核查步骤')
+  await act(async () => log.querySelector<HTMLButtonElement>('.fc-message-mask')!.click())
+  const preview = document.querySelector('.fc-message-preview')!
+  expect(preview.textContent).toContain('研究：核查步骤 0'); expect(preview.textContent).toContain('研究：核查步骤 3')
+  expect(preview.textContent).toContain('依赖：step-2'); expect(preview.textContent).not.toContain('sha256:internal-plan')
+  expect(document.querySelector<HTMLDetailsElement>('.fc-message-raw')!.open).toBe(false)
+  expect(document.querySelector('.fc-message-original')!.textContent).toBe(raw)
+  for (const entry of saved) {
+    expect(document.querySelector('[role="dialog"]')!.textContent).toContain('原文 #' + entry.seq)
+    expect(host.store.memory.entries.get(entry.seq)?.content).toBe(entry.content)
+  }
+  await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
+  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click()); await flush()
+  expect(log.querySelectorAll('.fc-message-mask')).toHaveLength(1)
+})
+
+it('merges the saved plan and its visual reply from the same turn without hiding unrelated replies', async () => {
+  const id = await chat(), raw = JSON.stringify({ steps: [{ role: 'verifier', title: '复用已登记成果', acceptance: '独立检查', depends_on: [] }] })
+  const source = { thread_id: 'plan-thread', turn_id: 'plan-turn' }
+  const saved = host.orchestrator.memory.record(id, { scope: '', key: 'plan:with-visual', kind: 'plan', actor: 'orchestrator',
+    role: 'orchestrator', trust: 'context', content: raw, ...source })
+  const visual = host.orchestrator.memory.record(id, { scope: '', key: 'plan-visual:job', kind: 'agent.reply', actor: 'orchestrator',
+    role: 'orchestrator', trust: 'context', content: '工作计划：复验', blocks: [{ type: 'markdown', text: '只运行一步复测。' }], ...source })
+  host.orchestrator.memory.record(id, { scope: '', key: 'reply:separate', kind: 'agent.reply', actor: 'orchestrator', role: 'orchestrator',
+    trust: 'context', content: '其他轮次的回复', thread_id: source.thread_id, turn_id: 'other-turn' })
+  await render()
+  const log = document.querySelector('.fc-chat-log')!
+  expect(log.querySelectorAll('.fc-message-mask')).toHaveLength(1)
+  expect(log.textContent).not.toContain('工作计划：复验'); expect(log.textContent).not.toContain('只运行一步复测')
+  expect(log.textContent).toContain('其他轮次的回复')
+  await act(async () => document.querySelector<HTMLButtonElement>('.fc-message-mask')!.click())
+  const modal = document.querySelector('[role="dialog"]')!
+  expect(modal.textContent).toContain('复用已登记成果'); expect(modal.textContent).toContain('只运行一步复测')
+  for (const entry of [...saved, ...visual]) {
+    expect(modal.textContent).toContain('原文 #' + entry.seq)
+    expect(host.store.memory.entries.get(entry.seq)?.content).toBe(entry.content)
+  }
+  await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
+  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click()); await flush()
+  expect(log.querySelectorAll('.fc-message-mask')).toHaveLength(1)
+})
+
+it('waits for earlier history before displaying a trailing plan part from a page boundary', async () => {
+  const id = await chat(), raw = JSON.stringify({ steps: [{ role: 'verifier', title: '跨页计划', acceptance: '证据'.repeat(6200), depends_on: [] }] })
+  const saved = host.orchestrator.memory.record(id, { scope: '', key: 'plan:across-pages', kind: 'plan', actor: 'orchestrator',
+    role: 'orchestrator', trust: 'context', content: raw })
+  expect(saved).toHaveLength(2)
+  for (let index = 0; index < 99; index++) host.orchestrator.memory.record(id, { scope: '', key: 'after-plan-' + index,
+    kind: 'user.note', actor: 'local-owner', trust: 'user', content: '后续消息 ' + index })
+  await render()
+  expect(document.querySelector('.fc-message-mask')).toBeNull()
+  expect(document.querySelector('.fc-chat-log')!.textContent).not.toContain('证据')
+  const older = [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === '加载更早消息')!
+  await act(async () => older.click()); await flush()
+  expect(document.querySelectorAll('.fc-message-mask')).toHaveLength(1)
+  await act(async () => document.querySelector<HTMLButtonElement>('.fc-message-mask')!.click())
+  expect(document.querySelector('.fc-message-preview')!.textContent).toContain('跨页计划')
+  expect(document.querySelector('.fc-message-original')!.textContent).toBe(raw)
+})
+
+it.each(['{"steps":[', '{"unexpected":"internal-data"}'])('keeps unreadable historical plan data inside the raw disclosure: %s', async raw => {
+  const id = await chat()
+  host.orchestrator.memory.record(id, { scope: '', key: 'plan:unreadable', kind: 'plan', actor: 'orchestrator',
+    role: 'orchestrator', trust: 'context', content: raw })
+  await render()
+  expect(document.querySelector('.fc-chat-log')!.textContent).not.toContain(raw)
+  await act(async () => document.querySelector<HTMLButtonElement>('.fc-message-mask')!.click())
+  expect(document.querySelector('.fc-message-preview')!.textContent).toContain('计划详情暂不可用')
+  expect(document.querySelector('.fc-message-preview')!.textContent).not.toContain(raw)
+  expect(document.querySelector<HTMLDetailsElement>('.fc-message-raw')!.open).toBe(false)
+  expect(document.querySelector('.fc-message-original')!.textContent).toBe(raw)
+})
+
 it('keeps IME confirmation and Shift Enter from sending, and sends a plain Enter', async () => {
   await chat(); await render(); await type('中文消息')
   await act(async () => {
@@ -191,7 +303,7 @@ it.each([false, true])('reawakens a stopped conversation with a new message and 
   await host.request('POST', `task-groups/${id}/stop`, { expected_version: task.version }, { 'idempotency-key': 'stop' })
   await render(); await type('唤醒一下实现 agent'); loseReceipt = lost
   expect(send().disabled).toBe(false)
-  expect(document.querySelector('.fc-composer-status')?.textContent).toContain('重新唤起')
+  expect(document.querySelector('.fc-composer-status')).toBeNull()
   await act(async () => send().click()); await flush()
   await vi.waitFor(() => expect(host.store.cluster.groups.get(id)?.stage).toBe('replied'))
   if (lost) { await act(async () => send().click()); await flush() }
@@ -212,7 +324,7 @@ it('keeps a message draft while native execution is still stopping', async () =>
   task.stage = 'cancelling'; host.store.cluster.groups.save(task)
   await render(); await type('停止后继续')
   expect(send().disabled).toBe(true)
-  expect(document.querySelector('.fc-composer-status')?.textContent).toContain('正在终止')
+  expect(document.querySelector('.fc-composer-status')).toBeNull()
   await act(async () => input().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })))
   expect(sends).toHaveLength(0); expect(input().value).toBe('停止后继续')
   task.stage = 'cancelled'; host.store.cluster.groups.save(task)
@@ -220,18 +332,34 @@ it('keeps a message draft while native execution is still stopping', async () =>
   expect(send().disabled).toBe(false); expect(input().value).toBe('停止后继续')
 })
 
-it.each(['plan', 'self_check', 'diagnostic'] as const)('reopens a stopped %s job in its task mode instead of retrying a diagnostic or self-check', async kind => {
+it.each(['self_check', 'diagnostic'] as const)('reopens a stopped %s chat job without retrying a diagnostic or self-check', async kind => {
   const id = await chat(), task = host.store.cluster.groups.get(id)!
-  task.mode = kind === 'plan' ? 'plan' : 'agent'; task.planning!.kind = kind
+  task.mode = 'agent'; task.planning!.kind = kind
   host.store.cluster.groups.save(task)
   await host.request('POST', `task-groups/${id}/stop`, { expected_version: task.version }, { 'idempotency-key': 'stop' })
   await render(); await type('重新唤起，继续处理用户的新消息')
   expect(send().disabled).toBe(false)
   await act(async () => send().click()); await flush()
   expect(JSON.parse(sends[0]!.body).intent).toBeUndefined()
-  await vi.waitFor(() => expect(host.store.cluster.groups.get(id)?.stage).toBe(kind === 'plan' ? 'awaiting_plan_approval' : 'replied'))
-  expect(host.store.cluster.groups.get(id)?.planning?.kind).toBe(kind === 'plan' ? 'plan' : 'chat')
+  await vi.waitFor(() => expect(host.store.cluster.groups.get(id)?.stage).toBe('replied'))
+  expect(host.store.cluster.groups.get(id)?.planning?.kind).toBe('chat')
   expect(host.engine.taskGroup(id, 'local-owner').grant).toBeUndefined()
+})
+
+it.each(['猫猫你在吗', '猫猫不要规划了', '为什么失败？'])('replies to %s on a stopped plan without reopening it, even after a lost receipt', async text => {
+  const id = await chat(), task = host.store.cluster.groups.get(id)!
+  task.mode = 'plan'; task.planning!.kind = 'plan'; host.store.cluster.groups.save(task)
+  await host.request('POST', `task-groups/${id}/stop`, { expected_version: task.version }, { 'idempotency-key': 'stop-plan' })
+  const before = structuredClone(host.store.cluster.groups.get(id))
+  await render(); await type(text); loseReceipt = true
+  expect(document.querySelector('.fc-composer-status')).toBeNull()
+  await act(async () => send().click()); await flush()
+  await act(async () => send().click()); await flush()
+  expect(sends).toHaveLength(2); expect(sends[0]).toEqual(sends[1])
+  expect(sends[0]!.path).toContain(`/task-groups/${id}/messages`)
+  await vi.waitFor(() => expect(host.store.memory.entries.list(id).filter(entry => entry.kind === 'conversation.reply')).toHaveLength(1))
+  expect(host.store.cluster.groups.get(id)).toEqual(before)
+  expect(host.store.cluster.plans.count(id)).toBe(0)
 })
 
 it('switches the recipient with the task selection and keeps conversation messages separate', async () => {
@@ -306,7 +434,7 @@ it('deletes a queued card without sending it to a runtime and disables guiding a
   expect(sends.some(row => row.path.endsWith('/steer'))).toBe(false)
 })
 
-it('displays the failure cause, hides steering registration events, and sends questions as diagnostics', async () => {
+it('answers failure questions through the master inbox and only retries through the explicit button', async () => {
   const id = await chat(), task = host.store.cluster.groups.get(id)!
   task.title = '总控正在创建任务…'; task.stage = 'planning'; task.mode = 'plan'; task.planning!.kind = 'plan'
   task.planning!.state = 'failed'; task.planning!.error = 'Codex 连续 180 秒未收到当前轮次响应。'
@@ -318,13 +446,28 @@ it('displays the failure cause, hides steering registration events, and sends qu
   expect(document.querySelector('.fc-chat-log')?.textContent).not.toContain('turn.steering_target')
   expect(document.querySelector('.fc-chat-title')?.textContent).toBe(task.goal)
   await type('为什么失败？'); await act(async () => send().click()); await flush()
-  expect(JSON.parse(sends[0]!.body).intent).toBe('diagnose')
-  await vi.waitFor(() => expect(host.store.cluster.groups.get(id)?.planning?.state).toBe('completed'))
+  expect(sends[0]!.path).toContain(`/task-groups/${id}/messages`)
+  expect(JSON.parse(sends[0]!.body).intent).toBeUndefined()
+  await vi.waitFor(() => expect(host.store.memory.entries.list(id).some(entry => entry.kind === 'conversation.reply')).toBe(true))
+  expect(host.store.cluster.groups.get(id)?.planning?.state).toBe('failed')
   expect(host.store.cluster.groups.get(id)?.stage).toBe('planning')
   const retry = [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === '重试原任务')!
   await act(async () => retry.click()); await flush()
+  expect(sends[1]!.path).toContain(`/task-groups/${id}/plan-requests`)
   expect(JSON.parse(sends[1]!.body).intent).toBe('retry')
   await vi.waitFor(() => expect(host.store.cluster.groups.get(id)?.stage).toBe('awaiting_plan_approval'))
+})
+
+it('shows the failure phase and real redacted cause from the saved planning event', async () => {
+  host.close()
+  host = clusterHost({ run: async () => { throw new Error('fetch failed', { cause: Object.assign(new Error('upstream connection closed'), { code: 'ECONNRESET' }) }) } })
+  const created = await host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: '检测 Agent', mode: 'plan' }, { 'idempotency-key': 'diagnostic-ui' })
+  await vi.waitFor(() => expect(host.store.cluster.groups.get(created.body.task.id)?.planning?.state).toBe('failed'))
+  await render()
+  const log = document.querySelector('.fc-chat-log')!.textContent
+  expect(log).toContain('fetch failed'); expect(log).toContain('ECONNRESET')
+  expect(log).toContain('失败阶段：调用运行时 · Error')
+  expect(log).not.toContain('未生成有效计划')
 })
 
 it.each([false, true])('shows directed master/worker exchanges in sequence in the group chat (chatOnly=%s)', async chatOnly => {
@@ -483,13 +626,17 @@ it('shows a descriptive title and live execution state separately while keeping 
   expect(host.store.cluster.groups.get(id)!.stage).toBe('running')
 })
 
-it.each(['running', 'waiting_input', 'awaiting_plan_approval', 'awaiting_execution_approval'] as const)('keeps %s messages with the task master instead of blindly replanning', async stage => {
+it.each(['running', 'waiting_input', 'awaiting_plan_approval', 'awaiting_execution_approval', 'planning', 'replied', 'completed'] as const)('keeps %s messages with the task master instead of blindly replanning', async stage => {
   const id = await chat(), task = host.store.cluster.groups.get(id)!
-  task.mode = 'plan'; task.stage = stage; host.store.cluster.groups.save(task)
-  await render(); await type('先解释一下当前状态'); await act(async () => send().click()); await flush()
+  task.mode = 'plan'; task.stage = stage; task.planning!.kind = 'plan'
+  if (stage === 'planning') { task.planning!.state = 'failed'; task.planning!.error = '调用失败，请明确重试。' }
+  host.store.cluster.groups.save(task)
+  const before = structuredClone(task)
+  await render(); await type('和我随便说一句话'); await act(async () => send().click()); await flush()
   expect(sends).toHaveLength(1); expect(sends[0]!.path).toContain(`/task-groups/${id}/messages`)
-  expect(host.store.cluster.groups.get(id)?.stage).toBe(stage)
-  expect(host.store.cluster.groups.get(id)?.mode).toBe('plan')
+  await vi.waitFor(() => expect(host.store.cluster.events.recent(id).some(event => event.type === 'conversation.replied')).toBe(true))
+  expect(host.store.cluster.groups.get(id)).toEqual(before)
+  expect(host.store.cluster.plans.count(id)).toBe(0)
 })
 
 it('submits a skip request through the group chat and shows one message with the control receipt and new plan', async () => {
@@ -504,14 +651,18 @@ it('submits a skip request through the group chat and shows one message with the
   const id = created.body.task.id
   await vi.waitFor(() => expect(host.store.cluster.groups.get(id)?.stage).toBe('awaiting_plan_approval'))
   const task = host.store.cluster.groups.get(id)!; task.stage = 'waiting_input'; host.store.cluster.groups.save(task)
-  await render(); expect(document.querySelector('.fc-composer-status')?.textContent).toContain('可询问原因')
+  await render(); expect(document.querySelector('.fc-composer-status')).toBeNull()
   await type('跳过报错的子 Agent，保留成果继续验证'); await act(async () => send().click())
   await vi.waitFor(() => expect(host.store.cluster.groups.get(id)?.stage).toBe('awaiting_plan_approval'))
   await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click()); await flush()
   const rows = [...document.querySelectorAll('.fc-chat-log .fc-message-body')]
   expect(rows.filter(row => row.textContent === '跳过报错的子 Agent，保留成果继续验证')).toHaveLength(1)
   expect(document.querySelector('.fc-chat-log')?.textContent).toContain('已提交本任务计划调整，新计划需确认')
-  expect(document.querySelector('.fc-chat-log')?.textContent).toContain('核查已有成果，记录报错步骤跳过')
+  expect(document.querySelector('.fc-chat-log')?.textContent).not.toContain('核查已有成果，记录报错步骤跳过')
+  const plans = document.querySelectorAll<HTMLButtonElement>('.fc-message-mask')
+  expect(plans).toHaveLength(2)
+  await act(async () => plans[1]!.click())
+  expect(document.querySelector('.fc-message-preview')?.textContent).toContain('核查已有成果，记录报错步骤跳过')
   expect(host.store.cluster.groups.list()).toHaveLength(1); expect(host.store.cluster.plans.count(id)).toBe(2)
 })
 

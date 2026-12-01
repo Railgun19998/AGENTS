@@ -146,6 +146,34 @@ it('runs an ordered kind one at a time in the order queued, and holds the later 
   clock += 1000; await effects.idle()
   expect(run.mock.calls.map(([, key]) => key)).toEqual(['first', 'first', 'first', 'second'])
 })
+it('keeps FIFO and retry order within a scope without blocking other scopes', async () => {
+  let failing = true
+  const run = vi.fn(async (_payload: { text: string }, key: string) => { if (key === 'a1' && failing) throw new Error('offline') })
+  effects.handle('relay', run, { ordered: true, scope: payload => payload.text, limit: () => 4, retry: [1000, 1000] })
+  effects.enqueue('relay', 'a1', relay('a')); effects.enqueue('relay', 'a2', relay('a')); effects.enqueue('relay', 'b1', relay('b'))
+  await effects.idle()
+  expect(run.mock.calls.map(([, key]) => key)).toEqual(['a1', 'b1'])
+  effects.enqueue('relay', 'b2', relay('b')); await effects.idle()
+  expect(run.mock.calls.map(([, key]) => key)).toEqual(['a1', 'b1', 'b2'])
+  failing = false; clock += 1000; await effects.idle()
+  expect(run.mock.calls.map(([, key]) => key)).toEqual(['a1', 'b1', 'b2', 'a1', 'a2'])
+})
+it('rechecks shared capacity per dispatch and retains a running scope after its row is cancelled', async () => {
+  const hold = deferred<void>(), active = new Set<string>()
+  const run = vi.fn(async (payload: { text: string }, key: string) => {
+    active.add(payload.text)
+    try { if (key === 'a1') await hold.promise } finally { active.delete(payload.text) }
+  })
+  effects.handle('relay', run, { ordered: true, scope: payload => payload.text, limit: () => 4,
+    ready: payload => !active.size && !active.has(payload.text) })
+  effects.enqueue('relay', 'a1', relay('a')); effects.enqueue('relay', 'b1', relay('b'))
+  await vi.waitFor(() => expect(run).toHaveBeenCalledOnce())
+  effects.cancel('relay', 'a1'); effects.enqueue('relay', 'a2', relay('a'))
+  await Promise.resolve()
+  expect(run).toHaveBeenCalledOnce()
+  hold.resolve(); await effects.idle()
+  expect(run.mock.calls.map(([, key]) => key)).toEqual(['a1', 'b1', 'a2'])
+})
 
 it('keeps a quiet kind\'s failures out of its health, and asks no limit while nothing is due', async () => {
   const limit = vi.fn(() => 4)
