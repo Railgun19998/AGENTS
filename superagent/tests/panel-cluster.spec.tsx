@@ -320,7 +320,8 @@ it('creates an agent with project skills and prompts, without the separate legac
   const profile = (await host.request('GET', 'agent-profiles')).body.find((agent: { name: string }) => agent.name === '测试资料员')
   expect(profile).toMatchObject({ model: 'cli-other', agent_md: '保留原始资料', skills: [], prompts: [{ name: '语言', content: '中文回答' }], chat_replies: { success: '资料已核对完毕', failure: '需要总控协助' } })
   const toggle = [...document.querySelectorAll<HTMLButtonElement>('.fc-profile-toggle')].find(item => item.querySelector('strong')?.textContent === '测试资料员')!
-  await act(async () => toggle.click())
+  expect(toggle.getAttribute('aria-expanded')).toBe('true')
+  expect(document.querySelector<HTMLInputElement>('[aria-label="选择头像图片"]')!.disabled).toBe(false)
   const reply = [...document.querySelectorAll('label')].find(label => label.firstChild?.textContent === '答复1（执行成功）')!.querySelector('textarea')!
   expect(reply.value).toBe('资料已核对完毕')
   await type('答复1（执行成功）', '新版完成答复')

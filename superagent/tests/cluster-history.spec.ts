@@ -31,6 +31,7 @@ function approve(id: string) {
 }
 
 it('runs the complete master search/read/plan/worker handoff with same-title tasks isolated by project', async () => {
+  const history: any[] = [] // A native runtime retains the prior query responses in its transcript.
   const run = vi.fn(async (_role: string, input: string, schema: Record<string, unknown>) => {
     // Required plan/history fields remain strict; visual blocks are optional.
     expect(schema.type).toBe('object')
@@ -38,11 +39,15 @@ it('runs the complete master search/read/plan/worker handoff with same-title tas
       if (!value || typeof value !== 'object') return
       const node = value as Record<string, any>
       expect(node.oneOf).toBeUndefined()
-      if (node.properties) expect(node.required).toEqual(Object.keys(node.properties).filter(key => key !== 'blocks'))
+      if (node.properties) {
+        const optional = node.properties.action?.const === 'emit_user_message' ? ['blocks', 'revision', 'state'] : ['blocks']
+        expect(node.required).toEqual(Object.keys(node.properties).filter(key => !optional.includes(key)))
+      }
       for (const [key, child] of Object.entries(node)) if (key !== 'blocks') { if (Array.isArray(child)) child.forEach(check); else check(child) }
     }
     check(schema)
-    const text = JSON.parse(input), history = text.history_results ?? []
+    const text = JSON.parse(input)
+    history.push(...text.history_results ?? [])
     if (!history.length) return result({ action: 'search_history', query: '数据', offset: 0 })
     if (history.length === 1) {
       const card = history[0].result.items[0]
@@ -59,7 +64,8 @@ it('runs the complete master search/read/plan/worker handoff with same-title tas
   host = clusterHost({ run }); const { a, b } = scope()
   const response = await host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: '用这批数据写报告', mode: 'plan' }, headers())
   const d = await settled(response.body.task.id)
-  expect(d.task.planning?.state).toBe('completed'); expect(run).toHaveBeenCalledTimes(3)
+  expect(d.task.planning?.state, JSON.stringify(d.task.planning)).toBe('completed'); expect(run).toHaveBeenCalledTimes(3)
+  expect(run.mock.calls.map(call => JSON.parse(call[1]).history_results?.length ?? 0)).toEqual([0, 1, 1])
   expect(run.mock.calls[0]![1]).not.toContain(a.entries[0]!.content)
   expect(run.mock.calls.every(call => !call[1].includes(b.entries[0]!.content))).toBe(true)
   const ready = approve(d.task.id), worker = ready.work_items.find(item => item.role === 'document_builder')!, other = ready.work_items.find(item => item.role === 'verifier')!
@@ -70,6 +76,25 @@ it('runs the complete master search/read/plan/worker handoff with same-title tas
   expect(() => host!.orchestrator.memory.originalForTicket(worker.id, a.entries[0]!.seq)).toThrow('当前任务')
   expect(ready.work_items.every(item => item.attempts === 0)).toBe(true)
   expect(host.store.memory.jobs.list()).toEqual([])
+})
+
+it('keeps five history query audits while sending each result only once across six native planning calls', async () => {
+  const run = vi.fn(async (_role: string, input: string) => {
+    const results = JSON.parse(input).history_results ?? []
+    expect(results).toHaveLength(run.mock.calls.length === 1 ? 0 : 1)
+    return result(run.mock.calls.length <= 5 ? { action: 'search_history', query: '数据', offset: 0 }
+      : { title: '完成规划', steps: [{ id: 'one', role: 'analyst', title: '检查数据', acceptance: '保留零值和缺失值', depends_on: [] }] })
+  })
+  host = clusterHost({ run }); old('fixture-project')
+  const response = await host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: '检查旧数据', mode: 'plan' }, headers())
+  const detail = await settled(response.body.task.id)
+  expect(detail.task.planning?.state).toBe('completed'); expect(run).toHaveBeenCalledTimes(6)
+  expect(host.store.memory.entries.list(detail.task.id).filter(entry => entry.kind === 'history.query')).toHaveLength(5)
+  const payloads = run.mock.calls.slice(1).map(call => JSON.parse(call[1]).history_results)
+  const full = payloads.flat()
+  const actual = payloads.reduce((sum, payload) => sum + JSON.stringify(payload).length, 0)
+  const repeated = full.reduce((sum, _result, index) => sum + JSON.stringify(full.slice(0, index + 1)).length, 0)
+  expect(actual).toBeLessThan(repeated / 2)
 })
 
 it('rejects foreign task IDs, foreign original IDs, forged references and caller-supplied scopes at the server', async () => {

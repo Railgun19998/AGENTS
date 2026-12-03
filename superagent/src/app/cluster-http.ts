@@ -1,5 +1,8 @@
 /** Local-owner routes shared by the DSH panel host and isolated local development host. */
 import { z } from 'zod'
+import { listAttachmentRuns, type AttachmentRun } from '../cluster/attachment-batches.ts'
+import { emptyQQStatus, type QQBridge } from '../cluster/qq-bridge.ts'
+import type { QQSaveConfig, QQStatus, QQDelivery } from '../cluster/qq-model.ts'
 import { MAX_ATTACHMENT_BYTES, type AttachmentRef, type AttachmentUpload, type ModelAttachment } from '../cluster/attachment-model.ts'
 import type { IncomingHttpHeaders } from 'node:http'
 import type { EngineForCluster } from '../core/engine.ts'
@@ -32,9 +35,17 @@ import type { AgentModels, SaveAgentModel, RuntimeCatalog } from '../cluster/con
 import { taskSteering, type SteeringInput, type SteeringReceipt, type SteeringTarget } from '../cluster/steering.ts'
 import type { Conversation, ConversationMessage, ConversationPage, StartConversation, ChatInput, ConversationTaskInput } from '../cluster/conversations.ts'
 import type { ChatToolAnswer } from '../cluster/chat-tools.ts'
+import { AgentAvatars } from '../cluster/avatars.ts'
+import { MAX_AVATAR_BYTES, type AvatarCatalog, type AvatarRef, type AvatarUpload, type AvatarVersion } from '../cluster/avatar-model.ts'
 
 interface Mutation { idempotency_key: string }
 export interface ClusterApi {
+  'GET qq-bot': { response: QQStatus }
+  'PUT qq-bot': Mutation & { body: QQSaveConfig; response: QQStatus }
+  'POST qq-bot/binding-code': Mutation & { body: Record<string, never>; response: { code: string; expires_at: string } }
+  'DELETE qq-bot/binding-code': Mutation & { body: Record<string, never>; response: { revoked: boolean } }
+  'DELETE qq-bot/binding': Mutation & { body: Record<string, never>; response: { unbound: boolean } }
+  'POST qq-bot/deliveries/:id/resend': Mutation & { body: { confirm_unknown?: boolean }; response: QQDelivery }
   'GET file-changes': { query: { scope_id: string; details?: '1'; reply_id?: string }; response: FileChangeSummary }
   'GET file-links/preview': { query: { scope_id: string; path: string; reply_id?: string }; response: FileResponse }
   'GET artifacts': { query: { scope_id: string }; response: Omit<VisualArtifact, 'data' | 'owner'>[] }
@@ -79,6 +90,8 @@ export interface ClusterApi {
   'POST task-groups/:id/steering': Mutation & { body: SteeringInput; response: SteeringReceipt }
   'POST task-groups/:id/messages': Mutation & { body: TaskMessageInput; response: TaskMessage }
   'GET task-groups/:id/messages': { response: { items: TaskMessage[] } }
+  'GET attachment-runs/:id': { response: AttachmentRun[] }
+  'POST attachment-runs/:id/:input/control': Mutation & { body: { action: 'pause' | 'resume' | 'skip' | 'retry'; batch_id?: string }; response: AttachmentRun }
   'POST task-groups/:id/messages/:messageId/steer': Mutation & { body: { target_id: string }; response: TaskMessage }
   'POST task-groups/:id/messages/:messageId/withdraw': Mutation & { body: Record<string, never>; response: TaskMessage }
   'GET task-groups/:id/activity': { query?: { after_event?: number; after_entry?: number; latest?: '1'; before_event?: number; before_entry?: number; view?: 'chat' }; response: {
@@ -107,6 +120,10 @@ export interface ClusterApi {
   'PUT runtime-profiles/:id': Mutation & { body: SaveRuntime; response: RuntimeConfiguration }
   'POST runtime-profiles/:id/check': Mutation & { body: ProfileVersion; response: RuntimeConfiguration }
   'GET agent-profiles': { response: AgentProfile[] }
+  'GET agent-avatars': { response: AvatarCatalog }
+  'GET agent-profiles/:id/avatar/preview': { response: FileResponse }
+  'PUT agent-profiles/:id/avatar': Mutation & { body: AvatarUpload; response: AvatarRef | null }
+  'DELETE agent-profiles/:id/avatar': Mutation & { body: AvatarVersion; response: AvatarRef | null }
   'GET agent-profiles/:id/models': { query?: { refresh?: '1' }; response: AgentModels }
   'PUT agent-profiles/:id/model': Mutation & { body: SaveAgentModel; response: AgentProfile }
   'GET project-skills': { response: SkillLibrary }
@@ -122,9 +139,11 @@ export interface ManagementInput {
 }
 export type ManagementRoutes = Record<string, (input: ManagementInput) => unknown>
 export const LOCAL_OWNER = 'local-owner'
-export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrator = new Orchestrator(store, engine), secretsFile?: string, native?: NativeDispatcher): ManagementRoutes {
+export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrator = new Orchestrator(store, engine), secretsFile?: string, native?: NativeDispatcher, qq?: QQBridge): ManagementRoutes {
   const settings = new ClusterSettings(store, secretsFile)
+  const avatars = new AgentAvatars(store, settings)
   const projects = new TaskProjects(store)
+  const qqService = () => { if (!qq) throw new ClusterError(503, 'qq_host_required', 'QQ 集成需要支持它的本机宿主。'); return qq }
   // This identity is assigned by the loopback host, never taken from a JSON body or a model message.
   // The future authenticated LAN gateway must supply its verified owner at its own boundary.
   const identity = (headers: IncomingHttpHeaders) => {
@@ -133,6 +152,15 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
     return { actor: LOCAL_OWNER, idempotency_key: key }
   }
   return {
+    'GET qq-bot': () => qq?.status() ?? emptyQQStatus(store, secretsFile),
+    'PUT qq-bot': async ({ body, headers }) => { identity(headers); return qqService().save(await body()) },
+    'POST qq-bot/binding-code': ({ headers }) => { identity(headers); return qqService().bindingCode() },
+    'DELETE qq-bot/binding-code': ({ headers }) => { identity(headers); qqService().revokeCode(); return { revoked: true } },
+    'DELETE qq-bot/binding': ({ headers }) => { identity(headers); qqService().unbind(); return { unbound: true } },
+    'POST qq-bot/deliveries/:id/resend': async ({ params, body, headers }) => {
+      identity(headers); const input = z.object({ confirm_unknown: z.boolean().optional() }).strict().parse(await body())
+      return qqService().delivery.resend(params.id!, input.confirm_unknown === true)
+    },
     'GET file-changes': ({ query }) => fileChanges(store, query.scope_id ?? '', LOCAL_OWNER, query.details === '1', query.reply_id),
     'GET file-links/preview': ({ query }) => linkedFile(store, query.scope_id ?? '', LOCAL_OWNER, query.path ?? '', query.reply_id),
     ...Object.fromEntries((['preview', 'download'] as const).map(action => [`GET task-groups/:id/results/:artifact/${action}`, ({ params }: ManagementInput) => {
@@ -239,7 +267,7 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
       const latest = query.latest === '1'
       const chat = query.view === 'chat'
       const filter = (table: string) => !chat ? '' : table === 'cluster_event'
-        ? `AND (json_extract(value,'$.type') LIKE 'conversation.%' OR json_extract(value,'$.type') LIKE 'steering.%'
+        ? `AND (json_extract(value,'$.type') LIKE 'conversation.%' OR json_extract(value,'$.type') LIKE 'steering.%' OR json_extract(value,'$.type') LIKE 'assistant.%'
           OR json_extract(value,'$.type') LIKE 'collaboration.%' OR json_extract(value,'$.type') LIKE 'delivery.%' OR json_extract(value,'$.type') IN
            ('planning.queued','self_check.queued','self_check.result','planning.started','planning.failed','plan.revised','execution.prepared','execution.blocked','orchestrator.notice_failed','approval.approved','approval.rejected','task.cancelling','task.cancelled'))`
         : `AND scope='' AND (json_extract(value,'$.kind') LIKE 'user.%' OR json_extract(value,'$.kind')='plan'
@@ -282,6 +310,8 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
       return native.respond(params.id!, params.request!, await body(), identity(headers))
     },
     'POST task-groups/:id/resume': async ({ params, body, headers }) => engine.resumeTaskExecution(params.id!, await body() as Versioned, identity(headers)),
+    'GET attachment-runs/:id': ({ params }) => { orchestrator.conversations.get(params.id!, LOCAL_OWNER); return listAttachmentRuns(store, params.id!, LOCAL_OWNER) },
+    'POST attachment-runs/:id/:input/control': async ({ params, body, headers }) => orchestrator.controlAttachments(params.id!, params.input!, await body(), identity(headers).actor),
     'GET runtime-profiles': () => settings.profiles(),
     'POST runtime-profiles': async ({ body, headers }) => settings.createLocalRuntime(await body(), identity(headers)),
     'GET provider-usage': ({ query }) => settings.usage(query.refresh === '1'),
@@ -291,6 +321,13 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
     'PUT runtime-profiles/:id': async ({ params, body, headers }) => settings.saveRuntime(params.id!, await body(), identity(headers)),
     'POST runtime-profiles/:id/check': async ({ params, body, headers }) => settings.checkRuntime(params.id!, await body(), identity(headers)),
     'GET agent-profiles': () => settings.agents(),
+    'GET agent-avatars': () => avatars.list(),
+    'GET agent-profiles/:id/avatar/preview': ({ params }) => avatars.preview(params.id!),
+    'PUT agent-profiles/:id/avatar': async ({ params, body, headers }) => {
+      const owner = identity(headers)
+      return avatars.save(params.id!, await body(Math.ceil(MAX_AVATAR_BYTES / 3) * 4 + 4096), owner)
+    },
+    'DELETE agent-profiles/:id/avatar': async ({ params, body, headers }) => avatars.remove(params.id!, await body(), identity(headers)),
     'GET agent-profiles/:id/models': ({ params, query }) => settings.agentModels(params.id!, query.refresh === '1'),
     'PUT agent-profiles/:id/model': async ({ params, body, headers }) => settings.saveAgentModel(params.id!, await body(), identity(headers)),
     'GET project-skills': () => settings.skills(),

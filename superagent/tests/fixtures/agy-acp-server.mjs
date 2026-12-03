@@ -6,7 +6,7 @@ export function serveAgy(scenario, args) {
   if (args.includes('--dangerously-skip-permissions') !== full || args.includes('--sandbox') === full) process.exit(21)
   const send = value => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\n')
   const configOptions = [{ id: 'thought_level', type: 'select', currentValue: 'high', options: [{ value: 'high', name: 'High' }] }]
-  let promptId, sessionId = 'native-cli', mode, model, effort, prompts = 0
+  let promptId, sessionId = 'native-cli', mode, model, effort, prompts = 0, guidedText = ''
   const update = value => send({ method: 'session/update', params: { sessionId: scenario === 'foreign' ? 'wrong-session' : sessionId, update: value } })
   const finish = text => {
     update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
@@ -33,11 +33,41 @@ export function serveAgy(scenario, args) {
       effort = p.value
       send({ id: message.id, result: { configOptions: configOptions.map(o => ({ ...o, currentValue: effort })) } })
     } else if (message.method === 'session/prompt') {
+      if (scenario.startsWith('multiple-')) {
+        const first = JSON.stringify({ reply: 'before: {"quoted":"}"}', forward: null, control: 'resume', values: [0, null] })
+        const last = JSON.stringify({ reply: 'after: {"quoted":"\\"}"}', forward: null, control: 'pause', values: [0, null] })
+        const chunk = text => { for (const character of text) update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: character } }) }
+        if (++prompts === 1) {
+          promptId = message.id; chunk(first + '\n\n')
+          if (scenario === 'multiple-unguided') { chunk(last); send({ id: promptId, result: { stopReason: 'end_turn' } }) }
+        } else {
+          chunk('<agents-message>' + JSON.stringify({ action: 'emit_user_message', id: 'guided', reply_to_input_id: 'steer-input', text: '收到补充。', completes_input: true }) + '</agents-message>\n\n')
+          chunk(scenario === 'multiple-incomplete' ? last.slice(0, -1) : scenario === 'multiple-invalid' ? '{"reply":"missing fields"}' : last)
+          send({ id: message.id, ...scenario === 'multiple-rejected' ? { error: { code: -32603, message: 'rejected' } } : { result: { stopReason: 'end_turn' } } })
+          send({ id: promptId, result: { stopReason: 'end_turn' } })
+        }
+        return
+      }
+      if (scenario === 'intermediate' || scenario === 'intermediate-quoted') {
+        promptId = message.id
+        const frame = '<agents-message>' + JSON.stringify({ action: 'emit_user_message', id: 'hello', reply_to_input_id: 'steer-input', text: '你好。', completes_input: true }) + '</agents-message>'
+        update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: frame.replace('hello', 'private-thought') } })
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: frame.slice(0, 14) } })
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: frame.slice(14) } })
+        update({ sessionUpdate: 'tool_call', toolCallId: 'read-after-hello', kind: 'read', title: 'Continue reading', rawInput: { text: frame.replace('hello', 'tool-argument') } })
+        setTimeout(() => finish(JSON.stringify({ state: 'ready', summary: scenario === 'intermediate-quoted' ? '报告引用 `<agents-message>`：' + frame + '\n结束标记 </agents-message>。' : 'original task continued' })), 80)
+        return
+      }
       if (scenario === 'guidance') {
         if (p.sessionId !== sessionId) process.exit(40)
-        prompts++; promptId = message.id
-        if (prompts === 1) setTimeout(() => finish('{"state":"ready","summary":"initial"}'), 100)
-        else finish(JSON.stringify({ state: 'ready', summary: p.prompt[0].text, prompts, pid: process.pid }))
+        prompts++
+        if (prompts === 1) {
+          promptId = message.id
+          setTimeout(() => finish(JSON.stringify({ state: 'ready', summary: guidedText || 'initial', prompts, pid: process.pid })), 150)
+        } else {
+          guidedText = p.prompt[0].text
+          send({ id: message.id, result: { stopReason: 'end_turn' } })
+        }
         return
       }
       if (scenario === 'image' && (p.prompt[1]?.type !== 'image' || p.prompt[1].mimeType !== 'image/png' || p.prompt[1].data !== 'aW1hZ2U=')) process.exit(31)

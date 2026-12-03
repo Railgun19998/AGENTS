@@ -14,6 +14,7 @@ import { projectDirectory } from '../cluster/paths.ts'
 import { runtimeEntry } from '../cluster/runtime-entry.ts'
 import { TaskMemory } from '../cluster/memory.ts'
 import { persistentReasoner } from '../cluster/runtime-session.ts'
+import { attachmentReasoner } from '../cluster/attachment-context.ts'
 import { CodexReasoner, type Reasoner } from './adapters/codex-reasoner.ts'
 import type { NativeSession } from './adapters/native-session.ts'
 import { NativeCli } from './adapters/cli-native.ts'
@@ -246,6 +247,7 @@ export class NativeDispatcher {
     })
     return response
   }
+  isRequestLive(requestId: string): boolean { return this.requests.has(requestId) }
   respond(taskId: string, requestId: string, input: unknown, identity: CommandIdentity): { answered: string } {
     const request = RESPONSE.parse(input)
     return this.store.atomic(() => {
@@ -345,8 +347,9 @@ export class NativeDispatcher {
         const fresh = this.store.tickets.get(ticketId)
         if (!fresh || fresh.ended || fresh.assignments.at(-1)?.id !== assignmentId) throw new Error('工作项或执行尝试已结束。')
         this.engine.authorizeTicketExecution(fresh)
-       }, persistentReasoner(this.store, `${group.id}:worker:${configuration.agent.id}:${step.id}`, adapter), [ticket.cluster.role, input, z.toJSONSchema(OUTPUT), abort.signal,
-        { ...configuration, context_protocol: [configuration.context_protocol, VISUAL_PROTOCOL].filter(Boolean).join('\n'), attachments: this.store.cluster.attachments.inputs(group.id, group.owner) }, session])
+       }, attachmentReasoner(this.store, group.id, group.owner, assignmentId,
+         persistentReasoner(this.store, `${group.id}:worker:${configuration.agent.id}:${step.id}`, adapter)), [ticket.cluster.role, input, z.toJSONSchema(OUTPUT), abort.signal,
+        { ...configuration, context_protocol: [configuration.context_protocol, VISUAL_PROTOCOL].filter(Boolean).join('\n'), attachments: [] }, session])
       files.finish()
       if (!this.current(ticketId, assignmentId) || abort.signal.aborted || this.closed) return
       const output = OUTPUT.parse(result.output)

@@ -46,3 +46,16 @@ it('keeps an unconfirmed worker delivery unknown after its connection ends', asy
   await failed
   await expect(delivery.confirmation).resolves.toMatchObject({ state: 'unknown' })
 })
+it('transports complete visible actions over dedicated IPC without serializing callbacks or exposing tool events', async () => {
+  const emit = vi.fn(), adapter = new DshReasoner({ apiKey: () => 'fixture', timeout_ms: 3000 })
+  const running = adapter.run('analyst', 'original', {}, new AbortController().signal, { ...config, visible_output: { input_id: 'root', emit } })
+  await vi.waitFor(() => expect(state.sent.some(message => message.type === 'run')).toBe(true))
+  const request = state.sent.find(message => message.type === 'run')
+  expect(request.configuration.visible_output).toEqual({ input_id: 'root' })
+  state.child.emit('message', { type: 'event', event: 'native.tool', data: { text: 'internal-only' } })
+  state.child.emit('message', { type: 'visible-message', action: { action: 'emit_user_message', id: 'hello', reply_to_input_id: 'root', text: '你好。', completes_input: false }, source: { thread_id: 'worker-thread', message_id: 'message-1' } })
+  expect(emit).toHaveBeenCalledTimes(1)
+  state.child.emit('message', { type: 'result', result: { thread_id: 'worker-thread', turn_id: 'worker-loop', output: { reply: 'done' } } })
+  state.child.exitCode = 0; state.child.connected = false; state.child.emit('close', 0)
+  expect((await running).output).toEqual({ reply: 'done' })
+})

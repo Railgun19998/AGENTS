@@ -6,7 +6,6 @@ button { font-family: inherit; }
 .fc-titlebar { grid-column: 1 / -1; display: flex; align-items: center; gap: 12px; padding: 0 24px; border-bottom: 1px solid #e8e8e8; background: #f3f3f3; font-size: 13px; box-sizing: border-box; }
 .fc-titlebar strong { font-size: 13px; font-weight: 600; }
 .fc-app-mark { width: 24px; height: 24px; display: grid; place-items: center; background: #005fb8; color: #fff; border-radius: 6px; }
-.fc-titlebar-caption { color: #707070; padding-left: 12px; border-left: 1px solid #d8d8d8; }
 .fc-local-state { display: flex; align-items: center; gap: 6px; margin-left: auto; color: #616161; font-size: 12px; }
 .fc-local-state > span { width: 6px; height: 6px; border-radius: 50%; background: #107c10; }
 .fc-navigation { display: flex; flex-direction: column; gap: 4px; position: sticky; top: 0; align-self: start; height: calc(100dvh - 48px); min-height: 0; overflow: hidden; padding: 16px 12px 12px; background: #f3f3f3; box-sizing: border-box; }
@@ -68,11 +67,9 @@ button { font-family: inherit; }
 .fc-content > div:not(.fc-project-heading) .fc-agents-layout { flex: 1; min-height: 0; height: auto; }
 .fc-content > div:not(.fc-project-heading) .fc-chat-main { height: auto; min-height: 0; }
 .fc-content:has(.fc-command-workspace) { padding: 12px 20px 16px; background: var(--dsw-alias-bg-layer-2); }
-.fc-content:has(.fc-command-workspace) > .fc-shell-footer { display: none; }
 .fc-shell .fc-content > div:not(.fc-project-heading) .fc-command-workspace { gap: 0; }
 .fc-content > div:not(.fc-project-heading) > .fc-collaboration-workspace { gap: 0; }
 .fc-content > .fc-workspace { max-width: 1120px; margin: 0 auto; }
-.fc-shell-footer { flex-shrink: 0; width: 100%; box-sizing: border-box; margin: 10px auto 0; padding-top: 8px; border-top: 1px solid #e5e5e5; color: #757575; font-size: 11px; line-height: 16px; max-width: 1120px; overflow-wrap: anywhere; }
 .fc-skip { position: fixed; left: 16px; top: -80px; background: #fff; color: #005fb8; padding: 12px; z-index: 50; }
 .fc-skip:focus { top: 8px; }
 .fc-menu-button, .fc-nav-scrim { display: none; }
@@ -132,12 +129,11 @@ button { font-family: inherit; }
 :root[data-cluster-theme='dark'] { --dsw-alias-label-primary: #f3f3f3; --dsw-alias-label-secondary: #c5c5c5; --dsw-alias-label-tertiary: #b5b5b5; --dsw-alias-border-l3: #444; --dsw-alias-bg-layer-2: #2b2b2b; --dsw-alias-interactive-bg-hover: #383838; }
 :root[data-cluster-theme='dark'] :is(body, .fc-titlebar, .fc-navigation, .fc-utility-rail) { background: #202020; color: #f3f3f3; }
 :root[data-cluster-theme='dark'] .fc-titlebar { border-color: #333; }
-:root[data-cluster-theme='dark'] :is(.fc-titlebar-caption, .fc-local-state, .fc-nav-caption, .fc-nav-bottom, .fc-shell-footer) { color: #b5b5b5; }
+:root[data-cluster-theme='dark'] :is(.fc-local-state, .fc-nav-caption, .fc-nav-bottom) { color: #b5b5b5; }
 :root[data-cluster-theme='dark'] .fc-content { background: #272727; border-color: #3b3b3b; }
 :root[data-cluster-theme='dark'] .fc-navigation > button:is(:hover, [aria-current='page']) { background: #383838; }
 :root[data-cluster-theme='dark'] .fc-navigation > button[aria-current='page']::before { background: #75baff; }
 :root[data-cluster-theme='dark'] .fc-utility-rail button[aria-current='page'] { color: #75baff; }
-:root[data-cluster-theme='dark'] .fc-shell-footer { border-color: #444; }
 @media (max-width: 900px) and (min-width: 721px) {
   .fc-shell { grid-template-columns: 48px 210px minmax(0, 1fr); }
   .fc-navigation { padding-inline: 8px; }
@@ -145,7 +141,6 @@ button { font-family: inherit; }
 @media (max-width: 720px) {
   .fc-shell { grid-template-columns: minmax(0, 1fr); }
   .fc-titlebar { height: 48px; padding: 0 16px; }
-  .fc-titlebar-caption { display: none; }
   .fc-menu-button { display: grid; place-items: center; background: none; color: inherit; border: 0; width: 32px; height: 40px; cursor: pointer; }
   .fc-utility-rail { position: fixed; inset: 48px auto 0 0; height: calc(100dvh - 48px); width: 48px; z-index: 23; transform: translateX(-100%); visibility: hidden; }
   .fc-navigation { position: fixed; inset: 48px auto 0 48px; height: calc(100dvh - 48px); width: min(240px, calc(100vw - 48px)); z-index: 22; transform: translateX(calc(-100% - 48px)); visibility: hidden; box-sizing: border-box; }

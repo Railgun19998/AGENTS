@@ -47,6 +47,8 @@ const fixtureHashes = {
   'superagent/tests/panel-cluster.spec.tsx': ['000a0d75f14a97533a7178c4a6bf4cec4b2cf83fe8a34ddcf1acd26aa1071e38'],
   'superagent/tests/project-memory.spec.ts': ['88c422f1b12a98b674e05d90c90ae5cf1aa81fa4d9a2628f21513097f5066080'],
   'superagent/tests/provider-orchestrator.spec.ts': ['d2292cbf3591a0aee309d9b188c595f8dc93e29f7d2e954f639ff2f11595ef77'],
+  'superagent/tests/planning-probe.spec.ts': ['3631b5f17840df1cb0575b3708c982cf0ad5f89a00a1b1af1dcdf21f75b9a1cf'],
+  'superagent/tests/planning-web.spec.ts': ['3631b5f17840df1cb0575b3708c982cf0ad5f89a00a1b1af1dcdf21f75b9a1cf'],
 }
 const secrets = []
 for (const directory of [root, join(root, 'superagent')]) {
@@ -64,6 +66,10 @@ function scan(file, content) {
   if (forbidden(file)) findings.push({ file, rule: 'forbidden-path' })
   if (content.includes(0)) findings.push({ file, rule: 'unexpected-binary-file' })
   const text = content.toString('utf8')
+  const normalizedPaths = text.replaceAll('\\\\', '\\').replaceAll('\\', '/').toLowerCase()
+  if (normalizedPaths.includes(homedir().replaceAll('\\', '/').toLowerCase())) {
+    findings.push({ file, rule: 'local-user-profile-path' })
+  }
   for (const secret of new Set(secrets)) {
     if (text.includes(secret)) findings.push({ file, rule: 'matches-local-secret' })
   }

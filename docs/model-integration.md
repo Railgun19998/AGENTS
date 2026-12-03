@@ -1,6 +1,18 @@
 # 模型与运行时接入指南
 
-核对日期：2026-12-01（香港时间）。依据当前源码及开发文档 1.67；历史验收记录按各自范围引用。本地模型回归使用隔离兼容端点，真实本地模型推理单独验收。
+核对日期：2026-12-03（香港时间）。依据当前源码及开发文档 1.82；历史验收记录按各自范围引用。本地模型回归使用隔离兼容端点，真实本地模型推理单独验收。
+
+## 中间输出与输入归属合同（1.77）
+
+1.82 修正：AGY 与 Codex 的无外壳中间动作 / 最终报告联合统一置于对象根 response 内；已有附件外壳不重复包装。AGY ACP 收到本轮 end_turn 引导确认后，才可将无 messageId 的连续 JSON 逐份完整校验并选择最新结果，最多为确认引导数加一。拒绝 / 未确认引导、非法报告及不完整尾部继续报错，不能只提取最后一个看似合法对象。受限文本纠正仅返回固定白名单 Schema 拒绝原因，原始 stderr 不进入聊天。范围及验证见[AGY 引导回复验收](../superagent/docs/acceptance-agy-guided-output-2026-12-03.md)。
+
+1.79 修正：动作帧必须位于顶层独立文本块；JSON 字符串、Markdown 代码或正文引用的标签不能触发动作。解析动作 JSON 后再确认外层结束标记，允许动作正文引用标签。仅动作自身有帧资源保护，真正缺少结束标记仍失败。AGY 真实复测与其他运行时组合检查已覆盖，提示词计数及全部动态边界见[规模核算](../superagent/docs/prompt-size-audit-2026-12-03.md)。
+
+Reasoner.capabilities 声明 steer（native / next_step / next_turn / unsupported / unknown）、intermediate（native / explicit / unsupported / unknown）、attribution（native / explicit / unknown）和 streaming。声明描述适配器已接入的路径，不等于每个账号 / 模型都已真实验收；实际活动轮次的 delivery 会更新目标能力。AGY ACP / Codex / Claude 支持原活动通道投递，DSH / API 在下一步骤接收，AGY 专用 stream-json 在下一轮。API 当前 stream:false，不声称逐字输出或请求中途接收。
+
+宿主通过 invocation-local visible_output 下发 input_id 与保存回调，TaskSteering 在写入前登记每条引导输入；回执原文保持。模型显式声明 emit_user_message 的 id、reply_to_input_id、text、completes_input，可用 revision 和 streaming / completed 更新同一正文。原生可见文本里的完整 agents-message 帧可即时落库；最终结果仍单独校验。严格 JSON 动作的延续保留原会话，API 在自身工具循环内保留原消息 / 工具历史，不重新启动业务调用。不能按最近输入或文字相似度推断归属，不能展示思考、工具参数、附件摘要或格式纠正。
+
+输入回答、父 turn 收口与接收确认独立：已答复不补造原生 ACK；无答复或未知接收会明确结束等待，未知不重发。消息稳定 ID / 版本和 QQ 分段回执分别去重。详情与能力验收边界见[两期验收记录](../superagent/docs/acceptance-input-output-upgrade-2026-12-02.md)。
 
 本指南描述当前源码中的接入点。AGENTS 的“模型”是推理服务中的模型 ID，“运行时”负责协议、身份、工具与会话生命周期。同一运行时换模型通常不必新增运行时 ID；不同协议需要适配。
 
@@ -117,6 +129,8 @@ interface Reasoner {
 
 ### 3.1 图片须覆盖普通聊天、计划和任务群聊
 
+附件合同适用于 PDF、DOCX、XLSX、图片、文本、代码和 CSV：原件保存及消息关联不设固定数量上限，单文件和解析保护独立保留。默认每批按编码后24MiB（预留5%）、32张图片／页图、30万字符预算，明确运行时限制可收紧。大批资料先给索引，使用 read_attachments 按目标选取、continue_attachments 继续批次；两个动作及 attachment_notes 均无8个上限。正常文字轮次不追加旧原文或页图。原生会话通过 attachment_context.turn/request/batch 区分逻辑输入和读取批次，在安全边界轮换带原件的历史，用目标、约束、近期摘要和来源范围交接。手动继续／未知重试仅运行受限只读附件会话，不重放业务工具。API同轮请求仍可能计入当前选定资料，不声称零视觉费用。当前验证见[两期升级验收](../superagent/docs/acceptance-input-output-upgrade-2026-12-02.md)，旧版合同见[历史验收](../superagent/docs/acceptance-attachment-chat-2026-12-02.md)。
+
 不能只验证普通模式。新增模型或运行时还须核对正式计划、聊天转计划、正式任务消息和活动轮次补图，保留实际原字节、PDF 页码、所选模型与思考强度；不能仅传文件名、文字摘要或宣称“无工具所以不能识图”。当前适配如下：
 
 | 运行时 | 共用输入适配 | 计划 / 任务消息的权限与边界 |
@@ -210,10 +224,10 @@ interface LiveTurn {
 | Claude | 原进程流式输入和 UUID | 同会话 `--replay-user-messages` 回传 |
 | DSH | 原 worker IPC 到原 Agent 的 next-step inbox | inbox claimed 回传 |
 | 模型 API | 原循环下一请求前消费补充消息 | 包含补充输入的请求收到有效响应 |
-| AGY ACP（工具或受限总控） | 当前 prompt 结束后向原进程 / session 继续输入原文及原图；受限总控仍拒绝工具 | 补充原生 prompt 成功 |
+| AGY ACP（工具或受限总控） | 当前 prompt 运行中，立即向原连接 / session 发送补充 `session/prompt`；受限总控仍拒绝工具 | 匹配补充 RPC 的成功响应；原调用保留至主请求完成 |
 | AGY 专用严格文本 | 当前 result 后向原进程 / conversation 继续输入文字 | 补充 result 成功；此通道不发送图片块 |
 
-普通聊天也注册活动总控并使用上述能力，排队卡片走 `POST conversations/:id/messages/:messageId/steer` 和 `POST conversations/:id/messages/:messageId/withdraw`；不会创建正式任务。总控槽位合计最多 7 路，后台记忆额外最多 1 路且计入总量，同一对话 / 任务仍串行。子 Agent 工作项并发另受执行包和派发器限制。
+普通聊天注册活动总控，跟进默认自动尝试原生 / 步骤边界引导，显式 queue 保持排队；只支持 next_turn 时标明等待本轮结束。排队卡片继续走 `POST conversations/:id/messages/:messageId/steer` 和 `POST conversations/:id/messages/:messageId/withdraw`，不会创建正式任务。QQ 复用同一普通聊天入口。总控槽位合计最多 7 路，后台记忆额外最多 1 路且计入总量；子 Agent 工作项并发另受执行包和派发器限制。AGY ACP 当前协议依据 [官方说明](https://antigravity.google/docs/ide/extensions/acp/#work-with-the-agent)，本轮验证与历史 next_turn 验收分开记录。
 
 当前协议、真实账号及界面证据见[全运行时引导验收](../superagent/docs/acceptance-all-runtime-guidance-2026-11-30.md)。真实账号合成引导覆盖 API、DSH、Claude、AGY 工具及严格文本 5 条路径；Codex 此轮保留受控协议检查，不据此宣称所有模型或业务工具时机均通过。
 

@@ -291,6 +291,13 @@ const ticketOf = (id: string) =>
 const SourceSave = z.object({ enabled: z.boolean(), config: z.unknown() })
 
 const ROUTES: { [K in keyof Api]: Route<K> } = {
+  'GET qq-bot': { answer: () => ({ config: { enabled: false, app_id: '', sandbox: false, version: 0 }, secret_configured: false, connection: 'disabled',
+    capabilities: { authentication: 'unknown', c2c: 'unknown', markdown: 'unknown', keyboard: 'unknown', proactive: 'unknown', reference: 'unknown', image_receive: 'unknown', image_send: 'unknown', file_receive: 'unknown', file_send: 'unknown' }, deliveries: [], records: [] }) },
+  'PUT qq-bot': { body: true, answer: () => refuse(500, 'Use the QQ integration fixture') },
+  'POST qq-bot/binding-code': { body: true, answer: () => refuse(500, 'Use the QQ integration fixture') },
+  'DELETE qq-bot/binding-code': { body: true, answer: () => ({ revoked: true }) },
+  'DELETE qq-bot/binding': { body: true, answer: () => ({ unbound: true }) },
+  'POST qq-bot/deliveries/:id/resend': { body: true, answer: () => refuse(409, 'No QQ delivery') },
   'GET file-changes': { query: ['scope_id', 'details', 'reply_id'], answer: () => ({ scope_id: '', files: [], partial: false }) },
   'GET file-links/preview': { query: ['scope_id', 'path', 'reply_id'], answer: () => refuse(404, 'Linked file missing') },
   'GET artifacts': { query: ['scope_id'], answer: () => [] },
@@ -300,6 +307,8 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET artifacts/:id/preview': { query: ['scope_id'], answer: () => refuse(404, 'Artifact missing') },
   'GET artifacts/:id/download': { query: ['scope_id'], answer: () => refuse(404, 'Artifact missing') },
   'GET conversations': { answer: () => ({ items: [] }) },
+  'GET attachment-runs/:id': { answer: () => [] },
+  'POST attachment-runs/:id/:input/control': { body: true, answer: () => refuse(404, 'Attachment run missing') },
   'POST conversations': { body: true, answer: () => refuse(400, 'Use the cluster integration fixture') },
   'GET conversations/:id': { query: ['before_seq'], answer: () => refuse(404, 'Conversation missing') },
   'POST conversations/:id/messages': { body: true, answer: () => refuse(404, 'Conversation missing') },
@@ -362,6 +371,10 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'PUT runtime-profiles/:id': { body: true, answer: () => refuse(400, 'Use the cluster integration fixture') },
   'POST runtime-profiles/:id/check': { body: true, answer: () => refuse(400, 'Use the cluster integration fixture') },
   'GET agent-profiles': { answer: () => [] },
+  'GET agent-avatars': { answer: () => ({}) },
+  'GET agent-profiles/:id/avatar/preview': { answer: () => refuse(404, 'Avatar missing') },
+  'PUT agent-profiles/:id/avatar': { body: true, answer: () => refuse(400, 'Use the avatar integration fixture') },
+  'DELETE agent-profiles/:id/avatar': { body: true, answer: () => refuse(400, 'Use the avatar integration fixture') },
   'GET agent-profiles/:id/models': { query: ['refresh'], answer: () => refuse(404, 'Use the cluster integration fixture') },
   'PUT agent-profiles/:id/model': { body: true, answer: () => refuse(400, 'Use the cluster integration fixture') },
   'POST agent-profiles': { body: true, answer: () => refuse(400, 'Use the cluster integration fixture') },

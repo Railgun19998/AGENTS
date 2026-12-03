@@ -188,8 +188,10 @@ it('retries an eligible failed conversation through the owner API once and rejec
 })
 it('lets a new ordinary-chat master search and read prior chat originals using the host history loop', async () => {
   let sourceId = ''
+  const history: any[] = [] // Simulate history already retained by the resumed native session.
   const calls = vi.fn<Reasoner['run']>(async (_role, text) => {
-    const input = JSON.parse(text), history = input.history_results ?? []
+    const input = JSON.parse(text)
+    history.push(...input.history_results ?? [])
     const output = !history.length ? { action: 'search_history', query: 'null', offset: 0 }
       : history.length === 1 ? { action: 'read_history', task_id: sourceId, source_ids: [history[0].result.items[0].reports.find((entry: any) => entry.kind === 'agent.reply').seq] }
         : { title: '复用旧聊天', reply: history[1].result.entries[0].content }

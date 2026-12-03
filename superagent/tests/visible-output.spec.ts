@@ -1,0 +1,151 @@
+import { afterEach, expect, it, vi } from 'vitest'
+import { outputParser, VisibleOutputParser, visibleReasoner, type VisibleMessageAction } from '../src/executor/adapters/visible-output.ts'
+import { createVisibleRun, assistantMessages, getOutputInput, recoverAssistantMessages, recordAssistantFinal } from '../src/cluster/assistant-messages.ts'
+import { clusterHost } from './fixtures/cluster.ts'
+import { saveConversationMessage } from '../src/cluster/conversation-store.ts'
+import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
+import { steeringLabel } from '../src/client/steering-status.ts'
+let host: ReturnType<typeof clusterHost>
+afterEach(() => { host?.close(); host = undefined! })
+const action = (id = 'hello', input = 'root'): VisibleMessageAction => ({ action: 'emit_user_message', id, reply_to_input_id: input, text: '你好。', completes_input: true })
+const frame = (value: VisibleMessageAction) => '<agents-message>' + JSON.stringify(value) + '</agents-message>'
+it('preserves protocol tags and complete frame examples inside final JSON strings at every chunk boundary', () => {
+  const report = JSON.stringify({ response: { title: '解析复现', reply: '`<agents-message>` 中间消息帧与最终 JSON 分离正常。\n示例：' + frame(action()) + '\n结束标记：</agents-message>' } })
+  for (let split = 0; split <= report.length; split++) {
+    const emit = vi.fn(), parser = new VisibleOutputParser(emit)
+    parser.push(report.slice(0, split)); parser.push(report.slice(split))
+    expect(parser.finish()).toBe(report); expect(emit).not.toHaveBeenCalled()
+  }
+})
+it.each(['`<agents-message>` 是标签说明。', '<agents-message>\n这是报告引用的标签。', '```json\n' + frame(action()) + '\n```', '~~~text\n' + frame(action()) + '\n~~~', '`' + frame(action()) + '`'])('keeps quoted or non-action markup as ordinary report text: %s', report => {
+  for (let split = 0; split <= report.length; split++) {
+    const emit = vi.fn(), parser = new VisibleOutputParser(emit)
+    parser.push(report.slice(0, split)); parser.push(report.slice(split))
+    expect(parser.finish()).toBe(report); expect(emit).not.toHaveBeenCalled()
+  }
+})
+it('allows literal delimiter strings inside a real action body and emits only the top-level frame', () => {
+  const value = { ...action(), text: '正文引用 </agents-message> 和 <agents-message>，保留引号 " 与反斜线 \\。' }
+  const report = '```text\n' + frame(action('example')) + '\n```\n' + frame(value) + '\n' + JSON.stringify({ response: { reply: '最终报告引用 <agents-message>。' } })
+  for (let split = 0; split <= report.length; split++) {
+    const emit = vi.fn(), parser = new VisibleOutputParser(emit)
+    parser.push(report.slice(0, split)); parser.push(report.slice(split))
+    expect(emit).toHaveBeenCalledExactlyOnceWith(value, undefined)
+    expect(parser.finish()).toBe(report.replace(frame(value), ''))
+  }
+})
+it('budgets only an action frame and preserves a large following report, including one-character transport chunks', () => {
+  const report = JSON.stringify({ response: { reply: '资料'.repeat(70000) + '<agents-message>' } })
+  const emit = vi.fn(), parser = new VisibleOutputParser(emit)
+  parser.push(frame(action()) + '\n' + report)
+  expect(parser.finish()).toBe('\n' + report); expect(emit).toHaveBeenCalledTimes(1)
+  const small = JSON.stringify({ response: { reply: '引用：<agents-message> 和结束标记。' } }), incremental = new VisibleOutputParser(emit)
+  for (const char of frame(action('second')) + '\n' + small) incremental.push(char)
+  expect(incremental.finish()).toBe('\n' + small); expect(emit).toHaveBeenCalledTimes(2)
+})
+it('uses explicit frames across every chunk boundary and keeps final JSON out of visible messages', () => {
+  const text = frame(action()) + '\n{"response":{"title":"Done","reply":"完整结果"}}'
+  for (let split = 0; split <= text.length; split++) {
+    const emit = vi.fn(), parser = new VisibleOutputParser(emit)
+    parser.push(text.slice(0, split)); parser.push(text.slice(split))
+    expect(emit).toHaveBeenCalledExactlyOnceWith(action(), undefined)
+    expect(JSON.parse(parser.finish())).toEqual({ response: { title: 'Done', reply: '完整结果' } })
+  }
+  const emit = vi.fn(), parser = new VisibleOutputParser(emit)
+  parser.push('{"response":{"reply":"ordinary JSON"}}\nordinary text\n')
+  expect(emit).not.toHaveBeenCalled()
+  expect(parser.finish()).toContain('ordinary text')
+  const incomplete = new VisibleOutputParser(emit); incomplete.push(frame(action()).slice(0, -2))
+  expect(() => incomplete.finish()).toThrow('未完整'); expect(emit).not.toHaveBeenCalled()
+})
+it('persists stable revisions, explicit input completion, deduplication and interrupted text without completing the parent', () => {
+  host = clusterHost(); host.orchestrator.close()
+  const page = host.orchestrator.conversations.create({}, { actor: 'local-owner', idempotency_key: 'chat' }), scope = page.conversation.id
+  const message = { id: 'root', seq: 1, conversation_id: scope, text: '原任务', attachment_ids: [], created_at: new Date().toISOString(), state: 'running' as const }
+  saveConversationMessage(host.store, message)
+  const run = createVisibleRun(host.store, scope, 'root', 'orchestrator', new AbortController().signal, () => {})
+  run.context.emit({ ...action(), completes_input: false, state: 'streaming' })
+  run.context.emit({ ...action(), completes_input: false, state: 'streaming' })
+  expect(assistantMessages(host.store, scope)).toHaveLength(1)
+  const first = host.orchestrator.conversations.page(scope, 'local-owner').messages[0]!
+  expect(first.state).toBe('running'); expect(first.assistant_messages?.[0]?.text).toBe('你好。')
+  run.context.emit({ ...action(), text: '你好。继续工作。', completes_input: false, revision: 1, state: 'streaming' })
+  const update = host.orchestrator.conversations.page(scope, 'local-owner', undefined, first.revision)
+  expect(update.messages[0]!.assistant_messages?.[0]?.text).toBe('你好。继续工作。')
+  run.register('steer'); run.context.emit(action('independent', 'steer'))
+  expect(getOutputInput(host.store, scope, 'steer')!.state).toBe('answered')
+  expect(getOutputInput(host.store, scope, 'root')!.state).toBe('waiting')
+  expect(() => run.context.emit(action('foreign', 'another-chat-input'))).toThrow('未关联')
+  expect(() => run.context.emit({ ...action('independent', 'steer'), text: '冲突正文' })).toThrow('冲突')
+  run.register('unanswered'); run.finish('ended', true)
+  expect(getOutputInput(host.store, scope, 'unanswered')!.state).toBe('ended_without_answer')
+  recordAssistantFinal(host.store, scope, 'root', '最终结果')
+  expect(assistantMessages(host.store, scope, 'root').map(message => message.state)).toEqual(['interrupted', 'completed'])
+  expect(getOutputInput(host.store, scope, 'root')!.state).toBe('answered')
+  expect(() => run.context.emit(action('late'))).toThrow('已结束')
+})
+it('marks open streams unknown after recovery and never fabricates a native acknowledgement', () => {
+  host = clusterHost(); host.orchestrator.close()
+  const scope = host.orchestrator.conversations.create({}, { actor: 'local-owner', idempotency_key: 'recover' }).conversation.id
+  const run = createVisibleRun(host.store, scope, 'root', 'orchestrator', new AbortController().signal, () => {})
+  run.context.emit({ ...action(), state: 'streaming', completes_input: false })
+  recoverAssistantMessages(host.store)
+  expect(getOutputInput(host.store, scope, 'root')).toMatchObject({ state: 'unknown' })
+  expect(getOutputInput(host.store, scope, 'root')!.receipt).toBeUndefined()
+  expect(assistantMessages(host.store, scope)[0]!.state).toBe('interrupted')
+})
+it('distinguishes queued, connection-written, accepted and unknown steering states', () => {
+  expect(steeringLabel({ state: 'queued', code: 'next_step_queued' })).toBe('排队中')
+  expect(steeringLabel({ state: 'queued', code: 'native_prompt_sent' })).toBe('引导已发送，等待运行时确认')
+  expect(steeringLabel({ state: 'delivered' })).toBe('运行时已接收')
+  expect(steeringLabel({ state: 'unknown' })).toBe('接收结果未知')
+})
+it('shows a generated greeting before final completion and keeps repeated guidance inputs distinct', async () => {
+  let release!: () => void
+  const run = vi.fn<Reasoner['run']>(async (_role, _input, _schema, _signal, config, _native, observe) => {
+    observe?.({ thread_id: 'native', turn_id: 'turn', delivery: 'native', steer: async text => {
+      const id = /\[AGENTS input_id=([^;]+);/.exec(text)![1]!
+      const parser = outputParser(config), value = frame(action(id, id))
+      parser!.push(value.slice(0, 10)); parser!.push(value.slice(10)); parser!.finish()
+      // A complete native snapshot replay must not create another bubble.
+      const replay = outputParser(config); replay!.push(value); replay!.finish()
+      return { state: 'delivered', code: 'runtime_accepted', message: 'accepted' }
+    } })
+    await new Promise<void>(resolve => { release = resolve })
+    return { thread_id: 'native', turn_id: 'turn', output: { title: 'Done', reply: '完整补测方案' } }
+  })
+  host = clusterHost({ supportsSteering: true, run })
+  const identity = () => ({ actor: 'local-owner', idempotency_key: crypto.randomUUID() })
+  const page = host.orchestrator.conversations.start({ text: '原任务' }, identity()), scope = page.conversation.id
+  await vi.waitFor(() => expect(release).toBeTypeOf('function'))
+  for (let i = 0; i < 2; i++) host.orchestrator.conversations.send(scope, { text: 'now 说一句你好', delivery: 'steer' }, identity())
+  await vi.waitFor(() => expect(assistantMessages(host.store, scope)).toHaveLength(2))
+  expect(host.orchestrator.conversations.page(scope, 'local-owner').messages[0]!.state).toBe('running')
+  expect(new Set(assistantMessages(host.store, scope).map(message => message.input_id)).size).toBe(2)
+  release()
+  await vi.waitFor(() => expect(host.orchestrator.conversations.page(scope, 'local-owner').messages[0]!.state).toBe('replied'))
+  expect(run).toHaveBeenCalledTimes(1)
+  expect(assistantMessages(host.store, scope).map(message => message.text)).toEqual(['你好。', '你好。', '完整补测方案'])
+})
+
+it('queues guidance arriving at the native end boundary exactly once as the following input', async () => {
+  let release!: () => void, finish!: () => void, between = false
+  const run = vi.fn<Reasoner['run']>(async (_r, input, _s, _a, _c, _n, observe) => {
+    if (JSON.parse(input).goal === 'original') {
+      observe?.({ thread_id: 'native', turn_id: 'turn', steer: async () => ({ state: 'rejected', code: 'turn_ended', message: 'ended' }) })
+      await new Promise<void>(resolve => { release = resolve }); observe?.(undefined); between = true
+      await new Promise<void>(resolve => { finish = resolve })
+      return { thread_id: 'native', turn_id: 'turn', output: { title: 'Original', reply: '原任务结果' } }
+    }
+    return { thread_id: 'next', turn_id: 'turn', output: { title: 'Greeting', reply: '你好。' } }
+  })
+  host = clusterHost({ supportsSteering: true, run })
+  const identity = () => ({ actor: 'local-owner', idempotency_key: crypto.randomUUID() })
+  const first = host.orchestrator.conversations.start({ text: 'original' }, identity()), id = first.conversation.id
+  await vi.waitFor(() => expect(release).toBeTypeOf('function')); release()
+  await vi.waitFor(() => expect(between).toBe(true))
+  host.orchestrator.conversations.send(id, { text: 'now 说一句你好', delivery: 'steer' }, identity()); finish()
+  await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages.filter(message => message.state === 'replied')).toHaveLength(2))
+  expect(run).toHaveBeenCalledTimes(2)
+  expect(assistantMessages(host.store, id).filter(message => message.text === '你好。')).toHaveLength(1)
+})

@@ -9,6 +9,8 @@ import type { T } from '../src/client/text.ts'
 import { clusterHost } from './fixtures/cluster.ts'
 import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import { DEFAULT_CHAT_REPLIES } from '../src/cluster/configuration-model.ts'
+import { WorkspacePage } from '../src/client/workspace.tsx'
+import { useMutation } from '../src/client/cluster-actions.tsx'
 
 const STYLES = readFileSync('src/client/fluent.css', 'utf8')
 
@@ -47,6 +49,208 @@ async function type(text: string) {
   })
 }
 
+it('shows one steered user input when its optimistic bubble and linked memory index arrive together', async () => {
+  const id = await chat(), messageId = crypto.randomUUID(), content = 'steer-dedup-regression'
+  host.orchestrator.memory.record(id, { scope: '', key: 'chat-user:' + messageId, kind: 'user.message', actor: 'local-owner', trust: 'user', content })
+  const intro = [{ key: 'outgoing:local-key', sourceKey: 'chat:' + messageId, order: 200, at: new Date().toISOString(), author: '你', text: content,
+    user: true, kind: '用户消息', source: '对话原文', status: '运行时已接收' }]
+  await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}><TaskConversation id={id} intro={intro} /></PanelProvider>)); await flush()
+  expect([...container.querySelectorAll('.fc-message-body')].filter(body => body.textContent === content)).toHaveLength(1)
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click()); await flush()
+  expect([...container.querySelectorAll('.fc-message-body')].filter(body => body.textContent === content)).toHaveLength(1)
+  expect(host.store.memory.entries.list(id).some(entry => entry.content === content)).toBe(true)
+})
+
+it('loads linked original history by scrolling inside the transcript with one history control and no model call', async () => {
+  const id = await chat(), legacy = host.orchestrator.conversations.get(id, 'local-owner')
+  host.store.set('master-chat:' + id, { ...legacy, history_task_id: id, next_seq: 55 })
+  for (let seq = 1; seq <= 55; seq++) host.store.set('master-chat-message:' + id + ':' + seq, {
+    id: String(seq), conversation_id: id, seq, text: '原始历史-' + seq, attachment_ids: [], created_at: new Date(seq * 1000).toISOString(), state: 'unknown', error: '合成未知状态',
+  })
+  await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}><WorkspacePage conversationId={id} onSelect={() => {}} /></PanelProvider>)); await flush()
+  const controls = [...container.querySelectorAll('button')].filter(button => button.textContent === '加载更早消息')
+  expect(controls).toHaveLength(1); expect(controls[0]!.closest('.fc-conversation-scroll')).not.toBeNull()
+  expect(container.textContent).not.toContain('原始历史-1合成')
+  const viewport = container.querySelector<HTMLDivElement>('.fc-conversation-scroll')!
+  Object.defineProperty(viewport, 'scrollHeight', { configurable: true, get: () => viewport.querySelectorAll('.fc-chat-log li').length * 30 })
+  Object.defineProperty(viewport, 'clientHeight', { configurable: true, value: 300 })
+  viewport.scrollTop = 10
+  const posts = sends.length
+  await act(async () => viewport.dispatchEvent(new Event('scroll', { bubbles: true }))); await flush()
+  await vi.waitFor(() => expect([...container.querySelectorAll('.fc-message-body')].some(body => body.textContent === '原始历史-1')).toBe(true))
+  expect(sends).toHaveLength(posts)
+  expect([...container.querySelectorAll('.fc-message-body')].filter(body => body.textContent === '原始历史-55')).toHaveLength(1)
+})
+
+it('updates one visible reply in place before final completion and preserves its row through refresh', async () => {
+  host.close()
+  let emit!: NonNullable<Parameters<Reasoner['run']>[4]>['visible_output'], finish!: () => void, inputId = ''
+  host = clusterHost({ run: async (_r, _i, _s, _a, config) => {
+    emit = config!.visible_output; inputId = config!.input_id!
+    await new Promise<void>(resolve => { finish = resolve })
+    return { thread_id: 'native', turn_id: 'turn', output: { title: 'Done', reply: '完整补测方案' } }
+  } })
+  const page = host.orchestrator.conversations.start({ text: '原任务继续运行' }, { actor: 'local-owner', idempotency_key: 'visible-ui' }), id = page.conversation.id
+  await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+  await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}><WorkspacePage conversationId={id} onSelect={() => {}} /></PanelProvider>)); await flush()
+  const action = { action: 'emit_user_message' as const, id: 'hello', reply_to_input_id: inputId, text: '你', completes_input: false, state: 'streaming' as const }
+  await act(async () => { emit!.emit(action); container.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click() }); await flush()
+  const row = [...container.querySelectorAll('.fc-message-body')].find(body => body.textContent === '你')!.closest('li')
+  await act(async () => { emit!.emit({ ...action, text: '你好。', state: 'completed', revision: 1 }); container.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click() }); await flush()
+  expect([...container.querySelectorAll('.fc-message-body')].find(body => body.textContent === '你好。')!.closest('li')).toBe(row)
+  expect(host.orchestrator.conversations.page(id, 'local-owner').messages[0]!.state).toBe('running')
+  await act(async () => finish()); await flush()
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click()); await flush()
+  expect([...container.querySelectorAll('.fc-message-body')].filter(body => body.textContent === '你好。')).toHaveLength(1)
+  expect(container.textContent).toContain('完整补测方案')
+})
+
+it.each(['new-chat', 'chat', 'task-message', 'task-continuation'] as const)('shows %s text and clears the draft before the server acknowledges it', async mode => {
+  const text = '点击后立即显示这条消息'
+  let id: string | undefined
+  if (mode === 'chat') {
+    const created = await host.request('POST', 'conversations', { text: '之前的普通聊天', project_id: 'fixture-project' }, { 'idempotency-key': 'send-feedback-chat' })
+    id = created.body.conversation.id
+    await vi.waitFor(() => expect(host.orchestrator.conversations.page(id!, 'local-owner').messages[0]?.state).toBe('replied'))
+  } else if (mode.startsWith('task')) {
+    id = await chat()
+    if (mode === 'task-message') {
+      const task = host.store.cluster.groups.get(id)!
+      task.mode = 'plan'; task.stage = 'cancelled'; host.store.cluster.groups.save(task)
+    }
+  }
+  await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}>
+    {mode.startsWith('task') ? <TaskConversation id={id!} compose approvals={false} />
+      : <WorkspacePage conversationId={id} {...(id ? { onSelect: () => {} } : {})} />}
+  </PanelProvider>)); await flush()
+  const field = container.querySelector<HTMLTextAreaElement>('textarea')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, text)
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const original = fetch
+  let release!: () => void, posts = 0
+  const gate = new Promise<void>(resolve => { release = resolve })
+  vi.stubGlobal('fetch', async (path: string, init: RequestInit = {}) => {
+    if (init.method === 'POST') { posts++; await gate }
+    return original(path, init)
+  })
+  await act(async () => { field.form!.requestSubmit(); field.form!.requestSubmit() })
+  expect(posts).toBe(1)
+  expect(field.value).toBe('')
+  const row = container.querySelector('.fc-conversation-scroll .fc-chat-log [data-send-state="sending"]')!
+  expect(row.querySelector('.fc-message-body')?.textContent).toBe(text)
+  expect(row.querySelector('.fc-message-status')?.textContent).toBe('发送中')
+  expect(row.querySelectorAll('.fc-status-dots i')).toHaveLength(3)
+  expect(container.querySelector('.fc-command-input .fc-message-body')).toBeNull()
+  expect(field.disabled).toBe(true)
+  await act(async () => release()); await flush()
+  await vi.waitFor(() => expect(container.querySelector('[data-send-state="sending"]')).toBeNull())
+  expect(posts).toBe(1)
+  await vi.waitFor(() => expect([...container.querySelectorAll('.fc-chat-log .is-user .fc-message-body')].filter(body => body.textContent === text)).toHaveLength(1))
+  if (mode !== 'new-chat') expect([...container.querySelectorAll('.fc-chat-log .is-user .fc-message-body')].find(body => body.textContent === text)?.closest('li')).toBe(row)
+})
+
+it('updates to accepted while the ordinary-chat refresh is still waiting', async () => {
+  const created = await host.request('POST', 'conversations', { text: '之前的普通聊天' }, { 'idempotency-key': 'slow-chat-refresh' })
+  const id = created.body.conversation.id
+  await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages[0]?.state).toBe('replied'))
+  await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}><WorkspacePage conversationId={id} onSelect={() => {}} /></PanelProvider>)); await flush()
+  const field = container.querySelector<HTMLTextAreaElement>('textarea')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, '刷新慢也立即反馈')
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const original = fetch
+  let release!: () => void, posted = false
+  const gate = new Promise<void>(resolve => { release = resolve })
+  vi.stubGlobal('fetch', async (path: string, init: RequestInit = {}) => {
+    if (posted && init.method !== 'POST' && path.includes('/conversations/' + id)) await gate
+    const result = await original(path, init)
+    if (init.method === 'POST') posted = true
+    return result
+  })
+  await act(async () => field.form!.requestSubmit()); await flush()
+  const row = container.querySelector('.fc-conversation-scroll [data-send-state="accepted"]')!
+  expect(row).toBeTruthy()
+  expect(row.querySelector('.fc-message-status')?.textContent).not.toBe('发送中')
+  expect(field.value).toBe('')
+  expect(field.disabled).toBe(false)
+  await act(async () => release()); await flush()
+  expect([...container.querySelectorAll('.fc-chat-log .is-user .fc-message-body')].find(body => body.textContent === '刷新慢也立即反馈')?.closest('li')).toBe(row)
+})
+
+it('keeps a failed ordinary-chat message and retries the original request without creating a second message', async () => {
+  await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}><WorkspacePage /></PanelProvider>)); await flush()
+  const field = container.querySelector<HTMLTextAreaElement>('textarea')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, '普通聊天只提交一次')
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  loseReceipt = true
+  await act(async () => field.form!.requestSubmit()); await flush()
+  expect(field.value).toBe('普通聊天只提交一次')
+  expect(container.querySelector('[data-send-state="failed"] .fc-message-body')?.textContent).toBe('普通聊天只提交一次')
+  expect(container.querySelector('[data-send-state="failed"] .fc-message-status')?.textContent).toBe('发送未确认')
+  await act(async () => container.querySelector<HTMLButtonElement>('[data-send-state="failed"] button')!.click()); await flush()
+  expect(sends).toHaveLength(2); expect(sends[0]).toEqual(sends[1])
+  expect(host.orchestrator.conversations.list('local-owner')).toHaveLength(1)
+  expect(host.orchestrator.conversations.page(host.orchestrator.conversations.list('local-owner')[0]!.id, 'local-owner').messages).toHaveLength(1)
+  expect(container.querySelector('[data-send-state="failed"]')).toBeNull()
+})
+
+it('retries an unconfirmed message from its row while preserving a newer draft', async () => {
+  const created = await host.request('POST', 'conversations', { text: '原聊天' }, { 'idempotency-key': 'retry-original-row' })
+  const id = created.body.conversation.id
+  await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages[0]?.state).toBe('replied'))
+  await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}><WorkspacePage conversationId={id} onSelect={() => {}} /></PanelProvider>)); await flush()
+  const field = container.querySelector<HTMLTextAreaElement>('textarea')!
+  const write = async (text: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, text)
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await write('需要查询原回执的消息'); loseReceipt = true
+  await act(async () => field.form!.requestSubmit()); await flush()
+  await write('刚写好的另一条草稿')
+  await act(async () => container.querySelector<HTMLButtonElement>('[data-send-state="failed"] button')!.click()); await flush()
+  expect(field.value).toBe('刚写好的另一条草稿')
+  expect(sends).toHaveLength(2); expect(sends[0]).toEqual(sends[1])
+  expect(host.orchestrator.conversations.page(id, 'local-owner').messages).toHaveLength(2)
+  expect([...container.querySelectorAll('.fc-chat-log .is-user .fc-message-body')].filter(body => body.textContent === '需要查询原回执的消息')).toHaveLength(1)
+})
+
+it('keeps two deliberately identical sends as two distinct transcript rows', async () => {
+  const created = await host.request('POST', 'conversations', { text: '原聊天' }, { 'idempotency-key': 'two-same-texts' })
+  const id = created.body.conversation.id
+  await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages[0]?.state).toBe('replied'))
+  await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}><WorkspacePage conversationId={id} onSelect={() => {}} /></PanelProvider>)); await flush()
+  for (let i = 0; i < 2; i++) {
+    const field = container.querySelector<HTMLTextAreaElement>('textarea')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, '同样的文字')
+      field.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => field.form!.requestSubmit()); await flush()
+  }
+  expect(sends).toHaveLength(2); expect(sends[0]!.key).not.toBe(sends[1]!.key)
+  expect(host.orchestrator.conversations.page(id, 'local-owner').messages).toHaveLength(3)
+  expect([...container.querySelectorAll('.fc-chat-log .is-user .fc-message-body')].filter(body => body.textContent === '同样的文字')).toHaveLength(2)
+})
+
+it('retains acknowledgement when the following refresh fails', async () => {
+  let confirmed = false, result: unknown
+  function Command() {
+    const action = useMutation(async () => { throw new Error('读取记录失败') })
+    return <><button onClick={() => { void action.mutate('POST conversations', { body: { text: '已确认的消息' } }, () => { confirmed = true }).then(value => { result = value }) }}>提交</button><p>{action.error}</p></>
+  }
+  await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}><Command /></PanelProvider>))
+  await act(async () => container.querySelector('button')!.click()); await flush()
+  expect(confirmed).toBe(true); expect(result).toHaveProperty('conversation.id')
+  expect(container.textContent).toContain('读取记录失败')
+  expect(sends).toHaveLength(1)
+  expect(host.orchestrator.conversations.list('local-owner')).toHaveLength(1)
+})
+
 it.each(['master', 'worker', 'forwarded'])('animates only the in-progress %s receipt and stops after delivery or reply', async kind => {
   const id = await chat(), at = new Date().toISOString()
   const add = (active: boolean) => host.store.cluster.events.add({ task_group_id: id, at, version: 1,
@@ -61,7 +265,7 @@ it.each(['master', 'worker', 'forwarded'])('animates only the in-progress %s rec
   add(false)
   await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click()); await flush()
   expect(document.querySelector('.fc-status-dots')).toBeNull()
-  expect(document.querySelector('.fc-chat-log')?.textContent).toContain(kind === 'master' ? '总控已回复' : '已送达运行时')
+  expect(document.querySelector('.fc-chat-log')?.textContent).toContain(kind === 'master' ? '总控已回复' : '运行时已接收')
 })
 
 it.each([
@@ -402,16 +606,16 @@ it('shows queued cards above the input and promotes one directly to the busy mas
   const card = document.querySelector<HTMLElement>('.fc-queued-message')!
   expect(card.textContent).toContain('就像这样'); expect(card.textContent).toContain('排队中')
   expect(card.compareDocumentPosition(input()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-  expect(document.querySelector('.fc-chat-log')!.textContent).not.toContain('就像这样')
+  expect(document.querySelector('.fc-chat-log')!.textContent).toContain('就像这样')
   await type('尚未发送的草稿')
   const guide = [...card.querySelectorAll('button')].find(button => button.textContent === '引导')!
   expect(guide.disabled).toBe(false)
   await act(async () => { guide.click(); guide.click() }); await flush()
-  expect(steer).toHaveBeenCalledOnce(); expect(steer).toHaveBeenCalledWith('就像这样')
+  expect(steer).toHaveBeenCalledOnce(); expect(steer).toHaveBeenCalledWith(expect.stringContaining('就像这样'))
   expect(sends.filter(row => row.path.endsWith('/steer'))).toHaveLength(1)
   expect(document.querySelector('.fc-queued-message')).toBeNull()
   expect(input().value).toBe('尚未发送的草稿')
-  expect(document.querySelector('.fc-chat-log')!.textContent).toContain('已送达运行时')
+  expect(document.querySelector('.fc-chat-log')!.textContent).toContain('运行时已接收')
   expect([...document.querySelectorAll('.fc-chat-log .fc-message-body')].filter(row => row.textContent === '就像这样')).toHaveLength(1)
   await act(async () => finish()); await vi.waitFor(() => expect(host.store.cluster.groups.get(id)?.stage).toBe('replied'))
 })
@@ -493,7 +697,7 @@ it.each([false, true])('shows directed master/worker exchanges in sequence in th
     expect.stringContaining('→ 第二位核查员'), expect.stringContaining('→ 总控'), expect.stringContaining('→ 总控'),
   ])
   expect(messages.map(item => item.querySelector('.fc-message-body')?.textContent)).toEqual([
-    '请开始处理分配的任务。', '有问题需要总控确认。', DEFAULT_CHAT_REPLIES.success,
+    '请开始处理分配的任务。 @第二位核查员', '有问题需要总控确认。', DEFAULT_CHAT_REPLIES.success,
   ])
   expect(text).not.toContain('Strength=0')
   for (const [index, raw] of ['请核查 Strength=0 和 null，验收时保留单位 MPa。', '请总控确认实验条件。', '核查完成，Strength=0 是实测值，null 是未测试。'].entries()) {
@@ -544,7 +748,7 @@ it('uses the master dispatch setting for task masks while retaining the original
     data: { agent_id: 'analyst', agent_name: '分析', text: raw, ticket_id: 'custom-dispatch-work' } })
   await render()
   const bubble = document.querySelector<HTMLButtonElement>('.fc-message-mask')!
-  expect(bubble.textContent).toBe('这件事交给你了。')
+  expect(bubble.textContent).toBe('这件事交给你了。 @分析')
   expect(document.querySelector('.fc-chat-log')!.textContent).not.toContain(raw)
   await act(async () => bubble.click())
   expect(document.querySelector('.fc-message-original')!.textContent).toBe(raw)
@@ -596,7 +800,7 @@ it('collapses internal command protocols and shows a receipt beside its user mes
   host.store.cluster.events.add({ task_group_id: id, at, version: task.version, type: 'conversation.queued', data: receipt })
   await render()
   const command = [...document.querySelectorAll('.fc-chat-log li')].find(item => item.textContent?.includes('internal-work'))!
-  expect(command.querySelector('.fc-message-body')!.textContent).toBe('请开始处理分配的任务。')
+  expect(command.querySelector('.fc-message-body')!.textContent).toBe('请开始处理分配的任务。 @实现')
   expect(command.textContent).not.toContain('state 和 summary')
   await act(async () => command.querySelector<HTMLButtonElement>('.fc-message-mask')!.click())
   expect(document.querySelector('.fc-message-original')!.textContent).toBe(raw)

@@ -9,6 +9,8 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (method === 'model/list') send({ id, result: { data: [{ model: 'test', isDefault: true, inputModalities: scenario === 'text-model' ? ['text'] : ['text', 'image'] }] } })
   if (method === 'config/read') send({ id, result: { config: { mcp_servers: { inherited: {} }, plugins: { inherited: { enabled: true } } } } })
   if (method === 'thread/start' || method === 'thread/resume') {
+    if (scenario === 'planning-host-action' && (!params.baseInstructions.includes('宿主结构化动作') || !params.baseInstructions.includes('规划联网搜索')
+      || params.model !== 'selected-vision-model')) { send({ id, error: { code: -32030 } }); return }
     if (scenario === 'vision-pages' && params.model !== 'selected-vision-model') { send({ id, error: { code: -32002 } }); return }
     if (scenario === 'persistent-start' && (method !== 'thread/start' || params.ephemeral !== false)
       || scenario === 'persistent-resume' && (method !== 'thread/resume' || params.threadId !== 'thread-test')) { send({ id, error: { code: -32020 } }); return }
@@ -20,6 +22,35 @@ createInterface({ input: process.stdin }).on('line', line => {
     send({ id, result: { thread: { id: 'thread-test' }, approvalPolicy: scenario === 'unsafe-policy' ? 'on-request' : 'never', sandbox: { type: 'readOnly', networkAccess: false } } })
   }
   if (method === 'turn/start') {
+    if (scenario === 'planning-host-action') {
+      const variants = params.outputSchema?.properties?.response?.anyOf
+      if (!['project_read', 'planning_web_search'].every(action => variants?.some(branch => branch.properties?.action?.const === action))
+        || params.effort !== 'high') { send({ id, error: { code: -32031 } }); return }
+      const action = params.input[0].text.includes('"phase":"web"') ? { action: 'planning_web_search', query: 'public docs' }
+        : { action: 'project_read', path: 'README.md', start_line: 1, lines: 10 }
+      send({ id, result: { turn: { id: 'turn-test' } } })
+      send({ method: 'turn/completed', params: { threadId: 'thread-test', turn: { id: 'turn-test', status: 'completed', items: [
+        { id: 'answer', type: 'agentMessage', phase: 'final_answer', text: JSON.stringify({ response: action }) }] } } }); return
+    }
+    if (scenario.startsWith('visible-union-')) {
+      const schema = params.outputSchema, variants = schema?.properties?.response?.anyOf
+      if (schema?.type !== 'object' || schema.anyOf || !variants?.some(branch => branch.properties?.action?.const === 'emit_user_message')
+        || !schema.required.includes('response') || schema.additionalProperties !== false) {
+        send({ id, error: { code: -32602 } }); return
+      }
+      const done = params.input[0].text.includes('visible_message_results')
+      const report = variants.find(branch => branch.properties?.state)
+      if (!report?.required.includes('blocks') || !report.properties.blocks.anyOf?.some(branch => branch.type === 'null')) {
+        send({ id, error: { code: -32602 } }); return
+      }
+      const response = scenario === 'visible-union-action' && !done
+        ? { action: 'emit_user_message', id: 'hello', reply_to_input_id: 'root', text: '你好。', completes_input: false, revision: null, state: null }
+        : { state: 'ready', summary: 'final result', value: 0, blocks: null }
+      const output = { response, ...scenario === 'visible-union-wrapped' ? { attachment_notes: ['source kept'] } : {} }
+      send({ id, result: { turn: { id: 'turn-test' } } })
+      send({ method: 'turn/completed', params: { threadId: 'thread-test', turn: { id: 'turn-test', status: 'completed', items: [
+        { id: 'answer', type: 'agentMessage', phase: 'final_answer', text: JSON.stringify(output) }] } } }); return
+    }
     if (scenario === 'vision-pages' && (params.input.length !== 4 || !params.input[0].text.includes('scan.pdf')
       || JSON.stringify(params.input.slice(1).map(block => block.url)) !== JSON.stringify(['aW1hZ2U=', 'cGFnZS0x', 'cGFnZS0y'].map(data => 'data:image/png;base64,' + data))))
       { send({ id, error: { code: -32009 } }); return }
@@ -28,6 +59,16 @@ createInterface({ input: process.stdin }).on('line', line => {
       { send({ id, error: { code: -32009 } }); return }
     if (['configured', 'vision-pages'].includes(scenario) ? params.effort !== 'high' : Object.hasOwn(params, 'effort')) { send({ id, error: { code: -32004 } }); return }
     send({ id, result: { turn: { id: 'turn-test' } } })
+    if (scenario === 'intermediate') {
+      const text = '<agents-message>' + JSON.stringify({ action: 'emit_user_message', id: 'hello', reply_to_input_id: 'root', text: '你好。', completes_input: false }) + '</agents-message>'
+      const base = { threadId: 'thread-test', turnId: 'turn-test', itemId: 'hello' }
+      send({ method: 'item/reasoning/summaryTextDelta', params: { ...base, delta: text.replace('hello', 'private') } })
+      for (const delta of [text.slice(0, 9), text.slice(9)]) send({ method: 'item/agentMessage/delta', params: { ...base, delta } })
+      send({ method: 'item/completed', params: { ...base, item: { id: 'hello', type: 'agentMessage', phase: 'commentary', text } } })
+      setTimeout(() => send({ method: 'turn/completed', params: { threadId: 'thread-test', turn: { id: 'turn-test', status: 'completed', items: [
+        { id: 'final', type: 'agentMessage', phase: 'final_answer', text: '{"reply":"final result"}' }] } } }), 80)
+      return
+    }
     if (scenario.startsWith('token-')) {
       for (const total of [100, 100, 160]) send({ method: 'thread/tokenUsage/updated', params: { threadId: 'thread-test', turnId: 'turn-test',
         tokenUsage: { total: { inputTokens: total, outputTokens: 20, cachedInputTokens: 80, reasoningOutputTokens: 10 } } } })
@@ -46,9 +87,12 @@ createInterface({ input: process.stdin }).on('line', line => {
       }, 1400)
       return
     }
-    if (scenario === 'quota' || scenario === 'network-error') {
-      const error = { message: 'raw secret sk-do-not-show https://private.example/token', codexErrorInfo: scenario === 'quota' ? 'usageLimitExceeded' : { httpConnectionFailed: { httpStatusCode: 502 } } }
-      send({ method: 'error', params: { threadId: 'thread-test', turnId: 'turn-test', willRetry: scenario !== 'quota', error } })
+    if (['quota', 'network-error', 'schema-error', 'schema-error-terminal'].includes(scenario)) {
+      const raw = 'raw secret sk-do-not-show https://private.example/token'
+      const error = scenario.startsWith('schema-error')
+        ? { message: JSON.stringify({ error: { code: 'invalid_json_schema', message: raw }, status: 400 }), codexErrorInfo: 'other' }
+        : { message: raw, codexErrorInfo: scenario === 'quota' ? 'usageLimitExceeded' : { httpConnectionFailed: { httpStatusCode: 502 } } }
+      if (scenario !== 'schema-error-terminal') send({ method: 'error', params: { threadId: 'thread-test', turnId: 'turn-test', willRetry: !['quota', 'schema-error'].includes(scenario), error } })
       if (scenario !== 'quota') send({ method: 'turn/completed', params: { threadId: 'thread-test', turn: { id: 'turn-test', status: 'failed', error } } })
       return
     }

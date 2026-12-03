@@ -48,11 +48,20 @@ createInterface({ input: process.stdin }).on('line', line => {
     }
     return
   }
-  if (scenario === 'text-only' || scenario === 'text-image') {
+  if (scenario === 'text-only' || scenario === 'text-image' || scenario === 'planning-host-action') {
     if (args[args.indexOf('--tools') + 1] !== '' || !args.includes('--strict-mcp-config') || !args.includes('--setting-sources=')) process.exit(42)
     if (scenario === 'text-image' && (input.message.content.length !== 4 || input.message.content.slice(1).some(block => block.source?.type !== 'base64'
       || block.source.media_type !== 'image/png') || input.message.content[1].source.data !== 'aW1hZ2U=')) process.exit(43)
     send({ type: 'system', subtype: 'init', session_id: 'native-cli', tools: ['StructuredOutput'], mcp_servers: [], permissionMode: 'dontAsk' })
+    if (scenario === 'planning-host-action') {
+      const instructions = args[args.indexOf('--append-system-prompt') + 1], variants = JSON.parse(args[args.indexOf('--json-schema') + 1]).properties.response.anyOf
+      if (!instructions.includes('宿主结构化动作') || !instructions.includes('规划联网搜索')
+        || !['project_read', 'planning_web_search'].every(action => variants.some(branch => branch.properties?.action?.const === action))
+        || args[args.indexOf('--model') + 1] !== 'selected-vision-model' || args[args.indexOf('--effort') + 1] !== 'high') process.exit(44)
+      const content = typeof input.message.content === 'string' ? input.message.content : input.message.content[0].text
+      send({ type: 'result', session_id: 'native-cli', subtype: 'success', structured_output: { response: content.includes('"phase":"web"')
+        ? { action: 'planning_web_search', query: 'public docs' } : { action: 'project_read', path: 'README.md', start_line: 1, lines: 10 } } }); return
+    }
     send({ type: 'result', session_id: 'native-cli', subtype: 'success', structured_output: { reply: 'tool-free text' } }); return
   }
     const offline = scenario.startsWith('offline'), tools = offline ? args[args.indexOf('--tools') + 1].split(',') : ['Read', 'Edit', 'Bash']
@@ -64,6 +73,12 @@ createInterface({ input: process.stdin }).on('line', line => {
       tools: scenario === 'offline-unsafe-init' ? [...tools, 'Bash'] : tools,
       permissionMode: offline ? 'dontAsk' : args[args.indexOf('--permission-mode') + 1], mcp_servers: scenario === 'offline-mcp' ? [{ name: 'unexpected' }] : [] })
     if (scenario === 'control') { send({ type: 'control_request', request_id: 'permission-control', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'controlled' } } }); return }
+    if (scenario === 'intermediate') {
+      const text = '<agents-message>' + JSON.stringify({ action: 'emit_user_message', id: 'hello', reply_to_input_id: 'root', text: '你好。', completes_input: false }) + '</agents-message>'
+      send({ type: 'assistant', session_id: 'native-cli', message: { id: 'hello-message', content: [{ type: 'thinking', thinking: text.replace('hello', 'private') }, { type: 'text', text }] } })
+      setTimeout(() => send({ type: 'result', session_id: 'native-cli', subtype: 'success', is_error: false, structured_output: { reply: 'final result' } }), 80)
+      return
+    }
   if (scenario === 'single-agent-attempt') { send({ type: 'control_request', request_id: 'permission-control', request: { subtype: 'can_use_tool', tool_name: 'Agent', input: { prompt: 'must never run' } } }); return }
   if (scenario === 'single-agent-question') { send({ type: 'control_request', request_id: 'question-control', request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion',
     input: { questions: [{ question: 'Which fixture?', options: [{ label: 'First' }, { label: 'Second' }], multiSelect: false }] } } }); return }

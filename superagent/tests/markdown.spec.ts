@@ -53,7 +53,7 @@ it('keeps unsafe link schemes as text, and leaves the punctuation after a bare a
 })
 
 it('reads local file links as a filename while preserving Chinese, spaces and parentheses in the destination', () => {
-  const path = 'file:///C:/Users/test-user/Documents/示例项目/_agent_health_check_20261130/01_research_audit.md'
+  const path = 'file:///C:/Users/test-user/Documents/示例项目/检查结果/01_research_audit.md'
   expect(inlines(`[01_research_audit.md](${path})`)).toEqual([{ kind: 'link', text: '01_research_audit.md', url: path }])
   for (const path of ['file:///C:/项目/报告 (终稿).md', 'C:/项目/报告 (终稿).md', 'C:\\项目\\报告 (终稿).md']) {
     expect(inlines(`[报告](<${path}>)`)).toEqual([{ kind: 'link', text: '报告', url: path }])

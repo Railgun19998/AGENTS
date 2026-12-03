@@ -52,12 +52,20 @@ export interface HarnessSettings { version: number; proxy: ProxySettings; lan_po
 export interface SaveHarness extends ProfileVersion { proxy: ProxySettings; lan_port: number; permission_mode?: import('./workflow-permissions.ts').PermissionMode }
 export interface ClusterConfiguration { runtimes: Partial<Record<RuntimeId, RuntimeConfiguration>>; agents: AgentProfile[]; harness?: HarnessSettings; skill_library?: SkillLibrary }
 export type MasterPromptPurpose = 'chat' | 'plan' | 'task_message' | 'diagnostic' | 'preflight_failure' | 'result' | 'self_check'
-  | 'memory' | 'project_memory' | 'permission_review' | 'format_correction'
+  | 'memory' | 'project_memory' | 'permission_review' | 'format_correction' | 'attachment_read'
 export interface ReasoningConfiguration { runtime: RuntimeConfiguration; agent: AgentProfile; proxy?: ProxySettings; mode?: 'agent' | 'plan'; context_protocol?: string
   /** Host-selected scene, independent of a task's persistent workflow mode. Never changes execution permissions. */
   prompt_purpose?: MasterPromptPurpose
   /** Invocation-local native text history; never enables execution tools or enters approved snapshots. */
   text_session?: { id?: string; key: string; started: (id: string) => void }
   attachments?: import('./attachment-model.ts').ModelAttachment[]
+  /** Logical input boundary. Attachment-bearing native history is retired only between inputs. */
+  attachment_context?: { turn: string; request: string; archived: boolean; batch?: string }
+  attachment_limits?: Partial<typeof import('./attachment-model.ts').ATTACHMENT_BATCH_BUDGET>
   /** Invocation-local callback; never persisted in approved configuration snapshots. */
-  on_token_usage?: (update: import('./token-usage.ts').TokenUsageUpdate) => void }
+  on_token_usage?: (update: import('./token-usage.ts').TokenUsageUpdate) => void
+  /** Adapter text channel only. Reasoning and tool arguments never enter this callback. */
+  on_runtime_text?: (event: { thread_id: string; message_id?: string; type: 'delta' | 'message' | 'end'; text?: string }) => void
+  input_id?: string
+  output_finalized_by_host?: boolean
+  visible_output?: import('../executor/adapters/visible-output.ts').VisibleOutputContext }

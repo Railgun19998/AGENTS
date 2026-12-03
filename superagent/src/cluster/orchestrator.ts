@@ -31,12 +31,17 @@ import { Conversations, type ConversationMessage } from './conversations.ts'
 import { VisualBlocksSchema, VISUAL_PROTOCOL } from './visual-model.ts'
 import { prepareVisuals } from './visuals.ts'
 import { persistentReasoner } from './runtime-session.ts'
+import { attachmentReasoner } from './attachment-context.ts'
+import { attachmentRunKey, controlAttachmentRun, recoverAttachmentRuns, saveAttachmentRun, type AttachmentRun } from './attachment-batches.ts'
+import { closeOutputInput, recordAssistantFinal, recoverAssistantMessages } from './assistant-messages.ts'
 import { planningError, type PlanningDiagnostic } from './planning-error.ts'
 import { bindFileChanges } from './file-changes.ts'
+import { PlanningProbe, PlanningProbeActionSchema, PLANNING_PROBE_PROTOCOL } from './planning-probe.ts'
+import { PlanningWeb, PlanningWebActionSchema, PLANNING_WEB_PROTOCOL } from './planning-web.ts'
 
 const PLAN_OUTPUT = z.toJSONSchema(PlanningOutputSchema)
 const CHAT_OUTPUT = z.toJSONSchema(ChatOutputSchema)
-const MESSAGE_INPUT = z.object({ text: z.string().trim().min(1).max(16000), attachment_ids: AttachmentIds.optional() }).strict()
+const MESSAGE_INPUT = z.object({ text: z.string().trim().min(1).max(16000), attachment_ids: AttachmentIds.optional(), reference_attachment_ids: AttachmentIds.optional() }).strict()
 const MESSAGE_OUTPUT = z.object({ reply: z.string().trim().min(1).max(16000), blocks: VisualBlocksSchema, forward: z.object({
   target_id: z.string().min(1), text: z.string().trim().min(1).max(16000),
 }).strict().nullable(), control: z.enum(['replan', 'resume', 'pause', 'stop', 'approve_plan', 'approve_plan_and_execution', 'approve_execution', 'reject_plan', 'reject_execution', 'approve_delivery', 'reject_delivery']).nullable().optional() }).strict()
@@ -68,8 +73,9 @@ export class Orchestrator {
     finally { this.active.delete(id); this.wake(); this.memoryEffects.kick() }
   }
   private settings() { return new ClusterSettings(this.store, this.secretsFile) }
-  private taskReasoner(id: string, runtime: RuntimeId, chat = false) {
-    return persistentReasoner(this.store, id + ':master', this.reasonerFor(runtime, chat))
+  private taskReasoner(id: string, runtime: RuntimeId, chat = false, turn: string = randomUUID()) {
+    return attachmentReasoner(this.store, id, this.store.cluster.groups.get(id)!.owner, turn,
+      persistentReasoner(this.store, id + ':master', this.reasonerFor(runtime, chat)))
   }
   private reasonerFor(runtime: RuntimeId, chat = false): Reasoner {
     if (chat && (runtime === 'antigravity_cli' || runtime === 'claude_cli')) return meteredReasoner(this.store, new NativeCli(runtime))
@@ -136,6 +142,22 @@ export class Orchestrator {
       }, messageId)
     }, { limit: () => this.closed ? 0 : MAX_ACTIVE_CALLS, ordered: true, quiet: true, scope: ({ conversationId }) => conversationId,
       ready: ({ conversationId }) => this.available(conversationId) && !this.conversations.isSteering(conversationId) })
+    this.memoryEffects.handle('attachment_read', async ({ scope, input }) => this.withActive(scope, async signal => {
+      const run = this.store.get<AttachmentRun>(attachmentRunKey(scope, input))
+      if (!run || run.state !== 'active') return
+      const master = this.settings().agents().find(agent => agent.id === 'orchestrator')!
+      try {
+        const adapter = attachmentReasoner(this.store, scope, run.owner, input, persistentReasoner(this.store, scope + ':attachment-reader', this.reasonerFor(master.runtime)))
+        const result = await adapter.run('orchestrator', JSON.stringify({ goal: run.goal, instruction: '用户手动继续附件读取。仅阅读待处理批次并记录简短摘要，使用continue_attachments直到无待处理项。不要执行原任务、调用业务工具或重跑已完成批次。' }),
+          z.toJSONSchema(z.object({ summary: z.string().max(8000) }).strict()), signal,
+          { ...this.settings().reasoning(master), attachments: [], attachment_limits: run.budget, prompt_purpose: 'attachment_read' })
+        const current = this.store.get<AttachmentRun>(attachmentRunKey(scope, input))!
+        current.result = String((result.output as { summary?: string })?.summary ?? '').slice(0, 8000); saveAttachmentRun(this.store, current)
+      } catch (error) {
+        const current = this.store.get<AttachmentRun>(attachmentRunKey(scope, input))!
+        current.state = signal.aborted ? 'cancelled' : 'paused'; current.result = error instanceof Error ? error.message : '附件读取失败。'; saveAttachmentRun(this.store, current)
+      }
+    }), { limit: () => this.closed ? 0 : MAX_ACTIVE_CALLS, ordered: true, quiet: true, scope: ({ scope }) => scope, ready: ({ scope }) => this.available(scope) })
     if (!effects) this.memoryEffects.start()
     for (const group of store.cluster.groups.list()) this.memory.seed(group.id)
     for (const key of store.keys('master-chat:')) {
@@ -144,6 +166,8 @@ export class Orchestrator {
     }
   }
   recover(): void {
+    recoverAssistantMessages(this.store)
+    recoverAttachmentRuns(this.store)
     if (this.closed) return
     for (const group of this.store.cluster.groups.list()) {
       if (!group.deleted_at && group.stage === 'awaiting_delivery_approval' && group.ticket_ids.length
@@ -250,6 +274,13 @@ export class Orchestrator {
     for (const active of this.active.values()) active.abort.abort()
   }
   /** Accept a master-directed message without replanning, stopping workers or changing their grant. */
+  controlAttachments(scope: string, input: string, body: unknown, owner: string) {
+    const request = z.object({ action: z.enum(['pause', 'resume', 'skip', 'retry']), batch_id: z.string().optional() }).strict().parse(body)
+    this.conversations.get(scope, owner)
+    const run = controlAttachmentRun(this.store, scope, input, owner, request.action, request.batch_id)
+    if (['resume', 'retry'].includes(request.action)) this.memoryEffects.enqueue('attachment_read', scope + ':' + input, { scope, input })
+    return run
+  }
   message(taskId: string, input: unknown, identity: CommandIdentity): TaskMessage {
     const body = MESSAGE_INPUT.parse(input)
     if (!identity.idempotency_key || identity.idempotency_key.length > 200) throw new ClusterError(400, 'idempotency_key_required', '请提供有效幂等键。')
@@ -265,6 +296,7 @@ export class Orchestrator {
         return saved
       }
       if (task.stage === 'cancelling') throw new ClusterError(409, 'task_cancelled', '任务正在终止，请等待结束后继续聊天。')
+      this.store.cluster.attachments.selected(body.reference_attachment_ids ?? [], taskId, identity.actor)
       this.store.cluster.attachments.bind(body.attachment_ids ?? [], taskId, identity.actor)
       const message: TaskMessage = { id: randomUUID(), task_id: taskId, actor: identity.actor, key: identity.idempotency_key,
         hash, ...body, created_at: new Date().toISOString(), state: 'queued' }
@@ -326,7 +358,8 @@ export class Orchestrator {
     const deliver = async (): Promise<TaskMessage> => {
       let receipt: TaskMessage['steering']
       try {
-        receipt = await taskSteering(this.store).send(taskId, { target_id: body.target_id, text: message.text, attachment_ids: message.attachment_ids },
+        const attachment_ids = [...new Set([...(message.reference_attachment_ids ?? []), ...(message.attachment_ids ?? [])])]
+        receipt = await taskSteering(this.store).send(taskId, { target_id: body.target_id, text: message.text, ...(attachment_ids.length ? { attachment_ids } : {}) },
           { actor: identity.actor, idempotency_key: 'queue-steer:' + message.id + ':' + digest(identity.idempotency_key) })
         receipt = taskSteering(this.store).view(taskId, identity.actor).receipts.find(item => item.id === receipt!.id) ?? receipt
       } catch (error) {
@@ -353,7 +386,15 @@ export class Orchestrator {
     const promise = deliver(); this.messageSteering.set(message.id, { taskId, promise })
     try { return await promise } finally { this.messageSteering.delete(message.id); this.memoryEffects.kick() }
   }
+  /** Trusted transport metadata; public message schemas do not accept this field. */
+  markQQ(taskId: string, messageId: string, qq: import('./qq-model.ts').QQSource, owner: string): void {
+    const message = this.savedMessage(taskId, messageId, owner)
+    this.recordMessage({ ...message, qq })
+  }
   private recordMessage(message: TaskMessage): void {
+    if (['failed', 'cancelled', 'unknown'].includes(message.state)) closeOutputInput(this.store, message.task_id, message.id,
+      message.state === 'cancelled' ? 'cancelled' : message.state === 'unknown' ? 'unknown' : 'ended_without_answer', message.error)
+    if (message.state === 'replied' && message.reply) recordAssistantFinal(this.store, message.task_id, message.id, message.reply, message.blocks)
     const task = this.store.cluster.groups.get(message.task_id)
     if (task) this.store.cluster.events.add({ task_group_id: task.id, at: new Date().toISOString(), version: task.version,
       type: 'conversation.' + message.state, data: { ...message } })
@@ -396,11 +437,13 @@ export class Orchestrator {
         if (stage === 'awaiting_execution_approval') controls.push('approve_execution', 'reject_execution')
       }
       if (['planning', 'awaiting_plan_approval', 'preparing_execution', 'awaiting_execution_approval', 'waiting_input', 'replied', 'running', 'verifying', 'awaiting_delivery_approval'].includes(stage)) controls.push('stop')
+      // QQ approvals require a current explicit action token; conversational agreement cannot authorize them.
+      if (message.qq) for (let i = controls.length - 1; i >= 0; i--) if (/^(approve|reject)_/.test(controls[i]!)) controls.splice(i, 1)
       const messageOutput = MESSAGE_OUTPUT.extend({ control: controls.length ? z.enum(controls).nullable().optional() : z.null().optional() })
       const result = await taskSteering(this.store).run(taskId, { agent_id: master.id, label: `${master.name} · 回复`, runtime: master.runtime }, () => {
         const fresh = this.store.cluster.groups.get(taskId)
         if (this.closed || signal.aborted || ended(fresh)) throw new Error('总控回复轮次已结束。')
-      }, this.taskReasoner(taskId, master.runtime), ['orchestrator', JSON.stringify({ purpose: 'task_message',
+      }, this.taskReasoner(taskId, master.runtime, false, message.id), ['orchestrator', JSON.stringify({ purpose: 'task_message',
         goal: task.goal, message: message.text, mode, stage: detail.task.stage, work_items: detail.work_items, memory_context: memory,
         planning_failure: detail.task.planning?.error, planning_diagnostic: detail.task.planning?.diagnostic, delivery: detail.delivery,
         ...(['verifying', 'awaiting_delivery_approval', 'completed'].includes(stage) ? { delivery_instruction: MASTER_DELIVERY_STATUS_INSTRUCTIONS } : {}),
@@ -413,9 +456,9 @@ export class Orchestrator {
         execution_scope: detail.envelope && { hash: detail.envelope.hash, working_directory: detail.envelope.working_directory,
           tools: detail.envelope.tools, network_access: detail.envelope.network_access, permission_mode: detail.envelope.permission_mode },
         instruction: MASTER_TASK_MESSAGE_INSTRUCTIONS,
-      }), z.toJSONSchema(messageOutput), signal, { ...settings.reasoning(master), mode, prompt_purpose: 'task_message',
+      }), z.toJSONSchema(messageOutput), signal, { ...settings.reasoning(master), input_id: message.id, output_finalized_by_host: true, mode, prompt_purpose: 'task_message',
         context_protocol: VISUAL_PROTOCOL,
-        attachments: (message.attachment_ids ?? []).map(id => this.store.cluster.attachments.read(id, message.actor)) }])
+        attachments: this.store.cluster.attachments.selected([...new Set([...(message.reference_attachment_ids ?? []), ...(message.attachment_ids ?? [])])], taskId, message.actor) }])
       const output = MESSAGE_OUTPUT.parse(result.output)
       const fresh = this.store.cluster.groups.get(taskId)
       if (!fresh) return
@@ -428,7 +471,7 @@ export class Orchestrator {
         if (!targets.some(target => target.id === output.forward!.target_id)) throw new Error('总控选择的工作轮次不在本次可转交范围内，未转发。')
         if (fresh.grant_id !== task.grant_id || fresh.plan_id !== task.plan_id) throw new Error('任务范围已变化，未转发到新的执行。')
         forwarded = await taskSteering(this.store).send(taskId, { ...output.forward,
-          ...(message.attachment_ids?.length ? { attachment_ids: message.attachment_ids } : {}) },
+          ...((message.attachment_ids?.length || message.reference_attachment_ids?.length) ? { attachment_ids: [...new Set([...(message.reference_attachment_ids ?? []), ...(message.attachment_ids ?? [])])] } : {}) },
         { actor: message.actor, idempotency_key: 'conversation-forward:' + message.id })
         forwarded = taskSteering(this.store).view(taskId, message.actor).receipts.find(item => item.id === forwarded!.id) ?? forwarded
       }
@@ -726,11 +769,26 @@ export class Orchestrator {
       const memory = this.memory.context(group.id, group.owner)
       if (!memory.complete) throw new Error('总控记忆上下文超出范围，原文已保留；请先整理记忆再重试。')
       const master = profiles.find(agent => agent.id === 'orchestrator')!
-      const masterReasoner = this.taskReasoner(group.id, master.runtime, job.kind === 'chat')
+      const masterReasoner = this.taskReasoner(group.id, master.runtime, job.kind === 'chat', job.id)
       if (job.kind === 'chat') native = await this.conversations.tools.session(group.id, job.id, group.owner, group.project_id, group.permission_mode, signal)
       const formal = job.kind === 'plan'
       const project = group.project_id ? this.store.cluster.projects.get(group.project_id) : undefined
       const directory = project?.working_directory
+      const planningLive = () => {
+        const current = this.store.cluster.groups.get(group.id)
+        const bound = group.project_id ? this.store.cluster.projects.get(group.project_id) : undefined
+        if (this.closed || signal.aborted || !current || current.deleted_at || current.owner !== group.owner
+          || current.project_id !== group.project_id || current.stage !== 'planning' || current.planning?.id !== job.id
+          || current.planning.state !== 'running' || current.planning.kind !== 'plan' || !bound || bound.deleted_at || bound.owner !== group.owner
+          || bound.working_directory !== directory) throw new Error('规划探查的项目绑定或当前轮次已失效。')
+      }
+      let probe: PlanningProbe | undefined, probeUnavailable = false
+      if (formal && directory) try { probe = new PlanningProbe(directory, planningLive, signal, secrets, file => this.store.atomic(() => {
+        planningLive()
+        return this.store.cluster.attachments.importProject(file, group.id, group.owner)
+      })) }
+      catch { planningLive(); probeUnavailable = true }
+      const web = formal && project ? new PlanningWeb(planningLive, signal, secrets) : undefined
       const planOutput = formal && directory ? z.toJSONSchema(PlanningOutputSchema.safeExtend({ execution: ExecutionProposalSchema })) : PLAN_OUTPUT
       const input = { goal: group.goal, feedback: job.feedback, mode: job.kind, delivery: this.engine.taskGroup(group.id, group.owner).delivery,
         ...(formal ? { delivery_instruction: MASTER_PLAN_DELIVERY_INSTRUCTIONS, history_reference_instruction: PLAN_HISTORY_INSTRUCTIONS } : {}),
@@ -740,6 +798,9 @@ export class Orchestrator {
         ...(native ? { working_directory: native.environment?.kind === 'docker' ? native.environment.directory : native.directory } : {}),
         ...(formal ? { previous_plan: prior?.steps ?? [] } : {}),
         ...(project ? { project: { id: project.id, name: project.name, working_directory: directory } } : {}),
+        ...(probe ? { project_probe_capability: probe.capability } : {}),
+        ...(probeUnavailable ? { project_probe_unavailable: '宿主未能验证安全的本机项目目录，文件探查未开放；可说明资料缺口后继续规划。' } : {}),
+        ...(web ? { planning_web_capability: web.capability } : {}),
         ...(formal && directory ? { execution_instruction: MASTER_EXECUTION_PROPOSAL_INSTRUCTIONS } : {}),
         memory_context: memory,
         project_memory: this.projectMemory.context(group),
@@ -747,14 +808,19 @@ export class Orchestrator {
           description: agent.description, runtime: agent.runtime, model: agent.model || settings.runtime(agent.runtime).model,
           skills: settings.resolveAgentSkills(agent).skills.map(skill => ({ name: skill.name })) })) }
       const enabled = !!group.project_id && !['self_check', 'diagnostic'].includes(job.kind)
-      const manageSkills = !['self_check', 'diagnostic'].includes(job.kind)
+      const manageSkills = !formal && !['self_check', 'diagnostic'].includes(job.kind)
+      const wrapped = formal || manageSkills
       // App Server structured outputs require an object at the root; the action/final union lives inside it.
-      const schema = manageSkills ? { type: 'object', additionalProperties: false, properties: {
+      const schema = wrapped ? { type: 'object', additionalProperties: false, properties: {
         response: { anyOf: [formal ? planOutput : CHAT_OUTPUT, ...(enabled ? HistoryQuerySchema.options.map(option => z.toJSONSchema(option)) : []),
-          ...SkillActionSchema.options.map(option => z.toJSONSchema(option))] },
+          ...(probe ? PlanningProbeActionSchema.options.map(option => z.toJSONSchema(option)) : []),
+          ...(web ? [z.toJSONSchema(PlanningWebActionSchema)] : []),
+          ...(manageSkills ? SkillActionSchema.options.map(option => z.toJSONSchema(option)) : [])] },
       }, required: ['response'] } : formal ? planOutput : CHAT_OUTPUT
       const history_results: { request: unknown; result: unknown }[] = [], read = new Set<number>()
       const skill_results: { request: unknown; result: unknown }[] = []
+      const project_probe_results: { request: unknown; result: unknown }[] = []
+      const planning_web_results: { request: unknown; result: unknown }[] = []
       // These originals were already supplied in this task's context; selected excerpts may accompany the new steps.
       for (const entry of memory.recent) read.add(entry.seq)
       // Existing selected references remain usable during feedback without loading other task bodies again.
@@ -767,17 +833,40 @@ export class Orchestrator {
           if (this.closed || signal.aborted || fresh?.stage !== 'planning' || fresh.planning?.id !== job.id || fresh.planning.state !== 'running')
             throw new Error('总控轮次已结束或任务已取消。')
         }, masterReasoner, ['orchestrator', JSON.stringify({ ...input,
+          ...(project_probe_results.length ? { project_probe_results } : {}),
+          ...(planning_web_results.length ? { planning_web_results } : {}),
           ...(manageSkills ? { skill_capability: { library: { version: settings.skills().version,
             items: settings.skills().items.map(({ id, name, description }) => ({ id, name, description })) }, max_actions: 8 },
             ...(skill_results.length ? { skill_results } : {}) } : {}),
           ...(enabled ? { history_capability: { project_id: group.project_id, max_queries: 8 },
-            ...(history_results.length ? { history_results } : {}) } : {}) }), schema, signal, { ...settings.reasoning(master), mode: formal ? 'plan' : 'agent', prompt_purpose: job.kind,
-              context_protocol: [enabled ? HISTORY_PROTOCOL : '', manageSkills ? SKILL_PROTOCOL : '', VISUAL_PROTOCOL].filter(Boolean).join('\n'),
-              attachments: job.kind === 'self_check' ? [] : this.store.cluster.attachments.inputs(group.id, group.owner) }, native])
+            ...(history_results.length ? { history_results } : {}) } : {}) }), schema, signal, { ...settings.reasoning(master), input_id: job.id, mode: formal ? 'plan' : 'agent', prompt_purpose: job.kind,
+              context_protocol: [enabled ? HISTORY_PROTOCOL : '', manageSkills ? SKILL_PROTOCOL : '', probe ? PLANNING_PROBE_PROTOCOL : '', web ? PLANNING_WEB_PROTOCOL : '', VISUAL_PROTOCOL].filter(Boolean).join('\n'),
+              attachments: job.kind === 'self_check' ? [] : this.store.cluster.attachments.selected(job.attachment_ids ?? [], group.id, group.owner) }, native])
         phase = 'output'
         if (signal.aborted || this.closed || this.store.cluster.groups.get(group.id)?.planning?.state !== 'running') return
-        if (manageSkills && result.output && typeof result.output === 'object' && 'response' in result.output)
+        if (wrapped && result.output && typeof result.output === 'object' && 'response' in result.output)
           result = { ...result, output: result.output.response }
+        if (web && result.output && typeof result.output === 'object' && 'action' in result.output
+          && typeof result.output.action === 'string' && result.output.action.startsWith('planning_web_')) {
+          const value = await web.execute(result.output), request = { action: 'planning_web_search' }
+          this.memory.record(group.id, { scope: MASTER_MEMORY_SCOPE, key: `planning-web:${job.id}:${planning_web_results.length}`,
+            kind: 'planning.web_search', actor: 'host', role: 'orchestrator', trust: 'context',
+            content: JSON.stringify({ request, result: value }), thread_id: result.thread_id, turn_id: result.turn_id })
+          planning_web_results.push({ request, result: value })
+          continue
+        }
+        if (probe && result.output && typeof result.output === 'object' && 'action' in result.output
+          && typeof result.output.action === 'string' && result.output.action.startsWith('project_')) {
+          const value = await probe.execute(result.output)
+          // Rejected raw arguments may contain credentials; persist only schema-validated, relative requests.
+          const parsed = PlanningProbeActionSchema.safeParse(result.output)
+          const request = parsed.success ? { action: parsed.data.action } : { action: 'project_probe_invalid' }
+          this.memory.record(group.id, { scope: MASTER_MEMORY_SCOPE, key: `project-probe:${job.id}:${project_probe_results.length}`,
+            kind: 'planning.project_probe', actor: 'host', role: 'orchestrator', trust: 'context',
+            content: JSON.stringify({ request, result: value }), thread_id: result.thread_id, turn_id: result.turn_id })
+          project_probe_results.push({ request, result: value })
+          continue
+        }
         const skillAction = SkillActionSchema.safeParse(result.output)
         if (manageSkills && skillAction.success) {
           if (skill_results.length >= 8) throw new Error('总控请求 Skill 操作次数超过上限。')

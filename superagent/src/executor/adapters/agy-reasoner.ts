@@ -7,7 +7,7 @@ import { createInterface } from 'node:readline'
 import type { AgentRole } from '../../cluster/model.ts'
 import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
 import { type Reasoner, type ReasoningResult } from './codex-reasoner.ts'
-import { agentInstructions } from './agent-instructions.ts'
+import { agentInstructions, HOST_ACTION_TEXT_INSTRUCTIONS } from './agent-instructions.ts'
 import { runtimeEnvironment } from '../../cluster/network.ts'
 import { runtimeEntry } from '../../cluster/runtime-entry.ts'
 import { stopOwnedProcess } from './native-session.ts'
@@ -22,6 +22,7 @@ import type { ProjectEnvironment } from '../../cluster/model.ts'
 const execute = promisify(execFile)
 /** Verifies strict mode and a native hook that permits only internal result finalization. */
 export class AgyReasoner implements Reasoner {
+  readonly capabilities = { steer: 'next_turn', intermediate: 'explicit', attribution: 'explicit', streaming: false } as const
   readonly supportsSteering = true
   constructor(private readonly options: { directory?: string; binary?: string; prefix?: string[]; timeout_ms?: number; startup_timeout_ms?: number; idle_timeout_ms?: number; environment?: ProjectEnvironment } = {}) {}
   async run(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal, configuration?: ReasoningConfiguration,
@@ -48,7 +49,7 @@ export class AgyReasoner implements Reasoner {
     const agents = resolve(directory, '.agents/agents'); mkdirSync(agents, { recursive: true })
     const agent = configuration?.agent
     const instructions = agentInstructions(role, configuration)
-    writeFileSync(resolve(agents, 'cluster-text.md'), `---\nname: cluster-text\ndescription: Guarded cluster reasoning\nmainAgent: true\nsubagent: false\ntools: [finish]\ninheritMcp: false\nmcpServers: []\nskills: []\nplugins: []\ncommandExecutionPolicy: off\n---\n本次身份为 ${role}。仅输出指定 JSON，禁止业务工具、文件、网络、委派与执行操作。\n${instructions}\n${configuration?.mode === 'agent' ? '本次使用普通 Agent 模式，直接回复用户，不生成正式计划或要求阶段确认。' : ''}\n${configuration?.context_protocol ?? ''}\n${multimodal ? '本轮资料通过消息原文和原图直接输入。阅读图像不需要文件或工具；禁止任何工具调用，直接返回符合 JSON Schema 的对象。' : '结构化结果提交：仅允许原生内部 finish 提交答案。提交参数必须是下方 JSON Schema 要求的对象；对象和数组字段必须保留原类型，不得 JSON.stringify 成字符串。尤其 response 字段要求对象时，直接提交该对象。如果 finish 报参数类型错误，根据原生错误在本轮内修正后重新提交，不能改用其他工具。'}\nJSON Schema：\n${JSON.stringify(schema)}\n`, 'utf8')
+    writeFileSync(resolve(agents, 'cluster-text.md'), `---\nname: cluster-text\ndescription: Guarded cluster reasoning\nmainAgent: true\nsubagent: false\ntools: [finish]\ninheritMcp: false\nmcpServers: []\nskills: []\nplugins: []\ncommandExecutionPolicy: off\n---\n本次身份为 ${role}。仅输出指定 JSON。${HOST_ACTION_TEXT_INSTRUCTIONS}\n${instructions}\n${configuration?.mode === 'agent' ? '本次使用普通 Agent 模式，直接回复用户，不生成正式计划或要求阶段确认。' : ''}\n${configuration?.context_protocol ?? ''}\n${multimodal ? '本轮资料通过消息原文和原图直接输入。阅读图像不需要文件或工具；禁止任何工具调用，直接返回符合 JSON Schema 的对象。' : '结构化结果提交：仅允许原生内部 finish 提交答案。提交参数必须是下方 JSON Schema 要求的对象；对象和数组字段必须保留原类型，不得 JSON.stringify 成字符串。尤其 response 字段要求对象时，直接提交该对象。如果 finish 报参数类型错误，根据原生错误在本轮内修正后重新提交，不能改用其他工具。'}\nJSON Schema：\n${JSON.stringify(schema)}\n`, 'utf8')
     // Empty tool lists inherit defaults in the real CLI; its init inventory is not an effective permission list.
     // ACP denies every tool; stream-json permits only its internal result finalization.
     const hookCommand = 'node deny-tools.cjs'
@@ -103,15 +104,16 @@ process.stdin.on('end', () => {
     const lines = createInterface({ input: child.stdout })
     let initialized = false, conversation = '', result: ReasoningResult | undefined, failure: Error | undefined, bytes = 0
     const failedFinishes = new Set<number>()
-    const guidance = new GuidanceInbox()
+    const guidance = new GuidanceInbox('next_turn')
     let supplemental: GuidanceInput[] = [], rounds = 0
     let finishError: string | undefined, failedFinishIndex = -1
+    let stderr = '', schemaError: string | undefined
     let reject!: (error: Error) => void
     const completed = new Promise<ReasoningResult>((yes, no) => {
       reject = no
       child.once('close', code => {
         if (failure) no(failure)
-        else if (code !== 0 || !result) no(new Error(finishError ?? 'AGY 未成功返回结构化文本结果，请检查登录、模型与 CLI 版本。'))
+        else if (code !== 0 || !result) no(new Error(finishError ?? schemaError ?? 'AGY 未成功返回结构化文本结果，请检查登录、模型与 CLI 版本。'))
         else yes(result)
       })
     })
@@ -193,7 +195,13 @@ process.stdin.on('end', () => {
     })
     child.on('error', () => { failure = new Error('AGY 无法启动，请配置 Google 官方 agy 可执行文件路径。'); reject(failure) })
     child.stdin.on('error', () => stop('AGY 标准输入连接已断开。'))
-    child.stderr.resume()
+    child.stderr.on('data', chunk => {
+      // Classify only known schema errors; raw stderr can contain account details or credentials.
+      stderr = (stderr + chunk.toString()).slice(-4096)
+      if (stderr.includes('invalid --json-schema:')) schemaError = stderr.includes('schema root must specify "type": "object"')
+        ? 'AGY 拒绝输出 Schema：根节点必须显式声明 type: object（invalid_json_schema）；未发送用户目标。'
+        : 'AGY 拒绝输出 Schema（invalid_json_schema）；未发送用户目标，请检查结构定义。'
+    })
     try { return await completed }
     finally { observe?.(undefined); guidance.close(); clearTimeout(timeout); clearTimeout(startupTimeout); clearTimeout(idleTimeout); signal.removeEventListener('abort', onAbort); lines.close(); await (stopping ?? stopOwnedProcess(child)) }
   }

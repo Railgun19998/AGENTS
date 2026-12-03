@@ -218,7 +218,8 @@ export class ProjectMemory {
   }
   private render(group: MemorySubject, summary: MemorySummary, items: ProjectItem[], base: ProjectSnapshot | undefined): Pick<ProjectSnapshot, 'files' | 'rollouts'> {
     const projectId = group.project_id!, source = (ids: number[]) => this.sources(ids, projectId, group.owner)
-    const header = `task_id: ${group.id}\nupdated_at: ${group.updated_at}\nstage: ${group.stage}\nsource_summary: ${summary.id}\n\n`
+    const verification = !group.conversation && this.store.cluster.deliveries.get(group.id)?.manifest?.verification
+    const header = `task_id: ${group.id}\nupdated_at: ${group.updated_at}\nstage: ${group.stage}\n${verification ? `verification: ${verification}\n` : ''}source_summary: ${summary.id}\n\n`
     const content = this.redact(header + `# ${group.title}\n\n` + summary.items.map(item => `## ${item.category}\n${item.text}\n\nSources: ${source(item.source_ids)}\n`).join('\n'))
     if (bytes(content) > PROJECT_MEMORY_LIMITS.rollout) throw new Error('rollout budget')
     const path = `rollout_summaries/${digest(group.id).slice(7)}.md`

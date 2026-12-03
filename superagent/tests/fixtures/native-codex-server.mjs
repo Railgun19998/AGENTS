@@ -5,26 +5,35 @@ const scenario = process.argv[2]
 const permissionScenario = scenario.startsWith('permission-')
 const workerSchema = scenario.startsWith('worker-schema-')
 const send = value => process.stdout.write(`${JSON.stringify(value)}\n`)
-let directory = ''
+let directory = '', attachmentEnvelope = false, responseEnvelope = false
 const strictSchema = schema => !schema || typeof schema !== 'object' || !schema.oneOf
   && (!schema.properties || schema.additionalProperties === false && Object.keys(schema.properties).every(key => schema.required?.includes(key)))
   && Object.values(schema).every(strictSchema)
 const finish = () => {
-  writeFileSync(`${directory}/native-result.txt`, 'native tool output')
-  send({ method: 'item/completed', params: { threadId: 'native-thread', item: { id: 'tool', type: 'commandExecution', command: 'fixture-command', exitCode: 0 } } })
-  send({ method: 'item/completed', params: { threadId: 'native-thread', item: { id: 'reply', type: 'agentMessage', phase: 'final_answer', text: JSON.stringify(scenario === 'single-agent-schema'
+  if (!attachmentEnvelope) {
+    writeFileSync(`${directory}/native-result.txt`, 'native tool output')
+    send({ method: 'item/completed', params: { threadId: 'native-thread', item: { id: 'tool', type: 'commandExecution', command: 'fixture-command', exitCode: 0 } } })
+  }
+  if (attachmentEnvelope) {
+    send({ method: 'item/completed', params: { threadId: 'native-thread', item: { id: 'reply', type: 'agentMessage', phase: 'final_answer', text: JSON.stringify({ response: { state: 'ready', summary: '原工具已完成，附件批次已读取。' }, attachment_notes: [], attachment_handoff: '保留前一阶段工具结果，不重跑。' }) } } })
+    send({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'native-turn', status: 'completed', items: [] } } }); return
+  }
+  const output = scenario === 'single-agent-schema'
     ? { response: { title: '完成', reply: '原生工具已完成。', blocks: null } } : { state: 'ready', summary: '工具执行并检查完成', ...workerSchema ? {
       blocks: scenario === 'worker-schema-null' ? null : [
         { type: 'file', source: 'native-result.txt', name: '结果.txt' },
         { type: 'chart', chart_type: 'bar', title: '实测数据', labels: ['零值', '未测试'], series: [{ name: '强度', values: [0, null] }] },
       ],
-    } : {} }) } } })
+    } : {} }
+  send({ method: 'item/completed', params: { threadId: 'native-thread', item: { id: 'reply', type: 'agentMessage', phase: 'final_answer',
+    text: JSON.stringify(responseEnvelope && scenario !== 'single-agent-schema' ? { response: output } : output) } } })
   send({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'native-turn', status: 'completed', items: [] } } })
 }
 createInterface({ input: process.stdin }).on('line', line => {
   const { id, method, params, result } = JSON.parse(line)
   if (scenario.startsWith('steer')) appendFileSync(`${process.cwd()}/protocol.jsonl`, JSON.stringify({ pid: process.pid, id, method, params, result }) + '\n')
   if (method === 'initialize') send({ id, result: {} })
+  if (method === 'model/list') send({ id, result: { data: [{ model: 'fixture', isDefault: true, inputModalities: ['text', 'image'] }] } })
   if (method === 'config/read') send({ id, result: { config: { mcp_servers: { original: {} }, plugins: { original: {} } } } })
   if (method === 'thread/start' || method === 'thread/resume') {
     directory = params.cwd
@@ -41,7 +50,11 @@ createInterface({ input: process.stdin }).on('line', line => {
     else send({ id, result: { thread: { id: 'native-thread' }, approvalPolicy: 'on-request', sandbox: { type: params.sandbox === 'read-only' ? 'readOnly' : 'workspaceWrite' } } })
   }
   if (method === 'turn/start') {
-    if (workerSchema && (!strictSchema(params.outputSchema) || !params.outputSchema.properties.blocks.anyOf?.some(item => item.type === 'null'))) process.exit(36)
+    attachmentEnvelope = !!params.outputSchema?.properties?.attachment_notes
+    responseEnvelope = !!params.outputSchema?.properties?.response
+    const response = params.outputSchema?.properties?.response
+    const report = response?.anyOf?.find(branch => branch.properties?.blocks) ?? response ?? params.outputSchema
+    if (workerSchema && (!strictSchema(params.outputSchema) || !report.properties.blocks.anyOf?.some(item => item.type === 'null'))) process.exit(36)
     if (scenario === 'single-agent-schema') {
       const output = params.outputSchema.properties.response
       if (!output.required.includes('blocks') || !output.properties.blocks.anyOf.some(item => item.type === 'null') || JSON.stringify(output).includes('"oneOf"')) process.exit(36)
@@ -49,6 +62,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     if (permissionScenario && params.approvalsReviewer !== (scenario.startsWith('permission-auto') ? 'auto_review' : 'user')) { send({ id, error: { code: -32004 } }); return }
     if (params.sandboxPolicy.type === 'workspaceWrite' && (params.sandboxPolicy.writableRoots[0] !== directory || params.sandboxPolicy.networkAccess !== ['online', 'single-agent', 'single-agent-schema'].includes(scenario))) { send({ id, error: { code: -32002 } }); return }
     send({ id, result: { turn: { id: 'native-turn' } } })
+    if (attachmentEnvelope) { finish(); return }
     send({ method: 'item/started', params: { threadId: 'native-thread', item: { id: 'tool', type: 'commandExecution', command: 'fixture-command' } } })
     if (scenario === 'hang' || scenario.startsWith('steer')) return
     if (scenario === 'approval') send({ id: 900, method: 'item/commandExecution/requestApproval', params: { threadId: 'native-thread', turnId: 'native-turn', command: 'fixture-command' } })

@@ -75,7 +75,7 @@ it('uploads through the actual HTTP boundary, submits a file-only message and re
 })
 it('blocks unsupported attachments, lets the user remove them and accepts dropped and pasted files', async () => {
   await setup(); await drop([new File(['not a word file'], 'bad.docx')])
-  expect(document.body.textContent).toContain('暂不支持此格式'); expect(button('发送').disabled).toBe(true)
+  expect(document.body.textContent).toContain('Office 附件无法完整解析'); expect(button('发送').disabled).toBe(true)
   await act(async () => button('移除').click()); await flush()
   expect(document.body.textContent).not.toContain('bad.docx')
   await drop([new File(['drop-content'], 'drop.txt')])

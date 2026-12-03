@@ -10,6 +10,7 @@ it.each(['claude_cli', 'antigravity_cli'] as const)('delivers guidance through t
   const running = adapter.run('analyst', 'original', {}, new AbortController().signal, undefined,
     { directory: resolve('.'), read_only: false, network_access: true, event: type => { starts.push(type) }, request: async () => ({}) }, turn => { if (turn) ready(turn) })
   const turn = await active, receipt = await turn.steer('supplement-marker')
+  if (runtime === 'antigravity_cli') expect(turn.delivery).toBe('native')
   expect(receipt.state).toBe('queued')
   await expect(receipt.confirmation).resolves.toMatchObject({ state: 'delivered' })
   const result = await running

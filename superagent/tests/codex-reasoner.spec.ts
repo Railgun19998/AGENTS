@@ -50,7 +50,8 @@ it('retains an absolute limit even when progress never stops', async () => {
 it('bounds setup separately before a turn becomes available', async () => {
   await expect(reasoner('startup-hang', 5000, { startup_timeout_ms: 600 }).run('orchestrator', 'plan', {}, new AbortController().signal)).rejects.toThrow('启动超时')
 })
-it.each([['quota', '账号使用额度已用尽'], ['network-error', 'HTTP 502']])('reports a safe %s cause without exposing raw diagnostics', async (scenario, cause) => {
+it.each([['quota', '账号使用额度已用尽'], ['network-error', 'HTTP 502'], ['schema-error', '输出 JSON Schema 被服务拒绝（HTTP 400）'],
+  ['schema-error-terminal', '输出 JSON Schema 被服务拒绝（HTTP 400）']])('reports a safe %s cause without exposing raw diagnostics', async (scenario, cause) => {
   const failure = await reasoner(scenario).run('orchestrator', 'plan', {}, new AbortController().signal).catch(error => error as Error)
   expect(failure).toBeInstanceOf(Error); expect((failure as Error).message).toContain(cause)
   expect((failure as Error).message).not.toMatch(/sk-do-not-show|private\.example|raw secret/)

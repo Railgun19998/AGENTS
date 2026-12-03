@@ -39,6 +39,8 @@ process.on('message', async (message: any) => {
     const adapter = new DshInProcess({ apiKey: () => message.key, sessionsDirectory: message.sessionsDirectory, timeout_ms: message.timeout_ms })
     const result = await adapter.run(message.role, message.input, message.schema, abort.signal,
       { ...message.configuration,
+        ...(message.configuration?.visible_output ? { visible_output: { ...message.configuration.visible_output,
+          emit: (action: unknown, source: unknown) => send({ type: 'visible-message', action, source }) } } : {}),
         ...(message.configuration?.text_session ? { text_session: { ...message.configuration.text_session, started: (id: string) => send({ type: 'text-session', id }) } } : {}),
         on_token_usage: (usage: unknown) => send({ type: 'usage', usage }) },
       message.session ? { ...message.session, event: (event: string, data: unknown) => send({ type: 'event', event, data }),

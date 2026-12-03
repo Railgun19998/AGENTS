@@ -119,6 +119,7 @@ export function ChatApprovals({ id, changed }: { id: string; changed: () => Prom
     else if (item.kind === 'prepare') content = <EnvelopeEditor key={item.key} detail={detail} changed={answered} onBusyChange={setChildBusy} />
     else if (item.kind === 'plan' || item.kind === 'execution') content = <>
       <p>{item.kind === 'plan' ? '本次同时确认计划与以下执行范围、Agent 配置。确认后开始执行。' : '本次授权以下执行范围与 Agent 配置。确认后将启动原生工具执行。'}</p>
+      <p>{detail.plan?.steps.some(step => step.role === 'verifier') ? '本轮已安排独立验收。' : '本轮未安排独立验收。'}</p>
       <ol className="fc-plan">{detail.plan?.steps.map(step => <li key={step.id}><div><strong>{step.title}</strong><p>{roleName(step.role)} · {step.id}{step.depends_on.length ? ` · 依赖 ${step.depends_on.join('、')}` : ''}</p><p className="fc-preserve">验收：{step.acceptance}</p></div></li>)}</ol>
       <Scope detail={detail} /><code className="fc-hash">{item.kind === 'plan' ? `${detail.plan?.hash}\n${detail.envelope?.hash}` : detail.envelope?.hash}</code>
     </>

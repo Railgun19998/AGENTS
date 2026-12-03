@@ -6,17 +6,27 @@ import { z } from 'zod'
 import { CodexReasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import { NativeCli } from '../src/executor/adapters/cli-native.ts'
 import { VisualBlocksSchema } from '../src/cluster/visual-model.ts'
+import { visibleReasoner } from '../src/executor/adapters/visible-output.ts'
 const directories: string[] = []
 afterEach(() => { for (const path of directories.splice(0)) rmSync(path, { recursive: true, force: true }) })
 const schema = z.toJSONSchema(z.object({ state: z.enum(['ready', 'blocked', 'failed']), summary: z.string(), blocks: VisualBlocksSchema }).strict())
-function setup(runtime: string, scenario: string) {
+function setup(runtime: string, scenario: string, visible = false) {
   const directory = mkdtempSync(join(tmpdir(), 'output-format-')); directories.push(directory)
   const log = join(directory, 'submissions.jsonl'), options = { binary: process.execPath, prefix: [resolve('tests/fixtures/output-format-server.mjs'), runtime, scenario, log], directory, timeout_ms: 8000 }
   const reasoner = runtime === 'codex' ? new CodexReasoner(options) : new NativeCli(runtime === 'agy' ? 'antigravity_cli' : 'claude_cli', options)
-  const run = () => reasoner.run('executor', 'Run exactly once.', schema, new AbortController().signal, undefined,
+  const run = () => (visible ? visibleReasoner(reasoner) : reasoner).run('executor', 'Run exactly once.', schema, new AbortController().signal, visible ? {
+    runtime: { version: 0, path: '', model: '', api_key_env: '' }, agent: { id: 'executor', version: 0, role: 'executor', name: 'Executor',
+      description: '', runtime: 'antigravity_cli', model: '', enabled: true, agent_md: '', skills: [], prompts: [] }, visible_output: { input_id: 'original', emit() {} },
+  } : undefined,
     { directory, read_only: false, network_access: true, permission_mode: 'ask', event: () => {}, request: async () => ({ decision: 'accept' }) })
   return { run, directory, submissions: () => readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line)) }
 }
+it('repairs an AGY report with visible actions through an object-root schema without repeating execution', async () => {
+  const h = setup('agy', 'repair', true), result = await h.run()
+  expect(result.output).toMatchObject({ state: 'blocked', summary: '原记录为受阻。', blocks: [{ series: [{ values: [0, null] }] }] })
+  expect(h.submissions()).toEqual([{ correction: false, toolsDisabled: false }, { correction: true, toolsDisabled: true }])
+  expect(readFileSync(join(h.directory, 'executed.txt'), 'utf8')).toBe('one synthetic execution')
+})
 it.each(['codex', 'claude', 'agy'])('%s normalizes a visual report without another model submission', async runtime => {
   const h = setup(runtime, 'normalize'), result = await h.run()
   expect(result.thread_id).toBe('execution')

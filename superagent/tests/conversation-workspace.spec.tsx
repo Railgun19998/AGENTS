@@ -10,6 +10,7 @@ import { clusterHost } from './fixtures/cluster.ts'
 import { GuidanceInbox, guidanceAccepted } from '../src/executor/adapters/guidance-inbox.ts'
 import { AgentsPage } from '../src/client/agents.tsx'
 import type { Conversation } from '../src/cluster/conversations.ts'
+import { saveConversationMessage } from '../src/cluster/conversation-store.ts'
 vi.mock('../src/cluster/runtime-models.ts', () => ({ runtimeModels: vi.fn(async () => ({ models: [{ id: 'fixture', label: 'Fixture' }], default_model: 'fixture' })) }))
 vi.mock('../src/cluster/runtime-usage.ts', () => ({ runtimeUsage: vi.fn().mockRejectedValue(new Error('fixture')) }))
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -46,6 +47,27 @@ beforeEach(() => {
   })
 })
 afterEach(() => { act(() => root.unmount()); container.remove(); host.close(); vi.unstubAllGlobals() })
+it('shows each linked-chat source message once, retaining distinct identical texts and QQ delivery status', async () => {
+  host.close()
+  host = clusterHost({ run: async () => ({ thread_id: 'linked-chat', turn_id: crypto.randomUUID(), output: { title: '旧聊天', reply: '相同答复' } }) })
+  const created = await host.request('POST', 'task-groups', { goal: '旧聊天' }, { 'idempotency-key': 'legacy' }), id = created.body.task.id
+  await vi.waitFor(() => expect(host.store.cluster.groups.get(id)?.stage).toBe('replied'))
+  for (let i = 0; i < 2; i++) {
+    host.orchestrator.conversations.send(id, { text: '相同提问' }, { actor: 'local-owner', idempotency_key: 'linked-' + i })
+    await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages.at(-1)?.state).toBe('replied'))
+    const message = host.orchestrator.conversations.page(id, 'local-owner').messages.at(-1)!
+    saveConversationMessage(host.store, { ...message, qq: { inbound_id: 'qq-' + i, delivery: 'sent' } })
+  }
+  const memoryCount = host.store.memory.entries.list(id, '').length
+  await render(); await click('打开对话：旧聊天')
+  await vi.waitFor(async () => { await refresh(); expect(document.querySelectorAll('.fc-qq-source')).toHaveLength(2) })
+  const rows = [...document.querySelectorAll('.fc-chat-log > li')]
+  expect(rows.filter(row => row.querySelector('.fc-message-body')?.textContent === '相同提问')).toHaveLength(2)
+  expect(rows.filter(row => row.querySelector('.fc-message-body')?.textContent?.trim() === '相同答复')).toHaveLength(3)
+  expect(rows.filter(row => row.textContent?.includes('QQ 已发送'))).toHaveLength(2)
+  expect(host.store.memory.entries.list(id, '')).toHaveLength(memoryCount)
+  expect(host.orchestrator.conversations.page(id, 'local-owner').messages).toHaveLength(2)
+})
 it('shows ordinary-chat queued guidance above the composer and updates its delivery receipt', async () => {
   host.close()
   const inbox = new GuidanceInbox()
@@ -57,15 +79,28 @@ it('shows ordinary-chat queued guidance above the composer and updates its deliv
   } })
   await render(); await type('原问题'); await click('发送指令')
   await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+  const mode = document.querySelector<HTMLButtonElement>('[aria-label="跟进消息处理方式"]')!
+  expect(mode.textContent).toBe('自动引导')
+  await act(async () => { mode.click() })
+  const menu = document.querySelector('[role="menu"][aria-label="选择跟进方式"]')!
+  expect(menu.querySelector('[aria-checked="true"]')?.textContent).toBe('自动引导')
+  await act(async () => { menu.querySelector<HTMLButtonElement>('[aria-checked="true"]')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })) })
+  expect(document.activeElement?.textContent).toBe('排队')
+  await act(async () => { (document.activeElement as HTMLButtonElement).click() })
+  expect(mode.textContent).toBe('排队'); expect(document.activeElement).toBe(mode)
+  expect(document.querySelector('[role="menu"][aria-label="选择跟进方式"]')).toBeNull()
+  await act(async () => { mode.click() })
+  await act(async () => { mode.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })) })
+  expect(mode.getAttribute('aria-expanded')).toBe('false'); expect(mode.textContent).toBe('排队')
   await type('补充要求'); await click('发送指令'); await refresh()
   const queue = document.querySelector('[aria-label="待发送消息"]')!
   expect(queue.textContent).toContain('补充要求')
   expect(queue.compareDocumentPosition(document.querySelector('[aria-label="群聊消息"]')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   expect(button('引导').disabled).toBe(false)
   await click('引导'); await refresh()
-  expect(document.body.textContent).toContain('等待下一步接收')
+  expect(document.body.textContent).toContain('排队中')
   await act(async () => { for (const input of inbox.take()) input.confirm(guidanceAccepted) }); await refresh()
-  expect(document.body.textContent).toContain('已送达运行时')
+  expect(document.body.textContent).toContain('运行时已接收')
   expect(posts.filter(path => path.endsWith('/steer'))).toHaveLength(1)
   expect(host.store.cluster.groups.list()).toEqual([])
   finish(); await flush()
@@ -132,7 +167,7 @@ it('restores an ordinary project chat from the project entry after leaving and r
   await click('Agent 对话'); await click('测试项目工作空间')
   expect(document.querySelector('.fc-chat-log')?.textContent).toContain('项目中保留 0 与 null 的区别')
   expect(document.querySelector('.fc-command-hero')).toBeNull()
-  expect(button('展开项目对话').textContent).toContain('历史对话')
+  expect(button('收起项目对话').textContent).toContain('历史对话')
   await act(async () => root.render(<div />)); await render(); await click('测试项目工作空间')
   expect(document.querySelector('.fc-chat-log')?.textContent).toContain('项目中保留 0 与 null 的区别')
   await type('请继续'); await click('发送指令')
@@ -154,14 +189,14 @@ it('opens the visible project history and continues an older ordinary chat witho
   }
   await render(); await click('测试项目工作空间')
   expect(document.querySelector('.fc-chat-log')?.textContent).toContain('项目新话题')
-  await click('展开项目对话')
+  expect(button('收起项目对话').getAttribute('aria-expanded')).toBe('true')
   const directory = document.querySelector<HTMLElement>('.fc-chat-sidebar')!
   expect(directory.hidden).toBe(false)
   expect(directory.textContent).toContain('项目旧话题'); expect(directory.textContent).toContain('项目新话题')
   expect(directory.textContent).not.toContain('别的项目'); expect(directory.textContent).not.toContain('项目外聊天')
   await click('项目旧话题总控对话')
   expect(document.querySelector('.fc-chat-log')?.textContent).toContain('项目旧话题')
-  expect(directory.hidden).toBe(true)
+  expect(directory.hidden).toBe(false)
   await type('接着旧话题聊'); await click('发送指令')
   await vi.waitFor(() => expect(host.orchestrator.conversations.page(chats[0]!.id, 'local-owner').messages).toHaveLength(2))
   expect(host.orchestrator.conversations.page(chats[1]!.id, 'local-owner').messages).toHaveLength(1)
@@ -178,7 +213,7 @@ it('opens the newly created chat with its history controls even when the shared 
     ? new Promise<Response>(resolve => { release = async () => resolve(await original(path, init)) }) : original(path, init))
   await type('从新任务入口开始普通聊天'); await click('发送指令')
   await vi.waitFor(() => expect(document.querySelector('.fc-chat-log h3')?.textContent).toBe('数据说明'))
-  expect(button('展开项目对话')).toBeTruthy()
+  expect(button('收起项目对话')).toBeTruthy()
   const chat = host.orchestrator.conversations.list('local-owner').find(item => item.next_seq === 1)!
   expect(document.querySelector('.fc-chat-log')?.textContent).toContain('从新任务入口开始普通聊天')
   await act(async () => release()); await flush()
@@ -197,10 +232,12 @@ it('keeps project chats out of navigation, reopens them in project Runtime and e
   await vi.waitFor(() => expect(document.querySelector('.fc-chat-log')?.textContent).toContain('解释 0 与 null'))
   expect(document.querySelector('.fc-chat-sidebar')?.textContent).toContain('数据讨论')
   expect(document.querySelector('.fc-chat-main .fc-badge[data-state]')).toBeNull()
-  expect(document.querySelector<HTMLElement>('.fc-chat-sidebar')?.hidden).toBe(true)
+  expect(document.querySelector<HTMLElement>('.fc-chat-sidebar')?.hidden).toBe(false)
   expect(document.querySelectorAll('.fc-chat-main .fc-conversation-heading')).toHaveLength(1)
   expect(document.querySelector('.fc-chat-main .fc-conversation-heading')?.textContent).not.toContain('新聊天')
   await type('保留草稿')
+  await click('收起项目对话')
+  expect(document.querySelector<HTMLElement>('.fc-chat-sidebar')?.hidden).toBe(true)
   await click('展开项目对话')
   expect(document.querySelector<HTMLElement>('.fc-chat-sidebar')?.hidden).toBe(false)
   await click('收起项目对话')

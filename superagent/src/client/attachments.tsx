@@ -5,7 +5,7 @@ import { usePoll } from './api.ts'
 import { Button, Icon, Modal } from './controls.tsx'
 import { ChatToolRecords } from './chat-tools.tsx'
 import type { ChatToolEvent } from '../cluster/chat-tools.ts'
-import { ATTACHMENT_ACCEPT, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, type AttachmentRef, type ModelAttachment } from '../cluster/attachment-model.ts'
+import { ATTACHMENT_ACCEPT, MAX_ATTACHMENT_BYTES, type AttachmentRef, type ModelAttachment } from '../cluster/attachment-model.ts'
 import type { TaskGroupDetail } from '../cluster/model.ts'
 import type { VisualArtifact } from '../cluster/visual-model.ts'
 import { artifactUrl } from './visuals.tsx'
@@ -17,9 +17,9 @@ const dataUrl = (file: File) => new Promise<string>((resolve, reject) => {
 })
 export function useAttachmentDraft(disabled = false) {
   const { call } = usePanel(), [items, setItems] = useState<Draft[]>([]), [error, setError] = useState('')
-  const latest = useRef(items), lock = useRef(false)
+  const lock = useRef(false)
+  const queue = useRef<Draft[]>([])
   const fileInput = useRef<HTMLInputElement>(null)
-  latest.current = items
   async function upload(item: Draft) {
     setItems(items => items.map(row => row.key === item.key ? { ...row, uploading: true, error: undefined } : row))
     try {
@@ -30,14 +30,15 @@ export function useAttachmentDraft(disabled = false) {
     } catch (error) { setItems(items => items.map(row => row.key === item.key ? { ...row, uploading: false, error: error instanceof Error ? error.message : '附件上传失败。' } : row)) }
   }
   async function add(files: File[]) {
-    if (disabled || lock.current || !files.length) return
+    if (disabled || !files.length) return
     setError('')
-    if (files.length + latest.current.length > MAX_ATTACHMENTS) { setError('每条消息最多选择 8 个附件。'); return }
-    if (files.some(file => !file.size || file.size > MAX_ATTACHMENT_BYTES)) { setError('文件不能为空，每个文件不能超过 8 MiB。'); return }
-    const drafts = files.map(file => ({ key: crypto.randomUUID(), file, uploading: true }))
-    lock.current = true
+    const drafts = files.map(file => ({ key: crypto.randomUUID(), file, uploading: !!file.size && file.size <= MAX_ATTACHMENT_BYTES,
+      ...!file.size || file.size > MAX_ATTACHMENT_BYTES ? { error: '保存失败：文件不能为空，每个文件不能超过 8 MiB。' } : {} }))
     setItems(items => [...items, ...drafts])
-    try { for (const item of drafts) await upload(item) } finally { lock.current = false }
+    queue.current.push(...drafts.filter(item => item.uploading))
+    if (lock.current) return
+    lock.current = true
+    try { while (queue.current.length) await upload(queue.current.shift()!) } finally { lock.current = false }
   }
   async function remove(item: Draft) {
     if (disabled || item.uploading) return
@@ -71,7 +72,7 @@ export function useAttachmentDraft(disabled = false) {
     </div> : null,
   }
 }
-function SavedAttachment({ file }: { file: AttachmentRef }) {
+function SavedAttachment({ file, onReference }: { file: AttachmentRef; onReference?: (file: AttachmentRef) => void }) {
   const { call } = usePanel(), [value, setValue] = useState<ModelAttachment>(), [error, setError] = useState(''), [busy, setBusy] = useState(false)
   async function load() { setBusy(true); try { const result = await call('GET attachments/:id', { id: file.id }); setValue(result); return result }
     catch (error) { setError(error instanceof Error ? error.message : '无法读取附件。') } finally { setBusy(false) } }
@@ -84,13 +85,39 @@ function SavedAttachment({ file }: { file: AttachmentRef }) {
   return <li><span><strong>{file.name}</strong><small>{(file.bytes / 1024).toFixed(1)} KiB{file.page_count ? ` · ${file.page_count} 页 · 视觉读取` : ''}</small></span>
     <Button disabled={busy} onClick={() => { if (value) setValue(undefined); else void load() }}>{value ? '收起' : busy ? '读取中…' : '预览'}</Button>
     <Button disabled={busy} onClick={() => { void download() }}>下载原文件</Button>
+    {onReference && <Button onClick={() => onReference(file)}>引用附件</Button>}
     {error && <p role="alert">{error}</p>}
     {value && <div className="fc-attachment-preview">{value.kind === 'image' ? <img src={`data:${value.media_type};base64,${value.data}`} alt={value.name} />
       : value.kind === 'pdf' ? value.pages?.map(page => <figure key={page.page}><figcaption>第 {page.page} 页</figcaption><img src={`data:image/png;base64,${page.data}`} alt={`${value.name} 第 ${page.page} 页`} /></figure>)
       : <pre>{value.text}</pre>}</div>}
   </li>
 }
-export function TaskAttachmentList({ id, conversation = false, toolbar = false, toolEvents = [], detail }: { id: string; conversation?: boolean; toolbar?: boolean; toolEvents?: ChatToolEvent[]; detail?: TaskGroupDetail }) {
+export function AttachmentProgress({ id }: { id: string }) {
+  const { call } = usePanel(), [error, setError] = useState('')
+  const runs = usePoll(() => call('GET attachment-runs/:id', { id }), [id], rows => rows?.some(run => run.state === 'active') ? 1000 : 15000)
+  async function control(input: string, action: 'pause' | 'resume' | 'skip' | 'retry', batch_id?: string) {
+    setError('')
+    try { await call('POST attachment-runs/:id/:input/control', { id, input, body: { action, batch_id }, idempotency_key: crypto.randomUUID() }); await runs.reload() }
+    catch (error) { setError(error instanceof Error ? error.message : '操作失败。') }
+  }
+  const visible = runs.data?.filter(run => run.saved || run.batches.length || run.failures.length) ?? []
+  if (!visible.length) return null
+  const live = visible.find(run => run.state === 'active'), current = live?.batches.filter(batch => batch.state !== 'skipped')
+  const position = current?.findIndex(batch => batch.state === 'running') ?? -1
+  return <details className="fc-attachment-progress"><summary>{live ? `附件已保存 ${live.saved} 个 · ${position >= 0 ? `正在处理第 ${position + 1}/${current!.length} 批` : '等待安排读取'}` : `附件处理记录（${visible.length}）`}</summary>{visible.map(run => {
+    const planned = run.batches.filter(batch => batch.state !== 'skipped')
+    const active = planned.findIndex(batch => batch.state === 'running'), done = planned.filter(batch => batch.state === 'completed').length
+    const pending = run.batches.filter(batch => batch.state === 'pending').length
+    return <section key={run.id}><p role="status">已保存 {run.saved} 个 · 已处理 {done}/{planned.length} 批{active >= 0 ? ` · 正在处理第 ${active + 1} 批` : pending ? ` · ${pending} 批待处理` : ''} · {{ active: '处理中', paused: '已暂停', completed: '已完成', cancelled: '已取消' }[run.state]}</p>
+      {run.state === 'active' && <Button onClick={() => { void control(run.input_id, 'pause') }}>暂停后续批次</Button>}
+      {pending > 0 && run.state !== 'active' && <Button onClick={() => { void control(run.input_id, 'resume') }}>继续只读处理</Button>}
+      {pending > 0 && <Button onClick={() => { void control(run.input_id, 'skip') }}>跳过剩余批次</Button>}
+      {run.batches.filter(batch => ['unknown', 'failed'].includes(batch.state)).map(batch => <p key={batch.id}>第 {run.batches.indexOf(batch) + 1} 批：{batch.error ?? '读取失败'} <Button onClick={() => { void control(run.input_id, 'retry', batch.id) }}>仅重试此批读取</Button></p>)}
+      {run.failures.map((file, index) => <p key={file.id + ':' + index}>{file.name}：{file.error}</p>)}
+      {run.result && <p>{run.result}</p>}</section>
+  })}{error && <p role="alert">{error}</p>}</details>
+}
+export function TaskAttachmentList({ id, conversation = false, toolbar = false, toolEvents = [], detail, onReference }: { id: string; conversation?: boolean; toolbar?: boolean; toolEvents?: ChatToolEvent[]; detail?: TaskGroupDetail; onReference?: (file: AttachmentRef) => void }) {
   const { call } = usePanel(), { data, error } = usePoll(() => conversation ? call('GET conversations/:id/attachments', { id }) : call('GET task-groups/:id/attachments', { id }), [id, conversation])
   const outputs = usePoll(() => call('GET artifacts', { query: { scope_id: id } }), [id])
   const [preview, setPreview] = useState<Omit<VisualArtifact, 'data' | 'owner'>>()
@@ -110,7 +137,7 @@ export function TaskAttachmentList({ id, conversation = false, toolbar = false, 
   const title = (conversation ? '对话文件' : '任务文件') + (toolEvents.length ? '与工具记录' : '')
   const count = (data?.length ?? 0) + results.length + historyCount + files.length + toolEvents.length
   const content = <>{(error || outputs.error) && <p role="alert">{error?.message ?? outputs.error?.message}</p>}
-    {!!data?.length && <section className="fc-file-group"><h4>输入文件（{data.length}）</h4><ul className="fc-attachments">{data.map(file => <SavedAttachment key={file.id} file={file} />)}</ul></section>}
+    {!!data?.length && <section className="fc-file-group"><h4>输入文件（{data.length}）</h4><ul className="fc-attachments">{data.map(file => <SavedAttachment key={file.id} file={file} onReference={onReference} />)}</ul></section>}
     {(!!results.length || !!historyCount || !!files.length || !!detail?.delivery?.legacy_import_issues?.length) && <section className="fc-file-group"><h4>输出文件（{results.length + historyCount + files.length}）</h4>
       {!!files.length && <ul className="fc-attachments">{files.map(file => <li key={file.id}><span><strong>{file.name}</strong><small>{(file.bytes / 1024).toFixed(1)} KiB</small></span>
         {/^(?:text\/|image\/|application\/(?:pdf|json)$)/.test(file.media_type) && <Button onClick={() => setPreview(file)}>预览</Button>}

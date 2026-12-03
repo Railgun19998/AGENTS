@@ -9,7 +9,8 @@ import { Message, StopTaskButton, useMutation } from './cluster-actions.tsx'
 import { AgentProfilesSection, RuntimeCard, AddLocalRuntime } from './cluster-profiles.tsx'
 import { ProjectSkillsSection } from './cluster-skills.tsx'
 import { MemoryPanel, ProjectMemoryPanel } from './cluster-memory.tsx'
-import { TaskConversation } from './agents.tsx'
+import { TaskConversation, GroupChatMessages } from './agents.tsx'
+import { useMessageOutbox } from './message-outbox.ts'
 import STYLES from './fluent.css?raw'
 import { ProjectPicker, TaskProject, HistoryReferences } from './task-projects.tsx'
 import { EnvelopeEditor, Scope, NativeRequestCard } from './task-approvals.tsx'
@@ -101,6 +102,7 @@ export function TaskDetail({ id, back, showGuidance = true, chatApprovals = fals
   return <TaskLiveProvider id={id}><TaskDetailContent id={id} back={back} showGuidance={showGuidance} chatApprovals={chatApprovals} /></TaskLiveProvider>
 }
 function TaskDetailContent({ id, back, showGuidance, chatApprovals }: { id: string; back: () => void; showGuidance: boolean; chatApprovals: boolean }) {
+  const outbox = useMessageOutbox()
   const { call } = usePanel()
   const { data, error, reload } = useTaskLive(id)
   const agents = usePoll(() => call('GET agent-profiles'), [])
@@ -143,6 +145,7 @@ function TaskDetailContent({ id, back, showGuidance, chatApprovals }: { id: stri
     {task.planning?.kind === 'chat' && <details className="fc-card"><summary>任务记忆</summary><MemoryPanel key={id} detail={data} /></details>}
     {plan && task.planning?.kind !== 'self_check' && <details className="fc-card fc-task-plan">
       <summary>总控工作计划 <span className="fc-muted">v{plan.revision}</span></summary>
+      <p>{plan.steps.some(step => step.role === 'verifier') ? '本轮已安排独立验收。' : '本轮未安排独立验收。'}</p>
       <div className="fc-section-heading"><p>{plan.generated_by ? '由总控 Agent 生成，等待你的阶段确认。' : '历史人工计划；可通过反馈交由总控重新规划。'}</p>{['awaiting_plan_approval', 'preparing_execution', 'awaiting_execution_approval', 'waiting_input'].includes(task.stage) && <Button variant="outline" size="sm" disabled={action.busy} onClick={() => setEditing(true)}>反馈调整</Button>}</div>
       <ol className="fc-plan">{plan.steps.map(step => <li key={step.id}><div className="fc-role-icon"><Icon name={step.role === 'verifier' ? 'shield' : step.role === 'reporter' ? 'message' : 'session'} /></div><div><strong>{step.title}</strong><p>{roleName(step.role)}{step.agent_id ? ` · ${envelope?.bindings?.find(binding => binding.step_id === step.id)?.configuration.agent.name ?? agents.data?.find(agent => agent.id === step.agent_id)?.name ?? '已移除的成员'}` : ''} · {step.id}{step.depends_on.length ? ` · 依赖 ${step.depends_on.join('、')}` : ' · 无前置依赖'}</p><p className="fc-preserve">验收：{step.acceptance}</p></div></li>)}</ol>
       <HistoryReferences taskId={id} steps={plan.steps} />
@@ -167,7 +170,7 @@ function TaskDetailContent({ id, back, showGuidance, chatApprovals }: { id: stri
       {confirm && task.version !== reviewed.task.version && <Message error>任务版本已变化，请返回后重新审阅。当前弹窗保留了你打开时的版本。</Message>}
       {action.error && <Message error>{action.error}</Message>}
     </Modal>
-    {showGuidance && <GuidanceComposer key={id} id={id} />}
+    {showGuidance && <>{outbox.entries.length > 0 && <section className="fc-conversation is-chat"><div className="fc-conversation-scroll"><GroupChatMessages id={id} messages={outbox.merge([], id)} /></div></section>}<GuidanceComposer key={id} id={id} outbox={outbox} /></>}
   </div>
 }
 export function ClusterPage({ initialId, inbox = false, compose, projectId, canCreate = true }: { initialId?: string; inbox?: boolean; compose?: () => void; projectId?: string | null; canCreate?: boolean }) {

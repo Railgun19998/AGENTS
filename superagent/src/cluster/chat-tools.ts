@@ -25,6 +25,7 @@ const prefix = 'master-chat-tools:'
 export class ChatTools {
   private readonly pending = new Map<string, { conversation: string; owner: string; resolve(value: unknown): void }>()
   constructor(private readonly store: Store) {}
+  isLive(requestId: string): boolean { return this.pending.has(requestId) }
   release(messageId: string): void {
     for (const [id, pending] of this.pending) {
       const state = this.state(pending.conversation), request = state.requests.find(item => item.id === id)
@@ -40,9 +41,11 @@ export class ChatTools {
     if (!request || !pending || pending.conversation !== id || pending.owner !== owner || request.state !== 'pending')
       throw new ClusterError(409, 'chat_request_expired', '此工具请求已结束或不属于当前对话，未重复批准。')
     request.state = body.decision === 'approve' ? 'approved' : 'rejected'; this.store.set(prefix + id, state)
-    this.pending.delete(requestId)
-    pending.resolve(request.method === 'item/tool/requestUserInput' ? { answers: body.decision === 'approve' ? body.answers ?? {} : {} }
-      : { decision: body.decision === 'approve' ? 'accept' : 'decline' })
+    this.store.afterCommit(() => {
+      this.pending.delete(requestId)
+      pending.resolve(request.method === 'item/tool/requestUserInput' ? { answers: body.decision === 'approve' ? body.answers ?? {} : {} }
+        : { decision: body.decision === 'approve' ? 'accept' : 'decline' })
+    })
   }
   recover(): void {
     for (const key of this.store.keys(prefix)) {

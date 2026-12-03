@@ -11,7 +11,7 @@ import type { AgentRole } from '../../cluster/model.ts'
 import type { ReasoningConfiguration, RuntimeConfiguration, RuntimeModels } from '../../cluster/configuration-model.ts'
 import { runtimeEnvironment } from '../../cluster/network.ts'
 import { HarnessTools, dshPackagePath, dshPlugin, mountDsh } from './dsh-runtime.ts'
-import { agentInstructions } from './agent-instructions.ts'
+import { agentInstructions, HOST_ACTION_TEXT_INSTRUCTIONS } from './agent-instructions.ts'
 import { EXECUTION_INSTRUCTIONS, stopOwnedProcess, type NativeSession } from './native-session.ts'
 import { stopBackground } from '../background.ts'
 import type { Reasoner, ReasoningResult, LiveTurn, SteeringAck, SteeringDelivery } from './codex-reasoner.ts'
@@ -20,6 +20,7 @@ import { attachmentText, rejectImages } from '../../cluster/attachments.ts'
 import { disjointTokens } from '../../cluster/token-usage.ts'
 import { SINGLE_AGENT_INSTRUCTIONS } from './single-agent.ts'
 import { formattedRun } from './output-format.ts'
+import { visibleText } from './visible-output.ts'
 
 const PROVIDER = 'deepseek-official' // Official Harness route ID, not a model name.
 function checkHost(runtime: RuntimeConfiguration) {
@@ -53,6 +54,7 @@ export async function dshModels(runtime: RuntimeConfiguration, proxy?: Reasoning
 /** Official loop implementation owned by dsh-worker; it never changes the parent process transport. */
 export class DshInProcess implements Reasoner {
   readonly supportsSteering = true
+  readonly capabilities = { steer: 'next_step', intermediate: 'explicit', attribution: 'explicit', streaming: false } as const
   constructor(private readonly options: { apiKey: (runtime: RuntimeConfiguration) => string | undefined; sessionsDirectory?: string; timeout_ms?: number }) {}
   async run(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal,
     configuration?: ReasoningConfiguration, session?: NativeSession, observe?: Parameters<Reasoner['run']>[6]): Promise<ReasoningResult> {
@@ -88,11 +90,18 @@ export class DshInProcess implements Reasoner {
       if (session || configuration?.text_session) entries.push(['dsh-session-persistence-jsonl', { root: resolve(this.options.sessionsDirectory ?? '.local-cluster/dsh-sessions'), compression: 'none' }])
       await mountDsh(ctx, entries)
       ctx.systemPrompt.section({ name: 'workbench:instructions', order: 0, interpolate: false, text: [agentInstructions(role, configuration),
-        session ? EXECUTION_INSTRUCTIONS : '仅进行文本推理，不调用工具、文件、命令或外部操作。',
+        session ? EXECUTION_INSTRUCTIONS : HOST_ACTION_TEXT_INSTRUCTIONS,
         session?.no_subagents ? SINGLE_AGENT_INSTRUCTIONS : '', configuration?.context_protocol,
         `身份 ${role}；最终仅输出符合以下 JSON Schema 的 JSON：${JSON.stringify(schema)}`].filter(Boolean).join('\n\n') })
       ctx.on('agent/error', ({ error }) => { failure = error })
+      let prompting = false, activeThread = ''
+      const visibleBySequence = new Map<number, string>()
       ctx.on('session/event', (_session, event) => {
+        if (!prompting || _session.id !== activeThread) return
+        if (event.type === 'assistant/message') {
+          const text = event.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
+          visibleBySequence.set(event.seq, visibleText(String(safe(text)), configuration, { thread_id: _session.id, message_id: String(event.seq) }))
+        }
         if (event.type === 'assistant/message') configuration?.on_token_usage?.({ id: `${_session.id}:${event.seq}`,
           kind: 'request', counts: disjointTokens(event.data.usage, 'dsh') })
         if (event.type === 'assistant/attempt') {
@@ -127,6 +136,8 @@ export class DshInProcess implements Reasoner {
       const native = handle.agent
       session?.event('session.started', { thread_id: native.id })
       if (!session) configuration?.text_session?.started?.(native.id)
+      const beforeSequence = native.session.snapshotEvents().at(-1)?.seq ?? 0
+      activeThread = native.id; prompting = true
       native.followup({ id: MessageId(randomUUID()), role: 'user', content: [{ type: 'text', text: input }], source: { kind: 'dsh-superagent', form: 'relay' } })
       ctx.on('agent/inbox/claimed', ({ agent, message }) => {
         if (agent.id !== native.id) return
@@ -148,10 +159,10 @@ export class DshInProcess implements Reasoner {
       await native.whenIdle()
       combined.throwIfAborted()
       if (failure) throw failure
-      const last = native.session.snapshotEvents().filter(event => event.type === 'assistant/message').at(-1)
+      const last = native.session.snapshotEvents().filter(event => event.type === 'assistant/message' && event.seq > beforeSequence).at(-1)
       if (last?.type !== 'assistant/message') throw new Error('DSH 没有返回完整回复')
       const text = last.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
-      return { output: safe(text), thread_id: native.id, turn_id: `${native.id}:${last.seq}` }
+      return { output: safe(visibleBySequence.get(last.seq) ?? visibleText(text, configuration, { thread_id: native.id, message_id: String(last.seq) })), thread_id: native.id, turn_id: `${native.id}:${last.seq}` }
     } catch {
       throw new Error(combined.aborted ? 'DSH 调用已取消或超时；请核对真实执行记录，没有自动重放。' : 'DSH 调用未确认成功，请检查宿主、凭据、模型、工具记录与文件；没有自动重放。')
     } finally {
@@ -166,6 +177,7 @@ export class DshInProcess implements Reasoner {
 /** A dedicated owned host keeps DSH's process-global proxy transport and credential scope off the workbench. */
 export class DshReasoner implements Reasoner {
   readonly supportsSteering = true
+  readonly capabilities = { steer: 'next_step', intermediate: 'explicit', attribution: 'explicit', streaming: false } as const
   constructor(private readonly options: ConstructorParameters<typeof DshInProcess>[0]) {}
   async run(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal,
     configuration?: ReasoningConfiguration, session?: NativeSession, observe?: Parameters<Reasoner['run']>[6]): Promise<ReasoningResult> {
@@ -199,6 +211,7 @@ export class DshReasoner implements Reasoner {
               }, () => { if (child.connected) child.send({ type: 'request-response', id: message.id, error: true }, () => {}) })
             }
             else if (message.type === 'usage') configuration.on_token_usage?.(message.usage)
+            else if (message.type === 'visible-message') configuration.visible_output?.emit(message.action, message.source)
             else if (message.type === 'text-session') configuration.text_session?.started(message.id)
             else if (message.type === 'turn') observe?.(message.turn ? { ...message.turn, steer: async (text: string, attachments) => {
               if (signal.aborted || !child.connected) return { state: 'rejected', code: 'turn_ended', message: '原 DSH 宿主已结束。' }
@@ -233,7 +246,9 @@ export class DshReasoner implements Reasoner {
         child.once('close', () => failure || !result ? no(failure ?? new Error('DSH 宿主中断，结果未知；没有自动重放。')) : yes(result))
       })
       if (signal.aborted) stop()
-      if (child.connected) child.send({ type: 'run', role, input, schema, configuration,
+      if (child.connected) child.send({ type: 'run', role, input, schema, configuration: { ...configuration, on_token_usage: undefined, on_runtime_text: undefined,
+        visible_output: configuration.visible_output ? { input_id: configuration.visible_output.input_id } : undefined,
+        text_session: configuration.text_session ? { id: configuration.text_session.id, key: configuration.text_session.key } : undefined },
         key: this.options.apiKey(configuration.runtime), sessionsDirectory: this.options.sessionsDirectory, timeout_ms: this.options.timeout_ms,
         ...session ? { session: { directory: session.directory, read_only: session.read_only, network_access: session.network_access, permission_mode: session.permission_mode, resumed_thread: session.resumed_thread, environment: session.environment, no_subagents: session.no_subagents } } : {},
       }, error => { if (error) { failure = new Error('DSH 启动请求未确认送达，没有自动重发。'); stop() } })

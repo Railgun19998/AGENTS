@@ -2,6 +2,9 @@ import { expect, it, vi } from 'vitest'
 import { resolve } from 'node:path'
 import { NativeCli } from '../src/executor/adapters/cli-native.ts'
 import type { NativeSession } from '../src/executor/adapters/native-session.ts'
+import { agyNative } from '../src/executor/adapters/agy-native.ts'
+import { OutputFormat } from '../src/executor/adapters/output-format.ts'
+import type { LiveTurn } from '../src/executor/adapters/codex-reasoner.ts'
 
 const adapter = (scenario: string) => new NativeCli('antigravity_cli', { binary: process.execPath,
   prefix: [resolve('tests/fixtures/native-cli-server.mjs'), 'agy', scenario], timeout_ms: 5000 })
@@ -9,6 +12,43 @@ const session = (extra: Partial<NativeSession> = {}): NativeSession => ({ direct
   read_only: false, network_access: true, event: () => {}, request: async () => ({ decision: 'accept' }), ...extra })
 const run = (scenario: string, scope = session(), signal = new AbortController().signal) =>
   adapter(scenario).run('analyst', 'Inspect the synthetic fixture.', {}, signal, undefined, scope)
+
+it.each(['multiple-guided', 'multiple-incomplete', 'multiple-invalid', 'multiple-rejected', 'multiple-unguided'])(
+  'keeps complete guided AGY reports separate without hiding invalid output: %s', async scenario => {
+    const schema = { type: 'object', additionalProperties: false, properties: { reply: { type: 'string' }, forward: { type: 'null' },
+      control: { type: 'string', enum: ['resume', 'pause'] }, values: { type: 'array', items: { type: ['number', 'null'] } } }, required: ['reply', 'forward', 'control', 'values'] }
+    const emit = vi.fn(), config = { runtime: { version: 0, path: '', model: '', api_key_env: '' },
+      agent: { id: 'analyst', role: 'analyst' as const, name: 'Analyst', description: '', version: 0, runtime: 'antigravity_cli' as const,
+        model: '', enabled: true, agent_md: '', skills: [], prompts: [] }, visible_output: { input_id: 'root', emit } }
+    let ready!: (turn: LiveTurn) => void
+    const active = new Promise<LiveTurn>(resolve => { ready = resolve })
+    const running = agyNative('Synthetic task', schema, new AbortController().signal, config, session(), {
+      binary: process.execPath, prefix: [resolve('tests/fixtures/native-cli-server.mjs'), 'agy', scenario], timeout_ms: 5000,
+    }, turn => { if (turn) ready(turn) })
+    if (scenario !== 'multiple-unguided') {
+      const delivery = await (await active).steer('Synthetic follow-up')
+      await expect(delivery.confirmation).resolves.toMatchObject({ state: scenario === 'multiple-rejected' ? 'rejected' : 'delivered' })
+    }
+    const result = await running, format = new OutputFormat(schema)
+    if (scenario === 'multiple-guided') expect(format.read(result.output)).toMatchObject({ control: 'pause', values: [0, null], reply: expect.stringContaining('after:') })
+    else expect(() => format.read(result.output)).toThrow()
+    expect(emit).toHaveBeenCalledTimes(scenario === 'multiple-unguided' ? 0 : 1)
+  })
+
+it.each(['intermediate', 'intermediate-quoted'])('emits an independent intermediate message and preserves the %s final report without exposing thought or tool arguments', async scenario => {
+  const emit = vi.fn(), configuration = { runtime: { version: 0, path: '', model: '', api_key_env: '' },
+    agent: { id: 'analyst', role: 'analyst' as const, name: 'Analyst', description: '', version: 0, runtime: 'antigravity_cli' as const,
+      model: '', enabled: true, agent_md: '', skills: [], prompts: [] }, visible_output: { input_id: 'root', emit } }
+  let complete = false
+  const promise = adapter(scenario).run('analyst', 'Synthetic task', {}, new AbortController().signal, configuration, session()).then(result => { complete = true; return result })
+  await vi.waitFor(() => expect(emit).toHaveBeenCalledTimes(1), { interval: 5 })
+  expect(complete).toBe(false)
+  expect(emit.mock.calls[0]![0]).toMatchObject({ id: 'hello', reply_to_input_id: 'steer-input', text: '你好。' })
+  const result = await promise
+  if (scenario === 'intermediate') expect(result.output).toEqual({ state: 'ready', summary: 'original task continued' })
+  else expect(result.output).toMatchObject({ state: 'ready', summary: expect.stringContaining('报告引用 `<agents-message>`：<agents-message>') })
+  expect(emit).toHaveBeenCalledTimes(1)
+})
 
 it('waits for host approval and grants only the requested operation over the same ACP connection', async () => {
   let answer!: (value: unknown) => void

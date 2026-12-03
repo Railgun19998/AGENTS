@@ -1,12 +1,14 @@
 /** Controlled protocol receipts; only the initial execution writes a synthetic file. */
 import { createInterface } from 'node:readline'
-import { appendFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, writeFileSync, readFileSync } from 'node:fs'
 const [runtime, scenario, log, ...args] = process.argv.slice(2)
 const send = value => process.stdout.write(JSON.stringify(runtime === 'agy' && args.includes('acp') ? { jsonrpc: '2.0', ...value } : value) + '\n')
 const chart = { type: 'chart', chart_type: 'bar', title: '数据', labels: ['零值', '未测试'], series: [{ name: '强度', values: [0, null] }] }
-const answer = correction => scenario === 'normalize'
+let enveloped = false
+const report = correction => scenario === 'normalize'
   ? '```json\n' + JSON.stringify({ state: 'ready', summary: '原始结果', blocks: JSON.stringify([chart]) }) + '\n```'
   : JSON.stringify({ state: 'blocked', blocks: [chart], ...correction && scenario !== 'limit' ? { summary: '原记录为受阻。' } : {} })
+const answer = correction => enveloped ? JSON.stringify({ response: JSON.parse(report(correction)) }) : report(correction)
 const trace = (correction, toolsDisabled) => {
   appendFileSync(log, JSON.stringify({ correction, toolsDisabled }) + '\n')
   if (!correction) writeFileSync('executed.txt', 'one synthetic execution')
@@ -14,6 +16,11 @@ const trace = (correction, toolsDisabled) => {
 if (runtime === 'agy' && args.includes('--version')) { process.stdout.write('1.5.20'); process.exit(0) }
 if (runtime === 'agy' && args.includes('--print')) {
   process.stdout.write('cluster-text-guard\tenabled\tPreToolUse\t*\tcommand\tnode deny-tools.cjs\n'); process.exit(0)
+}
+if (runtime === 'agy' && args.includes('--json-schema')) {
+  const schema = JSON.parse(readFileSync(args[args.indexOf('--json-schema') + 1], 'utf8'))
+  if (schema.type !== 'object') { process.stderr.write('Error: invalid --json-schema: schema root must specify "type": "object"\n'); process.exit(1) }
+  enveloped = !!schema.properties?.response
 }
 let correction = false
 createInterface({ input: process.stdin }).on('line', line => {
@@ -47,6 +54,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     if (method === 'session/new') send({ id, result: { sessionId: 'execution', modes: { availableModes: [{ id: 'default' }] } } })
     if (['session/set_mode', 'session/set_model'].includes(method)) send({ id, result: {} })
     if (method === 'session/prompt') {
+      enveloped = !!JSON.parse(params.prompt[0].text.split('\n').at(-1)).properties?.response
       trace(false, false)
       send({ method: 'session/update', params: { sessionId: 'execution', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: answer(false) } } } })
       send({ id, result: { stopReason: 'end_turn' } })

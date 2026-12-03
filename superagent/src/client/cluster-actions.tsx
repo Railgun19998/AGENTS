@@ -12,15 +12,18 @@ export function useMutation(onChanged: () => Promise<unknown>) {
   const { call } = usePanel()
   const [busy, setBusy] = useState(false), [error, setError] = useState('')
   const pending = useRef<{ signature: string; key: string }>(), locked = useRef(false)
-  async function mutate<K extends MutationRoute>(route: K, request: Omit<ApiRequest<K>, 'idempotency_key'>): Promise<ApiResponse<K> | undefined> {
+  async function mutate<K extends MutationRoute>(route: K, request: Omit<ApiRequest<K>, 'idempotency_key'>,
+    accepted?: (result: ApiResponse<K>) => void, commandKey?: string): Promise<ApiResponse<K> | undefined> {
     if (locked.current) return
     const signature = JSON.stringify({ route, request })
-    if (pending.current?.signature !== signature) pending.current = { signature, key: crypto.randomUUID() }
+    if (pending.current?.signature !== signature || commandKey && pending.current?.key !== commandKey) pending.current = { signature, key: commandKey ?? crypto.randomUUID() }
     locked.current = true; setBusy(true); setError('')
     try {
       const result = await call(route, { ...request, idempotency_key: pending.current.key } as ApiRequest<K>)
       pending.current = undefined
-      await onChanged()
+      accepted?.(result)
+      // A failed refresh cannot turn an acknowledged command into an unsent request.
+      try { await onChanged() } catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)) }
       return result
     } catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)); return undefined }
     finally { locked.current = false; setBusy(false) }

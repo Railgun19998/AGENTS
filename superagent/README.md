@@ -2,6 +2,8 @@
 
 AGENTS memory now follows idle background extraction: native conversations remain continuous within a task/work item, eligible sources wait six idle hours, and task summaries are merged in same-project batches. API models have no context compaction yet; the runtime and Agent editors explain this limit. See [memory behavior](docs/project-memory.md).
 
+Independent verification follows the user-approved plan. The master may omit a verifier; completed results then explicitly retain `verification=not_requested`. Plans with a verifier still require independent acceptance. All results retain immutable bytes, versions and SHA-256 hashes. See [optional verifier acceptance](docs/acceptance-optional-verifier-2026-12-03.md).
+
 > 本目录是 **AGENTS** 的实现目录。项目整体说明、本地启动和模型接入见[根目录 README](../README.md)及[模型与运行时接入指南](../docs/model-integration.md)。下文保留原 DSH 插件说明与历史开发记录；涉及本机安装、账户及验收的描述仅代表当时记录。
 
 > **Research prototype for reference only, not an official DeepSeek product.** This code grew out of our team's day-to-day development work, with much of the engineering done by coding agents. Treat it as research code, not production-ready software. It may still contain bugs, and its coding style and engineering practices may be inconsistent. Review and adapt it before using it in your own environment.
@@ -22,9 +24,13 @@ It asks one short question at a time, shows the full plan once, and then install
 
 ## Documentation
 
+Web messages appear immediately inside the scrollable transcript, with **发送中** beneath the same user message. HTTP acknowledgement updates that row and releases the composer before background refresh finishes. Server IDs reconcile saved records without duplicate bubbles or scroll jumps. Failed sends retry their original request and key while preserving a newer draft. See [transcript sending acceptance](docs/acceptance-message-transcript-2026-12-02.md).
+
 The local workspace now provides **新聊天** and **最近对话** for unassigned chats. Project conversations stay in that project's **运行时** view, keeping the main project navigation compact. Ordinary chat is saved independently and creates no task state; enabling **计划模式** explicitly promotes the conversation into a formal task while preserving its context and attachments. All conversations use the existing group-chat display. See [recent-conversation acceptance](docs/acceptance-conversations-2026-11-30.md).
 
-Independent conversation/task scopes share up to seven master-call slots; each scope stays serial, and background memory also occupies a slot with its own one-job limit. Queued cards in ordinary chats and task conversations support guidance and withdrawal. Codex uses native steering, Claude acknowledges original-stream UUIDs, DSH confirms native inbox claims, compatible APIs consume input before their next request, and AGY continues the original process/session after its current native turn. Deferred input stays **等待下一步接收** until confirmed; unknown delivery is never replayed. See [runtime guidance and concurrency acceptance](docs/acceptance-all-runtime-guidance-2026-11-30.md).
+Independent conversation/task scopes share up to seven master-call slots; background memory also occupies a slot with its own one-job limit. Ordinary-chat follow-ups automatically attempt native/next-step steering, with an explicit queue choice; queued cards retain guidance and withdrawal. Codex uses native steering, Claude acknowledges original-stream UUIDs, DSH confirms native inbox claims and compatible APIs consume input before their next request. AGY ACP now sends a prompt to the original running session immediately; only its dedicated strict-text stream waits for the current turn. Unknown delivery is never replayed. See [attachment, QQ and live-guidance acceptance](docs/acceptance-attachment-chat-2026-12-02.md).
+
+Images, PDF pages, Office documents and text/code/CSV share per-input budgets rather than a lifetime eight-file limit. Originals stay in the existing attachment archive; ordinary text sends no historical bodies. New and explicitly referenced inputs are selected by ID, with bounded on-demand reads and observations generated in the normal response. Native history containing source bodies is retired at the next logical input boundary with a text handoff. QQ commands support recent conversations, empty-project selection, creating an empty chat and current binding status without invoking an LLM.
 
 Read the numbered documents in order; each builds only on the ones before it.
 

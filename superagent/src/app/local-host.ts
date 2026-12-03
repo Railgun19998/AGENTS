@@ -14,6 +14,7 @@ import { Effects } from './effects.ts'
 import { HealthBoard } from '../infra/health.ts'
 import { NativeDispatcher } from '../executor/dispatcher.ts'
 import { LocalAssets } from './local-assets.ts'
+import { QQBridge } from '../cluster/qq-bridge.ts'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const port = Number(process.env.CLUSTER_LOCAL_PORT ?? 4178)
@@ -28,12 +29,14 @@ const engine = new Engine({ repo: store, policy: () => ({ version: 'local-develo
   executor: native.port, clusterExecution: native.policy, outbox: { send: unavailable, status: () => undefined, withdraw: () => {} } })
 native.attach(engine)
 const orchestrator = new Orchestrator(store, engine, new CodexReasoner({ directory: resolve(root, 'planning') }), new AgyReasoner({ directory: resolve(root, 'planning') }), effects, resolve(root, '..', '.env.local'))
-const handle = managementHandler(clusterRoutes(store, engine, orchestrator, resolve(root, '..', '.env.local'), native), port)
+const qq = new QQBridge(store, engine, orchestrator, effects, resolve(root, '..', '.env.local'), native)
+const handle = managementHandler(clusterRoutes(store, engine, orchestrator, resolve(root, '..', '.env.local'), native, qq), port)
 native.recover(); effects.start()
 const tick = setInterval(() => effects.kick(), 1000)
 orchestrator.recover()
 const assets = new LocalAssets(resolve(root, 'app'))
-const html = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>Agent Cluster · 本地协作工作台</title></head><body><div id="root"></div><script type="module" src="/local-ui.js"></script></body></html>'
+const favicon = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" rx="6" fill="#005fb8"/><svg x="4" y="4" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v14H4zM8 10l3 2-3 2M13 15h3"/></svg></svg>')
+const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>AGENTS</title><link rel="icon" type="image/svg+xml" href="${favicon}"></head><body><div id="root"></div><script type="module" src="/local-ui.js"></script></body></html>`
 const server = createServer((req, res) => {
   const path = new URL(req.url ?? '/', 'http://localhost').pathname
   if (path.startsWith('/orchestrator/')) { void handle(req, res); return }
@@ -46,9 +49,9 @@ const server = createServer((req, res) => {
   else if (!assets.serve(path, req, res, headers)) { res.writeHead(404); res.end() }
 })
 server.on('error', error => {
-  console.error(error.message); clearInterval(tick); native.close(); orchestrator.close()
+  console.error(error.message); clearInterval(tick); qq.close(); native.close(); orchestrator.close()
   void effects.drain().then(() => store.close()); process.exitCode = 1
 })
-server.listen(port, '127.0.0.1', () => { console.log(`Agent Cluster: http://127.0.0.1:${port}\nNative execution requires approved Agent snapshots and project scope; local access only.`) })
-const stop = () => { clearInterval(tick); native.close(); orchestrator.close(); server.close(() => { void effects.drain().then(() => store.close()) }) }
+server.listen(port, '127.0.0.1', () => { qq.start(); console.log(`Agent Cluster: http://127.0.0.1:${port}\nNative execution requires approved Agent snapshots and project scope; local access only.`) })
+const stop = () => { clearInterval(tick); qq.close(); native.close(); orchestrator.close(); server.close(() => { void effects.drain().then(() => store.close()) }) }
 process.once('SIGINT', stop); process.once('SIGTERM', stop)

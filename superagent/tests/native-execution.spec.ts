@@ -35,7 +35,8 @@ it.each(['null', 'visual'])('transports Codex worker %s blocks through strict sc
   const orchestrator = new Orchestrator(h.store, h.engine, master, master, h.effects); clean.push(() => orchestrator.close())
   const detail = h.approve(h.create(['executor'])); h.effects.start(); await h.effects.idle()
   const final = h.engine.taskGroup(detail.task.id, 'owner')
-  expect(final.task.stage).toBe('verifying'); expect(final.task.reply).toBe('成果已生成，等待验收。')
+  expect(final.task.stage).toBe('completed'); expect(final.delivery!.manifest!.verification).toBe('not_requested')
+  expect(final.task.reply).toBe('成果已生成，等待验收。')
   expect(final.work_items[0]!.outcome).toBe('completed'); expect(master.run).toHaveBeenCalledTimes(1)
   const report = h.store.tickets.get(final.work_items[0]!.id)!.assignments.at(-1)!.report!
   const reply = h.store.memory.entries.list(detail.task.id, '').find(entry => entry.kind === 'agent.reply' && entry.actor === 'orchestrator')!
@@ -328,7 +329,7 @@ it('executes the explicitly selected custom-role Agent and retains its approved 
   expect(detail.envelope!.bindings![0]!.configuration.agent.id).toBe(chosen.id)
   h.settings.deleteAgent(chosen.id, { expected_version: chosen.version }, identity())
   h.approve(detail); h.effects.start(); await h.effects.idle()
-  expect(run).toHaveBeenCalledTimes(1); expect(h.engine.taskGroup(detail.task.id, 'owner').task.stage).toBe('verifying')
+  expect(run).toHaveBeenCalledTimes(1); expect(h.engine.taskGroup(detail.task.id, 'owner').task.stage).toBe('completed')
   const exchanges = h.store.cluster.events.list(0, detail.task.id).filter(event => event.type.startsWith('collaboration.'))
   expect(exchanges.map(event => event.type)).toEqual(['collaboration.command', 'collaboration.reply'])
   expect(exchanges.every(event => event.data.agent_name === '第二位核查员' && event.data.agent_id === chosen.id)).toBe(true)
@@ -442,11 +443,11 @@ it('has the master relay a worker question and explain results, with owner repli
     expect(role).toBe('orchestrator'); expect(session).toBeUndefined()
     const context = JSON.parse(input)
     expect(context.purpose).toBe('master_communication')
-    if (context.questions.length) {
+    if (context.questions?.length) {
       await gate
       return { thread_id: 'master-question', turn_id: 'q', output: { reply: '我需要确认汇报听众。', questions: [{ id: 'audience', question: '这次演讲面向哪些人？' }] } }
     }
-    return { thread_id: 'master-result', turn_id: 'r', output: { reply: '演讲稿已生成于 speech.md，等待成果验收。', questions: [] } }
+    return { thread_id: 'master-result', turn_id: 'r', output: { reply: '演讲稿已生成于 speech.md，未独立验收。', questions: [] } }
   }) } satisfies Reasoner
   const orchestrator = new Orchestrator(h.store, h.engine, master, master, h.effects); clean.push(() => orchestrator.close())
   const detail = h.approve(h.create(['reporter'])); h.effects.start()
@@ -464,7 +465,7 @@ it('has the master relay a worker question and explain results, with owner repli
   expect(h.dispatcher.respond(detail.task.id, pending.id, response, command)).toEqual({ answered: pending.id })
   await h.effects.idle()
   const final = h.engine.taskGroup(detail.task.id, 'owner')
-  expect(final.task).toMatchObject({ stage: 'verifying', reply: '演讲稿已生成于 speech.md，等待成果验收。' })
+  expect(final.task).toMatchObject({ stage: 'completed', reply: '演讲稿已生成于 speech.md，未独立验收。' })
   expect(readFileSync(join(h.directory, 'speech.md'), 'utf8')).toContain('项目组')
   expect(h.store.memory.entries.list(detail.task.id, '').filter(entry => entry.kind === 'agent.reply').every(entry => entry.role === 'orchestrator')).toBe(true)
   const ticketId = final.task.ticket_ids[0]!, assignmentId = h.store.tickets.get(ticketId)!.assignments.at(-1)!.id
@@ -491,7 +492,7 @@ it('discards a late master reply when the task is cancelled', async () => {
   const master: Reasoner = { run: async () => { await new Promise<void>(resolve => { release = resolve });
     return { thread_id: 'master', turn_id: 'turn', output: { reply: '迟到的总控说明', questions: [] } } } }
   const orchestrator = new Orchestrator(h.store, h.engine, master, master, h.effects); clean.push(() => orchestrator.close())
-  const detail = h.approve(h.create(['reporter'])); h.effects.start()
+  const detail = h.approve(h.create(['verifier'])); h.effects.start()
   await vi.waitFor(() => expect(release).toBeDefined())
   const current = h.engine.taskGroup(detail.task.id, 'owner')
   orchestrator.cancel(detail.task.id)
@@ -573,7 +574,7 @@ it('resumes an existing native thread only after an explicit owner command, keep
   await h.effects.idle()
   expect(calls).toBe(2)
   const final = h.engine.taskGroup(detail.task.id, 'owner')
-  expect(final.work_items[0]!.attempts).toBe(2); expect(final.task.stage).toBe('verifying')
+  expect(final.work_items[0]!.attempts).toBe(2); expect(final.task.stage).toBe('completed')
 })
 it('retains native file and command tools under an offline grant, records events and answers native approvals', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'native-codex-')); clean.push(() => rmSync(directory, { recursive: true, force: true }))
@@ -615,7 +616,7 @@ it.each(['ask', 'auto', 'full'] as const)('passes %s permissions through the rea
   const adapter = new CodexReasoner({ binary: process.execPath, prefix: [resolve('tests/fixtures/native-codex-server.mjs'), `permission-${mode}`], timeout_ms: 5000 })
   const h = host(adapter), detail = h.approve(h.create(['analyst'], 'native', undefined, mode))
   h.effects.start(); await h.effects.idle()
-  expect(h.engine.taskGroup(detail.task.id, 'owner').task.stage).toBe('verifying')
+  expect(h.engine.taskGroup(detail.task.id, 'owner').task.stage).toBe('completed')
   expect(readFileSync(join(h.directory, 'native-result.txt'), 'utf8')).toBe('native tool output')
 })
 

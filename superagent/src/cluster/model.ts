@@ -42,6 +42,7 @@ export interface Reachability {
 export interface PlanningJob {
   id: string; kind: 'plan' | 'self_check' | 'chat' | 'diagnostic'; state: 'queued' | 'running' | 'failed' | 'completed' | 'cancelled'; feedback: string
   retry_kind?: 'plan' | 'self_check' | 'chat'
+  attachment_ids?: string[]
   error?: string; diagnostic?: import('./planning-error.ts').PlanningDiagnostic; checks?: Reachability[]
 }
 export interface ExecutionScope {
@@ -118,11 +119,13 @@ export interface Versioned { expected_version: number }
 export interface CreateTask { title: string; goal: string; project_id?: string; permission_mode?: import('./workflow-permissions.ts').PermissionMode }
 export interface SubmitGoal { goal: string; mode?: 'agent' | 'plan'; project_id?: string; attachment_ids?: string[]; permission_mode?: import('./workflow-permissions.ts').PermissionMode }
 export interface RequestPlan extends Versioned { feedback: string; attachment_ids?: string[]; intent?: 'diagnose' | 'retry' }
-export interface TaskMessageInput { text: string; attachment_ids?: string[] }
+export interface TaskMessageInput { text: string; attachment_ids?: string[]; reference_attachment_ids?: string[] }
 export interface TaskMessage {
+  qq?: import('./qq-model.ts').QQSource
   id: string; task_id: string; actor: string; key: string; hash: string; text: string; created_at: string
   state: 'queued' | 'running' | 'replied' | 'failed' | 'unknown' | 'cancelled' | 'steering' | 'steered' | 'withdrawn'
   attachment_ids?: string[]; reply?: string; error?: string; blocks?: import('./visual-model.ts').VisualBlock[]
+  reference_attachment_ids?: string[]
   forwarded?: import('./steering.ts').SteeringReceipt
   steering?: import('./steering.ts').SteeringReceipt
   steering_key?: string; steering_target_id?: string

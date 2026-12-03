@@ -1,0 +1,86 @@
+/** Deterministic approval presentation. Frozen domain objects remain authoritative. */
+import type { TaskGroupDetail, ExecutionScope } from './model.ts'
+import { roleName } from './configuration-model.ts'
+import { permissionLabel } from './workflow-permissions.ts'
+
+export interface QQApprovalCard { title: string; blocks: string[]; summary?: string }
+const runtimeName = (value: string) => ({ agent_profiles: '按各 Agent 配置', antigravity_cli: 'Antigravity', codex_app_server: 'Codex', claude_cli: 'Claude', dsh: 'DSH' }[value] ?? value)
+const length = (text: string) => Array.from(text).length
+
+function scopeBlocks(scope: ExecutionScope, detail: TaskGroupDetail): string[] {
+  const environment = scope.environment
+  return [
+    ['执行范围', `工作目录：${scope.working_directory}`, `操作权限：${permissionLabel(detail.task.permission_mode ?? scope.permission_mode)}`,
+      `工具权限：${scope.tools.map(tool => ({ native: '原生工具', 'native-read-only': '原生工具 · 只读' }[tool] ?? tool)).join('、') || '未授权工具'}`,
+      `允许联网：${scope.network_access ? '是' : '否'}`, `最大并行数：${scope.max_workers}`, `执行入口：${runtimeName(scope.runtime)}`,
+      `执行环境：${!environment || environment.kind === 'local' ? '本机' : environment.kind === 'conda' ? `Conda\n解释器：${environment.executable}\n环境目录：${environment.prefix}` : `容器 ${environment.container_id}\n容器目录：${environment.directory}\n容器入口：${environment.executable}`}`].join('\n'),
+    `对外数据范围：${scope.external_data}`,
+  ]
+}
+
+export function stageApprovalCard(detail: TaskGroupDetail, stage: 'plan' | 'execution', agentName: (id: string) => string | undefined): QQApprovalCard {
+  const plan = detail.plan, blocks: string[] = []
+  if (stage === 'plan' && plan) {
+    blocks.push(`计划共 ${plan.steps.length} 步。确认计划后仍需单独确认执行范围。\n${plan.steps.some(step => step.role === 'verifier') ? '本轮已安排独立验收。' : '本轮未安排独立验收。'}`)
+    const index = (id: string) => { const step = plan.steps.findIndex(step => step.id === id); return step < 0 ? id : `第 ${step + 1} 步` }
+    for (const [i, step] of plan.steps.entries()) {
+      const binding = detail.envelope?.bindings?.find(binding => binding.step_id === step.id)?.configuration.agent
+      blocks.push([`步骤 ${i + 1}：${step.title}`, `执行者：${binding?.name ?? ((step.agent_id && agentName(step.agent_id)) || roleName(step.role))}`,
+        `依赖：${step.depends_on.map(index).join('、') || '无'}`, `验收标准：${step.acceptance}`].join('\n'))
+      for (const reference of step.references ?? []) blocks.push(`步骤 ${i + 1} 的参考要求：${reference.text}`)
+    }
+  }
+  const scope = detail.envelope ?? plan?.execution
+  if (scope) blocks.push(...scopeBlocks(scope, detail))
+  if (stage === 'execution') for (const binding of detail.envelope?.bindings ?? []) {
+    const { agent, runtime } = binding.configuration
+    const step = plan?.steps.find(step => step.id === binding.step_id)
+    blocks.push([`执行者：${agent.name}${step ? ` · ${step.title}` : ''}`, `运行时：${runtimeName(agent.runtime)}`,
+      `模型：${agent.model || runtime.model || '原生默认模型'}`, `配置版本：${agent.version}`,
+      ...(agent.skills.length ? [`Skill：${agent.skills.map(skill => skill.name).join('、')}`] : [])].join('\n'))
+  }
+  const brief = (text: string) => Array.from(text).slice(0, 70).join('') + (length(text) > 70 ? '…' : '')
+  const summary = stage === 'plan' && plan ? [`计划概览 · 共 ${plan.steps.length} 步`, plan.steps.some(step => step.role === 'verifier') ? '本轮已安排独立验收。' : '本轮未安排独立验收。',
+    ...plan.steps.slice(0, 5).map((step, index) => `${index + 1}. ${brief(step.title)}`),
+    ...(plan.steps.length > 5 ? [`其余 ${plan.steps.length - 5} 步见详情。`] : []), '请查看完整验收标准、参考要求及执行范围后决定。'].join('\n')
+    : '执行范围包含多项内容，请查看完整目录、工具、联网、对外数据和执行者配置后决定。'
+  return { title: stage === 'plan' ? '待确认：任务计划' : '待确认：执行范围', blocks, summary }
+}
+
+const labels: Record<string, string> = { command: '完整命令', cwd: '工作目录', reason: '申请原因', justification: '申请理由',
+  questions: '补充问题', question: '问题', header: '主题', options: '可选答案', label: '选项', description: '说明', id: '问题编号',
+  path: '路径', paths: '路径', changes: '文件变更', diff: '变更内容', grantRoot: '授权目录', permissions: '申请权限',
+  additionalPermissions: '附加权限', network: '网络', fileSystem: '文件系统', read: '读取', write: '写入', tool: '工具',
+  toolName: '工具', toolInput: '工具参数', input: '输入', arguments: '参数', availableDecisions: '可用决定', proposedExecpolicyAmendment: '建议命令规则' }
+function fields(value: unknown, prefix = ''): string[] {
+  if (typeof value === 'string' && /完整命令：|变更内容：/.test(prefix)) {
+    const fence = '`'.repeat(Math.max(3, ...Array.from(value.matchAll(/`+/g), match => match[0].length + 1)))
+    return [`${prefix}\n${fence}\n${value}\n${fence}`]
+  }
+  if (value === null || typeof value !== 'object') return [`${prefix}${typeof value === 'boolean' ? value ? '是' : '否' : String(value)}`]
+  if (Array.isArray(value)) return value.length ? value.flatMap((item, index) => fields(item, `${prefix}${index + 1}. `)) : [`${prefix}无`]
+  return Object.entries(value).flatMap(([key, item]) => fields(item, `${prefix}${labels[key] ?? key}：`))
+}
+export function toolApprovalCard(method: string, params: Record<string, unknown>, actor: string, reply?: string): QQApprovalCard {
+  // Transport IDs never describe the operation being authorized; all other parameters stay visible.
+  const entries = Object.entries(params).filter(([key]) => !['threadId', 'turnId', 'itemId', 'approvalId', 'thread_id', 'turn_id'].includes(key))
+  return { title: method === 'item/tool/requestUserInput' ? '需要你的补充' : method === 'item/commandExecution/requestApproval' ? '待确认：命令执行' : method === 'item/fileChange/requestApproval' ? '待确认：文件修改' : '待确认：工具操作',
+    summary: '请求包含多项内容，请查看完整详情后处理。',
+    blocks: [`执行者：${actor}`, ...(['item/tool/requestUserInput', 'item/commandExecution/requestApproval', 'item/fileChange/requestApproval'].includes(method) ? [] : [`请求类型：${method}`]),
+      ...(reply ? [reply] : []), ...entries.flatMap(([key, value]) => fields(value, `${labels[key] ?? key}：`))] }
+}
+
+export function approvalPages(card: QQApprovalCard): { pages: string[]; reviewable: boolean } {
+  const pages: string[] = []; let current = ''
+  for (const block of card.blocks) {
+    // Split only at explicit field/line boundaries. An oversized line requires web review, never truncation.
+    const units = length(block) <= 1200 || block.includes('```') ? [block] : block.split('\n')
+    if (units.some(unit => length(unit) > 1200)) return { pages: ['必要内容过长，无法在 QQ 单页完整展示。请在网页完整审阅；QQ 仍可拒绝此请求。'], reviewable: false }
+    for (const unit of units) {
+      if (current && length(current + '\n\n' + unit) > 1200) { pages.push(current); current = '' }
+      current = current ? current + '\n\n' + unit : unit
+    }
+  }
+  if (current) pages.push(current)
+  return { pages: pages.length > 1 && card.summary ? [card.summary, ...pages] : pages.length ? pages : ['请在网页审阅此请求。'], reviewable: pages.length > 0 }
+}

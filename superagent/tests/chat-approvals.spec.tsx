@@ -62,6 +62,7 @@ it('approves the reviewed plan and frozen execution scope with one confirmation 
   await render(id)
   expect(dialog()?.getAttribute('aria-label')).toBe('总控请求确认计划与执行范围')
   expect(dialog()?.textContent).toContain('核查材料')
+  expect(dialog()?.textContent).toContain('本轮未安排独立验收。')
   expect(dialog()?.textContent).toContain('保留 Strength=0 和 null')
   expect(dialog()?.textContent).toContain(detail.plan!.hash)
   expect(host.store.cluster.approvals.list(id)).toEqual([])

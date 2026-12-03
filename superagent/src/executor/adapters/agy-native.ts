@@ -5,12 +5,38 @@ import { runtimeEnvironment } from '../../cluster/network.ts'
 import { runtimeEntry } from '../../cluster/runtime-entry.ts'
 import { agyTokens } from '../../cluster/token-usage.ts'
 import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
-import type { ReasoningResult } from './codex-reasoner.ts'
+import type { ReasoningResult, SteeringAck } from './codex-reasoner.ts'
 import { spawnEnvironment } from './environment-process.ts'
 import { stopOwnedProcess, type NativeSession } from './native-session.ts'
 import { attachmentImages, attachmentText, AttachmentError } from '../../cluster/attachments.ts'
 import { agyChatGuard, delegationTool } from './single-agent.ts'
-import { GuidanceInbox, guidanceAccepted } from './guidance-inbox.ts'
+import { outputParser } from './visible-output.ts'
+import { OutputFormat } from './output-format.ts'
+class AgyRpcRejection extends Error {}
+
+/** ACP may omit message IDs while a steered prompt produces another final report. */
+function guidedOutput(text: string, schema: Record<string, unknown>, accepted: number): unknown {
+  if (!accepted) return text
+  const format = new OutputFormat(schema), reports: unknown[] = []
+  let start = 0, depth = 0, quoted = false, escaped = false
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index]!
+    if (!depth) {
+      if (/\s/.test(char)) continue
+      if (char !== '{') return text
+      start = index
+    }
+    if (quoted) { if (escaped) escaped = false; else if (char === '\\') escaped = true; else if (char === '"') quoted = false }
+    else if (char === '"') quoted = true
+    else if (char === '{' || char === '[') depth++
+    else if ((char === '}' || char === ']') && --depth === 0) {
+      // Never salvage an earlier answer from invalid trailing output or skip an invalid report.
+      try { reports.push(format.read(text.slice(start, index + 1))) } catch { return text }
+      if (reports.length > accepted + 1) return text
+    }
+  }
+  return !depth && reports.length > 1 ? reports.at(-1) : text
+}
 
 export async function agyNative(input: string, schema: Record<string, unknown>, signal: AbortSignal,
   configuration: ReasoningConfiguration | undefined, session: NativeSession,
@@ -24,9 +50,12 @@ export async function agyNative(input: string, schema: Record<string, unknown>, 
   const closed = new Promise<void>(resolve => child.once('close', () => resolve()))
   const lines = createInterface({ input: child.stdout })
   let sequence = 0, bytes = 0, thread = session.resumed_thread ?? '', prompting = false, terminal = false, answer = '', messageId = ''
+  const outputSource: { thread_id?: string; message_id?: string } = {}
+  let visible = outputParser(configuration, outputSource)
   let failure: Error | undefined, denied = false, denialSummary = '', configOptions: any[] = []
   const pending = new Map<number, { resolve(value: any): void; reject(error: Error): void }>()
-  const guidance = new GuidanceInbox()
+  let acceptingGuidance = false, primaryPromptId = -1, guidanceCount = 0, acceptedGuidance = 0
+  const guiding = new Set<Promise<SteeringAck>>()
   const permissions = new Set<string | number>(), tools = new Map<string, Record<string, any>>()
   const fail = (message: string) => {
     if (terminal) return
@@ -100,7 +129,8 @@ export async function agyNative(input: string, schema: Record<string, unknown>, 
       const request = pending.get(message.id)
       if (!request) return
       pending.delete(message.id)
-      if (message.error) request.reject(new Error(`原生 AGY 协议请求失败（${Number.isInteger(message.error.code) ? message.error.code : 'unknown'}）。`))
+      if (message.id === primaryPromptId) acceptingGuidance = false
+      if (message.error) request.reject(new AgyRpcRejection(`原生 AGY 协议请求失败（${Number.isInteger(message.error.code) ? message.error.code : 'unknown'}）。`))
       else request.resolve(message.result)
       return
     }
@@ -122,10 +152,16 @@ export async function agyNative(input: string, schema: Record<string, unknown>, 
       fail('原生 AGY 改变了已批准的权限模式，已停止调用。'); return
     }
     if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
-      if (update.messageId && messageId && update.messageId !== messageId) answer = ''
+      try {
+        if (update.messageId && messageId && update.messageId !== messageId) { visible?.finish(); visible = outputParser(configuration, outputSource); answer = '' }
+        outputSource.thread_id = thread; outputSource.message_id = update.messageId
+        configuration?.on_runtime_text?.({ type: 'delta', thread_id: thread, message_id: update.messageId, text: update.content.text })
+        visible?.push(update.content.text)
+      } catch { fail('AGY 中间输出协议无效或无法保存，已停止调用。'); return }
       messageId = update.messageId ?? messageId
       answer += update.content.text
     } else if (['tool_call', 'tool_call_update'].includes(update?.sessionUpdate)) {
+      try { visible?.finish(); visible = outputParser(configuration, outputSource) } catch { fail('AGY 中间输出尚未完整结束。'); return }
       tools.set(update.toolCallId, { ...tools.get(update.toolCallId), ...update })
       answer = ''; messageId = ''
       record('native.tool', update)
@@ -169,44 +205,52 @@ export async function agyNative(input: string, schema: Record<string, unknown>, 
     if (failure) throw failure
     clearTimeout(startup); prompting = true
     const turnId = `${thread}:${randomUUID()}`
-    observe?.({ thread_id: thread, turn_id: turnId, delivery: 'next_turn', steer: async (text, attachments) => {
-      if (terminal || signal.aborted) return { state: 'rejected', code: 'turn_ended', message: '原 AGY 调用已结束。' }
-      if (attachmentImages(attachments).length && init.agentCapabilities?.promptCapabilities?.image !== true)
-        throw new AttachmentError('AGY 当前会话不支持图片补充输入。')
-      return guidance.enqueue(text, attachments)
-    } })
-    let prompt: any[] = [{ type: 'text', text:
-      `${input}\n\n最终只返回符合以下 JSON Schema 的 JSON 对象，不要 Markdown 围栏或额外文字。权限被拒绝时如实报告：\n${JSON.stringify(schema)}` },
+    const prompt: any[] = [{ type: 'text', text:
+      `${input}\n\n${configuration?.visible_output ? '中间答复使用已约定的独立emit_user_message动作帧；不要把动作帧拼入最终JSON。' : ''}最终只返回符合以下 JSON Schema 的 JSON 对象，不要 Markdown 围栏或额外文字。权限被拒绝时如实报告：\n${JSON.stringify(schema)}` },
       ...images.map(file => ({ type: 'image', mimeType: file.media_type, data: file.data }))]
-    let result: any
-    for (let round = 0; ; round++) {
-      signal.throwIfAborted()
-      if (round >= 32) throw new Error('AGY 补充输入已达到本次调用上限。')
-      answer = ''; messageId = ''
-      const supplemental = round ? guidance.take() : []
-      if (round) prompt = supplemental.flatMap(item => [{ type: 'text', text: attachmentText(item.text, item.attachments) },
-        ...attachmentImages(item.attachments).map(file => ({ type: 'image', mimeType: file.media_type, data: file.data }))])
-      result = await rpc('session/prompt', { sessionId: thread, prompt })
-      if (failure) throw failure
-      if (result?.stopReason !== 'end_turn') throw new Error('原生 AGY 本轮未成功结束，未自动重试。')
-      for (const item of supplemental) item.confirm(guidanceAccepted)
-      try { configuration?.on_token_usage?.({ id: `${turnId}:${round}`, kind: 'request', counts: agyTokens({
-        total_tokens: result?.usage?.totalTokens, output_tokens: result?.usage?.outputTokens }) }) }
-      catch { throw new Error('原生 AGY Token 用量无法保存，调用已停止。') }
-      if (!guidance.waiting) break
-    }
+    // AGY ACP accepts session/prompt during a running turn as steering, not a second turn.
+    // https://antigravity.google/docs/ide/extensions/acp/#work-with-the-agent
+    primaryPromptId = sequence + 1; acceptingGuidance = true
+    const running = rpc('session/prompt', { sessionId: thread, prompt })
+    observe?.({ thread_id: thread, turn_id: turnId, delivery: 'native', steer: async (text, attachments) => {
+      if (!acceptingGuidance || terminal || signal.aborted) return { state: 'rejected', code: 'turn_ended', message: '原 AGY 轮次已结束，未发送。' }
+      if (attachmentImages(attachments).length && init.agentCapabilities?.promptCapabilities?.image !== true)
+        return { state: 'rejected', code: 'image_unsupported', message: 'AGY 当前会话不支持图片补充输入，未发送。' }
+      if (++guidanceCount > 32) return { state: 'rejected', code: 'guidance_full', message: '当前轮次的引导已达上限，请等待结束。' }
+      const confirmation: Promise<SteeringAck> = rpc('session/prompt', { sessionId: thread, prompt: [
+        { type: 'text', text: attachmentText(text, attachments) },
+        ...attachmentImages(attachments).map(file => ({ type: 'image', mimeType: file.media_type, data: file.data })),
+      ] }).then(result => {
+        if (result?.stopReason !== 'end_turn') return { state: 'unknown' as const, code: 'receipt_mismatch', message: 'AGY 未返回有效引导回执，结果未知；未自动重发。' }
+        acceptedGuidance++
+        return { state: 'delivered' as const, code: 'runtime_accepted', message: 'AGY 原活动轮次已接收引导；是否落实请查看后续结果。' }
+      },
+      error => error instanceof AgyRpcRejection
+        ? { state: 'rejected' as const, code: 'runtime_rejected', message: 'AGY 拒绝了本次引导，未自动重发。' }
+        : { state: 'unknown' as const, code: 'receipt_lost', message: 'AGY 引导回执丢失，结果未知；未自动重发。' })
+      guiding.add(confirmation); void confirmation.finally(() => guiding.delete(confirmation))
+      return { state: 'queued', code: 'native_prompt_sent', message: '引导已写入原 ACP 连接，等待运行时确认。', confirmation }
+    } })
+    const result = await running
+    acceptingGuidance = false
+    if (failure) throw failure
+    if (result?.stopReason !== 'end_turn') throw new Error('原生 AGY 本轮未成功结束，未自动重试。')
+    await Promise.all([...guiding])
+    try { configuration?.on_token_usage?.({ id: turnId, kind: 'request', counts: agyTokens({
+      total_tokens: result?.usage?.totalTokens, output_tokens: result?.usage?.outputTokens }) }) }
+    catch { throw new Error('原生 AGY Token 用量无法保存，调用已停止。') }
     let output: unknown
     if (denied) {
       const summary = `AGY 原生工具权限请求未获批准；被拒绝的操作未执行。\n${denialSummary}\n请核对工具请求与记录；未自动重放。`
       output = session.no_subagents ? { response: { title: '工具权限未获批准', reply: summary } } : { state: 'blocked', summary }
     }
-    else output = answer
+    else output = guidedOutput(visible?.finish() ?? answer, schema, acceptedGuidance)
     record('native.result', { thread_id: thread, usage: result.usage ?? null })
     if (failure) throw failure
     terminal = true
     return { output, thread_id: thread, turn_id: turnId }
   } finally {
-    observe?.(undefined); guidance.close()
+    observe?.(undefined); acceptingGuidance = false
     terminal = true; clearTimeout(timeout); clearTimeout(startup); signal.removeEventListener('abort', onAbort)
     lines.close(); await stopOwnedProcess(child); await closed
   }

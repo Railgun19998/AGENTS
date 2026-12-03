@@ -21,6 +21,8 @@ export type DeliveryCheck = DeliveryOutput['checks'][number] & {
 }
 export interface DeliveryManifest {
   id: string; hash: string; plan_hash: string; artifact_ids: string[]; check_ids: string[]; created_at: string
+  /** Absent on historical independently accepted manifests. Self-check evidence remains in worker reports. */
+  verification?: 'passed' | 'not_requested'
   confirmed_at?: string; confirmed_by?: string
   completed_at?: string
 }

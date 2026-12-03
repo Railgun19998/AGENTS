@@ -59,6 +59,19 @@ it('shows completed files and evidence without a delivery confirmation action', 
   expect(container.textContent).not.toContain('确认交付'); expect(document.querySelector('[role="dialog"]')).toBeNull()
   expect(posts).toEqual([])
 })
+it('shows completed results without independent acceptance and never invents a self-check', async () => {
+  detail.task.stage = 'completed'
+  detail.delivery!.manifest = { ...detail.delivery!.manifest!, verification: 'not_requested', check_ids: [], completed_at: new Date().toISOString() }
+  detail.delivery!.checks = []
+  await act(async () => root.render(<View />))
+  expect(container.textContent).toContain('任务已完成 · 未独立验收')
+  expect(container.textContent).not.toContain('已通过独立验收')
+  expect(container.textContent).not.toContain('待独立验收')
+  expect(container.textContent).not.toContain('已自检')
+  expect(container.textContent).toContain(detail.delivery!.artifacts[0]!.sha256)
+  expect(container.querySelector('a')!.getAttribute('href')).toContain('/results/result-file/download')
+  expect(posts).toEqual([])
+})
 it('never opens a delivery approval modal for a legacy pending snapshot', async () => {
   await act(async () => root.render(<View chat />)); await flush()
   expect(document.querySelector('[role="dialog"]')).toBeNull()

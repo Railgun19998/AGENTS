@@ -9,10 +9,12 @@ import type { RequestPlan, TaskMessage, TaskMessageInput } from '../cluster/mode
 import { useAttachmentDraft } from './attachments.tsx'
 import { WorkflowPermissionBadge } from './workflow-permissions.tsx'
 import { MessageStatus } from './chat-status.tsx'
+import { steeringLabel } from './steering-status.ts'
+import type { MessageOutbox } from './message-outbox.ts'
 import { taskPollDelay, useTaskLive } from './task-live.tsx'
 
 type Pending = { key: string } & ({ kind: 'plan'; body: RequestPlan } | { kind: 'master'; body: TaskMessageInput } | { kind: 'direct'; body: SteeringInput })
-export function QueuedMessage({ id, message, targets, changed, conversation = false }: { id: string; message: Pick<TaskMessage, 'id' | 'text' | 'state' | 'attachment_ids' | 'error'>; targets: SteeringTarget[]; changed: () => Promise<unknown>; conversation?: boolean }) {
+export function QueuedMessage({ id, message, targets, changed, conversation = false }: { id: string; message: Pick<TaskMessage, 'id' | 'text' | 'state' | 'attachment_ids' | 'error'> & { delivery_hint?: 'next_turn' }; targets: SteeringTarget[]; changed: () => Promise<unknown>; conversation?: boolean }) {
   const { call } = usePanel()
   const [target, setTarget] = useState<SteeringTarget>(), [busy, setBusy] = useState(false), [failure, setFailure] = useState('')
   const pending = useRef<{ key: string; target_id: string }>(), locked = useRef(false)
@@ -52,11 +54,11 @@ export function QueuedMessage({ id, message, targets, changed, conversation = fa
       <option value="master">总控</option>
       {target && !targets.some(item => item.id === target.id) && <option value={target.id} title={target.label + ' · 轮次已结束'}>{target.label.split(' · ')[0]}</option>}
       {targets.filter(item => item.agent_id !== 'orchestrator').map(item => <option key={item.id} value={item.id} disabled={!item.available} title={item.available ? item.label : item.label + ' · ' + item.reason}>{item.label.split(' · ')[0]}</option>)}
-    </select>{!!message.attachment_ids?.length && <span>{message.attachment_ids.length} 个附件</span>}<MessageStatus text={message.state === 'steering' ? '正在引导' : '排队中'} active={message.state === 'steering'} className="" /></label>
+    </select>{!!message.attachment_ids?.length && <span>{message.attachment_ids.length} 个附件</span>}<MessageStatus text={message.state === 'steering' ? '正在发送引导' : '排队中'} active={message.state === 'steering'} className="" /></label>
     {(failure || message.error) && <Message error>{failure || message.error}</Message>}
   </li>
 }
-export function GuidanceComposer({ id, changed }: { id: string; changed?: () => Promise<unknown> }) {
+export function GuidanceComposer({ id, changed, outbox, beforeSend }: { id: string; changed?: () => Promise<unknown>; outbox: MessageOutbox; beforeSend?: () => void }) {
   const { call } = usePanel()
   const detail = useTaskLive(id)
   const { data, error, reload } = usePoll(() => call('GET task-groups/:id/steering', { id }), [id], () => taskPollDelay(detail.data))
@@ -64,6 +66,7 @@ export function GuidanceComposer({ id, changed }: { id: string; changed?: () => 
   const [text, setText] = useState(''), [target, setTarget] = useState<SteeringTarget>()
   const [busy, setBusy] = useState(false), [failure, setFailure] = useState(''), [status, setStatus] = useState('')
   const pending = useRef<Pending>(), locked = useRef(false), input = useRef<HTMLTextAreaElement>(null)
+  const retrySend = useRef<(send: Pending, retry: boolean) => void>()
   const attachments = useAttachmentDraft(busy || !!pending.current)
   const current = data?.targets.find(item => item.id === target?.id)
   const workers = data?.targets.filter(item => item.agent_id !== 'orchestrator') ?? []
@@ -74,8 +77,10 @@ export function GuidanceComposer({ id, changed }: { id: string; changed?: () => 
   const continueChat = task?.mode === 'agent' && task.planning?.kind === 'chat' && task.stage === 'replied' && !diagnostic
   const available = task && task.stage !== 'cancelling' && (!target || !restarting && current?.available)
   useLayoutEffect(() => { if (!busy && !pending.current) input.current?.focus({ preventScroll: true }) }, [busy])
-  async function submit(event: FormEvent, retry = false) {
+  retrySend.current = (send, retry) => { void submit({ preventDefault() {} } as FormEvent, retry, send) }
+  async function submit(event: FormEvent, retry = false, resend?: Pending) {
     event.preventDefault()
+    if (!locked.current && resend) pending.current = resend
     if (locked.current || attachments.blocked || !pending.current && (!available || !retry && !text.trim() && !attachments.hasFiles)) return
     if (!pending.current) {
       const attachment_ids = attachments.ids.length ? attachments.ids : undefined
@@ -87,20 +92,30 @@ export function GuidanceComposer({ id, changed }: { id: string; changed?: () => 
     }
     const send = pending.current
     locked.current = true; setBusy(true); setFailure(''); setStatus('')
+    const draft = text, sentText = send.kind === 'plan' ? send.body.feedback || '重试原任务' : send.body.text
+    const clearDraft = !resend || text.trim() === sentText
+    if (clearDraft) setText(''); beforeSend?.()
+    outbox.begin(id, send.key, sentText, target?.label.split(' · ')[0] ?? '总控', send.body.attachment_ids?.length ?? 0,
+      () => retrySend.current?.(send, retry))
     try {
       if (send.kind === 'direct') {
         const receipt = await call('POST task-groups/:id/steering', { id, body: send.body, idempotency_key: send.key })
-        if (receipt.state === 'rejected') { pending.current = undefined; setFailure(receipt.message); return }
-        setStatus(receipt.state === 'delivered' ? '消息已送达运行时，后续回复见聊天记录。' : receipt.state === 'queued' ? '补充消息等待下一步骤接收，确认后会更新状态。' : receipt.state === 'unknown' ? '接收结果未知，未自动重发。' : '消息正在发送。')
+        if (receipt.state === 'rejected') { pending.current = undefined; if (clearDraft) setText(draft); outbox.fail(send.key, receipt.message); setFailure(receipt.message); return }
+        outbox.accept(send.key, id, ['steering:' + receipt.id], steeringLabel(receipt), ['queued', 'pending'].includes(receipt.state))
+        setStatus(steeringLabel(receipt) + (receipt.state === 'unknown' ? '，未自动重发。' : '。'))
       } else if (send.kind === 'master') {
-        await call('POST task-groups/:id/messages', { id, body: send.body, idempotency_key: send.key })
+        const result = await call('POST task-groups/:id/messages', { id, body: send.body, idempotency_key: send.key })
+        outbox.accept(send.key, id, ['message:' + result.id], result.state === 'queued' ? '总控已接收 · 排队中' : result.state === 'running' ? '总控正在处理' : '已发送', result.state === 'running')
       } else {
-        await call('POST task-groups/:id/plan-requests', { id, body: send.body, idempotency_key: send.key })
+        const result = await call('POST task-groups/:id/plan-requests', { id, body: send.body, idempotency_key: send.key })
+        outbox.accept(send.key, id, result.task.planning ? ['feedback:' + result.task.planning.id + ':0'] : [])
       }
-      pending.current = undefined; setText(''); attachments.clear()
-      await Promise.all([reload(), detail.reload(), queue.reload(), changed?.()])
+      pending.current = undefined
+      if (JSON.stringify(attachments.ids) === JSON.stringify(send.body.attachment_ids ?? [])) attachments.clear()
+      void Promise.all([reload(), detail.reload(), queue.reload(), changed?.()]).catch(() => {})
     } catch (error) {
       if (error instanceof ApiError && error.status > 0 && error.status < 500) pending.current = undefined
+      if (clearDraft) setText(draft); outbox.fail(send.key)
       setFailure(pending.current ? '未确认投递结果，请查询原消息；不会更换接收方或重复执行。' : error instanceof Error ? error.message : '发送失败。')
     } finally { locked.current = false; setBusy(false) }
   }

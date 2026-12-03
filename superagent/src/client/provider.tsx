@@ -6,6 +6,7 @@ import type { Route } from './route.ts'
 import STYLES from './client.css?raw'
 import VISUAL_STYLES from './visuals.css?raw'
 import { errorText, setupText, valueLabel, type T } from './text.ts'
+import { AgentAvatarProvider } from './agent-avatar.tsx'
 
 export interface PanelContext {
   t: T
@@ -105,7 +106,7 @@ export function PanelProvider({ t, interval = 5000, openSession = noSession, nav
     reload, restarts])
   return <Panel.Provider value={context}><PanelState.Provider value={data}>
     <style>{STYLES + VISUAL_STYLES}</style>
-    {children}
+    <AgentAvatarProvider call={call}>{children}</AgentAvatarProvider>
     {toast && <Toast key={toast.id} text={toast.text} onDone={() => setToast(undefined)} />}
   </PanelState.Provider></Panel.Provider>
 }

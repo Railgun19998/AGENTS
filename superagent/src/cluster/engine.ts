@@ -107,7 +107,7 @@ export class ClusterCommands {
       if (request.attachment_ids?.length) this.event(group, 'attachments.added', { ids: request.attachment_ids, source: 'goal' })
       const selfCheck = /^(?:请|总控[，,：:]?|请总控[，,：:]?)?\s*(?:自检|检查(?:每个|所有|各个)?子\s*agent(?:的)?可达性)[。！!\s]*$/i.test(request.goal)
       group.mode = request.mode ?? 'agent'
-      group.planning = { id: randomUUID(), kind: selfCheck ? 'self_check' : request.mode === 'plan' ? 'plan' : 'chat', state: 'queued', feedback: '' }
+      group.planning = { id: randomUUID(), kind: selfCheck ? 'self_check' : request.mode === 'plan' ? 'plan' : 'chat', state: 'queued', feedback: '', attachment_ids: request.attachment_ids ?? [] }
       this.event(group, selfCheck ? 'self_check.queued' : 'planning.queued')
       return group.id
     })
@@ -157,6 +157,7 @@ export class ClusterCommands {
       delete group.grant_id; delete group.envelope_id; delete group.reply
       if (!diagnostic) delete group.blocker
       group.planning = { id: randomUUID(), kind: diagnostic ? 'diagnostic' : retryKind, state: 'queued', feedback: request.feedback,
+        attachment_ids: request.attachment_ids ?? [],
         ...(diagnostic ? { retry_kind: retryKind } : {}) }
       if (request.attachment_ids?.length) this.event(group, 'attachments.added', { ids: request.attachment_ids, job_id: group.planning.id })
       if (request.feedback) appendMemory(this.repo.memory, { task_group_id: id, scope: '', key: 'feedback:' + group.planning.id,
@@ -424,7 +425,11 @@ export class ClusterCommands {
       if (!group.blocker) {
         group.stage = 'completed'; delete group.blocker
         if (group.grant_id) this.records.grants.revoke(group.grant_id, this.now())
-        this.event(group, 'delivery.completed', { hash: this.delivery.state(id).manifest!.hash, automatic: true })
+        const manifest = this.delivery.state(id).manifest!
+        appendMemory(this.repo.memory, { task_group_id: id, scope: '', key: 'delivery-status:' + manifest.hash,
+          kind: 'delivery.status', actor: 'host', trust: 'context', at: this.now(), source_ids: [],
+          content: JSON.stringify({ stage: 'completed', verification: manifest.verification ?? 'passed', manifest }) })
+        this.event(group, 'delivery.completed', { hash: manifest.hash, verification: manifest.verification ?? 'passed', automatic: true })
       }
       this.event(group, 'execution.finished'); return
     }

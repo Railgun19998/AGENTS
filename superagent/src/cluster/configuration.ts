@@ -29,6 +29,7 @@ import { runtimeUsage, type UsageSource } from './runtime-usage.ts'
 import type { ProviderUsage } from './usage-model.ts'
 import { runtimeAccount, type RuntimeAccount } from './runtime-account.ts'
 import { meteredReasoner } from './token-usage.ts'
+import { avatarKey } from './avatars.ts'
 
 const key = record<ClusterConfiguration>('cluster-configuration')
 const catalogSnapshots = record<Record<string, { until: number; data: RuntimeModels; scope?: string }>>('cluster-model-catalog-cache')
@@ -414,6 +415,7 @@ export class ClusterSettings {
       if (!agent) throw new ClusterError(404, 'agent_not_found', '该 Agent 已被删除。')
       this.check(agent.version, expected_version)
       settings.agents = settings.agents.filter(item => item.id !== id)
+      this.store.delete(avatarKey(id))
       return { deleted: id }
     })
   }

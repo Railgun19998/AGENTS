@@ -21,6 +21,23 @@ vi.mock('../src/executor/adapters/dsh-runtime.ts', async original => {
 const observed: GenerateOptions[] = [], directories: string[] = []
 const reportOutputs: string[] = []
 let holdFirst: (() => Promise<void>) | undefined
+
+it('emits a complete visible frame from the real DSH loop and excludes its history when resuming another input', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-visible-')); directories.push(directory)
+  const emit = vi.fn(), nextEmit = vi.fn()
+  let thread = ''
+  const frame = '<agents-message>' + JSON.stringify({ action: 'emit_user_message', id: 'hello', reply_to_input_id: 'root', text: '你好。', completes_input: false }) + '</agents-message>'
+  reportOutputs.push(frame + '{"role":"text","reply":"first"}')
+  const adapter = new DshInProcess({ apiKey: () => undefined, sessionsDirectory: join(directory, 'sessions'), timeout_ms: 10000 })
+  const schema = { type: 'object', properties: { role: { type: 'string' }, reply: { type: 'string' } }, required: ['role', 'reply'] }
+  const first = await adapter.run('analyst', 'first input', schema, new AbortController().signal, { ...configuration('analyst'),
+    text_session: { key: 'visible', started: id => { thread = id } }, visible_output: { input_id: 'root', emit } })
+  expect(first.output).toEqual({ role: 'text', reply: 'first' }); expect(emit).toHaveBeenCalledTimes(1); expect(thread).not.toBe('')
+  reportOutputs.push('{"role":"text","reply":"second"}')
+  const second = await adapter.run('analyst', 'second input', schema, new AbortController().signal, { ...configuration('analyst'),
+    text_session: { id: thread, key: 'visible', started() {} }, visible_output: { input_id: 'next', emit: nextEmit } })
+  expect(second.output).toEqual({ role: 'text', reply: 'second' }); expect(nextEmit).not.toHaveBeenCalled()
+})
 /** Deterministic model stream drives the real native tool loop in isolated role workspaces. */
 class FixtureAdapter extends LlmAdapter {
   private round = 0

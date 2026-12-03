@@ -31,7 +31,7 @@ try {
         -RedirectStandardOutput (Join-Path $projectDir '.cache\chat-tools-host.stdout.log') -RedirectStandardError (Join-Path $projectDir '.cache\chat-tools-host.stderr.log')
     $ready = $false
     for ($attempt = 0; $attempt -lt 40; $attempt++) {
-        try { $response = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:4178/' -TimeoutSec 1; if ($response.StatusCode -eq 200 -and $response.Content.Contains('Agent Cluster')) { $ready = $true; break } } catch {}
+        try { $response = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:4178/' -TimeoutSec 1; if ($response.StatusCode -eq 200 -and ($response.Content.Contains('<title>AGENTS</title>') -or $response.Content.Contains('<title>Agent Cluster'))) { $ready = $true; break } } catch {}
         Start-Sleep -Milliseconds 250
     }
     if (!$ready) { throw 'Updated host did not become ready.' }

@@ -2,13 +2,17 @@ import { expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { agentInstructions } from '../src/executor/adapters/agent-instructions.ts'
 import { defaultAgentMd, masterAgentMd, roleInstructions, COMMUNICATION_INSTRUCTIONS } from '../src/cluster/agent-defaults.ts'
-import { MASTER_BASE_INSTRUCTIONS, masterControlInstructions } from '../src/cluster/master-prompts.ts'
+import { MASTER_BASE_INSTRUCTIONS, MASTER_PLAN_DELIVERY_INSTRUCTIONS, masterControlInstructions } from '../src/cluster/master-prompts.ts'
 import { ROLE_DESCRIPTIONS, type ReasoningConfiguration } from '../src/cluster/configuration-model.ts'
 
 const legacy = readFileSync(new URL('./fixtures/legacy-master-agent.md', import.meta.url), 'utf8').trimEnd()
 const configuration = (): ReasoningConfiguration => ({ runtime: { version: 0, path: '', model: '', api_key_env: '' },
   agent: { id: 'orchestrator', version: 1, role: 'orchestrator', name: '总控', description: ROLE_DESCRIPTIONS.orchestrator!,
     enabled: true, runtime: 'antigravity_cli', model: 'native-test-model', agent_md: legacy, skills: [], prompts: [] } })
+
+it('leaves verifier selection to the master in a single short planning rule', () => {
+  expect(MASTER_PLAN_DELIVERY_INSTRUCTIONS).toBe('根据任务需要决定是否安排独立 verifier，并在计划中体现。')
+})
 
 it('recognizes the complete old generated default without mutating the profile or copying model metadata into instructions', () => {
   const config = configuration(), before = structuredClone(config), text = agentInstructions('orchestrator', config)

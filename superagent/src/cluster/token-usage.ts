@@ -85,7 +85,7 @@ export function tokenProvider(configuration: ReasoningConfiguration): { id: stri
 
 /** One durable record per invocation and a cursor per cumulative native thread. Existing SQLite KV, no new database. */
 export function meteredReasoner(store: Store, adapter: Reasoner): Reasoner {
-  return { supportsSteering: adapter.supportsSteering, async run(role, input, schema, signal, configuration, session, observe) {
+  return { supportsSteering: adapter.supportsSteering, capabilities: adapter.capabilities, async run(role, input, schema, signal, configuration, session, observe) {
     if (!configuration || signal.aborted) return adapter.run(role, input, schema, signal, configuration, session, observe)
     const provider = tokenProvider(configuration), key = calls(randomUUID()), now = new Date().toISOString()
     const row: UsageCall = { provider: provider.id, label: provider.label, started_at: now, days: {}, reported: false, incomplete: false }

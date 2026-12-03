@@ -182,22 +182,29 @@ it('queues completion memory in the same transaction, so rolled-back stage chang
   await vi.waitFor(() => expect(host!.store.memory.jobs.list(task.id).find(job => job.kind === 'project')?.state).toBe('completed'))
 })
 
-it('automatically consolidates successful native work items without claiming formal delivery or broadening worker memory', async () => {
-  const native = steeringHost('unused', { run: async () => result({ state: 'ready', summary: 'reports/result.csv 已生成，等待独立验收。' }) }, { run })
+it('preserves completion without independent acceptance in task extraction and project rollouts without broadening worker memory', async () => {
+  const memoryRun = vi.fn(run)
+  const native = steeringHost('unused', { run: async () => result({ state: 'ready', summary: 'reports/result.csv 已生成，等待独立验收。' }) }, { run: memoryRun })
   try {
     native.store.cluster.projects.add({ id: 'fixture-project', name: '原生项目', owner: 'local-owner', created_at: new Date().toISOString() })
     const detail = native.start(['executor', 'analyst'], false, 'fixture-project')
-    await vi.waitFor(() => expect(native.store.cluster.groups.get(detail.task.id)?.stage).toBe('verifying'), { timeout: 15000 })
+    await vi.waitFor(() => expect(native.store.cluster.groups.get(detail.task.id)?.stage).toBe('completed'), { timeout: 15000 })
     expect(native.store.memory.jobs.list(detail.task.id)).toEqual([])
     native.orchestrator.projectMemory.queue(detail.task.id, true)
     await vi.waitFor(() => expect(native.store.memory.jobs.list(detail.task.id).find(job => job.kind === 'project')?.state).toBe('completed'))
     const after = native.engine.taskGroup(detail.task.id, 'local-owner')
-    expect(after.task.stage).toBe('verifying')
+    expect(after.task.stage).toBe('completed')
+    expect(after.delivery!.manifest!.verification).toBe('not_requested')
     expect(after.work_items.every(item => item.outcome === 'completed')).toBe(true)
     expect(after.approvals.some(item => item.stage === 'delivery')).toBe(false)
     const files = native.orchestrator.projectMemory.view('fixture-project', 'local-owner').files
     const rollout = files.find(file => file.path.startsWith('rollout_summaries/'))!
-    expect(native.orchestrator.projectMemory.file('fixture-project', 'local-owner', rollout.path).content).toContain('stage: verifying')
+    const content = native.orchestrator.projectMemory.file('fixture-project', 'local-owner', rollout.path).content
+    expect(content).toContain('stage: completed')
+    expect(content).toContain('verification: not_requested')
+    const extraction = memoryRun.mock.calls.find(call => JSON.parse(call[1]).purpose === 'memory_compaction')!
+    expect(JSON.parse(extraction[1]).originals.some((entry: any) => entry.kind === 'delivery.status'
+      && JSON.parse(entry.content).verification === 'not_requested')).toBe(true)
     const worker = native.orchestrator.memory.forTicket(detail.task.ticket_ids[0]!)
     expect(worker.summaries.some(summary => summary.scope === '@master')).toBe(false)
     expect(worker.recent.every(entry => !entry.scope || entry.scope === detail.task.ticket_ids[0])).toBe(true)

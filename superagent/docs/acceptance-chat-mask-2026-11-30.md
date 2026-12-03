@@ -35,3 +35,11 @@ runtime-conversation、markdown、theme 共 3 个定向文件 45 项通过，覆
 ## 文档收尾核对
 
 根开发文档已同步最终功能入口、真实回执与原始通信边界、Markdown / 源文本展示、模块和测试职责、AC76 / AC77、分开的验收数量及最近服务更新。Windows 记录和架构说明同步当前行为，保留历史验收与未验证范围。6 项既有文档检查通过；4 份文档的 143 个本地链接、代码围栏、冲突标记及替换字符检查通过。独立报告为 `.cache/chat-final-doc-tests.json` 与 `.cache/chat-final-doc-check.json`，不计入功能测试，不重跑模型或重启服务。
+
+## 补充：派发遮罩末尾显示接收方（2026-12-02）
+
+总控任务指令的遮罩末尾追加 ` @接收 Agent 名字`，例如 `GO WORK! GO WORK! @实现`。默认与自定义派发文案均生效，名字复用消息头接收方的解析结果；历史已删除成员使用事件中保留的名字，缺少名字时继续沿用角色 / 子 Agent 回退。启动、提问、结果和转交文案保持原行为，实际指令与点击气泡查看的原文保持原样。
+
+现有 runtime-conversation 与 docs 共 70 项检查通过，覆盖默认、自定义、不同接收方及原文弹窗；类型检查和隔离本机构建通过。候选构建中的事件渲染函数另行核对了角色回退、已删除成员和启动回执。检查记录为 `.cache/dispatch-mention/tests.json`、`candidate.json` 与 `prepare.mjs`。
+
+13:55（香港时间）仅更新原 4178 服务的 `local-ui.js`。与原脚本逐段核对，只有本次事件渲染函数变更；实际 HTTP 200 返回内容与候选 SHA-256 一致，其余 98 个应用文件保持，无后台重启。备份与记录为 `.cache/dispatch-mention/local-ui-before.js` 和 `deployment.json`。本次未调用真实模型或进行浏览器截图验收。

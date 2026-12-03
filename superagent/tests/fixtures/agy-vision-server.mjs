@@ -13,7 +13,7 @@ if (args.includes('--print')) {
 if (!args.includes('acp') || !args.includes('--sandbox') || args.includes('--json-schema')) process.exit(3)
 const send = value => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\n')
 const sessionId = 'vision-session', configOptions = [{ id: 'thought_level', currentValue: 'high' }]
-let mode, model, effort, turns = 0
+let mode, model, effort, turns = 0, guidedImages = []
 createInterface({ input: process.stdin }).on('line', line => {
   const m = JSON.parse(line), p = m.params
   if (m.method === 'initialize') send({ id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, promptCapabilities: { image: scenario !== 'no-image' } } } })
@@ -41,11 +41,18 @@ createInterface({ input: process.stdin }).on('line', line => {
       send({ id: 'forbidden', method: 'session/request_permission', params: { sessionId, options: [{ kind: 'allow_once', optionId: 'yes' }] } }); return
     }
     const finish = () => {
-      const output = { reply: 'vision accepted', images: p.prompt.filter(block => block.type === 'image').map(block => block.data), turns }
+      const instructions = scenario === 'planning-host-action' ? readFileSync('.agents/agents/cluster-text.md', 'utf8') : ''
+      if (scenario === 'planning-host-action' && (!instructions.includes('宿主结构化动作') || !instructions.includes('规划联网搜索')
+        || !instructions.includes('planning_web_search') || !instructions.includes('project_read'))) process.exit(12)
+      const output = scenario === 'planning-host-action' ? { response: p.prompt[0].text.includes('"phase":"web"')
+        ? { action: 'planning_web_search', query: 'public docs' } : { action: 'project_read', path: 'README.md', start_line: 1, lines: 10 } }
+        : { reply: 'vision accepted', images: [...p.prompt.filter(block => block.type === 'image').map(block => block.data), ...guidedImages], turns }
       send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify(output) } } } })
       send({ id: m.id, result: { stopReason: 'end_turn' } })
     }
-    if (scenario === 'guidance' && turns === 1) setTimeout(finish, 100)
-    else finish()
+    if (scenario === 'guidance') {
+      if (turns === 1) setTimeout(finish, 150)
+      else { guidedImages.push(...p.prompt.filter(block => block.type === 'image').map(block => block.data)); send({ id: m.id, result: { stopReason: 'end_turn' } }) }
+    } else finish()
   }
 })

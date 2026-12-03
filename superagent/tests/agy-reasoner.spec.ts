@@ -22,6 +22,12 @@ function fixture(scenario: string, timeout_ms = 3000, timeouts: { startup_timeou
   const directory = mkdtempSync(join(tmpdir(), 'agy-protocol-')); directories.push(directory)
   return { directory, reasoner: new AgyReasoner({ directory, binary: process.execPath, prefix: [resolve('tests/fixtures/agy-server.mjs'), scenario], timeout_ms, ...timeouts }) }
 }
+it('reports native schema rejection without leaking stderr or misdiagnosing login', async () => {
+  await expect(fixture('schema-rejected').reasoner.run('researcher', 'private-goal', {}, new AbortController().signal))
+    .rejects.toThrow(/AGY.*Schema.*type: object/)
+  try { await fixture('schema-rejected').reasoner.run('researcher', 'private-goal', {}, new AbortController().signal) }
+  catch (error) { expect(String(error)).not.toMatch(/private-stderr|synthetic-secret|检查登录/) }
+})
 it('restores the saved strict text conversation and keeps its guarded workspace', async () => {
   const { directory, reasoner } = fixture('persistent-resume')
   const started = vi.fn()

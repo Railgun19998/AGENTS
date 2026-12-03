@@ -15,6 +15,11 @@ if (args.includes('--print')) {
   if (scenario !== 'missing-hook') process.stdout.write('cluster-text-guard\tenabled\tPreToolUse\t*\tcommand\tnode deny-tools.cjs\n')
   process.exit(0)
 }
+if (scenario === 'schema-rejected') {
+  process.stderr.write('private-stderr token=synthetic-secret\nError: invalid --json-')
+  setTimeout(() => { process.stderr.write('schema: schema root must specify "type": "object"\n'); process.exit(1) }, 20)
+  await new Promise(() => {})
+}
 if (scenario === 'persistent-resume' && args[args.indexOf('--conversation') + 1] !== 'agy-native') process.exit(24)
 if (scenario.endsWith('-model') && args[args.indexOf('--model') + 1] !== (scenario === 'selected-model' ? 'agent-model' : 'runtime-model')) process.exit(4)
 if (scenario.endsWith('-model') && args[args.indexOf('--effort') + 1] !== 'high') process.exit(5)

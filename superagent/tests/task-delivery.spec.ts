@@ -15,6 +15,7 @@ import { DeliveryOutputSchema } from '../src/cluster/delivery-model.ts'
 import { Effects } from '../src/app/effects.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 import { fileChanges } from '../src/cluster/file-changes.ts'
+import type { PlanStep } from '../src/cluster/model.ts'
 
 const clean: (() => Promise<void> | void)[] = []
 afterEach(async () => { for (const close of clean.splice(0).reverse()) await close() })
@@ -35,9 +36,9 @@ function adapter(status: 'passed' | 'failed' | 'pending' | 'not_applicable' = 'p
     return response({ state: 'ready', summary: '独立检查已结束', delivery: { files: [], checks } })
   } }
 }
-async function run(worker = adapter()) {
+async function run(worker = adapter(), steps?: PlanStep[]) {
   const h = deliveryHost(worker); clean.push(() => h.close())
-  const detail = h.prepare(); h.effects.start(); await h.effects.idle()
+  const detail = h.prepare(steps); h.effects.start(); await h.effects.idle()
   return { ...h, id: detail.task.id, final: h.engine.taskGroup(detail.task.id, 'local-owner') }
 }
 it('automatically completes independently checked files atomically without inventing a user approval; dispatch replay is idempotent', async () => {
@@ -45,6 +46,7 @@ it('automatically completes independently checked files atomically without inven
   expect(detail.task.stage).toBe('completed'); expect(detail.grant!.revoked_at).toBeTruthy()
   expect(detail.delivery!.artifacts).toHaveLength(2); expect(detail.delivery!.checks).toHaveLength(2)
   expect(detail.delivery!.manifest!.completed_at).toBeTruthy()
+  expect(detail.delivery!.manifest!.verification).toBe('passed')
   expect(detail.delivery!.manifest!.confirmed_at).toBeUndefined(); expect(detail.delivery!.manifest!.confirmed_by).toBeUndefined()
   expect(detail.approvals.filter(item => item.stage === 'delivery')).toEqual([])
   h.engine.dispatchTaskGroup(h.id)
@@ -54,6 +56,58 @@ it('automatically completes independently checked files atomically without inven
   expect(reopened.cluster.groups.get(h.id)!.stage).toBe('completed')
   const file = new TaskDelivery(reopened, () => '').file(h.id, detail.delivery!.artifacts[0]!.id, 'local-owner')
   expect(Buffer.from(file.data, 'base64').toString()).toBe('Strength,Other\n0,\n')
+})
+const productionOnly: PlanStep[] = [{ id: 'build', role: 'executor', title: '制作成果', acceptance: '保存实际结果及自检证据', depends_on: [] }]
+it('completes a confirmed plan without a verifier, preserving snapshots and an honest host-owned memory status', async () => {
+  const worker = adapter(), calls: string[] = []
+  const h = await run({ run: (...args) => { calls.push(args[0]); return worker.run(...args) } }, productionOnly)
+  expect(calls).toEqual(['executor'])
+  expect(h.final.task.stage).toBe('completed'); expect(h.final.grant!.revoked_at).toBeTruthy()
+  expect(h.final.delivery!.checks).toEqual([])
+  expect(h.final.delivery!.manifest).toMatchObject({ verification: 'not_requested', check_ids: [], completed_at: expect.any(String) })
+  expect(h.final.approvals.filter(item => item.stage === 'delivery')).toEqual([])
+  const artifact = h.final.delivery!.artifacts[0]!
+  expect(artifact.sha256).toBe(createHash('sha256').update('Strength,Other\n0,\n').digest('hex'))
+  writeFileSync(join(h.directory, 'result.csv'), 'changed after completion')
+  expect(Buffer.from(new TaskDelivery(h.store, () => '').file(h.id, artifact.id, 'local-owner').data, 'base64').toString()).toBe('Strength,Other\n0,\n')
+  const status = h.store.memory.entries.list(h.id).find(entry => entry.kind === 'delivery.status')!
+  expect(JSON.parse(status.content)).toMatchObject({ stage: 'completed', verification: 'not_requested' })
+  expect(JSON.parse(status.content).self_checked).toBeUndefined()
+  h.engine.dispatchTaskGroup(h.id)
+  expect(h.store.memory.entries.list(h.id).filter(entry => entry.kind === 'delivery.status')).toHaveLength(1)
+  const reopened = new Store(h.filename); clean.push(() => reopened.close())
+  expect(reopened.cluster.deliveries.get(h.id)!.manifest!.verification).toBe('not_requested')
+})
+it('also snapshots text-only results without inferring self-check or independent acceptance', async () => {
+  const h = await run({ run: async () => response({ state: 'ready', summary: '只读排查结论：需要后续处理。' }) }, productionOnly)
+  expect(h.final.task.stage).toBe('completed')
+  expect(h.final.delivery!.manifest!.verification).toBe('not_requested')
+  expect(h.final.delivery!.artifacts).toHaveLength(1)
+  expect(h.final.delivery!.artifacts[0]!.sha256).toBe(createHash('sha256').update('只读排查结论：需要后续处理。').digest('hex'))
+})
+it('still rechecks disk bytes before completing a plan with no verifier', async () => {
+  let directory = ''
+  const complete = TaskDelivery.prototype.complete
+  const spy = vi.spyOn(TaskDelivery.prototype, 'complete').mockImplementationOnce(function (this: TaskDelivery, group) {
+    const artifact = this.candidates(group.id)[0]!
+    writeFileSync(join(directory, artifact.path!), 'changed before completion')
+    return complete.call(this, group)
+  })
+  try {
+    const worker = adapter()
+    const h = await run({ run: (...args) => { directory = args[5]!.directory; return worker.run(...args) } }, productionOnly)
+    expect(h.final.task.stage).toBe('verifying'); expect(h.final.task.blocker).toContain('已变化')
+    expect(h.final.delivery!.manifest!.completed_at).toBeUndefined()
+    expect(h.final.grant!.revoked_at).toBeUndefined()
+  } finally { spy.mockRestore() }
+})
+it('rejects an attempt to waive verification on a plan that includes a verifier', async () => {
+  const h = await run(adapter('failed')), state = h.final.delivery!
+  state.manifest = { id: 'forged', hash: 'forged', plan_hash: h.final.plan!.hash, artifact_ids: state.artifacts.map(item => item.id),
+    check_ids: [], created_at: '', verification: 'not_requested' }
+  h.store.cluster.deliveries.save(h.id, state)
+  expect(() => new TaskDelivery(h.store, () => '').complete(h.final.task)).toThrow('不能跳过')
+  expect(h.engine.taskGroup(h.id, 'local-owner').task.stage).toBe('verifying')
 })
 it.each(['failed', 'pending', 'not_applicable'] as const)('keeps %s checks out of delivery approval and supports scoped rework without rerunning completed production', async status => {
   const h = await run(adapter(status))

@@ -8,6 +8,7 @@ export interface GuidanceInput {
 }
 /** Tracks accepted, claimed and confirmed input for one original live call. */
 export class GuidanceInbox {
+  constructor(private readonly delivery: 'next_step' | 'next_turn' = 'next_step') {}
   private pending: GuidanceInput[] = []
   private readonly claimed = new Set<GuidanceInput>()
   private closed = false
@@ -19,7 +20,8 @@ export class GuidanceInbox {
       const input: GuidanceInput = { text, attachments, confirm: result => { this.claimed.delete(input); resolve(result) } }
       this.pending.push(input)
     })
-    return { state: 'queued', code: 'next_step_queued', message: '补充消息已排入原调用，等待下一步骤接收。', confirmation }
+    return { state: 'queued', code: this.delivery + '_queued', message: this.delivery === 'next_turn'
+      ? '补充消息已排入原会话，等待当前原生轮次结束后接收。' : '补充消息已排入原调用，等待下一步骤接收。', confirmation }
   }
   take(): GuidanceInput[] {
     const inputs = this.pending; this.pending = []

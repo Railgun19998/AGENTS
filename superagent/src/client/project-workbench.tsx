@@ -35,7 +35,7 @@ export function ProjectWorkbench() {
     onClick={() => openChat(chat.id)}><Icon name="message" size={15} /><span>{chat.title}</span></button>)
   return <><style>{SHELL}{STYLES}</style><div className="fc-shell">
     <a className="fc-skip" href="#fc-content">跳至主要内容</a>
-    <header className="fc-titlebar"><button type="button" className="fc-menu-button" aria-label="切换导航" aria-expanded={menu} aria-controls="fc-utility-navigation fc-navigation" onClick={() => setMenu(!menu)}><Icon name="filter" /></button><span className="fc-app-mark"><Icon name="session" size={16} /></span><strong>Agent Cluster</strong><span className="fc-titlebar-caption">本地协作工作台</span><span className="fc-local-state"><span />仅本机</span><ThemeControl hidden /></header>
+    <header className="fc-titlebar"><button type="button" className="fc-menu-button" aria-label="切换导航" aria-expanded={menu} aria-controls="fc-utility-navigation fc-navigation" onClick={() => setMenu(!menu)}><Icon name="filter" /></button><span className="fc-app-mark"><Icon name="session" size={16} /></span><strong>AGENTS</strong><span className="fc-local-state"><span />仅本机</span><ThemeControl hidden /></header>
     <nav id="fc-utility-navigation" className={`fc-utility-rail${menu ? ' is-open' : ''}`} aria-label="功能导航">
       <button type="button" title="Agent 对话" aria-label="Agent 对话" aria-current={page === 'chat' || page === 'workspace' ? 'page' : undefined} onClick={() => go('chat')}><Icon name="message" size={20} /><span className="fc-sr-only">Agent 对话</span></button>
       <div className="fc-rail-divider" />
@@ -76,7 +76,6 @@ export function ProjectWorkbench() {
           : page === 'workspace' ? <WorkspacePage projectId={projectId} conversationId={selection.conversationId} onSelect={id => { setSelection({ projectId, page: id ? 'runtimes' : 'workspace', conversationId: id }); void conversations.reload() }} />
             : page === 'environment' ? <ProjectEnvironmentPage project={current!} changed={reload} />
             : page === 'runtimes' ? <AgentsPage projectId={projectId} asRuntime initialConversationId={selection.conversationId} conversations={conversations.data?.items} reloadConversations={conversations.reload} renderConversation={(id, select) => <WorkspacePage key={id ?? 'new'} projectId={projectId} conversationId={id} onSelect={select} />} /> : <ClusterPage projectId={projectId} inbox={page === 'inbox'} compose={() => go('workspace')} />}</div>
-      <footer className="fc-shell-footer">本地开发版 · 成果验收后确认交付 · 局域网功能开发中</footer>
     </main>
     {creating && <CreateProjectDialog close={() => setCreating(false)} changed={reload} created={project => { setCreating(false); go('workspace', project.id) }} />}
     <Modal open={!!deleting} title={`删除项目“${deleting?.name ?? ''}”`} closeLabel="关闭" onClose={() => { if (!action.busy) setDeleting(undefined) }}

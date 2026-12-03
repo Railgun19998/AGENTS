@@ -2,15 +2,21 @@
 import type { Store } from '../app/store.ts'
 import type { ConversationMessage } from './conversations.ts'
 import { indexConversationMessage } from './memory-source.ts'
+import { closeOutputInput, recordAssistantFinal } from './assistant-messages.ts'
 
 export function saveConversationMessage(store: Store, message: ConversationMessage): void {
   store.atomic(() => {
+    const previousMessage = store.get<ConversationMessage>('master-chat-message:' + message.conversation_id + ':' + message.id)
+    if (previousMessage?.assistant_message_ids) message.assistant_message_ids = [...new Set([...(message.assistant_message_ids ?? []), ...previousMessage.assistant_message_ids])]
     const key = 'master-chat-revision:' + message.conversation_id
     const previous = store.get<number>(key) ?? 0
     message.revision = previous + 1
     store.set(key, message.revision)
     store.set('master-chat-message:' + message.conversation_id + ':' + message.id, message)
     indexConversationMessage(store, message)
+    if (message.state === 'replied' && message.reply) recordAssistantFinal(store, message.conversation_id, message.id, message.reply, message.blocks)
+    if (['failed', 'cancelled', 'unknown'].includes(message.state)) closeOutputInput(store, message.conversation_id, message.id,
+      message.state === 'cancelled' ? 'cancelled' : message.state === 'unknown' ? 'unknown' : 'ended_without_answer', message.error)
     const index = 'master-chat-memory-index:' + message.conversation_id
     if (store.get<number>(index) === previous) store.set(index, message.revision)
   })

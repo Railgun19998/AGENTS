@@ -9,6 +9,7 @@ import type { HarnessSettings, ProxySettings } from '../cluster/configuration-mo
 import STYLES from './fluent.css?raw'
 import { PermissionSelect } from './workflow-permissions.tsx'
 import { PERMISSION_MODES, permissionMode } from '../cluster/workflow-permissions.ts'
+import { QQSettings } from './qq-settings.tsx'
 
 function NetworkSettings({ initial, changed }: { initial: HarnessSettings; changed: () => Promise<unknown> }) {
   const [saved, setSaved] = useState(initial), [proxy, setProxy] = useState(initial.proxy), [port, setPort] = useState(String(initial.lan_port))
@@ -49,5 +50,6 @@ export function HarnessSettingsPage() {
     <section className="fc-card"><h3>外观</h3><p>选择当前浏览器的主题，自动保存并同步同源标签页。</p><ThemeControl /></section>
     {error && <Message error>{error.message}</Message>}{!data && !error && <Message>正在读取设置…</Message>}
     {data && <NetworkSettings initial={data} changed={reload} />}
+    <QQSettings />
   </div></>
 }

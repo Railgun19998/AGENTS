@@ -117,7 +117,9 @@ export class TaskDelivery {
   }
   prepare(group: TaskGroup): string | undefined {
     const state = this.state(group.id), artifacts = this.candidates(group.id), checks = this.validChecks(group)
-    if (!artifacts.length) return '尚未登记交付成果，请由总控安排成果整理及独立验收。'
+    const plan = this.repo.cluster!.plans.get(group.plan_id!)!
+    const independent = plan.steps.some(step => step.role === 'verifier')
+    if (!artifacts.length) return '尚未登记交付成果，请由总控安排成果整理。'
     if (artifacts.some(artifact => {
       const source = this.repo.tickets.get(artifact.ticket_id)
       return source?.ended?.outcome !== 'completed' || source.assignments.at(-1)?.id !== artifact.assignment_id
@@ -127,10 +129,10 @@ export class TaskDelivery {
       for (const check of checks) if (check.artifact_id === artifact.id && check.sha256 === artifact.sha256) byReviewer.set(check.ticket_id, check)
       return [...byReviewer.values()]
     })
-    if (artifacts.some(artifact => !selected.some(check => check.artifact_id === artifact.id))) return '成果已登记，仍有成果缺少独立验收记录；请交给总控补充验收。'
+    if (independent && artifacts.some(artifact => !selected.some(check => check.artifact_id === artifact.id))) return '成果已登记，仍有成果缺少独立验收记录；请交给总控补充验收。'
     if (selected.some(check => check.status !== 'passed')) return '独立验收尚未全部通过，请查看问题并交给总控安排返工或补充验证。'
     for (const artifact of artifacts) if (artifact.path) this.assertUnchanged(group, artifact)
-    const manifest = { id: randomUUID(), plan_hash: this.repo.cluster!.plans.get(group.plan_id!)!.hash,
+    const manifest = { id: randomUUID(), plan_hash: plan.hash, verification: independent ? 'passed' as const : 'not_requested' as const,
       artifact_ids: artifacts.map(item => item.id), check_ids: selected.map(item => item.id), created_at: this.now() }
     state.manifest = { ...manifest, hash: 'sha256:' + sha(Buffer.from(JSON.stringify(manifest))) }
     delete state.rejection; this.save(group.id, state)
@@ -143,6 +145,8 @@ export class TaskDelivery {
     const state = this.state(group.id), manifest = state.manifest
     if (!manifest || manifest.hash !== targetHash || manifest.plan_hash !== this.repo.cluster!.plans.get(group.plan_id!)?.hash)
       throw new ClusterError(409, 'delivery_not_ready', '交付清单不存在或已变化，请重新审阅。')
+    if (manifest.verification === 'not_requested' && this.repo.cluster!.plans.get(group.plan_id!)!.steps.some(step => step.role === 'verifier'))
+      throw new ClusterError(409, 'delivery_not_ready', '已确认计划安排了独立验收，不能跳过。')
     const candidates = this.candidates(group.id)
     if (JSON.stringify(candidates.map(item => item.id)) !== JSON.stringify(manifest.artifact_ids)
       || manifest.check_ids.some(id => !this.validChecks(group).some(check => check.id === id && check.status === 'passed')))

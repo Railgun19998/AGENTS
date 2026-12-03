@@ -9,7 +9,7 @@ import type { ReasoningConfiguration } from '../../cluster/configuration-model.t
 import { runtimeEnvironment } from '../../cluster/network.ts'
 import { runtimeEntry } from '../../cluster/runtime-entry.ts'
 import { type Reasoner, type ReasoningResult } from './codex-reasoner.ts'
-import { agentInstructions } from './agent-instructions.ts'
+import { agentInstructions, HOST_ACTION_TEXT_INSTRUCTIONS } from './agent-instructions.ts'
 import { EXECUTION_INSTRUCTIONS, stopOwnedProcess, type NativeSession } from './native-session.ts'
 import { attachmentImages, attachmentText } from '../../cluster/attachments.ts'
 import { cliTokenReporter } from '../../cluster/token-usage.ts'
@@ -18,10 +18,12 @@ import { agyNative } from './agy-native.ts'
 import { SINGLE_AGENT_INSTRUCTIONS, CLAUDE_DELEGATION_TOOLS, delegationTool } from './single-agent.ts'
 import { GuidanceInbox, guidanceAccepted, type GuidanceInput } from './guidance-inbox.ts'
 import { formattedRun } from './output-format.ts'
+import { visibleText } from './visible-output.ts'
 import { AgyReasoner } from './agy-reasoner.ts'
 
 /** Streams the official CLI's own tools and retains its permission decisions and session identity. */
 export class NativeCli implements Reasoner {
+  readonly capabilities = { steer: 'native', intermediate: 'explicit', attribution: 'explicit', streaming: false } as const
   readonly supportsSteering = true
   constructor(private readonly runtime: 'claude_cli' | 'antigravity_cli',
     private readonly options: { binary?: string; prefix?: string[]; timeout_ms?: number } = {}) {}
@@ -49,7 +51,7 @@ export class NativeCli implements Reasoner {
     const offline = !textOnly && !agy && !full && !session.network_access && session.environment?.kind !== 'docker' ? claudeOfflinePolicy(session) : undefined
     input = attachmentText(input, configuration?.attachments)
     const agent = configuration?.agent
-    const instructions = [textOnly ? '仅进行文本推理，禁止业务工具、文件、命令、网络和委派。' : EXECUTION_INSTRUCTIONS,
+    const instructions = [textOnly ? HOST_ACTION_TEXT_INSTRUCTIONS : EXECUTION_INSTRUCTIONS,
       `本次身份：${role}`, agentInstructions(role, configuration), offline?.instructions,
       !textOnly && session.no_subagents ? SINGLE_AGENT_INSTRUCTIONS : '', configuration?.context_protocol].filter(Boolean).join('\n\n')
     if (agy) return agyNative(`${instructions}\n\n${input}`, schema, signal, configuration, session, this.options, observe)
@@ -125,7 +127,7 @@ export class NativeCli implements Reasoner {
               child.stdin.write(JSON.stringify({ type: 'user', uuid, session_id: thread, parent_tool_use_id: null, message: { role: 'user', content: images.length
                 ? [{ type: 'text', text: attachmentText(text, attachments) }, ...images.map(file => ({ type: 'image', source: { type: 'base64', media_type: file.media_type, data: file.data } }))]
                 : attachmentText(text, attachments) } }) + '\n')
-              return delivery
+              return { ...delivery, code: 'native_input_sent', message: '引导已写入原连接，等待运行时确认。' }
             } })
           }
         }
@@ -133,6 +135,8 @@ export class NativeCli implements Reasoner {
           guided.get(event.uuid)!.confirm(guidanceAccepted); guided.delete(event.uuid)
         }
         if (['assistant', 'user', 'system'].includes(event.type)) {
+          if (event.type === 'assistant') for (const block of event.message?.content ?? []) if (block.type === 'text' && typeof block.text === 'string')
+            visibleText(block.text, configuration, { thread_id: thread, message_id: event.message?.id })
           if (event.type === 'assistant' && event.message?.usage && event.message?.id) reportUsage(event.message.usage, event.message.id)
           session.event('native.tool', event)
         }

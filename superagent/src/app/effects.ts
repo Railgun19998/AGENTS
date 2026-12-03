@@ -9,8 +9,14 @@ import type { HealthBoard, HealthEntry } from '../infra/health.ts'
 import type { Store } from './store.ts'
 
 export interface EffectPayloads {
+  /** A durable QQ reply/control/approval send; content and receipts live in its ledger. */
+  qq_send: { id: string }
+  /** Download authenticated QQ image inputs and submit once to their fixed master inbox. */
+  qq_receive: { id: string; scope: string }
   /** A persistent chat reply, without creating a task or execution grant. */
   conversation_message: { conversationId: string; messageId: string }
+  /** Explicit, tool-free continuation of saved attachment reads; never replays a business task. */
+  attachment_read: { scope: string; input: string }
   /** Run one durable master-memory operation; job originals and result provenance stay in the same Store. */
   memory: { jobId: string }
   /** Let the master explain a native result or relay a worker question using a tool-free session. */

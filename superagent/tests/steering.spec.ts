@@ -15,7 +15,7 @@ async function target(h: ReturnType<typeof host>, id: string) {
   return taskSteering(h.store).view(id, 'local-owner').targets.find(item => item.available)!
 }
 const protocol = (h: ReturnType<typeof host>) => readFileSync(join(h.directory, 'protocol.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
-it('steers image bytes and file text into the same live turn while keeping receipts free of binary data', async () => {
+it('queues steered image and text originals for a safe batch boundary while keeping live receipts free of binary data', async () => {
   const h = host(), d = h.start(), recipient = await target(h, d.task.id)
   const image = createCanvas(10, 10).toBuffer('image/png').toString('base64')
   const ref = await h.store.cluster.attachments.save({ name: 'figure.png', data: image }, 'local-owner')
@@ -24,8 +24,11 @@ it('steers image bytes and file text into the same live turn while keeping recei
   expect(result).toMatchObject({ status: 200, body: { state: 'delivered', attachment_ids: [ref.id, csv.id] } })
   await h.effects.idle('launch')
   const turn = protocol(h).find(message => message.method === 'turn/steer')
-  expect(turn.params.input[0].text).toContain('score\\n407')
-  expect(turn.params.input[1]).toEqual({ type: 'image', url: `data:image/png;base64,${image}` })
+  expect(turn.params.input[0].text).toContain('读取队列')
+  expect(turn.params.input).toHaveLength(1)
+  const batch = protocol(h).filter(message => message.method === 'turn/start').at(-1)
+  expect(batch.params.input[0].text).toContain('score\\n407')
+  expect(batch.params.input[1]).toEqual({ type: 'image', url: `data:image/png;base64,${image}` })
   expect(JSON.stringify(taskSteering(h.store).view(d.task.id, 'local-owner').receipts)).not.toContain(image)
 })
 
@@ -44,7 +47,8 @@ it('steers the same owned Codex process once across concurrent HTTP retries and 
   const messages = protocol(h), steering = messages.filter(item => item.method === 'turn/steer')
   expect(messages.filter(item => item.method === 'turn/start')).toHaveLength(1)
   expect(steering).toHaveLength(1)
-  expect(steering[0].params).toEqual({ threadId: 'native-thread', expectedTurnId: 'native-turn', input: [{ type: 'text', text: input.text, text_elements: [] }] })
+  expect(steering[0].params).toEqual({ threadId: 'native-thread', expectedTurnId: 'native-turn', input: [{ type: 'text', text: expect.stringContaining(input.text), text_elements: [] }] })
+  expect(steering[0].params.input[0].text).toContain('[AGENTS input_id=' + receipts[0]!.body.input_id)
   expect(new Set(messages.map(item => item.pid)).size).toBe(1)
   expect(final.events.filter(event => event.type.startsWith('steering.')).map(event => event.type)).toEqual(['steering.pending', 'steering.delivered'])
   expect(await h.request('POST', `task-groups/${d.task.id}/steering`, input, headers)).toEqual(receipts[0])
@@ -86,7 +90,7 @@ it('delivers existing running-assignment text inputs through steering and clears
   await h.effects.idle('launch')
   const ticket = h.store.tickets.get(d.task.ticket_ids[0]!)!
   expect(ticket.undelivered).toEqual([]); expect(ticket.delivery).toBeUndefined(); expect(ticket.assignments).toHaveLength(1)
-  expect(protocol(h).filter(item => item.method === 'turn/steer')).toMatchObject([{ params: { input: [{ text: '当前工作项的补充资料' }] } }])
+  expect(protocol(h).filter(item => item.method === 'turn/steer')).toMatchObject([{ params: { input: [{ text: expect.stringContaining('当前工作项的补充资料') }] } }])
 })
 it('keeps deferred native inputs pending without recording a failure until the original runtime confirms', async () => {
   const inbox = new GuidanceInbox()
@@ -174,7 +178,7 @@ it.each(['agent', 'plan'] as const)('routes steering to the master holding a %s 
   const recipient = await target(h, created.body.task.id)
   expect(recipient).toMatchObject({ agent_id: 'orchestrator', thread_id: 'master-thread', turn_id: 'master-turn' })
   expect(await taskSteering(h.store).send(created.body.task.id, { target_id: recipient.id, text: '加一张表' }, identity())).toMatchObject({ state: 'delivered' })
-  expect(steer).toHaveBeenCalledExactlyOnceWith('加一张表'); expect(run).toHaveBeenCalledOnce()
+  expect(steer).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('加一张表')); expect(run).toHaveBeenCalledOnce()
   finish(mode === 'agent' ? { title: '总控', reply: '已保留补充要求' } : { title: '总控', steps: [{ id: 's', role: 'executor', title: '执行', acceptance: '表', depends_on: [] }] })
   await vi.waitFor(() => expect(h.store.cluster.groups.get(created.body.task.id)?.planning?.state).toBe('completed'))
   expect(h.store.cluster.groups.list()).toHaveLength(1); expect(run).toHaveBeenCalledOnce()

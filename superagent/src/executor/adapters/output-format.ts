@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from 'node:util'
 import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
 import type { ReasoningResult } from './codex-reasoner.ts'
 import type { NativeSession } from './native-session.ts'
+import { visibleText } from './visible-output.ts'
 
 type Schema = Record<string, any>
 export class OutputFormatError extends Error {
@@ -112,9 +113,9 @@ export async function formattedRun(schema: Schema, signal: AbortSignal, timeoutM
   try {
     combined.throwIfAborted()
     const original = await invoke(combined)
-    let raw = original.output, baseline: unknown, captured = false
+    let raw = typeof original.output === 'string' ? visibleText(original.output, configuration, { thread_id: original.thread_id }) : original.output, baseline: unknown, captured = false
     const repairConfiguration = configuration && { ...configuration, prompt_purpose: 'format_correction' as const, mode: undefined, context_protocol: undefined,
-      attachments: undefined, text_session: undefined, agent: { ...configuration.agent, skills: [], prompts: [],
+      attachments: undefined, text_session: undefined, visible_output: undefined, on_runtime_text: undefined, agent: { ...configuration.agent, skills: [], prompts: [],
       agent_md: '只修复已提供最终报告的格式，禁止执行任务、工具调用或改变已有事实。' } }
     for (let attempt = 0; ; attempt++) {
       combined.throwIfAborted()

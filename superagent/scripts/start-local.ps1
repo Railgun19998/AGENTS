@@ -11,7 +11,7 @@ function Test-AgentsReady {
     try {
         $response = Invoke-WebRequest -UseBasicParsing -Uri "$url/" -TimeoutSec 2
         return ($response.StatusCode -eq 200 -and
-            $response.Content.Contains('<title>Agent Cluster') -and
+            ($response.Content.Contains('<title>AGENTS</title>') -or $response.Content.Contains('<title>Agent Cluster')) -and
             $response.Content.Contains('src="/local-ui.js"'))
     } catch {
         return $false

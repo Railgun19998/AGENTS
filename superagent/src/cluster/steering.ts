@@ -10,17 +10,21 @@ import type { Conversation, ConversationMessage } from './conversations.ts'
 import { appendMemory } from './memory-store.ts'
 import { MASTER_MEMORY_SCOPE } from './memory-model.ts'
 import { saveConversationMessage } from './conversation-store.ts'
+import { createVisibleRun, updateOutputReceipt } from './assistant-messages.ts'
+import { visibleReasoner, VISIBLE_OUTPUT_PROTOCOL } from '../executor/adapters/visible-output.ts'
 
 export interface SteeringTarget {
   id: string; agent_id: string; label: string; runtime: RuntimeId; ticket_id?: string; assignment_id?: string
   thread_id?: string; turn_id?: string; available: boolean; reason: string
   delivery?: LiveTurn['delivery']
+  capabilities?: Reasoner['capabilities']
 }
 export interface SteeringInput { target_id: string; text: string; attachment_ids?: string[] }
 export interface SteeringReceipt {
   id: string; task_id: string; actor: string; key: string; hash: string; text: string; target: SteeringTarget
   state: 'pending' | 'queued' | 'delivered' | 'rejected' | 'unknown'; code: string; message: string
   attachment_ids?: string[]
+  input_id?: string; parent_input_id?: string
 }
 const INPUT = z.object({ target_id: z.string().min(1).max(200), text: z.string().min(1).max(16000).refine(text => !!text.trim()), attachment_ids: AttachmentIds.optional() }).strict()
 const registries = new WeakMap<Store, TaskSteering>()
@@ -31,7 +35,7 @@ export function taskSteering(store: Store): TaskSteering {
 }
 export class TaskSteering {
   private readonly host = randomUUID()
-  private readonly active = new Map<string, { taskId: string; target: SteeringTarget; validate(): void; turn?: LiveTurn }>()
+  private readonly active = new Map<string, { taskId: string; target: SteeringTarget; validate(): void; turn?: LiveTurn; output: ReturnType<typeof createVisibleRun> }>()
   private readonly sending = new Map<string, Promise<SteeringReceipt>>()
   private readonly confirming = new Map<string, Promise<SteeringReceipt>>()
   confirmed(receipt: SteeringReceipt): Promise<SteeringReceipt> { return this.confirming.get(receipt.id) ?? Promise.resolve(this.recover(receipt)) }
@@ -44,9 +48,11 @@ export class TaskSteering {
   }
   async run(taskId: string, recipient: Omit<SteeringTarget, 'id' | 'available' | 'reason'>, validate: () => void,
     adapter: Reasoner, args: Parameters<Reasoner['run']>): ReturnType<Reasoner['run']> {
-    const target: SteeringTarget = { ...recipient, id: `${this.host}:${randomUUID()}`, available: false,
+    const target: SteeringTarget = { ...recipient, id: `${this.host}:${randomUUID()}`, capabilities: adapter.capabilities, available: false,
       reason: adapter.supportsSteering ? '活动轮次正在启动。' : '此运行时尚未验证运行中引导能力。' }
-    const entry = { taskId, target, validate, turn: undefined as LiveTurn | undefined }
+    const root = args[4]?.input_id ?? recipient.assignment_id ?? randomUUID()
+    const output = createVisibleRun(this.store, taskId, root, recipient.agent_id, args[3], validate)
+    const entry = { taskId, target, validate, output, turn: undefined as LiveTurn | undefined }
     this.active.set(target.id, entry)
     const remember = () => {
       const task = this.store.cluster.groups.get(taskId)
@@ -54,13 +60,20 @@ export class TaskSteering {
         version: task.version, type: 'turn.steering_target', data: { target: { ...target } } })
     }
     remember()
+    let failed = false
     try {
-      return await adapter.run(args[0], args[1], args[2], args[3], args[4], args[5], turn => {
+      let input = args[1]
+      try { input = JSON.stringify({ ...JSON.parse(input), input_id: root }) } catch { input += '\ninput_id: ' + root }
+      const configuration = args[4] && { ...args[4], input_id: root, visible_output: output.context,
+        context_protocol: [args[4].context_protocol, VISIBLE_OUTPUT_PROTOCOL].filter(Boolean).join('\n') }
+      return await visibleReasoner(adapter).run(args[0], input, args[2], args[3], configuration, args[5], turn => {
         entry.turn = turn
-        Object.assign(target, { available: !!turn, reason: turn ? '' : '该轮次已结束。', thread_id: turn?.thread_id, turn_id: turn?.turn_id, delivery: turn?.delivery ?? 'native' })
+        Object.assign(target, { available: !!turn, reason: turn ? '' : '该轮次已结束。', thread_id: turn?.thread_id, turn_id: turn?.turn_id, delivery: turn?.delivery ?? 'native',
+          ...turn && adapter.capabilities ? { capabilities: { ...adapter.capabilities, steer: turn.delivery ?? 'native' } } : {} })
         if (turn) remember()
       })
-    } finally { this.active.delete(target.id) }
+    } catch (error) { failed = true; throw error }
+    finally { output.finish(args[3].aborted ? 'cancelled' : failed ? 'unknown' : 'ended', args[4]?.output_finalized_by_host); this.active.delete(target.id) }
   }
   view(taskId: string, actor: string): { targets: SteeringTarget[]; receipts: SteeringReceipt[] } {
     this.owned(taskId, actor)
@@ -81,6 +94,7 @@ export class TaskSteering {
   }
   private record(receipt: SteeringReceipt): SteeringReceipt {
     return this.store.atomic(() => {
+      if (receipt.input_id) updateOutputReceipt(this.store, receipt.task_id, receipt.input_id, receipt.state)
       const task = this.store.cluster.groups.get(receipt.task_id)
       if (task) this.store.cluster.events.add({ task_group_id: receipt.task_id, at: new Date().toISOString(),
         version: task.version, type: `steering.${receipt.state}`, data: { ...receipt } })
@@ -149,6 +163,9 @@ export class TaskSteering {
     }
     if (refusal) return this.record({ ...receipt, ...refusal, state: 'rejected' })
     this.store.atomic(() => this.store.cluster.attachments.bind(body.attachment_ids ?? [], taskId, identity.actor))
+    receipt.input_id = identity.idempotency_key.startsWith('queue-steer:') ? identity.idempotency_key.slice('queue-steer:'.length).split(':')[0]! : receipt.id
+    receipt.parent_input_id = entry!.output.context.input_id
+    entry!.output.register(receipt.input_id)
     if (body.attachment_ids?.length) receipt.attachment_ids = body.attachment_ids
     // Persist before writing to stdin. Never put steering into the retrying Effects queue.
     this.record(receipt)
@@ -158,9 +175,10 @@ export class TaskSteering {
   }
   private async deliver(receipt: SteeringReceipt, turn: LiveTurn): Promise<SteeringReceipt> {
     let result: Awaited<ReturnType<LiveTurn['steer']>>
+    const text = receipt.input_id ? `${receipt.text}\n[AGENTS input_id=${receipt.input_id}; parent_input_id=${receipt.parent_input_id}]\n独立短答请用emit_user_message明确关联本条input_id；答完本条后继续未完成的原任务。` : receipt.text
     try { result = receipt.attachment_ids?.length
-      ? await turn.steer(receipt.text, receipt.attachment_ids.map(id => this.store.cluster.attachments.read(id, receipt.actor)))
-      : await turn.steer(receipt.text) }
+      ? await turn.steer(text, this.store.cluster.attachments.selected(receipt.attachment_ids, receipt.task_id, receipt.actor))
+      : await turn.steer(text) }
     catch { result = { state: 'unknown', code: 'receipt_lost', message: '未收到运行时确认，结果未知；没有自动重发。' } }
     const { confirmation, ...status } = result
     const saved = this.record({ ...receipt, ...status })

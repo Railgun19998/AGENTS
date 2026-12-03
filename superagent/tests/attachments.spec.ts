@@ -34,7 +34,7 @@ it('rejects unsupported, binary, malformed image, encoding, path and oversized i
   }
   expect(host.store.db.prepare('SELECT COUNT(*) AS n FROM cluster_attachment').get()?.n).toBe(0)
 })
-it('binds originals to one task atomically, preserves them after reopen and resends them on follow-up', async () => {
+it('binds originals to one task atomically, preserves them after reopen and sends only new follow-up inputs', async () => {
   const calls: ReasoningConfiguration[] = []
   host = clusterHost({ run: async (_role, _input, _schema, _signal, configuration) => {
     calls.push(configuration!); return { output: { title: '附件测试', reply: '读取完成' }, thread_id: 'test', turn_id: 'turn' }
@@ -57,13 +57,13 @@ it('binds originals to one task atomically, preserves them after reopen and rese
     expected_version: current.task.version, feedback: '比较两份资料', attachment_ids: [more.body.id],
   }, headers())
   await vi.waitFor(() => expect(calls).toHaveLength(2))
-  expect(calls[1]!.attachments?.map(file => file.name)).toEqual(['data.csv', 'notes.md'])
+  expect(calls[1]!.attachments?.map(file => file.name)).toEqual(['notes.md'])
   const reopened = new Store(String(host.store.db.prepare('PRAGMA database_list').get()!.file))
   try { expect(reopened.cluster.attachments.inputs(current.task.id, 'local-owner').map(file => file.data)).toEqual([text().data, text('notes.md', '第二份资料').data]) }
   finally { reopened.close() }
   expect(JSON.stringify(host.store.cluster.events.recent(current.task.id))).not.toContain(text().data)
 })
-it('carries original images from ordinary chat into a formal plan and accepts task-chat image feedback without execution', async () => {
+it('archives chat sources on promotion without automatically replaying them and accepts new task-chat images', async () => {
   const calls: ReasoningConfiguration[] = []
   host = clusterHost({ run: async (_role, _input, _schema, _signal, configuration) => {
     calls.push(configuration!)
@@ -81,7 +81,8 @@ it('carries original images from ordinary chat into a formal plan and accepts ta
   expect(promoted.status).toBe(200)
   const taskId = promoted.body.conversation.task_id
   await vi.waitFor(() => expect(host!.store.cluster.groups.get(taskId)?.stage).toBe('awaiting_plan_approval'))
-  expect(calls.find(call => call.prompt_purpose === 'plan')?.attachments).toMatchObject([{ id: first.body.id, data: source }])
+  expect(calls.find(call => call.prompt_purpose === 'plan')?.attachments).toEqual([])
+  expect(host.store.cluster.attachments.list(taskId, 'local-owner')).toMatchObject([{ id: first.body.id }])
   const second = await host.request('POST', 'attachments', { name: 'second.png', data: source }, headers())
   const receipt = await host.request('POST', `task-groups/${taskId}/messages`, { text: 'Read another image', attachment_ids: [second.body.id] }, headers())
   expect(receipt.status).toBe(200)

@@ -8,6 +8,54 @@ let host: ReturnType<typeof clusterHost>
 afterEach(() => host?.close())
 const headers = (key: string = crypto.randomUUID()) => ({ 'idempotency-key': key })
 const reply = (text = '已记住 0 是实测值。') => ({ thread_id: 'chat-thread', turn_id: 'chat-turn', output: { title: '数值讨论', reply: text } })
+it('automatically steers a running chat while explicit queue messages wait for their own turn', async () => {
+  let finish!: () => void
+  const steer = vi.fn(async () => guidanceAccepted)
+  const run = vi.fn<Reasoner['run']>(async (_role, text, _schema, _signal, _config, _session, observe) => {
+    if (JSON.parse(text).goal === '多步任务') {
+      observe?.({ thread_id: 'live', turn_id: 'original', delivery: 'native', steer })
+      await new Promise<void>(resolve => { finish = resolve }); observe?.(undefined)
+    }
+    return reply()
+  })
+  host = clusterHost({ supportsSteering: true, run })
+  const first = await host.request('POST', 'conversations', { text: '多步任务' }, headers()), id = first.body.conversation.id
+  await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+  await host.request('POST', `conversations/${id}/messages`, { text: '立即调整' }, headers())
+  await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages[1]).toMatchObject({ state: 'steered', steering: { state: 'delivered' }, steered_into: first.body.messages[0].id }))
+  await host.request('POST', `conversations/${id}/messages`, { text: '下轮再做', delivery: 'queue' }, headers())
+  expect(run).toHaveBeenCalledTimes(1); expect(steer).toHaveBeenCalledOnce()
+  finish(); await settled(id)
+  expect(run).toHaveBeenCalledTimes(2); expect(JSON.parse(run.mock.calls[1]![1]).goal).toBe('下轮再做')
+})
+it('keeps deferred steering rejection in its original queue position and never retries an unknown receipt', async () => {
+  const inbox = new GuidanceInbox()
+  let finish!: () => void, unknown = false
+  const steer = vi.fn(async (text: string) => unknown ? { state: 'unknown' as const, code: 'lost', message: 'lost acknowledgement' } : inbox.enqueue(text))
+  const run = vi.fn<Reasoner['run']>(async (_role, text, _schema, _signal, _config, _session, observe) => {
+    if (JSON.parse(text).goal === '原请求') {
+      observe?.({ thread_id: 'live', turn_id: 'original', steer }); await new Promise<void>(resolve => { finish = resolve })
+    }
+    return reply()
+  })
+  host = clusterHost({ supportsSteering: true, run })
+  const first = await host.request('POST', 'conversations', { text: '原请求' }, headers()), id = first.body.conversation.id
+  await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+  const a = await host.request('POST', `conversations/${id}/messages`, { text: '被拒绝的跟进' }, headers()), mid = a.body.messages.at(-1).id
+  await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages[1]?.state).toBe('steered'))
+  const before = host.store.db.prepare('SELECT seq FROM effect WHERE kind=? AND key=?').get('conversation_message', mid)!.seq
+  await host.request('POST', `conversations/${id}/messages`, { text: '后面的排队', delivery: 'queue' }, headers())
+  inbox.close()
+  await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages[1]?.state).toBe('queued'))
+  expect(host.store.db.prepare('SELECT seq FROM effect WHERE kind=? AND key=?').get('conversation_message', mid)!.seq).toBe(before)
+  unknown = true
+  await host.request('POST', `conversations/${id}/messages`, { text: '不能重发', delivery: 'steer' }, headers())
+  await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages.at(-1)?.steering?.state).toBe('unknown'))
+  finish()
+  await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(3))
+  expect(run.mock.calls.map(call => JSON.parse(call[1]).goal)).toEqual(['原请求', '被拒绝的跟进', '后面的排队'])
+  expect(steer).toHaveBeenCalledTimes(2)
+})
 it('guides an ordinary chat once, updates its confirmation and withdraws unsent text without creating tasks', async () => {
   const inbox = new GuidanceInbox()
   let finish!: () => void
@@ -23,8 +71,8 @@ it('guides an ordinary chat once, updates its confirmation and withdraws unsent 
   host = clusterHost({ supportsSteering: true, run })
   const first = await host.request('POST', 'conversations', { text: '原聊天' }, headers()), id = first.body.conversation.id
   await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
-  const second = await host.request('POST', `conversations/${id}/messages`, { text: '补充要求' }, headers()), message = second.body.messages.at(-1)
-  const third = await host.request('POST', `conversations/${id}/messages`, { text: '删除的草稿' }, headers()), withdrawn = third.body.messages.at(-1)
+  const second = await host.request('POST', `conversations/${id}/messages`, { text: '补充要求', delivery: 'queue' }, headers()), message = second.body.messages.at(-1)
+  const third = await host.request('POST', `conversations/${id}/messages`, { text: '删除的草稿', delivery: 'queue' }, headers()), withdrawn = third.body.messages.at(-1)
   const target = host.orchestrator.conversations.page(id, 'local-owner').guidance!.targets.find(target => target.available)!
   const path = `conversations/${id}/messages/${message.id}/steer`, key = headers('guide-once')
   const [a, b] = await Promise.all([host.request('POST', path, { target_id: target.id }, key), host.request('POST', path, { target_id: target.id }, key)])
@@ -53,7 +101,7 @@ it('rejects another chat recipient and cancels queued ordinary-chat messages wit
   const a = await host.request('POST', 'conversations', { text: '甲' }, headers()), aid = a.body.conversation.id
   const b = await host.request('POST', 'conversations', { text: '乙' }, headers()), bid = b.body.conversation.id
   await vi.waitFor(() => expect(finishes).toHaveLength(2))
-  const pending = await host.request('POST', `conversations/${aid}/messages`, { text: '只能留在甲' }, headers()), message = pending.body.messages.at(-1)
+  const pending = await host.request('POST', `conversations/${aid}/messages`, { text: '只能留在甲', delivery: 'queue' }, headers()), message = pending.body.messages.at(-1)
   const target = host.orchestrator.conversations.page(bid, 'local-owner').guidance!.targets[0]!
   expect((await host.request('POST', `conversations/${aid}/messages/${message.id}/steer`, { target_id: target.id }, headers())).body).toMatchObject({ state: 'queued', steering: { state: 'rejected' } })
   expect(steer).not.toHaveBeenCalled()

@@ -22,6 +22,7 @@ import { prepareVisuals, purgeVisuals } from './visuals.ts'
 import { ChatTools, type ChatToolAnswer, type ChatToolState } from './chat-tools.ts'
 import { MASTER_CHAT_INSTRUCTIONS, HISTORY_PROTOCOL, RESULT_REPORTING_INSTRUCTIONS } from './master-prompts.ts'
 import { persistentReasoner } from './runtime-session.ts'
+import { attachmentReasoner } from './attachment-context.ts'
 import { taskSteering, type SteeringReceipt, type SteeringTarget } from './steering.ts'
 import { bindFileChanges, purgeFileChanges, type FileChangeSummary } from './file-changes.ts'
 import { saveConversationMessage } from './conversation-store.ts'
@@ -29,8 +30,12 @@ import { saveConversationMessage } from './conversation-store.ts'
 export interface Conversation {
   id: string; owner: string; title: string; project_id?: string; created_at: string; updated_at: string; next_seq: number
   task_id?: string; history_task_id?: string
+  custom_title?: boolean
 }
 export interface ConversationMessage {
+  qq?: import('./qq-model.ts').QQSource
+  assistant_message_ids?: string[]
+  assistant_messages?: import('./assistant-messages.ts').AssistantMessage[]
   id: string; seq: number; conversation_id: string; text: string; attachment_ids: string[]; created_at: string
   state: 'queued' | 'running' | 'replied' | 'failed' | 'cancelled' | 'steering' | 'steered' | 'withdrawn' | 'unknown'; reply?: string; replied_at?: string; error?: string
   steering?: SteeringReceipt; steering_key?: string; steering_target_id?: string
@@ -38,17 +43,19 @@ export interface ConversationMessage {
   file_changes_ref?: string
   permission_mode?: PermissionMode
   revision?: number
+  reference_attachment_ids?: string[]; delivery?: 'auto' | 'queue' | 'steer'; delivery_hint?: 'next_turn'; steered_into?: string
 }
 export interface ConversationPage { conversation: Conversation; messages: ConversationMessage[]; has_older: boolean; tools?: ChatToolState
   guidance?: { targets: SteeringTarget[]; receipts: SteeringReceipt[] }
   next_revision?: number; next_tool?: number; incremental?: boolean; has_more?: boolean; reset_tools?: boolean }
-export interface ChatInput { text: string; attachment_ids?: string[]; permission_mode?: PermissionMode }
+export interface ChatInput { text: string; attachment_ids?: string[]; reference_attachment_ids?: string[]; permission_mode?: PermissionMode; delivery?: 'auto' | 'queue' | 'steer' }
 export interface StartConversation extends ChatInput { project_id?: string; mode?: 'chat' | 'plan'; permission_mode?: z.infer<typeof PermissionModeSchema> }
 export interface ConversationTaskInput extends ChatInput { project_id?: string; permission_mode?: z.infer<typeof PermissionModeSchema> }
 const chats = family<Conversation>('master-chat:')
 const messages = family<ConversationMessage, [string, string]>('master-chat-message:')
 const commands = family<{ hash: string; id: string }, [string, string]>('master-chat-command:')
-const messageSchema = z.object({ text: z.string().trim().min(1).max(16000), attachment_ids: AttachmentIds.optional(), permission_mode: PermissionModeSchema.optional() }).strict()
+const messageSchema = z.object({ text: z.string().trim().min(1).max(16000), attachment_ids: AttachmentIds.optional(), reference_attachment_ids: AttachmentIds.optional(),
+  delivery: z.enum(['auto', 'queue', 'steer']).optional(), permission_mode: PermissionModeSchema.optional() }).strict()
 const startSchema = messageSchema.extend({ project_id: z.string().min(1).optional(), mode: z.enum(['chat', 'plan']).optional(), permission_mode: PermissionModeSchema.optional() })
 const taskSchema = messageSchema.extend({ project_id: z.string().min(1).optional(), permission_mode: PermissionModeSchema.optional() })
 
@@ -91,7 +98,8 @@ export function purgeConversations(store: Store, projectId: string, owner: strin
 export class Conversations {
   readonly tools: ChatTools
   private readonly steering = new Map<string, { id: string; promise: Promise<ConversationMessage> }>()
-  isSteering(id: string) { return [...this.steering.values()].some(entry => entry.id === id) }
+  private readonly confirming = new Map<string, string>()
+  isSteering(id: string) { return [...this.steering.values()].some(entry => entry.id === id) || [...this.confirming.values()].includes(id) }
   constructor(private readonly store: Store, private readonly effects: Effects, private readonly engine: EngineForCluster, private readonly defaultPermission?: () => PermissionMode | undefined) { this.tools = new ChatTools(store) }
   private saved(id: string) { return this.store.get(chats(id)) }
   private legacy(id: string): Conversation | undefined {
@@ -136,7 +144,9 @@ export class Conversations {
       : "SELECT value FROM kv WHERE key LIKE ? ESCAPE '\\' AND value ->> '$.seq'<? ORDER BY value ->> '$.seq' DESC LIMIT 51")
       .all(prefix, incremental ? afterRevision! : before).map(row => JSON.parse(String(row.value)) as ConversationMessage)
     const selected = rows.slice(0, 50), tools = this.tools.state(id), resetTools = afterTool !== undefined && afterTool > tools.events.length
-    return { conversation, messages: incremental ? selected : selected.reverse(), has_older: !incremental && rows.length > 50,
+    const expanded = (incremental ? selected : selected.reverse()).map(message => ({ ...message,
+      assistant_messages: (message.assistant_message_ids ?? []).map(id => this.store.get<import('./assistant-messages.ts').AssistantMessage>(`assistant-message:${message.conversation_id}:${id}`)).filter((value): value is import('./assistant-messages.ts').AssistantMessage => !!value) }))
+    return { conversation, messages: expanded, has_older: !incremental && rows.length > 50,
       tools: { requests: tools.requests, events: tools.events.slice(resetTools ? 0 : afterTool ?? 0) },
       next_revision: incremental && rows.length > 50 ? selected.at(-1)!.revision : revision,
       next_tool: tools.events.length, incremental, has_more: incremental && rows.length > 50, ...(resetTools ? { reset_tools: true } : {}),
@@ -166,7 +176,8 @@ export class Conversations {
     this.saveMessage({ ...message, state: 'steering', steering_key: identity.idempotency_key, steering_target_id: body.target_id })
     const deliver = async () => {
       try {
-        let receipt = await taskSteering(this.store).send(id, { ...body, text: message.text, attachment_ids: message.attachment_ids },
+        const attachment_ids = [...new Set([...(message.reference_attachment_ids ?? []), ...message.attachment_ids])]
+        let receipt = await taskSteering(this.store).send(id, { ...body, text: message.text, ...(attachment_ids.length ? { attachment_ids } : {}) },
           { actor: identity.actor, idempotency_key: 'queue-steer:' + messageId + ':' + digest(identity.idempotency_key) })
         receipt = taskSteering(this.store).view(id, identity.actor).receipts.find(item => item.id === receipt.id) ?? receipt
         const current = this.store.get(key)!
@@ -176,8 +187,21 @@ export class Conversations {
         this.store.atomic(() => {
           this.saveMessage(result)
           if (result.state === 'queued') this.effects.enqueue('conversation_message', messageId, { conversationId: id, messageId })
-          else this.effects.cancel('conversation_message', messageId)
+          else if (receipt.state !== 'queued') this.effects.cancel('conversation_message', messageId)
         })
+        if (receipt.state === 'queued') {
+          this.confirming.set(messageId, id)
+          void taskSteering(this.store).confirmed(receipt).then(final => {
+            const fresh = this.store.get(key)
+            if (!fresh || fresh.state !== 'steered' || fresh.steering?.id !== final.id) return
+            this.store.atomic(() => {
+              this.saveMessage({ ...fresh, steering: final, state: final.state === 'rejected' ? 'queued' : 'steered',
+                error: final.state === 'rejected' ? final.message : undefined })
+              if (final.state === 'rejected') this.effects.enqueue('conversation_message', messageId, { conversationId: id, messageId })
+              else this.effects.cancel('conversation_message', messageId)
+            })
+          }).finally(() => { this.confirming.delete(messageId); this.effects.kick() })
+        }
         return result
       } catch {
         const current = this.store.get(key)!
@@ -224,6 +248,20 @@ export class Conversations {
     }))
     return this.page(id, identity.actor)
   }
+  /** Host command only: creating a chat does not enqueue a model request. */
+  create(input: { title?: string; project_id?: string }, identity: CommandIdentity): ConversationPage {
+    const request = z.object({ title: z.string().trim().min(1).max(80).optional(), project_id: z.string().min(1).optional() }).strict().parse(input)
+    const id = this.store.atomic(() => this.command(identity, { create: request }, () => {
+      if (request.project_id) {
+        const project = this.store.cluster.projects.get(request.project_id)
+        if (!project || project.deleted_at || project.owner !== identity.actor) throw new ClusterError(403, 'project_scope', '项目不存在、已删除或无权使用。')
+      }
+      const at = new Date().toISOString(), chat: Conversation = { id: randomUUID(), owner: identity.actor, title: request.title ?? '新对话',
+        project_id: request.project_id, custom_title: !!request.title, created_at: at, updated_at: at, next_seq: 0 }
+      this.store.set(chats(chat.id), chat); return chat.id
+    }))
+    return this.page(id, identity.actor)
+  }
   send(id: string, input: ChatInput, identity: CommandIdentity): ConversationPage {
     const request = messageSchema.parse(input)
     this.store.atomic(() => this.command(identity, { send: id, request }, () => {
@@ -234,13 +272,25 @@ export class Conversations {
     return this.page(id, identity.actor)
   }
   private add(chat: Conversation, input: ChatInput) {
+    this.store.cluster.attachments.selected(input.reference_attachment_ids ?? [], chat.id, chat.owner)
     this.store.cluster.attachments.bind(input.attachment_ids ?? [], chat.id, chat.owner)
     const message: ConversationMessage = { id: randomUUID(), seq: ++chat.next_seq, conversation_id: chat.id, text: input.text,
       attachment_ids: input.attachment_ids ?? [], created_at: new Date().toISOString(), state: 'queued' }
+    message.reference_attachment_ids = input.reference_attachment_ids
+    message.delivery = input.delivery ?? 'auto'
+    const target = taskSteering(this.store).view(chat.id, chat.owner).targets.find(target => target.available && target.agent_id === 'orchestrator')
+    if (target?.delivery === 'next_turn') message.delivery_hint = 'next_turn'
     message.permission_mode = input.permission_mode ?? this.defaultPermission?.() ?? 'ask'
     chat.updated_at = message.created_at
     this.store.set(chats(chat.id), chat); this.saveMessage(message)
     this.effects.enqueue('conversation_message', message.id, { conversationId: chat.id, messageId: message.id })
+    const earlierQueued = this.rows(chat.id).some(row => row.seq < message.seq && ['queued', 'steering'].includes(row.state))
+    if (target && message.delivery !== 'queue' && (message.delivery === 'steer' || target.delivery !== 'next_turn' && !earlierQueued)) {
+      message.steered_into = this.rows(chat.id).find(row => row.state === 'running')?.id
+      this.saveMessage(message)
+      this.store.afterCommit(() => { void this.steer(chat.id, message.id, { target_id: target.id },
+        { actor: chat.owner, idempotency_key: 'auto-steer:' + message.id }).catch(() => {}) })
+    }
   }
   /** Starting a plan is the only chat action that creates a formal task. */
   plan(id: string, input: ConversationTaskInput, identity: CommandIdentity): ConversationPage {
@@ -252,6 +302,7 @@ export class Conversations {
       if (request.project_id && chat.project_id && request.project_id !== chat.project_id) throw new ClusterError(403, 'project_scope', '不能切换已有对话的项目归属。')
       chat.project_id ??= request.project_id
       if (!chat.project_id) throw new ClusterError(400, 'project_required', '开启计划前请选择所属项目。')
+      this.store.cluster.attachments.selected(request.reference_attachment_ids ?? [], chat.id, chat.owner)
       this.store.cluster.attachments.bind(request.attachment_ids ?? [], chat.id, chat.owner)
       const context = this.context(chat)
       const result = this.engine.submitTaskGoal({ goal: request.text, mode: 'plan', project_id: chat.project_id, permission_mode: request.permission_mode },
@@ -259,6 +310,7 @@ export class Conversations {
       const taskId = result.task.id
       appendMemory(this.store.memory, { task_group_id: taskId, scope: MASTER_MEMORY_SCOPE, key: 'source-conversation', kind: 'conversation.context',
         actor: chat.owner, trust: 'context', content: JSON.stringify({ conversation_id: id, messages: context }), at: new Date().toISOString(), source_ids: [] })
+      const planningInputs: string[] = []
       if (chat.history_task_id) {
         for (const entry of this.store.memory.entries.list(chat.history_task_id, undefined, 0, Number.MAX_SAFE_INTEGER).filter(entry => !entry.scope && !entry.key.startsWith('chat-') && (entry.kind.startsWith('user.') || entry.kind === 'agent.reply')))
           appendMemory(this.store.memory, { ...entry, task_group_id: taskId, key: 'source-chat:' + entry.seq, source_ids: [] })
@@ -268,8 +320,14 @@ export class Conversations {
           this.store.db.prepare(`INSERT INTO cluster_attachment (id,owner,group_id,value,data,text,pages,upload_key)
             SELECT ?,owner,?,json_set(value,'$.id',?),data,text,pages,NULL FROM cluster_attachment WHERE id=? AND owner=?`)
             .run(copyId, taskId, copyId, file.id, chat.owner)
+          if ([...request.attachment_ids ?? [], ...request.reference_attachment_ids ?? []].includes(file.id)) planningInputs.push(copyId)
         }
-      } else this.store.db.prepare('UPDATE cluster_attachment SET group_id=? WHERE group_id=? AND owner=?').run(taskId, chat.id, chat.owner)
+      } else {
+        this.store.db.prepare('UPDATE cluster_attachment SET group_id=? WHERE group_id=? AND owner=?').run(taskId, chat.id, chat.owner)
+        planningInputs.push(...new Set([...request.reference_attachment_ids ?? [], ...request.attachment_ids ?? []]))
+      }
+      const task = this.store.cluster.groups.get(taskId)!
+      task.planning!.attachment_ids = planningInputs; this.store.cluster.groups.save(task)
       chat.task_id = taskId; chat.updated_at = new Date().toISOString(); this.store.set(chats(id), chat)
       this.store.delete('cluster-memory-candidate:' + id)
       return id
@@ -281,14 +339,19 @@ export class Conversations {
       .map(entry => ({ role: entry.kind.startsWith('user.') ? 'user' : 'assistant', text: entry.content })) : []
     return [...legacy, ...this.rows(chat.id).filter(message => message.seq < before && !['withdrawn', 'unknown', 'steering'].includes(message.state)
       && (message.state !== 'steered' || message.steering?.state === 'delivered')).flatMap(message => [
-      { role: 'user', text: message.text }, ...(message.reply ? [{ role: 'assistant', text: message.reply, blocks: message.blocks }] : []),
+      { role: 'user', text: message.text },
+      ...(message.assistant_message_ids ?? []).flatMap(id => {
+        const output = this.store.get<import('./assistant-messages.ts').AssistantMessage>(`assistant-message:${chat.id}:${id}`)
+        return output?.state === 'completed' ? [{ role: 'assistant', text: output.text }] : []
+      }),
+      ...(message.reply ? [{ role: 'assistant', text: message.reply, blocks: message.blocks }] : []),
     ])]
   }
   recover() {
     this.tools.recover()
     for (const key of this.store.keys(messages)) {
       const message = this.store.get(key)!
-      if (message.state === 'steering') {
+      if (message.state === 'steering' || message.state === 'steered' && ['pending', 'queued'].includes(message.steering?.state ?? '')) {
         message.state = 'unknown'; message.error = '上次引导中断，接收结果未知，未自动重发。'
         this.saveMessage(message); this.effects.cancel('conversation_message', message.id)
       } else if (message.state === 'running') {
@@ -332,20 +395,22 @@ export class Conversations {
       const enabled = !!chat.project_id && !this.store.cluster.projects.get(chat.project_id)?.deleted_at
       const schema = { type: 'object', additionalProperties: false, properties: { response: { anyOf: [z.toJSONSchema(ChatOutputSchema),
         ...(enabled ? HistoryQuerySchema.options.map(option => z.toJSONSchema(option)) : []), ...SkillActionSchema.options.map(option => z.toJSONSchema(option))] } }, required: ['response'] }
+      const adapter = attachmentReasoner(this.store, id, chat.owner, message.id, persistentReasoner(this.store, id + ':master', reasoner(master.runtime)))
+      const inputs = this.store.cluster.attachments.selected([...new Set([...(message.reference_attachment_ids ?? []), ...message.attachment_ids])], id, chat.owner)
       let result
       for (;;) {
         result = await taskSteering(this.store).run(id, { agent_id: master.id, label: master.name + ' · 回复', runtime: master.runtime }, () => {
           if (signal.aborted || this.store.get(key)?.state !== 'running') throw new Error('原对话轮次已结束。')
-        }, persistentReasoner(this.store, id + ':master', reasoner(master.runtime)), ['orchestrator', JSON.stringify({ purpose: 'chat', mode: 'chat', goal: message.text,
+        }, adapter, ['orchestrator', JSON.stringify({ purpose: 'chat', mode: 'chat', goal: message.text,
         conversation: context, project: chat.project_id ? this.store.cluster.projects.get(chat.project_id)?.name : undefined,
         project_memory: enabled ? projectMemory?.context(chat) : undefined,
         skill_capability: { library: { version: settings.skills().version, items: settings.skills().items.map(({ id, name, description }) => ({ id, name, description })) }, max_actions: 8 }, skill_results: skillResults,
         ...(enabled ? { history_capability: { max_queries: 8 }, history_results: historyResults } : {}),
         working_directory: native.environment?.kind === 'docker' ? native.environment.directory : native.directory,
         instruction: MASTER_CHAT_INSTRUCTIONS, reporting_instruction: RESULT_REPORTING_INSTRUCTIONS,
-        }), schema, signal, { ...settings.reasoning(master), mode: 'agent', prompt_purpose: 'chat',
+        }), schema, signal, { ...settings.reasoning(master), input_id: message.id, output_finalized_by_host: true, mode: 'agent', prompt_purpose: 'chat',
           context_protocol: [enabled ? HISTORY_PROTOCOL : '', SKILL_PROTOCOL, VISUAL_PROTOCOL].filter(Boolean).join('\n'),
-          attachments: this.store.cluster.attachments.inputs(chat.id, chat.owner) }, native])
+          attachments: inputs }, native])
         if (signal.aborted || this.store.get(key)?.state !== 'running') return
         if (result.output && typeof result.output === 'object' && 'response' in result.output) result = { ...result, output: result.output.response }
         const skill = SkillActionSchema.safeParse(result.output)
@@ -378,7 +443,7 @@ export class Conversations {
         message.blocks = prepareVisuals(this.store, { id, owner: chat.owner,
           ...native.environment?.kind === 'docker' ? {} : { directory: native.directory } }, output.blocks, output.reply)
         message.state = 'replied'; message.reply = output.reply; message.replied_at = new Date().toISOString(); this.saveMessage(message)
-        const current = this.get(id, chat.owner); if (message.seq === 1) current.title = output.title
+        const current = this.get(id, chat.owner); if (message.seq === 1 && !current.custom_title) current.title = output.title
         current.updated_at = message.replied_at; this.store.set(chats(id), current)
       })
     } catch (error) {

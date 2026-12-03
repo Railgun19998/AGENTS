@@ -3,12 +3,28 @@ import { createServer, type Server, type RequestListener } from 'node:http'
 import { ProviderReasoner, providerModels } from '../src/executor/adapters/provider-reasoner.ts'
 import type { ReasoningConfiguration } from '../src/cluster/configuration-model.ts'
 import type { LiveTurn } from '../src/executor/adapters/codex-reasoner.ts'
+import { visibleReasoner } from '../src/executor/adapters/visible-output.ts'
 
 let server: Server | undefined
 afterEach(async () => { server?.closeAllConnections(); if (server) await new Promise<void>(resolve => server!.close(() => resolve())); server = undefined })
 const proxy = { mode: 'direct' as const, url: '', no_proxy: '' }
 const schema = { type: 'object', properties: { reply: { type: 'string' } }, required: ['reply'] }
 const completion = (output: unknown) => ({ id: 'supplier-completion-id', choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify(output) } }] })
+it('continues a strict JSON intermediate action inside the same API history instead of restarting the business call', async () => {
+  const requests: any[] = [], emit = vi.fn(), action = { action: 'emit_user_message', id: 'hello', reply_to_input_id: 'root', text: '你好。', completes_input: false }
+  const url = await endpoint(async (req, res) => {
+    const chunks = []; for await (const chunk of req) chunks.push(chunk)
+    requests.push(JSON.parse(Buffer.concat(chunks).toString()))
+    res.end(JSON.stringify(completion(requests.length === 1 ? action : { reply: 'final result' })))
+  })
+  const config = { ...configuration(url), visible_output: { input_id: 'root', emit } }
+  const adapter = new ProviderReasoner({ apiKey: () => 'fixture' }), run = vi.spyOn(adapter, 'run')
+  const result = await visibleReasoner(adapter).run('orchestrator', 'original goal', schema, new AbortController().signal, config)
+  expect(result.output).toEqual({ reply: 'final result' }); expect(emit).toHaveBeenCalledTimes(1); expect(run).toHaveBeenCalledTimes(1)
+  expect(requests).toHaveLength(2); expect(requests[1].messages).toHaveLength(4)
+  expect(JSON.parse(requests[1].messages[2].content)).toEqual(action)
+  expect(requests.every(request => request.stream === false)).toBe(true)
+})
 it.each(['plan', 'task_message'] as const)('sends image bytes and labelled PDF pages in %s and reports a rejecting model without retry', async purpose => {
   let captured: any, count = 0, reject = false
   const url = await endpoint(async (req, res) => {

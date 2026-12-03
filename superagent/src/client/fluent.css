@@ -159,6 +159,7 @@
 .fc-editor-fields label { display: flex; flex-direction: column; gap: 6px; }
 .fc-editor-fields .fc-checkbox { flex-direction: row; align-items: center; }
 .fc-checkbox input { width: 18px; height: 18px; min-height: 18px; accent-color: var(--fc-accent); }
+.fc-qq-settings .fc-form .fc-checkbox { flex-direction: row; align-items: center; }
 .fc-code-input { font-family: Consolas, monospace !important; }
 .fc-text-entries { border: 1px solid var(--fc-stroke); border-radius: 6px; margin: 0; padding: 16px; min-width: 0; display: flex; flex-direction: column; gap: 16px; }
 .fc-text-entries legend { padding: 0 8px; font-weight: 600; }
@@ -201,6 +202,8 @@
 .fc-workspace .fc-context-chip:hover, .fc-context-chip[aria-expanded='true'] { background: color-mix(in srgb, var(--fc-text) 6%, transparent); }
 .fc-context-chip[data-selected='true'] { background: color-mix(in srgb, var(--fc-text) 5%, transparent); }
 .fc-context-chip:disabled { opacity: .45; cursor: default; }
+.fc-followup-context { position: relative; display: inline-flex; }
+.fc-followup-control:focus-visible { outline: 2px solid var(--fc-accent); outline-offset: 2px; }
 .fc-composer-context .fc-mode-switch { margin-left: auto; }
 .fc-composer-context .fc-mode-switch input { width: 13px; height: 13px; min-height: 13px; margin: 0; }
 .fc-project-context { position: relative; min-width: 0; }
@@ -237,6 +240,10 @@
 .fc-permission-context { display: inline-flex; }
 .fc-permission-menu { width: min(224px, calc(100vw - 48px)); }
 .fc-permission-menu button:focus-visible { outline: 2px solid var(--fc-accent); outline-offset: -2px; }
+.fc-followup-menu { top: auto; bottom: calc(100% + 8px); width: min(184px, calc(100vw - 24px)); box-sizing: border-box; }
+.fc-followup-menu button[aria-checked='true'] { background: var(--fc-hover); }
+.fc-followup-menu button[aria-checked='true'] > svg:last-child { color: var(--fc-accent); }
+.fc-followup-menu button:focus-visible { outline: 2px solid var(--fc-accent); outline-offset: -2px; }
 .fc-dialog .dt-modal-close { color: var(--fc-text); min-width: 32px; min-height: 32px; }
 .dt-modal-root:has(.fc-project-dialog) .dt-modal-mask { background: rgb(0 0 0 / .13); }
 .fc-project-dialog { width: min(512px, 100%); border: 0; border-radius: 18px; background: var(--fc-surface); gap: 24px; padding-bottom: 16px; box-shadow: 0 4px 10px rgb(0 0 0 / .12); }
@@ -395,6 +402,7 @@
 .is-chat .fc-chat-log article { max-width: min(78%, 720px); }
 .is-chat .fc-chat-log article header { font-size: 13px; }
 .is-chat .fc-chat-log article header > span { display: none; }
+.is-chat .fc-chat-log article header > span.fc-qq-source { display: inline; }
 .is-chat .fc-chat-log .fc-file-changes > header > .fc-file-changes-icon { display: grid; }
 @media (max-width: 480px) { .is-chat .fc-chat-log .fc-file-changes > header > .fc-file-changes-icon { display: none; } }
 .is-chat .fc-chat-log > .is-exchange article header > span { display: inline; }
@@ -418,7 +426,16 @@
 .fc-chat-composer .dt-btn:not(.fc-composer-add):not(.fc-composer-send) { border-radius: 6px; padding: 6px 20px; flex-shrink: 0; }
 .fc-chat-log { display: flex; flex-direction: column; gap: 20px; padding: 0; margin: 24px 0; list-style: none; }
 .fc-chat-log > li { display: flex; align-items: flex-start; gap: 12px; min-width: 0; }
-.fc-chat-avatar { display: grid; place-items: center; width: 32px; height: 32px; flex: 0 0 32px; border-radius: 8px; background: var(--fc-base); color: var(--fc-accent); border: 1px solid var(--fc-stroke); }
+.fc-agent-avatar { display: inline-grid; place-items: center; width: 40px; height: 40px; flex: 0 0 40px; overflow: hidden; border-radius: 4px; background: var(--fc-base); color: var(--fc-accent); border: 1px solid var(--fc-stroke); box-sizing: border-box; font-weight: 600; }
+.fc-agent-avatar img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.fc-agent-avatar[data-size='card'] { width: 64px; height: 64px; border-radius: 6px; font-size: 20px; margin-bottom: 8px; }
+.fc-agent-avatar[data-size='preview'] { width: 96px; height: 96px; flex-basis: 96px; border-radius: 9px; font-size: 28px; }
+.fc-avatar-editor { display: flex; align-items: flex-start; gap: 16px; margin-bottom: 16px; }
+.fc-avatar-editor > div { min-width: 0; }
+.fc-avatar-editor .fc-actions { flex-wrap: wrap; }
+.fc-member-avatar { position: relative; display: inline-flex; flex: 0 0 40px; margin-top: 2px; }
+.fc-member-avatar .fc-member-dot { position: absolute; right: -2px; bottom: -2px; margin: 0; border: 2px solid var(--fc-surface); }
+.fc-chat-avatar { display: grid; }
 .fc-chat-log article { min-width: 0; max-width: 100%; }
 .fc-chat-log article header { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .fc-chat-log article header span, .fc-chat-log time { font-size: 12px; color: var(--fc-muted); }
@@ -500,10 +517,11 @@
 .is-chat .fc-chat-log { width: 100%; max-width: 800px; margin: 28px auto 12px; gap: 28px; }
 .is-chat .fc-chat-avatar { display: none; }
 .is-chat .fc-chat-log > :not(.is-user):not(.is-status) > .fc-chat-avatar { display: grid; }
+@media (max-width: 720px) { .fc-chat-log > :not(.is-user):not(.is-status) > .fc-chat-avatar { display: grid; } }
 .is-chat .fc-chat-log article { flex: 1; width: 100%; max-width: 100%; }
 .is-chat .fc-chat-log article header { color: var(--fc-muted); gap: 8px; }
 .is-chat .fc-chat-log article header strong { color: var(--fc-text); font-size: 13px; }
-.is-chat .fc-chat-log article > .fc-message-body { width: 100%; padding: 12px 16px; border: 1px solid var(--fc-stroke); border-radius: 0 14px 14px 14px; background: var(--fc-surface); font-size: 15px; line-height: 1.75; }
+.is-chat .fc-chat-log article > .fc-message-body { width: fit-content; box-sizing: border-box; padding: 12px 16px; border: 1px solid var(--fc-stroke); border-radius: 0 14px 14px 14px; background: var(--fc-surface); font-size: 15px; line-height: 1.75; }
 .is-chat .fc-chat-log article > .fc-message-mask { width: fit-content; }
 .is-chat .fc-chat-log .is-user article { flex: 0 1 auto; width: auto; max-width: min(85%, 640px); }
 .is-chat .is-user article > .fc-message-body { width: fit-content; padding: 10px 16px; border: 0; border-radius: 22px; background: var(--fc-user-bg); }

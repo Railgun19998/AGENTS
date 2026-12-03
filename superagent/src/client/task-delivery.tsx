@@ -20,10 +20,12 @@ export function DeliveryResults({ detail, compact = false }: { detail: TaskGroup
   const state = detail.delivery
   if (!state) return <p>尚未登记交付成果。</p>
   const artifacts = currentDeliveryArtifacts(state)
+  const independent = state.manifest ? state.manifest.verification !== 'not_requested' : detail.plan?.steps.some(step => step.role === 'verifier')
+  const finished = !!(state.manifest?.completed_at || state.manifest?.confirmed_at)
   return <div className={'fc-delivery-results' + (compact ? ' is-compact' : '')}>
     {state.legacy_import_issues?.map(issue => <Message key={issue.ticket_id}>{issue.message}</Message>)}
     {!state.artifacts.length && <p>尚未登记交付成果。</p>}
-    <p>{state.manifest?.completed_at || state.manifest?.confirmed_at ? '以下成果已通过独立验收，任务已完成。' : state.manifest ? '以下成果已通过独立验收，正在自动完成任务。' : !artifacts.length && state.artifacts.length ? '本轮尚未登记新成果，历史成果保留如下。' : '以下成果已保存，仍需独立验收通过。'}</p>
+    <p>{finished ? independent ? '以下成果已通过独立验收，任务已完成。' : '任务已完成 · 未独立验收。自检情况见工作报告。' : state.manifest ? independent ? '以下成果已通过独立验收，正在自动完成任务。' : '成果已保存，正在自动完成任务 · 未独立验收。' : !artifacts.length && state.artifacts.length ? '本轮尚未登记新成果，历史成果保留如下。' : independent ? '以下成果已保存，仍需独立验收通过。' : '以下成果已保存，本轮计划未安排独立验收。'}</p>
     {state.rejection && <Message>{state.rejection}</Message>}
     {artifacts.map(artifact => {
       const checks = state.checks.filter(check => check.artifact_id === artifact.id && (state.manifest
@@ -34,7 +36,7 @@ export function DeliveryResults({ detail, compact = false }: { detail: TaskGroup
         ?? [...latestChecks.values()].find(check => check.status === 'not_applicable') ?? checks.at(-1)
       const canPreview = /^(?:text\/|image\/|application\/(?:pdf|json)$)/.test(artifact.media_type)
       return <section className="fc-card" key={artifact.id}>
-        <div className="fc-result-file"><span><strong>{artifact.name}</strong><small>版本 {artifact.revision} · {(artifact.bytes / 1024).toFixed(1)} KiB · {outcome ? status[outcome.status] : '待独立验收'}</small></span>
+        <div className="fc-result-file"><span><strong>{artifact.name}</strong><small>版本 {artifact.revision} · {(artifact.bytes / 1024).toFixed(1)} KiB · {outcome ? status[outcome.status] : independent ? '待独立验收' : '未独立验收'}</small></span>
         <div className="fc-actions">{canPreview && <Button variant="outline" size="sm" onClick={() => setPreview(artifact)}>预览</Button>}
           <a href={resultUrl(detail.task.id, artifact.id, 'download')} download={artifact.name}>下载此版本</a></div></div>
         {checks.map(item => <details key={item.id}><summary>验收记录 · {status[item.status]}</summary><p>验证成员：{item.agent_id}</p><p className="fc-preserve">方法：{item.method}</p><p className="fc-preserve">证据：{item.evidence}</p></details>)}
