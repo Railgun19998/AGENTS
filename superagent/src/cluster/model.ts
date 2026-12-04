@@ -108,7 +108,7 @@ export interface NativeRequest {
 export interface RuntimeProfile {
   id: RuntimeId; label: string; status: 'integrated' | 'unverified' | 'not_installed'; detail: string
   configuration?: import('./configuration-model.ts').RuntimeConfiguration
-  entry?: { path: string; source: 'configuration' | 'environment' | 'path' | 'missing'; available: boolean }
+  entry?: { path: string; source: 'configuration' | 'environment' | 'installation' | 'path' | 'missing'; available: boolean }
 }
 /** Adapter integration is independent of installation and saved connection-check receipts. */
 export const RUNTIME_PROFILES: RuntimeProfile[] = [

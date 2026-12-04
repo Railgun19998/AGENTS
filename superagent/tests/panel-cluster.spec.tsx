@@ -269,7 +269,20 @@ it('expands every runtime inline, persists a path, and displays a real failed co
   await vi.waitFor(() => expect(contents()).toContain('检测失败'))
   expect(document.querySelector('[role="dialog"]')).toBeNull()
   await act(async () => toggle.click()); await act(async () => toggle.click())
-  expect(document.querySelector<HTMLInputElement>('input')?.value).toBe('C:\\missing\\codex.exe')
+  expect(document.querySelector<HTMLInputElement>('input:not([type="checkbox"])')?.value).toBe('C:\\missing\\codex.exe')
+})
+it('saves desktop Codex discovery and restores it when the editor reopens', async () => {
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><RuntimeProfilesPage /></PanelProvider>)); await flush()
+  const toggle = [...document.querySelectorAll<HTMLButtonElement>('.fc-profile-toggle')].find(item => item.textContent?.includes('Codex App Server'))!
+  await act(async () => toggle.click()); await flush()
+  const checkbox = () => document.querySelector<HTMLInputElement>('#runtime-codex_app_server input[type="checkbox"]')!
+  await act(async () => checkbox().click())
+  expect(contents()).toContain('应用更新后自动使用新版')
+  expect(button('检查连接').disabled).toBe(true)
+  await click('保存接入配置')
+  expect((await host.request('GET', 'runtime-profiles')).body.find((profile: any) => profile.id === 'codex_app_server').configuration.path).toBe('codex-desktop')
+  await act(async () => toggle.click()); await act(async () => toggle.click())
+  expect(checkbox().checked).toBe(true)
 })
 it('saves an API Key from a password field, clears the draft and keeps the saved key on later edits', async () => {
   await act(async () => root.render(<PanelProvider t={t} loadState={false}><RuntimeProfilesPage /></PanelProvider>)); await flush()

@@ -14,7 +14,7 @@ import type { RuntimeCatalog, RuntimeModel } from '../cluster/configuration-mode
 
 const time = (at: string) => new Date(at).toLocaleString('zh-CN', { hour12: false })
 const CHECK_NAMES = { reachable: '已接通', available: '入口可用', failed: '检测失败', unsupported: '暂不支持此检查' }
-const ENTRY_NAMES = { configuration: '手动配置', environment: '环境变量', path: 'PATH 自动发现', missing: '未发现入口' }
+const ENTRY_NAMES = { configuration: '手动配置', environment: '环境变量', installation: '桌面版自动发现', path: 'PATH 自动发现', missing: '未发现入口' }
 
 export function RuntimeCard({ profile, changed }: { profile: RuntimeProfile; changed: () => Promise<unknown> }) {
   const [open, setOpen] = useState(false)
@@ -50,9 +50,11 @@ function RuntimeEditor({ profile, changed }: { profile: RuntimeProfile; changed:
     if (result) setSaved(result)
   }
   const api = isApiRuntime(profile.id), local = isLocalRuntime(profile.id)
+  const desktopCodex = profile.id === 'codex_app_server' && path === 'codex-desktop'
   return <form className="fc-form" onSubmit={event => { void submit(event) }}>
     {local && <label>接口名称<Input required value={label} maxLength={120} disabled={action.busy} onChange={event => setLabel(event.target.value)} /></label>}
-    <label>{api ? 'API 基础地址' : '可执行文件路径'}<Input value={path} disabled={action.busy} maxLength={2048} onChange={event => { setPath(event.target.value); setNotice('') }} placeholder={api ? 'https://api.deepseek.com' : profile.id === 'antigravity_cli' ? 'Google 官方 agy.exe 路径；留空从 PATH 查找' : '填写完整路径，留空使用系统默认入口'} /></label>
+    {profile.id === 'codex_app_server' && <label className="fc-checkbox" style={{ flexDirection: 'row', alignItems: 'center' }}><input type="checkbox" checked={desktopCodex} disabled={action.busy} onChange={event => { setPath(event.target.checked ? 'codex-desktop' : ''); setNotice('') }} />自动发现桌面版 Codex</label>}
+    {desktopCodex ? <p className="fc-field-note">通过 Windows 安装信息定位，应用更新后自动使用新版。未安装桌面版时会提示入口不可用。</p> : <label>{api ? 'API 基础地址' : '可执行文件路径'}<Input value={path} disabled={action.busy} maxLength={2048} onChange={event => { setPath(event.target.value); setNotice('') }} placeholder={api ? 'https://api.deepseek.com' : profile.id === 'antigravity_cli' ? 'Google 官方 agy.exe 路径；留空从 PATH 查找' : '填写完整路径，留空使用系统默认入口'} /></label>}
     {!path && profile.entry?.path && <p className="fc-field-note">留空时使用：<code>{profile.entry.path}</code>（{ENTRY_NAMES[profile.entry.source]}）</p>}
     {['codex_app_server', 'claude_cli', 'antigravity_cli'].includes(profile.id) && <RuntimeAccountInfo id={profile.id} version={saved.version} dirty={path !== saved.path} />}
     {local && <p className="fc-field-note">填写 OpenAI 兼容服务的基础地址，例如 Ollama：http://127.0.0.1:11434/v1，LM Studio：http://127.0.0.1:1234/v1。模型请求直连此地址；工具仍按会话权限调度。</p>}
