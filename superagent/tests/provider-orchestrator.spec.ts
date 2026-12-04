@@ -10,7 +10,7 @@ let requests: { path: string; body: any; key: string | undefined }[], respond: (
 const cli = vi.fn(async (role: string) => ({ thread_id: `cli-${role}`, turn_id: 'cli-turn', output: { role, reply: 'ready' } }))
 const identity = (key: string) => ({ actor: 'local-owner', idempotency_key: key })
 const headers = (key: string) => ({ 'idempotency-key': key })
-const plan = { title: 'API 生成的计划', steps: [{ id: 'analysis', role: 'analyst', agent_id: 'analyst', title: '分析数据', acceptance: '核对计算', depends_on: [], references: [] }] }
+const plan = { title: 'API 生成的计划', steps: [{ id: 'analysis', role: 'analyst', agent_id: 'analyst', title: '分析数据', acceptance: '核对计算', depends_on: [], references: [], input_files: [], output_files: [], write_paths: [] }] }
 beforeEach(async () => {
   cli.mockClear(); host = clusterHost({ run: cli }); settings = new ClusterSettings(host.store); requests = []; status = 200
   respond = () => ({ response: { title: 'API 回复', reply: '使用用户选择的模型' } })
@@ -57,7 +57,7 @@ it('routes ordinary conversation to the exact chosen API model, without CLI fall
 it('uses the runtime default for a blank model and produces a real plan awaiting user approval', async () => {
   select('orchestrator', ''); respond = () => ({ response: plan })
   const detail = await submit('分析数据', 'plan')
-  expect(detail.task.stage).toBe('awaiting_plan_approval'); expect(detail.task.title).toBe(plan.title)
+  expect(detail.task.stage, JSON.stringify(detail.task.planning)).toBe('awaiting_plan_approval'); expect(detail.task.title).toBe(plan.title)
   expect(detail.plan?.generated_by).toMatchObject({ runtime: 'provider_api', turn_id: 'completion-1' })
   expect(requests[0]!.body.model).toBe('runtime-default'); expect(cli).not.toHaveBeenCalled()
   expect(detail.approvals).toEqual([]); expect(detail.grant).toBeUndefined(); expect(detail.work_items).toEqual([])
@@ -68,11 +68,11 @@ it.each(['agent', 'plan'] as const)('corrects malformed %s output within one tas
     : { response: mode === 'plan' ? plan : { title: '纠正后的回复', reply: '已通过字段校验' } }
   const detail = await submit('纠正字段类型', mode)
   const planningRequests = requests.filter(request => !JSON.parse(request.body.messages[1].content).purpose)
-  expect(planningRequests).toHaveLength(2)
+  expect(planningRequests, JSON.stringify(detail.task.planning)).toHaveLength(2)
   expect(detail.task.planning?.state).toBe('completed')
   expect(detail.task.stage).toBe(mode === 'plan' ? 'awaiting_plan_approval' : 'replied')
   expect(requests.every(request => request.body.model === 'correction-model')).toBe(true)
-  expect(!!planningRequests[0]!.body.tools).toBe(mode === 'agent')
+  expect(!!planningRequests[0]!.body.tools).toBe(true)
   expect(planningRequests[1]!.body.tools).toBeUndefined()
   expect(planningRequests[1]!.body.messages.at(-1).content).toContain('校验')
   expect(detail.events.filter(event => event.type === 'planning.started')).toHaveLength(1)

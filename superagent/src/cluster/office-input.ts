@@ -4,7 +4,7 @@ import { MAX_TEXT_BYTES } from './attachment-model.ts'
 import { inflateRawSync } from 'node:zlib'
 import { posix } from 'node:path'
 
-function archiveLimit(data: Buffer): Map<string, string> {
+export function archiveLimit(data: Buffer): Map<string, string> {
   const xml = new Map<string, string>()
   let end = -1
   for (let offset = data.length - 22; offset >= Math.max(0, data.length - 65557); offset--) {
@@ -40,7 +40,7 @@ const decode = (value: string) => value.replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|qu
 })
 const attrs = (source: string) => Object.fromEntries([...source.matchAll(/([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)].map(match => [match[1]!, decode(match[2] ?? match[3] ?? '')]))
 /** Slide order comes from presentation relationships, never ZIP order or slide filenames. */
-function presentationText(xml: Map<string, string>): string {
+export function presentationText(xml: Map<string, string>, range?: { start: number; end: number }): string {
   const part = (name: string) => {
     const value = xml.get(name)
     if (value === undefined || /<!DOCTYPE|<!ENTITY/i.test(value)) throw new Error('invalid presentation part')
@@ -62,9 +62,10 @@ function presentationText(xml: Map<string, string>): string {
   }).join('\n')
   const presentation = part('ppt/presentation.xml'), links = relations(part('ppt/_rels/presentation.xml.rels'))
   const slides = [...presentation.matchAll(/<(?:\w+:)?sldId\b([^>]*)\/?>/g)]
-  if (!slides.length || slides.length > 200) throw new Error('presentation slide limit')
+  if (!slides.length || !range && slides.length > 200) throw new Error('presentation slide limit')
   const lines = ['PPTX 文字提取：按实际页序记录幻灯片文字、表格文字及备注；图片、图表图像、动画和版式未渲染，不能据此声称已目测检查。']
   for (const [index, slide] of slides.entries()) {
+    if (range && (index + 1 < range.start || index + 1 > range.end)) continue
     const attributes = attrs(slide[1]!), id = Object.entries(attributes).find(([key]) => key.endsWith(':id'))?.[1]
     const name = target('ppt/presentation.xml', links.get(id), 'slide'), source = part(name)
     lines.push(`\n[第 ${index + 1} 页]${/<(?:\w+:)?sld\b[^>]*\bshow\s*=\s*["'](?:0|false)["']/.test(source) ? '〔隐藏〕' : ''}`, paragraphs(source) || '〔无可提取文字，不能推断图片内容〕')
@@ -78,7 +79,7 @@ function presentationText(xml: Map<string, string>): string {
   return lines.join('\n')
 }
 /** Recover falsy formula caches from the original XML; never compute a formula. */
-function formulaCaches(xml: Map<string, string>): Map<string, Map<string, unknown>> {
+export function formulaCaches(xml: Map<string, string>): Map<string, Map<string, unknown>> {
   const relationships = new Map([...String(xml.get('xl/_rels/workbook.xml.rels') ?? '').matchAll(/<(?:\w+:)?Relationship\b([^>]+)\/?\s*>/g)].map(match => {
     const value = attrs(match[1]!); return [value.Id, value.Target] as const
   }))

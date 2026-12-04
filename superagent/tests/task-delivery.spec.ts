@@ -9,13 +9,23 @@ import { TaskDelivery } from '../src/cluster/delivery.ts'
 import { clusterRoutes } from '../src/app/cluster-http.ts'
 import { managementHandler } from '../src/app/http.ts'
 import { Orchestrator } from '../src/cluster/orchestrator.ts'
-import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { IncomingMessage } from 'node:http'
 import { deliveryHost, deliveryIdentity } from './fixtures/task-delivery.ts'
 import { DeliveryOutputSchema } from '../src/cluster/delivery-model.ts'
 import { Effects } from '../src/app/effects.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 import { fileChanges } from '../src/cluster/file-changes.ts'
 import type { PlanStep } from '../src/cluster/model.ts'
+import { captureResponse } from './fixtures/http-response.ts'
+import { StreamFileResponse } from '../src/app/file-response.ts'
+
+async function resultText(delivery: TaskDelivery, task: string, artifact: string) {
+  const response = await delivery.content(task, artifact, 'local-owner')
+  if (!(response instanceof StreamFileResponse)) return response.data.toString()
+  const chunks: Buffer[] = []
+  try { for await (const chunk of response.stream) chunks.push(Buffer.from(chunk)); return Buffer.concat(chunks).toString() }
+  finally { await response.close() }
+}
 
 const clean: (() => Promise<void> | void)[] = []
 afterEach(async () => { for (const close of clean.splice(0).reverse()) await close() })
@@ -55,10 +65,11 @@ it('automatically completes independently checked files atomically without inven
   const reopened = new Store(h.filename); clean.push(() => reopened.close())
   expect(reopened.cluster.groups.get(h.id)!.stage).toBe('completed')
   const file = new TaskDelivery(reopened, () => '').file(h.id, detail.delivery!.artifacts[0]!.id, 'local-owner')
-  expect(Buffer.from(file.data, 'base64').toString()).toBe('Strength,Other\n0,\n')
+  expect(file.data).toBe(''); expect(file.file?.state).toBe('ready')
+  expect(await resultText(new TaskDelivery(reopened, () => ''), h.id, file.id)).toBe('Strength,Other\n0,\n')
 })
 const productionOnly: PlanStep[] = [{ id: 'build', role: 'executor', title: '制作成果', acceptance: '保存实际结果及自检证据', depends_on: [] }]
-it('completes a confirmed plan without a verifier, preserving snapshots and an honest host-owned memory status', async () => {
+it('completes a confirmed plan without a verifier, preserving registration metadata and an honest host-owned memory status', async () => {
   const worker = adapter(), calls: string[] = []
   const h = await run({ run: (...args) => { calls.push(args[0]); return worker.run(...args) } }, productionOnly)
   expect(calls).toEqual(['executor'])
@@ -69,7 +80,7 @@ it('completes a confirmed plan without a verifier, preserving snapshots and an h
   const artifact = h.final.delivery!.artifacts[0]!
   expect(artifact.sha256).toBe(createHash('sha256').update('Strength,Other\n0,\n').digest('hex'))
   writeFileSync(join(h.directory, 'result.csv'), 'changed after completion')
-  expect(Buffer.from(new TaskDelivery(h.store, () => '').file(h.id, artifact.id, 'local-owner').data, 'base64').toString()).toBe('Strength,Other\n0,\n')
+  await expect(resultText(new TaskDelivery(h.store, () => ''), h.id, artifact.id)).rejects.toMatchObject({ code: 'hash_mismatch' })
   const status = h.store.memory.entries.list(h.id).find(entry => entry.kind === 'delivery.status')!
   expect(JSON.parse(status.content)).toMatchObject({ stage: 'completed', verification: 'not_requested' })
   expect(JSON.parse(status.content).self_checked).toBeUndefined()
@@ -124,16 +135,16 @@ it('rejects forged artifact hashes without saving partial acceptance or completi
   expect(h.final.task.stage).toBe('waiting_input'); expect(h.final.delivery!.checks).toEqual([])
   expect(h.final.delivery!.manifest).toBeUndefined()
 })
-it('preserves frozen completed downloads after disk edits and requires a new reviewed plan for changes', async () => {
+it('refuses changed completed downloads, preserves historical checks and requires a new reviewed plan for changes', async () => {
   const h = await run(), original = h.final.delivery!.artifacts[0]!
   writeFileSync(join(h.directory, 'result.csv'), 'changed')
-  expect(Buffer.from(new TaskDelivery(h.store, () => '').file(h.id, original.id, 'local-owner').data, 'base64').toString()).toContain('0,')
+  await expect(resultText(new TaskDelivery(h.store, () => ''), h.id, original.id)).rejects.toMatchObject({ code: 'hash_mismatch' })
   const revised = h.engine.requestTaskPlan(h.id, { expected_version: h.final.task.version, feedback: '修改后重新验收' }, deliveryIdentity())
   expect(revised.task.stage).toBe('planning'); expect(revised.delivery!.manifest).toBeUndefined()
   expect(revised.delivery!.checks).toHaveLength(2); expect(revised.delivery!.artifacts).toHaveLength(2)
   expect(new TaskDelivery(h.store, () => '').candidates(h.id)).toEqual([])
 })
-it('invalidates acceptance when a verifier changes the reviewed file, while preserving the original snapshot', async () => {
+it('invalidates acceptance when a verifier changes the reviewed file, while preserving the registered digest', async () => {
   const worker = adapter(), h = await run({ run: async (...args) => {
     const result = await worker.run(...args)
     if (args[0] === 'verifier') writeFileSync(join(args[5]!.directory, 'result.csv'), 'unexpected change')
@@ -143,7 +154,8 @@ it('invalidates acceptance when a verifier changes the reviewed file, while pres
   expect(h.final.delivery!.manifest).toBeUndefined()
   expect(h.final.task.blocker).toContain('已变化')
   const artifact = h.final.delivery!.artifacts[0]!
-  expect(Buffer.from(new TaskDelivery(h.store, () => '').file(h.id, artifact.id, 'local-owner').data, 'base64').toString()).toBe('Strength,Other\n0,\n')
+  expect(new TaskDelivery(h.store, () => '').file(h.id, artifact.id, 'local-owner')).toMatchObject({ data: '', sha256: createHash('sha256').update('Strength,Other\n0,\n').digest('hex') })
+  await expect(resultText(new TaskDelivery(h.store, () => ''), h.id, artifact.id)).rejects.toMatchObject({ code: 'hash_mismatch' })
 })
 it('does not infer independent acceptance from legacy ready reports', async () => {
   const h = await run({ run: async () => response({ state: 'ready', summary: '检查通过，正式交付完成' }) })
@@ -226,7 +238,8 @@ it.each(['automatic', 'legacy'] as const)('keeps missing files from a previously
   expect(final.task.stage).toBe('completed')
   expect(final.delivery!.manifest!.artifact_ids).toHaveLength(1)
   expect(final.delivery!.artifacts).toHaveLength(3)
-  expect(Buffer.from(new TaskDelivery(h.store, () => '').file(h.id, previous.id, 'local-owner').data, 'base64').toString()).toContain('0,')
+  expect(new TaskDelivery(h.store, () => '').file(h.id, previous.id, 'local-owner').sha256).toBe(previous.sha256)
+  await expect(resultText(new TaskDelivery(h.store, () => ''), h.id, previous.id)).rejects.toMatchObject({ code: 'not_found' })
 })
 it('rechecks legacy pending delivery at restart and automatically completes without launching workers', async () => {
   const h = await run(), state = h.store.cluster.deliveries.get(h.id)!
@@ -358,8 +371,9 @@ it('automatically queues one tool-free master reply with file snapshots when wor
 it.each(['解释一下这份成果', '你好', '先不要规划，只聊一下下一步'])('keeps confirmed delivery unchanged after %s without running workers again', async text => {
   const h = await run(), stages: string[] = []
   const master: Reasoner = { run: async (_role, input, _schema, _signal, _configuration, session) => {
-    expect(session).toBeUndefined()
     const context = JSON.parse(input); stages.push(context.stage)
+    if (context.purpose === 'task_message') expect(session).toMatchObject({ read_only: true, purpose: 'master_readonly' })
+    else expect(session).toBeUndefined()
     if (context.purpose === 'task_message') {
       expect(context.available_controls).toEqual(['replan'])
       return response({ reply: '后续问题说明，不产生新的交付。', forward: null, control: null })
@@ -485,14 +499,14 @@ it.each(['deleted', 'replaced_manifest'] as const)('rejects a queued completion 
   expect(calls).toBe(0)
   expect(h.store.memory.entries.list(h.id, undefined, 0, 1000).filter(entry => !entry.scope && entry.kind === 'agent.reply')).toEqual([])
 })
-it('serves immutable results for same-origin navigation and rejects foreign tasks and cross-site navigation', async () => {
+it('streams registered results for same-origin navigation and rejects foreign tasks and cross-site navigation', async () => {
   const h = await run(), master = new Orchestrator(h.store, h.engine, adapter(), adapter(), h.effects); clean.push(() => master.close())
   const handler = managementHandler(clusterRoutes(h.store, h.engine, master), 4178), artifact = h.final.delivery!.artifacts[0]!
   async function request(taskId: string, headers = { host: '127.0.0.1:4178', 'sec-fetch-site': 'same-origin' }) {
-    let status = 0, content = Buffer.alloc(0), responseHeaders: any
+    const capture = captureResponse()
     await handler({ method: 'GET', url: `/orchestrator/api/task-groups/${taskId}/results/${artifact.id}/download`, headers } as unknown as IncomingMessage,
-      { writeHead(code: number, values: unknown) { status = code; responseHeaders = values }, end(data: Buffer | string) { content = Buffer.from(data) } } as unknown as ServerResponse)
-    return { status, content, headers: responseHeaders }
+      capture.response)
+    return capture.result()
   }
   const result = await request(h.id)
   expect(result.status).toBe(200); expect(result.content.toString()).toContain('Strength,Other')

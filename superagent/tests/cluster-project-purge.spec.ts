@@ -3,6 +3,8 @@ import { Store } from '../src/app/store.ts'
 import { ClusterSettings } from '../src/cluster/configuration.ts'
 import { TaskProjects } from '../src/cluster/projects.ts'
 import { clusterHost } from './fixtures/cluster.ts'
+import { existsSync } from 'node:fs'
+import { locateFile } from '../src/cluster/file-storage.ts'
 
 let host: ReturnType<typeof clusterHost>
 beforeEach(() => { host = clusterHost(undefined, false) })
@@ -85,6 +87,21 @@ it('requires an archived owned project, exact name, version, request key and sam
   host.store.cluster.projects.add({ id: 'foreign', name: 'other', owner: 'another-owner', created_at: new Date().toISOString(), deleted_at: new Date().toISOString(), version: 2 })
   expect((await purge('foreign', 'other')).status).toBe(403)
   expect(host.store.cluster.projects.get(p.id)).toBeTruthy(); expect(host.store.cluster.projects.get('foreign')).toBeTruthy()
+})
+
+it('removes path-backed task and conversation originals after a permanent project deletion commits', async () => {
+  const project = create('路径原件清理'), group = task(project.id, '清理测试'), chatId = crypto.randomUUID(), at = new Date().toISOString()
+  host.store.set('master-chat:' + chatId, { id: chatId, owner: 'local-owner', project_id: project.id, title: '原件对话', created_at: at, updated_at: at, next_seq: 0 })
+  const paths: string[] = []
+  for (const scope of [group.task.id, chatId]) {
+    const ref = await host.store.cluster.attachments.receive('input.dat', (async function* () { yield Buffer.from('private source') })(), 'local-owner', crypto.randomUUID())
+    host.store.cluster.attachments.bind([ref.id], scope, 'local-owner')
+    paths.push(locateFile(host.store.cluster.attachments.inputRoot, ref.file!.relative_path).path)
+  }
+  archive(project.id)
+  expect((await purge(project.id, project.name)).status).toBe(200)
+  expect(paths.every(path => !existsSync(path))).toBe(true)
+  expect(host.store.keys('cluster-file-input-gc:')).toEqual([])
 })
 
 it.each(['planning', 'memory', 'worker'] as const)('refuses permanent deletion during active %s work', async kind => {

@@ -15,6 +15,7 @@ export interface DeliveryArtifact {
   source_key?: string
   id: string; name: string; path?: string; revision: number; sha256: string; bytes: number; media_type: string
   ticket_id: string; assignment_id: string; agent_id: string; plan_hash: string; created_at: string
+  file?: import('./file-storage.ts').FileMetadata
 }
 export type DeliveryCheck = DeliveryOutput['checks'][number] & {
   id: string; ticket_id: string; assignment_id: string; agent_id: string; plan_hash: string; created_at: string

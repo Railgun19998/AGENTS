@@ -30,13 +30,15 @@ export interface ApiMessages {
 const isUserError = (code: unknown): code is UserErrorCode => typeof code === 'string' && Object.hasOwn(USER_ERRORS, code)
 
 /** Calls one management endpoint; the `x-orchestrator-request` header marks the request as originating from this page. */
-async function api<T>(messages: ApiMessages, path: string, method: string, body?: unknown, idempotencyKey?: string): Promise<T> {
+async function api<T>(messages: ApiMessages, path: string, method: string, body?: unknown, idempotencyKey?: string, signal?: AbortSignal): Promise<T> {
   let response: Response
-  const json = body === undefined ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }
+  const json = body === undefined ? {} : body instanceof Blob ? { headers: { 'content-type': 'application/octet-stream' }, body }
+    : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }
   try {
-    response = await fetch(`/orchestrator/api/${path}`, { method, ...json, headers: { 'x-orchestrator-request': '1', ...json.headers,
+    response = await fetch(`/orchestrator/api/${path}`, { method, ...json, signal, headers: { 'x-orchestrator-request': '1', ...json.headers,
       ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}) } })
   } catch {
+    if (signal?.aborted) throw new ApiError('上传已取消。', 0)
     throw new ApiError(messages.offline, 0, { unreachable: true })
   }
   const text = await response.text()
@@ -119,7 +121,7 @@ export function caller(messages: () => ApiMessages): Call {
     const path = pattern.replace(/:(\w+)/g, (_match, name: string) => encodeURIComponent(String(values[name])))
     const query = Object.entries(values.query ?? {}).filter(([, value]) => value !== undefined && value !== '')
       .map(([name, value]) => `${name}=${encodeURIComponent(String(value))}`).join('&')
-    return api(messages(), query ? `${path}?${query}` : path, method, values.body, values.idempotency_key as string | undefined)
+    return api(messages(), query ? `${path}?${query}` : path, method, values.body, values.idempotency_key as string | undefined, values.signal as AbortSignal | undefined)
   }
 }
 

@@ -81,7 +81,7 @@ export function purgeConversations(store: Store, projectId: string, owner: strin
     store.delete('master-chat-tools:' + chat.id)
     for (const key of store.keys('cluster-runtime-session:' + chat.id + ':')) store.delete(key)
     purgeVisuals(store, chat.id)
-    store.db.prepare('DELETE FROM cluster_attachment WHERE group_id=? AND owner=?').run(chat.id, owner)
+    store.afterCommit(store.cluster.attachments.purgeScope(chat.id, owner))
     for (const key of store.keys('master-chat-history:' + chat.id + ':')) store.delete(key)
     for (const key of store.keys('master-chat-guidance:' + chat.id + ':')) store.delete(key)
     store.delete(chats(chat.id))

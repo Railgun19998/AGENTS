@@ -9,7 +9,8 @@ import { clusterRoutes, type ClusterApi, type ManagementRoutes } from './cluster
 import { Orchestrator } from '../cluster/orchestrator.ts'
 import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type RouteParams } from './api.ts'
 import { sourceSkills } from './context.ts'
-import { FileResponse } from './file-response.ts'
+import { FileResponse, StreamFileResponse } from './file-response.ts'
+import { pipeline } from 'node:stream/promises'
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
   from './prompts.ts'
@@ -142,6 +143,7 @@ export type PromptsView = ReturnType<typeof promptsView>
 interface Input<K extends keyof Api> {
   params: RouteParams<K>; query: Record<string, string>; body: (maxBytes?: number) => Promise<unknown>
   headers: IncomingMessage['headers']
+  stream?: AsyncIterable<Buffer>; signal?: AbortSignal
 }
 type Routes = { [K in keyof Api]: (input: Input<K>) => ApiResponse<K> | Promise<ApiResponse<K>> }
 const offset = z.coerce.number().int().nonnegative().catch(0)
@@ -253,15 +255,23 @@ export function managementHandler(table: ManagementRoutes, port: number, ready: 
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
       const url = new URL(req.url ?? '/', 'http://localhost')
       if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }
-      const visualNavigation = req.method === 'GET' && /^\/orchestrator\/api\/(?:(?:artifacts\/[a-f0-9-]{36}|task-groups\/[a-zA-Z0-9_-]{1,100}\/results\/[a-f0-9-]{36})\/(?:preview|download)|file-links\/preview|agent-profiles\/[a-zA-Z0-9_-]{1,100}\/avatar\/preview)$/.test(url.pathname)
+      const visualNavigation = req.method === 'GET' && /^\/orchestrator\/api\/(?:(?:artifacts\/[a-f0-9-]{36}|task-groups\/[a-zA-Z0-9_-]{1,100}\/results\/[a-f0-9-]{36})\/(?:preview|download|working)|attachments\/[a-f0-9-]{36}\/(?:content|preview)|file-links\/preview|agent-profiles\/[a-zA-Z0-9_-]{1,100}\/avatar\/preview)$/.test(url.pathname)
         && req.headers['sec-fetch-site'] === 'same-origin' && sameOrigin({ headers: { ...req.headers, 'x-orchestrator-request': '1' } }, port)
       if (!sameOrigin(req, port) && !visualNavigation) { json(res, 403, { error: 'Same-origin management request required' }); return }
+      const controller = new AbortController()
+      const cancel = () => { if (!res.writableFinished) controller.abort() }
+      req.once?.('aborted', cancel); res.once?.('close', cancel)
       try {
         await ready
         const route = match(table, req.method ?? 'GET', url.pathname.slice('/orchestrator/api/'.length).split('/'))
         if (!route) throw new RouteError(404, 'Unknown operation')
         const query = Object.fromEntries(url.searchParams)
-        json(res, 200, await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes), headers: req.headers }))
-      } catch (error) { json(res, ...failure(error)) }
+        const value = await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes), headers: req.headers, stream: req, signal: controller.signal })
+        if (value instanceof StreamFileResponse) {
+          try { controller.signal.throwIfAborted(); res.writeHead(200, value.headers); await pipeline(value.stream, res, { signal: controller.signal }) }
+          finally { await value.close() }
+        } else json(res, 200, value)
+      } catch (error) { if (!res.headersSent && !res.destroyed) json(res, ...failure(error)); else res.destroy?.() }
+      finally { req.off?.('aborted', cancel); res.off?.('close', cancel) }
     }
 }

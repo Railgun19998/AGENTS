@@ -3,6 +3,7 @@ import { z } from 'zod'
 import type { Store } from '../app/store.ts'
 import type { Reasoner, LiveTurn } from '../executor/adapters/codex-reasoner.ts'
 import { getOutputInput } from './assistant-messages.ts'
+import { nativeFileReasoner } from './native-file-context.ts'
 import type { ModelAttachment } from './attachment-model.ts'
 import { AttachmentIds, AttachmentError } from './attachments.ts'
 import { attachmentBudget, attachmentRunKey, attachmentView, unreadAttachmentParts, planAttachmentBatches, recordBatchAttempt, saveAttachmentRun, type AttachmentRun } from './attachment-batches.ts'
@@ -46,10 +47,25 @@ async function steerForBatch(store: Store, scope: string, owner: string, turn: s
 }
 
 export function attachmentReasoner(store: Store, scope: string, owner: string, turn: string, adapter: Reasoner): Reasoner {
+  const native = nativeFileReasoner(store, scope, owner, turn, adapter)
   let currentFiles: ModelAttachment[] | undefined, currentRequest = `${turn}:input`
   const results: { request: unknown; result: unknown }[] = []
   return { supportsSteering: adapter.supportsSteering, capabilities: adapter.capabilities, async run(role, input, schema, signal, configuration, session, observe) {
+    if (session && (configuration?.attachments?.some(file => file.file) || store.cluster.attachments.list(scope, owner).some(file => file.file)))
+      return native.run(role, input, schema, signal, configuration, session, observe)
     const archive = store.cluster.attachments, all = archive.list(scope, owner)
+    const submittedCount = configuration?.attachments?.length ?? 0
+    const extractionFailures: AttachmentRun['failures'] = []
+    const resolveFiles = async (files: ModelAttachment[]) => {
+      const resolved: ModelAttachment[] = []
+      for (const file of files) {
+        if (!file.file || file.text !== undefined || file.pages !== undefined || file.data) { resolved.push(file); continue }
+        try { resolved.push(await archive.extract(file.id, scope, owner, signal)) }
+        catch (error) { if (signal.aborted) throw error; extractionFailures.push({ id: file.id, name: file.name, error: error instanceof Error ? error.message : '原件未读取。' }) }
+      }
+      return resolved
+    }
+    if (configuration?.attachments?.some(file => file.file)) configuration = { ...configuration, attachments: await resolveFiles(configuration.attachments) }
     const budget = attachmentBudget(configuration?.attachment_limits)
     if (!configuration?.attachments?.length && !all.length) {
       let result
@@ -74,10 +90,15 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
     }
     let run = store.get<AttachmentRun>(attachmentRunKey(scope, turn))
     const sources = new Map<string, ModelAttachment>()
-    const materialize = (batch: AttachmentRun['batches'][number]) => batch.files.map(ref => {
-      const file = sources.get(ref.id) ?? archive.selected([ref.id], scope, owner)[0]!
-      return attachmentView(file, ref.selection)
-    })
+    const materialize = async (batch: AttachmentRun['batches'][number]) => {
+      const files: ModelAttachment[] = []
+      for (const ref of batch.files) {
+        const file = sources.get(ref.id) ?? (await resolveFiles(archive.selected([ref.id], scope, owner)))[0]
+        if (!file) throw new AttachmentError(extractionFailures.at(-1)?.error ?? '原件未读取。')
+        sources.set(ref.id, file); files.push(attachmentView(file, ref.selection))
+      }
+      return files
+    }
     const append = (files: ModelAttachment[]) => {
       const planned = planAttachmentBatches(files, budget)
       run!.failures.push(...planned.failures)
@@ -87,8 +108,8 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
       }
     }
     if (!run) {
-      run = { id: turn, input_id: turn, scope, owner, saved: configuration?.attachments?.length ?? 0, budget,
-        state: 'active', batches: [], failures: [], updated_at: new Date().toISOString() }
+      run = { id: turn, input_id: turn, scope, owner, saved: submittedCount, budget,
+        state: 'active', batches: [], failures: extractionFailures, updated_at: new Date().toISOString() }
       try { run.goal = String(JSON.parse(input).goal ?? '').slice(0, 16000) } catch { run.goal = input.slice(0, 16000) }
       for (const file of configuration?.attachments ?? []) sources.set(file.id, file)
       append(configuration?.attachments ?? []); saveAttachmentRun(store, run)
@@ -99,7 +120,7 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
       properties: { response: { anyOf: [originalResponse, ...query.options.map(option => z.toJSONSchema(option))] }, attachment_notes: z.toJSONSchema(notes),
         attachment_handoff: { type: 'string', maxLength: 3000, description: '批间交接：已有结论、完成工作、约束和待办；保留零/null与来源，不携带原件全文。' } },
       required: ['response', 'attachment_notes'] }
-    currentFiles ??= run.batches.length === 1 && run.batches[0]!.state === 'pending' ? materialize(run.batches[0]!) : []
+    currentFiles ??= run.batches.length === 1 && run.batches[0]!.state === 'pending' ? await materialize(run.batches[0]!) : []
     let files = currentFiles, request = currentRequest, active = run.batches.find(batch => batch.state === 'pending' && files.length && JSON.stringify(batch.files) === JSON.stringify(files.map(({ id, selection }) => ({ id, ...(selection ? { selection } : {}) }))))
     let lastQuery = '', repeats = 0
     for (;;) {
@@ -182,7 +203,9 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
           next_offset: action.data.offset + 20 < all.length ? action.data.offset + 20 : null }
         else {
           if (action.data.action === 'read_attachments') {
-            const read = action.data, originals = archive.selected(read.attachment_ids, scope, owner), selections = read.selections ?? []
+            const read = action.data, originals = await resolveFiles(archive.selected(read.attachment_ids, scope, owner)), selections = read.selections ?? []
+            if (originals.length !== read.attachment_ids.length) throw new AttachmentError(extractionFailures.at(-1)?.error ?? '原件未读取。')
+            for (const original of originals) sources.set(original.id, original)
             if (selections.some(selection => !read.attachment_ids.includes(selection.attachment_id))) throw new AttachmentError('读取范围包含未指定的附件ID。')
             const selected = originals.flatMap(file => {
               const ranges = selections.filter(selection => selection.attachment_id === file.id)
@@ -196,7 +219,8 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
                 return attachmentView(file, { text_start: range.text_start, text_end: range.text_end })
               })
             })
-            const remaining = run.batches.filter(batch => batch.state === 'pending').flatMap(batch => materialize(batch).flatMap(file => unreadAttachmentParts(file, selected)))
+            const remaining: ModelAttachment[] = []
+            for (const batch of run.batches.filter(batch => batch.state === 'pending')) remaining.push(...(await materialize(batch)).flatMap(file => unreadAttachmentParts(file, selected)))
             for (const batch of run.batches) if (batch.state === 'pending') { batch.state = 'skipped'; batch.error = '按明确读取范围重新组批；未读范围已保留在后续队列。' }
             const previousCount = run.batches.length
             append(selected)
@@ -204,7 +228,7 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
             append(remaining)
           }
           if (run.state !== 'paused' && run.state !== 'cancelled') active ??= run.batches.find(batch => batch.state === 'pending')
-          if (active) files = materialize(active)
+          if (active) files = await materialize(active)
           // The selected batch becomes running on the next loop; only subsequent batches remain.
           value = { loaded: files.map(({ id, name, selection }) => ({ id, name, selection })), remaining_batches: run.batches.filter(batch => batch.state === 'pending' && batch.id !== active?.id).length,
             state: run.state, failures: run.failures }

@@ -36,6 +36,7 @@ export class ClusterCommands {
   private get delivery() { return new TaskDelivery(this.repo, this.now) }
   detail(id: string, actor: string, includeEvents = true): TaskGroupDetail {
     const task = this.require(id, actor), r = this.records
+    this.delivery.refresh(id)
     return { task, ...(task.plan_id ? { plan: r.plans.get(task.plan_id) } : {}),
       attachments: r.attachments.list(id, actor), delivery: this.delivery.state(id),
       ...(task.envelope_id ? { envelope: r.envelopes.get(task.envelope_id) } : {}),
@@ -48,6 +49,10 @@ export class ClusterCommands {
         return ticket?.cluster ? [{ id: ticket.id, title: ticket.title, role: ticket.cluster.role, attempts: ticket.assignments.length,
           ...(agent ? { agent_id: agent.id, agent_name: agent.name } : {}),
           report: ticket.assignments.at(-1)?.report?.summary, blocks: ticket.assignments.at(-1)?.report?.blocks, runtime: ticket.assignments.at(-1)?.native?.runtime,
+          ...(() => {
+            const event = r.events.recent(id).find(event => ['file.write_waiting', 'file.write_acquired'].includes(event.type) && event.data.assignment_id === ticket.assignments.at(-1)?.id)
+            return event?.type === 'file.write_waiting' && !ticket.ended ? { file_wait: String(event.data.reason) } : {}
+          })(),
           ...(ticket.ended ? { outcome: ticket.ended.outcome } : {}) }] : []
       }) }
   }

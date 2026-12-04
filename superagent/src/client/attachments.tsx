@@ -5,35 +5,33 @@ import { usePoll } from './api.ts'
 import { Button, Icon, Modal } from './controls.tsx'
 import { ChatToolRecords } from './chat-tools.tsx'
 import type { ChatToolEvent } from '../cluster/chat-tools.ts'
-import { ATTACHMENT_ACCEPT, MAX_ATTACHMENT_BYTES, type AttachmentRef, type ModelAttachment } from '../cluster/attachment-model.ts'
+import type { AttachmentRef } from '../cluster/attachment-model.ts'
 import type { TaskGroupDetail } from '../cluster/model.ts'
 import type { VisualArtifact } from '../cluster/visual-model.ts'
 import { artifactUrl } from './visuals.tsx'
 import { currentDeliveryArtifacts, DeliveryResults } from './task-delivery.tsx'
-interface Draft { key: string; file: File; ref?: AttachmentRef; preview?: string; error?: string; uploading: boolean }
-const dataUrl = (file: File) => new Promise<string>((resolve, reject) => {
-  const reader = new FileReader(); reader.onerror = () => reject(new Error('无法读取文件，请重新选择。'))
-  reader.onload = () => resolve(String(reader.result)); reader.readAsDataURL(file)
-})
+interface Draft { key: string; file: File; ref?: AttachmentRef; error?: string; uploading: boolean; controller?: AbortController }
 export function useAttachmentDraft(disabled = false) {
   const { call } = usePanel(), [items, setItems] = useState<Draft[]>([]), [error, setError] = useState('')
   const lock = useRef(false)
   const queue = useRef<Draft[]>([])
+  const active = useRef<AbortController>()
+  useEffect(() => () => { active.current?.abort(); queue.current = [] }, [])
   const fileInput = useRef<HTMLInputElement>(null)
   async function upload(item: Draft) {
-    setItems(items => items.map(row => row.key === item.key ? { ...row, uploading: true, error: undefined } : row))
+    const controller = new AbortController(); item.controller = controller
+    active.current = controller
+    setItems(items => items.map(row => row.key === item.key ? { ...row, uploading: true, error: undefined, controller } : row))
     try {
-      const url = await dataUrl(item.file)
-      const ref = await call('POST attachments', { body: { name: item.file.name, data: url.slice(url.indexOf(',') + 1) }, idempotency_key: item.key })
-      setItems(items => items.map(row => row.key === item.key ? { ...row, ref, uploading: false,
-        preview: ref.kind === 'image' ? url : undefined } : row))
+      const ref = await call('POST attachments/content', { query: { name: item.file.name }, body: item.file, idempotency_key: item.key, signal: controller.signal })
+      setItems(items => items.map(row => row.key === item.key ? { ...row, ref, uploading: false } : row))
     } catch (error) { setItems(items => items.map(row => row.key === item.key ? { ...row, uploading: false, error: error instanceof Error ? error.message : '附件上传失败。' } : row)) }
   }
   async function add(files: File[]) {
     if (disabled || !files.length) return
     setError('')
-    const drafts = files.map(file => ({ key: crypto.randomUUID(), file, uploading: !!file.size && file.size <= MAX_ATTACHMENT_BYTES,
-      ...!file.size || file.size > MAX_ATTACHMENT_BYTES ? { error: '保存失败：文件不能为空，每个文件不能超过 8 MiB。' } : {} }))
+    const drafts = files.map(file => ({ key: crypto.randomUUID(), file, uploading: !!file.size,
+      ...!file.size ? { error: '保存失败：文件不能为空。' } : {} }))
     setItems(items => [...items, ...drafts])
     queue.current.push(...drafts.filter(item => item.uploading))
     if (lock.current) return
@@ -50,7 +48,7 @@ export function useAttachmentDraft(disabled = false) {
   const blocked = items.some(item => item.uploading || !item.ref)
   return {
     browse: () => fileInput.current?.click(),
-    addButton: <><input ref={fileInput} type="file" hidden multiple accept={ATTACHMENT_ACCEPT} aria-label="选择附件" disabled={disabled} onChange={event => {
+    addButton: <><input ref={fileInput} type="file" hidden multiple aria-label="选择附件" disabled={disabled} onChange={event => {
       const files = Array.from(event.target.files ?? []); event.target.value = ''; void add(files)
     }} /><Button className="fc-composer-add" aria-label="添加附件" title="添加图片或文件" disabled={disabled} icon={<Icon name="plus" size={20} />} onClick={() => fileInput.current?.click()} /></>,
     ids: items.flatMap(item => item.ref ? [item.ref.id] : []), blocked, hasFiles: items.length > 0,
@@ -63,8 +61,8 @@ export function useAttachmentDraft(disabled = false) {
     onDrop: (event: DragEvent) => { if (event.dataTransfer.files.length) { event.preventDefault(); void add(Array.from(event.dataTransfer.files)) } },
     picker: items.length || error ? <div className="fc-attachment-picker">
       <ul className="fc-attachments" aria-label="待发送附件">{items.map(item => <li key={item.key}>
-        {item.preview && <img src={item.preview} alt={item.file.name} />}
-        <span><strong>{item.file.name}</strong><small>{item.uploading ? '上传 / 解析中…' : item.error ?? `已上传 · ${(item.file.size / 1024).toFixed(1)} KiB${item.ref?.page_count ? ` · ${item.ref.page_count} 页` : ''}`}</small></span>
+        <span><strong>{item.file.name}</strong><small>{item.uploading ? '上传中…' : item.error ?? `原件已保存 · ${(item.file.size / 1024).toFixed(1)} KiB`}</small></span>
+        {item.uploading && item.controller && <Button onClick={() => item.controller?.abort()}>取消上传</Button>}
         {item.error && <Button disabled={disabled || lock.current} onClick={() => { void upload(item) }}>重试</Button>}
         <Button aria-label={`移除 ${item.file.name}`} disabled={disabled || item.uploading} onClick={() => { void remove(item) }}>移除</Button>
       </li>)}</ul>
@@ -73,23 +71,16 @@ export function useAttachmentDraft(disabled = false) {
   }
 }
 function SavedAttachment({ file, onReference }: { file: AttachmentRef; onReference?: (file: AttachmentRef) => void }) {
-  const { call } = usePanel(), [value, setValue] = useState<ModelAttachment>(), [error, setError] = useState(''), [busy, setBusy] = useState(false)
-  async function load() { setBusy(true); try { const result = await call('GET attachments/:id', { id: file.id }); setValue(result); return result }
-    catch (error) { setError(error instanceof Error ? error.message : '无法读取附件。') } finally { setBusy(false) } }
-  async function download() {
-    const result = value ?? await load()
-    if (!result) return
-    const bytes = Uint8Array.from(atob(result.data), char => char.charCodeAt(0)), url = URL.createObjectURL(new Blob([bytes], { type: result.media_type }))
-    const link = document.createElement('a'); link.href = url; link.download = result.name; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000)
-  }
+  const [preview, setPreview] = useState(false)
+  const url = `/orchestrator/api/attachments/${encodeURIComponent(file.id)}`
+  const state = file.file?.state === 'dirty' ? ' · 原件已变更' : file.file?.state === 'missing' ? ' · 原路径文件已移除' : ''
+  const previewable = /^(?:text\/|image\/|application\/(?:pdf|json)$)/.test(file.media_type)
   return <li><span><strong>{file.name}</strong><small>{(file.bytes / 1024).toFixed(1)} KiB{file.page_count ? ` · ${file.page_count} 页 · 视觉读取` : ''}</small></span>
-    <Button disabled={busy} onClick={() => { if (value) setValue(undefined); else void load() }}>{value ? '收起' : busy ? '读取中…' : '预览'}</Button>
-    <Button disabled={busy} onClick={() => { void download() }}>下载原文件</Button>
+    <small>{state}{file.file?.error_code === 'file_locked' ? ' · 文件被其他程序占用，请关闭后重试' : ''}</small>
+    {previewable && <Button onClick={() => setPreview(!preview)}>{preview ? '收起' : '预览'}</Button>}
+    <a href={url + '/content'} download={file.name}>下载原文件</a>
     {onReference && <Button onClick={() => onReference(file)}>引用附件</Button>}
-    {error && <p role="alert">{error}</p>}
-    {value && <div className="fc-attachment-preview">{value.kind === 'image' ? <img src={`data:${value.media_type};base64,${value.data}`} alt={value.name} />
-      : value.kind === 'pdf' ? value.pages?.map(page => <figure key={page.page}><figcaption>第 {page.page} 页</figcaption><img src={`data:image/png;base64,${page.data}`} alt={`${value.name} 第 ${page.page} 页`} /></figure>)
-      : <pre>{value.text}</pre>}</div>}
+    {preview && <div className="fc-attachment-preview"><iframe title={file.name} src={url + '/preview'} sandbox="allow-scripts" style={{ width: '100%', height: '50vh', border: 0 }} /></div>}
   </li>
 }
 export function AttachmentProgress({ id }: { id: string }) {

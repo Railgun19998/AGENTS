@@ -2,11 +2,12 @@ import { afterEach, expect, it } from 'vitest'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { IncomingMessage } from 'node:http'
 import { clusterHost } from './fixtures/cluster.ts'
 import { linkedFile } from '../src/cluster/file-links.ts'
 import { managementHandler } from '../src/app/http.ts'
 import { clusterRoutes } from '../src/app/cluster-http.ts'
+import { captureResponse } from './fixtures/http-response.ts'
 
 const clean: (() => void)[] = []
 afterEach(() => clean.splice(0).reverse().forEach(close => close()))
@@ -66,10 +67,10 @@ it('accepts a real same-origin hyperlink navigation and rejects cross-site or fo
   const h = setup(), handler = managementHandler(clusterRoutes(h.store, h.engine, h.orchestrator), 4178)
   const url = '/orchestrator/api/file-links/preview?' + new URLSearchParams({ scope_id: h.group.id, path: pathToFileURL(h.path).href })
   async function request(headers: Record<string, string>) {
-    let status = 0, data = ''
+    const capture = captureResponse()
     await handler({ method: 'GET', url, headers: { host: '127.0.0.1:4178', ...headers } } as IncomingMessage,
-      { writeHead: (code: number) => { status = code }, end: (value: string | Buffer) => { data = value.toString() } } as unknown as ServerResponse)
-    return { status, data }
+      capture.response)
+    const result = capture.result(); return { status: result.status, data: result.content.toString() }
   }
   expect((await request({})).status).toBe(403)
   expect((await request({ 'sec-fetch-site': 'cross-site' })).status).toBe(403)

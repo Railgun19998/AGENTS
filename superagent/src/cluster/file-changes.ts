@@ -1,6 +1,6 @@
 /** Programmatic file observations, independent of model reports and formal delivery artifacts. */
 import { createHash } from 'node:crypto'
-import { readdirSync, realpathSync } from 'node:fs'
+import { readdirSync, realpathSync, watch, type FSWatcher } from 'node:fs'
 import { isAbsolute, relative, resolve } from 'node:path'
 import type { Store } from '../app/store.ts'
 import type { NativeSession } from '../executor/adapters/native-session.ts'
@@ -8,6 +8,8 @@ import type { Conversation } from './conversations.ts'
 import { ClusterError } from './model.ts'
 import { projectDirectory } from './paths.ts'
 import { localFile } from './visuals.ts'
+import { TaskDelivery } from './delivery.ts'
+import { canonical, normalizeFilePath } from './file-storage.ts'
 
 export interface FileChange {
   path: string; kind: 'added' | 'modified' | 'deleted' | 'registered'; bytes: number
@@ -225,4 +227,44 @@ export function observeFileChanges(store: Store, id: string, owner: string, sess
       return completed
     },
   }
+}
+
+/** Observe registered project files, including after completion. A lost event is covered by detail/boundary checks. */
+export function observeDeliveryFiles(store: Store) {
+  const watchers = new Map<string, FSWatcher>(), pending = new Map<string, ReturnType<typeof setTimeout>>()
+  let closed = false
+  const delivery = new TaskDelivery(store, () => new Date().toISOString())
+  const sync = () => {
+    if (closed) return
+    const roots = new Set<string>()
+    for (const group of store.cluster.groups.list()) {
+      if (group.deleted_at || !delivery.candidates(group.id).some(file => file.file)) continue
+      const envelope = group.envelope_id && store.cluster.envelopes.get(group.envelope_id)
+      if (!envelope) continue
+      const root = canonical(envelope.working_directory); roots.add(root)
+      if (watchers.has(root)) continue
+      try {
+        const watcher = watch(root, { recursive: true, persistent: false }, (_type, name) => {
+          if (closed || !name) return
+          let path: string
+          try { path = normalizeFilePath(String(name)) } catch { return }
+          for (const task of store.cluster.groups.list()) {
+            const scope = task.envelope_id && store.cluster.envelopes.get(task.envelope_id)
+            if (task.deleted_at || !scope || canonical(scope.working_directory) !== root) continue
+            try { if (!store.atomic(() => delivery.checking(task.id, [path]))) continue } catch { continue }
+            if (pending.has(task.id)) clearTimeout(pending.get(task.id))
+            pending.set(task.id, setTimeout(() => {
+              pending.delete(task.id)
+              if (!closed) store.atomic(() => delivery.refresh(task.id))
+            }, 100))
+          }
+        })
+        watcher.on('error', () => { watcher.close(); watchers.delete(root) })
+        watchers.set(root, watcher)
+      } catch { /* Root unavailable: panel and strict boundary checks still report it. */ }
+    }
+    for (const [root, watcher] of watchers) if (!roots.has(root)) { watcher.close(); watchers.delete(root) }
+  }
+  sync()
+  return { sync, close() { closed = true; for (const timer of pending.values()) clearTimeout(timer); for (const watcher of watchers.values()) watcher.close(); pending.clear(); watchers.clear() } }
 }

@@ -15,7 +15,10 @@ const button = (label: string) => [...document.querySelectorAll<HTMLButtonElemen
 async function setup() {
   host = clusterHost(); container = document.createElement('div'); document.body.append(container); root = createRoot(container)
   vi.stubGlobal('fetch', async (url: string, init: RequestInit = {}) => {
-    const headers = new Headers(init.headers), response = await host.request(init.method ?? 'GET', url, init.body ? JSON.parse(String(init.body)) : undefined, Object.fromEntries(headers.entries()))
+    const headers = new Headers(init.headers)
+    const body = init.body instanceof Blob ? Buffer.from(await new Promise<ArrayBuffer>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(reader.result as ArrayBuffer); reader.onerror = reject; reader.readAsArrayBuffer(init.body as Blob) }))
+      : init.body ? JSON.parse(String(init.body)) : undefined
+    const response = await host.request(init.method ?? 'GET', url, body, Object.fromEntries(headers.entries()))
     return new Response(JSON.stringify(response.body), { status: response.status })
   })
   await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}><WorkspacePage /></PanelProvider>))
@@ -25,20 +28,21 @@ async function drop(files: File[], form = document.querySelector<HTMLFormElement
   const event = new Event('drop', { bubbles: true, cancelable: true })
   Object.defineProperty(event, 'dataTransfer', { value: { files, types: ['Files'] } })
   await act(async () => form.dispatchEvent(event))
-  for (let count = 0; count < 30 && document.body.textContent?.includes('上传 / 解析中'); count++) await flush()
+  await vi.waitFor(() => expect(document.body.textContent).not.toContain('上传中…'))
 }
 it('uploads through the actual HTTP boundary, submits a file-only message and reopens its persisted preview', async () => {
   await setup()
   expect(document.body.textContent).not.toContain('添加图片或文件')
   expect(document.querySelector('.fc-attachment-picker')).toBeNull()
   await drop([new File(['label,value\nfrom-file,407'], 'sample.csv', { type: 'text/csv' })])
-  expect(document.body.textContent).toContain('已上传')
+  expect(document.body.textContent).toContain('原件已保存')
   expect(button('发送').disabled).toBe(false)
   await act(async () => button('发送').click()); await flush()
   await vi.waitFor(() => expect(host.orchestrator.conversations.list('local-owner')).toHaveLength(1))
   const chat = host.orchestrator.conversations.list('local-owner')[0]!
   expect(host.store.cluster.groups.list()).toEqual([])
-  expect(host.store.cluster.attachments.inputs(chat.id, 'local-owner')[0]?.text).toContain('from-file,407')
+  const original = host.store.cluster.attachments.list(chat.id, 'local-owner')[0]!
+  expect((await host.store.cluster.attachments.extract(original.id, chat.id, 'local-owner')).text).toContain('from-file,407')
   await flush()
   const attachments = document.querySelector<HTMLButtonElement>('[aria-label="对话文件（1）"]')!
   expect(attachments.closest('.fc-conversation-heading')).toBeTruthy()
@@ -46,7 +50,7 @@ it('uploads through the actual HTTP boundary, submits a file-only message and re
   expect(document.querySelector('.fc-attachment-menu')).toBeNull()
   await act(async () => attachments.click()); await flush()
   await act(async () => button('预览').click()); await flush()
-  expect(document.body.textContent).toContain('from-file,407')
+  expect(document.querySelector('iframe')?.getAttribute('src')).toBe(`/orchestrator/api/attachments/${original.id}/preview`)
   await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
   expect(document.querySelector('.fc-attachment-menu')).toBeNull()
   expect(document.activeElement).toBe(attachments)
@@ -73,9 +77,9 @@ it('uploads through the actual HTTP boundary, submits a file-only message and re
   await act(async () => button('发送').click()); await flush()
   await vi.waitFor(() => expect(host.store.cluster.attachments.list(chat.id, 'local-owner')).toHaveLength(2))
 })
-it('blocks unsupported attachments, lets the user remove them and accepts dropped and pasted files', async () => {
+it('saves unsupported originals without requiring extraction, permits draft removal and accepts drop and paste', async () => {
   await setup(); await drop([new File(['not a word file'], 'bad.docx')])
-  expect(document.body.textContent).toContain('Office 附件无法完整解析'); expect(button('发送').disabled).toBe(true)
+  expect(document.body.textContent).toContain('原件已保存'); expect(button('发送').disabled).toBe(false)
   await act(async () => button('移除').click()); await flush()
   expect(document.body.textContent).not.toContain('bad.docx')
   await drop([new File(['drop-content'], 'drop.txt')])
@@ -88,14 +92,14 @@ it('blocks unsupported attachments, lets the user remove them and accepts droppe
 it('uploads files through the composer file picker and exposes both attachment entry points', async () => {
   await setup()
   const field = document.querySelector<HTMLInputElement>('input[type="file"]')!
-  expect(field.multiple).toBe(true); expect(field.accept).toContain('.pdf')
+  expect(field.multiple).toBe(true); expect(field.accept).toBe('')
   const choose = vi.spyOn(field, 'click')
   await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="添加附件"]')!.click())
   await act(async () => button('文件').click())
   expect(choose).toHaveBeenCalledTimes(2)
   Object.defineProperty(field, 'files', { configurable: true, value: [new File(['picker-content'], 'picker.txt')] })
   await act(async () => field.dispatchEvent(new Event('change', { bubbles: true })))
-  await vi.waitFor(() => expect(document.body.textContent).toContain('已上传'))
+  await vi.waitFor(() => expect(document.body.textContent).toContain('原件已保存'))
   expect(document.body.textContent).toContain('picker.txt')
   expect(button('发送').disabled).toBe(false)
 })

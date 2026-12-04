@@ -24,7 +24,8 @@ process.stdin.on('end', () => {
     const name = String(call?.name ?? '').toLowerCase().replace(/[^a-z0-9]/g, '')
     const forbidden = /subagent|spawnagent|invokeagent|delegate|teamwork|swarm/.test(name)
       || ['agent','task','teamcreate','teamdelete','sendmessage','sendinput','resumeagent','closeagent','waitagent'].includes(name)
-    if (call && name && !forbidden) decision = 'allow'
+    const readonlyTools = ['read','readfile','viewfile','viewfileoutline','viewcodeitem','glob','grep','listdirectory','listdir','search','searchfiles','findbyname','readurl','websearch','searchweb','webfetch','think','finish']
+    if (call && name && !forbidden && (!masterReadonly || readonlyTools.includes(name))) decision = 'allow'
   } catch {}
   process.stdout.write(JSON.stringify({ decision, reason: 'AGENTS single-agent chat prohibits delegation.' }) + '\\n')
 })
@@ -34,16 +35,17 @@ const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`
 /** Add a private workspace containing only our hook; never overwrite project/global customizations. */
 export async function agyChatGuard(session: NativeSession, binary: string, prefix: string[],
   configuration: ReasoningConfiguration | undefined, signal: AbortSignal): Promise<string> {
+  const source = `const masterReadonly = ${session.purpose === 'master_readonly'}\n` + guardSource
   let directory: string, command: string
   if (session.environment?.kind === 'docker') {
-    const setup = `const fs=require('node:fs'),p=require('node:path');const d=fs.mkdtempSync('/tmp/agents-chat-guard-');fs.mkdirSync(p.join(d,'.agents'));fs.writeFileSync(p.join(d,'guard.cjs'),${JSON.stringify(guardSource)});const command='node '+p.join(d,'guard.cjs');fs.writeFileSync(p.join(d,'.agents/hooks.json'),JSON.stringify({'agents-single-chat':{PreToolUse:[{matcher:'*',hooks:[{type:'command',command,timeout:5}]}]}}));process.stdout.write(d)`
+    const setup = `const fs=require('node:fs'),p=require('node:path');const d=fs.mkdtempSync('/tmp/agents-chat-guard-');fs.mkdirSync(p.join(d,'.agents'));fs.writeFileSync(p.join(d,'guard.cjs'),${JSON.stringify(source)});const command='node '+p.join(d,'guard.cjs');fs.writeFileSync(p.join(d,'.agents/hooks.json'),JSON.stringify({'agents-single-chat':{PreToolUse:[{matcher:'*',hooks:[{type:'command',command,timeout:5}]}]}}));process.stdout.write(d)`
     const value = await containerCommand(session, `node -e ${quote(setup)}`, 15000, signal)
     if (value.exitCode !== 0 || !/^\/tmp\/agents-chat-guard-[A-Za-z0-9]+$/.test(value.stdout)) throw new Error('AGY 单 Agent 策略准备失败，未发送用户目标。')
     directory = value.stdout; command = `node ${directory}/guard.cjs`
   } else {
     const base = resolve('.local-cluster/chat-guards'); mkdirSync(base, { recursive: true })
     directory = mkdtempSync(resolve(base, 'agy-')); mkdirSync(resolve(directory, '.agents'))
-    const script = resolve(directory, 'guard.cjs'); writeFileSync(script, guardSource)
+    const script = resolve(directory, 'guard.cjs'); writeFileSync(script, source)
     command = `"${process.execPath}" "${script}"`
     writeFileSync(resolve(directory, '.agents/hooks.json'), JSON.stringify({ 'agents-single-chat': {
       PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 5 }] }],

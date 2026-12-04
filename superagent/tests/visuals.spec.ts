@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { clusterHost } from './fixtures/cluster.ts'
-import { prepareVisuals, readArtifact, artifactFile } from '../src/cluster/visuals.ts'
+import { prepareVisuals, readArtifact, artifactFile, artifactContent } from '../src/cluster/visuals.ts'
 import { VISUAL_PROTOCOL, VisualBlockSchema, type VisualBlock } from '../src/cluster/visual-model.ts'
 import { managementHandler } from '../src/app/http.ts'
 import { clusterRoutes } from '../src/app/cluster-http.ts'
@@ -20,13 +20,15 @@ function setup() {
   const task = host.engine.createTaskGroup({ title: '预览', goal: '预览成果' }, { actor: 'local-owner', idempotency_key: crypto.randomUUID() }).task
   return { ...host, directory, scope: { id: task.id, owner: task.owner, directory } }
 }
-it('snapshots local files and inline images with unchanged source, persists across reopen and checks scope', async () => {
+it('registers path files and inline images with unchanged source, persists across reopen and checks scope', async () => {
   const h = setup(); writeFileSync(join(h.directory, 'result.txt'), 'original')
   const blocks = prepareVisuals(h.store, h.scope, [{ type: 'file', source: 'result.txt', name: '结果.txt' }, { type: 'image', source: 'data:image/png;base64,' + png, alt: '小图' }])!
   expect(blocks[0]).toMatchObject({ type: 'file', source: 'result.txt' }); expect(blocks.every(block => block.artifact_id && !block.error)).toBe(true)
   writeFileSync(join(h.directory, 'result.txt'), 'changed')
   const original = readArtifact(h.store, blocks[0]!.artifact_id!, h.scope.id, h.scope.owner)
-  expect(Buffer.from(original.data, 'base64').toString()).toBe('original')
+  expect(original.data).toBe(''); expect(original.file).toMatchObject({ state: 'ready', relative_path: 'result.txt' })
+  await expect(artifactContent(h.store, original.id, h.scope.id, h.scope.owner, false)).rejects.toMatchObject({ code: 'hash_mismatch' })
+  original.file!.state = 'dirty'; original.file!.error_code = 'hash_mismatch'
   const reopened = new Store(h.store.path)
   try { expect(readArtifact(reopened, original.id, h.scope.id, h.scope.owner)).toEqual(original) } finally { reopened.close() }
   expect(() => readArtifact(h.store, original.id, 'other-task', h.scope.owner)).toThrow('当前对话')
@@ -54,10 +56,11 @@ it('rejects traversal, credential files, symlink escapes and local reads in a te
   expect(prepareVisuals(h.store, { id: h.scope.id, owner: h.scope.owner }, [{ type: 'file', source: join(project, '.env.local'), name: 'env' }])![0]?.error).toContain('没有获准')
   expect(h.store.keys('visual-artifact:')).toHaveLength(0)
 })
-it('reports malformed charts, fake images and oversized files visibly', () => {
+it('reports malformed charts and fake images, while registering large file paths', () => {
   const h = setup(); writeFileSync(join(h.directory, 'large.dat'), Buffer.alloc(8 * 1024 * 1024 + 1))
   const result = prepareVisuals(h.store, h.scope, [{ ...chart, labels: ['A'] }, { type: 'image', source: 'data:image/png;base64,YmFk', alt: 'bad' }, { type: 'file', source: 'large.dat', name: 'large' }])!
-  expect(result.every(block => !!block.error)).toBe(true); expect(h.store.keys('visual-artifact:')).toHaveLength(0)
+  expect(result.slice(0, 2).every(block => !!block.error)).toBe(true); expect(result[2]?.error).toBeUndefined(); expect(h.store.keys('visual-artifact:')).toHaveLength(1)
+  expect(readArtifact(h.store, result[2]!.artifact_id!, h.scope.id, h.scope.owner)).toMatchObject({ data: '', bytes: 8 * 1024 * 1024 + 1, file: { state: 'ready' } })
   expect(VisualBlockSchema.safeParse({ ...chart, series: [{ name: 'bad', values: [Infinity] }] }).success).toBe(false)
 })
 it('snapshots local Markdown images without rewriting text, skips literal code and accepts container file data', () => {

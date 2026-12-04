@@ -5,8 +5,12 @@ import type { Conversation } from './conversations.ts'
 import { ClusterError } from './model.ts'
 import { artifactFile, localFile } from './visuals.ts'
 import { observedFileDirectory } from './file-changes.ts'
+import { workingFile } from './file-storage.ts'
+import { FileResponse, StreamFileResponse, fileHeaders } from '../app/file-response.ts'
 
-export function linkedFile(store: Store, scopeId: string, owner: string, source: string, reply?: string) {
+export function linkedFile(store: Store, scopeId: string, owner: string, source: string, reply?: string): FileResponse
+export function linkedFile(store: Store, scopeId: string, owner: string, source: string, reply: string | undefined, streaming: true): StreamFileResponse
+export function linkedFile(store: Store, scopeId: string, owner: string, source: string, reply?: string, streaming = false): FileResponse | StreamFileResponse {
   const chat = store.get<Conversation>('master-chat:' + scopeId)
   const task = store.cluster.groups.get(scopeId) ?? (chat?.task_id || chat?.history_task_id
     ? store.cluster.groups.get((chat.task_id ?? chat.history_task_id)!) : undefined)
@@ -28,6 +32,12 @@ export function linkedFile(store: Store, scopeId: string, owner: string, source:
       path = fileURLToPath(url)
     }
     if (!path || /[\x00-\x1f\x7f]/.test(path)) throw new Error('文件路径无效。')
+    if (streaming) {
+      const file = workingFile(directory, path), stream = file.stream, headers = fileHeaders(file.name, file.media_type, 0, true)
+      delete headers['content-length']; headers['x-agents-file-version'] = 'working-unverified'
+      if (/^text\//.test(file.media_type)) headers['content-type'] = file.media_type + '; charset=utf-8'
+      return new StreamFileResponse(stream, headers, () => { stream.destroy() })
+    }
     const file = localFile({ id: scopeId, owner, directory }, path)
     const mediaType = /\.(?:md|markdown|py|ts|tsx|js|jsx|ps1|sh|ya?ml|log)$/i.test(file.name) ? 'text/plain' : file.mediaType
     const response = artifactFile({ id: '', scope_id: scopeId, owner, name: file.name, media_type: mediaType,

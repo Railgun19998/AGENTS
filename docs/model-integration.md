@@ -120,7 +120,7 @@ interface Reasoner {
 新增适配器应遵守这些合同：
 
 1. 从 `configuration.agent` 与 `configuration.runtime` 读取模型、角色、提示词、Skill 和代理；Agent 模型优先，否则继承运行时默认模型。
-2. `session` 缺省时执行无业务工具推理，不能调用文件、命令或浏览器工具，但可通过已接入的多模态协议接收原图和 PDF 页图。规划、任务群聊、记忆与自检使用无工具路径；普通聊天可单独获得带限制的工具会话。无工具权限与输入是否包含图片分别判断。
+2. `session` 缺省时执行无业务工具推理，仍可通过已接入的多模态协议接收图片。M3起规划与任务讨论传入 `purpose=master_readonly` 的只读原生会话，可查看项目和公开检索，不产生执行授权；记忆、自检、诊断及格式纠正继续走无业务工具路径。普通聊天保留独立权限，工具权限与视觉输入分别判断。
 3. 返回可校验的 JSON 对象，不把数组或对象再次序列化成字符串。保留实际模型与协议错误，失败时不能伪造成功结果。
 4. `thread_id` / `turn_id` 使用本次真实会话标识；协议没有远端 ID 时建立稳定、可审计的本地调用 ID，并说明其含义。
 5. 响应取消与超时，关闭自己启动的进程、管道和网络资源。不能终止共享宿主或其他会话的进程。
@@ -129,17 +129,17 @@ interface Reasoner {
 
 ### 3.1 图片须覆盖普通聊天、计划和任务群聊
 
-附件合同适用于 PDF、DOCX、XLSX、图片、文本、代码和 CSV：原件保存及消息关联不设固定数量上限，单文件和解析保护独立保留。默认每批按编码后24MiB（预留5%）、32张图片／页图、30万字符预算，明确运行时限制可收紧。大批资料先给索引，使用 read_attachments 按目标选取、continue_attachments 继续批次；两个动作及 attachment_notes 均无8个上限。正常文字轮次不追加旧原文或页图。原生会话通过 attachment_context.turn/request/batch 区分逻辑输入和读取批次，在安全边界轮换带原件的历史，用目标、约束、近期摘要和来源范围交接。手动继续／未知重试仅运行受限只读附件会话，不重放业务工具。API同轮请求仍可能计入当前选定资料，不声称零视觉费用。当前验证见[两期升级验收](../superagent/docs/acceptance-input-output-upgrade-2026-12-02.md)，旧版合同见[历史验收](../superagent/docs/acceptance-attachment-chat-2026-12-02.md)。
+附件合同适用于PDF、Office、图片、文本、代码和表格原件：保存/消息关联不设固定数量及8MiB原件门槛，二进制流式落盘。带原生会话的调用默认获得原件索引及路径，本轮最多3张、每张1MiB小图直传，后续文字不重发旧图；read_attachments按本任务ID取得路径，不把索引算作已读。Windows原件在调用期间取得FileShare.Read保护；API/DSH额外输入只授权精确文件。API/本地模型有read、read_bytes、search_file、file_inspect、document_read，支持大UTF-8精确续读和PDF/Office范围处理。文档worker、范围输出及PDF选定页图分别受预算约束。无原生会话的历史兼容路径仍使用有界提取/附件批次；API同轮视觉上下文仍可能计费。具体预算、Docker外部原件挂载限制与实际验证见[M2+M3验收](../superagent/docs/acceptance-native-file-m3-2026-12-04.md)，旧批次合同见[历史验收](../superagent/docs/acceptance-input-output-upgrade-2026-12-02.md)。
 
 不能只验证普通模式。新增模型或运行时还须核对正式计划、聊天转计划、正式任务消息和活动轮次补图，保留实际原字节、PDF 页码、所选模型与思考强度；不能仅传文件名、文字摘要或宣称“无工具所以不能识图”。当前适配如下：
 
 | 运行时 | 共用输入适配 | 计划 / 任务消息的权限与边界 |
 | --- | --- | --- |
-| Codex | `CodexReasoner` 的原生 `image` URL 块 | 无业务工具；模型元数据明确不支持图片时拒绝 |
-| Antigravity | `AgyReasoner` 复用普通聊天的 `agyNative` ACP 原图 / PDF 页图、能力声明、模型 / 强度、会话恢复及补充输入 | 隔离 Agent 的拒绝钩子预检通过后才发送；原生 plan 模式加全工具拒绝，宿主拒绝工具 / 审批事件；初始只有文字也支持后续补图 |
-| Claude | `NativeCli` 的 base64 图片 source | 无执行会话时沿用禁止业务工具的 CLI 策略；图片和 PDF 页图仍进入原生输入 |
-| 模型 API | `ProviderReasoner` 的 `image_url` | 不提供业务工具定义；补充图片与文字上下文分别计量，所选模型拒绝图片时保留失败 |
-| DSH | 当前接入只传文字附件 | 图片及 PDF 页图明确拒绝，不改投其他运行时或模型 |
+| Codex | 原生image块及原件路径 | 只读沙箱保留Shell和公开搜索，禁用集成/委派/写工具；模型明确不支持图片时拒绝 |
+| Antigravity | 原生ACP、小图、路径、模型/强度、会话及引导 | 原生plan模式和有效只读工具钩子允许读取/公开检索，拒绝写入/业务执行/委派；历史回放不算当前违规 |
+| Claude | 原生base64小图及路径 | Read/Glob/Grep/WebSearch/WebFetch白名单，禁用MCP/第三方钩子/浏览器集成与委派 |
+| 模型API/本地API | image_url小图、精确路径、文档选定页图 | 宿主有界文件/文档工具及公开检索补齐；总控不暴露写入或Shell，不换模型 |
+| DSH | 官方文件/搜索插件与原件路径 | 总控只读，不提供视觉直传；原件落盘不等于已识图，不改投其他运行时 |
 
 AGY 的专用 stream-json 仅支持文字，继续用于文本检测、整理和无图报告纠正。用户可见的规划、任务消息、诊断与成果说明使用受限 ACP；共用传输不复用普通聊天的工具授权。
 
@@ -188,7 +188,7 @@ CLI 运行时应复用其原生工具循环及权限机制。兼容 API 当前�
 
 DSH / API 的基础工具覆盖实际文件读取、写入、编辑、目录 / 文本搜索、命令、公共网页读取与向用户提问；当前未配置搜索引擎后端，不暴露 `web_search`。网页读取按权限只接受匿名公共 HTTP(S) 文本。文件工具受工作目录、只读、真实路径和配置 / 密钥目录排除约束；命令及 Conda / Docker 走已有执行环境与沙箱。Windows 写沙箱不等于完整的读取及网络隔离，声明支持前须逐项实测。
 
-普通聊天获得自己的 `NativeSession` 和冻结的 `permission_mode`，不创建正式任务或借用正式 ExecutionGrant。其原生子 Agent 限制必须落实到运行时：Codex 禁用 multi-agent，Claude / AGY 拒绝委派工具，DSH / API 不提供委派工具并在执行前拒绝委派名称。规划、自检、故障说明、记忆和格式纠正的无业务工具调用仍沿用各自限制。
+普通聊天获得自己的 `NativeSession` 和冻结的 `permission_mode`，不创建正式任务或借用正式ExecutionGrant。其原生子Agent限制落实到运行时：Codex禁用multi-agent，Claude/AGY拒绝委派，DSH/API不提供委派工具。规划与任务讨论另用master_readonly会话，只读查看及公开检索，讨论不因读取触发replan；自检、故障诊断、记忆和格式纠正保留无业务工具限制。
 
 正式任务的授权及固定配置由 `src/executor/dispatcher.ts` 处理。适配器必须保持任务、Assignment、执行授权及版本的绑定，不得在已批准快照之外切换模型、路径或放宽权限。
 

@@ -1,6 +1,7 @@
 /** ACP keeps AGY permission requests interactive; headless stream-json soft-denies them. */
 import { createInterface } from 'node:readline'
 import { randomUUID } from 'node:crypto'
+import { dirname } from 'node:path'
 import { runtimeEnvironment } from '../../cluster/network.ts'
 import { runtimeEntry } from '../../cluster/runtime-entry.ts'
 import { agyTokens } from '../../cluster/token-usage.ts'
@@ -45,7 +46,8 @@ export async function agyNative(input: string, schema: Record<string, unknown>, 
   const nativeMode = session.read_only && !full ? 'plan' : mode === 'ask' ? 'default' : 'auto'
   const binary = session.environment?.kind === 'docker' ? 'agy' : options.binary || runtimeEntry('antigravity_cli', configuration?.runtime.path).path
   const guard = session.no_subagents && !options.tool_free ? await agyChatGuard(session, binary, options.prefix ?? [], configuration, signal) : undefined
-  const child = spawnEnvironment(binary, [...options.prefix ?? [], 'acp', ...guard ? ['--add-dir', guard] : [], ...full ? ['--dangerously-skip-permissions'] : ['--sandbox']],
+  const inputDirs = [...new Set((session.read_paths ?? []).map(path => dirname(path)))].flatMap(path => ['--add-dir', path])
+  const child = spawnEnvironment(binary, [...options.prefix ?? [], 'acp', ...guard ? ['--add-dir', guard] : [], ...inputDirs, ...full ? ['--dangerously-skip-permissions'] : ['--sandbox']],
     { cwd: session.directory, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: runtimeEnvironment(configuration?.proxy) }, session.environment)
   const closed = new Promise<void>(resolve => child.once('close', () => resolve()))
   const lines = createInterface({ input: child.stdout })
@@ -116,11 +118,11 @@ export async function agyNative(input: string, schema: Record<string, unknown>, 
       if (session.no_subagents && delegationTool(String(tool.name ?? tool.title ?? ''))) {
         respond(false, '当前会话禁止子 Agent 委派；未发起人工审批。'); return
       }
-      if (session.read_only && !full && !['read', 'search', 'think'].includes(tool.kind)) {
+      if (session.read_only && !full && !['read', 'search', 'think', ...session.purpose === 'master_readonly' ? ['fetch'] : []].includes(tool.kind)) {
         respond(false, '已批准的执行范围为原生工具只读，此工具需要执行或修改能力；未发起人工审批。'); return
       }
       void Promise.resolve().then(() => session.request(tool.kind === 'edit' ? 'item/fileChange/requestApproval' : 'item/commandExecution/requestApproval',
-        { tool: tool.title ?? tool.kind, arguments: tool.rawInput ?? {}, locations: tool.locations ?? [],
+        { tool: tool.title ?? tool.kind, kind: tool.kind, arguments: tool.rawInput ?? {}, locations: tool.locations ?? [],
           cwd: session.directory, native_request_id: String(message.id) })).then((value: any) => respond(value?.decision === 'accept'),
         () => fail('原生 AGY 权限答复已失效，未执行待批准操作。'))
       return

@@ -70,7 +70,7 @@ it('downloads each QQ image once, binds original bytes and preserves following t
   const page = h.orchestrator.conversations.page(h.chat.id, 'local-owner')
   expect(page.messages.map(message => message.text)).toEqual(['初始网页消息', '识别这张图', '再补充一条'])
   expect(page.messages[1]!.attachment_ids).toHaveLength(1)
-  expect(h.store.cluster.attachments.read(page.messages[1]!.attachment_ids[0]!, 'local-owner').data).toBe(png.toString('base64'))
+  expect((await h.store.cluster.attachments.extract(page.messages[1]!.attachment_ids[0]!, h.chat.id, 'local-owner')).data).toBe(png.toString('base64'))
   expect(download).toHaveBeenCalledTimes(1)
   expect(h.calls.mock.calls[1]![4]!.attachments?.[0]?.kind).toBe('image')
   expect(h.bridge.status().capabilities.image_receive).toBe('available')
@@ -145,7 +145,7 @@ it.each([
   const request = input('检查这个附件')
   request.data.attachments = [{ filename: name, content_type: mediaType, url: 'https://multimedia.nt.qq.com.cn/test-file' }]
   h.bridge.receive(request); await settled(h, 2)
-  const message = h.orchestrator.conversations.page(h.chat.id, 'local-owner').messages[1]!, saved = h.store.cluster.attachments.read(message.attachment_ids[0]!, 'local-owner')
+  const message = h.orchestrator.conversations.page(h.chat.id, 'local-owner').messages[1]!, saved = await h.store.cluster.attachments.extract(message.attachment_ids[0]!, h.chat.id, 'local-owner')
   expect(saved.name).toBe(name); expect(saved.data).toBe(bytes.toString('base64'))
   expect(h.calls.mock.calls[1]![4]?.attachments?.[0]?.name).toBe(name)
   expect(h.bridge.status().capabilities.file_receive).toBe('available')

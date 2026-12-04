@@ -213,7 +213,7 @@ it.each(['codex_app_server', 'antigravity_cli', 'claude_cli', 'provider_api', 'l
   let phase = 0, pptId = '', imageId = '', pdfId = ''
   vi.spyOn(PlanningWeb.prototype, 'execute').mockResolvedValue({ trust: 'untrusted_public_search', sources: [{ title: 'Public reference', url: 'https://www.typescriptlang.org/docs/', snippet: 'Reference' }] })
   const run = vi.fn<Reasoner['run']>(async (_role, text, schema, _signal, config, session) => {
-    expect(session).toBeUndefined(); expect(config?.agent.runtime).toBe(runtime)
+    expect(session).toMatchObject({ read_only: true, purpose: 'master_readonly', network_access: true }); expect(config?.agent.runtime).toBe(runtime)
     const input = JSON.parse(text), batched = !!(schema.properties as Record<string, unknown>).attachment_notes
     const respond = (value: unknown) => result(batched ? { response: { response: value }, attachment_notes: [] } : { response: value })
     const load = (id: string, pages?: number[]) => result({ response: { action: 'read_attachments', attachment_ids: [id],
@@ -272,12 +272,12 @@ it.each(['codex_app_server', 'antigravity_cli', 'claude_cli', 'provider_api', 'l
   expect(() => host!.store.cluster.attachments.read(imageId, 'foreign')).toThrow('无权')
   expect(JSON.stringify(host.store.cluster.events.recent(detail.task.id))).not.toContain(image.toString('base64'))
 }, 20000)
-it.each(['codex_app_server', 'antigravity_cli', 'claude_cli', 'provider_api', 'local_api', 'dsh'] as const)('routes %s planning through host actions without native sessions or execution grants', async runtime => {
+it.each(['codex_app_server', 'antigravity_cli', 'claude_cli', 'provider_api', 'local_api', 'dsh'] as const)('routes %s planning through readonly native inspection and host fallbacks without execution grants', async runtime => {
   const { root } = fixture(true)
   let calls = 0
   vi.spyOn(PlanningWeb.prototype, 'execute').mockResolvedValue({ trust: 'untrusted_public_search', sources: [{ title: 'Public reference', url: 'https://www.typescriptlang.org/docs/', snippet: 'Source excerpt' }] })
   const run = vi.fn<Reasoner['run']>(async (_role, text, schema, _signal, config, session) => {
-    expect(session).toBeUndefined()
+    expect(session).toMatchObject({ read_only: true, purpose: 'master_readonly', network_access: true })
     expect(config?.context_protocol).toContain('规划只读探查')
     expect(JSON.stringify(schema)).not.toContain('install_skill')
     const input = JSON.parse(text)
@@ -308,7 +308,7 @@ it('offers no project probe when the bound project has no selected directory', a
   const run = vi.fn<Reasoner['run']>(async (_role, text, schema, _signal, _config, session) => {
     expect(JSON.parse(text).project_probe_capability).toBeUndefined()
     expect(JSON.stringify(schema)).not.toContain('project_read')
-    expect(session).toBeUndefined()
+    expect(session).toMatchObject({ read_only: true, purpose: 'master_readonly' })
     return result({ response: plan })
   })
   host = clusterHost({ run })

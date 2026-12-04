@@ -55,9 +55,9 @@ export class Store implements Repositories {
   readonly cluster: import('../cluster/model.ts').ClusterRepository
   readonly memory: import('../cluster/memory-model.ts').MemoryRepository
   /**
-   * Opens or creates the SQLite database at `path`, migrating schemas 10–13 to schema 14 in a single transaction.
+   * Opens or creates the SQLite database at `path`, migrating schemas 10–14 to schema 15 in a single transaction.
    * @param report - Receives errors thrown by `afterCommit` callbacks without failing the committed transaction.
-   * @throws When the database schema is older than `OLDEST_SCHEMA` (10), newer than `SCHEMA_VERSION` (14), or when migration fails; the SQLite handle is closed so a later attempt in the same process can open it.
+   * @throws When the database schema is older than `OLDEST_SCHEMA` (10), newer than `SCHEMA_VERSION` (15), or when migration fails; the SQLite handle is closed so a later attempt in the same process can open it.
    */
   constructor(readonly path: string, private readonly report: (error: unknown) => void = () => {}) {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
@@ -102,6 +102,7 @@ export class Store implements Repositories {
         const reason = error instanceof Error ? error.message : String(error)
         throw new Error(`The orchestrator database is unchanged at schema ${version}: its migration to schema ${SCHEMA_VERSION} failed: ${reason}`, { cause: error })
       }
+      this.cluster.attachments.collectInputs()
     } catch (error) {
       this.db.close()
       throw error

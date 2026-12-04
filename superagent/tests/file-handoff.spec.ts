@@ -1,0 +1,226 @@
+import { afterEach, expect, it, vi } from 'vitest'
+import { closeSync, mkdirSync, openSync, readFileSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { createHash } from 'node:crypto'
+import { FileWriteCoordinator, projectFileScope, projectHostPath, projectRuntimePath } from '../src/cluster/file-handoff.ts'
+import { fileError, normalizeFilePath } from '../src/cluster/file-storage.ts'
+import { TaskDelivery } from '../src/cluster/delivery.ts'
+import { PlanSchema } from '../src/cluster/schema.ts'
+import type { PlanStep } from '../src/cluster/model.ts'
+import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
+import { deliveryHost, deliveryIdentity } from './fixtures/task-delivery.ts'
+
+const clean: (() => Promise<void>)[] = []
+afterEach(async () => { for (const close of clean.splice(0).reverse()) await close() })
+const response = (output: unknown) => ({ thread_id: crypto.randomUUID(), turn_id: crypto.randomUUID(), output })
+const step = (id: string, path: string, dependencies: string[] = []): PlanStep => ({ id, role: 'executor', title: id, acceptance: '核对实际文件', depends_on: dependencies, write_paths: [path], output_files: [path] })
+function host(adapter: Reasoner) { const h = deliveryHost(adapter); clean.push(h.close); return h }
+const summary = (name: string, text = 'ready') => response({ state: 'ready', summary: text, delivery: { files: [{ path: name, name }], checks: [] } })
+function current(h: ReturnType<typeof host>, id: string) { return h.engine.taskGroup(id, 'local-owner') }
+
+it('maps one project file for local, Conda and Docker surfaces and rejects cross-root paths', () => {
+  const h = host({ run: async () => summary('unused') }), path = 'outputs/报告.txt'; mkdirSync(join(h.directory, 'outputs'))
+  const environment = { kind: 'docker' as const, executable: process.execPath, container_id: 'a'.repeat(64), directory: '/project' }
+  expect(projectRuntimePath(h.directory, path)).toBe(join(h.directory, path))
+  expect(projectRuntimePath(h.directory, path, { kind: 'conda', executable: process.execPath, prefix: h.directory })).toBe(join(h.directory, path))
+  expect(projectRuntimePath(h.directory, path, environment)).toBe('/project/' + path)
+  expect(projectHostPath(h.directory, '/project/' + path, environment)).toBe(path)
+  for (const value of ['/other/file', '/project/../other/file', '../file', 'C:secret']) expect(() => projectHostPath(h.directory, value, environment)).toThrow()
+})
+it('canonicalizes case and rejects junction, hard-link and missing-path traversal declarations', () => {
+  const h = host({ run: async () => summary('unused') })
+  mkdirSync(join(h.directory, 'real')); symlinkSync(join(h.directory, 'real'), join(h.directory, 'alias'), 'junction')
+  expect(() => projectFileScope(h.directory, 'alias/new.txt')).toThrow('链接')
+  expect(() => projectFileScope(h.directory, '../new.txt')).toThrow()
+  if (process.platform === 'win32') expect(projectFileScope(h.directory, 'RESULT.TXT')).toBe(projectFileScope(h.directory, 'result.txt'))
+})
+it('coordinates file and directory overlap, readers and legacy unknown ranges independently of project spelling', () => {
+  const h = host({ run: async () => summary('unused') }), locks = new FileWriteCoordinator(), path = (name: string) => projectFileScope(h.directory, name)
+  locks.acquire('writer', [{ path: path('outputs'), write: true }])
+  expect(locks.conflict([{ path: path('outputs/a.txt'), write: true }])).toBe(true)
+  expect(locks.conflict([{ path: path('outputs/a.txt'), write: false }])).toBe(true)
+  expect(locks.conflict([{ path: path('other.txt'), write: true }])).toBe(false)
+  expect(locks.conflict([{ path: path('.'), write: true }])).toBe(true)
+  locks.release('writer'); locks.acquire('reader', [{ path: path('outputs/a.txt'), write: false }])
+  expect(locks.conflict([{ path: path('outputs/a.txt'), write: false }])).toBe(false)
+})
+it('validates dependency provenance and safe relative declarations without changing legacy plans', () => {
+  const a = step('a', 'a.txt'), b = { ...step('b', 'a.txt', ['a']), input_files: [{ path: 'a.txt', from_step: 'a' }] }
+  expect(PlanSchema.safeParse({ expected_version: 1, steps: [a, b] }).success).toBe(true)
+  for (const changed of [{ ...b, depends_on: [] }, { ...b, input_files: [{ path: '../a', from_step: 'a' }] }, { ...b, role: 'verifier', write_paths: ['a.txt'] }])
+    expect(PlanSchema.safeParse({ expected_version: 1, steps: [a, changed] }).success).toBe(false)
+  expect(normalizeFilePath('./a.txt')).toBe('a.txt')
+})
+it('queues a conflicting native launch while allowing an unrelated file to run, then releases responsibility', async () => {
+  const calls: string[] = []; let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const h = host({ run: async (_role, input, _schema, _signal, _configuration, session) => {
+    const work = JSON.parse(input).work_item; calls.push(work.id)
+    if (work.id === 'first') await gate
+    writeFileSync(join(session!.directory, work.output_files[0]), work.id)
+    return summary(work.output_files[0])
+  } })
+  const detail = h.prepare([step('first', 'shared.txt'), step('second', 'shared.txt'), step('other', 'other.txt')], undefined, ['native'], 3)
+  h.effects.start()
+  try {
+    await vi.waitFor(() => { expect(calls).toContain('other'); expect(calls).toContain('first') })
+    expect(calls).not.toContain('second')
+    expect(current(h, detail.task.id).work_items.find(item => item.title === 'second')?.file_wait).toContain('排队')
+  } finally { release() }
+  await h.effects.idle()
+  expect(calls).toEqual(['first', 'other', 'second'])
+  const final = current(h, detail.task.id)
+  expect(final.task.stage, final.task.blocker).toBe('completed')
+})
+it('hands off the registered version, edits the original path, and verifies the new revision without changing permissions', async () => {
+  const receipts: any[] = []
+  const h = host({ run: async (role, input, _schema, _signal, _configuration, session) => {
+    const context = JSON.parse(input), work = context.work_item, path = join(session!.directory, 'shared.txt')
+    if (work.id === 'build') { writeFileSync(path, 'first'); return summary('shared.txt') }
+    receipts.push(...context.file_handoff)
+    expect(context.file_handoff[0]).toMatchObject({ state: 'ready', relative_path: 'shared.txt', path })
+    if (role !== 'verifier') { expect(readFileSync(path, 'utf8')).toBe('first'); writeFileSync(path, 'second'); return summary('shared.txt') }
+    expect(session!.read_only).toBe(false); expect(session!.permission_mode).toBeUndefined()
+    expect(readFileSync(path, 'utf8')).toBe('second')
+    return response({ state: 'ready', summary: '已独立核对新版本', delivery: { files: [], checks: context.delivery_candidates.map((file: any) => ({ artifact_id: file.id, sha256: file.sha256, status: 'passed', method: '读取原路径', evidence: '内容为 second' })) } })
+  } })
+  const build = step('build', 'shared.txt'), edit = { ...step('edit', 'shared.txt', ['build']), input_files: [{ path: 'shared.txt', from_step: 'build' }] }
+  const verify: PlanStep = { id: 'verify', role: 'verifier', title: 'verify', acceptance: '核对新版', depends_on: ['edit'], input_files: [{ path: 'shared.txt', from_step: 'edit' }], write_paths: [], output_files: [] }
+  const detail = h.prepare([build, edit, verify]); h.effects.start(); await h.effects.idle()
+  const final = current(h, detail.task.id)
+  expect(final.task.stage).toBe('completed'); expect(final.delivery!.artifacts.map(file => file.revision)).toEqual([1, 2])
+  expect(receipts.map(file => file.revision)).toEqual([1, 2])
+  expect(final.delivery!.artifacts[0]!.file!.invalidated_at).toBeTruthy()
+  expect(h.store.memory.entries.list(detail.task.id).filter(item => item.kind === 'file.handoff')).toHaveLength(3)
+})
+it('does not hand off residual files from a failed source', async () => {
+  const calls: string[] = []
+  const h = host({ run: async (_role, input, _schema, _signal, _configuration, session) => {
+    calls.push(JSON.parse(input).work_item.id); writeFileSync(join(session!.directory, 'residual.txt'), 'partial')
+    return response({ state: 'failed', summary: '未写完' })
+  } })
+  const detail = h.prepare([step('source', 'residual.txt'), step('target', 'result.txt', ['source'])]); h.effects.start(); await h.effects.idle()
+  expect(calls).toEqual(['source']); expect(current(h, detail.task.id).delivery!.artifacts).toEqual([])
+})
+it('blocks downstream use when the registered upstream version changed before handoff', async () => {
+  const calls: string[] = []
+  const h = host({ run: async (_role, input, _schema, _signal, _configuration, session) => {
+    calls.push(JSON.parse(input).work_item.id); writeFileSync(join(session!.directory, 'source.txt'), 'registered'); return summary('source.txt')
+  } })
+  const original = h.engine.recordTaskOutput.bind(h.engine)
+  h.engine.recordTaskOutput = (...args) => { original(...args); writeFileSync(join(h.directory, 'source.txt'), 'external replacement') }
+  const detail = h.prepare([step('source', 'source.txt'), step('target', 'target.txt', ['source'])]); h.effects.start(); await h.effects.idle()
+  expect(calls).toEqual(['source']); expect(current(h, detail.task.id).task.blocker).toContain('变更')
+})
+it('rejects a normal completion with missing output registration or undeclared modifications', async () => {
+  for (const extra of [false, true]) {
+    const h = host({ run: async (_role, _input, _schema, _signal, _configuration, session) => {
+      writeFileSync(join(session!.directory, extra ? 'other.txt' : 'required.txt'), 'data')
+      return extra ? summary('other.txt') : response({ state: 'ready', summary: '未登记文件' })
+    } })
+    const detail = h.prepare([step('source', 'required.txt')]); h.effects.start(); await h.effects.idle()
+    expect(current(h, detail.task.id).task.stage).toBe('waiting_input')
+    expect(current(h, detail.task.id).task.blocker).toContain('补登记')
+    expect(current(h, detail.task.id).delivery!.artifacts).toEqual([])
+  }
+})
+async function completed() {
+  const h = host({ run: async (_role, _input, _schema, _signal, _configuration, session) => { writeFileSync(join(session!.directory, 'result.txt'), 'original'); return summary('result.txt') } })
+  const detail = h.prepare([step('build', 'result.txt')]); h.effects.start(); await h.effects.idle()
+  return { h, id: detail.task.id, path: join(h.directory, 'result.txt'), original: current(h, detail.task.id) }
+}
+it('reviews external changes and deletion while preserving completion, revision, expected hash and history', async () => {
+  const { h, id, path, original } = await completed(), artifact = original.delivery!.artifacts[0]!
+  writeFileSync(path, 'changed')
+  await vi.waitFor(() => expect(h.store.cluster.deliveries.get(id)!.artifacts[0]!.file!.state).toBe('dirty'))
+  let detail = current(h, id)
+  expect(detail.task.stage).toBe('completed'); expect(detail.delivery!.manifest!.hash).toBe(original.delivery!.manifest!.hash)
+  expect(detail.delivery!.artifacts[0]).toMatchObject({ sha256: artifact.sha256, revision: 1 })
+  expect(detail.delivery!.artifacts[0]!.file!.observed_sha256).toBe(createHash('sha256').update('changed').digest('hex'))
+  unlinkSync(path); detail = current(h, id)
+  expect(detail.delivery!.artifacts[0]!.file!.state).toBe('missing'); expect(detail.task.stage).toBe('completed')
+})
+it('retains acceptance on timestamp-only change but never revives checks after bytes are changed and restored', async () => {
+  const { h, id, path } = await completed()
+  const delivery = new TaskDelivery(h.store, () => new Date().toISOString())
+  utimesSync(path, new Date(), new Date(Date.now() + 1000)); delivery.refresh(id)
+  expect(delivery.state(id).artifacts[0]!.file!.invalidated_at).toBeUndefined()
+  writeFileSync(path, 'different'); delivery.refresh(id)
+  writeFileSync(path, 'original'); delivery.refresh(id)
+  expect(delivery.state(id).artifacts[0]!.file).toMatchObject({ state: 'dirty', invalidated_at: expect.any(String) })
+})
+it('distinguishes sharing violations from generic access failures and cancellation', () => {
+  expect(fileError({ win32Code: 32 }).code).toBe('file_locked')
+  expect(fileError({ code: 'EACCES' }).code).toBe('denied')
+  expect(fileError({ code: 'ENOENT' }).code).toBe('not_found')
+  expect(fileError({ name: 'AbortError' }).code).toBe('cancelled')
+})
+it('blocks an explicitly required input that the successful source never registered', async () => {
+  const calls: string[] = []
+  const h = host({ run: async (_role, input) => { calls.push(JSON.parse(input).work_item.id); return response({ state: 'ready', summary: '只提交文字说明' }) } })
+  const detail = h.prepare([{ ...step('source', 'source.txt'), output_files: [] }, { ...step('target', 'result.txt', ['source']), input_files: [{ path: 'source.txt', from_step: 'source' }] }])
+  h.effects.start(); await h.effects.idle()
+  const final = current(h, detail.task.id)
+  expect(calls).toEqual(['source']); expect(final.task.stage).toBe('waiting_input'); expect(final.task.blocker).toContain('尚未登记')
+})
+it('keeps legacy unknown writes serial and releases responsibility before launching the next step', async () => {
+  const calls: string[] = []; let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const h = host({ run: async (_role, input, _schema, _signal, _configuration, session) => {
+    const work = JSON.parse(input).work_item; calls.push(work.id)
+    if (work.id === 'a') await gate
+    writeFileSync(join(session!.directory, work.id + '.txt'), work.id); return summary(work.id + '.txt')
+  } })
+  const a = { ...step('a', 'a.txt'), write_paths: undefined, output_files: undefined }, b = step('b', 'b.txt')
+  const detail = h.prepare([a, b], undefined, ['native'], 3); h.effects.start()
+  try { await vi.waitFor(() => expect(calls).toEqual(['a'])); expect(current(h, detail.task.id).work_items[1]!.file_wait).toContain('保守串行') }
+  finally { release() }
+  await h.effects.idle(); expect(calls).toEqual(['a', 'b']); expect(current(h, detail.task.id).task.stage).toBe('completed')
+})
+it('transfers one path across two runtime bindings using host receipts rather than copying result bytes', async () => {
+  const runtimes: string[] = []
+  const h = host({ run: async (_role, input, _schema, _signal, configuration, session) => {
+    const work = JSON.parse(input).work_item, path = join(session!.directory, 'handoff.txt'); runtimes.push(configuration!.agent.runtime)
+    if (work.id === 'create') writeFileSync(path, 'first')
+    else { expect(JSON.parse(input).file_handoff[0].revision).toBe(1); expect(readFileSync(path, 'utf8')).toBe('first'); writeFileSync(path, 'second') }
+    return summary('handoff.txt')
+  } })
+  h.settings.saveRuntime('claude_cli', { expected_version: h.settings.runtime('claude_cli').version, path: process.execPath, model: 'controlled', api_key_env: '' }, deliveryIdentity())
+  const { id, version, ...profile } = h.settings.agents().find(agent => agent.id === 'analyst')!
+  h.settings.saveAgent(id, { ...profile, runtime: 'claude_cli', expected_version: version }, deliveryIdentity())
+  const detail = h.prepare([step('create', 'handoff.txt'), { ...step('edit', 'handoff.txt', ['create']), role: 'analyst' }])
+  h.effects.start(); await h.effects.idle()
+  expect(runtimes).toEqual(['codex_app_server', 'claude_cli'])
+  const final = current(h, detail.task.id)
+  expect(final.task.stage).toBe('completed'); expect(final.delivery!.artifacts.map(file => file.revision)).toEqual([1, 2])
+  expect(final.delivery!.artifacts.every(file => h.store.cluster.deliveries.file(file.id)!.data === '')).toBe(true)
+})
+it.runIf(process.platform === 'win32')('reports a Windows writer during handoff and permits a clean retry after it closes', async () => {
+  const { h, id, path } = await completed(), delivery = new TaskDelivery(h.store, () => new Date().toISOString())
+  const target: PlanStep = { ...step('target', 'later.txt', ['build']), input_files: [{ path: 'result.txt', from_step: 'build' }] }
+  const writer = openSync(path, 'r+')
+  try { await expect(delivery.handoff(id, target)).rejects.toMatchObject({ code: 'file_locked' }) }
+  finally { closeSync(writer) }
+  expect(delivery.state(id).artifacts[0]!.file).toMatchObject({ error_code: 'file_locked' })
+  expect(delivery.state(id).artifacts[0]!.file!.invalidated_at).toBeUndefined()
+  await expect(delivery.handoff(id, target)).resolves.toMatchObject([{ revision: 1, state: 'ready' }])
+  expect(delivery.state(id).artifacts[0]!.file!.state).toBe('ready')
+  expect(delivery.state(id).artifacts[0]!.file!.error_code).toBeUndefined()
+})
+it('releases a cancelled source’s claims before another task can use the same project path', async () => {
+  let entered!: () => void, release!: () => void
+  const waiting = new Promise<void>(resolve => { entered = resolve }), held = new Promise<void>(resolve => { release = resolve })
+  let calls = 0
+  const h = host({ run: async (_role, _input, _schema, _signal, _configuration, session) => {
+    if (++calls === 1) { entered(); await held }
+    writeFileSync(join(session!.directory, 'shared.txt'), String(calls)); return summary('shared.txt')
+  } })
+  const first = h.prepare([step('first', 'shared.txt')]); h.effects.start(); await waiting
+  const second = h.prepare([step('second', 'shared.txt')])
+  const beforeStop = current(h, first.task.id)
+  h.engine.stopTaskGroup(first.task.id, { expected_version: beforeStop.task.version }, deliveryIdentity())
+  release(); await h.effects.idle()
+  expect(current(h, first.task.id).task.stage).toBe('cancelled')
+  expect(current(h, first.task.id).delivery!.artifacts).toEqual([])
+  expect(current(h, second.task.id).task.stage).toBe('completed'); expect(calls).toBe(2)
+})

@@ -1,4 +1,4 @@
-/** Host snapshots, provenance and acceptance gates. A worker's ready state never proves acceptance. */
+/** Host-owned path versions, provenance and acceptance gates. Ready never proves acceptance. */
 import { createHash, randomUUID } from 'node:crypto'
 import { extname } from 'node:path'
 import type { Repositories } from '../core/ports.ts'
@@ -7,6 +7,11 @@ import { ClusterError, type TaskGroup } from './model.ts'
 import { DeliveryOutputSchema, type DeliveryArtifact, type DeliveryFile, type TaskDeliveryState } from './delivery-model.ts'
 import { localFile } from './visuals.ts'
 import type { VisualBlock } from './visual-model.ts'
+import { fileError, fileIdentity, fileRootId, fingerprint, locateFile, normalizeFilePath, workingFile, type FileState } from './file-storage.ts'
+import { projectHostPath, projectRuntimePath, projectFileScope, pathsOverlap } from './file-handoff.ts'
+import type { PlanStep } from './model.ts'
+import { stableRead } from './stable-read.ts'
+import { FileResponse, StreamFileResponse, fileHeaders } from '../app/file-response.ts'
 
 const sha = (data: Buffer) => createHash('sha256').update(data).digest('hex')
 const office: Record<string, string> = {
@@ -31,7 +36,7 @@ export class TaskDelivery {
     if (newRound) state.archived_artifact_ids = state.artifacts.map(item => item.id)
     delete state.manifest; this.save(id, state)
   }
-  /** Only latest versions are offered to the verifier; all old bytes and checks remain auditable. */
+  /** Only latest versions are offered; old metadata/checks remain, without promising historical bytes. */
   candidates(id: string): DeliveryArtifact[] {
     const latest = new Map<string, DeliveryArtifact>()
     const state = this.state(id), archived = new Set(state.archived_artifact_ids)
@@ -64,22 +69,22 @@ export class TaskDelivery {
         block.type === 'file' && !block.error && block.artifact_id ? [{ path: /^(?:artifact:|data:|https?:)/i.test(block.source) ? '' : block.source,
           name: block.name, artifact_id: block.artifact_id }] : [])
       if (files.length > 24) throw new ClusterError(400, 'delivery_limit', '单次成果最多 24 个文件。')
-      let bytes = 0
       const sources = files.length ? files : [{ path: '', name: ticket.title + '.txt' }]
       for (const source of sources) {
         // Replaying the same native result must not make new versions or replace verification evidence.
-        if (source.path && envelope.environment?.kind === 'docker') throw new ClusterError(409, 'delivery_file_unavailable', '容器成果请先通过已授权工具复制到项目目录，再登记本机文件。')
         const resource = 'artifact_id' in source && source.artifact_id ? this.repo.cluster!.deliveries.visual(source.artifact_id) : undefined
         if (resource && (resource.owner !== group.owner || resource.scope_id !== group.id)) throw new ClusterError(403, 'delivery_scope', '成果资源不属于当前任务。')
-        const file = source.path ? localFile({ id: group.id, owner: group.owner, directory: envelope.working_directory }, source.path)
+        if (resource?.file && resource.file.root_id !== fileRootId(envelope.working_directory!, 'project')) throw new ClusterError(403, 'delivery_scope', '成果资源不属于本次执行目录。')
+        const location = source.path || resource?.file ? locateFile(envelope.working_directory!, projectHostPath(envelope.working_directory!, source.path || resource!.file!.relative_path, envelope.environment)) : undefined
+        const registered = location ? fingerprint(location.path) : undefined
+        const file = location ? { data: Buffer.alloc(0), mediaType: location.media_type, name: source.name, path: location.relative_path }
           : { data: resource ? Buffer.from(resource.data, 'base64') : Buffer.from(output.summary), mediaType: resource?.media_type ?? 'text/plain', name: source.name, path: '' }
         const sourceKey = file.path.toLowerCase() || (resource ? `inline:${source.name.toLowerCase()}` : `report:${ticket.id}`)
         if (state.artifacts.some(item => item.assignment_id === assignmentId && item.source_key === sourceKey)) continue
-        bytes += file.data.length
-        if (bytes > 24 * 1024 * 1024) throw new ClusterError(400, 'delivery_limit', '单次成果合计超过 24 MiB。')
         const artifact: DeliveryArtifact = { id: randomUUID(), name: source.name, source_key: sourceKey, ...(file.path ? { path: file.path } : {}),
           revision: 1 + state.artifacts.filter(item => item.source_key === sourceKey).length,
-          sha256: sha(file.data), bytes: file.data.length, media_type: office[extname(source.path).toLowerCase()] ?? file.mediaType,
+          sha256: registered?.sha256 ?? sha(file.data), bytes: registered?.bytes ?? file.data.length, media_type: office[extname(source.path).toLowerCase()] ?? file.mediaType,
+          ...(location ? { file: { root_id: fileRootId(envelope.working_directory!, 'project'), relative_path: location.relative_path, state: 'ready' as const, observed_identity: fileIdentity(location.path) } } : {}),
           ticket_id: ticket.id, assignment_id: assignmentId, agent_id: agent.id, plan_hash: cluster.planHash, created_at: this.now() }
         this.repo.cluster!.deliveries.addFile({ ...artifact, task_group_id: group.id, owner: group.owner, data: file.data.toString('base64') })
         state.artifacts.push(artifact)
@@ -105,13 +110,151 @@ export class TaskDelivery {
   private assertUnchanged(group: TaskGroup, artifact: DeliveryArtifact): void {
     const envelope = this.repo.cluster!.envelopes.get(group.envelope_id!)!
     try {
+      if (artifact.file) {
+        const path = this.path(group, artifact), current = fingerprint(path)
+        if (current.sha256 !== artifact.sha256 || current.bytes !== artifact.bytes) {
+          this.mark(group.id, artifact.id, 'dirty', 'hash_mismatch', current.sha256)
+          throw new ClusterError(409, 'hash_mismatch', `成果“${artifact.name}”已变化，请登记新版本并重新验收。`)
+        }
+        const previous = artifact.file
+        this.mark(group.id, artifact.id, previous.invalidated_at !== undefined ? 'dirty' : previous.state === 'verified' ? 'verified' : 'ready',
+          previous.invalidated_at !== undefined ? 'verification_invalidated' : undefined, current.sha256, fileIdentity(path))
+        return
+      }
       const current = localFile({ id: group.id, owner: group.owner, directory: envelope.working_directory }, artifact.path!)
       if (sha(current.data) !== artifact.sha256) throw new Error('changed')
-    } catch { throw new ClusterError(409, 'delivery_file_changed', `成果“${artifact.name}”已变化或无法读取，请登记新版本并重新验收。`) }
+    } catch (error) {
+      const failure = fileError(error)
+      if (artifact.file && failure.code === 'not_found') this.mark(group.id, artifact.id, 'missing', 'not_found')
+      if (artifact.file) throw failure
+      throw new ClusterError(409, 'delivery_file_changed', `成果“${artifact.name}”已变化或无法读取，请登记新版本并重新验收。`)
+    }
+  }
+  private path(group: TaskGroup, artifact: DeliveryArtifact): string {
+    const envelope = this.repo.cluster!.envelopes.get(group.envelope_id!)
+    if (!envelope?.working_directory || artifact.file?.root_id !== fileRootId(envelope.working_directory, 'project'))
+      throw new ClusterError(409, 'verified_read_unavailable', '当前环境或文件根无法保证稳定读取此登记版本。')
+    return locateFile(envelope.working_directory, artifact.file.relative_path).path
+  }
+  private mark(taskId: string, id: string, status: FileState, error?: string, observed?: string, identity?: string): void {
+    const state = this.state(taskId), artifact = state.artifacts.find(file => file.id === id)
+    if (artifact?.file) {
+      artifact.file = { ...artifact.file, state: status, error_code: error,
+        ...(observed ? { observed_sha256: observed } : {}), ...(identity ? { observed_identity: identity } : {}),
+        ...(['dirty', 'missing'].includes(status) || error === 'editing' ? { invalidated_at: artifact.file.invalidated_at ?? (this.now() || new Date().toISOString()) } : {}) }
+      this.save(taskId, state)
+    }
+  }
+  /** Watchers are hints; panel refresh also checks identity and boundaries always rehash. */
+  refresh(taskId: string, changed?: string[]): void {
+    const group = this.repo.cluster!.groups.get(taskId)
+    if (!group?.envelope_id) return
+    for (const artifact of this.candidates(taskId).filter(file => file.file)) {
+      try {
+        const path = this.path(group, artifact)
+        if (changed && !changed.some(value => pathsOverlap(projectFileScope(this.repo.cluster!.envelopes.get(group.envelope_id!)!.working_directory, value), path))) continue
+        if (!changed && artifact.file!.observed_identity === fileIdentity(path) && artifact.file!.state !== 'checking') continue
+        this.assertUnchanged(group, artifact)
+      } catch (error) {
+        const failure = fileError(error)
+        this.mark(taskId, artifact.id, failure.code === 'not_found' ? 'missing' : failure.code === 'hash_mismatch' ? 'dirty' : 'checking', failure.code)
+      }
+    }
+  }
+  checking(taskId: string, changed: string[]): boolean {
+    const group = this.repo.cluster!.groups.get(taskId), envelope = group?.envelope_id && this.repo.cluster!.envelopes.get(group.envelope_id)
+    if (!envelope) return false
+    let matched = false
+    for (const artifact of this.candidates(taskId)) if (artifact.file && changed.some(path => pathsOverlap(projectFileScope(envelope.working_directory, path), projectFileScope(envelope.working_directory, artifact.file!.relative_path)))) {
+      this.mark(taskId, artifact.id, 'checking')
+      matched = true
+    }
+    return matched
+  }
+  /** Editing revokes acceptance before the native process obtains write responsibility. */
+  beginWrite(taskId: string, paths: string[]): void {
+    const group = this.repo.cluster!.groups.get(taskId)!, envelope = this.repo.cluster!.envelopes.get(group.envelope_id!)!
+    for (const artifact of this.candidates(taskId)) if (artifact.file && paths.some(path => pathsOverlap(projectFileScope(envelope.working_directory, path), projectFileScope(envelope.working_directory, artifact.file!.relative_path))))
+      this.mark(taskId, artifact.id, 'checking', 'editing')
+  }
+  inputs(taskId: string, step: PlanStep): DeliveryArtifact[] {
+    const group = this.repo.cluster!.groups.get(taskId)!, plan = this.repo.cluster!.plans.get(group.plan_id!)!, state = this.state(taskId)
+    const sourceStep = (file: DeliveryArtifact) => this.repo.tickets.get(file.ticket_id)?.cluster?.stepId
+    const upstream = new Set<string>()
+    const visit = (id: string) => { for (const dependency of plan.steps.find(item => item.id === id)?.depends_on ?? []) if (!upstream.has(dependency)) { upstream.add(dependency); visit(dependency) } }
+    visit(step.id)
+    const requested = step.input_files
+    const files = requested ? requested.map(input => {
+      const expected = normalizeFilePath(input.path).toLowerCase()
+      const file = state.artifacts.findLast(file => sourceStep(file) === input.from_step && file.path?.toLowerCase() === expected)
+      if (!file) throw new ClusterError(409, 'handoff_not_ready', `上游尚未登记输入文件“${input.path}”。`)
+      return file
+    }) : this.candidates(taskId).filter(file => step.role === 'verifier' || upstream.has(sourceStep(file) ?? ''))
+    if (files.length > 100) throw new ClusterError(409, 'budget_exhausted', '交接文件过多，请在计划中明确本步骤需要的输入文件。')
+    return files
+  }
+  async handoff(taskId: string, step: PlanStep, signal?: AbortSignal) {
+    const group = this.repo.cluster!.groups.get(taskId)!, envelope = this.repo.cluster!.envelopes.get(group.envelope_id!)!
+    const receipts = []
+    for (const file of this.inputs(taskId, step)) {
+      const source = this.repo.tickets.get(file.ticket_id)
+      if (source?.ended?.outcome !== 'completed' || source.assignments.at(-1)?.id !== file.assignment_id || file.plan_hash !== source.cluster?.planHash)
+        throw new ClusterError(409, 'handoff_not_ready', '来源工作项未正常结束，残留文件不能作为交接输入。')
+      if (file.file) {
+        try {
+          const read = await stableRead(this.path(group, file), file, signal); await read.close()
+          this.mark(taskId, file.id, file.file.invalidated_at !== undefined ? 'dirty' : 'ready')
+        }
+        catch (error) {
+          const failure = fileError(error)
+          this.mark(taskId, file.id, failure.code === 'not_found' ? 'missing' : failure.code === 'hash_mismatch' ? 'dirty' : 'checking', failure.code)
+          throw failure
+        }
+      } else if (file.path) this.assertUnchanged(group, file)
+      receipts.push({ artifact_id: file.id, revision: file.revision, sha256: file.sha256, bytes: file.bytes, name: file.name,
+        source_step: source!.cluster!.stepId, source_ticket_id: file.ticket_id, state: 'ready',
+        ...(file.file ? { root_id: file.file.root_id, relative_path: file.file.relative_path, path: projectRuntimePath(envelope.working_directory, file.file.relative_path, envelope.environment),
+          host_path: projectRuntimePath(envelope.working_directory, file.file.relative_path), command_path: projectRuntimePath(envelope.working_directory, file.file.relative_path, envelope.environment) } : {}) })
+    }
+    return receipts
+  }
+  /** Version download never falls back to current work bytes, including for previews. */
+  async content(taskId: string, id: string, actor: string, preview = false, working = false, revision?: number, signal?: AbortSignal, requireAccepted = false): Promise<FileResponse | StreamFileResponse> {
+    const file = this.file(taskId, id, actor), group = this.repo.cluster!.groups.get(taskId)!
+    if (revision !== undefined && revision !== file.revision) throw new ClusterError(409, 'revision_conflict', '请求的文件版本与登记版本不一致。')
+    const headers = fileHeaders(file.name, file.media_type, file.bytes, preview)
+    if (working && requireAccepted) throw new ClusterError(400, 'file_mode_conflict', '当前工作版不能同时作为已验收版本请求。')
+    const state = this.state(taskId), manifest = state.manifest, checks = this.validChecks(group)
+    if (requireAccepted && file.file?.state === 'missing') throw new ClusterError(404, 'not_found', '原路径文件已移除。')
+    if (requireAccepted && file.file?.state === 'dirty' && file.file.error_code === 'hash_mismatch') throw new ClusterError(409, 'hash_mismatch', '磁盘文件已变更，当前内容未沿用旧验收。')
+    const accepted = file.file?.invalidated_at === undefined && !['dirty', 'missing'].includes(file.file?.state ?? '') && manifest?.verification !== 'not_requested' && manifest?.artifact_ids.includes(id)
+      && manifest.plan_hash === this.repo.cluster!.plans.get(group.plan_id!)?.hash
+      && manifest.check_ids.some(checkId => checks.some(check => check.id === checkId && check.artifact_id === id && check.sha256 === file.sha256 && check.status === 'passed'))
+      && manifest.check_ids.every(checkId => checks.some(check => check.id === checkId && check.status === 'passed'))
+    if (requireAccepted && !accepted) throw new ClusterError(409, 'verification_required', '此版本没有当前有效的验收清单，不能作为已验收版本下载。')
+    if (!file.file) return new FileResponse(Buffer.from(file.data, 'base64'), headers)
+    try {
+      const path = this.path(group, file)
+      if (working) {
+        const envelope = this.repo.cluster!.envelopes.get(group.envelope_id!)!, stream = workingFile(envelope.working_directory!, file.file.relative_path).stream
+        delete headers['content-length']; headers['x-agents-file-version'] = 'working-unverified'
+        return new StreamFileResponse(stream, headers, () => { stream.destroy() })
+      }
+      // Registered but unaccepted versions may be downloaded under an explicit registered/unverified label.
+      const source = await stableRead(path, file, signal)
+      try { this.mark(taskId, id, file.file.invalidated_at !== undefined ? 'dirty' : accepted ? 'verified' : 'ready') } catch (error) { await source.close(); throw error }
+      headers['x-agents-file-version'] = accepted ? 'verified' : 'registered-unverified'
+      return new StreamFileResponse(source.stream, headers, source.close)
+    } catch (error) {
+      const failure = fileError(error)
+      this.mark(taskId, id, failure.code === 'hash_mismatch' ? 'dirty' : failure.code === 'not_found' ? 'missing' : file.file.state, failure.code)
+      throw failure
+    }
   }
   private validChecks(group: TaskGroup) {
     const plan = this.repo.cluster!.plans.get(group.plan_id!)!
-    return this.state(group.id).checks.filter(check => check.plan_hash === plan.hash && group.ticket_ids.includes(check.ticket_id)
+    const state = this.state(group.id)
+    return state.checks.filter(check => state.artifacts.find(file => file.id === check.artifact_id)?.file?.invalidated_at === undefined && check.plan_hash === plan.hash && group.ticket_ids.includes(check.ticket_id)
       && this.repo.tickets.get(check.ticket_id)?.ended?.outcome === 'completed'
       && this.repo.tickets.get(check.ticket_id)?.assignments.at(-1)?.id === check.assignment_id)
   }
@@ -162,6 +305,6 @@ export class TaskDelivery {
     const group = this.repo.cluster!.groups.get(taskId), file = this.repo.cluster!.deliveries.file(id)
     if (!group || group.owner !== actor || !file || file.owner !== actor || file.task_group_id !== taskId)
       throw new ClusterError(404, 'delivery_file_missing', '成果不存在或不属于当前任务。')
-    return file
+    return { ...file, ...(file.file ? { file: this.state(taskId).artifacts.find(artifact => artifact.id === id)?.file ?? file.file } : {}) }
   }
 }

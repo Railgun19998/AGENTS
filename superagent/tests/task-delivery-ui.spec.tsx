@@ -59,6 +59,18 @@ it('shows completed files and evidence without a delivery confirmation action', 
   expect(container.textContent).not.toContain('确认交付'); expect(document.querySelector('[role="dialog"]')).toBeNull()
   expect(posts).toEqual([])
 })
+it.each(['checking', 'dirty', 'missing'] as const)('shows %s without an accepted download or silently selecting the working copy', async state => {
+  detail.task.stage = 'completed'; detail.delivery!.manifest!.completed_at = new Date().toISOString()
+  detail.delivery!.artifacts[0]!.file = { root_id: 'project:test', relative_path: 'result.txt', state,
+    ...(state === 'checking' ? { error_code: 'file_locked' } : { invalidated_at: new Date().toISOString() }) }
+  await act(async () => root.render(<View />))
+  expect(container.textContent).toContain('登记版本暂不可用')
+  expect(container.textContent).toContain('历史记录，当前文件未沿用')
+  expect([...container.querySelectorAll('a')].some(a => a.textContent === '下载验收版本')).toBe(false)
+  expect([...container.querySelectorAll('a')].find(a => a.textContent === '下载当前工作版（未验收）')?.href).toContain('/working')
+  if (state === 'checking') expect(container.textContent).toContain('文件被其他程序占用')
+  expect(posts).toEqual([])
+})
 it('shows completed results without independent acceptance and never invents a self-check', async () => {
   detail.task.stage = 'completed'
   detail.delivery!.manifest = { ...detail.delivery!.manifest!, verification: 'not_requested', check_ids: [], completed_at: new Date().toISOString() }

@@ -38,6 +38,7 @@ import { planningError, type PlanningDiagnostic } from './planning-error.ts'
 import { bindFileChanges } from './file-changes.ts'
 import { PlanningProbe, PlanningProbeActionSchema, PLANNING_PROBE_PROTOCOL } from './planning-probe.ts'
 import { PlanningWeb, PlanningWebActionSchema, PLANNING_WEB_PROTOCOL } from './planning-web.ts'
+import { masterReadonly, inspectionReasoner, MASTER_READONLY_INSTRUCTIONS } from './master-readonly.ts'
 
 const PLAN_OUTPUT = z.toJSONSchema(PlanningOutputSchema)
 const CHAT_OUTPUT = z.toJSONSchema(ChatOutputSchema)
@@ -440,10 +441,27 @@ export class Orchestrator {
       // QQ approvals require a current explicit action token; conversational agreement cannot authorize them.
       if (message.qq) for (let i = controls.length - 1; i >= 0; i--) if (/^(approve|reject)_/.test(controls[i]!)) controls.splice(i, 1)
       const messageOutput = MESSAGE_OUTPUT.extend({ control: controls.length ? z.enum(controls).nullable().optional() : z.null().optional() })
+      const project = task.project_id ? this.store.cluster.projects.get(task.project_id) : undefined
+      const inspectLive = () => {
+        const fresh = this.store.cluster.groups.get(taskId), bound = task.project_id ? this.store.cluster.projects.get(task.project_id) : undefined
+        if (this.closed || signal.aborted || ended(fresh) || fresh?.project_id !== task.project_id
+          || task.project_id && (!bound || bound.deleted_at || bound.owner !== task.owner || bound.working_directory !== project?.working_directory))
+          throw new Error('任务讨论查看的项目或消息已失效。')
+      }
+      const native = await masterReadonly(this.store, task, signal, inspectLive, (type, data) => {
+        if (['native.tool', 'session.permissions', 'session.tool_policy'].includes(type)) this.memory.record(taskId, {
+          scope: MASTER_MEMORY_SCOPE, key: 'discussion-native:' + message.id + ':' + randomUUID(), kind: 'discussion.native_tool', actor: 'host', role: 'orchestrator', trust: 'context',
+          content: JSON.stringify({ type, data }).slice(0, 16000) })
+      })
+      let probe: PlanningProbe | undefined
+      if (project?.working_directory) try { probe = new PlanningProbe(project.working_directory, inspectLive, signal, settings.providerSecrets(),
+        file => { inspectLive(); return this.store.cluster.attachments.importProject(file, taskId, task.owner) }) } catch { inspectLive() }
+      const inspection = inspectionReasoner(this.taskReasoner(taskId, master.runtime, false, message.id), probe,
+        new PlanningWeb(inspectLive, signal, settings.providerSecrets()))
       const result = await taskSteering(this.store).run(taskId, { agent_id: master.id, label: `${master.name} · 回复`, runtime: master.runtime }, () => {
         const fresh = this.store.cluster.groups.get(taskId)
         if (this.closed || signal.aborted || ended(fresh)) throw new Error('总控回复轮次已结束。')
-      }, this.taskReasoner(taskId, master.runtime, false, message.id), ['orchestrator', JSON.stringify({ purpose: 'task_message',
+      }, inspection, ['orchestrator', JSON.stringify({ purpose: 'task_message',
         goal: task.goal, message: message.text, mode, stage: detail.task.stage, work_items: detail.work_items, memory_context: memory,
         planning_failure: detail.task.planning?.error, planning_diagnostic: detail.task.planning?.diagnostic, delivery: detail.delivery,
         ...(['verifying', 'awaiting_delivery_approval', 'completed'].includes(stage) ? { delivery_instruction: MASTER_DELIVERY_STATUS_INSTRUCTIONS } : {}),
@@ -458,7 +476,7 @@ export class Orchestrator {
         instruction: MASTER_TASK_MESSAGE_INSTRUCTIONS,
       }), z.toJSONSchema(messageOutput), signal, { ...settings.reasoning(master), input_id: message.id, output_finalized_by_host: true, mode, prompt_purpose: 'task_message',
         context_protocol: VISUAL_PROTOCOL,
-        attachments: this.store.cluster.attachments.selected([...new Set([...(message.reference_attachment_ids ?? []), ...(message.attachment_ids ?? [])])], taskId, message.actor) }])
+        attachments: this.store.cluster.attachments.selected([...new Set([...(message.reference_attachment_ids ?? []), ...(message.attachment_ids ?? [])])], taskId, message.actor) }, native])
       const output = MESSAGE_OUTPUT.parse(result.output)
       const fresh = this.store.cluster.groups.get(taskId)
       if (!fresh) return
@@ -779,8 +797,13 @@ export class Orchestrator {
         const bound = group.project_id ? this.store.cluster.projects.get(group.project_id) : undefined
         if (this.closed || signal.aborted || !current || current.deleted_at || current.owner !== group.owner
           || current.project_id !== group.project_id || current.stage !== 'planning' || current.planning?.id !== job.id
-          || current.planning.state !== 'running' || current.planning.kind !== 'plan' || !bound || bound.deleted_at || bound.owner !== group.owner
-          || bound.working_directory !== directory) throw new Error('规划探查的项目绑定或当前轮次已失效。')
+          || current.planning.state !== 'running' || current.planning.kind !== 'plan' || group.project_id && (!bound || bound.deleted_at || bound.owner !== group.owner
+          || bound.working_directory !== directory)) throw new Error('规划探查的项目绑定或当前轮次已失效。')
+      }
+      const nativeAudit: NativeSession['event'] = (type, data) => {
+        if (['native.tool', 'session.permissions', 'session.tool_policy'].includes(type)) this.memory.record(group.id, {
+          scope: MASTER_MEMORY_SCOPE, key: 'planning-native:' + job.id + ':' + randomUUID(), kind: 'planning.native_tool', actor: 'host', role: 'orchestrator', trust: 'context',
+          content: JSON.stringify({ type, data }).slice(0, 16000) })
       }
       let probe: PlanningProbe | undefined, probeUnavailable = false
       if (formal && directory) try { probe = new PlanningProbe(directory, planningLive, signal, secrets, file => this.store.atomic(() => {
@@ -788,7 +811,8 @@ export class Orchestrator {
         return this.store.cluster.attachments.importProject(file, group.id, group.owner)
       })) }
       catch { planningLive(); probeUnavailable = true }
-      const web = formal && project ? new PlanningWeb(planningLive, signal, secrets) : undefined
+      if (formal && !probeUnavailable) native = await masterReadonly(this.store, group, signal, planningLive, nativeAudit)
+      const web = formal ? new PlanningWeb(planningLive, signal, secrets) : undefined
       const planOutput = formal && directory ? z.toJSONSchema(PlanningOutputSchema.safeExtend({ execution: ExecutionProposalSchema })) : PLAN_OUTPUT
       const input = { goal: group.goal, feedback: job.feedback, mode: job.kind, delivery: this.engine.taskGroup(group.id, group.owner).delivery,
         ...(formal ? { delivery_instruction: MASTER_PLAN_DELIVERY_INSTRUCTIONS, history_reference_instruction: PLAN_HISTORY_INSTRUCTIONS } : {}),
@@ -840,7 +864,7 @@ export class Orchestrator {
             ...(skill_results.length ? { skill_results } : {}) } : {}),
           ...(enabled ? { history_capability: { project_id: group.project_id, max_queries: 8 },
             ...(history_results.length ? { history_results } : {}) } : {}) }), schema, signal, { ...settings.reasoning(master), input_id: job.id, mode: formal ? 'plan' : 'agent', prompt_purpose: job.kind,
-              context_protocol: [enabled ? HISTORY_PROTOCOL : '', manageSkills ? SKILL_PROTOCOL : '', probe ? PLANNING_PROBE_PROTOCOL : '', web ? PLANNING_WEB_PROTOCOL : '', VISUAL_PROTOCOL].filter(Boolean).join('\n'),
+              context_protocol: [formal ? MASTER_READONLY_INSTRUCTIONS : '', enabled ? HISTORY_PROTOCOL : '', manageSkills ? SKILL_PROTOCOL : '', probe ? PLANNING_PROBE_PROTOCOL : '', web ? PLANNING_WEB_PROTOCOL : '', VISUAL_PROTOCOL].filter(Boolean).join('\n'),
               attachments: job.kind === 'self_check' ? [] : this.store.cluster.attachments.selected(job.attachment_ids ?? [], group.id, group.owner) }, native])
         phase = 'output'
         if (signal.aborted || this.closed || this.store.cluster.groups.get(group.id)?.planning?.state !== 'running') return

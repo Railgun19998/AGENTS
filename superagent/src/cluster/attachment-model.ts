@@ -10,6 +10,9 @@ export interface AttachmentRef {
   id: string; name: string; media_type: string; bytes: number; sha256: string; kind: 'image' | 'text' | 'pdf'; created_at: string; page_count?: number
   /** Derived during an ordinary model response; never replaces the immutable source. */
   observation?: { summary: string; turn_id: string; coverage?: AttachmentSelection[] }
+  /** Path-backed originals have no SQLite BLOB or eager extraction. */
+  file?: import('./file-storage.ts').FileMetadata
+  revision?: number
 }
 export interface AttachmentUpload { name: string; data: string }
 export interface ModelAttachment extends AttachmentRef { data: string; text?: string; pages?: PdfPage[]; selection?: AttachmentSelection }

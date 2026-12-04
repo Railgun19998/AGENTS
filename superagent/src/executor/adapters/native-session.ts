@@ -4,6 +4,10 @@ import type { ProjectEnvironment } from '../../cluster/model.ts'
 import { cleanupEnvironmentProcess } from './environment-process.ts'
 
 export interface NativeSession {
+  /** Exact immutable input files; never the host database or the entire input root. */
+  read_paths?: string[]
+  /** Planning/discussion cannot escalate to writes or business execution. */
+  purpose?: 'master_readonly'
   /** Host-owned file observation is finalized even when the native call fails. */
   finish_files?: () => import('../../cluster/file-changes.ts').FileChangeSummary | undefined
   /** Chat-only restriction; formal work retains its existing runtime policy. */

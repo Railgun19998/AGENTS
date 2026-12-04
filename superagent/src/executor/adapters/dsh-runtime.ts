@@ -13,7 +13,7 @@ import { registerLocalTools } from './local-tools.ts'
 
 const cli = createRequire(import.meta.resolve('@deepseek-ai/dsh/package.json'))
 const base = createRequire(cli.resolve('@deepseek-ai/dsh-base/package.json'))
-const FILE_TOOLS = ['read', 'write', 'edit', 'list_directory', 'glob', 'grep']
+const FILE_TOOLS = ['read', 'write', 'edit', 'list_directory', 'glob', 'grep', 'read_bytes', 'search_file', 'file_inspect', 'document_read']
 const COMMAND_TOOLS = ['pwsh', 'bash', 'run_command']
 const BASIC_TOOLS = [...FILE_TOOLS, ...COMMAND_TOOLS, 'web_fetch', 'request_user_input', 'ask_user_question']
 export const dshPackagePath = cli.resolve('@deepseek-ai/dsh/package.json')
@@ -39,6 +39,15 @@ export function scopedPath(root: string, input: string, full = false): string {
   if (delta.split(/[\\/]/).some(part => /^(?:\.git|\.aws|\.codex|\.agents|\.env(?:\..*)?)$/i.test(part))) throw new Error('工具不允许读取或修改密钥和宿主配置目录')
   return canonical
 }
+/** Extra inputs authorize one canonical file for reads, never its siblings or parent. */
+export function sessionReadPath(session: NativeSession, input: string): string {
+  try { return scopedPath(session.directory, input, session.permission_mode === 'full' && session.purpose !== 'master_readonly') }
+  catch (error) {
+    const target = resolve(session.directory, input), real = existsSync(target) ? realpathSync(target) : target
+    if ((session.read_paths ?? []).some(path => resolve(path) === resolve(real) && resolve(path) === target)) return real
+    throw error
+  }
+}
 
 /** Owns session policy and sandbox services; native DSH and AGENTS API definitions are mounted separately. */
 export class HarnessTools {
@@ -48,7 +57,7 @@ export class HarnessTools {
   static async create(session: NativeSession, signal: AbortSignal, redact: (value: any) => any = value => value, surface: 'dsh' | 'agents' = 'dsh'): Promise<HarnessTools> {
     const ctx = new Context(), tools = new HarnessTools(ctx, session, signal)
     const environmentCalls = new Set<string>()
-    const escalations = new Set<string>(), full = session.permission_mode === 'full'
+    const escalations = new Set<string>(), full = session.permission_mode === 'full' && session.purpose !== 'master_readonly'
     try {
       const LocalSubprocess = await dshPlugin('dsh-subprocess-local')
       /** Adds project boundaries to the official search process without changing native search tools. */
@@ -92,7 +101,7 @@ export class HarnessTools {
           return readdirSync(directory).filter(name => { try { scopedPath(session.directory, resolve(directory, name), full); return true } catch { return false } }).slice(0, 500)
         } })
       if (surface === 'agents') registerLocalTools(ctx, session, input => scopedPath(session.directory, input, full),
-        () => createRequire(base.resolve('@deepseek-ai/dsh-tool-fs-search/package.json'))('@vscode/ripgrep').rgPath)
+        () => createRequire(base.resolve('@deepseek-ai/dsh-tool-fs-search/package.json'))('@vscode/ripgrep').rgPath, input => sessionReadPath(session, input))
       else (ctx as any).on('user-questions/request', async (request: any) => {
         const questions = request.questions.map((question: any) => ({ ...question, multi_select: question.multiSelect }))
         if (questions.length > 32 || new Set(questions.map((question: any) => question.id)).size !== questions.length) throw new Error('问题数量或编号无效')
@@ -125,6 +134,7 @@ export class HarnessTools {
           return result },
       })
       ctx.on('tools/pre-execute', async (exec, next) => {
+        if (session.purpose === 'master_readonly' && ['write', 'edit', ...COMMAND_TOOLS].includes(exec.name)) return { kind: 'deny', reason: '规划与讨论仅允许读取和公开检索；修改/执行须走原任务授权。' }
         if (session.no_subagents && delegationTool(exec.name)) return { kind: 'deny', reason: '普通对话禁止子 Agent，未执行委派。' }
         if (!session.permission_mode || full || environmentCalls.has(exec.callId) || !BASIC_TOOLS.includes(exec.name)) return next()
         const args = exec.arguments as Record<string, unknown>
@@ -132,7 +142,7 @@ export class HarnessTools {
         const command = COMMAND_TOOLS.includes(exec.name)
         let escalation = !!args.sandbox_permissions || session.read_only && ['write', 'edit'].includes(exec.name) || (command || exec.name === 'web_fetch') && !session.network_access
         for (const key of ['file_path', 'path', 'workdir']) if (typeof args[key] === 'string') {
-          try { scopedPath(session.directory, args[key] as string) } catch { escalation = true }
+          try { if (['read', 'read_bytes', 'search_file', 'file_inspect', 'document_read'].includes(exec.name)) sessionReadPath(session, args[key] as string); else scopedPath(session.directory, args[key] as string) } catch { escalation = true }
         }
         if (!escalation && !(session.permission_mode === 'auto' && command)) return next()
         const answer = await session.request(exec.name === 'write' || exec.name === 'edit' ? 'item/fileChange/requestApproval' : 'item/commandExecution/requestApproval',
@@ -147,6 +157,7 @@ export class HarnessTools {
           signal.throwIfAborted()
           if (tools.closed || ++tools.calls > 128) return '工具调用已结束或超过 128 次限制'
           if (!BASIC_TOOLS.includes(exec.name)) return '工具未获授权'
+          if (session.purpose === 'master_readonly' && ['write', 'edit', ...COMMAND_TOOLS].includes(exec.name)) return '规划与讨论禁止业务执行或写入'
           if (session.environment && session.environment.kind !== 'local' && ['pwsh', 'bash'].includes(exec.name) && !environmentCalls.has(exec.callId)) return '项目已选择执行环境，请使用 run_command；禁止直接在宿主执行命令'
           if (exec.name === 'run_command' && (!session.environment || session.environment.kind === 'local')) return '没有选择项目执行环境'
           const args = exec.arguments as Record<string, unknown>
@@ -157,7 +168,8 @@ export class HarnessTools {
           if (!expanded && session.read_only && ['write', 'edit'].includes(exec.name)) return '已批准范围为只读，禁止修改文件'
           for (const key of ['file_path', 'path', 'workdir']) if (args[key] !== undefined) {
             if (typeof args[key] !== 'string') return '路径参数必须是字符串'
-            scopedPath(session.directory, args[key] as string, expanded)
+            if (!expanded && ['read', 'read_bytes', 'search_file', 'file_inspect', 'document_read'].includes(exec.name)) sessionReadPath(session, args[key] as string)
+            else scopedPath(session.directory, args[key] as string, expanded)
           }
           // The shipped Windows runner confines writes, not networking. Never claim an offline command sandbox.
           if (!expanded && ['pwsh', 'bash'].includes(exec.name) && !session.network_access) return '当前命令沙箱未证明网络隔离；此范围未允许网络，命令未执行'
@@ -179,6 +191,7 @@ export class HarnessTools {
     } catch (error) { await ctx.fiber.dispose(); throw error }
   }
   schemas() { return this.ctx.tools.schemas().filter(tool => BASIC_TOOLS.includes(tool.name) && !(this.session.no_subagents && delegationTool(tool.name))
+    && !(this.session.purpose === 'master_readonly' && ['write', 'edit', ...COMMAND_TOOLS].includes(tool.name))
     && (!this.session.environment || this.session.environment.kind === 'local' || !['pwsh', 'bash'].includes(tool.name))) }
   async execute(callId: string, name: string, args: unknown) {
     return this.ctx.tools.execute({ callId: callId as never, name, arguments: args, signal: this.signal })

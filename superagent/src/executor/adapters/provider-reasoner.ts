@@ -150,16 +150,30 @@ export class ProviderReasoner implements Reasoner {
             return { id: call.id, name: definition.name, args }
           })
           messages.push(message)
+          const pageImages: { page: number; image: { media_type: string; data: string } }[] = []
           for (const call of calls) {
             combined.throwIfAborted()
             session!.event('native.tool', safe({ call_id: call.id, name: call.name, status: 'started', arguments: call.args }))
             const result = await tools.execute(call.id, call.name, call.args)
             const value = result as any
             if (!result.isError && !value.value?.timedOut && !value.value?.aborted && (!('exitCode' in (value.value ?? {})) || value.value.exitCode === 0)) successfulTools++
-            const content = JSON.stringify(safe(result)).slice(0, 48000)
+            let documentValue = value.value
+            if (call.name === 'document_read' && Array.isArray(value.value?.pages)) documentValue = { ...value.value, pages: value.value.pages.map((page: any) => {
+              const { image, ...text } = page
+              if (image) pageImages.push({ page: page.page, image })
+              return { ...text, ...image ? { visual: 'selected_page_image_follows' } : {} }
+            }) }
+            const content = JSON.stringify(safe(call.name === 'document_read' && !result.isError ? { isError: false, value: documentValue } : result)).slice(0, 48000)
             session!.event('native.tool', safe({ call_id: call.id, name: call.name, status: combined.aborted ? 'cancelled' : result.isError || value.value?.timedOut || value.value?.aborted || value.value?.exitCode ? 'failed' : 'completed', result: content }))
             combined.throwIfAborted()
             messages.push({ role: 'tool', tool_call_id: call.id, content })
+          }
+          if (pageImages.length) {
+            const blocks = pageImages.flatMap(({ page, image }) => [{ type: 'text', text: `document_read 选定PDF第${page}页，原始页码；仅本次范围。` },
+              { type: 'image_url', image_url: { url: `data:${image.media_type};base64,${image.data}` } }])
+            imageChars += JSON.stringify(blocks).length
+            if (imageChars > 24 * 1024 * 1024 * 0.95) throw new ProviderError('budget_exhausted: 当前API视觉上下文超过载荷预算，请缩小选定范围。')
+            messages.push({ role: 'user', content: blocks })
           }
           continue
         }

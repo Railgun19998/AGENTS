@@ -9,12 +9,12 @@ import type { EngineForCluster } from '../core/engine.ts'
 import { type ApproveStage, type SubmitGoal, type RequestPlan, type SaveEnvelope, type TaskGroup,
   type TaskGroupDetail, type Versioned, type ClusterEvent, type RuntimeProfile, type TaskMessage, type TaskMessageInput } from '../cluster/model.ts'
 import { ClusterError } from '../cluster/model.ts'
-import { artifactFile, readArtifact, listArtifacts } from '../cluster/visuals.ts'
+import { artifactContent, readArtifact, listArtifacts } from '../cluster/visuals.ts'
 import { linkedFile } from '../cluster/file-links.ts'
 import { fileChanges, type FileChangeSummary } from '../cluster/file-changes.ts'
 import { TaskDelivery } from '../cluster/delivery.ts'
 import type { VisualArtifact } from '../cluster/visual-model.ts'
-import type { FileResponse } from './file-response.ts'
+import type { FileResponse, StreamFileResponse } from './file-response.ts'
 import type { Store } from './store.ts'
 import { Orchestrator } from '../cluster/orchestrator.ts'
 import type { ProjectMemoryView } from '../cluster/project-memory.ts'
@@ -47,13 +47,14 @@ export interface ClusterApi {
   'DELETE qq-bot/binding': Mutation & { body: Record<string, never>; response: { unbound: boolean } }
   'POST qq-bot/deliveries/:id/resend': Mutation & { body: { confirm_unknown?: boolean }; response: QQDelivery }
   'GET file-changes': { query: { scope_id: string; details?: '1'; reply_id?: string }; response: FileChangeSummary }
-  'GET file-links/preview': { query: { scope_id: string; path: string; reply_id?: string }; response: FileResponse }
+  'GET file-links/preview': { query: { scope_id: string; path: string; reply_id?: string }; response: FileResponse | StreamFileResponse }
   'GET artifacts': { query: { scope_id: string }; response: Omit<VisualArtifact, 'data' | 'owner'>[] }
-  'GET task-groups/:id/results/:artifact/preview': { response: FileResponse }
-  'GET task-groups/:id/results/:artifact/download': { response: FileResponse }
+  'GET task-groups/:id/results/:artifact/preview': { query?: { revision?: number; accepted?: '1' }; response: FileResponse | StreamFileResponse }
+  'GET task-groups/:id/results/:artifact/download': { query?: { revision?: number; accepted?: '1' }; response: FileResponse | StreamFileResponse }
+  'GET task-groups/:id/results/:artifact/working': { response: FileResponse | StreamFileResponse }
   'GET artifacts/:id': { query: { scope_id: string }; response: VisualArtifact }
-  'GET artifacts/:id/preview': { query: { scope_id: string }; response: FileResponse }
-  'GET artifacts/:id/download': { query: { scope_id: string }; response: FileResponse }
+  'GET artifacts/:id/preview': { query: { scope_id: string }; response: FileResponse | StreamFileResponse }
+  'GET artifacts/:id/download': { query: { scope_id: string }; response: FileResponse | StreamFileResponse }
   'GET conversations': { response: { items: Conversation[] } }
   'POST conversations': Mutation & { body: StartConversation; response: ConversationPage }
   'GET conversations/:id': { query?: { before_seq?: number; after_revision?: number; after_tool?: number }; response: ConversationPage }
@@ -68,6 +69,10 @@ export interface ClusterApi {
   'GET projects/:id/memory': { response: ProjectMemoryView }
   'GET projects/:id/memory/file': { query: { path: string }; response: { content: string } }
   'POST attachments': Mutation & { body: AttachmentUpload; response: AttachmentRef }
+  'GET attachments': { query: { scope_id: string; offset?: number; limit?: number }; response: { items: AttachmentRef[]; total: number; next_offset: number | null } }
+  'POST attachments/content': Mutation & { query: { name: string }; body: Blob; signal?: AbortSignal; response: AttachmentRef }
+  'GET attachments/:id/content': { response: FileResponse | StreamFileResponse }
+  'GET attachments/:id/preview': { response: FileResponse | StreamFileResponse }
   'GET attachments/:id': { response: ModelAttachment }
   'DELETE attachments/:id': Mutation & { response: { deleted: string } }
   'GET task-groups/:id/attachments': { response: AttachmentRef[] }
@@ -136,6 +141,7 @@ export interface ClusterApi {
 }
 export interface ManagementInput {
   params: Record<string, string>; query: Record<string, string>; body: (maxBytes?: number) => Promise<unknown>; headers: IncomingHttpHeaders
+  stream?: AsyncIterable<Buffer>; signal?: AbortSignal
 }
 export type ManagementRoutes = Record<string, (input: ManagementInput) => unknown>
 export const LOCAL_OWNER = 'local-owner'
@@ -162,18 +168,14 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
       return qqService().delivery.resend(params.id!, input.confirm_unknown === true)
     },
     'GET file-changes': ({ query }) => fileChanges(store, query.scope_id ?? '', LOCAL_OWNER, query.details === '1', query.reply_id),
-    'GET file-links/preview': ({ query }) => linkedFile(store, query.scope_id ?? '', LOCAL_OWNER, query.path ?? '', query.reply_id),
-    ...Object.fromEntries((['preview', 'download'] as const).map(action => [`GET task-groups/:id/results/:artifact/${action}`, ({ params }: ManagementInput) => {
-      const file = new TaskDelivery(store, () => new Date().toISOString()).file(params.id!, params.artifact!, LOCAL_OWNER)
-      const response = artifactFile({ ...file, scope_id: file.task_group_id }, action === 'preview')
-      if (action === 'preview' && /^(?:text\/|application\/(?:pdf|json)$)/.test(file.media_type))
-        response.headers['content-disposition'] = `inline; filename*=UTF-8''${encodeURIComponent(file.name)}`
-      return response
-    }])),
+    'GET file-links/preview': ({ query }) => linkedFile(store, query.scope_id ?? '', LOCAL_OWNER, query.path ?? '', query.reply_id, true),
+    ...Object.fromEntries((['preview', 'download', 'working'] as const).map(action => [`GET task-groups/:id/results/:artifact/${action}`, ({ params, query, signal }: ManagementInput) =>
+      new TaskDelivery(store, () => new Date().toISOString()).content(params.id!, params.artifact!, LOCAL_OWNER, action === 'preview', action === 'working',
+        query.revision === undefined ? undefined : z.coerce.number().int().positive().parse(query.revision), signal, query.accepted === undefined ? false : z.literal('1').parse(query.accepted) === '1')])),
     'GET artifacts': ({ query }) => listArtifacts(store, query.scope_id ?? '', LOCAL_OWNER),
     'GET artifacts/:id': ({ params, query }) => readArtifact(store, params.id!, query.scope_id ?? '', LOCAL_OWNER),
-    'GET artifacts/:id/preview': ({ params, query }) => artifactFile(readArtifact(store, params.id!, query.scope_id ?? '', LOCAL_OWNER), true),
-    'GET artifacts/:id/download': ({ params, query }) => artifactFile(readArtifact(store, params.id!, query.scope_id ?? '', LOCAL_OWNER), false),
+    'GET artifacts/:id/preview': ({ params, query, signal }) => artifactContent(store, params.id!, query.scope_id ?? '', LOCAL_OWNER, true, signal),
+    'GET artifacts/:id/download': ({ params, query, signal }) => artifactContent(store, params.id!, query.scope_id ?? '', LOCAL_OWNER, false, signal),
     'GET conversations': () => ({ items: orchestrator.conversations.list(LOCAL_OWNER) }),
     'POST conversations': async ({ body, headers }) => {
       const result = orchestrator.conversations.start(await body() as StartConversation, identity(headers)); orchestrator.wake(); return result
@@ -198,6 +200,19 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
       return store.cluster.attachments.list(chat.task_id ?? chat.id, LOCAL_OWNER)
     },
     'POST attachments': async ({ body, headers }) => { const { idempotency_key } = identity(headers); const input = await body(Math.ceil(MAX_ATTACHMENT_BYTES / 3) * 4 + 4096); return store.cluster.attachments.save(input, LOCAL_OWNER, idempotency_key) },
+    'GET attachments': ({ query }) => {
+      const id = query.scope_id ?? ''
+      if (store.cluster.groups.get(id)) engine.taskGroup(id, LOCAL_OWNER)
+      else orchestrator.conversations.get(id, LOCAL_OWNER)
+      return store.cluster.attachments.page(id, LOCAL_OWNER, z.coerce.number().int().nonnegative().default(0).parse(query.offset), z.coerce.number().int().min(1).max(100).default(50).parse(query.limit))
+    },
+    'POST attachments/content': async ({ query, stream, headers, signal }) => {
+      const { idempotency_key } = identity(headers)
+      if (headers['content-type'] !== 'application/octet-stream' || !stream) throw new ClusterError(400, 'attachment_stream_required', '请使用二进制文件请求体。')
+      return store.cluster.attachments.receive(query.name ?? '', stream, LOCAL_OWNER, idempotency_key, signal)
+    },
+    'GET attachments/:id/content': ({ params, signal }) => store.cluster.attachments.content(params.id!, LOCAL_OWNER, false, signal),
+    'GET attachments/:id/preview': ({ params, signal }) => store.cluster.attachments.content(params.id!, LOCAL_OWNER, true, signal),
     'GET attachments/:id': ({ params }) => store.cluster.attachments.read(params.id!, LOCAL_OWNER),
     'DELETE attachments/:id': ({ params, headers }) => { identity(headers); return store.atomic(() => store.cluster.attachments.remove(params.id!, LOCAL_OWNER)) },
     'GET task-groups/:id/attachments': ({ params }) => { engine.taskGroup(params.id!, LOCAL_OWNER); return store.cluster.attachments.list(params.id!, LOCAL_OWNER) },

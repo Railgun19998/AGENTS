@@ -205,12 +205,13 @@ export class CodexReasoner implements Reasoner {
       // MCP/plugin servers run outside the command sandbox. An offline/read-only grant cannot authorize those integrations.
       const nativeConfig = session && session.permission_mode !== 'full' && (!session.network_access || session.read_only) ? {
         mcp_servers: mcp, plugins: { ...plugins, _default: { enabled: false } }, features: { apps: false },
-        ...!session.network_access ? { web_search: 'disabled' } : {},
+        ...!session.network_access ? { web_search: 'disabled' } : session.purpose === 'master_readonly' ? { web_search: 'live' } : {},
+        ...session.purpose === 'master_readonly' ? { notify: [], features: { apps: false, hooks: false, apply_patch_freeform: false, multi_agent: false } } : {},
       } : undefined
       const full = session?.permission_mode === 'full'
       const reviewer = session?.permission_mode === 'auto' ? 'auto_review' : 'user'
       const sandbox = full ? 'danger-full-access' : session && !session.read_only ? 'workspace-write' : 'read-only'
-      const policy = session && !full ? 'on-request' : 'never'
+      const policy = session && !full && session.purpose !== 'master_readonly' ? 'on-request' : 'never'
       const nativePolicy = full ? { type: 'dangerFullAccess' } : sandbox === 'workspace-write' ? { type: 'workspaceWrite', writableRoots: [directory], networkAccess: session!.network_access,
         excludeTmpdirEnvVar: true, excludeSlashTmp: true } : { type: 'readOnly', networkAccess: session?.network_access ?? false }
       const resumed = session?.resumed_thread ?? configuration?.text_session?.id

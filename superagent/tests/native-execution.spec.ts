@@ -137,7 +137,7 @@ it.each([
   h.dispatcher.respond(detail.task.id, request.id, { expected_version: waiting.task.version, decision }, identity())
   await h.effects.idle()
   const completed = h.engine.taskGroup(detail.task.id, 'owner')
-  expect(completed.task.stage).toBe(decision === 'approve' ? 'verifying' : 'waiting_input')
+  expect(completed.task.stage).toBe(decision === 'approve' ? role === 'analyst' ? 'completed' : 'verifying' : 'waiting_input')
   expect(completed.grant!.scope.permission_mode).toBe('ask')
   expect(completed.work_items[0]!.outcome).toBe(decision === 'approve' ? 'completed' : undefined)
   expect(h.store.tickets.get(completed.work_items[0]!.id)!.assignments.at(-1)!.report!.state).toBe(decision === 'approve' ? 'ready' : 'blocked')

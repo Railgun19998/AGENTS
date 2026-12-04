@@ -27,12 +27,12 @@ export function deliveryHost(adapter: Reasoner) {
   function prepare(steps: PlanStep[] = [
     { id: 'build', role: 'executor', title: '制作成果', acceptance: '生成实际文件', depends_on: [] },
     { id: 'verify', role: 'verifier', title: '独立验收', acceptance: '核对文件及需求', depends_on: ['build'] },
-  ], existing?: TaskGroupDetail, tools = ['native']) {
+  ], existing?: TaskGroupDetail, tools = ['native'], maxWorkers = 1) {
     let detail = existing ?? engine.createTaskGroup({ title: '完整交付', goal: '制作并独立核查成果，通过后自动完成并由总控汇报', project_id: 'delivery-project' }, deliveryIdentity())
     detail = engine.saveTaskPlan(detail.task.id, { expected_version: detail.task.version, steps }, deliveryIdentity())
     detail = engine.approveTaskStage(detail.task.id, { expected_version: detail.task.version, stage: 'plan', target_hash: detail.plan!.hash, decision: 'approve' }, deliveryIdentity())
     detail = engine.saveTaskEnvelope(detail.task.id, { expected_version: detail.task.version, runtime: 'agent_profiles', working_directory: directory,
-      tools, network_access: true, external_data: '仅合成验收内容', max_workers: 1 }, deliveryIdentity())
+      tools, network_access: true, external_data: '仅合成验收内容', max_workers: maxWorkers }, deliveryIdentity())
     return engine.approveTaskStage(detail.task.id, { expected_version: detail.task.version, stage: 'execution', target_hash: detail.envelope!.hash, decision: 'approve' }, deliveryIdentity())
   }
   return { store, engine, dispatcher, effects, directory, filename, settings, prepare,

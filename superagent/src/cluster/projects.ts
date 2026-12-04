@@ -126,13 +126,14 @@ export class TaskProjects {
       const db = this.store.db
       purgeConversations(this.store, id, identity.actor)
       for (const group of groups) {
+        this.store.afterCommit(this.store.cluster.attachments.purgeScope(group.id, identity.actor))
         for (const artifact of this.store.cluster.deliveries.get(group.id)?.artifacts ?? []) this.store.delete('cluster-delivery-file:' + artifact.id)
         this.store.delete('cluster-delivery:' + group.id)
         purgeVisuals(this.store, group.id)
         purgeFileChanges(this.store, group.id)
         const jobs = this.store.memory.jobs.list(group.id)
         for (const job of jobs) db.prepare("DELETE FROM effect WHERE kind='memory' AND key=?").run(job.id)
-        for (const table of ['cluster_attachment', 'cluster_memory_entry', 'cluster_memory_summary', 'cluster_memory_job', 'cluster_plan', 'cluster_approval', 'cluster_event'])
+        for (const table of ['cluster_memory_entry', 'cluster_memory_summary', 'cluster_memory_job', 'cluster_plan', 'cluster_approval', 'cluster_event'])
           db.prepare(`DELETE FROM ${table} WHERE group_id=?`).run(group.id)
         for (const table of ['cluster_envelope', 'cluster_grant']) db.prepare(`DELETE FROM ${table} WHERE json_extract(value,'$.task_group_id')=?`).run(group.id)
         db.prepare("DELETE FROM cluster_command WHERE json_extract(result,'$.task.id')=?").run(group.id)

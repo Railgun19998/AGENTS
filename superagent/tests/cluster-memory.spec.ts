@@ -238,7 +238,7 @@ it('migrates schema 12 in place and retains originals and summary versions after
     await memory.run(job.id, { run: summarise }, settings.reasoning(settings.agents()[0]!), new AbortController().signal)
     const summary = store.memory.summaries.latest('legacy', '@master')!
     store.close(); store = new Store(path)
-    expect(store.get('schema')).toBe(14)
+    expect(store.get('schema')).toBe(15)
     expect(store.memory.entries.get(original.seq)).toEqual(original)
     expect(store.memory.summaries.latest('legacy', '@master')).toEqual(summary)
     expect(store.cluster.groups.get('legacy')?.goal).toBe('旧要求')

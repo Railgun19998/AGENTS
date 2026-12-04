@@ -12,7 +12,8 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
       return reasoner.run(role, input, schema, signal, configuration, session, observe)
     const binding = digest({ role, runtime: configuration.agent.runtime, path: configuration.runtime.path, agent: configuration.agent.id,
       model: configuration.agent.model || configuration.runtime.model, directory: session?.directory, environment: session?.environment,
-      read_only: session?.read_only, network_access: session?.network_access, no_subagents: session?.no_subagents, text: !session })
+      read_only: session?.read_only, network_access: session?.network_access, no_subagents: session?.no_subagents,
+      purpose: session?.purpose, read_paths: session?.read_paths, text: !session })
     const key = 'cluster-runtime-session:' + scope + ':' + binding
     let saved = store.get<{ thread_id: string; through_seq: number; completed?: boolean; attachment_policy?: number;
       attachment_history?: boolean; input_turn?: string; input_batch?: string; attachment_requests?: string[]; result_history?: ResultHistory }>(key)

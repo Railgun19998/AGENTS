@@ -2,7 +2,7 @@
 import { spawnEnvironment } from './environment-process.ts'
 import { createInterface } from 'node:readline'
 import { mkdirSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { resolve, dirname } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { AgentRole } from '../../cluster/model.ts'
 import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
@@ -61,6 +61,10 @@ export class NativeCli implements Reasoner {
           '--settings', '{"disableAllHooks":true,"autoMemoryEnabled":false}', '--no-chrome', '--disable-slash-commands', '--permission-mode', 'dontAsk'] : offline ? offline.args : ['--permission-mode', full ? 'bypassPermissions' : session.read_only ? 'plan' : mode === 'auto' ? 'auto' : 'default',
           ...full ? ['--dangerously-skip-permissions'] : session.permission_mode ? ['--permission-prompt-tool', 'stdio'] : []],
         '--append-system-prompt', instructions, ...session.resumed_thread ? ['--resume', session.resumed_thread] : []]
+    const masterTools = ['Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch']
+    if (session.purpose === 'master_readonly') args.push('--tools', masterTools.join(','), '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+      '--setting-sources=', '--settings', '{"disableAllHooks":true,"autoMemoryEnabled":false}', '--no-chrome', '--disable-slash-commands')
+    for (const directory of new Set((session.read_paths ?? []).map(path => dirname(path)))) args.push('--add-dir', directory)
     if (session.no_subagents) args.push('--disallowedTools', ...CLAUDE_DELEGATION_TOOLS)
     if (observe) args.push('--replay-user-messages')
     if (model) args.push('--model', model)
@@ -87,6 +91,12 @@ export class NativeCli implements Reasoner {
       if (bytes > 32 * 1024 * 1024) { fail('原生协议输出超过限制。'); return }
       try {
         const event = JSON.parse(line)
+        if (session.purpose === 'master_readonly' && event.type === 'system' && event.subtype === 'init'
+          && (!Array.isArray(event.tools) || event.tools.some((tool: string) => ![...masterTools, 'StructuredOutput'].includes(tool)) || event.mcp_servers?.length)) {
+          fail('Claude 未接受总控只读工具白名单。'); return
+        }
+        if (session.purpose === 'master_readonly' && event.type === 'assistant' && event.message?.content?.some((block: any) =>
+          block.type === 'tool_use' && ![...masterTools, 'StructuredOutput'].includes(block.name))) { fail('Claude 总控返回只读范围外工具，已停止。'); return }
         if (textOnly && event.type === 'system' && event.subtype === 'init' && (event.permissionMode !== 'dontAsk' || !Array.isArray(event.tools)
           || event.tools.some((tool: string) => tool !== 'StructuredOutput') || event.mcp_servers?.length)) { fail('Claude 未接受无工具文本策略。'); return }
         if (textOnly && (event.type === 'control_request' || event.type === 'assistant' && event.message?.content?.some((block: any) => block.type === 'tool_use' && block.name !== 'StructuredOutput'))) {

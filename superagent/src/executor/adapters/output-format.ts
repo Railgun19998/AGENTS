@@ -48,6 +48,10 @@ export class OutputFormat {
     if (depth > 64) throw new OutputFormatError('报告嵌套超过限制。', undefined)
     if (this.accepts(schema, value)) return value
     schema = this.resolve(schema)
+    // A single required response envelope can be restored without changing report facts.
+    if (schema.type === 'object' && schema.properties?.response && Object.keys(schema.properties).length === 1
+      && schema.required?.length === 1 && schema.required[0] === 'response'
+      && value && typeof value === 'object' && !('response' in value) && this.accepts(schema.properties.response, value)) return { response: value }
     if (typeof value === 'string' && (schema.type === 'object' || schema.properties || schema.type === 'array' || schema.items)) {
       try { const decoded = parse(value); if (typeof decoded === 'object' && decoded !== null) value = decoded } catch { /* Leave ambiguous text for validation. */ }
     }

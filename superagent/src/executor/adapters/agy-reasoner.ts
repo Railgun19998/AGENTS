@@ -28,6 +28,10 @@ export class AgyReasoner implements Reasoner {
   async run(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal, configuration?: ReasoningConfiguration,
     _session?: import('./native-session.ts').NativeSession, observe?: Parameters<Reasoner['run']>[6]): Promise<ReasoningResult> {
     if (signal.aborted) throw new Error('总控请求已取消。')
+    if (_session) return formattedRun(schema, signal, this.options.timeout_ms ?? 15 * 60000, configuration, _session,
+      abort => agyNative([agentInstructions(role, configuration), configuration?.context_protocol, attachmentText(input, configuration?.attachments)].filter(Boolean).join('\n\n'),
+        schema, abort, configuration, _session, this.options, observe),
+      (report, abort, config) => this.runRaw(role, report, schema, abort, config))
     return formattedRun(schema, signal, this.options.timeout_ms ?? 15 * 60000, configuration, undefined,
       abort => this.runRaw(role, input, schema, abort, configuration, undefined, observe),
       (report, abort, config) => this.runRaw(role, report, schema, abort, config))

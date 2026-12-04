@@ -5,6 +5,7 @@ import { projectDirectory } from './paths.ts'
 import { AttachmentIds } from './attachments.ts'
 import { PermissionModeSchema } from './workflow-permissions.ts'
 import { VisualBlocksSchema } from './visual-model.ts'
+import { normalizeFilePath } from './file-storage.ts'
 
 export const RuntimeIdSchema = z.union([z.enum(RUNTIME_IDS), z.templateLiteral(['local_api_', z.uuid()])])
 
@@ -30,6 +31,9 @@ export const PlanSchema = z.object({ expected_version: version, steps: z.array(z
   id: text(64).regex(/^[a-zA-Z0-9_-]+$/), role: AgentRoleSchema, agent_id: text(100).optional(), title: text(300), acceptance: text(4000),
   depends_on: z.array(text(64)).max(50),
   references: z.array(HistoryReferenceSchema).max(6).optional(),
+  input_files: z.array(z.object({ path: text(1024), from_step: text(64) }).strict()).max(24).optional(),
+  output_files: z.array(text(1024)).max(24).optional(),
+  write_paths: z.array(text(1024)).max(64).optional(),
 }).strict()).min(1).max(50), execution: ExecutionProposalSchema.optional() }).strict().superRefine(({ steps }, ctx) => {
   const byId = new Map(steps.map(step => [step.id, step]))
   if (byId.size !== steps.length) ctx.addIssue({ code: 'custom', message: '步骤编号不能重复', path: ['steps'] })
@@ -43,6 +47,25 @@ export const PlanSchema = z.object({ expected_version: version, steps: z.array(z
     return true
   }
   if (steps.some(step => !visit(step.id))) ctx.addIssue({ code: 'custom', message: '依赖必须存在，且不能包含循环', path: ['steps'] })
+  for (const [index, step] of steps.entries()) {
+    for (const path of [...step.output_files ?? [], ...(step.input_files ?? []).map(file => file.path)]) {
+      try { normalizeFilePath(path) }
+      catch { ctx.addIssue({ code: 'custom', message: '文件声明必须使用项目内安全相对路径', path: ['steps', index] }) }
+    }
+    for (const path of step.write_paths ?? []) {
+      try { if (path !== '.') normalizeFilePath(path) } catch { ctx.addIssue({ code: 'custom', message: '写入声明必须使用项目内安全相对路径', path: ['steps', index, 'write_paths'] }) }
+    }
+    if (step.role === 'verifier' && step.write_paths?.some(write => write === '.' || step.input_files?.some(file => file.path === write || file.path.startsWith(write + '/'))))
+      ctx.addIssue({ code: 'custom', message: '独立验证角色不能声明写入被验收成果', path: ['steps', index, 'write_paths'] })
+    for (const file of step.input_files ?? []) {
+      const reachable = (id: string, seen = new Set<string>()): boolean => {
+        if (seen.has(id)) return false
+        seen.add(id)
+        return (byId.get(id)?.depends_on ?? []).some(dependency => dependency === file.from_step || reachable(dependency, seen))
+      }
+      if (!byId.has(file.from_step) || !reachable(step.id)) ctx.addIssue({ code: 'custom', message: '输入文件来源必须是依赖中的上游步骤', path: ['steps', index, 'input_files'] })
+    }
+  }
 })
 export const GeneratedPlanSchema = z.object({ title: text(160), steps: PlanSchema.shape.steps, execution: ExecutionProposalSchema.optional(), blocks: VisualBlocksSchema }).strict().superRefine((value, ctx) => {
   const result = PlanSchema.safeParse({ expected_version: 1, steps: value.steps })
@@ -52,6 +75,9 @@ export const GeneratedPlanSchema = z.object({ title: text(160), steps: PlanSchem
 export const PlanningOutputSchema = z.object({ title: GeneratedPlanSchema.shape.title, blocks: VisualBlocksSchema, steps: z.array(PlanSchema.shape.steps.element.extend({
   agent_id: text(100),
   references: z.array(HistoryReferenceSchema).max(6),
+  input_files: PlanSchema.shape.steps.element.shape.input_files.unwrap(),
+  output_files: PlanSchema.shape.steps.element.shape.output_files.unwrap(),
+  write_paths: PlanSchema.shape.steps.element.shape.write_paths.unwrap(),
 })).min(1).max(50) }).strict()
 export const EnvelopeSchema = z.object({ expected_version: version, runtime: z.union([RuntimeIdSchema, z.literal('agent_profiles')]),
   working_directory: text(1024).refine(projectDirectory, '请使用 Windows 项目绝对路径，不能使用个人目录根、磁盘根或 AppData'),

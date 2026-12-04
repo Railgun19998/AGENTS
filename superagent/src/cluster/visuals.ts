@@ -7,6 +7,9 @@ import { FileResponse } from '../app/file-response.ts'
 import { family } from '../kv.ts'
 import { ClusterError } from './model.ts'
 import { VisualBlocksSchema, type VisualArtifact, type VisualBlock } from './visual-model.ts'
+import { fileError, fileRootId, fingerprint, locateFile } from './file-storage.ts'
+import { stableRead } from './stable-read.ts'
+import { StreamFileResponse, fileHeaders } from '../app/file-response.ts'
 
 const artifacts = family<VisualArtifact>('visual-artifact:')
 const MAX_BYTES = 8 * 1024 * 1024
@@ -40,6 +43,22 @@ export function listArtifacts(store: Store, scopeId: string, owner: string): Omi
 }
 export function purgeVisuals(store: Store, scopeId: string): void {
   for (const key of store.keys(artifacts)) if (store.get(key)?.scope_id === scopeId) store.delete(key)
+}
+export async function artifactContent(store: Store, id: string, scopeId: string, owner: string, preview: boolean, signal?: AbortSignal): Promise<FileResponse | StreamFileResponse> {
+  const resource = readArtifact(store, id, scopeId, owner)
+  if (!resource.file) return artifactFile(resource, preview)
+  try {
+    if (!resource.directory || resource.file.root_id !== fileRootId(resource.directory, 'project')) throw new ClusterError(409, 'verified_read_unavailable', '登记的工作目录不可用。')
+    const file = locateFile(resource.directory, resource.file.relative_path), source = await stableRead(file.path, resource, signal)
+    resource.file = { ...resource.file, state: 'ready', error_code: undefined }
+    try { store.set(artifacts(id), resource) } catch (error) { await source.close(); throw error }
+    const headers = fileHeaders(resource.name, resource.media_type, resource.bytes, preview); headers['x-agents-file-version'] = 'registered-unverified'
+    return new StreamFileResponse(source.stream, headers, source.close)
+  } catch (error) {
+    const failure = fileError(error)
+    resource.file = { ...resource.file, state: failure.code === 'hash_mismatch' ? 'dirty' : failure.code === 'not_found' ? 'missing' : resource.file.state, error_code: failure.code }
+    store.set(artifacts(id), resource); throw failure
+  }
 }
 export function localFile(scope: VisualScope, source: string): { data: Buffer; name: string; mediaType: string; path: string } {
   if (!scope.directory) throw new Error('当前对话没有获准读取本地成果文件。')
@@ -95,6 +114,14 @@ export function prepareVisuals(store: Store, scope: VisualScope, input: unknown,
         const url = new URL(block.source)
         if (url.username || url.password) throw new Error('图片地址不能包含凭据。')
         return block
+      }
+      if (block.type === 'file' && !/^(?:data:|https?:)/i.test(block.source)) {
+        if (!scope.directory) throw new Error('当前对话没有获准读取本地成果文件。')
+        const file = locateFile(scope.directory, block.source), metadata = fingerprint(file.path)
+        const resource: VisualArtifact = { id: randomUUID(), scope_id: scope.id, owner: scope.owner, name: block.name, media_type: file.media_type, ...metadata, data: '', directory: scope.directory,
+          file: { root_id: fileRootId(scope.directory, 'project'), relative_path: file.relative_path, state: 'ready' } }
+        store.set(artifacts(resource.id), resource)
+        return { ...block, artifact_id: resource.id }
       }
       const inline = /^data:([A-Za-z0-9.+-]+\/[A-Za-z0-9.+-]+);base64,([A-Za-z0-9+/]+={0,2})$/.exec(block.source)
       const file = inline ? { data: Buffer.from(inline[2]!, 'base64'), name: block.type === 'image' ? 'image.' + inline[1]!.split('/')[1]!.replace('svg+xml', 'svg') : block.name, mediaType: inline[1]! }

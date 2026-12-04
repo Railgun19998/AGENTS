@@ -64,7 +64,7 @@ function NewTask({ close, changed, created, projectId }: { close: () => void; ch
     if (result) { attachments.clear(); close(); created(result.task.id) }
   }
   return <Modal open onClose={() => { if (!action.busy) close() }} title="给总控下达指令" closeLabel="关闭" className="fc-dialog"
-    description="由总控与你交流。计划模式下，总控安排计划细节与执行设定，计划与执行分别确认。输入“自检”可检查子 Agent 可达性。"
+    description="由总控与你交流。规划与任务讨论默认只读查看项目，可检索公开资料；修改与执行仍需确认。计划模式下，总控安排计划细节与执行设定。输入“自检”可检查子 Agent 可达性。"
     footer={<><Button variant="outline" disabled={action.busy} onClick={close}>取消</Button><Button variant="primary" type="submit" form="fc-new-task" disabled={action.busy || permissions.blocked || attachments.blocked || !goal.trim() && !attachments.hasFiles}>{action.busy ? '正在提交…' : '提交给总控'}</Button></>}>
     <form id="fc-new-task" className="fc-form" onDragOver={attachments.onDragOver} onDrop={attachments.onDrop} onSubmit={event => { void submit(event) }}>
       {!projectId && planning && <ProjectPicker value={project} onChange={setProject} disabled={action.busy} />}
@@ -157,7 +157,7 @@ function TaskDetailContent({ id, back, showGuidance, chatApprovals }: { id: stri
       <details className="fc-hash"><summary>查看执行包指纹</summary><code>{envelope.hash}</code></details></section>}
     {!chatApprovals && data.native_requests?.filter(request => request.state === 'pending').map(request => <NativeRequestCard key={request.id} request={request} detail={data} changed={reload} />)}
     {task.stage === 'waiting_input' && data.work_items.some(item => item.attempts) && <section className="fc-card"><p>恢复会沿用已确认的范围并核对原生会话。已撤销的授权不能恢复。</p><Button variant="outline" disabled={action.busy} onClick={() => { void action.mutate('POST task-groups/:id/resume', { id, body: { expected_version: task.version } }) }}>核对并恢复原生会话</Button>{action.error && <Message error>{action.error}</Message>}</section>}
-    {!!data.work_items.length && <section className="fc-card"><h3>工作项执行</h3>{data.work_items.map(item => <div key={item.id}><strong>{item.title} · {roleName(item.role)}</strong><p>{item.runtime ?? '尚未启动'} · 执行尝试 {item.attempts} · {item.outcome ?? '处理中'}</p>{item.report && <details><summary>查看内部执行报告</summary><p style={{ whiteSpace: 'pre-wrap' }}>{item.report}</p></details>}</div>)}</section>}
+    {!!data.work_items.length && <section className="fc-card"><h3>工作项执行</h3>{data.work_items.map(item => <div key={item.id}><strong>{item.title} · {roleName(item.role)}</strong><p>{item.runtime ?? '尚未启动'} · 执行尝试 {item.attempts} · {item.outcome ?? '处理中'}</p>{item.file_wait && <p role="status">{item.file_wait}</p>}{item.report && <details><summary>查看内部执行报告</summary><p style={{ whiteSpace: 'pre-wrap' }}>{item.report}</p></details>}</div>)}</section>}
     {!chatApprovals && currentStage && envelope && !editing && <section className="fc-approval-bar"><div><strong>{currentStage === 'plan' ? '计划与执行确认' : STAGE_NAMES[currentStage]} · 任务版本 {task.version}</strong><p>审阅当前计划、执行范围和 Agent 配置后，一次确认开始执行。范围变更需要重新确认。</p></div>
       <div className="fc-actions"><Button variant="outline" disabled={action.busy} onClick={() => { void decision('reject') }}>退回修改</Button><Button variant="primary" disabled={action.busy || !!error} onClick={() => { review.current = data; setConfirm(currentStage) }}>审阅并确认</Button></div></section>}
     <TaskWorkRecords key={`records:${id}`} detail={data} agents={agents.data} />

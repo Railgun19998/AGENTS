@@ -28,6 +28,10 @@ export interface PlanStep {
   acceptance: string
   depends_on: string[]
   references?: HistoryReference[]
+  input_files?: { path: string; from_step: string }[]
+  output_files?: string[]
+  /** Project-relative files or directory prefixes; absent means unknown/exclusive. */
+  write_paths?: string[]
 }
 export interface PlanRevision {
   id: string; task_group_id: string; revision: number; hash: string; created_at: string; steps: PlanStep[]
@@ -90,7 +94,7 @@ export interface TaskGroupDetail {
   attachments?: import('./attachment-model.ts').AttachmentRef[]
   task: TaskGroup; plan?: PlanRevision; envelope?: ExecutionEnvelope; grant?: ExecutionGrant; approvals: StageApproval[]
   events: ClusterEvent[]; last_seq: number
-  work_items: { id: string; title: string; role: AgentRole; agent_id?: string; agent_name?: string; attempts: number; outcome?: string; report?: string; blocks?: import('./visual-model.ts').VisualBlock[]; runtime?: RuntimeId }[]
+  work_items: { id: string; title: string; role: AgentRole; agent_id?: string; agent_name?: string; attempts: number; outcome?: string; report?: string; file_wait?: string; blocks?: import('./visual-model.ts').VisualBlock[]; runtime?: RuntimeId }[]
   native_requests?: NativeRequest[]
 }
 export interface NativeRequest {

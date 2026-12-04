@@ -2,26 +2,36 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { mkdir, open, readFile, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
+import { stat } from 'node:fs/promises'
+import { extname } from 'node:path'
+import { readRange, searchFile } from './file-read-tools.ts'
+import { readDocument } from '../../cluster/document-read.ts'
 import type { NativeSession } from './native-session.ts'
 
-export function registerLocalTools(ctx: Context, session: NativeSession, path: (input: string) => string, rg: () => string): void {
+export function registerLocalTools(ctx: Context, session: NativeSession, path: (input: string) => string, rg: () => string, readPath = path): void {
   const output = { schema: { type: 'object' as const }, render: (_args: unknown, value: unknown) => [{ type: 'text' as const, text: JSON.stringify(value) }] }
   ctx.tools.register({ name: 'read', description: 'Read a UTF-8 file in the project, with one-based line offset and bounded output.',
     parameters: { type: 'object', properties: { file_path: { type: 'string' }, offset: { type: 'integer', minimum: 1 },
       limit: { type: 'integer', minimum: 1, maximum: 400 } }, required: ['file_path'], additionalProperties: false }, output,
     execute: async (args, exec) => {
-      const value = args as { file_path: string; offset?: number; limit?: number }, file = await open(path(value.file_path), 'r')
-      try {
-        const info = await file.stat(); if (!info.isFile()) throw new Error('只能读取普通文件')
-        if (info.size > 2 * 1024 * 1024) throw new Error('文件超过 2 MiB，请先用 grep 缩小范围')
-        const text = await file.readFile({ encoding: 'utf8', signal: exec.signal })
-        if (text.includes('\0')) throw new Error('不支持二进制文件')
-        const lines = text.split(/\r?\n/), offset = value.offset ?? 1
-        const selected = lines.slice(offset - 1, offset - 1 + (value.limit ?? 400)).join('\n')
-        return { path: value.file_path, offset, total_lines: lines.length, text: selected.slice(0, 24000),
-          truncated: selected.length > 24000 || offset - 1 + (value.limit ?? 400) < lines.length }
-      } finally { await file.close() }
+      const value = args as { file_path: string; offset?: number; limit?: number }
+      return { path: value.file_path, ...await readRange(readPath(value.file_path), value, exec.signal) }
     } })
+  ctx.tools.register({ name: 'read_bytes', description: 'Read a bounded UTF-8 byte range. Continue at next_byte_offset, including very long single lines.',
+    parameters: { type: 'object', properties: { file_path: { type: 'string' }, byte_offset: { type: 'integer', minimum: 0 }, byte_length: { type: 'integer', minimum: 4, maximum: 96000 } }, required: ['file_path', 'byte_offset'], additionalProperties: false }, output,
+    execute: async (args, exec) => { const value = args as { file_path: string; byte_offset: number; byte_length?: number }; return { path: value.file_path, ...await readRange(readPath(value.file_path), value, exec.signal) } } })
+  ctx.tools.register({ name: 'search_file', description: 'Literal UTF-8 search across a file, with exact byte offsets and explicit coverage/continuation. Budget or match caps do not mean no matches in the unsearched remainder.',
+    parameters: { type: 'object', properties: { file_path: { type: 'string' }, query: { type: 'string', minLength: 1, maxLength: 4096 }, byte_offset: { type: 'integer', minimum: 0 }, max_matches: { type: 'integer', minimum: 1, maximum: 100 } }, required: ['file_path', 'query'], additionalProperties: false }, output,
+    execute: async (args, exec) => { const value = args as { file_path: string; query: string; byte_offset?: number; max_matches?: number }; return searchFile(readPath(value.file_path), value.query, value.byte_offset ?? 0, value.max_matches ?? 100, exec.signal) } })
+  ctx.tools.register({ name: 'file_inspect', description: 'Inspect format, size and range extraction indexes. Metadata is not a full-document read.',
+    parameters: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'], additionalProperties: false }, output,
+    execute: async (args, exec) => { const target = readPath((args as { file_path: string }).file_path), info = await stat(target), format = extname(target).toLowerCase()
+      return { bytes: info.size, read: false, ...['.pdf', '.docx', '.xlsx', '.pptx'].includes(format) ? await readDocument(target, { inspect: true }, exec.signal) : { format, capabilities: ['read', 'read_bytes', 'search_file'] } } } })
+  ctx.tools.register({ name: 'document_read', description: 'Read selected PDF pages, DOCX paragraphs/tables, XLSX rows/columns or PPTX slides with source positions. PDF render=true returns selected page images; formulas are not recalculated. Shrink ranges on budget_exhausted.',
+    parameters: { type: 'object', properties: { file_path: { type: 'string' }, start: { type: 'integer', minimum: 1 }, end: { type: 'integer', minimum: 1 },
+      section: { type: 'string', enum: ['paragraphs', 'tables'] }, sheet: { type: 'string' }, start_column: { type: 'integer', minimum: 1, maximum: 16384 }, end_column: { type: 'integer', minimum: 1, maximum: 16384 }, render: { type: 'boolean' } }, required: ['file_path', 'start', 'end'], additionalProperties: false }, output,
+    execute: async (args, exec) => { const { file_path, ...query } = args as { file_path: string } & import('../../cluster/document-range.ts').DocumentQuery
+      return readDocument(readPath(file_path), query, exec.signal) } })
   ctx.tools.register({ name: 'write', description: 'Create or overwrite a UTF-8 project file. Parent directories are created as needed.',
     parameters: { type: 'object', properties: { file_path: { type: 'string' }, content: { type: 'string', maxLength: 500000 } }, required: ['file_path', 'content'], additionalProperties: false }, output,
     execute: async (args, exec) => {

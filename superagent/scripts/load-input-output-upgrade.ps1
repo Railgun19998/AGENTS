@@ -1,4 +1,4 @@
-param([ValidateSet('phase1', 'phase2', 'frame-parser', 'attachment-receipt', 'codex-schema', 'agy-guided', 'native-result-deltas', 'qq-approval-cards', 'optional-verifier', 'planning-readonly', 'agy-recovery', 'planning-files')][string]$Phase = 'phase1')
+param([ValidateSet('phase1', 'phase2', 'frame-parser', 'attachment-receipt', 'codex-schema', 'agy-guided', 'native-result-deltas', 'qq-approval-cards', 'optional-verifier', 'planning-readonly', 'agy-recovery', 'planning-files', 'native-file-m1', 'native-file-m23')][string]$Phase = 'phase1')
 $ErrorActionPreference = 'Stop'
 $projectDirectory = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $projectDirectory

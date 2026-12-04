@@ -6,7 +6,7 @@ import { resolve, join, relative } from 'node:path'
 import assert from 'node:assert/strict'
 import { releaseTree as tree, verifyReleaseCandidate } from './release-candidate.mjs'
 const [mode, phase = 'phase1'] = process.argv.slice(2)
-assert.ok(['phase1', 'phase2', 'frame-parser', 'attachment-receipt', 'codex-schema', 'agy-guided', 'native-result-deltas', 'qq-approval-cards', 'optional-verifier', 'planning-readonly', 'agy-recovery', 'planning-files'].includes(phase))
+assert.ok(['phase1', 'phase2', 'frame-parser', 'attachment-receipt', 'codex-schema', 'agy-guided', 'native-result-deltas', 'qq-approval-cards', 'optional-verifier', 'planning-readonly', 'agy-recovery', 'planning-files', 'native-file-m1', 'native-file-m23'].includes(phase))
 const project = resolve('.'), base = resolve('.cache/input-output-upgrade'), app = resolve('.local-cluster/app'), candidate = join(base, phase, 'app')
 assert.ok(relative(project, app) === '.local-cluster\\app' || relative(project, app) === '.local-cluster/app')
 const hash = data => createHash('sha256').update(data).digest('hex')
@@ -43,13 +43,18 @@ function snapshot() {
 function verifyPreservation(before) {
   const current = snapshot(), derived = []
   let originalKvRows
-  if (['codex-schema', 'agy-guided', 'optional-verifier', 'planning-readonly', 'agy-recovery', 'planning-files'].includes(phase)) {
+  if (['codex-schema', 'agy-guided', 'optional-verifier', 'planning-readonly', 'agy-recovery', 'planning-files', 'native-file-m1', 'native-file-m23'].includes(phase)) {
     const saved = new DatabaseSync(join(before.directory, 'orchestrator.sqlite'), { readOnly: true })
     try {
       const original = new Map(saved.prepare('SELECT key,value FROM kv').all().map(row => [row.key, row.value]))
       const present = new Map(db.prepare('SELECT key,value FROM kv').all().map(row => [row.key, row.value]))
       originalKvRows = original.size
-      for (const [key, value] of original) assert.equal(present.get(key), value, `Original KV changed: ${key}`)
+      for (const [key, value] of original) {
+        if (phase === 'native-file-m1' && key === 'schema') {
+          assert.equal(JSON.parse(value), 14, 'Expected M1 source schema 14')
+          assert.equal(JSON.parse(present.get(key)), 15, 'Expected migrated M1 schema 15')
+        } else assert.equal(present.get(key), value, `Original KV changed: ${key}`)
+      }
       for (const [key, value] of present) if (!original.has(key)) {
         assert.ok(key.startsWith('master-chat-memory-index:'), `Unexpected KV addition: ${key}`)
         const id = key.slice('master-chat-memory-index:'.length)
@@ -84,9 +89,11 @@ try {
     assert.deepEqual(tree(app), before.app, 'App changed since backup'); assert.deepEqual(tree(candidate), before.candidate, 'Candidate changed')
     if (mode === 'install') for (const file of Object.keys(before.candidate)) if (before.app[file] !== before.candidate[file]) cpSync(join(candidate, file), join(app, file), { recursive: true })
     console.log(JSON.stringify({ [mode]: true }))
-  } else if (mode === 'verify') {
+  } else if (mode === 'verify' || mode === 'verify-data') {
     const before = JSON.parse(readFileSync(beforeFile, 'utf8'))
     const preservation = verifyPreservation(before)
+    if (mode === 'verify-data') { console.log(JSON.stringify({ ...preservation, secrets_preserved: true })); process.exitCode = 0 }
+    else {
     assert.deepEqual(tree(app), before.candidate, 'Installed app does not match the complete verified candidate')
     const home = await fetch('http://127.0.0.1:4178/'); assert.equal(home.status, 200)
     const ui = Buffer.from(await fetch('http://127.0.0.1:4178/local-ui.js').then(response => response.arrayBuffer())); assert.equal(hash(ui), before.candidate['local-ui.js'])
@@ -94,5 +101,6 @@ try {
     const evidence = { phase, checked_at: new Date().toISOString(), ...preservation, secrets_preserved: true,
       served_ui_matches: true, candidate_files: Object.keys(before.candidate).length, backup: before.directory, passed: true }
     writeFileSync(join(base, `${phase}-loaded.json`), JSON.stringify(evidence, null, 2)); console.log(JSON.stringify(evidence))
+    }
   } else throw Error('Expected prepare, guard, install or verify')
 } finally { db.close() }

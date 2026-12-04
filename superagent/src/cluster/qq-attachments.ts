@@ -7,9 +7,19 @@ import type { Store } from '../app/store.ts'
 import type { QQTarget } from './qq-model.ts'
 import type { ModelAttachment } from './attachment-model.ts'
 import { MAX_ATTACHMENT_BYTES } from './attachment-model.ts'
-import { readArtifact } from './visuals.ts'
-import { basename, extname } from 'node:path'
-import { ATTACHMENT_ACCEPT } from './attachment-model.ts'
+import { readArtifact, artifactContent } from './visuals.ts'
+import { StreamFileResponse, type FileResponse } from '../app/file-response.ts'
+import { basename } from 'node:path'
+
+/** QQ's current Base64 transport remains bounded; this is separate from original storage limits. */
+async function qqBytes(response: FileResponse | StreamFileResponse): Promise<string> {
+  if (!(response instanceof StreamFileResponse)) return response.data.toString('base64')
+  const chunks: Buffer[] = []; let bytes = 0
+  try {
+    for await (const chunk of response.stream) { bytes += chunk.length; if (bytes > MAX_ATTACHMENT_BYTES) throw new Error('当前 QQ 附件发送通道最多 8 MiB，请在网页下载原件。'); chunks.push(Buffer.from(chunk)) }
+    return Buffer.concat(chunks).toString('base64')
+  } finally { await response.close() }
+}
 
 export interface QQImageInput { url: string; content_type?: string; filename?: string }
 export interface QQImageRef { kind?: 'image' | 'file'; artifact_id?: string; url?: string; attachment_id?: string; file_info?: string; expires_at?: number; name?: string; bytes?: number }
@@ -79,8 +89,7 @@ export class QQAttachments {
         const prefix = createHash('sha256').update(id).digest('hex').slice(0, 12)
         const name = isImage ? `QQ-${prefix}-${index + 1}${extension(data)}` : basename((file.filename ?? '').replaceAll('\\', '/')).replace(/[\x00-\x1f\x7f]/g, '_').slice(-200)
           || `QQ-file-${index + 1}${names[file.content_type ?? ''] ?? ''}`
-        if (!ATTACHMENT_ACCEPT.split(',').includes(extname(name).toLowerCase())) throw new Error('附件格式暂不支持自动解析。支持 PDF、DOCX、XLSX、PPTX、图片、文本、代码及 CSV；旧版 DOC/XLS/PPT 请先转换。')
-        const ref = await this.store.cluster.attachments.save({ name, data: data.toString('base64') }, this.owner, key)
+        const ref = await this.store.cluster.attachments.receive(name, (async function* () { yield data })(), this.owner, key)
         image = this.store.cluster.attachments.read(ref.id, this.owner)
       }
       ids.push(image.id)
@@ -91,18 +100,23 @@ export class QQAttachments {
     return ids
   }
   async output(ref: QQImageRef, target: QQTarget, key: string): Promise<ModelAttachment> {
-    if (ref.attachment_id) return this.store.cluster.attachments.read(ref.attachment_id, this.owner)
+    if (ref.attachment_id) {
+      const original = this.store.cluster.attachments.selected([ref.attachment_id], target.id, this.owner)[0]!
+      if (original.bytes > MAX_ATTACHMENT_BYTES) throw new Error('当前 QQ 附件发送通道最多 8 MiB，请在网页下载原件。')
+      return { ...original, data: await qqBytes(await this.store.cluster.attachments.content(original.id, this.owner)) }
+    }
     const previous = this.previous(key)
     if (previous) return previous
-    const data = ref.artifact_id
-      ? Buffer.from(readArtifact(this.store, ref.artifact_id, target.id, this.owner).data, 'base64')
+    const artifact = ref.artifact_id ? readArtifact(this.store, ref.artifact_id, target.id, this.owner) : undefined
+    if (artifact && artifact.bytes > MAX_ATTACHMENT_BYTES) throw new Error('当前 QQ 附件发送通道最多 8 MiB，请在网页下载原件。')
+    const data = artifact
+      ? Buffer.from(artifact.file ? await qqBytes(await artifactContent(this.store, artifact.id, target.id, this.owner, false)) : artifact.data, 'base64')
       : ref.url ? await this.download(ref.url, false) : undefined
     if (!data || !data.length || data.length > MAX_ATTACHMENT_BYTES) throw new Error('本次答复的文件快照不存在、为空或超过 8 MiB。')
     if (ref.kind === 'file') {
       // A visual artifact already owns an immutable, scoped binary snapshot; return it without forcing an input parser.
       if (!ref.artifact_id) throw new Error('文件发送需要当前对话中已登记的成果。')
-      const artifact = readArtifact(this.store, ref.artifact_id, target.id, this.owner)
-      return { ...artifact, id: 'artifact:' + artifact.id, kind: 'text', created_at: '', data: artifact.data, text: undefined }
+      return { ...artifact!, id: 'artifact:' + artifact!.id, kind: 'text', created_at: '', data: data.toString('base64'), text: undefined }
     }
     const saved = await this.store.cluster.attachments.save({ name: 'QQ-result' + extension(data), data: data.toString('base64') }, this.owner, key)
     return this.store.cluster.attachments.read(saved.id, this.owner)

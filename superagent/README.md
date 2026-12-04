@@ -1,8 +1,10 @@
 # dsh-superagent
 
+Planning and task discussion can inspect the project read-only and search public information. Attachments use the selected runtime’s actual capabilities: path-first originals, up to three fresh small inline images, and bounded API/local-model text/PDF/Office tools. Changes and execution still require the existing authorization. See [M2+M3 acceptance](docs/acceptance-native-file-m3-2026-12-04.md).
+
 AGENTS memory now follows idle background extraction: native conversations remain continuous within a task/work item, eligible sources wait six idle hours, and task summaries are merged in same-project batches. API models have no context compaction yet; the runtime and Agent editors explain this limit. See [memory behavior](docs/project-memory.md).
 
-Independent verification follows the user-approved plan. The master may omit a verifier; completed results then explicitly retain `verification=not_requested`. Plans with a verifier still require independent acceptance. All results retain immutable bytes, versions and SHA-256 hashes. See [optional verifier acceptance](docs/acceptance-optional-verifier-2026-12-03.md).
+Independent verification follows the user-approved plan. The master may omit a verifier; completed results then explicitly retain `verification=not_requested`. Plans with a verifier still require independent acceptance. Path-backed results retain versions and expected SHA-256 hashes; changed files invalidate current acceptance. Historical metadata is retained without promising recovery of overwritten file bytes. See [optional verifier acceptance](docs/acceptance-optional-verifier-2026-12-03.md).
 
 > 本目录是 **AGENTS** 的实现目录。项目整体说明、本地启动和模型接入见[根目录 README](../README.md)及[模型与运行时接入指南](../docs/model-integration.md)。下文保留原 DSH 插件说明与历史开发记录；涉及本机安装、账户及验收的描述仅代表当时记录。
 
