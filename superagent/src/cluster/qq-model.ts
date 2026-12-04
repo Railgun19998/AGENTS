@@ -15,9 +15,11 @@ export interface QQInbound {
   reference_attachment_ids?: string[]; delivery?: 'auto' | 'queue' | 'steer'
 }
 export interface QQButton { label: string; token: string }
+export type QQReplyKind = 'msg' | 'event'
+export interface QQReplyContext { reply_to: string; reply_kind: QQReplyKind; received_at: string }
 export interface QQDelivery {
   id: string; app_id: string; user: string; generation?: string; target?: QQTarget; inbound_id?: string; approval_id?: string
-  reply_to?: string; received_at?: string; text: string; buttons?: QQButton[]; created_at: string
+  reply_to?: string; reply_kind?: QQReplyKind; received_at?: string; text: string; buttons?: QQButton[]; created_at: string
   images?: import('./qq-attachments.ts').QQImageRef[]
   parts: { id?: string; text: string; state: QQSendState; attempts: number; seq?: number; active?: boolean; message_id?: string; ref_idx?: string; error?: string
     format?: 'text' | 'markdown' | 'keyboard' | 'image' | 'file'; fallback_error?: string; image?: import('./qq-attachments.ts').QQImageRef }[]

@@ -13,6 +13,8 @@ export interface EffectPayloads {
   qq_send: { id: string }
   /** Download authenticated QQ image inputs and submit once to their fixed master inbox. */
   qq_receive: { id: string; scope: string }
+  /** Process one durably accepted button after its independent transport confirmation. */
+  qq_interaction: { id: string }
   /** A persistent chat reply, without creating a task or execution grant. */
   conversation_message: { conversationId: string; messageId: string }
   /** Explicit, tool-free continuation of saved attachment reads; never replays a business task. */

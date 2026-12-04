@@ -18,7 +18,6 @@ import { GuidanceComposer } from './task-steering.tsx'
 import { TaskAttachmentList, useAttachmentDraft } from './attachments.tsx'
 import { PermissionSelect, usePermissionDraft } from './workflow-permissions.tsx'
 import { TaskWorkRecords } from './work-records.tsx'
-import { TaskDeliveryPanel } from './task-delivery.tsx'
 import { TaskLiveProvider, useTaskLive } from './task-live.tsx'
 
 export { ROLE_NAMES } from '../cluster/configuration-model.ts'
@@ -137,7 +136,6 @@ function TaskDetailContent({ id, back, showGuidance, chatApprovals }: { id: stri
     {chatApprovals && <section className="fc-card"><TaskConversation key={id} id={id} chatOnly approvals /></section>}
     {task.planning?.kind !== 'chat' && <MemoryPanel key={`memory:${id}`} detail={data} />}
     {task.blocker && <Message>{task.stage === 'waiting_input' && data.work_items.some(item => item.attempts) && !task.blocker.startsWith('总控') ? '任务等待处理，请查看总控说明或提交反馈。' : task.blocker}</Message>}
-    {!chatApprovals && <TaskDeliveryPanel detail={data} changed={reload} showResults={false} />}
     {task.planning?.kind === 'self_check' && <section className="fc-card"><h3>子 Agent 可达性自检</h3><p>按本次处理时的 Agent 配置逐项探测独立文本会话。可达只证明本次能响应；业务工具和执行能力仍需独立验收。</p><div className="fc-check-grid">
       {task.planning.checks?.map(check => <div key={check.agent_id ?? check.role} className="fc-check-row" data-status={check.status}><strong>{check.agent_name ?? roleName(check.role)}</strong><span>{check.status === 'reachable' ? '可达' : check.status === 'unreachable' ? '不可达' : '未检查'}</span><p>{check.detail}</p>{check.duration_ms !== undefined && <small>{check.duration_ms} ms · {check.checked_at && date(check.checked_at)}</small>}</div>)}
       {!task.planning.checks?.length && <p>等待总控读取子 Agent 配置…</p>}</div></section>}
@@ -146,6 +144,10 @@ function TaskDetailContent({ id, back, showGuidance, chatApprovals }: { id: stri
     {plan && task.planning?.kind !== 'self_check' && <details className="fc-card fc-task-plan">
       <summary>总控工作计划 <span className="fc-muted">v{plan.revision}</span></summary>
       <p>{plan.steps.some(step => step.role === 'verifier') ? '本轮已安排独立验收。' : '本轮未安排独立验收。'}</p>
+      {plan.steps.some(step => step.reuse_artifact_ids?.length) && <p>本轮复用成果：{[...new Set(plan.steps.flatMap(step => step.reuse_artifact_ids ?? []))].map(id => {
+        const artifact = data.delivery?.artifacts.find(item => item.id === id)
+        return artifact ? `${artifact.name}（版本 ${artifact.revision}）` : '成果版本不可用'
+      }).join('、')}</p>}
       <div className="fc-section-heading"><p>{plan.generated_by ? '由总控 Agent 生成，等待你的阶段确认。' : '历史人工计划；可通过反馈交由总控重新规划。'}</p>{['awaiting_plan_approval', 'preparing_execution', 'awaiting_execution_approval', 'waiting_input'].includes(task.stage) && <Button variant="outline" size="sm" disabled={action.busy} onClick={() => setEditing(true)}>反馈调整</Button>}</div>
       <ol className="fc-plan">{plan.steps.map(step => <li key={step.id}><div className="fc-role-icon"><Icon name={step.role === 'verifier' ? 'shield' : step.role === 'reporter' ? 'message' : 'session'} /></div><div><strong>{step.title}</strong><p>{roleName(step.role)}{step.agent_id ? ` · ${envelope?.bindings?.find(binding => binding.step_id === step.id)?.configuration.agent.name ?? agents.data?.find(agent => agent.id === step.agent_id)?.name ?? '已移除的成员'}` : ''} · {step.id}{step.depends_on.length ? ` · 依赖 ${step.depends_on.join('、')}` : ' · 无前置依赖'}</p><p className="fc-preserve">验收：{step.acceptance}</p></div></li>)}</ol>
       <HistoryReferences taskId={id} steps={plan.steps} />

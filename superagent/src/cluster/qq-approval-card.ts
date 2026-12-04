@@ -20,31 +20,41 @@ function scopeBlocks(scope: ExecutionScope, detail: TaskGroupDetail): string[] {
 
 export function stageApprovalCard(detail: TaskGroupDetail, stage: 'plan' | 'execution', agentName: (id: string) => string | undefined): QQApprovalCard {
   const plan = detail.plan, blocks: string[] = []
+  const combined = stage === 'plan' && Boolean(plan?.hash) && detail.envelope?.plan_hash === plan?.hash
+  const envelope = stage === 'execution' || combined || !plan?.hash ? detail.envelope : undefined
   if (stage === 'plan' && plan) {
-    blocks.push(`计划共 ${plan.steps.length} 步。确认计划后仍需单独确认执行范围。\n${plan.steps.some(step => step.role === 'verifier') ? '本轮已安排独立验收。' : '本轮未安排独立验收。'}`)
+    const intro = combined
+      ? `计划共 ${plan.steps.length} 步。本次将同时确认计划、执行范围与执行者配置，批准后直接开始执行。`
+      : `计划共 ${plan.steps.length} 步。确认计划后仍需单独确认执行范围。`
+    blocks.push(`${intro}\n${plan.steps.some(step => step.role === 'verifier') ? '本轮已安排独立验收。' : '本轮未安排独立验收。'}`)
     const index = (id: string) => { const step = plan.steps.findIndex(step => step.id === id); return step < 0 ? id : `第 ${step + 1} 步` }
     for (const [i, step] of plan.steps.entries()) {
-      const binding = detail.envelope?.bindings?.find(binding => binding.step_id === step.id)?.configuration.agent
+      const binding = envelope?.bindings?.find(binding => binding.step_id === step.id)?.configuration.agent
       blocks.push([`步骤 ${i + 1}：${step.title}`, `执行者：${binding?.name ?? ((step.agent_id && agentName(step.agent_id)) || roleName(step.role))}`,
         `依赖：${step.depends_on.map(index).join('、') || '无'}`, `验收标准：${step.acceptance}`].join('\n'))
       for (const reference of step.references ?? []) blocks.push(`步骤 ${i + 1} 的参考要求：${reference.text}`)
     }
   }
-  const scope = detail.envelope ?? plan?.execution
+  const scope = envelope ?? plan?.execution
   if (scope) blocks.push(...scopeBlocks(scope, detail))
-  if (stage === 'execution') for (const binding of detail.envelope?.bindings ?? []) {
+  if (stage === 'execution' || combined) for (const binding of envelope?.bindings ?? []) {
     const { agent, runtime } = binding.configuration
     const step = plan?.steps.find(step => step.id === binding.step_id)
     blocks.push([`执行者：${agent.name}${step ? ` · ${step.title}` : ''}`, `运行时：${runtimeName(agent.runtime)}`,
       `模型：${agent.model || runtime.model || '原生默认模型'}`, `配置版本：${agent.version}`,
-      ...(agent.skills.length ? [`Skill：${agent.skills.map(skill => skill.name).join('、')}`] : [])].join('\n'))
+      ...(agent.skills?.length ? [`Skill：${agent.skills.map(skill => skill.name).join('、')}`] : [])].join('\n'))
   }
   const brief = (text: string) => Array.from(text).slice(0, 70).join('') + (length(text) > 70 ? '…' : '')
-  const summary = stage === 'plan' && plan ? [`计划概览 · 共 ${plan.steps.length} 步`, plan.steps.some(step => step.role === 'verifier') ? '本轮已安排独立验收。' : '本轮未安排独立验收。',
+  const summary = stage === 'plan' && plan ? [
+    `${combined ? '计划与执行范围概览' : '计划概览'} · 共 ${plan.steps.length} 步`,
+    plan.steps.some(step => step.role === 'verifier') ? '本轮已安排独立验收。' : '本轮未安排独立验收。',
     ...plan.steps.slice(0, 5).map((step, index) => `${index + 1}. ${brief(step.title)}`),
-    ...(plan.steps.length > 5 ? [`其余 ${plan.steps.length - 5} 步见详情。`] : []), '请查看完整验收标准、参考要求及执行范围后决定。'].join('\n')
+    ...(plan.steps.length > 5 ? [`其余 ${plan.steps.length - 5} 步见详情。`] : []),
+    combined ? '本次将同时确认计划、执行范围与执行者配置；请查看完整验收标准、参考要求、执行范围及执行者配置后决定。'
+      : '请查看完整验收标准、参考要求及执行范围后决定。',
+  ].join('\n')
     : '执行范围包含多项内容，请查看完整目录、工具、联网、对外数据和执行者配置后决定。'
-  return { title: stage === 'plan' ? '待确认：任务计划' : '待确认：执行范围', blocks, summary }
+  return { title: combined ? '待确认：计划与执行范围' : stage === 'plan' ? '待确认：任务计划' : '待确认：执行范围', blocks, summary }
 }
 
 const labels: Record<string, string> = { command: '完整命令', cwd: '工作目录', reason: '申请原因', justification: '申请理由',
@@ -64,9 +74,22 @@ function fields(value: unknown, prefix = ''): string[] {
 export function toolApprovalCard(method: string, params: Record<string, unknown>, actor: string, reply?: string): QQApprovalCard {
   // Transport IDs never describe the operation being authorized; all other parameters stay visible.
   const entries = Object.entries(params).filter(([key]) => !['threadId', 'turnId', 'itemId', 'approvalId', 'thread_id', 'turn_id'].includes(key))
+  const brief = (value: unknown, max = 160) => typeof value === 'string' ? Array.from(value.replace(/\s+/g, ' ').trim()).slice(0, max).join('') + (length(value) > max ? '…' : '') : ''
+  const operation = method === 'item/commandExecution/requestApproval' ? '执行命令' : method === 'item/fileChange/requestApproval' ? '修改文件' : method === 'item/tool/requestUserInput' ? '补充回答' : '调用工具'
+  const changes = params.changes && typeof params.changes === 'object' && !Array.isArray(params.changes) ? Object.keys(params.changes) : []
+  const paths = [...new Set([params.path, ...(Array.isArray(params.paths) ? params.paths : []), ...changes].filter((item): item is string => typeof item === 'string'))]
+  const permissions = params.additionalPermissions ?? params.permissions
+  const summary = ['审批事项概览', `执行者：${brief(actor, 60)}；申请${operation}。`,
+    ...(params.command ? [`命令预览：${brief(params.command, 160)}`] : []),
+    ...(params.toolName ?? params.tool ? [`工具：${brief(params.toolName ?? params.tool, 60)}`] : []),
+    ...(params.cwd ? [`工作目录：${brief(params.cwd, 100)}`] : []),
+    ...(params.justification ?? params.reason ? [`申请原因：${brief(params.justification ?? params.reason, 120)}`] : []),
+    ...(paths.length ? [`涉及文件：${paths.slice(0, 3).map(path => brief(path, 60)).join('、')}${paths.length > 3 ? `等 ${paths.length} 项` : ''}`] : []),
+    ...(permissions ? [`申请权限：${brief(fields(permissions).join('；'), 120)}`] : []),
+  ].join('\n')
   return { title: method === 'item/tool/requestUserInput' ? '需要你的补充' : method === 'item/commandExecution/requestApproval' ? '待确认：命令执行' : method === 'item/fileChange/requestApproval' ? '待确认：文件修改' : '待确认：工具操作',
-    summary: '请求包含多项内容，请查看完整详情后处理。',
-    blocks: [`执行者：${actor}`, ...(['item/tool/requestUserInput', 'item/commandExecution/requestApproval', 'item/fileChange/requestApproval'].includes(method) ? [] : [`请求类型：${method}`]),
+    summary: summary + '\n完整操作内容与权限见详情，请完整阅读后决定。',
+    blocks: [summary, `执行者：${actor}`, ...(['item/tool/requestUserInput', 'item/commandExecution/requestApproval', 'item/fileChange/requestApproval'].includes(method) ? [] : [`请求类型：${method}`]),
       ...(reply ? [reply] : []), ...entries.flatMap(([key, value]) => fields(value, `${labels[key] ?? key}：`))] }
 }
 

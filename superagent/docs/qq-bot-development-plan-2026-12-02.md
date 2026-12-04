@@ -292,6 +292,8 @@ P0 需核对的条件是实际账号的 WebSocket/事件可用性、按钮和主
 
 键盘最多五行、每行最多五项，六个菜单按钮以三行排布，动作带 `unsupport_tips`；依据[官方按钮消息文档](https://github.com/tencent-connect/bot-docs/blob/main/docs/develop/api-v2/server-inter/message/trans/msg-btn.md)。布局拒绝只记录键盘诊断，不据此判定 Markdown 无权限。正常 Markdown / 按钮实际成功后分别恢复可用状态。
 
+2026-12-04 修正单聊按钮权限：统一使用 `action.permission.type: 2`，不再把 C2C `user_openid` 填入 `specify_user_ids`，避免 QQ 客户端拦截并提示“没有权限操作”。允许点击不代表获得审批授权；服务端继续核验官方事件中的绑定账号、AppID、绑定代次、请求快照、版本、期限和完整页面送达回执。长审批仍只先发送一张概览卡，点击后依次发送详情；旧消息按钮不会随宿主更新而改变，已失效审批需使用当前新卡。验证和加载状态见[按钮权限修复验收](acceptance-qq-button-permission-2026-12-04.md)。
+
 图片和文件接收由持久 `qq_receive` 工作下载后提交，原消息与内部关联同事务落库，同目标后续正文在附件后排队。只接受官方 HTTPS CDN，公网 DNS 校验并固定地址、禁止跳转、15 秒下载超时；每条最多八个、单个 8 MiB、合计 24 MiB，沿用既有附件解析和所有者检查。DOCX / XLSX 解压最多 32 MiB、4096 项，提取最多 256 KiB；DOCX 内嵌图片和版式不转换，XLSX 记录已有公式缓存且不执行公式，零值与无缓存分开。失败不调用总控，明确回复原因。
 
 成果先从同对话 Artifact 冻结字节，使用 `file_type:1` 图片 / `file_type:4` 文件、`srv_send_msg:false` 上传，再以 `msg_type:7` 发送。保存上传回执及 TTL，重试仅发送未确认分片；未知结果仍需人工确认。解绑后不向旧账号发送，下载链接、上传 `file_info` 不进入普通状态响应或模型上下文。收图、发图、收文件、发文件能力分别根据实际结果记账。

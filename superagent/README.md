@@ -6,6 +6,8 @@ AGENTS memory now follows idle background extraction: native conversations remai
 
 Independent verification follows the user-approved plan. The master may omit a verifier; completed results then explicitly retain `verification=not_requested`. Plans with a verifier still require independent acceptance. Path-backed results retain versions and expected SHA-256 hashes; changed files invalidate current acceptance. Historical metadata is retained without promising recovery of overwritten file bytes. See [optional verifier acceptance](docs/acceptance-optional-verifier-2026-12-03.md).
 
+Delivery candidates belong to the current plan; historical versions require explicit `reuse_artifact_ids` and fresh acceptance. Verification problems are explained by the master in chat, with replies through the existing composer. Files and check history remain in the file menu. See [plan isolation and chat feedback](docs/acceptance-delivery-plan-isolation-2026-12-04.md).
+
 > 本目录是 **AGENTS** 的实现目录。项目整体说明、本地启动和模型接入见[根目录 README](../README.md)及[模型与运行时接入指南](../docs/model-integration.md)。下文保留原 DSH 插件说明与历史开发记录；涉及本机安装、账户及验收的描述仅代表当时记录。
 
 > **Research prototype for reference only, not an official DeepSeek product.** This code grew out of our team's day-to-day development work, with much of the engineering done by coding agents. Treat it as research code, not production-ready software. It may still contain bugs, and its coding style and engineering practices may be inconsistent. Review and adapt it before using it in your own environment.
@@ -33,6 +35,8 @@ The local workspace now provides **新聊天** and **最近对话** for unassign
 Independent conversation/task scopes share up to seven master-call slots; background memory also occupies a slot with its own one-job limit. Ordinary-chat follow-ups automatically attempt native/next-step steering, with an explicit queue choice; queued cards retain guidance and withdrawal. Codex uses native steering, Claude acknowledges original-stream UUIDs, DSH confirms native inbox claims and compatible APIs consume input before their next request. AGY ACP now sends a prompt to the original running session immediately; only its dedicated strict-text stream waits for the current turn. Unknown delivery is never replayed. See [attachment, QQ and live-guidance acceptance](docs/acceptance-attachment-chat-2026-12-02.md).
 
 Images, PDF pages, Office documents and text/code/CSV share per-input budgets rather than a lifetime eight-file limit. Originals stay in the existing attachment archive; ordinary text sends no historical bodies. New and explicitly referenced inputs are selected by ID, with bounded on-demand reads and observations generated in the normal response. Native history containing source bodies is retired at the next logical input boundary with a text handoff. QQ commands support recent conversations, empty-project selection, creating an empty chat and current binding status without invoking an LLM.
+
+QQ buttons persist authenticated clicks before a bounded ACK and domain processing. Approval decisions remain queryable with `审批状态 <编号>` even when result delivery is uncertain. Tool cards include field-derived summaries and retain complete review gates; see [QQ reliability acceptance](docs/acceptance-qq-reliability-2026-12-04.md) for loading status and live-test limits.
 
 Read the numbered documents in order; each builds only on the ones before it.
 

@@ -124,8 +124,10 @@ export class QQDeliveryQueue {
         let receipt: { id: string; ref_idx?: string }
         for (;;) {
           try {
-            receipt = part.image ? await port.sendImage!(row.user, part.image.file_info!, part.seq, part.active ? undefined : row.reply_to)
-              : await port.send(row.user, part.text, part.seq, part.active ? undefined : row.reply_to, buttons, part.format !== 'text')
+            const reply = part.active ? undefined : row.reply_to
+            const replyKind = reply ? row.reply_kind : undefined
+            receipt = part.image ? await port.sendImage!(row.user, part.image.file_info!, part.seq, reply, replyKind)
+              : await port.send(row.user, part.text, part.seq, reply, buttons, part.format !== 'text', replyKind)
             break
           } catch (error) {
             if (part.image || !(error instanceof QQApiError) || error.unknown || error.status === 429 || error.status === 401 || error.status === 0 || error.status >= 500) throw error

@@ -62,7 +62,6 @@ export function NativeRequestCard({ request, detail, changed, onBusyChange }: { 
     {action.error && <Message error>{action.error}</Message>}</section>
 }
 
-import { TaskDeliveryPanel } from './task-delivery.tsx'
 
 type RequestKind = 'plan' | 'execution' | 'prepare' | 'native'
 interface ChatRequest { key: string; title: string; kind: RequestKind; request?: NativeRequest }
@@ -120,12 +119,15 @@ export function ChatApprovals({ id, changed }: { id: string; changed: () => Prom
     else if (item.kind === 'plan' || item.kind === 'execution') content = <>
       <p>{item.kind === 'plan' ? '本次同时确认计划与以下执行范围、Agent 配置。确认后开始执行。' : '本次授权以下执行范围与 Agent 配置。确认后将启动原生工具执行。'}</p>
       <p>{detail.plan?.steps.some(step => step.role === 'verifier') ? '本轮已安排独立验收。' : '本轮未安排独立验收。'}</p>
+      {detail.plan?.steps.some(step => step.reuse_artifact_ids?.length) && <p>本轮复用成果：{[...new Set(detail.plan.steps.flatMap(step => step.reuse_artifact_ids ?? []))].map(id => {
+        const artifact = detail.delivery?.artifacts.find(item => item.id === id)
+        return artifact ? `${artifact.name}（版本 ${artifact.revision}）` : '成果版本不可用'
+      }).join('、')}</p>}
       <ol className="fc-plan">{detail.plan?.steps.map(step => <li key={step.id}><div><strong>{step.title}</strong><p>{roleName(step.role)} · {step.id}{step.depends_on.length ? ` · 依赖 ${step.depends_on.join('、')}` : ''}</p><p className="fc-preserve">验收：{step.acceptance}</p></div></li>)}</ol>
       <Scope detail={detail} /><code className="fc-hash">{item.kind === 'plan' ? `${detail.plan?.hash}\n${detail.envelope?.hash}` : detail.envelope?.hash}</code>
     </>
   }
   return <>
-    {data && <TaskDeliveryPanel detail={data} changed={async () => { await reload(); await changed() }} showResults={false} />}
     {!!requests.length && <div className="fc-chat-approvals" aria-label="群聊待确认请求">{requests.map(item => <div className="fc-approval-bar" key={item.key}>
       <strong><Icon name="shield" /> {item.title}</strong><Button variant="outline" size="sm" disabled={busy} onClick={() => { if (data) { seen.current.add(item.key); setReview({ item, detail: data }) } }}>查看请求</Button>
     </div>)}</div>}

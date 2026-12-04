@@ -1,18 +1,43 @@
 /** Official QQ REST and outbound WebSocket transport; never logs credentials or raw events. */
-import type { QQButton, QQEvent, QQStatus } from './qq-model.ts'
+import type { QQButton, QQEvent, QQReplyKind, QQStatus } from './qq-model.ts'
+import { fetch as networkFetch, WebSocket as NetworkWebSocket } from 'undici'
+import { DEFAULT_PROXY, networkDispatcher } from './network.ts'
+import type { ProxySettings } from './configuration-model.ts'
 
 export class QQApiError extends Error {
-  constructor(readonly status: number, readonly code: number, readonly unknown = false) {
-    super(unknown ? 'QQ 发送结果待核实，未自动重发。' : `QQ 接口失败（HTTP ${status}，错误码 ${code}）。`)
+  constructor(readonly status: number, readonly code: number, readonly unknown = false, readonly diagnostic?: string) {
+    super((unknown ? 'QQ 发送结果待核实，未自动重发。' : `QQ 接口失败（HTTP ${status}，错误码 ${code}）。`) + (diagnostic ? ` ${diagnostic}` : ''))
   }
 }
+/** Keep useful transport codes, never arbitrary exception messages, URLs or headers. */
+function qqDiagnostic(error: unknown, at: number, phase: string, signal?: AbortSignal): string {
+  let cause = error as { code?: unknown; name?: unknown; cause?: unknown } | undefined, code = ''
+  for (let i = 0; cause && i < 4; i++, cause = cause.cause as typeof cause) {
+    if (typeof cause.code === 'string' && /^(?:E(?:CONNRESET|CONNREFUSED|TIMEDOUT|NOTFOUND|AI_AGAIN|PIPE|NETUNREACH|HOSTUNREACH)|UND_ERR_(?:CONNECT_TIMEOUT|HEADERS_TIMEOUT|BODY_TIMEOUT|SOCKET)|CERT_HAS_EXPIRED|DEPTH_ZERO_SELF_SIGNED_CERT|UNABLE_TO_VERIFY_LEAF_SIGNATURE|ERR_TLS_CERT_ALTNAME_INVALID)$/.test(cause.code)) { code = cause.code; break }
+  }
+  const name = signal?.aborted ? signal.reason?.name : (error as { name?: string })?.name
+  const reason = name === 'TimeoutError' || /TIME|TIMEDOUT/.test(code) ? '超时' : name === 'AbortError' ? '请求取消' : code ? '网络连接异常' : phase === '响应解析' ? '响应格式异常' : '网络请求异常'
+  return `${phase}：${reason}${code ? `（${code}）` : ''}；耗时 ${Date.now() - at} ms。`
+}
+function qqWait<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(signal.reason)
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort))
+    if (signal.aborted) abort()
+    else signal.addEventListener('abort', abort, { once: true })
+  })
+}
 export interface QQPort {
-  send(user: string, text: string, seq: number, reply?: string, buttons?: QQButton[], markdown?: boolean): Promise<{ id: string; ref_idx?: string }>
+  send(user: string, text: string, seq: number, reply?: string, buttons?: QQButton[], markdown?: boolean, replyKind?: QQReplyKind): Promise<{ id: string; ref_idx?: string }>
   uploadImage?(user: string, data: string): Promise<{ file_info: string; ttl: number }>
-  sendImage?(user: string, fileInfo: string, seq: number, reply?: string): Promise<{ id: string; ref_idx?: string }>
+  sendImage?(user: string, fileInfo: string, seq: number, reply?: string, replyKind?: QQReplyKind): Promise<{ id: string; ref_idx?: string }>
   uploadFile?(user: string, data: string, name: string): Promise<{ file_info: string; ttl: number }>
+  acknowledge?(id: string): Promise<void>
 }
 export class QQBot implements QQPort {
+  private readonly request: typeof fetch
+  private readonly dispatcher?: ReturnType<typeof networkDispatcher>
   private token?: { value: string; expires: number }
   private refreshing?: Promise<string>
   private socket?: WebSocket
@@ -28,14 +53,26 @@ export class QQBot implements QQPort {
   constructor(readonly appId: string, private readonly secret: string, private readonly sandbox: boolean,
     private readonly event: (event: QQEvent) => void,
     private readonly report: (state: string, error?: string, capability?: keyof QQStatus['capabilities']) => void,
-    private readonly request: typeof fetch = fetch) {}
+    request?: typeof fetch, proxy: ProxySettings = DEFAULT_PROXY) {
+    if (request) this.request = request
+    else {
+      const dispatcher = this.dispatcher = networkDispatcher(proxy)
+      this.request = ((url: Parameters<typeof fetch>[0], init?: RequestInit) => networkFetch(url as string, { ...init, dispatcher } as Parameters<typeof networkFetch>[1])) as unknown as typeof fetch
+    }
+  }
   private async json(url: string, init: RequestInit, sending = false): Promise<Record<string, any>> {
+    const at = Date.now(), signal = AbortSignal.any([this.abort.signal, init.signal ?? AbortSignal.timeout(15000)])
     let response: Response
-    try { response = await this.request(url, { ...init, redirect: 'error', signal: AbortSignal.any([this.abort.signal, AbortSignal.timeout(15000)]) }) }
-    catch { throw new QQApiError(0, 0, sending) }
-    let value: Record<string, any>
-    try { value = await response.json() as Record<string, any> }
-    catch { throw new QQApiError(response.status, 0, sending) }
+    try { signal.throwIfAborted(); response = await qqWait(this.request(url, { ...init, redirect: 'error', signal }), signal) }
+    catch (error) { throw new QQApiError(0, 0, sending, qqDiagnostic(error, at, '请求', signal)) }
+    let value: Record<string, any> = {}
+    let text: string
+    try { text = await qqWait(response.text(), signal) }
+    catch (error) { throw new QQApiError(response.status, 0, sending, qqDiagnostic(error, at, '响应读取', signal)) }
+    try {
+      if (text.trim()) value = (JSON.parse(text) ?? {}) as Record<string, any>
+    }
+    catch (error) { throw new QQApiError(response.status, 0, sending, qqDiagnostic(error, at, '响应解析')) }
     const code = Number(value.code ?? value.err_code ?? 0)
     if (!response.ok || code) throw new QQApiError(response.status, code, sending && response.status >= 500)
     return value
@@ -54,31 +91,42 @@ export class QQBot implements QQPort {
     })().finally(() => { this.refreshing = undefined })
     return this.refreshing
   }
-  private async api(path: string, body?: unknown, method = body === undefined ? 'GET' : 'POST', sending = false) {
-    const token = await this.accessToken()
+  private async api(path: string, body?: unknown, method = body === undefined ? 'GET' : 'POST', sending = false, signal?: AbortSignal) {
+    const at = Date.now()
+    let token: string
+    try { token = await qqWait(this.accessToken(), signal) }
+    catch (error) { if (error instanceof QQApiError) throw error; throw new QQApiError(0, 0, false, qqDiagnostic(error, at, '鉴权等待', signal)) }
     const value = await this.json(`https://${this.sandbox ? 'sandbox.' : ''}api.sgroup.qq.com${path}`, { method,
       headers: { Authorization: `QQBot ${token}`, 'X-Union-Appid': this.appId, 'content-type': 'application/json' },
+      signal,
       ...(body === undefined ? {} : { body: JSON.stringify(body) }) }, sending).catch(error => {
         if (error instanceof QQApiError && (error.status === 401 || [11244, 11241].includes(error.code))) this.token = undefined
         throw error
       })
     return value
   }
-  async send(user: string, text: string, seq: number, reply?: string, buttons?: QQButton[], markdown = true) {
+  async send(user: string, text: string, seq: number, reply?: string, buttons?: QQButton[], markdown = true, replyKind: QQReplyKind = 'msg') {
     if (buttons && buttons.length > 25) throw new QQApiError(400, 40034029)
+    // C2C openids are not keyboard user IDs; QQBridge authenticates callbacks against the binding.
     const rows = [], columns = Math.max(2, Math.ceil((buttons?.length ?? 0) / 5))
-    for (let i = 0; i < (buttons?.length ?? 0); i += columns) rows.push({ buttons: buttons!.slice(i, i + columns).map(button => ({ id: button.token,
+    for (let i = 0; i < (buttons?.length ?? 0); i += columns) rows.push({ buttons: buttons!.slice(i, i + columns).map((button, offset) => ({ id: `btn-${i + offset + 1}`,
       render_data: { label: button.label, visited_label: button.label, style: 1 },
-      action: { type: 1, permission: { type: 0, specify_user_ids: [user] }, data: button.token, unsupport_tips: '请使用文字菜单' } })) })
+      action: { type: 1, permission: { type: 2 }, data: button.token, unsupport_tips: '请使用文字菜单' } })) })
     const keyboard = rows.length ? { content: { rows } } : undefined
     const result = await this.api(`/v2/users/${encodeURIComponent(user)}/messages`, {
       ...(markdown || keyboard ? { msg_type: 2, markdown: { content: text }, ...(keyboard ? { keyboard } : {}) } : { msg_type: 0, content: text }),
-      msg_seq: seq, ...(reply ? { msg_id: reply } : {}),
+      msg_seq: seq, ...(reply ? { [replyKind === 'event' ? 'event_id' : 'msg_id']: reply } : {}),
     }, 'POST', true)
     if (typeof result.id !== 'string' || !result.id) throw new QQApiError(200, 0, true)
     return { id: result.id, ...(typeof result.ext_info?.ref_idx === 'string' ? { ref_idx: result.ext_info.ref_idx } : {}) }
   }
-  async acknowledge(id: string): Promise<void> { await this.api(`/interactions/${encodeURIComponent(id)}`, { code: 0 }, 'PUT') }
+  async acknowledge(id: string): Promise<void> {
+    const interactionId = id.replace(/^INTERACTION_CREATE:/, '')
+    if (!interactionId) throw new QQApiError(400, 0)
+    const deadline = new AbortController(), timer = setTimeout(() => deadline.abort(new DOMException('ACK deadline', 'TimeoutError')), 2000)
+    try { await this.api(`/interactions/${encodeURIComponent(interactionId)}`, { code: 0 }, 'PUT', false, deadline.signal) }
+    finally { clearTimeout(timer) }
+  }
   async uploadImage(user: string, data: string): Promise<{ file_info: string; ttl: number }> {
     const result = await this.api(`/v2/users/${encodeURIComponent(user)}/files`, { file_type: 1, srv_send_msg: false, file_data: data })
     if (typeof result.file_info !== 'string' || !result.file_info) throw new QQApiError(200, 0)
@@ -89,9 +137,9 @@ export class QQBot implements QQPort {
     if (typeof result.file_info !== 'string' || !result.file_info) throw new QQApiError(200, 0)
     return { file_info: result.file_info, ttl: Number(result.ttl) || 300 }
   }
-  async sendImage(user: string, fileInfo: string, seq: number, reply?: string) {
+  async sendImage(user: string, fileInfo: string, seq: number, reply?: string, replyKind: QQReplyKind = 'msg') {
     const result = await this.api(`/v2/users/${encodeURIComponent(user)}/messages`, { msg_type: 7, media: { file_info: fileInfo },
-      msg_seq: seq, ...(reply ? { msg_id: reply } : {}) }, 'POST', true)
+      msg_seq: seq, ...(reply ? { [replyKind === 'event' ? 'event_id' : 'msg_id']: reply } : {}) }, 'POST', true)
     if (typeof result.id !== 'string' || !result.id) throw new QQApiError(200, 0, true)
     return { id: result.id, ...(typeof result.ext_info?.ref_idx === 'string' ? { ref_idx: result.ext_info.ref_idx } : {}) }
   }
@@ -99,6 +147,7 @@ export class QQBot implements QQPort {
   stop(): void {
     this.stopped = true; this.abort.abort(); clearInterval(this.heartbeat); clearTimeout(this.retry); clearTimeout(this.watchdog)
     this.socket?.close(); this.socket = undefined
+    void this.dispatcher?.destroy().catch(() => {})
   }
   private async connect(): Promise<void> {
     if (this.stopped) return
@@ -108,7 +157,7 @@ export class QQBot implements QQPort {
       if (this.stopped) return
       const address = new URL(String(gateway.url))
       if (address.protocol !== 'wss:' || !/(^|\.)qq\.com$/.test(address.hostname)) throw new Error('Invalid gateway')
-      const socket = this.socket = new WebSocket(address)
+      const socket = this.socket = this.dispatcher ? new NetworkWebSocket(address, { dispatcher: this.dispatcher }) as unknown as WebSocket : new WebSocket(address)
       const send = (op: number, d: unknown) => { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ op, d })) }
       this.watchdog = setTimeout(() => socket.close(), 30000)
       socket.onmessage = event => {
@@ -134,7 +183,7 @@ export class QQBot implements QQPort {
             if (packet.t === 'READY' || packet.t === 'RESUMED') {
               this.session = packet.d?.session_id ?? this.session; this.failures = 0; clearTimeout(this.watchdog); this.report('connected')
             } else if (typeof packet.t === 'string' && packet.d && typeof packet.d === 'object') {
-              this.event({ id: String(packet.id ?? packet.d.id ?? ''), type: packet.t, data: packet.d })
+              this.event({ id: String(packet.id || packet.d.id || ''), type: packet.t, data: packet.d })
             }
             // Advance the resume cursor only after the synchronous durable consumer committed.
             if (Number.isSafeInteger(packet.s)) this.sequence = packet.s

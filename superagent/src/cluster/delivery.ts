@@ -28,12 +28,19 @@ export class TaskDelivery {
     const previous = this.repo.cluster!.approvals.list(id).filter(item => item.stage === 'delivery' && item.decision === 'approve').at(-1)
     if (!state.archived_artifact_ids && previous && !state.manifest?.confirmed_at)
       state.archived_artifact_ids = state.artifacts.filter(item => item.created_at <= previous.at).map(item => item.id)
+    // Reconcile pre-fix tasks on read as well: an abandoned plan need not have completed to be history.
+    const group = this.repo.cluster!.groups.get(id), plan = group?.plan_id && this.repo.cluster!.plans.get(group.plan_id)
+    if (plan) {
+      const reused = new Set(plan.steps.flatMap(step => step.reuse_artifact_ids ?? []))
+      state.archived_artifact_ids = [...new Set([...state.archived_artifact_ids ?? [],
+        ...state.artifacts.filter(item => item.plan_hash !== plan.hash && !reused.has(item.id)).map(item => item.id)])]
+    }
     return state
   }
   private save(id: string, state: TaskDeliveryState) { this.repo.cluster!.deliveries.save(id, state) }
-  invalidate(id: string, newRound = false): void {
+  invalidate(id: string, newRound = false, reused: string[] = []): void {
     const state = this.state(id)
-    if (newRound) state.archived_artifact_ids = state.artifacts.map(item => item.id)
+    if (newRound) state.archived_artifact_ids = state.artifacts.filter(item => !reused.includes(item.id)).map(item => item.id)
     delete state.manifest; this.save(id, state)
   }
   /** Only latest versions are offered; old metadata/checks remain, without promising historical bytes. */
@@ -186,12 +193,13 @@ export class TaskDelivery {
     const requested = step.input_files
     const files = requested ? requested.map(input => {
       const expected = normalizeFilePath(input.path).toLowerCase()
-      const file = state.artifacts.findLast(file => sourceStep(file) === input.from_step && file.path?.toLowerCase() === expected)
+      const file = this.candidates(taskId).findLast(file => file.plan_hash === plan.hash && sourceStep(file) === input.from_step && file.path?.toLowerCase() === expected)
       if (!file) throw new ClusterError(409, 'handoff_not_ready', `上游尚未登记输入文件“${input.path}”。`)
       return file
     }) : this.candidates(taskId).filter(file => step.role === 'verifier' || upstream.has(sourceStep(file) ?? ''))
-    if (files.length > 100) throw new ClusterError(409, 'budget_exhausted', '交接文件过多，请在计划中明确本步骤需要的输入文件。')
-    return files
+    const selected = [...new Map([...files, ...state.artifacts.filter(file => step.reuse_artifact_ids?.includes(file.id))].map(file => [file.id, file])).values()]
+    if (selected.length > 100) throw new ClusterError(409, 'budget_exhausted', '交接文件过多，请在计划中明确本步骤需要的输入文件。')
+    return selected
   }
   async handoff(taskId: string, step: PlanStep, signal?: AbortSignal) {
     const group = this.repo.cluster!.groups.get(taskId)!, envelope = this.repo.cluster!.envelopes.get(group.envelope_id!)!

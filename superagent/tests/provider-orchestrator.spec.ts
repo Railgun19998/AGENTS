@@ -10,7 +10,7 @@ let requests: { path: string; body: any; key: string | undefined }[], respond: (
 const cli = vi.fn(async (role: string) => ({ thread_id: `cli-${role}`, turn_id: 'cli-turn', output: { role, reply: 'ready' } }))
 const identity = (key: string) => ({ actor: 'local-owner', idempotency_key: key })
 const headers = (key: string) => ({ 'idempotency-key': key })
-const plan = { title: 'API 生成的计划', steps: [{ id: 'analysis', role: 'analyst', agent_id: 'analyst', title: '分析数据', acceptance: '核对计算', depends_on: [], references: [], input_files: [], output_files: [], write_paths: [] }] }
+const plan = { title: 'API 生成的计划', steps: [{ id: 'analysis', role: 'analyst', agent_id: 'analyst', title: '分析数据', acceptance: '核对计算', depends_on: [], references: [], reuse_artifact_ids: [], input_files: [], output_files: [], write_paths: [] }] }
 beforeEach(async () => {
   cli.mockClear(); host = clusterHost({ run: cli }); settings = new ClusterSettings(host.store); requests = []; status = 200
   respond = () => ({ response: { title: 'API 回复', reply: '使用用户选择的模型' } })

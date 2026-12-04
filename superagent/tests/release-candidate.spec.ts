@@ -44,6 +44,13 @@ it('backs up a candidate made from the current complete app', () => {
   const h = fixture(), result = h.run('prepare')
   expect(result.code, result.output).toBe(0); expect(h.backups()).toHaveLength(1)
 })
+it('retains the same provenance and idle gates for the QQ reliability phase', () => {
+  const h = fixture('qq-reliability')
+  expect(h.run('prepare').code).toBe(0)
+  writeFileSync(join(h.app, 'shared.js'), 'concurrent change')
+  const result = h.run('guard')
+  expect(result.code).not.toBe(0); expect(result.output).toContain('Live app changed after candidate creation')
+})
 it('rejects a legacy candidate without source provenance before creating a backup', () => {
   const h = fixture(); rmSync(h.manifest)
   const result = h.run('prepare')
@@ -84,8 +91,8 @@ it('installs a verified fresh candidate while preserving unrelated files', () =>
   expect(readFileSync(join(h.app, 'local-host.js'), 'utf8')).toBe('new host')
   expect(readFileSync(join(h.app, 'shared.js'), 'utf8')).toBe('old shared')
 })
-it('runs the same source, backup and install guards for planning-files', () => {
-  const h = fixture('planning-files')
+it.each(['planning-files', 'qq-button-permission'])('runs the same source, backup and install guards for %s', phase => {
+  const h = fixture(phase)
   for (const mode of ['prepare', 'guard', 'install']) {
     const result = h.run(mode); expect(result.code, result.output).toBe(0)
   }

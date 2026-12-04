@@ -28,6 +28,8 @@ export interface PlanStep {
   acceptance: string
   depends_on: string[]
   references?: HistoryReference[]
+  /** Exact historical versions explicitly included in this plan; acceptance must be repeated. */
+  reuse_artifact_ids?: string[]
   input_files?: { path: string; from_step: string }[]
   output_files?: string[]
   /** Project-relative files or directory prefixes; absent means unknown/exclusive. */

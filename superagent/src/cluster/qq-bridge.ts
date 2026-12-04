@@ -2,16 +2,16 @@
 import { randomBytes, randomUUID, createHash } from 'node:crypto'
 import { z } from 'zod'
 import type { Store } from '../app/store.ts'
-import type { Effects } from '../app/effects.ts'
+import { Later, type Effects } from '../app/effects.ts'
 import type { EngineForCluster } from '../core/engine.ts'
 import type { Orchestrator } from './orchestrator.ts'
 import type { NativeDispatcher } from '../executor/dispatcher.ts'
 import { ClusterError, type CommandIdentity, type TaskMessage } from './model.ts'
 import { RuntimeSecrets } from './runtime-secrets.ts'
-import { QQBot, qqIndex, type QQPort } from './qq-bot.ts'
+import { QQApiError, QQBot, qqIndex, type QQPort } from './qq-bot.ts'
 import { QQDeliveryQueue, qqDeliveries } from './qq-delivery.ts'
 import { QQApprovals } from './qq-approvals.ts'
-import type { QQBinding, QQButton, QQConfig, QQDelivery, QQEvent, QQInbound, QQSource, QQStatus, QQTarget } from './qq-model.ts'
+import type { QQBinding, QQButton, QQConfig, QQDelivery, QQEvent, QQInbound, QQReplyContext, QQSource, QQStatus, QQTarget } from './qq-model.ts'
 import type { ConversationMessage } from './conversations.ts'
 import { saveConversationMessage } from './conversation-store.ts'
 import { family } from '../kv.ts'
@@ -19,10 +19,16 @@ import { QQAttachments, type QQImageInput, type QQImageDownload, type QQImageRef
 import { readArtifact } from './visuals.ts'
 import { taskSteering } from './steering.ts'
 import { assistantMessages, getOutputInput } from './assistant-messages.ts'
+import { ClusterSettings } from './configuration.ts'
 
 const inbound = family<QQInbound>('qq-inbound:')
 interface ImageInbox { row: QQInbound; text: string; images: QQImageInput[]; state: 'queued' | 'done' | 'failed' | 'cancelled' }
 interface QQDraft { text: string; id: string; generation: string; images?: QQImageInput[]; delivery?: QQInbound['delivery'] }
+interface InteractionInbox {
+  app_id: string; user: string; generation: string; event: QQEvent
+  state: 'pending' | 'done' | 'cancelled'; ack: 'pending' | 'sending' | 'sent' | 'failed' | 'unknown'
+}
+const interactions = family<InteractionInbox>('qq-interaction:')
 const imageInbox = family<ImageInbox>('qq-image-inbox:')
 const hash = (text: string) => createHash('sha256').update(text).digest('hex')
 const configKey = 'qq-config', bindingKey = 'qq-binding', codeKey = 'qq-binding-code', menuKey = 'qq-menu', draftKey = 'qq-draft'
@@ -45,6 +51,7 @@ export class QQBridge {
   private connection = 'disabled'
   private error?: string
   private closed = false
+  private readonly ackFlights = new Map<string, Promise<void>>()
   private readonly capabilities: QQStatus['capabilities'] = { authentication: 'unknown', c2c: 'unknown', markdown: 'unknown', keyboard: 'unknown', proactive: 'unknown', reference: 'unknown', image_receive: 'unknown', image_send: 'unknown', file_receive: 'unknown', file_send: 'unknown' }
   private readonly capabilityDetails: NonNullable<QQStatus['capability_details']> = {}
   constructor(private readonly store: Store, private readonly engine: EngineForCluster, private readonly orchestrator: Orchestrator,
@@ -53,14 +60,27 @@ export class QQBridge {
     this.delivery = new QQDeliveryQueue(store, effects, () => this.transport, () => this.binding(), () => this.config().enabled && !this.closed,
       row => this.annotate(row), (name, state, detail) => { this.capabilities[name] = state; this.capabilityDetails[name] = detail },
       id => this.approvals.valid(id), (row, ref, index) => this.images.output(ref, row.target!, `qq-image-output:${row.id}:${index}`))
-    this.approvals = new QQApprovals(store, engine, orchestrator, native, owner, (id, target, text, buttons) => {
+    this.approvals = new QQApprovals(store, engine, orchestrator, native, owner, (id, target, text, buttons, reply) => {
       const bound = this.binding()
       if (!bound) return
-      this.delivery.enqueue({ id, app_id: bound.app_id, user: bound.user, generation: bound.generation, target, text, buttons,
+      this.delivery.enqueue({ id, app_id: bound.app_id, user: bound.user, generation: bound.generation, target, text, buttons, ...reply,
         ...(id.startsWith('approval:') ? { approval_id: id.split(':')[1] } : {}) })
     }, id => this.store.get(qqDeliveries(id))?.state === 'sent')
     effects.handle('qq_receive', async ({ id }) => this.receiveImages(id), { ordered: true, scope: payload => payload.scope,
       limit: () => 7, ready: () => this.config().enabled && !this.closed, quiet: true })
+    effects.handle('qq_interaction', async ({ id }) => {
+      const row = this.store.get(interactions(id))
+      if (!row || row.state !== 'pending') return
+      await (this.ackFlights.get(id) ?? this.confirmInteraction(id))
+      if (this.closed) throw new Later()
+      this.store.atomic(() => {
+        const bound = this.binding()
+        if (!this.config().enabled || this.config().app_id !== row.app_id || bound?.generation !== row.generation || bound.user !== row.user) row.state = 'cancelled'
+        else { this.process(row.event, row.app_id); row.state = 'done' }
+        // Reload ACK state written while awaiting the transport.
+        this.store.set(interactions(id), { ...row, ack: this.store.get(interactions(id))!.ack })
+      })
+    }, { ordered: true, ready: () => this.config().enabled && !this.closed && !!this.transport, quiet: true })
   }
   config(): QQConfig { return this.store.get<QQConfig>(configKey) ?? { enabled: false, app_id: '', sandbox: false, version: 0 } }
   binding(): QQBinding | undefined { return this.store.get<QQBinding>(bindingKey) }
@@ -97,6 +117,10 @@ export class QQBridge {
   }
   revokeCode(): void { this.store.delete(codeKey) }
   private cancelInputs(): void {
+    for (const key of this.store.keys(interactions)) {
+      const row = this.store.get(key)!
+      if (row.state === 'pending') { row.state = 'cancelled'; this.store.set(key, row); this.effects.cancel('qq_interaction', key.slice(interactions.prefix.length)) }
+    }
     for (const key of this.store.keys(imageInbox)) {
       const row = this.store.get(key)!
       if (row.state === 'queued') { row.state = 'cancelled'; row.images = []; this.store.set(key, row); this.effects.cancel('qq_receive', row.row.id) }
@@ -112,6 +136,13 @@ export class QQBridge {
   }
   start(port?: QQPort): void {
     this.closed = false; this.delivery.recover()
+    for (const key of this.store.keys(interactions)) {
+      const row = this.store.get(key)!
+      if (row.ack === 'sending' && !this.ackFlights.has(key.slice(interactions.prefix.length))) {
+        row.ack = 'unknown'; this.store.set(key, row)
+        this.record('interaction_ack_error', '宿主在按钮确认期间退出，确认结果未知；保留原点击且不重复执行已处理审批。')
+      }
+    }
     if (port) { this.transport = port; this.connection = 'test'; return }
     this.restart(); this.timer ??= setInterval(() => { try { this.reconcile() } catch { this.error = 'QQ 状态同步失败，请查看会话与投递记录。' } }, 1000)
     this.timer.unref()
@@ -158,7 +189,7 @@ export class QQBridge {
       else this.connection = state
       if (error) this.error = error
       if (state === 'connected') this.error = undefined
-    })
+    }, undefined, new ClusterSettings(this.store, this.secretsFile).harness().proxy)
     this.transport = this.bot; this.bot.start()
   }
   private record(kind: string, text: string): void {
@@ -195,10 +226,52 @@ export class QQBridge {
   }
   /** Called only by the authenticated official transport, never exposed as a local JSON endpoint. */
   receive(event: QQEvent, appId = this.config().app_id): void {
+    if (event.type !== 'INTERACTION_CREATE') { this.process(event, appId); return }
+    if (this.closed || !this.config().enabled || appId !== this.config().app_id || !event.id || event.id.length > 2000) return
+    const data = event.data, bound = this.binding(), user = data.user_openid ?? data.openid ?? data.data?.resolved?.user_id
+    if (typeof user !== 'string' || !user || user.length > 200 || !bound || bound.user !== user || bound.app_id !== appId
+      || data.group_openid || data.guild_id || data.group_member_openid || data.chat_type !== undefined && data.chat_type !== 2 || data.scene !== undefined && data.scene !== 'c2c') return
+    const id = hash(`${appId}:${user}:${event.type}:${event.id}`)
+    if (this.store.get(interactions(id)) || this.store.get('qq-seen:' + id)) return
+    const text = data.data?.resolved?.button_data ?? data.data?.resolved_value
+    if (typeof text !== 'string' || !text.trim() || text.length > 16000) return
+    const accepted: QQEvent = { id: event.id, type: event.type, data: { user_openid: user,
+      id: typeof data.id === 'string' ? data.id : event.id, timestamp: typeof data.timestamp === 'string' ? data.timestamp : new Date().toISOString(),
+      data: { resolved: { button_data: text } } } }
+    this.store.atomic(() => {
+      this.store.set(interactions(id), { app_id: appId, user, generation: bound.generation, event: accepted, state: 'pending', ack: 'pending' })
+      this.effects.enqueue('qq_interaction', id, { id })
+      this.store.afterCommit(() => {
+        const flight = this.confirmInteraction(id)
+        this.ackFlights.set(id, flight)
+        void flight.finally(() => this.ackFlights.delete(id)).catch(() => {})
+      })
+    })
+  }
+  private async confirmInteraction(id: string): Promise<void> {
+    const row = this.store.get(interactions(id)), bound = this.binding()
+    if (!row || row.ack !== 'pending' || bound?.generation !== row.generation || bound.user !== row.user) return
+    const port = this.transport?.acknowledge ? this.transport : this.bot
+    if (!port?.acknowledge) return
+    row.ack = 'sending'; this.store.set(interactions(id), row)
+    const at = Date.now(), interactionId = String(row.event.data.id).replace(/^INTERACTION_CREATE:/, '')
+    try {
+      await port.acknowledge(interactionId)
+      row.ack = 'sent'; this.store.set(interactions(id), { ...this.store.get(interactions(id))!, ack: row.ack })
+      this.record('interaction_ack', `按钮点击已确认（${interactionId}）；耗时 ${Date.now() - at} ms。`)
+    } catch (error) {
+      row.ack = error instanceof QQApiError && error.status > 0 ? 'failed' : 'unknown'; this.store.set(interactions(id), { ...this.store.get(interactions(id))!, ack: row.ack })
+      const detail = error instanceof QQApiError ? error.message : '确认接口异常。'
+      this.record('interaction_ack_error', `按钮回调确认失败（${interactionId}）：${detail} 审批结果独立保存，可发送“审批状态 <编号>”查询。`)
+    }
+  }
+  private process(event: QQEvent, appId: string): void {
     if (this.closed || !this.config().enabled || appId !== this.config().app_id || !event.id) return
     if (!['C2C_MESSAGE_CREATE', 'INTERACTION_CREATE', 'C2C_MSG_REJECT', 'C2C_MSG_RECEIVE', 'FRIEND_DEL'].includes(event.type)) return
     const data = event.data
-    const user = event.type === 'INTERACTION_CREATE' ? data.user_openid ?? data.data?.resolved?.user_id : data.author?.user_openid ?? data.openid
+    const user = event.type === 'INTERACTION_CREATE'
+      ? data.user_openid ?? data.openid ?? data.data?.resolved?.user_id
+      : data.author?.user_openid ?? data.openid
     if (typeof user !== 'string' || !user || user.length > 200 || data.group_openid || data.guild_id || data.group_member_openid) return
     const externalId = event.type === 'C2C_MESSAGE_CREATE' ? String(data.id ?? '') : event.id
     if (!externalId || externalId.length > 2000) return
@@ -207,10 +280,14 @@ export class QQBridge {
     this.store.atomic(() => {
       const at = new Date().toISOString(), receivedAt = typeof data.timestamp === 'string' && Number.isFinite(Date.parse(data.timestamp))
         ? new Date(Math.min(Date.now(), Date.parse(data.timestamp))).toISOString() : at
-      const bound = this.binding(), text = String(event.type === 'INTERACTION_CREATE' ? data.data?.resolved?.button_data ?? '' : data.content ?? '').trim()
+      const bound = this.binding()
+      const text = String(event.type === 'INTERACTION_CREATE' ? data.data?.resolved?.button_data ?? data.data?.resolved_value ?? '' : data.content ?? '').trim()
+      const replyContext: QQReplyContext | undefined = event.type === 'INTERACTION_CREATE'
+        ? { reply_to: externalId, reply_kind: 'event', received_at: receivedAt }
+        : event.type === 'C2C_MESSAGE_CREATE' ? { reply_to: externalId, reply_kind: 'msg', received_at: receivedAt } : undefined
       const reply = (content: string, buttons?: QQButton[], target?: QQTarget) => {
         this.delivery.enqueue({ id: 'control:' + key, app_id: appId, user, generation: this.binding()?.user === user ? this.binding()!.generation : undefined,
-          text: content, buttons, target, reply_to: event.type === 'C2C_MESSAGE_CREATE' ? externalId : undefined, received_at: receivedAt })
+          text: content, buttons, target, ...replyContext })
         this.record('control', content)
       }
       this.store.set('qq-seen:' + key, { at })
@@ -230,11 +307,10 @@ export class QQBridge {
       if (event.type === 'C2C_MSG_REJECT' || event.type === 'C2C_MSG_RECEIVE') {
         bound.proactive = event.type === 'C2C_MSG_RECEIVE'; this.store.set(bindingKey, bound); this.capabilities.proactive = bound.proactive ? 'available' : 'unavailable'; return
       }
-      if (event.type === 'INTERACTION_CREATE') this.store.afterCommit(() => { void this.bot?.acknowledge(event.id).catch(() => {}) })
       try {
-        if (/^(允许|拒绝|回答|查看审批)(\s|$)/.test(text)) { const response = this.approvals.respond(bound, text); if (response) reply(response); return }
+        if (/^(允许|拒绝|回答|查看审批|审批状态)(\s|$)/.test(text)) { const response = this.approvals.respond(bound, text, replyContext); if (response) reply(response); return }
         if (['帮助', '/帮助', '/help'].includes(text)) {
-          reply('远控命令：\n最近对话 / 切换对话 / 切换聊天\n切换任务\n列出项目 / 按项目查找\n选择 N / 切换 N / 进入项目 N\n下一页 / 上一页\n新建对话 [名称]\n当前状态 / 当前聊天\n引导 <内容> / 排队 <内容>\n命令由宿主处理，不调用聊天模型。'); return
+          reply('远控命令：\n最近对话 / 切换对话 / 切换聊天\n切换任务\n列出项目 / 按项目查找\n选择 N / 切换 N / 进入项目 N\n下一页 / 上一页\n新建对话 [名称]\n当前状态 / 当前聊天\n审批状态 <编号>\n引导 <内容> / 排队 <内容>\n命令由宿主处理，不调用聊天模型。'); return
         }
         if (['当前聊天', '当前状态', '/当前'].includes(text)) {
           const project = bound.project_id ? this.store.cluster.projects.get(bound.project_id)?.name ?? '项目已不可用' : bound.target?.project ?? '未分配项目'

@@ -1,6 +1,6 @@
 # 模型与运行时接入指南
 
-核对日期：2026-12-03（香港时间）。依据当前源码及开发文档 1.82；历史验收记录按各自范围引用。本地模型回归使用隔离兼容端点，真实本地模型推理单独验收。
+核对日期：2026-12-04（香港时间）。依据当前源码及开发文档 1.92；历史验收记录按各自范围引用。本地模型回归使用隔离兼容端点，真实本地模型推理单独验收。
 
 ## 中间输出与输入归属合同（1.77）
 
@@ -145,6 +145,8 @@ AGY 的专用 stream-json 仅支持文字，继续用于文本检测、整理和
 
 2026-12-01 的 1.58 验收已完成 13 个功能文件 251 项及独立 6 项文档检查，AGY 正式计划 / 任务群聊真实合成识图通过；Codex 同轮真实计划超时未计为通过，Claude / API 仍为受控协议或本地端点验证。详见[图片输入补齐验收](../superagent/docs/acceptance-planning-vision-2026-12-01.md)，不能将接入状态或协议通过扩大为全部真实账号识图通过。
 
+2026-12-04 的 M2+M3 联合验收补充核实了 Codex（`gpt-6.1-sol`）、AGY（`gemini-4-neon-high`）与模型 API（`deepseek-flash`）对隔离随机标记文件与本轮小图的真实读取，以及下轮纯文字不重发旧图；Claude、DSH 与本地 API 因未配置模型，真实账号验收仍为 unavailable，不扩大为已真实验收。
+
 ### 3.2 按调用用途组装提示词与成果
 
 `ReasoningConfiguration.prompt_purpose` 由宿主为每次调用选择，区别于任务持久化的计划模式。`agent-instructions.ts`、`agent-defaults.ts` 和 `master-prompts.ts` 共用总控身份及场景规则；新增适配器应接入现有组装和调用输入，不能把完整规划提示词固定注入所有调用。
@@ -152,15 +154,15 @@ AGY 的专用 stream-json 仅支持文字，继续用于文本检测、整理和
 | 调用用途 | 必须保持的行为 |
 | --- | --- |
 | `chat` | 普通总控对话可使用当前运行时工具；按本条消息的权限执行，禁止原生子 Agent 委派 |
-| `plan` | 生成待确认计划，选择具体成员并复用已完成成果；本轮不执行业务工具 |
-| `task_message` | 回复、转交或申请当前可用控制；只向明确活动目标转交，操作生效以宿主回执为准 |
+| `plan` | 生成待确认计划，选择具体成员、声明步间文件交接与写入范围，并复用已完成成果；使用 `master_readonly` 只读查看项目、按需处理原件及检索公开资料，不写入文件、不执行业务命令、不产生执行授权 |
+| `task_message` | 使用 `master_readonly` 只读查看项目、按需处理原件及检索公开资料（查看后直接答复，不因读取触发 replan）；按完整意图回复、转交或申请当前可用控制，只向明确活动目标转交，操作生效以宿主回执为准 |
 | `diagnostic` / `preflight_failure` | 依据真实错误解释失败与未启动事项，不把超时猜成额度问题，不自动重试或放宽权限 |
-| `result` | 保留成果对应关系、事实与验证边界；确认交付后的收尾只说明结果，不执行或重规划 |
+| `result` | 保留成果对应关系、事实与验证边界；自动完成或历史确认后的收尾只说明结果，不执行或重规划 |
 | `self_check` / `memory` / `project_memory` / `permission_review` / `format_correction` | 使用对应专项输入、Schema 与无业务工具约束，不混入一般聊天或规划任务 |
 
 总控普通聊天、任务消息、验收说明和交付收尾共用 `RESULT_REPORTING_INSTRUCTIONS`：正文说明完成内容、检查和未完成 / 未验证事项；文件清单由宿主程序观察及汇总，关键文件可保留简短文件名链接，用户明确索要或说明需要时再展开路径。不要求模型伪造或完整枚举程序未观察到的文件，也不修改手写 `agent_md`、模型、Skills 和子 Agent 的结构化报告合同。完整前后文见[总控提示词修改清单](../superagent/docs/master-file-summary-prompts-2026-12-01.md)。
 
-新适配器须保留原生文件工具事件、实际成果路径和版本标识，供程序观察、预览及下载；自然语言“已创建文件”不是文件证据。普通聊天汇总绑定当次工具答复，正式任务汇总绑定用户确认交付后的总控收尾答复，后续追问不移动旧快照。当前不从旧回复补挂历史卡片。容器内部文件不由宿主递归扫描，已登记成果仍使用冻结版本。统计容量及验证范围见[文件汇总验收](../superagent/docs/acceptance-file-summary-2026-12-01.md)。
+新适配器须保留原生文件工具事件、实际成果路径和版本标识，供程序观察、预览及下载；自然语言“已创建文件”不是文件证据。普通聊天汇总绑定当次工具答复，正式任务汇总绑定自动完成或历史确认后的总控收尾答复，后续追问不移动旧卡片快照。当前不从旧回复补挂历史卡片。容器内部文件不由宿主递归扫描；已登记成果按原路径、revision 与 SHA-256 核对并区分未验收工作版（不再新增大文件成果冻结字节快照，仅保留历史兼容），开始续写、内容变化或移除会使当前验收失效（保留历史验收记录并拒绝按旧验收版本下载，恢复旧字节不自动复活旧验收）。统计容量与验收范围见[文件汇总验收](../superagent/docs/acceptance-file-summary-2026-12-01.md)与[M2+M3验收](../superagent/docs/acceptance-native-file-m3-2026-12-04.md)。
 
 ### 3.3 原生会话恢复与 AGY 历史回放
 
@@ -248,7 +250,7 @@ interface LiveTurn {
 | `src/cluster/agent-defaults.ts` | 默认 Agent 文本、运行时名称和准确的能力说明 |
 | `src/cluster/runtime-account.ts`、`runtime-usage.ts` | 如协议提供账户和额度，再实现对应读取；不支持时明确返回 |
 | `src/cluster/token-usage.ts` | 提供商归属与 Token 回报，不根据模型名称猜供应商 |
-| `src/cluster/file-changes.ts`、`file-links.ts`、`src/executor/adapters/native-session.ts` | 实际工具事件、宿主文件观察、结果绑定及本地预览；保留结构化成果与冻结版本 |
+| `src/cluster/file-changes.ts`、`file-links.ts`、`delivery.ts`、`file-handoff.ts`、`src/executor/adapters/native-session.ts` | 实际工具事件、宿主文件观察、步骤文件交接、结果绑定及本地预览；保留结构化成果与路径 / revision / SHA-256 登记（变化或移除使当前验收失效，区分未验收工作版） |
 | `src/client/cluster-profiles.tsx`、`agent-model-picker.tsx` 等 | 配置表单、运行时允许列表、模型、能力与错误展示 |
 | `src/app/cluster-http.ts` | 接入与 Agent 保存 / 模型接口、字段校验、版本及幂等请求，保持 HTTP 响应不回显密钥 |
 | `tests/`、`docs/007-architecture.md` | 协议夹具、功能测试与源码 / 测试索引同步 |
@@ -299,11 +301,11 @@ interface LiveTurn {
 - [ ] 工具开始 / 结果、批准 / 拒绝 / 过期、提问与真实回执；无工具文本调用不执行工具。
 - [ ] 取消与进程清理、结束后的迟到响应；如支持引导，再测试目标绑定、拒绝和未知状态。
 - [ ] 附件 / 图片 / 成果按声明能力工作，无法识图时明确失败。
-- [ ] 普通聊天、正式计划、聊天转计划、任务群聊与后续补图分别核验；无工具调用接收实际图片 / PDF 页图，同时保持工具拒绝与原授权。
+- [ ] 普通聊天、正式计划、聊天转计划、任务群聊与后续补图分别核验；规划 / 任务讨论（`master_readonly` 只读查看）及无工具调用按需接收实际图片 / PDF 页图与路径原件，同时保持写入 / 业务执行拒绝与原授权。
 - [ ] 密钥不进入 HTTP、事件、SQLite 回执、错误与成果文件；Token 不重复统计。
 - [ ] 普通聊天禁止原生子 Agent；专项提示词、停止状态、风险审查与格式纠正不获得业务工具或隐含新授权。
 - [ ] 原生续会话只补新增上下文，AGY 历史回放不作当前答案 / 工具；本轮工具、审批、模式漂移仍按规则拒绝。
-- [ ] 工具事件、实际文件变化、成果冻结版本和链接可核对；程序卡片与模型自述区分，不补造历史文件清单。
+- [ ] 工具事件、实际文件变化、成果路径 / revision / SHA-256 登记（含变化或移除后验收失效与工作版区分）和链接可核对；程序卡片与模型自述区分，不补造历史文件清单。
 - [ ] 额度打开 / 刷新 / 重试共用 300 秒冷却，失败、并发和重开保持；额度、余额与 Token 口径分别核对。
 - [ ] 故障恢复、未知副作用不重放、界面刷新后状态与缓存一致。
 - [ ] 类型检查、相关测试和两种构建；真实账户结果与夹具测试结果分别说明。
@@ -314,7 +316,7 @@ interface LiveTurn {
 | --- | --- |
 | 模型目录与配置 | `tests/agent-models.spec.ts`、`tests/cli-models.spec.ts`、`tests/codex-models.spec.ts`、`tests/role-models.spec.ts` |
 | 推理、Schema 与专项提示词 | `tests/provider-reasoner.spec.ts`、`tests/codex-reasoner.spec.ts`、`tests/output-format.spec.ts`、`tests/runtime-output-format.spec.ts`、`tests/master-prompts.spec.ts` |
-| 工具与图片 | `tests/native-execution.spec.ts`、`tests/runtime-tools.spec.ts`、`tests/chat-native-tools.spec.ts`、`tests/planning-vision.spec.ts` |
+| 工具与图片 | `tests/native-execution.spec.ts`、`tests/runtime-tools.spec.ts`、`tests/chat-native-tools.spec.ts`、`tests/planning-vision.spec.ts`、`tests/file-handoff.spec.ts`、`tests/native-file-m3.spec.ts` |
 | 引导、恢复与用量 | `tests/steering.spec.ts`、`tests/provider-usage.spec.ts`、`tests/provider-usage-ui.spec.tsx`、`tests/token-usage.spec.ts` |
 
 开发新适配器须运行上表适用检查、类型检查及本机 / 插件构建；仅修改本文时检查文档、链接与源码引用，不额外触发真实模型、额度查询或服务更新。完整项目说明见[根目录 README](../README.md)、[开发文档](../开发文档.md)和[架构与测试索引](../superagent/docs/007-architecture.md)。

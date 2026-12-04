@@ -2,7 +2,7 @@
 import { useState } from 'react'
 import type { TaskGroupDetail } from '../cluster/model.ts'
 import { Button, Modal } from './controls.tsx'
-import { Message, useMutation } from './cluster-actions.tsx'
+import { Message } from './cluster-actions.tsx'
 import type { DeliveryArtifact, TaskDeliveryState } from '../cluster/delivery-model.ts'
 
 export function resultUrl(taskId: string, artifactId: string, action: 'preview' | 'download' | 'working', revision?: number, accepted = false) {
@@ -58,21 +58,4 @@ export function DeliveryResults({ detail, compact = false }: { detail: TaskGroup
       {preview && <iframe title={preview.name} src={resultUrl(detail.task.id, preview.id, 'preview', preview.revision, !!preview.file && !!state.manifest && state.manifest.verification !== 'not_requested' && state.manifest.artifact_ids.includes(preview.id))} sandbox="allow-scripts" style={{ width: '100%', height: '65vh', border: 0 }} />}
     </Modal>
   </div>
-}
-export function TaskDeliveryPanel({ detail, changed, showResults = true }: { detail: TaskGroupDetail; changed: () => Promise<unknown>; showResults?: boolean }) {
-  const [feedback, setFeedback] = useState('')
-  const action = useMutation(changed), stage = detail.task.stage
-  if (!['verifying', 'awaiting_delivery_approval', 'completed'].includes(stage)) return null
-  if (!showResults && stage !== 'verifying') return null
-  return <section className="fc-card" aria-label={showResults ? '成果与交付' : '验收与交付'}><h3>{showResults ? '成果与交付' : '验收与交付'}</h3>
-    {showResults ? <DeliveryResults detail={detail} /> : <p>成果文件与验收记录已收纳到右上角的文件列表。</p>}
-    {stage === 'verifying' && detail.task.blocker && <Message>{detail.task.blocker}</Message>}
-    {stage === 'verifying' && <form className="fc-form" onSubmit={event => {
-      event.preventDefault()
-      void action.mutate('POST task-groups/:id/plan-requests', { id: detail.task.id, body: { expected_version: detail.task.version,
-        feedback: `请复用已完成工作和已有成果；根据独立验收记录仅安排必要返工、成果整理及独立复验。不要重复运行已完成且无需修改的步骤。${feedback ? '\n用户反馈：' + feedback : ''}` } })
-    }}><label>修改或验收要求<textarea rows={3} maxLength={12000} value={feedback} onChange={event => setFeedback(event.target.value)} placeholder="说明需要修改的内容；留空则由总控补充缺少的验收。" /></label>
-      <Button variant="outline" type="submit" disabled={action.busy}>交给总控安排返工或补充验收</Button></form>}
-    {action.error && <Message error>{action.error}</Message>}
-  </section>
 }

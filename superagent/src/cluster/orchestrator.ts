@@ -463,7 +463,7 @@ export class Orchestrator {
         if (this.closed || signal.aborted || ended(fresh)) throw new Error('总控回复轮次已结束。')
       }, inspection, ['orchestrator', JSON.stringify({ purpose: 'task_message',
         goal: task.goal, message: message.text, mode, stage: detail.task.stage, work_items: detail.work_items, memory_context: memory,
-        planning_failure: detail.task.planning?.error, planning_diagnostic: detail.task.planning?.diagnostic, delivery: detail.delivery,
+        planning_failure: detail.task.planning?.error, planning_diagnostic: detail.task.planning?.diagnostic, delivery: detail.delivery, blocker: detail.task.blocker,
         ...(['verifying', 'awaiting_delivery_approval', 'completed'].includes(stage) ? { delivery_instruction: MASTER_DELIVERY_STATUS_INSTRUCTIONS } : {}),
         reporting_instruction: RESULT_REPORTING_INSTRUCTIONS,
         project_memory: this.projectMemory.context(task),
@@ -716,7 +716,7 @@ export class Orchestrator {
         if (this.closed || signal.aborted || !current()) throw new Error('总控回复轮次已结束或执行授权已撤销。')
       }, this.taskReasoner(group.id, master.runtime), ['orchestrator', JSON.stringify({
         purpose: 'master_communication', goal: group.goal, stage: pending.group.stage, work_items: detail.work_items,
-        source_work_item: ticket!.title, questions, delivery: detail.delivery,
+        source_work_item: ticket!.title, questions, delivery: detail.delivery, blocker: pending.group.blocker,
         delivery_instruction: MASTER_DELIVERY_STATUS_INSTRUCTIONS,
         reporting_instruction: RESULT_REPORTING_INSTRUCTIONS,
         instruction: MASTER_RESULT_INSTRUCTIONS,

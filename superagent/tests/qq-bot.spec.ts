@@ -1,13 +1,62 @@
 /** Official wire shapes and recovery, without connecting to QQ. */
 import { afterEach, expect, it, vi } from 'vitest'
 import { QQApiError, QQBot, qqIndex } from '../src/cluster/qq-bot.ts'
+import { createServer } from 'node:http'
 
 const bots: QQBot[] = []
-afterEach(() => { for (const bot of bots.splice(0)) bot.stop(); vi.unstubAllGlobals(); vi.useRealTimers() })
+afterEach(() => { for (const bot of bots.splice(0)) bot.stop(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.useRealTimers() })
 const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status })
 function bot(request: typeof fetch, event = vi.fn(), report = vi.fn()) {
   const value = new QQBot('123', 'fixture-secret', false, event, report, request); bots.push(value); return value
 }
+it.each(['manual', 'environment'] as const)('routes token and WebSocket traffic through %s proxy without changing the global dispatcher', async mode => {
+  const connections: string[] = [], server = createServer()
+  server.on('connect', (request, socket) => { connections.push(request.url!); socket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n') })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const port = (server.address() as { port: number }).port
+  if (mode === 'environment') {
+    for (const name of ['http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY']) vi.stubEnv(name, `http://127.0.0.1:${port}`)
+    vi.stubEnv('no_proxy', ''); vi.stubEnv('NO_PROXY', '')
+  }
+  const client = new QQBot('123', 'fixture-secret', false, vi.fn(), vi.fn(), undefined,
+    { mode, url: mode === 'manual' ? `http://127.0.0.1:${port}` : '', no_proxy: '' })
+  bots.push(client)
+  try {
+    await expect(client.accessToken()).rejects.toBeInstanceOf(QQApiError)
+    expect(connections).toContain('bots.qq.com:443')
+    vi.spyOn(client, 'accessToken').mockResolvedValue('fixture-token')
+    Object.assign(client, { request: vi.fn(async () => response({ url: 'wss://api.sgroup.qq.com/websocket/' })) })
+    client.start(); await vi.waitFor(() => expect(connections).toContain('api.sgroup.qq.com:443'))
+  } finally { client.stop(); await new Promise<void>(resolve => server.close(() => resolve())) }
+})
+it('preserves safe network diagnostics without leaking request secrets or arbitrary exception messages', async () => {
+  const request = vi.fn<typeof fetch>(async () => { throw Object.assign(new TypeError('fixture-secret fixture-token private-url'), { cause: { code: 'ECONNRESET' } }) })
+  const client = bot(request)
+  const error = await client.accessToken().catch(error => error)
+  expect(error).toBeInstanceOf(QQApiError)
+  expect(error.message).toContain('ECONNRESET')
+  expect(error.message).toContain('耗时')
+  expect(error.message).not.toMatch(/fixture-secret|fixture-token|private-url/)
+})
+it('bounds the entire ACK including token refresh and never sends a late ACK after its deadline', async () => {
+  const request = vi.fn<typeof fetch>(() => new Promise(() => {})), client = bot(request)
+  vi.useFakeTimers()
+  const pending = client.acknowledge('slow-auth').catch(error => error)
+  await vi.advanceTimersByTimeAsync(2100)
+  expect(await pending).toMatchObject({ status: 0 })
+  expect((await pending).message).toContain('超时')
+  expect(request).toHaveBeenCalledOnce()
+})
+it('bounds ACK response-body reads and classifies them without replaying the request', async () => {
+  const request = vi.fn<typeof fetch>(async url => String(url).includes('getAppAccessToken')
+    ? response({ access_token: 'fixture-token', expires_in: 7200 })
+    : { status: 200, ok: true, text: () => new Promise<string>(() => {}) } as Response)
+  const client = bot(request); await client.accessToken(); vi.useFakeTimers()
+  const pending = client.acknowledge('slow-body').catch(error => error)
+  await vi.advanceTimersByTimeAsync(2100)
+  expect((await pending).message).toContain('响应读取：超时')
+  expect(request).toHaveBeenCalledTimes(2)
+})
 it('single-flights token refresh and rejects HTTP 200 business errors without leaking credentials', async () => {
   const request = vi.fn<typeof fetch>(async () => response({ access_token: 'fixture-token', expires_in: '7200' }))
   const client = bot(request)
@@ -51,7 +100,48 @@ it.each([6, 7, 25])('packs %i keyboard buttons into at most five rows and five c
   expect(rows.length).toBeLessThanOrEqual(5)
   expect(rows.flatMap((row: { buttons: unknown[] }) => row.buttons)).toHaveLength(count)
   expect(rows.every((row: { buttons: unknown[] }) => row.buttons.length <= 5)).toBe(true)
-  expect(rows[0].buttons[0].action).toMatchObject({ type: 1, permission: { type: 0, specify_user_ids: ['owner'] }, unsupport_tips: '请使用文字菜单' })
+  for (const row of rows) for (const button of row.buttons) expect(button.action.permission).toEqual({ type: 2 })
+  expect(rows[0].buttons[0].action).toMatchObject({ type: 1, data: 'opaque-0', unsupport_tips: '请使用文字菜单' })
+})
+it('uses short canonical button.id while forwarding button.token in action.data, and uses event_id for event passive replies', async () => {
+  const request = vi.fn<typeof fetch>(async url => String(url).includes('getAppAccessToken')
+    ? response({ access_token: 'fixture-token', expires_in: 7200 })
+    : String(url).endsWith('/files') ? response({ file_info: 'uploaded-media', ttl: 300 }) : response({ id: 'sent' }))
+  const client = bot(request)
+  const buttons = [
+    { label: '查看详情', token: '查看审批 abcdef1234567890 2' },
+    { label: '下一页', token: '菜单 deadbeef 0 下一页' },
+  ]
+  await client.send('owner', '审批页', 1, 'INTERACTION_CREATE:inter-1', buttons, true, 'event')
+  const msgBody = JSON.parse(String(request.mock.calls[1]![1]!.body))
+  expect(msgBody).toMatchObject({ msg_type: 2, msg_seq: 1, event_id: 'INTERACTION_CREATE:inter-1' })
+  expect(msgBody.msg_id).toBeUndefined()
+  const wireButtons = msgBody.keyboard.content.rows[0].buttons
+  expect(wireButtons.map((b: { id: string }) => b.id)).toEqual(['btn-1', 'btn-2'])
+  for (let i = 0; i < wireButtons.length; i++) {
+    expect(wireButtons[i].id).toMatch(/^[a-z0-9-]+$/)
+    expect(wireButtons[i].id).not.toBe(buttons[i]!.token)
+    expect(wireButtons[i].action.data).toBe(buttons[i]!.token)
+  }
+  await client.sendImage('owner', 'uploaded-media', 2, 'INTERACTION_CREATE:inter-2', 'event')
+  const imgBody = JSON.parse(String(request.mock.calls[2]![1]!.body))
+  expect(imgBody).toEqual({ msg_type: 7, media: { file_info: 'uploaded-media' }, msg_seq: 2, event_id: 'INTERACTION_CREATE:inter-2' })
+})
+it('acknowledges pure interaction_id and tolerates HTTP 204 or empty response bodies', async () => {
+  const request = vi.fn<typeof fetch>(async (url, init) => {
+    if (String(url).includes('getAppAccessToken')) return response({ access_token: 'fixture-token', expires_in: 7200 })
+    if (init?.method === 'PUT' && String(url).endsWith('/interactions/inter-204')) return new Response(null, { status: 204 })
+    if (init?.method === 'PUT' && String(url).endsWith('/interactions/inter-empty')) return new Response('', { status: 200 })
+    return new Response(null, { status: 500 })
+  })
+  const client = bot(request)
+  await expect(client.acknowledge('inter-204')).resolves.toBeUndefined()
+  await expect(client.acknowledge('INTERACTION_CREATE:inter-empty')).resolves.toBeUndefined()
+  expect(request.mock.calls[1]![0]).toBe('https://api.sgroup.qq.com/interactions/inter-204')
+  expect(request.mock.calls[1]![1]!.method).toBe('PUT')
+  expect(JSON.parse(String(request.mock.calls[1]![1]!.body))).toEqual({ code: 0 })
+  expect(request.mock.calls[2]![0]).toBe('https://api.sgroup.qq.com/interactions/inter-empty')
+  await expect(client.acknowledge('inter-fail')).rejects.toMatchObject({ status: 500 })
 })
 it('uploads images/files without publishing them, then sends the returned media receipt', async () => {
   const request = vi.fn<typeof fetch>(async url => String(url).includes('getAppAccessToken') ? response({ access_token: 'token', expires_in: 7200 })
@@ -99,4 +189,25 @@ it('identifies, checks heartbeat ACKs, resumes, then discards an invalid session
   expect(sockets[2]!.sent[0]!.op).toBe(2)
   await vi.advanceTimersByTimeAsync(2000); expect(sockets[2]!.readyState).toBe(3)
   client.stop(); const total = sockets.length; await vi.advanceTimersByTimeAsync(120000); expect(sockets).toHaveLength(total)
+})
+it('preserves outer packet.id and inner d.id on WebSocket INTERACTION_CREATE events', async () => {
+  const sockets: { onmessage?: (event: { data: string }) => void; close: () => void; readyState: number; send: (text: string) => void }[] = []
+  class FakeSocket {
+    static OPEN = 1
+    readyState = 1
+    onmessage?: (event: { data: string }) => void
+    onclose?: () => void
+    sent: unknown[] = []
+    constructor() { sockets.push(this) }
+    send(text: string) { this.sent.push(JSON.parse(text)) }
+    close() { this.readyState = 3; this.onclose?.() }
+  }
+  vi.stubGlobal('WebSocket', FakeSocket)
+  const receive = vi.fn(), client = bot(vi.fn(async url => String(url).includes('getAppAccessToken')
+    ? response({ access_token: 'token', expires_in: 7200 }) : response({ url: 'wss://api.sgroup.qq.com/websocket/' })), receive)
+  client.start(); await vi.waitFor(() => expect(sockets).toHaveLength(1))
+  sockets[0]!.onmessage?.({ data: JSON.stringify({ op: 0, t: 'INTERACTION_CREATE', id: 'INTERACTION_CREATE:inter-1', s: 1, d: { id: 'inter-1', user_openid: 'owner' } }) })
+  expect(receive).toHaveBeenCalledWith({ id: 'INTERACTION_CREATE:inter-1', type: 'INTERACTION_CREATE', data: { id: 'inter-1', user_openid: 'owner' } })
+  sockets[0]!.onmessage?.({ data: JSON.stringify({ op: 0, t: 'INTERACTION_CREATE', s: 2, d: { id: 'inter-2', user_openid: 'owner' } }) })
+  expect(receive).toHaveBeenCalledWith({ id: 'inter-2', type: 'INTERACTION_CREATE', data: { id: 'inter-2', user_openid: 'owner' } })
 })

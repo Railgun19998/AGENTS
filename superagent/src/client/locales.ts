@@ -45,6 +45,7 @@ const TEXT = {
   'health.attachment_read': ['附件只读处理', 'Attachment reads'],
   'health.qq_send': ['QQ 消息投递', 'QQ message delivery'],
   'health.qq_receive': ['QQ 图片接收', 'QQ image intake'],
+  'health.qq_interaction': ['QQ 按钮处理', 'QQ button processing'],
   'health.launch': ['派工启动', 'Assignment launches'],
   'health.delivery': ['输入送达', 'Input delivery to Assignments'],
   'health.relay': ['转达给主 Session 的消息', 'Relays to the main Session'],

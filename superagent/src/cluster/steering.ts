@@ -153,12 +153,22 @@ export class TaskSteering {
       text: body.text, target: entry?.taskId === taskId ? { ...entry.target } : previousTarget ?? { id: body.target_id, agent_id: '', label: '原接收方',
         runtime: 'codex_app_server', available: false, reason: '原轮次不可用' }, state: 'pending', code: 'sending', message: '正在发送引导。' }
     let refusal: { code: string; message: string } | undefined
-    if ('stage' in task && ['cancelled', 'cancelling'].includes(task.stage)) refusal = { code: 'task_cancelled', message: '任务已取消或正在取消，未发送。' }
-    else if (!entry || entry.taskId !== taskId) refusal = body.target_id.startsWith(this.host + ':')
-      ? { code: 'turn_ended', message: '目标轮次已结束，未转交给其他轮次。' }
-      : { code: 'host_restarted', message: '原活动连接已失效或宿主已重启，未发送。' }
+    const cancelling = 'stage' in task && task.stage === 'cancelling'
+    const cancelled = 'stage' in task && task.stage === 'cancelled'
+    if (cancelling) refusal = { code: 'task_cancelled', message: '任务已取消或正在取消，未发送。' }
+    else if (!entry || entry.taskId !== taskId) refusal = cancelled
+      ? { code: 'task_cancelled', message: '任务已取消，原轮次已失效，未发送。' }
+      : body.target_id.startsWith(this.host + ':')
+        ? { code: 'turn_ended', message: '目标轮次已结束，未转交给其他轮次。' }
+        : { code: 'host_restarted', message: '原活动连接已失效或宿主已重启，未发送。' }
     else {
-      try { entry.validate() } catch (error) { refusal = { code: 'authorization_revoked', message: error instanceof Error ? error.message : '执行授权已撤销。' } }
+      try { entry.validate() } catch (error) {
+        refusal = cancelled
+          ? { code: 'task_cancelled', message: error instanceof Error ? error.message : '任务已取消，原轮次已失效，未发送。' }
+          : { code: 'authorization_revoked', message: error instanceof Error ? error.message : '执行授权已撤销。' }
+      }
+      if (!refusal && cancelled && entry.target.agent_id !== 'orchestrator')
+        refusal = { code: 'task_cancelled', message: '任务已取消，未向非总控轮次发送引导。' }
       if (!refusal && !entry.turn) refusal = { code: 'steering_unavailable', message: entry.target.reason }
     }
     if (refusal) return this.record({ ...receipt, ...refusal, state: 'rejected' })

@@ -154,7 +154,7 @@ export class ClusterCommands {
         key: 'execution-before-plan:' + group.version, kind: 'execution.snapshot', actor: 'host', trust: 'context',
         content: JSON.stringify({ plan_id: group.plan_id, work_items: this.detail(id, identity.actor).work_items }), at: this.now(), source_ids: [] })
       if (['verifying', 'awaiting_delivery_approval'].includes(group.stage)) this.delivery.importLegacy(group)
-      this.delivery.invalidate(id, group.stage === 'completed')
+      this.delivery.invalidate(id, true)
       if (group.grant_id) this.records.grants.revoke(group.grant_id, this.now())
       for (const ticketId of group.ticket_ids) this.stopTicket(ticketId)
       group.ticket_ids = []; group.version++; group.stage = 'planning'
@@ -232,6 +232,14 @@ export class ClusterCommands {
         throw new ClusterError(400, 'project_directory_mismatch', '总控执行设定必须使用已选择的项目文件夹。')
       for (const step of request.steps) for (const reference of step.references ?? []) referenceEntries(this.repo, group, reference)
       this.check(group, request.expected_version, ['planning', 'awaiting_plan_approval', 'preparing_execution', 'awaiting_execution_approval', 'waiting_input'])
+      const reused = [...new Set(request.steps.flatMap(step => step.reuse_artifact_ids ?? []))]
+      const artifacts = this.delivery.state(id).artifacts
+      for (const artifactId of reused) {
+        const artifact = artifacts.find(item => item.id === artifactId), source = artifact && this.repo.tickets.get(artifact.ticket_id)
+        if (!artifact || source?.cluster?.taskGroupId !== id || source.ended?.outcome !== 'completed'
+          || source.assignments.at(-1)?.id !== artifact.assignment_id || source.cluster.planHash !== artifact.plan_hash)
+          throw new ClusterError(409, 'delivery_reuse_invalid', '复用成果不存在、不属于当前任务或来源工作项未正常完成，请重新选择确定版本。')
+      }
       const revision = this.records.plans.count(id) + 1
       const plan: PlanRevision = { id: randomUUID(), task_group_id: id, revision, created_at: this.now(),
         hash: digest({ task_group_id: id, revision, goal: group.goal, steps: request.steps, ...(request.execution ? { execution: request.execution } : {}) }), steps: request.steps,
@@ -243,6 +251,7 @@ export class ClusterCommands {
         ...source ? { thread_id: source.thread_id, turn_id: source.turn_id } : {} })
       if (group.grant_id) this.records.grants.revoke(group.grant_id, this.now())
       for (const ticketId of group.ticket_ids) this.stopTicket(ticketId)
+      this.delivery.invalidate(id, true, reused)
       group.ticket_ids = []; group.plan_id = plan.id; group.version++; group.stage = 'awaiting_plan_approval'
       delete group.envelope_id; delete group.grant_id; delete group.blocker
       this.event(group, 'plan.revised', { revision, hash: plan.hash })

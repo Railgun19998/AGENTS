@@ -3,7 +3,7 @@ import { act, useState } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { PanelProvider } from '../src/client/provider.tsx'
-import { TaskDeliveryPanel } from '../src/client/task-delivery.tsx'
+import { DeliveryResults } from '../src/client/task-delivery.tsx'
 import { ChatApprovals } from '../src/client/task-approvals.tsx'
 import { TaskAttachmentList } from '../src/client/attachments.tsx'
 import { TaskConversation } from '../src/client/agents.tsx'
@@ -24,7 +24,7 @@ function View({ chat = false }: { chat?: boolean }) {
   const [current, setCurrent] = useState(detail)
   changed = async () => { setCurrent(h.engine.taskGroup(detail.task.id, 'local-owner')) }
   return <PanelProvider loadState={false} t={((key: string) => key) as T}>{chat
-    ? <ChatApprovals id={detail.task.id} changed={changed} /> : <TaskDeliveryPanel detail={current} changed={changed} />}</PanelProvider>
+    ? <ChatApprovals id={detail.task.id} changed={changed} /> : <DeliveryResults detail={current} />}</PanelProvider>
 }
 beforeEach(() => {
   h = clusterHost(); posts = []; loseReceipt = false
@@ -89,12 +89,16 @@ it('never opens a delivery approval modal for a legacy pending snapshot', async 
   expect(document.querySelector('[role="dialog"]')).toBeNull()
   expect(container.textContent).not.toContain('确认正式交付'); expect(posts).toEqual([])
 })
-it('shows the actual verification blocker and still allows necessary rework', async () => {
-  detail.task.stage = 'verifying'; detail.task.blocker = '本轮成果缺少独立验收记录'
-  await act(async () => root.render(<View />))
-  expect(container.textContent).toContain('本轮成果缺少独立验收记录')
-  expect(container.textContent).toContain('交给总控安排返工或补充验收')
-  expect(container.textContent).not.toContain('确认交付')
+it.each(['verifying', 'awaiting_delivery_approval', 'completed'] as const)('uses only the existing chat composer with no delivery form in %s', async stage => {
+  detail.task.stage = stage; detail.task.blocker = '本轮成果缺少独立验收记录'; h.store.cluster.groups.save(detail.task)
+  await act(async () => root.render(<PanelProvider loadState={false} t={((key: string) => key) as T}><TaskConversation id={detail.task.id} title="最终成果" chatOnly compose approvals /></PanelProvider>))
+  await flush()
+  expect(container.querySelector('[aria-label="验收与交付"]')).toBeNull()
+  expect(container.querySelector('[aria-label="成果与交付"]')).toBeNull()
+  expect(container.textContent).not.toContain('修改或验收要求')
+  expect(container.textContent).not.toContain('交给总控安排返工或补充验收')
+  expect(container.querySelectorAll('textarea')).toHaveLength(1)
+  expect(posts).toEqual([])
 })
 it('keeps archived results downloadable from the toolbar before the next round has any files', async () => {
   detail.task.stage = 'planning'; delete detail.delivery!.manifest

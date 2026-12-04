@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { taskSteering, TaskSteering } from '../src/cluster/steering.ts'
 import { GuidanceInbox, guidanceAccepted } from '../src/executor/adapters/guidance-inbox.ts'
-import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
+import type { LiveTurn, Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import { steeringHost, identity } from './fixtures/steering.ts'
 import { createCanvas } from '@napi-rs/canvas'
 
@@ -42,7 +42,7 @@ it('steers the same owned Codex process once across concurrent HTTP retries and 
   expect(receipts[0]).toEqual(receipts[1]); expect(receipts[0]).toMatchObject({ status: 200, body: { state: 'delivered', text: input.text } })
   await h.effects.idle('launch')
   const final = h.engine.taskGroup(d.task.id, 'local-owner')
-  expect(final.task.stage).toBe('verifying'); expect(h.store.cluster.groups.list()).toHaveLength(1)
+  expect(final.task.stage).toBe('completed'); expect(h.store.cluster.groups.list()).toHaveLength(1)
   expect(final.work_items).toMatchObject([{ attempts: 1, outcome: 'completed' }])
   const messages = protocol(h), steering = messages.filter(item => item.method === 'turn/steer')
   expect(messages.filter(item => item.method === 'turn/start')).toHaveLength(1)
@@ -182,4 +182,125 @@ it.each(['agent', 'plan'] as const)('routes steering to the master holding a %s 
   finish(mode === 'agent' ? { title: '总控', reply: '已保留补充要求' } : { title: '总控', steps: [{ id: 's', role: 'executor', title: '执行', acceptance: '表', depends_on: [] }] })
   await vi.waitFor(() => expect(h.store.cluster.groups.get(created.body.task.id)?.planning?.state).toBe('completed'))
   expect(h.store.cluster.groups.list()).toHaveLength(1); expect(run).toHaveBeenCalledOnce()
+})
+
+it('allows steering and queued-to-steering promotion for a new master reply turn after a task is cancelled', async () => {
+  let finishWorker!: () => void, finishMaster!: () => void
+  const workerSteer = vi.fn<LiveTurn['steer']>(async () => ({ state: 'delivered' as const, code: 'runtime_accepted', message: '已送达' }))
+  const masterSteer = vi.fn<LiveTurn['steer']>(async () => ({ state: 'delivered' as const, code: 'runtime_accepted', message: '已送达' }))
+  const worker: Reasoner = {
+    supportsSteering: true,
+    run: async (_role, _input, _schema, _signal, _config, _session, observe) => {
+      observe?.({ thread_id: 'old-worker-thread', turn_id: 'old-worker-turn', steer: workerSteer })
+      await new Promise<void>(resolve => { finishWorker = resolve })
+      observe?.(undefined)
+      return { thread_id: 'old-worker-thread', turn_id: 'old-worker-turn', output: { state: 'ready', summary: '已取消' } }
+    },
+  }
+  const master: Reasoner = {
+    supportsSteering: true,
+    run: async (_role, input, _schema, signal, _config, _session, observe) => {
+      expect(JSON.parse(input)).toMatchObject({ purpose: 'task_message', stage: 'cancelled' })
+      observe?.({ thread_id: 'post-cancel-master', turn_id: 'post-cancel-turn', steer: masterSteer })
+      await new Promise<void>(resolve => { finishMaster = resolve; signal.addEventListener('abort', () => resolve(), { once: true }) })
+      observe?.(undefined)
+      return { thread_id: 'post-cancel-master', turn_id: 'post-cancel-turn', output: { reply: '已停止后继续答复', forward: null } }
+    },
+  }
+  const h = host('unused', worker, master), d = h.start(), registry = taskSteering(h.store)
+  try {
+    const staleWorker = await target(h, d.task.id)
+    h.engine.stopTaskGroup(d.task.id, { expected_version: h.store.cluster.groups.get(d.task.id)!.version }, identity())
+    expect(h.store.cluster.groups.get(d.task.id)?.stage).toBe('cancelling')
+    expect(await registry.send(d.task.id, { target_id: staleWorker.id, text: '停止中别送达' }, identity())).toMatchObject({ state: 'rejected', code: 'task_cancelled' })
+    finishWorker(); await h.effects.idle('launch')
+    expect(h.store.cluster.groups.get(d.task.id)?.stage).toBe('cancelled')
+    expect(await registry.send(d.task.id, { target_id: staleWorker.id, text: '已停止别送旧目标' }, identity())).toMatchObject({ state: 'rejected', code: 'task_cancelled' })
+
+    const initial = await h.request('POST', `task-groups/${d.task.id}/messages`, { text: '停下后继续检查' }, { 'idempotency-key': 'chat-after-cancel' })
+    expect(initial.status).toBe(200)
+    await vi.waitFor(() => expect(finishMaster).toBeTypeOf('function'))
+    const active = await target(h, d.task.id)
+    expect(active).toMatchObject({ agent_id: 'orchestrator', available: true, thread_id: 'post-cancel-master', turn_id: 'post-cancel-turn' })
+
+    const direct = await h.request('POST', `task-groups/${d.task.id}/steering`, { target_id: active.id, text: '直接补充要求' }, { 'idempotency-key': 'direct-after-cancel' })
+    expect(direct).toMatchObject({ status: 200, body: { state: 'delivered', code: 'runtime_accepted' } })
+
+    const queued = await h.request('POST', `task-groups/${d.task.id}/messages`, { text: '排队转引导要求' }, { 'idempotency-key': 'queued-after-cancel' })
+    expect(queued).toMatchObject({ status: 200, body: { state: 'queued' } })
+    const promoted = await h.request('POST', `task-groups/${d.task.id}/messages/${queued.body.id}/steer`, { target_id: active.id }, { 'idempotency-key': 'promote-after-cancel' })
+    expect(promoted).toMatchObject({ status: 200, body: { state: 'steered', steering: { state: 'delivered', text: '排队转引导要求' } } })
+
+    expect(masterSteer).toHaveBeenCalledTimes(2)
+    expect(masterSteer.mock.calls[0]![0]).toContain('直接补充要求')
+    expect(masterSteer.mock.calls[1]![0]).toContain('排队转引导要求')
+    expect(workerSteer).not.toHaveBeenCalled()
+
+    finishMaster(); await h.effects.idle('master_message')
+    expect(h.store.cluster.groups.get(d.task.id)?.stage).toBe('cancelled')
+    expect(await registry.send(d.task.id, { target_id: active.id, text: '回复已结束' }, identity())).toMatchObject({ state: 'rejected', code: 'task_cancelled' })
+  } finally { finishWorker?.(); finishMaster?.() }
+})
+
+it('refuses cancelling stage directly and rejects stale or non-orchestrator entries while task is cancelled', async () => {
+  let finishWorker!: () => void, finishOldMaster!: () => void
+  const oldMasterSteer = vi.fn<LiveTurn['steer']>(async () => ({ state: 'delivered' as const, code: 'runtime_accepted', message: '不应送达' }))
+  const syntheticSteer = vi.fn<LiveTurn['steer']>(async () => ({ state: 'delivered' as const, code: 'runtime_accepted', message: '不应送达' }))
+  const worker: Reasoner = {
+    supportsSteering: true,
+    run: async () => {
+      await new Promise<void>(resolve => { finishWorker = resolve })
+      return { thread_id: 'old-worker', turn_id: 'old-worker-turn', output: { state: 'ready', summary: '已停止' } }
+    },
+  }
+  const master: Reasoner = {
+    supportsSteering: true,
+    run: async (_role, _input, _schema, _signal, _config, _session, observe) => {
+      observe?.({ thread_id: 'pre-cancel-master', turn_id: 'pre-cancel-turn', steer: oldMasterSteer })
+      await new Promise<void>(resolve => { finishOldMaster = resolve })
+      observe?.(undefined)
+      return { thread_id: 'pre-cancel-master', turn_id: 'pre-cancel-turn', output: { reply: '旧轮次不应继续', forward: null } }
+    },
+  }
+  const h = host('unused', worker, master), d = h.start(), registry = taskSteering(h.store)
+  let releaseSynthetic: (() => void) | undefined
+  let syntheticRun: Promise<unknown> | undefined
+  try {
+    await vi.waitFor(() => expect(finishWorker).toBeTypeOf('function'))
+    h.orchestrator.message(d.task.id, { text: '取消前的总控回复' }, identity())
+    await vi.waitFor(() => expect(finishOldMaster).toBeTypeOf('function'))
+    const oldMasterTarget = registry.view(d.task.id, 'local-owner').targets.find(item => item.agent_id === 'orchestrator' && item.available)!
+
+    const validateSpy = vi.fn()
+    const syntheticSignal = new AbortController().signal
+    syntheticRun = registry.run(d.task.id, { agent_id: 'executor', label: '遗留子工作项', runtime: 'codex_app_server' }, validateSpy, {
+      supportsSteering: true,
+      run: async (_r, _i, _s, _sig, _c, _sess, observe) => {
+        observe?.({ thread_id: 'synthetic-thread', turn_id: 'synthetic-turn', steer: syntheticSteer })
+        await new Promise<void>(resolve => { releaseSynthetic = resolve })
+        return { thread_id: 'synthetic-thread', turn_id: 'synthetic-turn', output: { state: 'ready', summary: 'done' } }
+      },
+    }, ['executor', '{}', {}, syntheticSignal])
+    await vi.waitFor(() => expect(registry.view(d.task.id, 'local-owner').targets.some(item => item.thread_id === 'synthetic-thread' && item.available)).toBe(true))
+    const syntheticTarget = registry.view(d.task.id, 'local-owner').targets.find(item => item.thread_id === 'synthetic-thread')!
+
+    h.engine.stopTaskGroup(d.task.id, { expected_version: h.store.cluster.groups.get(d.task.id)!.version }, identity())
+    expect(h.store.cluster.groups.get(d.task.id)?.stage).toBe('cancelling')
+    validateSpy.mockClear()
+    expect(await registry.send(d.task.id, { target_id: syntheticTarget.id, text: 'cancelling 应直接拦截' }, identity())).toMatchObject({ state: 'rejected', code: 'task_cancelled' })
+    expect(validateSpy).not.toHaveBeenCalled()
+
+    finishWorker(); await h.effects.idle('launch')
+    expect(h.store.cluster.groups.get(d.task.id)?.stage).toBe('cancelled')
+    expect(registry.view(d.task.id, 'local-owner').targets.find(item => item.id === oldMasterTarget.id)?.available).toBe(false)
+    expect(await registry.send(d.task.id, { target_id: oldMasterTarget.id, text: '取消前旧轮次不应被引导' }, identity())).toMatchObject({ state: 'rejected', code: 'task_cancelled' })
+    expect(await registry.send(d.task.id, { target_id: syntheticTarget.id, text: '遗留子 Agent 不应被引导' }, identity())).toMatchObject({ state: 'rejected', code: 'task_cancelled' })
+    expect(validateSpy).toHaveBeenCalled()
+    expect(oldMasterSteer).not.toHaveBeenCalled()
+    expect(syntheticSteer).not.toHaveBeenCalled()
+  } finally {
+    finishWorker?.(); finishOldMaster?.(); releaseSynthetic?.()
+    await syntheticRun?.catch(() => {})
+    await h.effects.idle('master_message')
+  }
 })

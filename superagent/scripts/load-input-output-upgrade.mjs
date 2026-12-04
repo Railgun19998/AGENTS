@@ -6,7 +6,7 @@ import { resolve, join, relative } from 'node:path'
 import assert from 'node:assert/strict'
 import { releaseTree as tree, verifyReleaseCandidate } from './release-candidate.mjs'
 const [mode, phase = 'phase1'] = process.argv.slice(2)
-assert.ok(['phase1', 'phase2', 'frame-parser', 'attachment-receipt', 'codex-schema', 'agy-guided', 'native-result-deltas', 'qq-approval-cards', 'optional-verifier', 'planning-readonly', 'agy-recovery', 'planning-files', 'native-file-m1', 'native-file-m23'].includes(phase))
+assert.ok(['phase1', 'phase2', 'frame-parser', 'attachment-receipt', 'codex-schema', 'agy-guided', 'native-result-deltas', 'qq-approval-cards', 'qq-button-permission', 'qq-reliability', 'optional-verifier', 'planning-readonly', 'agy-recovery', 'planning-files', 'native-file-m1', 'native-file-m23', 'delivery-plan-isolation'].includes(phase))
 const project = resolve('.'), base = resolve('.cache/input-output-upgrade'), app = resolve('.local-cluster/app'), candidate = join(base, phase, 'app')
 assert.ok(relative(project, app) === '.local-cluster\\app' || relative(project, app) === '.local-cluster/app')
 const hash = data => createHash('sha256').update(data).digest('hex')
@@ -43,7 +43,7 @@ function snapshot() {
 function verifyPreservation(before) {
   const current = snapshot(), derived = []
   let originalKvRows
-  if (['codex-schema', 'agy-guided', 'optional-verifier', 'planning-readonly', 'agy-recovery', 'planning-files', 'native-file-m1', 'native-file-m23'].includes(phase)) {
+  if (['codex-schema', 'agy-guided', 'optional-verifier', 'planning-readonly', 'agy-recovery', 'planning-files', 'native-file-m1', 'native-file-m23', 'delivery-plan-isolation'].includes(phase)) {
     const saved = new DatabaseSync(join(before.directory, 'orchestrator.sqlite'), { readOnly: true })
     try {
       const original = new Map(saved.prepare('SELECT key,value FROM kv').all().map(row => [row.key, row.value]))

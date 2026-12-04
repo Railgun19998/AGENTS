@@ -31,6 +31,7 @@ export const PlanSchema = z.object({ expected_version: version, steps: z.array(z
   id: text(64).regex(/^[a-zA-Z0-9_-]+$/), role: AgentRoleSchema, agent_id: text(100).optional(), title: text(300), acceptance: text(4000),
   depends_on: z.array(text(64)).max(50),
   references: z.array(HistoryReferenceSchema).max(6).optional(),
+  reuse_artifact_ids: z.array(text(100)).max(100).refine(ids => new Set(ids).size === ids.length, '复用成果编号不能重复').optional(),
   input_files: z.array(z.object({ path: text(1024), from_step: text(64) }).strict()).max(24).optional(),
   output_files: z.array(text(1024)).max(24).optional(),
   write_paths: z.array(text(1024)).max(64).optional(),
@@ -75,6 +76,7 @@ export const GeneratedPlanSchema = z.object({ title: text(160), steps: PlanSchem
 export const PlanningOutputSchema = z.object({ title: GeneratedPlanSchema.shape.title, blocks: VisualBlocksSchema, steps: z.array(PlanSchema.shape.steps.element.extend({
   agent_id: text(100),
   references: z.array(HistoryReferenceSchema).max(6),
+  reuse_artifact_ids: PlanSchema.shape.steps.element.shape.reuse_artifact_ids.unwrap(),
   input_files: PlanSchema.shape.steps.element.shape.input_files.unwrap(),
   output_files: PlanSchema.shape.steps.element.shape.output_files.unwrap(),
   write_paths: PlanSchema.shape.steps.element.shape.write_paths.unwrap(),
