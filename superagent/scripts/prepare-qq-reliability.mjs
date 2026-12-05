@@ -6,7 +6,9 @@ import { releaseTree, sealReleaseCandidate } from './release-candidate.mjs'
 
 const app = resolve('.local-cluster/app'), build = resolve(process.argv[2] ?? '.cache/qq-reliability-2026-12-04/build/app')
 const baseline = resolve(process.argv[3] ?? '.cache/qq-reliability-2026-12-04/baseline/app')
-const directory = resolve('.cache/input-output-upgrade/qq-reliability'), candidate = join(directory, 'app')
+const phase = process.argv[4] ?? 'qq-reliability'
+assert.ok(['qq-reliability', 'qq-intake'].includes(phase), 'Unsupported QQ phase')
+const directory = resolve('.cache/input-output-upgrade', phase), candidate = join(directory, 'app')
 assert.ok(!existsSync(candidate), 'Candidate already exists; recreate in a fresh reviewed phase')
 const source = releaseTree(app)
 function region(text, name) {

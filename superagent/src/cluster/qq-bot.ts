@@ -111,7 +111,8 @@ export class QQBot implements QQPort {
     const rows = [], columns = Math.max(2, Math.ceil((buttons?.length ?? 0) / 5))
     for (let i = 0; i < (buttons?.length ?? 0); i += columns) rows.push({ buttons: buttons!.slice(i, i + columns).map((button, offset) => ({ id: `btn-${i + offset + 1}`,
       render_data: { label: button.label, visited_label: button.label, style: 1 },
-      action: { type: 1, permission: { type: 2 }, data: button.token, unsupport_tips: '请使用文字菜单' } })) })
+      // C2C command buttons use the working message channel; legacy callbacks remain receivable.
+      action: { type: 2, permission: { type: 2 }, data: button.token, enter: true, unsupport_tips: '请发送卡片中的文字指令' } })) })
     const keyboard = rows.length ? { content: { rows } } : undefined
     const result = await this.api(`/v2/users/${encodeURIComponent(user)}/messages`, {
       ...(markdown || keyboard ? { msg_type: 2, markdown: { content: text }, ...(keyboard ? { keyboard } : {}) } : { msg_type: 0, content: text }),
@@ -183,6 +184,14 @@ export class QQBot implements QQPort {
             if (packet.t === 'READY' || packet.t === 'RESUMED') {
               this.session = packet.d?.session_id ?? this.session; this.failures = 0; clearTimeout(this.watchdog); this.report('connected')
             } else if (typeof packet.t === 'string' && packet.d && typeof packet.d === 'object') {
+              if (packet.t === 'INTERACTION_CREATE') {
+                const d = packet.d, resolved = d.data?.resolved
+                this.report('interaction_received', JSON.stringify({ packet_id: !!packet.id, interaction_id: !!d.id,
+                  chat_type: typeof d.chat_type === 'number' || typeof d.chat_type === 'string' && /^\d{1,3}$/.test(d.chat_type) ? d.chat_type : null,
+                  scene: typeof d.scene === 'string' && /^[a-z_-]{1,24}$/.test(d.scene) ? d.scene : null,
+                  user_openid: typeof d.user_openid, openid: typeof d.openid, resolved_user: typeof resolved?.user_id,
+                  button_data: typeof resolved?.button_data, resolved_value: typeof d.data?.resolved_value }))
+              }
               this.event({ id: String(packet.id || packet.d.id || ''), type: packet.t, data: packet.d })
             }
             // Advance the resume cursor only after the synchronous durable consumer committed.

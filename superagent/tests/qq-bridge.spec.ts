@@ -23,7 +23,7 @@ import { assistantMessages, getOutputInput } from '../src/cluster/assistant-mess
 
 const cleanup: (() => void | Promise<void>)[] = []
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); vi.restoreAllMocks() })
-const event = (text: string, id = crypto.randomUUID(), user = 'owner-openid', ext?: string[]): QQEvent => ({ id, type: 'C2C_MESSAGE_CREATE', data: { id, author: { user_openid: user }, content: text, message_scene: { ext } } })
+const event = (text: string, id: string = crypto.randomUUID(), user = 'owner-openid', ext?: string[]): QQEvent => ({ id, type: 'C2C_MESSAGE_CREATE', data: { id, author: { user_openid: user }, content: text, message_scene: { ext } } })
 const reply: Reasoner = { run: async (_role, input) => ({ thread_id: 'thread', turn_id: crypto.randomUUID(), output: JSON.parse(input).purpose === 'task_message'
   ? { reply: '完整答复', forward: null } : { title: '测试聊天', reply: '完整答复' } }) }
 function host(reasoner = reply) {
@@ -48,6 +48,34 @@ function host(reasoner = reply) {
 async function qqIdle(h: { effects: Effects }) {
   await h.effects.idle('qq_interaction'); await h.effects.idle('qq_send')
 }
+it('refreshes current approval controls and approves once through C2C command messages without any interaction callback', async () => {
+  const h = combinedHost(); await qqIdle(h)
+  let detail = h.engine.createTaskGroup({ title: '指令按钮', goal: '通过消息通道审批', project_id: 'fixture-project' }, identity())
+  detail = h.engine.saveTaskPlan(detail.task.id, { expected_version: detail.task.version,
+    steps: [{ id: 'read', role: 'executor', agent_id: 'executor', title: '核对', acceptance: '完整核对', depends_on: [] }],
+    execution: { runtime: 'agent_profiles', working_directory: 'C:\\Projects\\qq-combined', tools: ['native'], external_data: '当前项目', network_access: false, max_workers: 1 },
+  }, identity())
+  const payloads: any[] = [], wire = new QQBot('12345', 'fixture-secret', true, () => {}, () => {}, async (url, init) => {
+    if (String(url).includes('getAppAccessToken')) return new Response(JSON.stringify({ access_token: 'fixture-token', expires_in: 7200 }))
+    payloads.push(JSON.parse(String(init?.body))); return new Response(JSON.stringify({ id: crypto.randomUUID() }))
+  })
+  cleanup.push(() => wire.stop()); h.bridge.start({ send: wire.send.bind(wire) })
+  h.bridge.reconcile(); await qqIdle(h)
+  const code = h.bridge.delivery.list().find(row => row.approval_id)!.approval_id!, approve = vi.spyOn(h.engine, 'approveTaskStage')
+  const view = event(`查看审批 ${code} 1`); h.bridge.receive(view); h.bridge.receive(view); await qqIdle(h)
+  expect(h.bridge.delivery.list().filter(row => row.id.includes(':view:'))).toHaveLength(1)
+  const button = payloads.at(-1).keyboard.content.rows.flatMap((row: any) => row.buttons).find((button: any) => button.render_data.label === '允许本次')
+  expect(button.action).toMatchObject({ type: 2, enter: true, data: '允许 ' + code, permission: { type: 2 } })
+  h.bridge.receive(event(button.action.data, 'stranger-command', 'not-the-bound-owner')); await qqIdle(h)
+  expect(approve).not.toHaveBeenCalled()
+  const command = event(button.action.data, 'command-message'); h.bridge.receive(command); h.bridge.receive(command); await qqIdle(h)
+  expect(approve).toHaveBeenCalledOnce()
+  expect(h.engine.taskGroup(detail.task.id, 'local-owner').approvals.map(row => row.stage)).toEqual(['plan', 'execution'])
+  expect(h.store.keys('qq-interaction:')).toHaveLength(0)
+  expect(payloads.at(-1).msg_id).toBe('command-message')
+  expect(payloads.at(-1).event_id).toBeUndefined()
+  expect(h.store.get('qq-approval:' + code)).toMatchObject({ state: 'done', result: { decision: 'approve' } })
+})
 it('durably accepts a click and confirms it before processing approval; failed receipts and repeated clicks preserve the decision', async () => {
   const h = host(); h.bind(); await qqIdle(h)
   let detail = h.engine.createTaskGroup({ title: '确认次序', goal: '测试确认', project_id: 'fixture-project' }, identity())
@@ -86,6 +114,18 @@ it('rolls back accepted clicks before any ACK and cancels queued approvals after
   expect(acknowledge).not.toHaveBeenCalled(); expect(h.store.keys('qq-interaction:')).toHaveLength(0)
   h.bridge.receive(click); h.bridge.unbind(); await qqIdle(h)
   expect(h.store.get(h.store.keys('qq-interaction:')[0]!)).toMatchObject({ state: 'cancelled' })
+})
+it('records a safe rejection reason for filtered callback fields without exposing identity or the command', async () => {
+  const h = host(); h.bind(); await qqIdle(h)
+  const acknowledge = vi.fn(async () => {}); h.bridge.start({ send: h.send, acknowledge })
+  h.bridge.receive({ id: 'INTERACTION_CREATE:shape-test', type: 'INTERACTION_CREATE', data: { id: 'shape-test',
+    user_openid: 'owner-openid', scene: 'unsupported-scene', data: { resolved: { button_data: 'private-operation' } } } })
+  const rejected = h.bridge.status().records.filter(row => row.kind === 'interaction_rejected')
+  expect(rejected).toHaveLength(1)
+  expect(rejected[0]!.text).toContain('场景字段未通过单聊检查')
+  expect(rejected[0]!.text).not.toMatch(/owner-openid|private-operation/)
+  expect(acknowledge).not.toHaveBeenCalled()
+  expect(h.store.keys('qq-interaction:')).toHaveLength(0)
 })
 it('recovers durable clicks after restart without resending an ACK whose result is unknown', async () => {
   const h = host(), bound = h.bind(); await qqIdle(h)

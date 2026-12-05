@@ -6,8 +6,11 @@ import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { spawn } from 'node:child_process'
 
-const candidate = resolve('.cache/input-output-upgrade/qq-reliability/app')
-const directory = resolve('.cache/qq-reliability-2026-12-04/smoke-' + Date.now()), app = join(directory, 'app')
+const phase = process.argv[2] ?? 'qq-reliability'
+assert.ok(['qq-reliability', 'qq-intake'].includes(phase))
+const evidenceDirectory = phase === 'qq-intake' ? '.cache/qq-intake-2026-12-05' : '.cache/qq-reliability-2026-12-04'
+const candidate = resolve('.cache/input-output-upgrade', phase, 'app')
+const directory = resolve(evidenceDirectory, 'smoke-' + Date.now()), app = join(directory, 'app')
 mkdirSync(app, { recursive: true }); cpSync(candidate, app, { recursive: true })
 const code = readFileSync(join(app, 'local-host.js'), 'utf8'), start = code.indexOf('//#region src/app/local-host.ts\n')
 assert.ok(start > 0, 'Host bootstrap boundary missing')
@@ -22,9 +25,11 @@ const payloads = [], wire = new compiled.QQBot('123', 'fixture-secret', false, (
   return String(url).includes('/interactions/') ? new Response(null, { status: 204 }) : new Response(JSON.stringify({ id: 'fixture-receipt' }))
 })
 await wire.acknowledge('INTERACTION_CREATE:smoke')
-await wire.send('fixture-owner', '确认结果', 1, 'INTERACTION_CREATE:smoke', undefined, true, 'event')
+await wire.send('fixture-owner', '确认结果', 1, 'INTERACTION_CREATE:smoke', [{ label: '允许本次', token: '允许 fixture-code' }], true, 'event')
 assert.equal(payloads[0].url, 'https://api.sgroup.qq.com/interactions/smoke')
-assert.equal(payloads[1].body.event_id, 'INTERACTION_CREATE:smoke'); wire.stop()
+assert.equal(payloads[1].body.event_id, 'INTERACTION_CREATE:smoke')
+assert.equal(payloads[1].body.keyboard.content.rows[0].buttons[0].action.type, 2)
+assert.equal(payloads[1].body.keyboard.content.rows[0].buttons[0].action.enter, true); wire.stop()
 const defaultWire = new compiled.QQBot('123', 'fixture-secret', false, () => {}, () => {})
 assert.ok(defaultWire.dispatcher, 'Compiled default transport must own its configured dispatcher'); defaultWire.stop()
 
@@ -49,9 +54,9 @@ try {
   assert.equal(hash(served), hash(readFileSync(join(candidate, 'local-ui.js'))))
   assert.ok(served.includes(Buffer.from('QQ button processing')))
   const result = { at: new Date().toISOString(), passed: true, isolated_host_http: 200, qq_disabled: true,
-    compiled_summary_checked: true, compiled_ack_204_and_event_reply_checked: true, configured_dispatcher_checked: true,
+    compiled_summary_checked: true, compiled_command_button_checked: true, compiled_ack_204_and_event_reply_checked: true, configured_dispatcher_checked: true,
     served_ui_matches: true, real_qq_messages: 0, model_calls: 0, directory }
-  writeFileSync(resolve('.cache/qq-reliability-2026-12-04/candidate-smoke.json'), JSON.stringify(result, null, 2)); console.log(JSON.stringify(result))
+  writeFileSync(resolve(evidenceDirectory, 'candidate-smoke.json'), JSON.stringify(result, null, 2)); console.log(JSON.stringify(result))
 } finally {
-  const exited = new Promise(resolve => child.once('exit', resolve)); child.kill(); await exited
+  if (child.exitCode === null) { const exited = new Promise(resolve => child.once('exit', resolve)); child.kill(); await exited }
 }

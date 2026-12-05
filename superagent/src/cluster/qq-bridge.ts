@@ -185,6 +185,7 @@ export class QQBridge {
     if (!config.enabled || this.closed) { this.connection = 'disabled'; return }
     if (!secret) { this.connection = 'unconfigured'; return }
     this.bot = new QQBot(config.app_id, secret, config.sandbox, event => this.receive(event, config.app_id), (state, error, capability) => {
+      if (state === 'interaction_received') { this.record(state, error ?? '收到按钮回调。'); return }
       if (capability) this.capabilities[capability] = 'available'
       else this.connection = state
       if (error) this.error = error
@@ -227,14 +228,18 @@ export class QQBridge {
   /** Called only by the authenticated official transport, never exposed as a local JSON endpoint. */
   receive(event: QQEvent, appId = this.config().app_id): void {
     if (event.type !== 'INTERACTION_CREATE') { this.process(event, appId); return }
-    if (this.closed || !this.config().enabled || appId !== this.config().app_id || !event.id || event.id.length > 2000) return
+    const reject = (reason: string) => { this.record('interaction_rejected', `按钮回调入口拒绝：${reason}。`) }
+    if (this.closed || !this.config().enabled) return
+    if (appId !== this.config().app_id) { reject('AppID不匹配'); return }
+    if (!event.id || event.id.length > 2000) { reject('缺少有效事件编号'); return }
     const data = event.data, bound = this.binding(), user = data.user_openid ?? data.openid ?? data.data?.resolved?.user_id
-    if (typeof user !== 'string' || !user || user.length > 200 || !bound || bound.user !== user || bound.app_id !== appId
-      || data.group_openid || data.guild_id || data.group_member_openid || data.chat_type !== undefined && data.chat_type !== 2 || data.scene !== undefined && data.scene !== 'c2c') return
+    if (typeof user !== 'string' || !user || user.length > 200) { reject('缺少有效点击账号'); return }
+    if (!bound || bound.user !== user || bound.app_id !== appId) { reject('点击账号与当前绑定不匹配'); return }
+    if (data.group_openid || data.guild_id || data.group_member_openid || data.chat_type !== undefined && data.chat_type !== 2 || data.scene !== undefined && data.scene !== 'c2c') { reject('场景字段未通过单聊检查'); return }
     const id = hash(`${appId}:${user}:${event.type}:${event.id}`)
     if (this.store.get(interactions(id)) || this.store.get('qq-seen:' + id)) return
     const text = data.data?.resolved?.button_data ?? data.data?.resolved_value
-    if (typeof text !== 'string' || !text.trim() || text.length > 16000) return
+    if (typeof text !== 'string' || !text.trim() || text.length > 16000) { reject('缺少有效按钮操作内容'); return }
     const accepted: QQEvent = { id: event.id, type: event.type, data: { user_openid: user,
       id: typeof data.id === 'string' ? data.id : event.id, timestamp: typeof data.timestamp === 'string' ? data.timestamp : new Date().toISOString(),
       data: { resolved: { button_data: text } } } }

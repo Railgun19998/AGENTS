@@ -36,7 +36,7 @@ Independent conversation/task scopes share up to seven master-call slots; backgr
 
 Images, PDF pages, Office documents and text/code/CSV share per-input budgets rather than a lifetime eight-file limit. Originals stay in the existing attachment archive; ordinary text sends no historical bodies. New and explicitly referenced inputs are selected by ID, with bounded on-demand reads and observations generated in the normal response. Native history containing source bodies is retired at the next logical input boundary with a text handoff. QQ commands support recent conversations, empty-project selection, creating an empty chat and current binding status without invoking an LLM.
 
-QQ buttons persist authenticated clicks before a bounded ACK and domain processing. Approval decisions remain queryable with `审批状态 <编号>` even when result delivery is uncertain. Tool cards include field-derived summaries and retain complete review gates; see [QQ reliability acceptance](docs/acceptance-qq-reliability-2026-12-04.md) for loading status and live-test limits.
+QQ C2C buttons automatically send their commands through the message channel. Existing callback cards remain receivable with bounded ACKs; explicitly viewing a still-current approval page refreshes its controls without changing the approved scope. Decisions remain queryable with `审批状态 <编号>`, and complete review gates remain enforced. See [real QQ command-button acceptance](docs/acceptance-qq-intake-2026-12-05.md) and [delivery reliability](docs/acceptance-qq-reliability-2026-12-04.md).
 
 Read the numbered documents in order; each builds only on the ones before it.
 

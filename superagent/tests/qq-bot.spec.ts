@@ -101,7 +101,8 @@ it.each([6, 7, 25])('packs %i keyboard buttons into at most five rows and five c
   expect(rows.flatMap((row: { buttons: unknown[] }) => row.buttons)).toHaveLength(count)
   expect(rows.every((row: { buttons: unknown[] }) => row.buttons.length <= 5)).toBe(true)
   for (const row of rows) for (const button of row.buttons) expect(button.action.permission).toEqual({ type: 2 })
-  expect(rows[0].buttons[0].action).toMatchObject({ type: 1, data: 'opaque-0', unsupport_tips: '请使用文字菜单' })
+  expect(rows[0].buttons[0].action).toEqual({ type: 2, data: 'opaque-0', permission: { type: 2 }, enter: true, unsupport_tips: '请发送卡片中的文字指令' })
+  expect(rows.flatMap((row: any) => row.buttons).every((button: any) => button.action.type === 2 && button.action.enter === true)).toBe(true)
 })
 it('uses short canonical button.id while forwarding button.token in action.data, and uses event_id for event passive replies', async () => {
   const request = vi.fn<typeof fetch>(async url => String(url).includes('getAppAccessToken')
@@ -210,4 +211,19 @@ it('preserves outer packet.id and inner d.id on WebSocket INTERACTION_CREATE eve
   expect(receive).toHaveBeenCalledWith({ id: 'INTERACTION_CREATE:inter-1', type: 'INTERACTION_CREATE', data: { id: 'inter-1', user_openid: 'owner' } })
   sockets[0]!.onmessage?.({ data: JSON.stringify({ op: 0, t: 'INTERACTION_CREATE', s: 2, d: { id: 'inter-2', user_openid: 'owner' } }) })
   expect(receive).toHaveBeenCalledWith({ id: 'inter-2', type: 'INTERACTION_CREATE', data: { id: 'inter-2', user_openid: 'owner' } })
+})
+it('reports only callback shape metadata before dispatch, without exposing identities or button data', async () => {
+  let socket: { onmessage?: (event: { data: string }) => void }
+  class FakeSocket { static OPEN = 1; readyState = 1; onmessage?: (event: { data: string }) => void; constructor() { socket = this } send() {} close() {} }
+  vi.stubGlobal('WebSocket', FakeSocket)
+  const report = vi.fn(), receive = vi.fn(), client = bot(vi.fn(async url => String(url).includes('getAppAccessToken')
+    ? response({ access_token: 'fixture-token', expires_in: 7200 }) : response({ url: 'wss://api.sgroup.qq.com/websocket/' })), receive, report)
+  client.start(); await vi.waitFor(() => expect(socket).toBeDefined())
+  socket!.onmessage?.({ data: JSON.stringify({ op: 0, t: 'INTERACTION_CREATE', id: 'private-event', d: {
+    id: 'private-id', user_openid: 'private-owner', scene: 'c2c', chat_type: 2, data: { resolved: { button_data: 'private-command' } },
+  } }) })
+  const detail = report.mock.calls.find(call => call[0] === 'interaction_received')![1]
+  expect(detail).toContain('"user_openid":"string"')
+  expect(detail).not.toMatch(/private-event|private-id|private-owner|private-command/)
+  expect(receive).toHaveBeenCalledOnce()
 })

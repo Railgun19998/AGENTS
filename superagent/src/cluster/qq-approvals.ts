@@ -1,5 +1,5 @@
 /** QQ decisions invoke the same live domain methods as the local web UI. */
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import type { Store } from '../app/store.ts'
 import type { EngineForCluster } from '../core/engine.ts'
 import type { Orchestrator } from './orchestrator.ts'
@@ -74,7 +74,7 @@ export class QQApprovals {
     }
   }
   private pageId(id: string, page: number): string { return 'approval:' + id + (page ? ':page:' + (page + 1) : '') }
-  private show(action: Action, page: number, reply?: QQReplyContext): void {
+  private show(action: Action, page: number, reply?: QQReplyContext, deliveryId = this.pageId(action.id, page)): void {
     const { request } = action, last = page === action.pages.length - 1
     const short = (text: string) => Array.from(text).slice(0, 100).join('') + (Array.from(text).length > 100 ? '…' : '')
     const header = `**${request.card.title}**\n项目：${short(request.target.project)}\n任务：${short(request.target.title)}\n审批编号：${action.id}\n第 ${page + 1} / ${action.pages.length} 页\n\n`
@@ -84,7 +84,7 @@ export class QQApprovals {
         : `\n\n允许本次：允许 ${action.id}\n拒绝：拒绝 ${action.id}\n查询结果：审批状态 ${action.id}`
     const buttons: QQButton[] = !last ? [{ label: page === 0 && request.card.summary ? '查看详情' : '查看下一页', token: next }] : action.reviewable && !request.questions?.length
       ? [{ label: '允许本次', token: '允许 ' + action.id }, { label: '拒绝', token: '拒绝 ' + action.id }] : []
-    this.push(this.pageId(action.id, page), request.target, header + action.pages[page] + footer, buttons.length ? buttons : undefined, reply)
+    this.push(deliveryId, request.target, header + action.pages[page] + footer + (buttons.length ? '\n点击按钮后，QQ会自动发送对应指令。' : ''), buttons.length ? buttons : undefined, reply)
   }
   respond(binding: QQBinding, command: string, reply?: QQReplyContext): string {
     const match = /^(允许|拒绝|回答|查看审批|审批状态)\s+([a-f0-9]{16})(?:\s+([\s\S]+))?$/.exec(command)
@@ -103,7 +103,14 @@ export class QQApprovals {
       if (!Number.isInteger(page) || page < 0 || page >= action.pages.length) return '审批页码无效。'
       const missing = action.pages.findIndex((_text, index) => index < page && !this.delivered(this.pageId(action.id, index)))
       if (missing >= 0) return `请先等待第 ${missing + 1} 页完整送达，再查看后续内容。`
-      if (this.delivered(this.pageId(action.id, page))) return `第 ${page + 1} 页已发送，请查看前面的审批卡。`
+      if (this.delivered(this.pageId(action.id, page))) {
+        // Explicitly viewing a still-current page refreshes its controls, never the frozen approval scope.
+        if (reply) {
+          const view = createHash('sha256').update(reply.reply_to).digest('hex').slice(0, 24)
+          this.show(action, page, reply, `${this.pageId(action.id, page)}:view:${view}`); return ''
+        }
+        return `第 ${page + 1} 页已发送，请查看前面的审批卡。`
+      }
       this.show(action, page, reply); return ''
     }
     if (match[1] !== '拒绝' && !action.reviewable) return '请求无法在 QQ 完整展示，请在网页重新审阅。'

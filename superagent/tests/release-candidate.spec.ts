@@ -91,7 +91,7 @@ it('installs a verified fresh candidate while preserving unrelated files', () =>
   expect(readFileSync(join(h.app, 'local-host.js'), 'utf8')).toBe('new host')
   expect(readFileSync(join(h.app, 'shared.js'), 'utf8')).toBe('old shared')
 })
-it.each(['planning-files', 'qq-button-permission'])('runs the same source, backup and install guards for %s', phase => {
+it.each(['planning-files', 'qq-button-permission', 'qq-intake'])('runs the same source, backup and install guards for %s', phase => {
   const h = fixture(phase)
   for (const mode of ['prepare', 'guard', 'install']) {
     const result = h.run(mode); expect(result.code, result.output).toBe(0)
