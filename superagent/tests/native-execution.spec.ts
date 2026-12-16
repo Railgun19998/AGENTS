@@ -361,7 +361,7 @@ it('publishes a command before execution, then the worker question and reply wit
   expect(new Set(exchanges.map(event => event.data.ticket_id))).toEqual(new Set(h.engine.taskGroup(detail.task.id, 'owner').task.ticket_ids))
   expect(exchanges[1]!.data.text).toBe('请总控确认制作范围')
   expect(exchanges[2]!.data).toMatchObject({ state: 'ready', thread_id: 'worker-thread', turn_id: 'worker-turn' })
-  expect(exchanges[2]!.data.text).toContain('Strength=0，null 保持未测试。Bearer [redacted]')
+  expect(exchanges[2]!.data.text).toContain('Strength=0，null 保持未测试。Bearer [REDACTED]')
   expect(JSON.stringify(exchanges)).not.toContain('private-test-token')
 })
 it('gives all seven roles native tools, uses immutable profiles, runs the DAG and preserves real results', async () => {
@@ -389,6 +389,25 @@ it('gives all seven roles native tools, uses immutable profiles, runs the DAG an
   const exchanges = h.store.cluster.events.list(0, detail.task.id).filter(event => event.type.startsWith('collaboration.'))
   expect(exchanges.filter(event => event.type === 'collaboration.command')).toHaveLength(ROLES.length)
   expect(exchanges.filter(event => event.type === 'collaboration.reply')).toHaveLength(ROLES.length)
+})
+
+it('keeps the assigned worker identity on intermediate events and their master-scope originals', async () => {
+  const h = host({ run: async (_role, _input, _schema, _signal, config) => {
+    config!.visible_output!.emit({ action: 'emit_user_message', id: 'check', reply_to_input_id: config!.input_id!,
+      text: '开始核对', completes_input: false })
+    return success()
+  } })
+  const { id, version, ...fields } = h.settings.agents().find(agent => agent.id === 'analyst')!
+  h.settings.saveAgent(id, { ...fields, expected_version: version, name: '量化分析员' }, identity())
+  const detail = h.approve(h.create(['analyst']))
+  h.effects.start(); await h.effects.idle()
+  const events = h.store.cluster.events.list(0, detail.task.id)
+  const { ticket_id, assignment_id } = events.find(event => event.type === 'collaboration.command')!.data
+  const identityFields = { agent_id: id, role: 'analyst', ticket_id, assignment_id }
+  expect(events.find(event => event.type === 'assistant.message')?.data).toMatchObject({
+    ...identityFields, agent_name: '量化分析员', step_index: 1, step_title: 'analyst', attempt: 1, parent_input_id: assignment_id })
+  expect(h.store.memory.entries.list(detail.task.id, '@master').find(entry => entry.content === '开始核对'))
+    .toMatchObject({ ...identityFields, actor: id })
 })
 
 it('records one receipt on actual startup without putting display replies into model input, and records runtime failures', async () => {
@@ -447,7 +466,7 @@ it('has the master relay a worker question and explain results, with owner repli
       await gate
       return { thread_id: 'master-question', turn_id: 'q', output: { reply: '我需要确认汇报听众。', questions: [{ id: 'audience', question: '这次演讲面向哪些人？' }] } }
     }
-    return { thread_id: 'master-result', turn_id: 'r', output: { reply: '演讲稿已生成于 speech.md，未独立验收。', questions: [] } }
+    return { thread_id: 'master-question', turn_id: 'r', output: { reply: '演讲稿已生成于 speech.md，未独立验收。', questions: [] } }
   }) } satisfies Reasoner
   const orchestrator = new Orchestrator(h.store, h.engine, master, master, h.effects); clean.push(() => orchestrator.close())
   const detail = h.approve(h.create(['reporter'])); h.effects.start()

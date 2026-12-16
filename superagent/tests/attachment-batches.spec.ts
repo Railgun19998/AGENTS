@@ -83,7 +83,7 @@ it('continues more than eight batches with exact coverage and rotates old native
   const scope = host.orchestrator.conversations.create({}, identity()).conversation.id
   const ref = await host.store.cluster.attachments.save({ name: 'large.txt', data: Buffer.from('0123456789'.repeat(1800)).toString('base64') }, 'local-owner')
   host.store.cluster.attachments.bind([ref.id], scope, 'local-owner')
-  const raw = vi.fn<Reasoner['run']>(async (_r, input, _s, _a, c) => ({ thread_id: crypto.randomUUID(), turn_id: 'turn', output: {
+  const raw = vi.fn<Reasoner['run']>(async (_r, input, _s, _a, c) => ({ thread_id: c?.text_session?.id ?? crypto.randomUUID(), turn_id: 'turn', output: {
     response: JSON.parse(input).attachment_capability.pending.length ? { action: 'continue_attachments' } : { title: 'Done', reply: '完整读取' },
     attachment_notes: (c!.attachments ?? []).map(file => ({ attachment_id: file.id, summary: `读取范围 ${JSON.stringify(file.selection)}` })) } }))
   const adapter = attachmentReasoner(host.store, scope, 'local-owner', 'input', persistentReasoner(host.store, scope, { run: raw }))

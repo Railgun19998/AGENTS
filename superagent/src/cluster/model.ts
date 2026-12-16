@@ -37,7 +37,7 @@ export interface PlanStep {
 }
 export interface PlanRevision {
   id: string; task_group_id: string; revision: number; hash: string; created_at: string; steps: PlanStep[]
-  generated_by?: { role: 'orchestrator'; runtime: RuntimeId; thread_id: string; turn_id: string }
+  generated_by?: { role: 'orchestrator'; runtime: RuntimeId; thread_id: string; turn_id: string; native_output?: false }
   execution?: ExecutionScope
 }
 export interface Reachability {

@@ -1,5 +1,6 @@
 /** Real attachment storage and inboxes, with bounded image transport fixtures. */
 import { afterEach, expect, it, vi } from 'vitest'
+import { channel } from 'node:diagnostics_channel'
 import { createCanvas } from '@napi-rs/canvas'
 import { clusterHost } from './fixtures/cluster.ts'
 import { Effects } from '../src/app/effects.ts'
@@ -36,7 +37,7 @@ function fixture(run?: Reasoner['run'], download: QQImageDownload = async () => 
   const chat = h.orchestrator.conversations.start({ text: '初始网页消息' }, identity()).conversation
   const target: QQTarget = { kind: 'chat', id: chat.id, title: chat.title, project: '未分配项目' }
   const select = (selected = target) => { const binding = bridge.binding()!; h.store.set<QQBinding>('qq-binding', { ...binding, target: selected }) }
-  clean.push(async () => { bridge.close(); await effects.drain(); h.close() })
+  clean.push(async () => { bridge.close(); await effects.drain(); await h.orchestrator.closeAndDrain(); h.close() })
   return { ...h, effects, bridge, calls, wire, chat, target, select, identity }
 }
 async function settled(h: ReturnType<typeof fixture>, count: number) {
@@ -112,10 +113,15 @@ it('routes QQ image attachments into the original task master inbox', async () =
   const h = fixture(); await settled(h, 1)
   const detail = h.engine.createTaskGroup({ title: '图片任务', goal: '检查图片' }, h.identity()), task = h.store.cluster.groups.get(detail.task.id)!
   task.mode = 'plan'; h.store.cluster.groups.save(task); h.select({ kind: 'task', id: task.id, title: task.title, project: '未分配项目' })
+  const timing = channel('agents.input.timing'), stages: { stage: string; ms: number }[] = []
+  const observe = (event: unknown) => stages.push(event as typeof stages[number])
+  timing.subscribe(observe); clean.push(async () => { timing.unsubscribe(observe) })
   h.bridge.receive(input('任务图片', true))
   await vi.waitFor(() => expect(h.calls.mock.calls.some(call => JSON.parse(call[1]).purpose === 'task_message')).toBe(true))
   const call = h.calls.mock.calls.find(call => JSON.parse(call[1]).purpose === 'task_message')!
   expect(call[4]!.attachments?.[0]?.data).toBe(png.toString('base64'))
+  expect(stages.map(s => s.stage)).toEqual(['queued','saved','submitted','running','locking','locked','dispatch'])
+  process.stdout.write('QQ dispatch ms ' + JSON.stringify(stages.map(s => [s.stage, Math.round(s.ms - stages[0]!.ms)])) + '\n')
 })
 it('cancels queued downloads on disable and cannot revive them by enabling the same binding', async () => {
   let finish!: (data: Buffer) => void
@@ -147,7 +153,13 @@ it.each([
   h.bridge.receive(request); await settled(h, 2)
   const message = h.orchestrator.conversations.page(h.chat.id, 'local-owner').messages[1]!, saved = await h.store.cluster.attachments.extract(message.attachment_ids[0]!, h.chat.id, 'local-owner')
   expect(saved.name).toBe(name); expect(saved.data).toBe(bytes.toString('base64'))
-  expect(h.calls.mock.calls[1]![4]?.attachments?.[0]?.name).toBe(name)
+  // The native file contract sends non-images by verified path, never by copying document bytes into the image list.
+  const call = h.calls.mock.calls[1]!, path = h.store.cluster.attachments.nativePath(saved.id, h.chat.id, 'local-owner')
+  expect(JSON.parse(call[1]).native_file_context.files).toEqual([expect.objectContaining({
+    id: saved.id, name, path, sha256: saved.sha256, bytes: bytes.length, visual: 'path_only',
+  })])
+  expect(call[5]?.read_paths).toContain(path)
+  expect(call[4]?.attachments).toEqual([])
   expect(h.bridge.status().capabilities.file_receive).toBe('available')
   if (name.endsWith('.docx')) expect(saved.text).toContain('保留原始数据')
   if (name.endsWith('.xlsx')) expect(saved.text).toContain('A2\t0')

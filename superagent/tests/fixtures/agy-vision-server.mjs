@@ -1,13 +1,16 @@
 /** ACP transport with the same preflight and native deny hook as restricted master turns. */
 import { createInterface } from 'node:readline'
 import { readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 const scenario = process.argv[2], args = process.argv.slice(3)
+const rules = args[args.indexOf('--add-dir') + 1]
 if (args.includes('--version')) { process.stdout.write('1.5.20'); process.exit(0) }
 const settings = JSON.parse(args[args.indexOf('--settings') + 1])
 if (settings.toolPermission !== 'strict' || args[args.indexOf('--agent') + 1] !== 'cluster-text'
   || args.includes('--dangerously-skip-permissions')) process.exit(2)
 if (args.includes('--print')) {
-  if (scenario !== 'missing-hook') process.stdout.write('cluster-text-guard\tenabled\tPreToolUse\t*\tcommand\tnode deny-tools.cjs\n')
+  const hooks = JSON.parse(readFileSync(join(rules, '.agents/hooks.json'), 'utf8'))
+  if (scenario !== 'missing-hook') process.stdout.write('cluster-text-guard\tenabled\tPreToolUse\t*\tcommand\t' + hooks['cluster-text-guard'].PreToolUse[0].hooks[0].command + '\n')
   process.exit(0)
 }
 if (!args.includes('acp') || !args.includes('--sandbox') || args.includes('--json-schema')) process.exit(3)
@@ -41,7 +44,7 @@ createInterface({ input: process.stdin }).on('line', line => {
       send({ id: 'forbidden', method: 'session/request_permission', params: { sessionId, options: [{ kind: 'allow_once', optionId: 'yes' }] } }); return
     }
     const finish = () => {
-      const instructions = scenario === 'planning-host-action' ? readFileSync('.agents/agents/cluster-text.md', 'utf8') : ''
+      const instructions = scenario === 'planning-host-action' ? readFileSync(join(rules, '.agents/agents/cluster-text.md'), 'utf8') : ''
       if (scenario === 'planning-host-action' && (!instructions.includes('宿主结构化动作') || !instructions.includes('规划联网搜索')
         || !instructions.includes('planning_web_search') || !instructions.includes('project_read'))) process.exit(12)
       const output = scenario === 'planning-host-action' ? { response: p.prompt[0].text.includes('"phase":"web"')

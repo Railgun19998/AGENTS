@@ -12,16 +12,17 @@ import type { ClusterSettings } from './configuration.ts'
 import { AttachmentError, AttachmentIds } from './attachments.ts'
 import { ChatOutputSchema } from './schema.ts'
 import { appendMemory } from './memory-store.ts'
-import { MASTER_MEMORY_SCOPE } from './memory-model.ts'
+import { MASTER_MEMORY_SCOPE, outputOrigin } from './memory-model.ts'
 import { PermissionModeSchema, type PermissionMode } from './workflow-permissions.ts'
-import { ProjectHistory, HistoryQuerySchema } from './history.ts'
+import { ProjectHistory, HistoryQuerySchema, CURRENT_MEMORY_PROTOCOL, currentReadSchema, currentIndexSchema } from './history.ts'
 import type { ProjectMemory } from './project-memory.ts'
 import { SkillActionSchema, SKILL_PROTOCOL } from './skills.ts'
-import { VISUAL_PROTOCOL, type VisualBlock } from './visual-model.ts'
+import { CHAT_VISUAL_PROTOCOL, type VisualBlock } from './visual-model.ts'
 import { prepareVisuals, purgeVisuals } from './visuals.ts'
 import { ChatTools, type ChatToolAnswer, type ChatToolState } from './chat-tools.ts'
 import { MASTER_CHAT_INSTRUCTIONS, HISTORY_PROTOCOL, RESULT_REPORTING_INSTRUCTIONS } from './master-prompts.ts'
-import { persistentReasoner } from './runtime-session.ts'
+import { hasProjectHistory, persistentReasoner } from './runtime-session.ts'
+import { markHostEnvelope } from '../executor/adapters/host-envelope.ts'
 import { attachmentReasoner } from './attachment-context.ts'
 import { taskSteering, type SteeringReceipt, type SteeringTarget } from './steering.ts'
 import { bindFileChanges, purgeFileChanges, type FileChangeSummary } from './file-changes.ts'
@@ -33,6 +34,7 @@ export interface Conversation {
   custom_title?: boolean
 }
 export interface ConversationMessage {
+  reply_origin?: ReturnType<typeof outputOrigin>
   qq?: import('./qq-model.ts').QQSource
   assistant_message_ids?: string[]
   assistant_messages?: import('./assistant-messages.ts').AssistantMessage[]
@@ -375,8 +377,10 @@ export class Conversations {
     if (!message || message.state !== 'queued') return
     message.state = 'running'; this.saveMessage(message)
     let finishFiles: (() => FileChangeSummary | undefined) | undefined
+    let progress: ReturnType<ChatTools['progress']> | undefined
     try {
       const chat = this.get(id, this.saved(id)!.owner), master = settings.agents().find(agent => agent.id === 'orchestrator')!
+      progress = this.tools.progress(id, message.id, master, signal, settings.providerSecrets())
       const context = this.context(chat, message.seq)
       const native = await this.tools.session(id, message.id, chat.owner, chat.project_id, message.permission_mode ?? this.defaultPermission?.(), signal,
         reviewer ? async (method, params) => {
@@ -392,9 +396,10 @@ export class Conversations {
         throw new Error('模型 API 暂未实现上下文压缩，本段对话输入过长；请新建聊天并交接必要资料，原文保留。')
       const history = new ProjectHistory(this.store, projectMemory), historyResults: { request: unknown; result: unknown }[] = []
       const skillResults: { request: unknown; result: unknown }[] = []
-      const enabled = !!chat.project_id && !this.store.cluster.projects.get(chat.project_id)?.deleted_at
-      const schema = { type: 'object', additionalProperties: false, properties: { response: { anyOf: [z.toJSONSchema(ChatOutputSchema),
-        ...(enabled ? HistoryQuerySchema.options.map(option => z.toJSONSchema(option)) : []), ...SkillActionSchema.options.map(option => z.toJSONSchema(option))] } }, required: ['response'] }
+      const projectEnabled = !!chat.project_id && !this.store.cluster.projects.get(chat.project_id)?.deleted_at
+      const enabled = hasProjectHistory(this.store, chat)
+      const schema = markHostEnvelope({ type: 'object', additionalProperties: false, properties: { response: { anyOf: [z.toJSONSchema(ChatOutputSchema),
+          ...(enabled ? HistoryQuerySchema.options.map(option => z.toJSONSchema(option)) : [z.toJSONSchema(currentReadSchema(id)), z.toJSONSchema(currentIndexSchema(id))]), ...SkillActionSchema.options.map(option => z.toJSONSchema(option))] } }, required: ['response'] })
       const adapter = attachmentReasoner(this.store, id, chat.owner, message.id, persistentReasoner(this.store, id + ':master', reasoner(master.runtime)))
       const inputs = this.store.cluster.attachments.selected([...new Set([...(message.reference_attachment_ids ?? []), ...message.attachment_ids])], id, chat.owner)
       let result
@@ -403,13 +408,13 @@ export class Conversations {
           if (signal.aborted || this.store.get(key)?.state !== 'running') throw new Error('原对话轮次已结束。')
         }, adapter, ['orchestrator', JSON.stringify({ purpose: 'chat', mode: 'chat', goal: message.text,
         conversation: context, project: chat.project_id ? this.store.cluster.projects.get(chat.project_id)?.name : undefined,
-        project_memory: enabled ? projectMemory?.context(chat) : undefined,
+        project_memory: projectEnabled ? projectMemory?.context(chat) : undefined,
         skill_capability: { library: { version: settings.skills().version, items: settings.skills().items.map(({ id, name, description }) => ({ id, name, description })) }, max_actions: 8 }, skill_results: skillResults,
-        ...(enabled ? { history_capability: { max_queries: 8 }, history_results: historyResults } : {}),
+        ...(enabled ? { history_capability: { max_queries: 8 } } : {}), current_memory_capability: { task_id: id, max_queries: 8 }, history_results: historyResults,
         working_directory: native.environment?.kind === 'docker' ? native.environment.directory : native.directory,
         instruction: MASTER_CHAT_INSTRUCTIONS, reporting_instruction: RESULT_REPORTING_INSTRUCTIONS,
-        }), schema, signal, { ...settings.reasoning(master), input_id: message.id, output_finalized_by_host: true, mode: 'agent', prompt_purpose: 'chat',
-          context_protocol: [enabled ? HISTORY_PROTOCOL : '', SKILL_PROTOCOL, VISUAL_PROTOCOL].filter(Boolean).join('\n'),
+        }), schema, signal, { ...settings.reasoning(master), on_progress: progress.push, input_id: message.id, output_finalized_by_host: true, mode: 'agent', prompt_purpose: 'chat',
+          context_protocol: [CURRENT_MEMORY_PROTOCOL, enabled ? HISTORY_PROTOCOL : '', SKILL_PROTOCOL, CHAT_VISUAL_PROTOCOL].filter(Boolean).join('\n'),
           attachments: inputs }, native])
         if (signal.aborted || this.store.get(key)?.state !== 'running') return
         if (result.output && typeof result.output === 'object' && 'response' in result.output) result = { ...result, output: result.output.response }
@@ -427,7 +432,7 @@ export class Conversations {
           skillResults.push({ request: skill.data, result: value }); continue
         }
         const request = HistoryQuerySchema.safeParse(result.output)
-        if (!enabled || !request.success) break
+        if (!request.success || !enabled && !(request.data.action !== 'search_history' && request.data.task_id === id)) break
         if (historyResults.length >= 8) throw new Error('总控历史查询超过上限，请缩小查询范围。')
         let value: unknown
         try { value = history.query(id, chat.owner, request.data) } catch { value = { error: 'history_scope', message: '读取被拒绝，请缩小范围。' } }
@@ -442,16 +447,18 @@ export class Conversations {
         if (files) message.file_changes_ref = bindFileChanges(this.store, id, chat.owner, 'chat:' + message.id, files)
         message.blocks = prepareVisuals(this.store, { id, owner: chat.owner,
           ...native.environment?.kind === 'docker' ? {} : { directory: native.directory } }, output.blocks, output.reply)
+        message.reply_origin = outputOrigin(master.runtime, result)
         message.state = 'replied'; message.reply = output.reply; message.replied_at = new Date().toISOString(); this.saveMessage(message)
         const current = this.get(id, chat.owner); if (message.seq === 1 && !current.custom_title) current.title = output.title
         current.updated_at = message.replied_at; this.store.set(chats(id), current)
       })
     } catch (error) {
       if (signal.aborted || this.store.get(key)?.state !== 'running') return
-      message.state = 'failed'; message.error = error instanceof AttachmentError || error instanceof Error && /^(Codex|AGY|模型 API|找不到 Codex|本段对话|所选运行时)/.test(error.message)
+      message.state = 'failed'; message.error = error instanceof AttachmentError || error instanceof Error && /^(Codex|AGY|原生 AGY|模型 API|找不到 Codex|本段对话|所选运行时)/.test(error.message)
         ? error.message : '总控回复失败，请检查运行时、模型或网络配置。原消息已保存。'
       this.saveMessage(message)
     } finally {
+      progress?.close()
       const files = finishFiles?.(), saved = this.store.get(key)
       if (files && saved && !saved.file_changes_ref && ['failed', 'cancelled'].includes(saved.state)) {
         const owner = this.saved(id)?.owner

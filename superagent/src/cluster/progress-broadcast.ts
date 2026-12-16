@@ -1,0 +1,122 @@
+/** Bounded display-only process updates. This module never writes memory, reports or notifications. */
+import type { Reasoner } from '../executor/adapters/codex-reasoner.ts'
+import type { ReasoningConfiguration } from './configuration-model.ts'
+import { redactText } from './redaction.ts'
+
+export interface ProgressUpdate {
+  kind: 'progress' | 'thinking'
+  text: string
+  summary?: string
+  state?: 'streaming' | 'completed'
+  truncated?: boolean
+  thread_id?: string | null
+  message_id?: string | null
+}
+export interface ProgressBroadcast extends ProgressUpdate {
+  summary: string
+  state: 'streaming' | 'completed'
+  truncated: boolean
+  thread_id: string | null
+  message_id: string | null
+}
+export interface ProgressLimits {
+  window_ms: number; message_chars: number; round_chars: number; round_messages: number; summary_chars: number; summary_lines: number
+}
+export const PROGRESS_LIMITS: Readonly<ProgressLimits> = {
+  window_ms: 750, message_chars: 8000, round_chars: 48000, round_messages: 40, summary_chars: 360, summary_lines: 3,
+}
+
+/** Only allowlisted plain text is forwarded; encryptedContent and all other native fields are discarded. */
+export function reportProgress(configuration: ReasoningConfiguration | undefined, update: ProgressUpdate): void {
+  if (!configuration?.on_progress || !update.text) return
+  try { configuration.on_progress({ kind: update.kind, text: update.text, summary: update.summary ?? '',
+    state: update.state ?? 'streaming', truncated: update.truncated ?? false,
+    thread_id: update.thread_id ?? null, message_id: update.message_id ?? null }) } catch { /* Display failures cannot change execution. */ }
+}
+
+/** Keep an unfinished token/JSON span/PEM block until redaction can see the whole value. */
+function stablePrefix(text: string): number {
+  let end = text.search(/\S*$/), start = -1, depth = 0, quoted = false, escaped = false
+  for (let index = 0; index < text.length; index++) {
+    const char = text[index]
+    if (quoted) { if (escaped) escaped = false; else if (char === '\\') escaped = true; else if (char === '"') quoted = false }
+    else if (depth && char === '"') quoted = true
+    else if (char === '{' || char === '[') { if (!depth) start = index; depth++ }
+    else if (depth && (char === '}' || char === ']') && !--depth) start = -1
+  }
+  if (start >= 0) end = Math.min(end, start)
+  const line = text.lastIndexOf('\n') + 1
+  if (/encrypted_?content["']?\s*[:=：]/i.test(text.slice(line))) end = Math.min(end, line)
+  const pem = text.lastIndexOf('-----BEGIN ')
+  if (pem >= 0 && !/-----END [A-Z0-9 -]+-----/.test(text.slice(pem))) end = Math.min(end, pem)
+  return end
+}
+
+export function createProgressBroadcast(emit: (update: ProgressBroadcast) => void,
+  options: Partial<ProgressLimits> & { secrets?: readonly (string | undefined)[] } = {}) {
+  const limits = { ...PROGRESS_LIMITS, ...options }
+  const pending: ProgressUpdate[] = []
+  let timer: ReturnType<typeof setTimeout> | undefined, count = 0, chars = 0, closed = false
+  const flush = (final = true) => {
+    clearTimeout(timer); timer = undefined
+    const retained: ProgressUpdate[] = []
+    for (const update of pending) {
+      if (count >= limits.round_messages || chars >= limits.round_chars) break
+      const end = !final && update.state !== 'completed' ? stablePrefix(update.text) : update.text.length
+      if (end < update.text.length) retained.push({ ...update, text: update.text.slice(end) })
+      // Redact the whole merged paragraph before either length limit. Never copy native objects.
+      const safe = redactText(update.text.slice(0, end), { secrets: options.secrets, maxLength: Number.MAX_SAFE_INTEGER })
+      const budget = Math.max(0, Math.min(limits.message_chars, limits.round_chars - chars))
+      const text = safe.slice(0, budget).trim()
+      if (!text) continue
+      const summary = text.split('\n').slice(0, limits.summary_lines).join('\n').slice(0, limits.summary_chars)
+      const value: ProgressBroadcast = { kind: update.kind, text, summary,
+        state: update.state === 'completed' ? 'completed' : 'streaming', truncated: !!update.truncated || safe.length > budget,
+        thread_id: typeof update.thread_id === 'string' ? redactText(update.thread_id, { secrets: options.secrets, maxLength: 200 }) : null,
+        message_id: typeof update.message_id === 'string' ? redactText(update.message_id, { secrets: options.secrets, maxLength: 200 }) : null }
+      count++; chars += text.length
+      try { emit(value) } catch { /* Observability must not alter the result or acceptance state. */ }
+    }
+    pending.length = 0
+    pending.push(...retained)
+  }
+  return {
+    push(update: ProgressUpdate) {
+      if (closed || count >= limits.round_messages || chars >= limits.round_chars || !update
+        || !['progress', 'thinking'].includes(update.kind) || typeof update.text !== 'string' || !update.text) return
+      if (pending.at(-1) && pending.at(-1)!.kind !== update.kind) pending.at(-1)!.state = 'completed'
+      const previous = pending.at(-1)?.kind === update.kind ? pending.at(-1) : undefined
+      if (!previous && pending.length >= limits.round_messages - count) { pending.at(-1)!.truncated = true; return }
+      // Keep a bounded raw paragraph so credentials split across chunks are redacted together.
+      // On overflow redact the whole paragraph before keeping a bounded prefix.
+      const separator = previous?.state === 'completed' && previous.text ? '\n\n' : ''
+      const combined = (previous?.text ?? '') + separator + update.text
+      const overflow = combined.length > limits.round_chars * 2
+      const value: ProgressUpdate = { kind: update.kind, text: overflow
+        ? redactText(combined, { secrets: options.secrets, maxLength: limits.message_chars }) : combined,
+        state: update.state ?? 'streaming', truncated: !!previous?.truncated || !!update.truncated || overflow,
+        thread_id: update.thread_id, message_id: update.message_id }
+      if (previous) pending[pending.length - 1] = value
+      else pending.push(value)
+      timer ??= setTimeout(() => flush(false), limits.window_ms)
+      timer.unref?.()
+    },
+    flush,
+    close() { flush(); closed = true },
+  }
+}
+
+/** One budget per logical invocation, including host action/tool continuation calls. */
+export function progressReasoner(reasoner: Reasoner, emit: (update: ProgressBroadcast, configuration?: ReasoningConfiguration) => void,
+  options: Partial<ProgressLimits> & { secrets?: readonly (string | undefined)[] } = {}): Reasoner {
+  let current: ReasoningConfiguration | undefined
+  const broadcast = createProgressBroadcast(update => emit(update, current), options)
+  return { supportsSteering: reasoner.supportsSteering, capabilities: reasoner.capabilities,
+    async run(role, input, schema, signal, configuration, session, observe) {
+      current = configuration
+      let active = true
+      try { return await reasoner.run(role, input, schema, signal, configuration && { ...configuration,
+        on_progress: update => { if (active && !signal.aborted) broadcast.push(update) } }, session, observe) }
+      finally { active = false; broadcast.flush(); current = undefined }
+    } }
+}

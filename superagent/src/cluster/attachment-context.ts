@@ -4,6 +4,7 @@ import type { Store } from '../app/store.ts'
 import type { Reasoner, LiveTurn } from '../executor/adapters/codex-reasoner.ts'
 import { getOutputInput } from './assistant-messages.ts'
 import { nativeFileReasoner } from './native-file-context.ts'
+import { extendHostEnvelope } from '../executor/adapters/host-envelope.ts'
 import type { ModelAttachment } from './attachment-model.ts'
 import { AttachmentIds, AttachmentError } from './attachments.ts'
 import { attachmentBudget, attachmentRunKey, attachmentView, unreadAttachmentParts, planAttachmentBatches, recordBatchAttempt, saveAttachmentRun, type AttachmentRun } from './attachment-batches.ts'
@@ -114,12 +115,9 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
       for (const file of configuration?.attachments ?? []) sources.set(file.id, file)
       append(configuration?.attachments ?? []); saveAttachmentRun(store, run)
     }
-    const originalWrapped = !!(schema.properties as Record<string, unknown> | undefined)?.response
-    const originalResponse = originalWrapped ? (schema.properties as Record<string, Record<string, unknown>>).response! : schema
-    const transport = { type: 'object', additionalProperties: false,
-      properties: { response: { anyOf: [originalResponse, ...query.options.map(option => z.toJSONSchema(option))] }, attachment_notes: z.toJSONSchema(notes),
-        attachment_handoff: { type: 'string', maxLength: 3000, description: '批间交接：已有结论、完成工作、约束和待办；保留零/null与来源，不携带原件全文。' } },
-      required: ['response', 'attachment_notes'] }
+    const envelope = extendHostEnvelope(schema, query.options.map(option => z.toJSONSchema(option)), { attachment_notes: z.toJSONSchema(notes),
+      attachment_handoff: { type: 'string', maxLength: 3000, description: '批间交接：已有结论、完成工作、约束和待办；保留零/null与来源，不携带原件全文。' } }, ['attachment_notes'])
+    const transport = envelope.schema
     currentFiles ??= run.batches.length === 1 && run.batches[0]!.state === 'pending' ? await materialize(run.batches[0]!) : []
     let files = currentFiles, request = currentRequest, active = run.batches.find(batch => batch.state === 'pending' && files.length && JSON.stringify(batch.files) === JSON.stringify(files.map(({ id, selection }) => ({ id, ...(selection ? { selection } : {}) }))))
     let lastQuery = '', repeats = 0
@@ -179,7 +177,7 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
         for (const note of observed) archive.observe(note.attachment_id, scope, owner, note.summary, turn,
           files.filter(file => file.id === note.attachment_id).flatMap(file => file.selection ? [file.selection] : []))
         if (active) active.notes = observed
-        output = value.response
+        output = envelope.value(value)
       } } catch {
         if (active) { active.state = 'failed'; active.error = '本批返回的摘要或交接不符合协议；原件和其他已完成批次保留。'; recordBatchAttempt(active) }
         run.state = 'paused'; saveAttachmentRun(store, run); throw new AttachmentError('附件批次摘要或交接无效，已暂停；可仅重试此批读取。')
@@ -188,7 +186,7 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
       const action = query.safeParse(output)
       if (!action.success) {
         run.state = run.batches.some(batch => ['pending', 'unknown', 'failed'].includes(batch.state)) ? 'paused' : 'completed'
-        saveAttachmentRun(store, run); currentFiles = files; currentRequest = request; return { ...result, output }
+        saveAttachmentRun(store, run); currentFiles = files; currentRequest = request; return { ...result, output: envelope.finish(result.output) }
       }
       const key = JSON.stringify(action.data)
       repeats = key === lastQuery ? repeats + 1 : 0; lastQuery = key

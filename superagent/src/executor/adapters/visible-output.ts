@@ -2,6 +2,7 @@
 import { z } from 'zod'
 import type { Reasoner } from './codex-reasoner.ts'
 import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
+import { extendHostEnvelope } from './host-envelope.ts'
 
 export const VisibleMessageSchema = z.object({ action: z.literal('emit_user_message'), id: z.string().min(1).max(120),
   reply_to_input_id: z.string().min(1).max(200), text: z.string().trim().min(1).max(16000), completes_input: z.boolean(),
@@ -9,9 +10,9 @@ export const VisibleMessageSchema = z.object({ action: z.literal('emit_user_mess
 export type VisibleMessageAction = z.infer<typeof VisibleMessageSchema>
 export interface VisibleOutputContext {
   input_id: string
-  emit(message: VisibleMessageAction, source?: { thread_id?: string; message_id?: string }): void
+  emit(message: VisibleMessageAction, source?: { thread_id?: string; message_id?: string; native_output?: false }): void
 }
-export const VISIBLE_OUTPUT_PROTOCOL = '用户可见中间答复使用专用动作，不把思考、工具参数、附件摘要或最终JSON当正文。动作帧独立成段，正文引用的标签不是动作。可在文本通道输出完整帧：<agents-message>{"action":"emit_user_message","id":"本轮唯一消息编号","reply_to_input_id":"明确的input_id","text":"给用户的正文","completes_input":true}</agents-message>。同一答复更新保留id并递增revision；state可为streaming或completed。问候等独立短答完成该输入后继续原目标。最终仍单独返回指定JSON，不把已发送中间答复重复写进最终reply。不能推测输入归属；只引用宿主提供的input_id。'
+export const VISIBLE_OUTPUT_PROTOCOL = '用户可见中间答复使用 emit_user_message 动作；不把思考、工具参数、附件摘要或最终 JSON 当正文。文本通道的完整动作按 Schema 填写并独立成段：<agents-message>{"action":"emit_user_message","id":"本轮唯一消息编号","reply_to_input_id":"宿主提供的input_id","text":"给用户的正文","completes_input":true}</agents-message>。正文引用的标签不是动作。同一答复更新保留 id 并递增 revision。独立短答完成该输入后继续原目标，最终单独返回指定 JSON，不在 reply 重复已发送答复。禁止猜测输入归属。'
 const open = '<agents-message>', close = '</agents-message>'
 
 /** Only top-level action blocks are executable. JSON strings and Markdown examples remain ordinary text. */
@@ -104,13 +105,8 @@ export function visibleText(text: string, configuration?: ReasoningConfiguration
 export function visibleReasoner(adapter: Reasoner): Reasoner {
   return { supportsSteering: adapter.supportsSteering, capabilities: adapter.capabilities, async run(role, input, schema, signal, config, session, observe) {
     if (!config?.visible_output) return adapter.run(role, input, schema, signal, config, session, observe)
-    const wrapped = !!(schema.properties as Record<string, unknown> | undefined)?.response
-    const base = wrapped ? (schema.properties as Record<string, Record<string, unknown>>).response! : schema
-    const response = { anyOf: [base, z.toJSONSchema(VisibleMessageSchema)] }
-    // Codex and AGY's text-correction CLI require an object root for action/report unions.
-    const objectEnvelope = !wrapped && ['codex_app_server', 'antigravity_cli'].includes(config.agent.runtime)
-    const transport = wrapped ? { ...schema, properties: { ...(schema.properties as object), response } }
-      : objectEnvelope ? { type: 'object', additionalProperties: false, properties: { response }, required: ['response'] } : response
+    const envelope = extendHostEnvelope(schema, [z.toJSONSchema(VisibleMessageSchema)])
+    const transport = envelope.schema
     const completed: { id: string; input_id: string }[] = []
     for (let round = 0; round < 64; round++) {
       signal.throwIfAborted()
@@ -120,10 +116,10 @@ export function visibleReasoner(adapter: Reasoner): Reasoner {
         catch { prompt += '\n已发送消息：' + JSON.stringify(completed) + '\n继续原目标，不重跑已完成工具。' }
       }
       const result = await adapter.run(role, prompt, transport, signal, config, session, observe)
-      const output = result.output && typeof result.output === 'object' && 'response' in result.output ? (result.output as { response: unknown }).response : result.output
+      const output = envelope.value(result.output)
       const action = VisibleMessageSchema.safeParse(output)
-      if (!action.success) return objectEnvelope ? { ...result, output } : result
-      config.visible_output.emit(action.data, { thread_id: result.thread_id })
+      if (!action.success) return { ...result, output: envelope.finish(result.output) }
+      config.visible_output.emit(action.data, { thread_id: result.thread_id, native_output: result.native_output })
       if (completed.some(item => item.id === action.data.id && item.input_id === action.data.reply_to_input_id)) throw new Error('运行时重复提交已完成的中间消息，已停止继续调用。')
       completed.push({ id: action.data.id, input_id: action.data.reply_to_input_id })
     }

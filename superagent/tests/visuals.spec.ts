@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { clusterHost } from './fixtures/cluster.ts'
 import { prepareVisuals, readArtifact, artifactFile, artifactContent } from '../src/cluster/visuals.ts'
-import { VISUAL_PROTOCOL, VisualBlockSchema, type VisualBlock } from '../src/cluster/visual-model.ts'
+import { CHAT_VISUAL_PROTOCOL, VISUAL_PROTOCOL, VisualBlockSchema, type VisualBlock } from '../src/cluster/visual-model.ts'
 import { managementHandler } from '../src/app/http.ts'
 import { clusterRoutes } from '../src/app/cluster-http.ts'
 import { Store } from '../src/app/store.ts'
@@ -110,7 +110,18 @@ it('persists visual replies in independent chats, keeps them in follow-up contex
   await h.request('POST', `conversations/${id}/messages`, { text: '延续图表' }, { 'idempotency-key': crypto.randomUUID() })
   await vi.waitFor(() => expect(h.orchestrator.conversations.page(id, 'local-owner').messages[1]?.state).toBe('replied'))
   const call = (run.mock.calls as unknown as Parameters<import('../src/executor/adapters/codex-reasoner.ts').Reasoner['run']>[])[1]!
-  expect(call[1]).toContain('chart_type'); expect(call[4]?.context_protocol).toContain(VISUAL_PROTOCOL)
+  expect(call[5]?.resumed_thread).toBe('visual-chat')
+  expect(JSON.parse(call[1]).conversation).toEqual([])
+  expect(call[4]?.context_protocol).toContain(CHAT_VISUAL_PROTOCOL)
+  expect(call[4]?.context_protocol).not.toContain(VISUAL_PROTOCOL)
+  // Losing the native binding must restore the visual history without duplicating it on confirmed continuations.
+  for (const key of h.store.keys('cluster-runtime-session:' + id + ':master:')) h.store.delete(key)
+  await h.request('POST', `conversations/${id}/messages`, { text: '恢复图表' }, { 'idempotency-key': crypto.randomUUID() })
+  await vi.waitFor(() => expect(h.orchestrator.conversations.page(id, 'local-owner').messages[2]?.state).toBe('replied'))
+  const restored = (run.mock.calls as unknown as Parameters<import('../src/executor/adapters/codex-reasoner.ts').Reasoner['run']>[])[2]!
+  expect(restored[5]?.resumed_thread).toBeUndefined()
+  expect(restored[1]).toContain('chart_type')
+  expect(restored[4]?.context_protocol).toContain(CHAT_VISUAL_PROTOCOL)
   expect(readArtifact(h.store, resource, id, 'local-owner').media_type).toBe('text/html')
   const project = h.store.cluster.projects.get('fixture-project')!
   await h.request('DELETE', 'projects/fixture-project', { expected_version: project.version ?? 1 }, { 'idempotency-key': crypto.randomUUID() })

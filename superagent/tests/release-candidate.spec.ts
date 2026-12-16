@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process'
 import { join, relative, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
-const temporaryRoot = resolve('.cache/release-candidate-tests'), directories: string[] = []
+const temporaryRoot = resolve('.cache/rc'), directories: string[] = []
 afterEach(() => {
   for (const directory of directories.splice(0)) {
     const child = relative(temporaryRoot, directory)
@@ -91,7 +91,7 @@ it('installs a verified fresh candidate while preserving unrelated files', () =>
   expect(readFileSync(join(h.app, 'local-host.js'), 'utf8')).toBe('new host')
   expect(readFileSync(join(h.app, 'shared.js'), 'utf8')).toBe('old shared')
 })
-it.each(['planning-files', 'qq-button-permission', 'qq-intake'])('runs the same source, backup and install guards for %s', phase => {
+it.each(['planning-files', 'qq-button-permission', 'qq-intake', 'native-context-envelope', 'agy-sandbox-codex-worker', 'agy-worker-m1-followup', 'runtime-account-cache', 'agy-delivery-reliability', 'agy-acp-startup'])('runs the same source, backup and install guards for %s', phase => {
   const h = fixture(phase)
   for (const mode of ['prepare', 'guard', 'install']) {
     const result = h.run(mode); expect(result.code, result.output).toBe(0)

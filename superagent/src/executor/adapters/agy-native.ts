@@ -1,19 +1,33 @@
 /** ACP keeps AGY permission requests interactive; headless stream-json soft-denies them. */
+import { channel } from 'node:diagnostics_channel'
 import { createInterface } from 'node:readline'
 import { randomUUID } from 'node:crypto'
-import { dirname } from 'node:path'
+import { dirname, resolve } from 'node:path'
 import { runtimeEnvironment } from '../../cluster/network.ts'
 import { runtimeEntry } from '../../cluster/runtime-entry.ts'
 import { agyTokens } from '../../cluster/token-usage.ts'
 import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
 import type { ReasoningResult, SteeringAck } from './codex-reasoner.ts'
 import { spawnEnvironment } from './environment-process.ts'
-import { stopOwnedProcess, type NativeSession } from './native-session.ts'
+import { NATIVE_SAFETY_INSTRUCTIONS, inlineDelivery, nativePrompt, nativeRuleIdentity, stopOwnedProcess, type NativeSession } from './native-session.ts'
+import { acquireAgyRules, type RuleLease } from './agy-rule-cache.ts'
 import { attachmentImages, attachmentText, AttachmentError } from '../../cluster/attachments.ts'
 import { agyChatGuard, delegationTool } from './single-agent.ts'
 import { outputParser } from './visible-output.ts'
 import { OutputFormat } from './output-format.ts'
+import { reportProgress } from '../../cluster/progress-broadcast.ts'
 class AgyRpcRejection extends Error {}
+const startupEvents = channel('agents.agy.startup')
+/** Issued only by the pre-prompt watchdog. Never infer retry safety from CLI text. */
+class StartupTimeout extends Error {
+  constructor(message: string, readonly thread: string) { super(message) }
+}
+
+/** Pin rules at Agent level without overwriting project/global agents or changing tool policy. */
+async function pinnedAgent(instructions: string, session: NativeSession, base: string | undefined, signal: AbortSignal, configuration?: ReasoningConfiguration) {
+  const content = `---\nname: cluster-native\ndescription: Host-scoped native session\nmainAgent: true\nsubagent: false\n---\n${instructions}\n`
+  return acquireAgyRules(base, nativeRuleIdentity(configuration, session), { '.agents/agents/cluster-native.md': content }, signal, session)
+}
 
 /** ACP may omit message IDs while a steered prompt produces another final report. */
 function guidedOutput(text: string, schema: Record<string, unknown>, accepted: number): unknown {
@@ -41,13 +55,53 @@ function guidedOutput(text: string, schema: Record<string, unknown>, accepted: n
 
 export async function agyNative(input: string, schema: Record<string, unknown>, signal: AbortSignal,
   configuration: ReasoningConfiguration | undefined, session: NativeSession,
-  options: { binary?: string; prefix?: string[]; timeout_ms?: number; tool_free?: boolean }, observe?: Parameters<import('./codex-reasoner.ts').Reasoner['run']>[6]): Promise<ReasoningResult> {
+  options: { binary?: string; prefix?: string[]; timeout_ms?: number; startup_timeout_ms?: number; tool_free?: boolean; instructions?: string; directory?: string }, observe?: Parameters<import('./codex-reasoner.ts').Reasoner['run']>[6]): Promise<ReasoningResult> {
+  const deadline = performance.now() + (options.timeout_ms ?? 30 * 60000)
+  for (let attempt = 1; ; attempt++) {
+    signal.throwIfAborted()
+    try {
+      return await attemptNative(input, schema, signal, configuration, session, options, observe, deadline, attempt)
+    } catch (error) {
+      // The failed child is closed and leases released before obtaining fresh guards.
+      if (!(error instanceof StartupTimeout) || attempt !== 1 || signal.aborted || options.tool_free
+        || deadline - performance.now() < 1000) throw error
+      if (error.thread) session = { ...session, resumed_thread: error.thread }
+      reportProgress(configuration, { kind: 'progress', state: 'completed',
+        text: error.message + ' 已关闭上次进程，准备重试一次。' })
+    }
+  }
+}
+async function attemptNative(input: string, schema: Record<string, unknown>, signal: AbortSignal,
+  configuration: ReasoningConfiguration | undefined, session: NativeSession, options: Parameters<typeof agyNative>[5],
+  observe: Parameters<typeof agyNative>[6], deadline: number, attempt: number): Promise<ReasoningResult> {
   const mode = session.permission_mode ?? 'ask', full = mode === 'full'
   const nativeMode = session.read_only && !full ? 'plan' : mode === 'ask' ? 'default' : 'auto'
   const binary = session.environment?.kind === 'docker' ? 'agy' : options.binary || runtimeEntry('antigravity_cli', configuration?.runtime.path).path
-  const guard = session.no_subagents && !options.tool_free ? await agyChatGuard(session, binary, options.prefix ?? [], configuration, signal) : undefined
+  const guard = session.no_subagents && !options.tool_free ? await agyChatGuard(session, binary, options.prefix ?? [], configuration, signal, options.directory, Math.max(0, deadline - performance.now())) : undefined
+  const instructions = options.tool_free || options.instructions?.startsWith(NATIVE_SAFETY_INSTRUCTIONS)
+    ? options.instructions ?? NATIVE_SAFETY_INSTRUCTIONS : [NATIVE_SAFETY_INSTRUCTIONS, options.instructions].filter(Boolean).join('\n\n')
+  let pinned: RuleLease | undefined
+  try {
+    pinned = options.tool_free ? undefined : await pinnedAgent(instructions, session, options.directory, signal, configuration)
+    signal.throwIfAborted()
+    const remaining = Math.floor(deadline - performance.now())
+    if (remaining <= 0) throw new Error('原生 AGY 预检后已达总时限，未发送本轮内容。')
+    return await runPinned(input, schema, signal, configuration, session, { ...options, timeout_ms: remaining }, observe,
+      instructions, pinned, guard?.directory, mode, full, nativeMode, binary, attempt)
+  } finally { try { await pinned?.close() } finally { await guard?.close() } }
+}
+/** The outer lease guard covers setup failures before a native process has been created. */
+async function runPinned(input: string, schema: Record<string, unknown>, signal: AbortSignal, configuration: ReasoningConfiguration | undefined,
+  session: NativeSession, options: Parameters<typeof agyNative>[5], observe: Parameters<typeof agyNative>[6], instructions: string,
+  pinned: RuleLease | undefined, guard: string | undefined, mode: string, full: boolean, nativeMode: string, binary: string, attempt: number) {
+  const delivery = nativePrompt(configuration, session.resumed_thread, instructions, schema, {
+    purpose: configuration?.prompt_purpose, mode: configuration?.mode, visible: !!configuration?.visible_output,
+    permission: mode, read_only: session.read_only, network: session.network_access, no_subagents: session.no_subagents, purpose_scope: session.purpose,
+  })
   const inputDirs = [...new Set((session.read_paths ?? []).map(path => dirname(path)))].flatMap(path => ['--add-dir', path])
-  const child = spawnEnvironment(binary, [...options.prefix ?? [], 'acp', ...guard ? ['--add-dir', guard] : [], ...inputDirs, ...full ? ['--dangerously-skip-permissions'] : ['--sandbox']],
+  const started = performance.now()
+  const child = spawnEnvironment(binary, [...options.prefix ?? [], 'acp', ...pinned ? ['--add-dir', pinned.directory, ...full ? ['--agent', 'cluster-native'] : []] : [],
+    ...guard ? ['--add-dir', guard] : [], ...inputDirs, ...full ? ['--dangerously-skip-permissions'] : ['--sandbox']],
     { cwd: session.directory, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: runtimeEnvironment(configuration?.proxy) }, session.environment)
   const closed = new Promise<void>(resolve => child.once('close', () => resolve()))
   const lines = createInterface({ input: child.stdout })
@@ -59,9 +113,9 @@ export async function agyNative(input: string, schema: Record<string, unknown>, 
   let acceptingGuidance = false, primaryPromptId = -1, guidanceCount = 0, acceptedGuidance = 0
   const guiding = new Set<Promise<SteeringAck>>()
   const permissions = new Set<string | number>(), tools = new Map<string, Record<string, any>>()
-  const fail = (message: string) => {
+  const fail = (message: string | Error) => {
     if (terminal) return
-    terminal = true; failure = new Error(message)
+    terminal = true; failure = typeof message === 'string' ? new Error(message) : message
     for (const request of pending.values()) request.reject(failure)
     pending.clear()
   }
@@ -75,7 +129,10 @@ export async function agyNative(input: string, schema: Record<string, unknown>, 
     pending.set(id, { resolve, reject }); send({ id, method, params })
   })
   const record = (type: string, data: Record<string, unknown>) => {
-    try { session.event(type, data) } catch { fail('原生 AGY 事件保存失败，已停止调用。') }
+    try {
+      if (type === 'native.tool') session.event(type, data, thread)
+      else session.event(type, data)
+    } catch { fail('原生 AGY 事件保存失败，已停止调用。') }
   }
   lines.on('line', line => {
     if (terminal) return
@@ -132,7 +189,14 @@ export async function agyNative(input: string, schema: Record<string, unknown>, 
       if (!request) return
       pending.delete(message.id)
       if (message.id === primaryPromptId) acceptingGuidance = false
-      if (message.error) request.reject(new AgyRpcRejection(`原生 AGY 协议请求失败（${Number.isInteger(message.error.code) ? message.error.code : 'unknown'}）。`))
+      if (message.error) {
+        if (full) { request.reject(new AgyRpcRejection(`原生 AGY 协议请求失败（${Number.isInteger(message.error.code) ? message.error.code : 'unknown'}）。`)); return }
+        const authentication = message.error.code === -32000 && message.error.message === 'Authentication required'
+        record('session.diagnostic', { category: authentication ? 'authentication_required' : 'protocol_error',
+          requested_mode: mode, os_sandbox: full ? 'not_requested' : 'requested_unverified', prompt_sent: prompting })
+        request.reject(new AgyRpcRejection(authentication ? '原生 AGY 需要登录验证：可能未登录，或代理/网络异常导致静默刷新令牌失败；尚未证明沙箱或工具不可用；未自动降级或重试。'
+          : `原生 AGY 协议请求失败（${Number.isInteger(message.error.code) ? message.error.code : 'unknown'}）；原因未知，未自动降级或重试。`))
+      }
       else request.resolve(message.result)
       return
     }
@@ -153,9 +217,15 @@ export async function agyNative(input: string, schema: Record<string, unknown>, 
     if (update?.sessionUpdate === 'current_mode_update' && update.currentModeId !== nativeMode) {
       fail('原生 AGY 改变了已批准的权限模式，已停止调用。'); return
     }
-    if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
+    if (update?.sessionUpdate === 'agent_thought_chunk' && update.content?.type === 'text') {
+      reportProgress(configuration, { kind: 'thinking', text: update.content.text, thread_id: thread, message_id: update.messageId })
+    } else if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
       try {
-        if (update.messageId && messageId && update.messageId !== messageId) { visible?.finish(); visible = outputParser(configuration, outputSource); answer = '' }
+        if (update.messageId && messageId && update.messageId !== messageId) {
+          const text = visible?.finish() ?? answer
+          reportProgress(configuration, { kind: 'progress', text, state: 'completed', thread_id: thread, message_id: messageId })
+          visible = outputParser(configuration, outputSource); answer = ''
+        }
         outputSource.thread_id = thread; outputSource.message_id = update.messageId
         configuration?.on_runtime_text?.({ type: 'delta', thread_id: thread, message_id: update.messageId, text: update.content.text })
         visible?.push(update.content.text)
@@ -163,7 +233,11 @@ export async function agyNative(input: string, schema: Record<string, unknown>, 
       messageId = update.messageId ?? messageId
       answer += update.content.text
     } else if (['tool_call', 'tool_call_update'].includes(update?.sessionUpdate)) {
-      try { visible?.finish(); visible = outputParser(configuration, outputSource) } catch { fail('AGY 中间输出尚未完整结束。'); return }
+      try {
+        const text = visible?.finish() ?? answer
+        reportProgress(configuration, { kind: 'progress', text, state: 'completed', thread_id: thread, message_id: messageId })
+        visible = outputParser(configuration, outputSource)
+      } catch { fail('AGY 中间输出尚未完整结束。'); return }
       tools.set(update.toolCallId, { ...tools.get(update.toolCallId), ...update })
       answer = ''; messageId = ''
       record('native.tool', update)
@@ -171,44 +245,82 @@ export async function agyNative(input: string, schema: Record<string, unknown>, 
   })
   const onAbort = () => fail('原生调用已取消。')
   signal.addEventListener('abort', onAbort, { once: true })
-  const timeout = setTimeout(() => fail('原生 AGY 调用超时，未自动重试。'), options.timeout_ms ?? 30 * 60000)
-  const startup = setTimeout(() => fail('原生 AGY 启动超时，未发送工作项目标。'), Math.min(options.timeout_ms ?? 30000, 30000))
+  const total = options.timeout_ms ?? 30 * 60000
+  const limit = Math.min(total, options.startup_timeout_ms ?? 90000, 90000)
+  const stages: string[] = []
+  let stage = 'initialize', since = started
+  const setupRpc = async (method: string, params: unknown) => {
+    stage = method
+    if (stages.length) since = performance.now()
+    let ok = false
+    try {
+      const result = await rpc(method, params)
+      ok = true
+      return result
+    } finally {
+      const ms = Math.round(performance.now() - since)
+      stages.push(method + ' ' + ms + 'ms')
+      if (startupEvents.hasSubscribers) startupEvents.publish({ attempt, stage: method, ms, ok })
+    }
+  }
+  const slow = setTimeout(() => {
+    if (!terminal && !prompting) reportProgress(configuration, { kind: 'progress', state: 'completed',
+      text: 'AGY 正在启动会话（' + stage + '），尚未发送本轮内容。' })
+  }, 10000)
+  const startup = setTimeout(() => {
+    if (terminal || prompting) return
+    const history = [...stages, stage + ' ' + Math.round(performance.now() - since) + 'ms']
+    fail(new StartupTimeout('原生 AGY 启动超时，未发送本轮内容。第 ' + attempt + ' 次，等待 ' + stage
+      + '，共 ' + Math.round(performance.now() - started) + 'ms（' + history.join('，') + '）。', thread))
+  }, limit)
+  const timeout = setTimeout(() => fail('原生 AGY 调用超时，未自动重试。'), total)
   child.on('error', () => fail('原生 AGY 无法启动，请检查路径与登录。'))
   child.on('close', () => { if (!terminal) fail('原生 AGY 子进程提前退出，未自动重试。') })
   child.stdin.on('error', () => fail('原生 AGY 输入连接断开。'))
   child.stderr.resume() // Never copy credentials or raw host diagnostics into task history.
   if (signal.aborted) onAbort()
   try {
-    const init = await rpc('initialize', { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'agents-native', version: '1' } })
+    const init = await setupRpc('initialize', { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'agents-native', version: '1' } })
     if (init?.protocolVersion !== 1) throw new Error('原生 AGY 不支持所需 ACP 协议，未发送工作项目标。')
     const images = attachmentImages(configuration?.attachments)
     if (images.length && init.agentCapabilities?.promptCapabilities?.image !== true)
       throw new AttachmentError('AGY 当前 ACP 接口未声明支持图片，未发送图片或将其视为已识图。')
     if (session.resumed_thread && !init.agentCapabilities?.loadSession) throw new Error('原生 AGY 不支持恢复原会话，未创建替代会话。')
-    const setup = await rpc(session.resumed_thread ? 'session/load' : 'session/new', { cwd: session.environment?.kind === 'docker'
-      ? session.environment.directory : session.directory, mcpServers: [], ...session.resumed_thread ? { sessionId: session.resumed_thread } : {} })
+    const append = !!pinned && !full
+    if (append && init.agentCapabilities?._meta?.antigravity?.systemPrompt?.append !== true)
+      throw new Error('原生 AGY 未声明 systemPrompt.append，无法确认宿主规则，未发送工作项目标。')
+    const setup = await setupRpc(session.resumed_thread ? 'session/load' : 'session/new', { cwd: session.environment?.kind === 'docker'
+      ? session.environment.directory : session.directory, mcpServers: [],
+      ...append ? { _meta: { antigravity: { systemPrompt: { append: instructions } } } } : {},
+      ...session.resumed_thread ? { sessionId: session.resumed_thread } : {} })
     if (session.resumed_thread && setup?.sessionId && setup.sessionId !== thread) throw new Error('原生会话编号不匹配。')
     if (!session.resumed_thread) thread = setup?.sessionId
     if (typeof thread !== 'string' || !thread) throw new Error('原生 AGY 未返回有效会话编号。')
     record('session.started', { thread_id: thread })
     if (failure) throw failure
     configOptions = setup?.configOptions ?? configOptions
-    if (!setup?.modes?.availableModes?.some((item: any) => item.id === nativeMode)) throw new Error('原生 AGY 未提供所选工作流权限模式，未降级或扩大权限。')
-    await rpc('session/set_mode', { sessionId: thread, modeId: nativeMode })
+    if (!setup?.modes?.availableModes?.some((item: any) => item.id === nativeMode)) {
+      if (full) throw new Error('原生 AGY 未提供所选工作流权限模式，未降级或扩大权限。')
+      record('session.diagnostic', { category: 'mode_unavailable', requested_mode: mode, native_mode: nativeMode,
+        os_sandbox: full ? 'not_requested' : 'requested_unverified', prompt_sent: false })
+      throw new Error(`原生 AGY 未提供所选工作流权限模式 ${nativeMode}，未降级或扩大权限。`)
+    }
+    await setupRpc('session/set_mode', { sessionId: thread, modeId: nativeMode })
     record('session.permissions', { mode, native_mode: nativeMode })
     const model = configuration?.agent.model || configuration?.runtime.model
-    if (model) await rpc('session/set_model', { sessionId: thread, modelId: model })
+    if (model) await setupRpc('session/set_model', { sessionId: thread, modelId: model })
     const effort = configuration?.agent.reasoning_effort
     if (effort) {
       if (!configOptions.some(item => item.id === 'thought_level')) throw new Error('原生 AGY 未提供所选思考强度能力。')
-      const changed = await rpc('session/set_config_option', { sessionId: thread, configId: 'thought_level', value: effort })
+      const changed = await setupRpc('session/set_config_option', { sessionId: thread, configId: 'thought_level', value: effort })
       if (!changed?.configOptions?.some((item: any) => item.id === 'thought_level' && item.currentValue === effort)) throw new Error('原生 AGY 未确认所选思考强度。')
     }
     if (failure) throw failure
-    clearTimeout(startup); prompting = true
+    clearTimeout(startup); clearTimeout(slow); prompting = true
     const turnId = `${thread}:${randomUUID()}`
     const prompt: any[] = [{ type: 'text', text:
-      `${input}\n\n${configuration?.visible_output ? '中间答复使用已约定的独立emit_user_message动作帧；不要把动作帧拼入最终JSON。' : ''}最终只返回符合以下 JSON Schema 的 JSON 对象，不要 Markdown 围栏或额外文字。权限被拒绝时如实报告：\n${JSON.stringify(schema)}` },
+      [session.resumed_thread && !delivery.continued && !options.tool_free ? instructions : '',
+        options.tool_free ? '' : delivery.schemaText, input].filter(Boolean).join('\n\n') },
       ...images.map(file => ({ type: 'image', mimeType: file.media_type, data: file.data }))]
     // AGY ACP accepts session/prompt during a running turn as steering, not a second turn.
     // https://antigravity.google/docs/ide/extensions/acp/#work-with-the-agent
@@ -225,7 +337,8 @@ export async function agyNative(input: string, schema: Record<string, unknown>, 
       ] }).then(result => {
         if (result?.stopReason !== 'end_turn') return { state: 'unknown' as const, code: 'receipt_mismatch', message: 'AGY 未返回有效引导回执，结果未知；未自动重发。' }
         acceptedGuidance++
-        return { state: 'delivered' as const, code: 'runtime_accepted', message: 'AGY 原活动轮次已接收引导；是否落实请查看后续结果。' }
+        return { state: 'delivered' as const, code: 'runtime_accepted', message: 'AGY 原活动轮次已接收引导；是否落实请查看后续结果。',
+          ...(attachments?.length ? { delivered_attachments: inlineDelivery(attachments) } : {}) }
       },
       error => error instanceof AgyRpcRejection
         ? { state: 'rejected' as const, code: 'runtime_rejected', message: 'AGY 拒绝了本次引导，未自动重发。' }
@@ -250,10 +363,11 @@ export async function agyNative(input: string, schema: Record<string, unknown>, 
     record('native.result', { thread_id: thread, usage: result.usage ?? null })
     if (failure) throw failure
     terminal = true
-    return { output, thread_id: thread, turn_id: turnId }
+    delivery.confirm(thread)
+    return { output, thread_id: thread, turn_id: turnId, ...(denied ? { native_output: false as const } : {}) }
   } finally {
     observe?.(undefined); acceptingGuidance = false
-    terminal = true; clearTimeout(timeout); clearTimeout(startup); signal.removeEventListener('abort', onAbort)
+    terminal = true; clearTimeout(timeout); clearTimeout(startup); clearTimeout(slow); signal.removeEventListener('abort', onAbort)
     lines.close(); await stopOwnedProcess(child); await closed
   }
 }

@@ -23,7 +23,7 @@ it('continues a strict JSON intermediate action inside the same API history inst
   expect(result.output).toEqual({ reply: 'final result' }); expect(emit).toHaveBeenCalledTimes(1); expect(run).toHaveBeenCalledTimes(1)
   expect(requests).toHaveLength(2); expect(requests[1].messages).toHaveLength(4)
   expect(JSON.parse(requests[1].messages[2].content)).toEqual(action)
-  expect(requests.every(request => request.stream === false)).toBe(true)
+  expect(requests.every(request => request.stream === true)).toBe(true)
 })
 it.each(['plan', 'task_message'] as const)('sends image bytes and labelled PDF pages in %s and reports a rejecting model without retry', async purpose => {
   let captured: any, count = 0, reject = false
@@ -129,7 +129,7 @@ it('uses the chosen endpoint, key and arbitrary Agent model with instructions, J
   const config = configuration(url), adapter = new ProviderReasoner({ apiKey: () => 'fixture-secret' }); config.agent.reasoning_effort = 'high'
   const result = await adapter.run('orchestrator', '用户原文', schema, new AbortController().signal, config)
   expect(path).toBe('/custom/v1/chat/completions'); expect(authorization).toBe('Bearer fixture-secret')
-  expect(request).toMatchObject({ model: 'user-selected-model', reasoning_effort: 'high', response_format: { type: 'json_object' }, stream: false })
+  expect(request).toMatchObject({ model: 'user-selected-model', reasoning_effort: 'high', response_format: { type: 'json_object' }, stream: true })
   expect(request.tools).toBeUndefined(); expect(request.messages[1]).toEqual({ role: 'user', content: '用户原文' })
   for (const text of ['自定义总控说明', '保留证据', '使用中文', '保留历史引用', 'JSON Schema', '普通 Agent 模式']) expect(request.messages[0].content).toContain(text)
   expect(JSON.stringify([request, config, result])).not.toContain('fixture-secret')

@@ -93,14 +93,16 @@ export interface ClusterApi {
   'GET task-groups/:id': { query?: { view?: 'live' }; response: TaskGroupDetail }
   'GET task-groups/:id/steering': { response: { targets: SteeringTarget[]; receipts: SteeringReceipt[] } }
   'POST task-groups/:id/steering': Mutation & { body: SteeringInput; response: SteeringReceipt }
+  'POST task-groups/:id/delivery-summary': Mutation & { body: { manifest_hash: string; failure_seq: number }; response: { queued: true } }
   'POST task-groups/:id/messages': Mutation & { body: TaskMessageInput; response: TaskMessage }
   'GET task-groups/:id/messages': { response: { items: TaskMessage[] } }
   'GET attachment-runs/:id': { response: AttachmentRun[] }
   'POST attachment-runs/:id/:input/control': Mutation & { body: { action: 'pause' | 'resume' | 'skip' | 'retry'; batch_id?: string }; response: AttachmentRun }
+  'POST task-groups/:id/messages/:messageId/resend': Mutation & { body: Record<string, never>; response: TaskMessage }
   'POST task-groups/:id/messages/:messageId/steer': Mutation & { body: { target_id: string }; response: TaskMessage }
   'POST task-groups/:id/messages/:messageId/withdraw': Mutation & { body: Record<string, never>; response: TaskMessage }
   'GET task-groups/:id/activity': { query?: { after_event?: number; after_entry?: number; latest?: '1'; before_event?: number; before_entry?: number; view?: 'chat' }; response: {
-    communication?: ReturnType<Orchestrator['communicationStatus']>
+    delivery_failure?: number; communication?: ReturnType<Orchestrator['communicationStatus']>
     events: ClusterEvent[]; entries: MemoryEntry[]; next_event: number; next_entry: number; has_more: boolean
     before_event: number; before_entry: number; has_older: boolean
   } }
@@ -266,8 +268,10 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
     'DELETE task-groups/:id': async ({ params, body, headers }) => engine.deleteTaskGroup(params.id!, await body() as Versioned, identity(headers)),
     'GET task-groups/:id/steering': ({ params }) => taskSteering(store).view(params.id!, LOCAL_OWNER),
     'POST task-groups/:id/steering': async ({ params, body, headers }) => taskSteering(store).send(params.id!, await body(), identity(headers)),
+    'POST task-groups/:id/delivery-summary': async ({ params, body, headers }) => orchestrator.retryDelivery(params.id!, await body(), identity(headers)),
     'POST task-groups/:id/messages': async ({ params, body, headers }) => orchestrator.message(params.id!, await body(), identity(headers)),
     'GET task-groups/:id/messages': ({ params }) => orchestrator.queuedMessages(params.id!, LOCAL_OWNER),
+    'POST task-groups/:id/messages/:messageId/resend': ({ params, headers }) => orchestrator.resendMessage(params.id!, params.messageId!, identity(headers)),
     'POST task-groups/:id/messages/:messageId/steer': async ({ params, body, headers }) => orchestrator.steerMessage(params.id!, params.messageId!, await body(), identity(headers)),
     'POST task-groups/:id/messages/:messageId/withdraw': async ({ params, body }) => {
       z.object({}).strict().parse(await body())
@@ -303,7 +307,9 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
         && !detail.task.paused && event.version === detail.task.version) event.data = { ...event.data, reason: detail.task.blocker }
       const pageEvents = events.slice(0, 100), pageEntries = entries.slice(0, 100)
       if (latest) { pageEvents.reverse(); pageEntries.reverse() }
-      return { events: pageEvents, entries: pageEntries, communication: orchestrator.communicationStatus(params.id!, LOCAL_OWNER), next_event: pageEvents.at(-1)?.seq ?? afterEvent,
+      return { events: pageEvents, entries: pageEntries,
+        delivery_failure: detail.task.stage === 'completed' && detail.delivery?.manifest ? orchestrator.deliveryFailure(params.id!, detail.delivery.manifest.hash) : undefined,
+        communication: orchestrator.communicationStatus(params.id!, LOCAL_OWNER), next_event: pageEvents.at(-1)?.seq ?? afterEvent,
         next_entry: pageEntries.at(-1)?.seq ?? afterEntry, has_more: !latest && (events.length > 100 || entries.length > 100),
         before_event: pageEvents[0]?.seq ?? beforeEvent ?? 0, before_entry: pageEntries[0]?.seq ?? beforeEntry ?? 0,
         has_older: latest && (events.length > 100 || entries.length > 100) }

@@ -1,8 +1,10 @@
 import { createInterface } from 'node:readline'
+import { appendFileSync, existsSync } from 'node:fs'
 
-export function serveAgy(scenario, args) {
+export function serveAgy(scenario, args, auditPath) {
+  const audit = event => { if (auditPath) appendFileSync(auditPath, JSON.stringify({ event }) + '\n') }
   if (args[0] !== 'acp' || args.includes('--json-schema') || args.includes('--mode')) process.exit(20)
-  const full = scenario === 'permission-full'
+  const full = scenario === 'permission-full' || scenario === 'auth-required-full'
   if (args.includes('--dangerously-skip-permissions') !== full || args.includes('--sandbox') === full) process.exit(21)
   const send = value => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\n')
   const configOptions = [{ id: 'thought_level', type: 'select', currentValue: 'high', options: [{ value: 'high', name: 'High' }] }]
@@ -15,15 +17,31 @@ export function serveAgy(scenario, args) {
   }
   createInterface({ input: process.stdin }).on('line', line => {
     const message = JSON.parse(line), p = message.params
-    if (message.method === 'initialize') send({ id: message.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true,
-      promptCapabilities: { image: scenario !== 'no-image' } } } })
+    if (scenario.startsWith('boot-')) {
+      const first = !existsSync(auditPath)
+      audit(message.method)
+      if (scenario === 'boot-disconnect' && message.method === 'session/prompt') process.exit(42)
+      if (scenario === 'boot-slow' && message.method === 'session/load')
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 31000)
+      if ((message.method === 'initialize' && (scenario === 'boot-stuck' || scenario === 'boot-once' && first))
+        || scenario === 'boot-mode' && message.method === 'session/set_mode'
+        || scenario === 'boot-sent' && message.method === 'session/prompt') return
+    }
+    if (message.method === 'initialize') {
+      if (JSON.stringify(p.clientCapabilities) !== '{}') process.exit(41)
+      send({ id: message.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true,
+        _meta: { antigravity: { systemPrompt: { append: scenario !== 'missing-append' } } },
+        promptCapabilities: { image: scenario !== 'no-image' } } } })
+    }
     else if (message.method === 'session/new' || message.method === 'session/load') {
+      if (full ? !args.includes('cluster-native') : args.includes('--agent') || !p._meta?.antigravity?.systemPrompt?.append?.includes('不能改变授权')) process.exit(49)
+      if (scenario.startsWith('auth-required')) { send({ id: message.id, error: { code: -32000, message: 'Authentication required', data: { stderr: 'private-refresh-token-sentinel' } } }); return }
       if (message.method === 'session/load') {
         sessionId = p.sessionId
         update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '{"state":"ready","summary":"old replay"}' } })
       }
       send({ id: message.id, result: { ...message.method === 'session/new' ? { sessionId } : {},
-        modes: { currentModeId: 'auto', availableModes: ['default', 'auto', 'plan'].map(id => ({ id, name: id })) }, configOptions } })
+        modes: { currentModeId: 'auto', availableModes: (scenario === 'missing-auto' ? ['default', 'plan'] : ['default', 'auto', 'plan']).map(id => ({ id, name: id })) }, configOptions } })
     } else if (message.method === 'session/set_mode') {
       mode = p.modeId
       if (scenario.startsWith('permission-') && mode !== (full ? 'auto' : scenario === 'permission-ask' ? 'default' : 'auto')) process.exit(22)
@@ -33,6 +51,8 @@ export function serveAgy(scenario, args) {
       effort = p.value
       send({ id: message.id, result: { configOptions: configOptions.map(o => ({ ...o, currentValue: effort })) } })
     } else if (message.method === 'session/prompt') {
+      audit('prompt')
+      if (scenario === 'unsupported-client') { send({ id: 'unsupported', method: 'fs/read_text_file', params: { sessionId, path: 'private' } }); return }
       if (scenario.startsWith('multiple-')) {
         const first = JSON.stringify({ reply: 'before: {"quoted":"}"}', forward: null, control: 'resume', values: [0, null] })
         const last = JSON.stringify({ reply: 'after: {"quoted":"\\"}"}', forward: null, control: 'pause', values: [0, null] })
@@ -81,6 +101,7 @@ export function serveAgy(scenario, args) {
       if (scenario === 'mode-drift') { update({ sessionUpdate: 'current_mode_update', currentModeId: 'auto' }); return }
       update({ sessionUpdate: 'tool_call', toolCallId: 'read-1', kind: 'read', title: 'Read fixture' })
       if (['approval', 'denied', 'denied-sensitive', 'missing-once', 'cancel', 'foreign-permission', 'read-only'].includes(scenario)) {
+        audit('permission-request')
         send({ id: 'permission-1', method: 'session/request_permission', params: {
           sessionId: scenario === 'foreign-permission' ? 'wrong' : sessionId,
           toolCall: { toolCallId: 'command-1', kind: 'execute', title: 'Inspect fixture', rawInput: { CommandLine: 'Write-Output fixture', Cwd: p.cwd,
@@ -91,6 +112,8 @@ export function serveAgy(scenario, args) {
       } else finish(scenario === 'invalid-answer' ? 'plain text' : '{"state":"ready","summary":"native CLI verified"}')
     } else if (message.id === 'permission-1') {
       const accepted = message.result?.outcome?.outcome === 'selected' && message.result.outcome.optionId === 'one-operation'
+      audit(accepted ? 'allow-once' : 'rejected')
+      if (accepted) audit('synthetic-operation')
       if (message.result?.outcome?.optionId === 'persist-all') process.exit(26)
       update({ sessionUpdate: 'tool_call_update', toolCallId: 'command-1', status: accepted ? 'completed' : 'failed' })
       finish(accepted ? '{"state":"ready","summary":"approved command completed"}' : 'Permission denied; verification incomplete.')

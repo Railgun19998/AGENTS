@@ -36,5 +36,5 @@ export function deliveryHost(adapter: Reasoner) {
     return engine.approveTaskStage(detail.task.id, { expected_version: detail.task.version, stage: 'execution', target_hash: detail.envelope!.hash, decision: 'approve' }, deliveryIdentity())
   }
   return { store, engine, dispatcher, effects, directory, filename, settings, prepare,
-    async close() { dispatcher.close(); await effects.drain(); store.close(); rmSync(directory, { recursive: true, force: true }) } }
+    async close(preserveWorkspace = false) { dispatcher.close(); await effects.drain(); store.close(); if (!preserveWorkspace) rmSync(directory, { recursive: true, force: true, maxRetries: 4 }) } }
 }

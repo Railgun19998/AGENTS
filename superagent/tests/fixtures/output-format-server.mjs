@@ -1,6 +1,7 @@
 /** Controlled protocol receipts; only the initial execution writes a synthetic file. */
 import { createInterface } from 'node:readline'
 import { appendFileSync, writeFileSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 const [runtime, scenario, log, ...args] = process.argv.slice(2)
 const send = value => process.stdout.write(JSON.stringify(runtime === 'agy' && args.includes('acp') ? { jsonrpc: '2.0', ...value } : value) + '\n')
 const chart = { type: 'chart', chart_type: 'bar', title: '数据', labels: ['零值', '未测试'], series: [{ name: '强度', values: [0, null] }] }
@@ -15,7 +16,8 @@ const trace = (correction, toolsDisabled) => {
 }
 if (runtime === 'agy' && args.includes('--version')) { process.stdout.write('1.5.20'); process.exit(0) }
 if (runtime === 'agy' && args.includes('--print')) {
-  process.stdout.write('cluster-text-guard\tenabled\tPreToolUse\t*\tcommand\tnode deny-tools.cjs\n'); process.exit(0)
+  const rules = args[args.indexOf('--add-dir') + 1], hooks = JSON.parse(readFileSync(join(rules, '.agents/hooks.json'), 'utf8'))
+  process.stdout.write('cluster-text-guard\tenabled\tPreToolUse\t*\tcommand\t' + hooks['cluster-text-guard'].PreToolUse[0].hooks[0].command + '\n'); process.exit(0)
 }
 if (runtime === 'agy' && args.includes('--json-schema')) {
   const schema = JSON.parse(readFileSync(args[args.indexOf('--json-schema') + 1], 'utf8'))
@@ -50,11 +52,13 @@ createInterface({ input: process.stdin }).on('line', line => {
     if (!correction || scenario === 'repair-tool') send({ type: 'assistant', session_id: correction ? 'repair' : 'execution', message: { content: [{ type: 'tool_use', name: 'Bash' }] } })
     send({ type: 'result', session_id: correction ? 'repair' : 'execution', subtype: 'success', result: answer(correction) })
   } else if (args.includes('acp')) {
-    if (method === 'initialize') send({ id, result: { protocolVersion: 1, agentCapabilities: {} } })
+    if (method === 'initialize') send({ id, result: { protocolVersion: 1, agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } } } })
     if (method === 'session/new') send({ id, result: { sessionId: 'execution', modes: { availableModes: [{ id: 'default' }] } } })
     if (['session/set_mode', 'session/set_model'].includes(method)) send({ id, result: {} })
     if (method === 'session/prompt') {
-      enveloped = !!JSON.parse(params.prompt[0].text.split('\n').at(-1)).properties?.response
+      // The native prompt puts the schema in its own paragraph before the task input.
+      const schemaLine = params.prompt[0].text.split('\n').find(line => line.startsWith('{'))
+      enveloped = !!JSON.parse(schemaLine).properties?.response
       trace(false, false)
       send({ method: 'session/update', params: { sessionId: 'execution', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: answer(false) } } } })
       send({ id, result: { stopReason: 'end_turn' } })

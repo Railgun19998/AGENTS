@@ -1,88 +1,213 @@
 /** Reuse native history within one task/work item. The current invocation still owns its permissions. */
 import type { Store } from '../app/store.ts'
+import { randomUUID } from 'node:crypto'
 import type { Reasoner } from '../executor/adapters/codex-reasoner.ts'
 import { digest } from './engine.ts'
-import { isApiRuntime } from './model.ts'
+import { isApiRuntime, type RuntimeId } from './model.ts'
+import type { MemoryEntry, MemorySummary } from './memory-model.ts'
+import { attachmentDeliveryKey, inlineDelivery, pendingAttachments, trackNativePrompt, trackNativeRuleScope, type AttachmentDelivery, type NativePromptDelivery, type NativePromptSummary } from '../executor/adapters/native-session.ts'
+import { NATIVE_CONTEXT_DELTA_PROTOCOL, prepareContextDelta, type ContextDelivery } from './native-context-delta.ts'
+import { memorySubject } from './memory-source.ts'
+import { projectToolAudit, TOOL_AUDIT_LIMIT } from './tool-audit-projection.ts'
 
 interface ResultHistory { input_id: string; history_results?: string[]; skill_results?: string[]; project_probe_results?: string[]; planning_web_results?: string[] }
+
+type Representation = 'raw' | 'tool_summary' | 'tool_index'
+interface DeliveredEntry { fingerprint: string; representation: Representation; version: number }
+interface MemoryDelivery {
+  version: 1
+  entries: Record<number, DeliveredEntry>
+  summaries: Record<string, string>
+}
+
+function inTranscript(entry: MemoryEntry, runtime: RuntimeId, thread?: string) {
+  if (!thread || entry.thread_id !== thread || entry.native_history?.runtime !== runtime) return false
+  switch (entry.native_history.source) {
+    case 'output': return ['model.output', 'conversation.reply', 'agent.reply'].includes(entry.kind) && !entry.blocks?.length && !entry.file_changes_ref
+    case 'tool': return ['planning.native_tool', 'discussion.native_tool'].includes(entry.kind)
+    case 'steering': return ['conversation.user', 'user.message'].includes(entry.kind)
+    default: return false
+  }
+}
+
+/** Work on a per-call copy. It becomes durable only with the successful thread receipt. */
+function prepareMemory(store: Store, taskId: string, value: Record<string, unknown>, previous: MemoryDelivery | undefined, runtime: RuntimeId, thread?: string) {
+  const current: MemoryDelivery = { version: 1, entries: { ...previous?.entries }, summaries: { ...previous?.summaries } }
+  const covered = new Set<number>()
+  let toolBudget = TOOL_AUDIT_LIMIT
+  for (const name of ['memory', 'memory_context']) {
+    const memory = value[name] as { recent?: (MemoryEntry & { representation?: Representation; representation_version?: number })[]
+      summaries?: MemorySummary[]; continued_session?: boolean; tool_audit?: unknown } | undefined
+    if (!Array.isArray(memory?.recent)) continue
+    if (thread) memory.continued_session = true
+    memory.recent = memory.recent.filter(entry => {
+      if ((entry.representation ?? 'raw') === 'raw' && entry.task_group_id === taskId && inTranscript(entry, runtime, thread)) {
+        const original = store.memory.entries.get(entry.seq)
+        if (original && digest(original) === digest(entry)) return false
+      }
+      return true
+    })
+    if (memorySubject(store, taskId)) {
+      const projected = projectToolAudit(memory.recent, taskId, entry => {
+        const original = store.memory.entries.get(entry.seq)
+        return entry.task_group_id === taskId && ['', '@master'].includes(entry.scope) && !!original && digest(original) === digest(entry)
+      }, entry => previous?.entries[entry.seq]?.fingerprint === digest(entry), toolBudget)
+      toolBudget -= projected.length
+      memory.recent = projected.entries; memory.tool_audit = projected.audit
+    }
+    memory.recent = memory.recent.filter(entry => {
+      if (!Number.isSafeInteger(entry?.seq) || entry.seq <= 0) return true
+      const representation = entry.representation ?? 'raw', version = entry.representation_version ?? 1
+      const fingerprint = digest(entry), prior = previous?.entries[entry.seq]
+      if (prior?.fingerprint === fingerprint && prior.representation === representation && prior.version === version) return false
+      current.entries[entry.seq] = { representation, version, fingerprint }
+      return true
+    })
+    if (Array.isArray(memory.summaries)) memory.summaries = memory.summaries.filter(summary => {
+      if (!summary?.id) return true
+      const fingerprint = digest(summary)
+      if (previous?.summaries[summary.id] === fingerprint) return false
+      current.summaries[summary.id] = fingerprint
+      for (const seq of summary.source_ids ?? []) covered.add(seq)
+      return true
+    })
+  }
+  for (const seq of covered) delete current.entries[seq]
+  return current
+}
+
+/** Only offer history when another accessible source exists; never infer this from user wording. */
+export function hasProjectHistory(store: Store, current: { id: string; owner: string; project_id?: string }): boolean {
+  if (!current.project_id) return false
+  const project = store.cluster.projects.get(current.project_id)
+  if (!project || project.deleted_at || project.owner !== current.owner) return false
+  return !!store.db.prepare(`SELECT 1 FROM (
+    SELECT id,value FROM cluster_task_group WHERE json_extract(value,'$.deleted_at') IS NULL
+    UNION ALL SELECT json_extract(value,'$.id'),value FROM kv WHERE key GLOB 'master-chat:*'
+      AND json_extract(value,'$.task_id') IS NULL AND json_extract(value,'$.history_task_id') IS NULL
+  ) g WHERE g.id<>? AND json_extract(g.value,'$.owner')=? AND json_extract(g.value,'$.project_id')=?
+    AND (EXISTS (SELECT 1 FROM cluster_memory_entry e WHERE e.group_id=g.id AND json_extract(e.value,'$.kind')<>'history.query')
+      OR EXISTS (SELECT 1 FROM kv m WHERE m.key GLOB 'master-chat-message:*' AND json_extract(m.value,'$.conversation_id')=g.id)) LIMIT 1`)
+    .get(current.id, current.owner, current.project_id)
+}
 
 export function persistentReasoner(store: Store, scope: string, reasoner: Reasoner): Reasoner {
   return { supportsSteering: reasoner.supportsSteering, capabilities: reasoner.capabilities, async run(role, input, schema, signal, configuration, session, observe) {
     if (!configuration || isApiRuntime(configuration.agent.runtime))
       return reasoner.run(role, input, schema, signal, configuration, session, observe)
+    let value: Record<string, unknown> | undefined
+    try {
+      const parsed = JSON.parse(input)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) value = parsed
+    } catch { /* Unstructured user text is never treated as a host instruction template. */ }
     const binding = digest({ role, runtime: configuration.agent.runtime, path: configuration.runtime.path, agent: configuration.agent.id,
       model: configuration.agent.model || configuration.runtime.model, directory: session?.directory, environment: session?.environment,
-      read_only: session?.read_only, network_access: session?.network_access, no_subagents: session?.no_subagents,
-      purpose: session?.purpose, read_paths: session?.read_paths, text: !session })
+      read_only: session?.read_only, network_access: session?.network_access, no_subagents: session?.no_subagents, permission_mode: session?.permission_mode,
+      purpose: session?.purpose, read_paths: session?.read_paths, text: !session, worker_authorization: value?.worker_authorization })
     const key = 'cluster-runtime-session:' + scope + ':' + binding
-    let saved = store.get<{ thread_id: string; through_seq: number; completed?: boolean; attachment_policy?: number;
-      attachment_history?: boolean; input_turn?: string; input_batch?: string; attachment_requests?: string[]; result_history?: ResultHistory }>(key)
+    const generationKey = 'cluster-runtime-generation:' + scope, generation = randomUUID()
+    store.set(generationKey, generation)
+    let saved = store.get<{ thread_id: string; memory_delivery?: MemoryDelivery; completed?: boolean; attachment_policy?: number;
+      attachment_history?: boolean; input_turn?: string; input_batch?: string; attachment_requests?: string[]; result_history?: ResultHistory;
+      delivered_attachments?: AttachmentDelivery[];
+      context_delivery?: ContextDelivery; context_scene?: string;
+      prompt?: NativePromptSummary; static_context?: string; worker_context?: string; input_instructions?: Record<string, string> }>(key)
+    // A late completion must never replace a newer binding or its successful delivery receipts.
+    let expectedState = JSON.stringify(saved)
+    const saveIfCurrent = (next: NonNullable<typeof saved>) => store.atomic(() => {
+      if (store.get(generationKey) !== generation || JSON.stringify(store.get(key)) !== expectedState) return
+      store.set(key, next)
+      expectedState = JSON.stringify(next)
+    })
     const context = configuration.attachment_context
     // A new logical input must not keep billing archived images, PDF pages or document bodies.
     // Rotate only here, after the previous call has ended; live steering keeps its original turn.
     const retired = !!(context && saved && (saved.attachment_history && (saved.input_turn !== context.turn || !!context.batch && saved.input_batch !== context.batch)
       || context.archived && saved.attachment_policy !== 1))
     if (retired) saved = undefined
-    const resumedThread = session ? context ? saved?.thread_id ?? (retired ? undefined : session.resumed_thread) : session.resumed_thread ?? saved?.thread_id : saved?.thread_id
-    let thread = resumedThread, attachmentHistory = !!saved?.attachment_history
-    const requests = new Set(saved?.input_turn === context?.turn ? saved?.attachment_requests ?? [] : [])
-    const attachments = context && requests.has(context.request) ? [] : configuration.attachments
+    const resumedThread = retired ? undefined : session?.resumed_thread ?? saved?.thread_id
+    const staticContext = digest({ role, purpose: configuration.prompt_purpose, mode: configuration.mode, agent: configuration.agent,
+      protocol: configuration.context_protocol, schema, binding, visible: !!configuration.visible_output })
+    const continued = saved?.completed && saved.thread_id === resumedThread
+    const workerContext = value?.worker_authorization ? staticContext : undefined
+    const restoreWorker = !!workerContext && saved?.worker_context !== workerContext
+    const contextScene = digest({ role, purpose: configuration.prompt_purpose, mode: configuration.mode })
+    const promptDelivery: NativePromptDelivery = { previous: continued ? saved?.prompt : undefined }
+    const previousMemory = continued && !restoreWorker && saved?.memory_delivery?.version === 1 ? saved.memory_delivery : undefined
+    let memoryDelivery = previousMemory
+    let contextDelivery: ContextDelivery | undefined
+    if (value) {
+      memoryDelivery = prepareMemory(store, scope.split(':')[0]!, value, previousMemory, configuration.agent.runtime, continued ? resumedThread : undefined)
+      if (continued && !session?.resumed_thread && value.conversation) value.conversation = []
+      contextDelivery = prepareContextDelta(value, continued && !restoreWorker && saved?.context_scene === contextScene ? saved.context_delivery : undefined, configuration.input_id)
+      input = JSON.stringify(value)
+    }
+    let started: string | undefined, attachmentHistory = !!(continued && saved?.attachment_history)
+    const requests = new Set(continued && saved?.input_turn === context?.turn ? saved?.attachment_requests ?? [] : [])
+    const request = context && digest([context.request, inlineDelivery(configuration.attachments)])
+    const delivered = new Map((continued ? saved?.delivered_attachments ?? [] : []).map(item => [attachmentDeliveryKey(item), item]))
+    const attachments = pendingAttachments(configuration.attachments, delivered)
     attachmentHistory ||= !!attachments?.length
-    const state = () => ({ through_seq: saved?.through_seq ?? 0, completed: saved?.completed && saved.thread_id === thread,
-      result_history: saved?.thread_id === thread ? saved?.result_history : undefined,
-      attachment_policy: 1, attachment_history: attachmentHistory, input_turn: context?.turn, input_batch: context?.batch, attachment_requests: [...requests] })
     const remember = (thread_id: string) => {
-      thread = thread_id
-      if (!signal.aborted) store.set(key, { thread_id, ...state() })
+      if (!thread_id.trim() || (started || resumedThread) && thread_id !== (started || resumedThread)) throw new Error('原生会话编号不匹配。')
+      started = thread_id
+      if (!signal.aborted && saved?.thread_id !== thread_id) saveIfCurrent({ thread_id })
     }
-    // A resumed runtime already owns its transcript. Send only newly persisted task context.
-    if (saved?.completed && !session?.resumed_thread) {
-      try {
-        const value = JSON.parse(input)
-        for (const name of ['memory', 'memory_context']) if (value[name]?.recent) {
-          value[name].recent = value[name].recent.filter((entry: { seq: number }) => entry.seq > saved.through_seq)
-          value[name].summaries = []; value[name].continued_session = true
-        }
-        if (value.conversation) value.conversation = []
-        input = JSON.stringify(value)
-      } catch { /* Non-JSON probes and correction prompts keep their original text. */ }
-    }
-    // The caller retains the full ledger; only a successfully delivered prefix belongs to this native transcript.
-    let resultHistory: ResultHistory | undefined
-    if (configuration.input_id) {
-      try {
-        const value = JSON.parse(input)
-        const previous = saved?.completed && saved.thread_id === resumedThread && saved.result_history?.input_id === configuration.input_id
-          ? saved.result_history : undefined
-        resultHistory = { input_id: configuration.input_id }
-        for (const name of ['history_results', 'skill_results', 'project_probe_results', 'planning_web_results'] as const) if (Array.isArray(value[name])) {
-          const hashes = value[name].map((entry: unknown) => digest(entry))
-          resultHistory[name] = hashes
-          let offset = 0
-          while (offset < hashes.length && hashes[offset] === previous?.[name]?.[offset]) offset++
-          value[name] = value[name].slice(offset)
-        }
-        input = JSON.stringify(value)
-      } catch { /* Non-JSON input has no structured result ledger. */ }
-    }
-    const taskId = scope.split(':')[0]!
-    const through = store.memory.entries.last(taskId)
     const native = session ? { ...session, resumed_thread: resumedThread,
-      event(type: string, data: Record<string, unknown>) {
-        session.event(type, data)
+      event(type: string, data: Record<string, unknown>, sourceThread?: string) {
         if (type === 'session.started' && typeof data.thread_id === 'string') remember(data.thread_id)
+        const expected = started || resumedThread
+        session.event(type, data, sourceThread && (!expected || expected === sourceThread) ? sourceThread : undefined)
       } } : undefined
-    const base = { ...configuration, attachments }
+    const base = { ...configuration, attachments, context_protocol: [configuration.context_protocol, NATIVE_CONTEXT_DELTA_PROTOCOL].filter(Boolean).join('\n') }
     const config = session ? base : { ...base,
-      text_session: { id: saved?.thread_id, key: digest([scope, binding]).slice(7), started: remember } }
+      text_session: { id: resumedThread, key: digest([scope, binding]).slice(7), started: remember } }
+    trackNativePrompt(config, promptDelivery)
+    trackNativeRuleScope(config, scope, binding)
+    let completedThread: string | undefined
+    const receipts: { thread: string; items: AttachmentDelivery[] }[] = []
+    const mergeReceipts = (thread: string) => {
+      for (const receipt of receipts) if (receipt.thread === thread)
+        for (const item of receipt.items) delivered.set(attachmentDeliveryKey(item), item)
+    }
     const result = await reasoner.run(role, input, schema, signal, config, native, turn => observe?.(turn && {
       ...turn, steer: async (text, files) => {
-        if (files?.length) { attachmentHistory = true; if (thread) remember(thread) }
-        return files?.length ? turn.steer(text, files) : turn.steer(text)
+        if (files?.length) attachmentHistory = true
+        const receipt = await (files?.length ? turn.steer(text, files) : turn.steer(text))
+        const accept = (ack: import('../executor/adapters/codex-reasoner.ts').SteeringDelivery) => {
+          if (ack.state !== 'delivered' || signal.aborted) return
+          // Accept only representations of the exact files supplied to this live turn.
+          const offered = new Set(inlineDelivery(files).map(attachmentDeliveryKey))
+          const items = (ack.delivered_attachments ?? []).filter(item => offered.has(attachmentDeliveryKey(item)))
+          receipts.push({ thread: turn.thread_id, items })
+          if (completedThread === turn.thread_id) {
+            mergeReceipts(completedThread)
+            const current = store.get<NonNullable<typeof saved>>(key)
+            if (current?.thread_id === completedThread && current.completed)
+              saveIfCurrent({ ...current, delivered_attachments: [...delivered.values()] })
+          }
+        }
+        if (receipt.state === 'delivered') accept(receipt)
+        // Observe without awaiting or changing the original promise's rejection semantics.
+        if (receipt.confirmation) void receipt.confirmation.then(accept, () => {}).catch(() => {})
+        return receipt
       },
     }))
-    if (context) requests.add(context.request)
-    if (!signal.aborted) store.set(key, { thread_id: result.thread_id, ...state(), through_seq: through, completed: true, result_history: resultHistory })
+    if (signal.aborted) return result
+    if (!result.thread_id?.trim() || (started || resumedThread) && result.thread_id !== (started || resumedThread))
+      throw new Error('原生会话编号不匹配。')
+    if (request && attachments?.length) requests.add(request)
+    const files = (value?.native_file_context as { files?: { id: string; sha256: string; path?: string }[] } | undefined)?.files
+    const pathRefs: AttachmentDelivery[] = Array.isArray(files) ? files.filter(file => file.path && file.id && file.sha256)
+      .map(file => ({ id: file.id, sha256: file.sha256, representation: 'path_index' })) : []
+    for (const item of [...inlineDelivery(attachments), ...pathRefs]) delivered.set(attachmentDeliveryKey(item), item)
+    completedThread = result.thread_id
+    mergeReceipts(completedThread)
+    saveIfCurrent({ thread_id: result.thread_id, completed: true, memory_delivery: memoryDelivery, context_delivery: contextDelivery, context_scene: contextScene,
+      delivered_attachments: [...delivered.values()],
+      attachment_policy: 1, attachment_history: attachmentHistory, input_turn: context?.turn, input_batch: context?.batch, attachment_requests: [...requests],
+      prompt: promptDelivery.delivered?.thread_id === result.thread_id ? promptDelivery.delivered : undefined,
+      static_context: staticContext, worker_context: workerContext })
     return result
   } }
 }

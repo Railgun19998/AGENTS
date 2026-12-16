@@ -32,6 +32,10 @@ export function defaultAgentMd(agent: Pick<AgentFields, 'name' | 'role' | 'descr
     '日常交流自然、亲切，技术说明准确清楚；回复长度与当前问题相称。'].filter(Boolean).join('\n\n')
   return legacyAgentMd(agent, runtimeModel)
 }
+/** Only host-generated text may have its already included role/communication rules omitted. */
+export function isDefaultAgentMd(agent: AgentFields, runtimeModel = ''): boolean {
+  return [defaultAgentMd(agent), defaultAgentMd(agent, runtimeModel)].includes(agent.agent_md)
+}
 function legacyAgentMd(agent: Pick<AgentFields, 'name' | 'role' | 'description' | 'runtime' | 'model'>, runtimeModel = ''): string {
   return [`# ${agent.name.trim() || roleName(agent.role)} Agent`, '## 职责', agent.role === 'orchestrator' ? LEGACY_MASTER_INSTRUCTIONS : roleInstructions(agent.role),
     agent.description.trim() || (Object.hasOwn(ROLE_DESCRIPTIONS, agent.role) ? ROLE_DESCRIPTIONS[agent.role] : '按总控下发的任务目标与验收标准工作。'),

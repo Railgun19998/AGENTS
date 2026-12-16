@@ -6,6 +6,8 @@ import { join, resolve } from 'node:path'
 import { AgyReasoner } from '../src/executor/adapters/agy-reasoner.ts'
 import type { LiveTurn } from '../src/executor/adapters/codex-reasoner.ts'
 const directories: string[] = []
+const workspaces = (directory: string) => readdirSync(directory).filter(name => name.startsWith('agy-') && name !== 'agy-rules-v1')
+const rulesDirectory = (directory: string) => join(directory, 'agy-rules-v1', readdirSync(join(directory, 'agy-rules-v1')).find(name => name.startsWith('v1-'))!)
 it('continues queued guidance in the same strict tool-free AGY process', async () => {
   let ready!: (turn: LiveTurn) => void
   const active = new Promise<LiveTurn>(resolve => { ready = resolve })
@@ -37,12 +39,13 @@ it('restores the saved strict text conversation and keeps its guarded workspace'
     text_session: { id: 'agy-native', key: 'stable', started },
   })).resolves.toMatchObject({ thread_id: 'agy-native' })
   expect(started).toHaveBeenCalledWith('agy-native')
-  expect(existsSync(join(directory, 'agy-stable', '.agents', 'hooks.json'))).toBe(true)
+  expect(existsSync(join(directory, 'agy-stable'))).toBe(true)
+  expect(existsSync(join(rulesDirectory(directory), '.agents', 'hooks.json'))).toBe(true)
 })
 it('accepts the real init inventory only after verifying strict mode and a native tool-denial hook', async () => {
   const { directory, reasoner } = fixture('success')
   expect(await reasoner.run('researcher', 'ping', {}, new AbortController().signal)).toEqual({ output: { role: 'researcher', reply: 'ready' }, thread_id: 'agy-native', turn_id: 'agy-native:1' })
-  const workspace = join(directory, readdirSync(directory)[0]!), guard = join(workspace, '.agents/deny-tools.cjs')
+  const workspace = rulesDirectory(directory), guard = join(workspace, '.agents/deny-tools.cjs')
   expect(JSON.parse(execFileSync(process.execPath, [guard], { encoding: 'utf8' }))).toMatchObject({ decision: 'deny' })
   expect(JSON.parse(execFileSync(process.execPath, [guard], { encoding: 'utf8', input: JSON.stringify({ toolCall: { name: 'run_command' } }) }))).toMatchObject({ decision: 'deny' })
   expect(JSON.parse(execFileSync(process.execPath, [guard], { encoding: 'utf8', input: JSON.stringify({ toolCall: { name: 'finish' } }) }))).toMatchObject({ decision: 'allow' })
@@ -66,12 +69,39 @@ it('omits native plan mode for ordinary replies and passes the saved proxy to th
 it('withholds the user goal if the official CLI does not confirm strict permission mode', async () => {
   const { directory, reasoner } = fixture('unsafe')
   await expect(reasoner.run('researcher', 'private-goal', {}, new AbortController().signal)).rejects.toThrow('未发送用户目标')
-  expect(existsSync(join(directory, readdirSync(directory)[0]!, 'received.txt'))).toBe(false)
+  expect(existsSync(join(directory, workspaces(directory)[0]!, 'received.txt'))).toBe(false)
+})
+it.each([['check-network', '网络连接异常', 2], ['check-auth', '认证或资格检查失败', 1], ['check-changed', '钩子内容不一致', 1]] as const)(
+  'limits and sanitizes policy diagnostics for %s', async (scenario, label, count) => {
+    const { directory, reasoner } = fixture(scenario, 8000)
+    const result = reasoner.run('researcher', 'private-goal', {}, new AbortController().signal)
+    await expect(result).rejects.toThrow(label)
+    await expect(result).rejects.toThrow('/hooks#1')
+    await expect(result).rejects.not.toThrow(/private-marker|private-goal|private.invalid/)
+    const cwd = join(directory, workspaces(directory)[0]!)
+    expect(readFileSync(join(cwd, 'checks.txt'), 'utf8')).toBe('x'.repeat(count))
+    expect(existsSync(join(cwd, 'received.txt'))).toBe(false)
+  })
+it('retries only transient preflight, then submits once', async () => {
+  const { directory, reasoner } = fixture('check-recovered', 8000)
+  const result = await reasoner.run('researcher', 'private-goal', {}, new AbortController().signal)
+  expect(result.output).toMatchObject({ reply: 'ready' })
+  expect(readFileSync(join(directory, workspaces(directory)[0]!, 'checks.txt'), 'utf8')).toBe('xx')
+})
+it('aborts a waiting check without submitting or retrying', async () => {
+  const { directory, reasoner } = fixture('check-hang', 8000)
+  const abort = new AbortController(), result = reasoner.run('researcher', 'private-goal', {}, abort.signal)
+  await vi.waitFor(() => expect(workspaces(directory).some(w => existsSync(join(directory, w, 'checks.txt')))).toBe(true))
+  abort.abort()
+  await expect(result).rejects.toThrow()
+  const cwd = join(directory, workspaces(directory)[0]!)
+  expect(readFileSync(join(cwd, 'checks.txt'), 'utf8')).toBe('x')
+  expect(existsSync(join(cwd, 'received.txt'))).toBe(false)
 })
 it.each(['missing-hook', 'old'])('does not send the user goal when the %s policy preflight fails', async scenario => {
   const { directory, reasoner } = fixture(scenario)
   await expect(reasoner.run('researcher', 'private-goal', {}, new AbortController().signal)).rejects.toThrow('未发送用户目标')
-  expect(existsSync(join(directory, readdirSync(directory)[0]!, 'received.txt'))).toBe(false)
+  expect(existsSync(join(directory, workspaces(directory)[0]!, 'received.txt'))).toBe(false)
 })
 it.each(['tool', 'broken', 'failed', 'foreign', 'finish-failed', 'finish-tool'])('rejects %s instead of recording false success', async scenario => {
   await expect(fixture(scenario).reasoner.run('researcher', 'ping', {}, new AbortController().signal)).rejects.toThrow('AGY')
@@ -79,7 +109,7 @@ it.each(['tool', 'broken', 'failed', 'foreign', 'finish-failed', 'finish-tool'])
 it('lets the native session correct a failed finish before accepting its final result', async () => {
   const { directory, reasoner } = fixture('finish-recovered')
   expect(await reasoner.run('researcher', 'ping', {}, new AbortController().signal)).toMatchObject({ output: { role: 'researcher', reply: 'ready' } })
-  expect(readdirSync(directory)).toHaveLength(1)
+  expect(workspaces(directory)).toHaveLength(1)
 })
 it.each(['finish-unrecovered', 'finish-unrecovered-error', 'finish-stale-done'])('preserves the unresolved schema error for %s', async scenario => {
   await expect(fixture(scenario).reasoner.run('researcher', 'ping', {}, new AbortController().signal)).rejects.toThrow("结构化答案提交失败：invalid arguments: at '/response': got string, want object")
@@ -115,12 +145,12 @@ it('allows silent generation beyond the former default idle cutoff without repla
   const { directory } = fixture('success')
   const reasoner = new AgyReasoner({ directory, binary: process.execPath, prefix: [resolve('tests/fixtures/agy-server.mjs'), 'silent-success'] })
   await expect(reasoner.run('researcher', 'ping', {}, new AbortController().signal)).resolves.toMatchObject({ output: { reply: 'ready' } })
-  expect(readdirSync(directory)).toHaveLength(1)
+  expect(workspaces(directory)).toHaveLength(1)
 })
 it('bounds silent generation by the caller total deadline without retrying', async () => {
   const { directory, reasoner } = fixture('hang', 1100)
   await expect(reasoner.run('researcher', 'ping', {}, new AbortController().signal)).rejects.toThrow('总时限')
-  expect(readdirSync(directory)).toHaveLength(1)
+  expect(workspaces(directory)).toHaveLength(1)
 })
 it('renews the idle deadline while the current AGY conversation streams progress', async () => {
   await expect(fixture('progress', 5000, { startup_timeout_ms: 600, idle_timeout_ms: 400 }).reasoner.run('researcher', 'ping', {}, new AbortController().signal))
@@ -129,7 +159,7 @@ it('renews the idle deadline while the current AGY conversation streams progress
 it('reports a stalled conversation separately from the total deadline without retrying', async () => {
   const { directory, reasoner } = fixture('hang', 5000, { idle_timeout_ms: 400 })
   await expect(reasoner.run('researcher', 'ping', {}, new AbortController().signal)).rejects.toThrow('未收到当前会话响应')
-  expect(readdirSync(directory)).toHaveLength(1)
+  expect(workspaces(directory)).toHaveLength(1)
 })
 it('keeps the absolute total deadline even when progress never stops', async () => {
   await expect(fixture('endless-progress', 1100, { idle_timeout_ms: 400 }).reasoner.run('researcher', 'ping', {}, new AbortController().signal)).rejects.toThrow('总时限')
@@ -137,7 +167,7 @@ it('keeps the absolute total deadline even when progress never stops', async () 
 it('withholds the goal and bounds startup separately when init never arrives', async () => {
   const { directory, reasoner } = fixture('startup-hang', 5000, { startup_timeout_ms: 600 })
   await expect(reasoner.run('researcher', 'private-goal', {}, new AbortController().signal)).rejects.toThrow('启动超时')
-  expect(existsSync(join(directory, readdirSync(directory)[0]!, 'received.txt'))).toBe(false)
+  expect(existsSync(join(directory, workspaces(directory)[0]!, 'received.txt'))).toBe(false)
 })
 it('keeps the finish failure detail when its correction stalls', async () => {
   const { reasoner } = fixture('finish-hang', 5000, { idle_timeout_ms: 400 })

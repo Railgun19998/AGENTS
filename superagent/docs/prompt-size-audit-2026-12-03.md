@@ -1,5 +1,27 @@
 # 本轮提示词修改与规模核算
 
+## 原生续聊实际离线审计（2026-12-10）
+
+后续状态：用户授权后，本次候选已于香港时间23:53加载本地4178，23:54独立只读复验通过；该加载没有执行模型调用，不能作为Token、费用或服务端缓存实测。此前全量测试失败仍保留，加载来源与备份见[验收台账第9节](acceptance-native-context-envelope-2026-12-10.md#9-用户后续授权的正式本地加载)。
+
+[原生续聊修复交接方案](handoff-native-context-envelope-2026-12-10.md)要求的审计已执行。`node --experimental-transform-types scripts/audit-native-context-envelope.mjs` 从实际包装链和受控 Codex App Server stdio 捕获发送值；M0 副本与最终源码使用相同合成样本。原始版本为 `payload-baseline-v3.json`（18 次调用）及 `payload-final-v3.json`（21 次调用）。每次记录源码/样本/脚本/夹具/输入/发送值哈希；Schema、静态说明、记忆、工作项/交付、能力、结果数组、文件上下文、增量契约及解析后的共享 Skill 分项能严格重组完整 JSON 发送串，包含字段、转义和换行，不重复计数。
+
+报告位于 `.cache/candidates/native-context-envelope-2026-12-10/payload-audit.json` 与 `payload-audit-report.md`。以下每格为 **UTF-8 bytes / JS UTF-16 length**，是该合成场景实际完整 stdio 发送量：
+
+| 场景 | M0 基线 | 最终实现 |
+| --- | --- | --- |
+| 首次输入 | 82,192 / 38,060 | 28,367 / 17,727 |
+| 同线程续聊 | 16,281 / 11,345 | 5,801 / 4,895 |
+| 单字段变化 | 19,361 / 12,409 | 5,850 / 4,928 |
+| 撤销及清空 | 10,394 / 6,458 | 7,823 / 5,717 |
+| 换线程及旧工具 | 82,198 / 38,066 | 28,373 / 17,733 |
+
+两类 API 输入逐字保持；其发送总量的 6 单位差异来自隔离目录名字等协议元数据，不是 API 输入裁剪。多包装基线在一次调用后失败，最终四次调用完成，不能把不同成功/失败路径的总量当作降幅。刻意失败和重试单列。审计的实际传输适配器是受控 Codex stdio；API 对照验证公共包装器的原样输入，不能代替 provider HTTP 或真实账号测试。AGY/Claude/DSH 各自的受控协议另见验收台账。
+
+工具审计单条限 3,200、`memory` 与 `memory_context` 共用总区限 18,000 个 UTF-16 单元，预算含摘要、索引和续读说明。保留已保存长度、片段长度和省略量；原始总长度未知时为 null。用户要求、业务报告和 API 载荷不做该投影。阈值由长文本、多记录、索引溢出的合成用例验证；原文入口保留所有者、当前任务、scope、删除状态和 24,000 字符读取预算。
+
+完整检查状态及限制见[验收台账](acceptance-native-context-envelope-2026-12-10.md)。下文保留 12 月 3 日历史样本，不与本轮数字混用。没有本轮 Token、费用或服务端缓存命中结论，也不新增累计 Token 硬限额。
+
 ## 后续：按计划选择独立验收（1.85）
 
 2026-12-03 可选验收将 MASTER_PLAN_DELIVERY_INSTRUCTIONS 从 196 缩为 32 个 JavaScript 字符串长度单位，仅保留“根据任务需要决定是否安排独立 verifier，并在计划中体现。”；MASTER_DELIVERY_STATUS_INSTRUCTIONS 从 231 缩为 208。合计减少 187 字符，不加入风险分类清单；验收安排绑定、状态、版本和哈希由宿主执行。数据来自实际旧运行产物与候选常量对照 `.cache/optional-verifier/prepared.json`，不等同于总 Token 或费用变化。以下原有核算保留其当时范围，功能与加载证据见[可选验收](acceptance-optional-verifier-2026-12-03.md)。

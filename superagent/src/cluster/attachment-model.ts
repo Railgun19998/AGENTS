@@ -15,4 +15,7 @@ export interface AttachmentRef {
   revision?: number
 }
 export interface AttachmentUpload { name: string; data: string }
-export interface ModelAttachment extends AttachmentRef { data: string; text?: string; pages?: PdfPage[]; selection?: AttachmentSelection }
+export interface ModelAttachment extends AttachmentRef { data: string; text?: string; pages?: PdfPage[]; selection?: AttachmentSelection
+  /** Invocation-only delivery projection, never persisted as source metadata. */
+  omit_source_text?: boolean; omit_images?: boolean
+}

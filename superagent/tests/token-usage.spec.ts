@@ -36,7 +36,7 @@ async function run(store: Store, updates: TokenUsageUpdate[], configuration = co
   return meteredReasoner(store, adapter(updates, fail)).run('orchestrator', 'private prompt', {}, new AbortController().signal, configuration)
 }
 it('normalizes cache and reasoning fields according to each runtime, preserving real zero and unknown', () => {
-  expect(codexTokens({ inputTokens: 100, outputTokens: 20, cachedInputTokens: 80, reasoningOutputTokens: 10 })).toEqual(counts(100, 20))
+  expect(codexTokens({ inputTokens: 100, outputTokens: 20, cachedInputTokens: 80, reasoningOutputTokens: 10 })).toEqual({ ...counts(100, 20), cached_input_tokens: 80, reasoning_output_tokens: 10 })
   expect(apiTokens({ prompt_tokens: 100, completion_tokens: 20, prompt_cache_hit_tokens: 80, completion_tokens_details: { reasoning_tokens: 10 } })).toEqual(counts(100, 20))
   expect(disjointTokens({ input_tokens: 10, output_tokens: 20, cache_read_input_tokens: 80, cache_creation_input_tokens: 10 }, 'claude')).toEqual(counts(100, 20))
   expect(disjointTokens({ inputTokens: 10, outputTokens: 20, cacheReadTokens: 80, cacheWriteTokens: 10, reasoningTokens: 5 }, 'dsh')).toEqual(counts(100, 20))
@@ -96,7 +96,7 @@ it.each(['token-success', 'token-failure'])('collects real Codex stdio events fo
   const promise = meteredReasoner(store, native).run('researcher', 'ping', {}, new AbortController().signal, { ...config(), agent: { ...config().agent, model: '' } })
   if (scenario === 'token-failure') await expect(promise).rejects.toThrow('未成功结束')
   else await promise
-  expect(tokenUsage(store).cumulative).toEqual(counts(160, 20))
+  expect(tokenUsage(store).cumulative).toEqual({ ...counts(160, 20), cached_input_tokens: 80, reasoning_output_tokens: 10 })
 })
 it('counts Claude stream snapshots once and replaces them with the final run aggregate', async () => {
   const { store, directory } = database()

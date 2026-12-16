@@ -64,6 +64,8 @@ export interface ReasoningConfiguration { runtime: RuntimeConfiguration; agent: 
   attachment_limits?: Partial<typeof import('./attachment-model.ts').ATTACHMENT_BATCH_BUDGET>
   /** Invocation-local callback; never persisted in approved configuration snapshots. */
   on_token_usage?: (update: import('./token-usage.ts').TokenUsageUpdate) => void
+  /** Invocation-local process channel; never enters approved snapshots, results or memory. */
+  on_progress?: (update: import('./progress-broadcast.ts').ProgressUpdate) => void
   /** Adapter text channel only. Reasoning and tool arguments never enter this callback. */
   on_runtime_text?: (event: { thread_id: string; message_id?: string; type: 'delta' | 'message' | 'end'; text?: string }) => void
   input_id?: string

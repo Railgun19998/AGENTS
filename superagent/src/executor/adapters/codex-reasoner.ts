@@ -7,7 +7,7 @@ import type { AgentRole } from '../../cluster/model.ts'
 import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
 import { runtimeEnvironment } from '../../cluster/network.ts'
 import { runtimeEntry } from '../../cluster/runtime-entry.ts'
-import { EXECUTION_INSTRUCTIONS, stopOwnedProcess, type NativeSession } from './native-session.ts'
+import { executionInstructions, inlineDelivery, nativePrompt, stopOwnedProcess, type AttachmentDelivery, type NativeSession } from './native-session.ts'
 import { agentInstructions, HOST_ACTION_TEXT_INSTRUCTIONS } from './agent-instructions.ts'
 import { attachmentImages, attachmentText, imageUrl, AttachmentError } from '../../cluster/attachments.ts'
 import { codexTokens } from '../../cluster/token-usage.ts'
@@ -15,11 +15,12 @@ import { SINGLE_AGENT_INSTRUCTIONS } from './single-agent.ts'
 import { codexChatSchema } from './codex-chat-schema.ts'
 import { formattedRun } from './output-format.ts'
 import { outputParser, visibleText, type VisibleOutputParser } from './visible-output.ts'
+import { reportProgress, type ProgressUpdate } from '../../cluster/progress-broadcast.ts'
 export { ROLE_INSTRUCTIONS, COMMUNICATION_INSTRUCTIONS } from '../../cluster/agent-defaults.ts'
 
-export interface ReasoningResult { output: unknown; thread_id: string; turn_id: string }
-export interface SteeringAck { state: 'delivered' | 'rejected' | 'unknown'; code: string; message: string }
-export interface SteeringDelivery { state: SteeringAck['state'] | 'queued'; code: string; message: string; confirmation?: Promise<SteeringAck> }
+export interface ReasoningResult { output: unknown; thread_id: string; turn_id: string; native_output?: false }
+export interface SteeringAck { state: 'delivered' | 'rejected' | 'unknown'; code: string; message: string; delivered_attachments?: AttachmentDelivery[] }
+export interface SteeringDelivery extends Omit<SteeringAck, 'state'> { state: SteeringAck['state'] | 'queued'; confirmation?: Promise<SteeringAck> }
 export interface LiveTurn {
   thread_id: string; turn_id: string
   delivery?: 'native' | 'next_step' | 'next_turn'
@@ -32,6 +33,22 @@ export interface Reasoner {
     observe?: (turn?: LiveTurn) => void): Promise<ReasoningResult>
 }
 class RpcRejection extends Error {}
+
+/** Read only public App Server reasoning text, never encrypted reasoning state. */
+export function codexProgress(method: string, params: any, streamed?: ReadonlySet<'summary' | 'text'>): ProgressUpdate[] {
+  const source = { thread_id: params.threadId, message_id: params.itemId ?? params.item?.id }
+  if (['item/reasoning/summaryTextDelta', 'item/reasoning/textDelta'].includes(method) && typeof params.delta === 'string')
+    return [{ ...source, kind: 'thinking', text: params.delta }]
+  if (method !== 'item/completed') return []
+  if (params.item?.type === 'reasoning') {
+    const text = [!streamed?.has('summary') ? params.item.summary : undefined,
+      ...streamed?.has('text') ? [] : [params.item.content, params.item.text]].flatMap(value => typeof value === 'string' ? [value]
+      : Array.isArray(value) ? value.flatMap(block => typeof block === 'string' ? [block] : typeof block?.text === 'string' ? [block.text] : []) : []).join('\n')
+    return text ? [{ ...source, kind: 'thinking', text, state: 'completed' }] : []
+  }
+  return params.item?.type === 'agentMessage' && params.item.phase && params.item.phase !== 'final_answer' && typeof params.item.text === 'string'
+    ? [{ ...source, kind: 'progress', text: params.item.text, state: 'completed' }] : []
+}
 
 /** Only protocol error categories and numeric status codes enter task history; raw diagnostics can contain secrets. */
 function errorReason(info: unknown, message?: unknown): string | undefined {
@@ -88,6 +105,8 @@ export class CodexReasoner implements Reasoner {
     const pendingUsage = new Map<string, any>()
     const messages = new Map<string, string>()
     const visible = new Map<string, VisibleOutputParser>()
+    const reasoningStreamed = new Map<string, Set<'summary' | 'text'>>()
+    const progressMessages = new Set<string>()
     const pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void }>()
     let complete!: (value: unknown) => void, fail!: (error: Error) => void
     const finished = new Promise<unknown>((yes, no) => { complete = yes; fail = no })
@@ -161,11 +180,18 @@ export class CodexReasoner implements Reasoner {
         lastError = errorReason(params.error?.codexErrorInfo, params.error?.message) ?? '运行时未提供可识别的错误类别'
         if (params.willRetry === false) { failure(`Codex 调用失败：${lastError}。`); return }
       }
-      if (session) try { session.event(message.method, params) } catch { failure('原生事件保存失败，已停止调用。'); return }
+      if (session) try { session.event(message.method, params, threadId) } catch { failure('原生事件保存失败，已停止调用。'); return }
       if (message.method === 'item/started' && !['userMessage', 'agentMessage', 'reasoning', 'plan', 'contextCompaction'].includes(params.item?.type)) {
         if (!session) { failure('规划会话尝试使用未授权工具，已终止。'); return }
       }
       try {
+        for (const update of codexProgress(message.method, params, reasoningStreamed.get(params.itemId ?? params.item?.id))) if (update.kind === 'thinking') {
+          const channels = reasoningStreamed.get(update.message_id!) ?? new Set<'summary' | 'text'>()
+          if (message.method === 'item/completed') { channels.add('summary'); channels.add('text') }
+          else channels.add(message.method === 'item/reasoning/summaryTextDelta' ? 'summary' : 'text')
+          reasoningStreamed.set(update.message_id!, channels)
+          reportProgress(configuration, update)
+        }
         if (message.method === 'item/agentMessage/delta' && typeof params.itemId === 'string' && typeof params.delta === 'string') {
           let parser = visible.get(params.itemId)
           if (!parser) { parser = outputParser(configuration, { thread_id: threadId, message_id: params.itemId }); if (parser) visible.set(params.itemId, parser) }
@@ -174,13 +200,24 @@ export class CodexReasoner implements Reasoner {
         if (message.method === 'item/completed' && params.item?.type === 'agentMessage') {
           const text = visible.get(params.item.id)?.finish() ?? visibleText(params.item.text, configuration, { thread_id: threadId, message_id: params.item.id })
           if (!params.item.phase || params.item.phase === 'final_answer') messages.set(params.item.id, text)
+          else {
+            progressMessages.add(params.item.id)
+            reportProgress(configuration, { kind: 'progress', text, state: 'completed', thread_id: threadId, message_id: params.item.id })
+          }
         }
       } catch { failure('Codex 中间输出协议无效或无法保存。'); return }
       if (message.method === 'turn/completed') {
         turnId = params.turn.id
         if (params.turn.status !== 'completed') { failure(`Codex 推理未成功结束：${errorReason(params.turn.error?.codexErrorInfo, params.turn.error?.message) ?? (lastError || '运行时未提供可识别的错误类别')}。`); return }
-        try { for (const item of params.turn.items ?? []) if (item.type === 'agentMessage' && (!item.phase || item.phase === 'final_answer'))
-          messages.set(item.id, visible.get(item.id)?.finish() ?? visibleText(item.text, configuration, { thread_id: threadId, message_id: item.id })) }
+        try { for (const item of params.turn.items ?? []) {
+          if (item.type === 'agentMessage') {
+            if (item.phase && item.phase !== 'final_answer' && progressMessages.has(item.id)) continue
+            const text = visible.get(item.id)?.finish() ?? visibleText(item.text, configuration, { thread_id: threadId, message_id: item.id })
+            if (!item.phase || item.phase === 'final_answer') messages.set(item.id, text)
+            else if (!progressMessages.has(item.id)) reportProgress(configuration, { kind: 'progress', text, state: 'completed', thread_id: threadId, message_id: item.id })
+          } else if (item.type === 'reasoning')
+            for (const update of codexProgress('item/completed', { threadId, item }, reasoningStreamed.get(item.id))) reportProgress(configuration, update)
+        } }
         catch { failure('Codex 最终消息无法保存。'); return }
         terminal = true; complete([...messages.values()].at(-1) ?? '')
       }
@@ -215,13 +252,17 @@ export class CodexReasoner implements Reasoner {
       const nativePolicy = full ? { type: 'dangerFullAccess' } : sandbox === 'workspace-write' ? { type: 'workspaceWrite', writableRoots: [directory], networkAccess: session!.network_access,
         excludeTmpdirEnvVar: true, excludeSlashTmp: true } : { type: 'readOnly', networkAccess: session?.network_access ?? false }
       const resumed = session?.resumed_thread ?? configuration?.text_session?.id
+      const staticInstructions = session
+        ? [executionInstructions(session), `本次身份为 ${role}。`, instructions, session.no_subagents ? SINGLE_AGENT_INSTRUCTIONS : '', configuration?.context_protocol].filter(Boolean).join('\n\n')
+        : `${HOST_ACTION_TEXT_INSTRUCTIONS}\n${instructions}\n${configuration?.mode === 'agent' ? '本次使用普通 Agent 模式，直接回复用户，不生成正式计划或要求阶段确认。' : ''}\n本次身份为 ${role}。只输出指定 JSON。\n${configuration?.context_protocol ?? ''}`
+      const delivery = nativePrompt(configuration, resumed, staticInstructions, schema, { role, purpose: configuration?.prompt_purpose, mode: configuration?.mode, sandbox, policy, reviewer })
       const started = await rpc(resumed ? 'thread/resume' : 'thread/start', { cwd: directory, sandbox, approvalPolicy: policy, approvalsReviewer: reviewer, ephemeral: !session && !configuration?.text_session,
         ...resumed ? { threadId: resumed } : {},
         ...(model ? { model } : {}),
-        ...session ? { developerInstructions: `${instructions}\n本次身份为 ${role}。\n${EXECUTION_INSTRUCTIONS}\n${session.no_subagents ? SINGLE_AGENT_INSTRUCTIONS : ''}\n${configuration?.context_protocol ?? ''}`,
+        ...session ? { developerInstructions: staticInstructions,
           ...(nativeConfig || session.no_subagents) ? { config: { ...nativeConfig,
             ...session.no_subagents ? { features: { ...nativeConfig?.features, multi_agent: false } } : {} } } : {} } : {
-        baseInstructions: `${instructions}\n${configuration?.mode === 'agent' ? '本次使用普通 Agent 模式，直接回复用户，不生成正式计划或要求阶段确认。' : ''}\n本次身份为 ${role}。${HOST_ACTION_TEXT_INSTRUCTIONS}只输出指定 JSON。\n${configuration?.context_protocol ?? ''}`,
+        baseInstructions: staticInstructions,
         config: { mcp_servers: mcp, plugins: { ...plugins, _default: { enabled: false } }, web_search: 'disabled', project_doc_max_bytes: 0,
           features: { shell_tool: false, apply_patch_freeform: false, multi_agent: false, apps: false, code_mode: false, hooks: false, view_image_tool: false },
           notify: [] } } })
@@ -257,7 +298,8 @@ export class CodexReasoner implements Reasoner {
             new Promise<never>((_yes, no) => { timer = setTimeout(() => no(new Error('receipt timeout')), this.options.steer_timeout_ms ?? 8000) }),
           ])
           if (response?.turnId !== turnId) return { state: 'unknown', code: 'receipt_mismatch', message: '运行时回执轮次不匹配，接收结果未知；没有自动重发。' }
-          return { state: 'delivered', code: 'runtime_accepted', message: '已送达：运行时已接收；是否落实要求请查看后续执行结果。' }
+          return { state: 'delivered', code: 'runtime_accepted', message: '已送达：运行时已接收；是否落实要求请查看后续执行结果。',
+            ...(attachments?.length ? { delivered_attachments: inlineDelivery(attachments) } : {}) }
         } catch (error) {
           return error instanceof RpcRejection
             ? { state: 'rejected', code: 'runtime_rejected', message: '运行时拒绝引导：目标轮次可能已经结束或发生变化，未自动重发。' }
@@ -265,6 +307,7 @@ export class CodexReasoner implements Reasoner {
         } finally { clearTimeout(timer) }
       } })
       const output = await finished
+      delivery.confirm(threadId)
       return { output, thread_id: threadId, turn_id: turnId }
     } finally {
       observe?.(undefined)

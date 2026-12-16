@@ -215,7 +215,7 @@ it.each(['codex_app_server', 'antigravity_cli', 'claude_cli', 'provider_api', 'l
   const run = vi.fn<Reasoner['run']>(async (_role, text, schema, _signal, config, session) => {
     expect(session).toMatchObject({ read_only: true, purpose: 'master_readonly', network_access: true }); expect(config?.agent.runtime).toBe(runtime)
     const input = JSON.parse(text), batched = !!(schema.properties as Record<string, unknown>).attachment_notes
-    const respond = (value: unknown) => result(batched ? { response: { response: value }, attachment_notes: [] } : { response: value })
+    const respond = (value: unknown) => result(batched ? { response: value, attachment_notes: [] } : { response: value })
     const load = (id: string, pages?: number[]) => result({ response: { action: 'read_attachments', attachment_ids: [id],
       ...(pages ? { selections: [{ attachment_id: id, pages }] } : {}) }, attachment_notes: [] })
     switch (phase++) {
@@ -281,8 +281,13 @@ it.each(['codex_app_server', 'antigravity_cli', 'claude_cli', 'provider_api', 'l
     expect(config?.context_protocol).toContain('规划只读探查')
     expect(JSON.stringify(schema)).not.toContain('install_skill')
     const input = JSON.parse(text)
-    expect(input.project_probe_capability.actions).toContain('project_read')
-    expect(input.planning_web_capability.actions).toContain('planning_web_search')
+    if (!calls || ['provider_api', 'local_api'].includes(runtime)) {
+      expect(input.project_probe_capability.actions).toContain('project_read')
+      expect(input.planning_web_capability.actions).toContain('planning_web_search')
+    } else {
+      expect(input.project_probe_capability).toBeUndefined()
+      expect(input.planning_web_capability).toBeUndefined()
+    }
     expect(input.skill_capability).toBeUndefined()
     if (++calls === 1) return result({ response: read('README.md') })
     if (calls === 2) {

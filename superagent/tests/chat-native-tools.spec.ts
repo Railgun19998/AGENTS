@@ -105,7 +105,9 @@ it('sends image bytes over AGY ACP after verifying the single-agent hook', async
   await expect(cli('antigravity_cli', 'guard-missing').run('analyst', 'Must not be sent.', {}, new AbortController().signal, configuration, session())).rejects.toThrow('未发送用户目标')
 })
 it('enforces AGY hook denials before execution while allowing native file and command tools', async () => {
-  const path = await agyChatGuard(session(), process.execPath, [resolve('tests/fixtures/native-cli-server.mjs'), 'agy', 'single-agent'], undefined, new AbortController().signal)
+  const lease = await agyChatGuard(session(), process.execPath, [resolve('tests/fixtures/native-cli-server.mjs'), 'agy', 'single-agent'], undefined, new AbortController().signal)
+  const path = lease.directory
+  try {
   const invoke = async (name: string) => {
     const child = execFile(process.execPath, [join(path, 'guard.cjs')], { windowsHide: true }, () => {})
     let output = ''; child.stdout!.on('data', value => output += value)
@@ -115,4 +117,5 @@ it('enforces AGY hook denials before execution while allowing native file and co
   for (const name of ['invoke_subagent', 'spawn_agent', 'Agent', 'Task', 'teamwork']) expect(await invoke(name)).toBe('deny')
   for (const name of ['view_file', 'write_to_file', 'run_command', 'search_web', 'task_boundary']) expect(await invoke(name)).toBe('allow')
   expect(delegationTool('invoke_subagent')).toBe(true)
+  } finally { await lease.close() }
 })

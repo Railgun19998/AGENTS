@@ -7,6 +7,7 @@ import { deliveryHost } from './fixtures/task-delivery.ts'
 import { TaskDelivery } from '../src/cluster/delivery.ts'
 import { StreamFileResponse } from '../src/app/file-response.ts'
 import { fingerprint, locateFile, normalizeFilePath } from '../src/cluster/file-storage.ts'
+import { guardInputs } from '../src/cluster/input-read-guard.ts'
 import { stableRead } from '../src/cluster/stable-read.ts'
 import { Store } from '../src/app/store.ts'
 
@@ -150,6 +151,17 @@ it('keeps the registration digest immutable when original content changes or dis
   unlinkSync(path)
   await expect(files.content(ref.id, 'local-owner')).rejects.toMatchObject({ code: 'not_found' })
   expect(files.list('chat', 'local-owner')[0]).toMatchObject({ sha256: ref.sha256, file: { state: 'missing' } })
+})
+it.runIf(process.platform === 'win32')('releases every original on partial guard failure and cancelled streaming', async () => {
+  const h = host(), path = join(h.store.path, '..', 'protected-图像.bin')
+  writeFileSync(path, Buffer.alloc(512 * 1024, 0x51))
+  const a = { path, ...fingerprint(path), inline: true }
+  await expect(guardInputs([a, { ...a, sha256: 'f'.repeat(64) }], new AbortController().signal)).rejects.toMatchObject({ code: 'hash_mismatch' })
+  const writer = openSync(path, 'r+'); closeSync(writer)
+  const control = new AbortController(), read = await stableRead(path, a, control.signal)
+  const next = read.stream[Symbol.asyncIterator]().next().catch(() => undefined)
+  control.abort(); await Promise.all([next, read.close(), read.close()])
+  unlinkSync(path)
 })
 it.runIf(process.platform === 'win32')('uses Windows sharing protection to deny overwrite, in-place modification, deletion and replacement while streaming', async () => {
   const h = host(), path = join(h.store.path, '..', 'locked.dat'); writeFileSync(path, Buffer.alloc(12 * 1024 * 1024, 0x41))

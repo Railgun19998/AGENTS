@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import type { RuntimeId } from './model.ts'
+import { redactText } from './redaction.ts'
 
 /** Persist only bounded, redacted error metadata, never provider responses or tool output. */
 export interface PlanningDiagnostic {
@@ -13,16 +14,7 @@ export interface PlanningDiagnostic {
 }
 const PHASES = { prepare: '总控准备失败', runtime: '总控运行时调用失败', output: '总控结果处理失败', save: '总控结果保存失败' }
 export function planningError(error: unknown, phase: PlanningDiagnostic['phase'], runtime?: RuntimeId, secrets: string[] = []) {
-  const values = [...secrets, ...Object.entries(process.env).filter(([key]) => /key|token|secret|password|passwd/i.test(key)).map(([, value]) => value ?? '')]
-    .filter(value => value.length >= 6).sort((a, b) => b.length - a.length)
-  const clean = (text: string, limit = 1600): string => {
-    for (const value of values) text = text.replaceAll(value, '[REDACTED]')
-    return text.replace(/\b(?:sk-|ghp_|github_pat_)[a-zA-Z0-9_-]{12,}/g, '[REDACTED]')
-      .replace(/\bBearer\s+[^\s,;"'`]+/gi, 'Bearer [REDACTED]')
-      .replace(/((?:api[_-]?key|password|passwd|secret|(?:access[_-]?)?token|authorization|cookie|密码|密钥)["']?\s*[=:：]\s*["']?)(?:Bearer\s+)?[^\s,;"'`]+/gi, '$1[REDACTED]')
-      .replace(/(https?:\/\/)[^\s/@]+:[^\s/@]+@/gi, '$1[REDACTED]@')
-      .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '').slice(0, limit)
-  }
+  const clean = (text: string, limit = 1600) => redactText(text, { secrets, maxLength: limit })
   const describe = (value: unknown) => {
     const row = value && typeof value === 'object' ? value as { name?: unknown; message?: unknown; code?: unknown } : undefined
     return { name: clean(typeof row?.name === 'string' ? row.name : 'Error', 120),

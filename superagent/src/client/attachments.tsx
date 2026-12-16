@@ -108,7 +108,7 @@ export function AttachmentProgress({ id }: { id: string }) {
       {run.result && <p>{run.result}</p>}</section>
   })}{error && <p role="alert">{error}</p>}</details>
 }
-export function TaskAttachmentList({ id, conversation = false, toolbar = false, toolEvents = [], detail, onReference }: { id: string; conversation?: boolean; toolbar?: boolean; toolEvents?: ChatToolEvent[]; detail?: TaskGroupDetail; onReference?: (file: AttachmentRef) => void }) {
+export function TaskAttachmentList({ id, conversation = false, toolbar = false, toolEvents = [], detail, onReference, openRequest }: { id: string; openRequest?: number; conversation?: boolean; toolbar?: boolean; toolEvents?: ChatToolEvent[]; detail?: TaskGroupDetail; onReference?: (file: AttachmentRef) => void }) {
   const { call } = usePanel(), { data, error } = usePoll(() => conversation ? call('GET conversations/:id/attachments', { id }) : call('GET task-groups/:id/attachments', { id }), [id, conversation])
   const outputs = usePoll(() => call('GET artifacts', { query: { scope_id: id } }), [id])
   const [preview, setPreview] = useState<Omit<VisualArtifact, 'data' | 'owner'>>()
@@ -117,6 +117,7 @@ export function TaskAttachmentList({ id, conversation = false, toolbar = false, 
   const files = outputs.data?.filter(file => !detail?.delivery?.artifacts.some(result => result.sha256 === file.sha256 && result.name === file.name)) ?? []
   const [open, setOpen] = useState(false), root = useRef<HTMLDivElement>(null), trigger = useRef<HTMLButtonElement>(null), panelId = useId()
   useEffect(() => { setOpen(false); setPreview(undefined) }, [id, conversation])
+  useEffect(() => { if (openRequest) { setOpen(true); trigger.current?.focus() } }, [openRequest])
   useEffect(() => {
     if (!open) return
     const outside = (event: PointerEvent) => { if (!root.current?.contains(event.target as Node) && !(event.target as Element).closest('[role="dialog"]')) setOpen(false) }

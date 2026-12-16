@@ -10,7 +10,7 @@ import { runtimeEnvironment } from '../../cluster/network.ts'
 import { runtimeEntry } from '../../cluster/runtime-entry.ts'
 import { type Reasoner, type ReasoningResult } from './codex-reasoner.ts'
 import { agentInstructions, HOST_ACTION_TEXT_INSTRUCTIONS } from './agent-instructions.ts'
-import { EXECUTION_INSTRUCTIONS, stopOwnedProcess, type NativeSession } from './native-session.ts'
+import { executionInstructions, nativePrompt, stopOwnedProcess, type NativeSession } from './native-session.ts'
 import { attachmentImages, attachmentText } from '../../cluster/attachments.ts'
 import { cliTokenReporter } from '../../cluster/token-usage.ts'
 import { claudeOfflineEnvironment, claudeOfflinePolicy } from './claude-offline.ts'
@@ -20,13 +20,25 @@ import { GuidanceInbox, guidanceAccepted, type GuidanceInput } from './guidance-
 import { formattedRun } from './output-format.ts'
 import { visibleText } from './visible-output.ts'
 import { AgyReasoner } from './agy-reasoner.ts'
+import { reportProgress, type ProgressUpdate } from '../../cluster/progress-broadcast.ts'
+
+export function claudeProgress(event: any): ProgressUpdate[] {
+  if (event.type !== 'assistant' || !Array.isArray(event.message?.content)) return []
+  const blocks = event.message.content
+  const intermediate = blocks.some((block: any) => block.type === 'tool_use' && block.name !== 'StructuredOutput')
+  return blocks.flatMap((block: any) => {
+    const kind = block.type === 'thinking' ? 'thinking' : intermediate && block.type === 'text' ? 'progress' : undefined
+    const text = kind === 'thinking' ? block.thinking : block.text
+    return kind && typeof text === 'string' ? [{ kind, text, state: 'completed', thread_id: event.session_id, message_id: event.message.id }] : []
+  })
+}
 
 /** Streams the official CLI's own tools and retains its permission decisions and session identity. */
 export class NativeCli implements Reasoner {
   readonly capabilities = { steer: 'native', intermediate: 'explicit', attribution: 'explicit', streaming: false } as const
   readonly supportsSteering = true
   constructor(private readonly runtime: 'claude_cli' | 'antigravity_cli',
-    private readonly options: { binary?: string; prefix?: string[]; timeout_ms?: number } = {}) {}
+    private readonly options: { directory?: string; binary?: string; prefix?: string[]; timeout_ms?: number } = {}) {}
   async run(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal,
     configuration?: ReasoningConfiguration, session?: NativeSession, observe?: Parameters<Reasoner['run']>[6]): Promise<ReasoningResult> {
     return formattedRun(schema, signal, this.options.timeout_ms ?? 30 * 60000, configuration, session,
@@ -41,7 +53,7 @@ export class NativeCli implements Reasoner {
     const textOnly = !session
     if (!session) {
       if (this.runtime !== 'claude_cli') throw new Error('原生执行会话未授权。')
-      const directory = resolve(textContext?.directory ?? '.local-cluster/planning'); mkdirSync(directory, { recursive: true })
+      const directory = resolve(textContext?.directory ?? this.options.directory ?? '.local-cluster/planning'); mkdirSync(directory, { recursive: true })
       session = { directory, resumed_thread: configuration?.text_session?.id, environment: textContext?.environment, no_subagents: true, read_only: true, network_access: false,
         event: (type, data) => { if (type === 'session.started' && typeof data.thread_id === 'string') configuration?.text_session?.started(data.thread_id) },
         request: async () => ({ decision: 'decline' }) }
@@ -51,10 +63,11 @@ export class NativeCli implements Reasoner {
     const offline = !textOnly && !agy && !full && !session.network_access && session.environment?.kind !== 'docker' ? claudeOfflinePolicy(session) : undefined
     input = attachmentText(input, configuration?.attachments)
     const agent = configuration?.agent
-    const instructions = [textOnly ? HOST_ACTION_TEXT_INSTRUCTIONS : EXECUTION_INSTRUCTIONS,
+    const instructions = [textOnly ? HOST_ACTION_TEXT_INSTRUCTIONS : executionInstructions(session),
       `本次身份：${role}`, agentInstructions(role, configuration), offline?.instructions,
       !textOnly && session.no_subagents ? SINGLE_AGENT_INSTRUCTIONS : '', configuration?.context_protocol].filter(Boolean).join('\n\n')
-    if (agy) return agyNative(`${instructions}\n\n${input}`, schema, signal, configuration, session, this.options, observe)
+    if (agy) return agyNative(`本次身份：${role}\n${input}`, schema, signal, configuration, session, { ...this.options, instructions }, observe)
+    const delivery = nativePrompt(configuration, session.resumed_thread, instructions, schema, { role, purpose: configuration?.prompt_purpose, textOnly })
     const reportUsage = cliTokenReporter(configuration, 'claude')
     const args = ['--print', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json', '--json-schema', JSON.stringify(schema),
         ...textOnly ? ['--tools', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--setting-sources=',
@@ -145,10 +158,18 @@ export class NativeCli implements Reasoner {
           guided.get(event.uuid)!.confirm(guidanceAccepted); guided.delete(event.uuid)
         }
         if (['assistant', 'user', 'system'].includes(event.type)) {
-          if (event.type === 'assistant') for (const block of event.message?.content ?? []) if (block.type === 'text' && typeof block.text === 'string')
-            visibleText(block.text, configuration, { thread_id: thread, message_id: event.message?.id })
+          const progress = claudeProgress(event)
+          for (const update of progress) if (update.kind === 'thinking') reportProgress(configuration, update)
+          if (event.type === 'assistant') for (const block of event.message?.content ?? []) if (block.type === 'text' && typeof block.text === 'string') {
+            const source = { thread_id: thread, message_id: event.message?.id }
+            const text = visibleText(block.text, configuration, source)
+            if (progress.some(update => update.kind === 'progress')) reportProgress(configuration, { ...source, kind: 'progress', text, state: 'completed' })
+          }
           if (event.type === 'assistant' && event.message?.usage && event.message?.id) reportUsage(event.message.usage, event.message.id)
-          session.event('native.tool', event)
+          // Process text has its own channel and must not enter native-tool memory/audit receipts.
+          const content = Array.isArray(event.message?.content) ? event.message.content.filter((block: any) =>
+            event.type === 'assistant' && block.type === 'tool_use' || event.type === 'user' && block.type === 'tool_result') : []
+          if (content.length) session.event('native.tool', { ...event, message: { ...event.message, content } }, thread)
         }
         else if (event.type === 'result') {
           const value = event
@@ -158,7 +179,7 @@ export class NativeCli implements Reasoner {
           const refused = 'Claude 原生权限策略拒绝了部分工具；被拒绝的操作未执行，请核对工具记录。'
           result = { output: value.permission_denials?.length ? session.no_subagents
             ? { response: { title: '工具权限未获批准', reply: refused } } : { state: 'blocked', summary: refused } : output,
-            thread_id: thread, turn_id: `${thread}:${value.uuid ?? value.num_turns ?? 1}` }
+            thread_id: thread, turn_id: `${thread}:${value.uuid ?? value.num_turns ?? 1}`, ...(value.permission_denials?.length ? { native_output: false as const } : {}) }
           session.event('native.result', { thread_id: thread, usage: value.usage ?? null })
           if (!inputClosed) { inputClosed = true; observe?.(undefined); child.stdin.end() }
         } else if (event.type === 'control_request') {
@@ -192,12 +213,13 @@ export class NativeCli implements Reasoner {
     })
     const content = input
     const images = attachmentImages(configuration?.attachments)
-    child.stdin.write(`${JSON.stringify({ type: 'user', message: { role: 'user', content: images.length
+    child.stdin.write(`${JSON.stringify({ type: 'user', ...(session.resumed_thread ? { session_id: session.resumed_thread } : {}), message: { role: 'user', content: images.length
       ? [{ type: 'text', text: content }, ...images.map(file => ({ type: 'image', source: { type: 'base64', media_type: file.media_type, data: file.data } }))] : content } })}\n`)
     try {
       const code = await closed
       if (failure) throw failure
       if (code !== 0 || !result || !thread) throw new Error('原生 CLI 没有有效的成功回执。')
+      delivery.confirm(thread)
       return result
     } finally { observe?.(undefined); guidance.close(); clearTimeout(timeout); signal.removeEventListener('abort', onAbort); lines.close(); await (stopping ?? stopOwnedProcess(child)); offline?.close() }
   }

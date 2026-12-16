@@ -89,13 +89,20 @@ it('steers a held Codex turn on one connection and creates an independent chat f
 
 it('keeps the master selected for concurrent Agents and sends directly only after an explicit selection', async () => {
   const steers: string[] = [], finish: (() => void)[] = []
-  const run = vi.fn<Reasoner['run']>(async (role, _input, _schema, signal, _config, _session, observe) => {
+  const run = vi.fn<Reasoner['run']>(async (role, _input, _schema, signal, config, _session, observe) => {
+    config!.visible_output!.emit({ action: 'emit_user_message', id: 'update', reply_to_input_id: config!.input_id!,
+      text: `正在核对 ${role}`, completes_input: false })
     observe?.({ thread_id: `thread-${role}`, turn_id: `turn-${role}`, steer: async text => { steers.push(`${role}:${text}`); return { state: 'delivered', code: 'runtime_accepted', message: '已送达' } } })
     await new Promise<void>(resolve => { finish.push(resolve); signal.addEventListener('abort', () => resolve(), { once: true }) }); observe?.(undefined)
     return { output: { state: 'ready', summary: '已完成' }, thread_id: `thread-${role}`, turn_id: `turn-${role}` }
   })
   h = steeringHost('unused', { supportsSteering: true, run }); const d = h.start(['executor', 'analyst'], true)
   await ready(d.task.id, 2); await render()
+  for (const [role, header] of [['executor', '实现·#1 工作项 1'], ['analyst', '分析·#2 工作项 2']] as const) {
+    const row = [...document.querySelectorAll('.fc-chat-log > li')].find(item => item.textContent?.includes(`正在核对 ${role}`))
+    expect(row?.querySelector('header')?.textContent).toContain(header)
+    expect(row?.querySelector('.fc-chat-avatar')?.getAttribute('data-agent-id')).toBe(role)
+  }
   await type('给总控的消息', '增加对比表')
   expect(button('发送').disabled).toBe(false)
   const select = document.querySelector<HTMLSelectElement>('[aria-label="消息接收方"]')!

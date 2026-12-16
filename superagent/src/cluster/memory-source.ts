@@ -4,6 +4,7 @@ import type { Store } from '../app/store.ts'
 import type { TaskGroup } from './model.ts'
 import type { ConversationMessage } from './conversations.ts'
 import { appendMemory } from './memory-store.ts'
+import { nativeHistory } from './memory-model.ts'
 
 export type MemorySubject = Pick<TaskGroup, 'id' | 'owner' | 'project_id' | 'title' | 'goal' | 'created_at' | 'updated_at' | 'version'
   | 'plan_id' | 'planning' | 'ticket_ids'> & { stage: string; conversation?: boolean }
@@ -24,11 +25,14 @@ export function indexConversationMessage(store: Store, message: ConversationMess
   const chat = store.cluster.conversations?.get(message.conversation_id)
   if (!chat) return
   const source = { task_group_id: chat.id, scope: '', source_ids: [] as number[], conversation_state: message.state }
+  const target = message.state === 'steered' && message.steering?.state === 'delivered' && message.steering.text === message.text
+    ? message.steering.target : undefined
   appendMemory(store.memory, { ...source, key: 'chat-user:' + message.id, kind: 'user.message', actor: chat.owner,
-    trust: 'user', content: message.text, at: message.created_at })
+    trust: 'user', content: message.text, at: message.created_at, thread_id: target?.thread_id, turn_id: target?.turn_id,
+    native_history: target && nativeHistory(target.runtime, 'steering', target.thread_id) })
   if (message.reply) appendMemory(store.memory, { ...source, key: 'chat-reply:' + message.id, kind: 'agent.reply', actor: 'orchestrator',
     role: 'orchestrator', trust: 'context', content: message.reply, at: message.replied_at ?? message.created_at,
-    blocks: message.blocks, file_changes_ref: message.file_changes_ref })
+    blocks: message.blocks, file_changes_ref: message.file_changes_ref, ...message.reply_origin })
 }
 
 /** Upgrade saved originals without model calls; stable source keys preserve references and make reruns harmless. */

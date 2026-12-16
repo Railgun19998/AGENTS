@@ -24,7 +24,7 @@ export interface EffectPayloads {
   /** Let the master explain a native result or relay a worker question using a tool-free session. */
   communication: { ticketId: string; assignmentId: string; requestId?: string }
     | { taskId: string; version: number; planId: string; grantId: string; reason: string }
-    | { taskId: string; planId: string; manifestHash: string }
+    | { taskId: string; planId: string; manifestHash: string; retryOf?: number }
   /** A user message to the master; claiming it never changes the approved worker execution. */
   master_message: { taskId: string; messageId: string }
   /** Build an Eval's candidate card and relay it to the main Session; the key is the Eval ID. */

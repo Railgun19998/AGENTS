@@ -25,6 +25,8 @@ import { AgentAvatar } from './agent-avatar.tsx'
 import { useMessageOutbox } from './message-outbox.ts'
 import { steeringLabel } from './steering-status.ts'
 import type { AssistantMessage } from '../cluster/assistant-messages.ts'
+import type { ProgressBroadcast } from '../cluster/progress-broadcast.ts'
+import { progressPreview, startupNotice } from './conversation-feed.ts'
 
 const EVENTS: Record<string, string> = { 'planning.queued': '已收到指令', 'self_check.queued': '已收到自检指令',
   'planning.started': '开始处理指令', 'planning.failed': '总控调用失败；这条历史记录没有保存具体原因。',
@@ -33,14 +35,18 @@ const EVENTS: Record<string, string> = { 'planning.queued': '已收到指令', '
   'approval.approved': '已确认阶段', 'approval.rejected': '已退回修改', 'task.cancelling': '正在终止任务', 'task.cancelled': '已终止任务并撤销授权' }
 export interface ChatMessage { key: string; order: number; at: string; author: string; recipient?: string; text: string; kind: string; source: string
   sourceKey?: string; submission?: { keys: string[]; state: 'sending' | 'accepted' | 'failed'; attachments: number }; retry?: () => void
+  resendId?: string
   agentId?: string
+  progress?: ProgressBroadcast
+  workItem?: { id: string; index: number; title: string; attempt: number }
   fileChangesRef?: string
   blocks?: VisualBlock[]; scopeId?: string; originalText?: string
   user?: boolean; failure?: boolean; status?: string; busy?: boolean; detail?: string; pending?: boolean; displayText?: string; receipt?: boolean }
 const DELIVERY = { pending: '正在发送引导', queued: '排队中', delivered: '运行时已接收', rejected: '未送达', unknown: '接收结果未知' }
 export function assistantChatMessage(message: AssistantMessage): ChatMessage {
+  const agentId = message.agent_id ?? 'orchestrator'
   return { key: 'assistant:' + message.id, sourceKey: 'assistant:' + message.id, order: 1000000000 + message.seq, at: message.created_at,
-    author: '总控', agentId: message.agent_id ?? 'orchestrator', text: message.text, kind: '中间答复', scopeId: message.scope,
+    author: message.agent_name || roleName(message.role ?? agentId), agentId, text: message.text, kind: '中间答复', scopeId: message.scope,
     source: '助手消息 ' + message.id + ' · 输入 ' + message.input_id, busy: message.state === 'streaming',
     status: message.state === 'interrupted' ? '答复生成已中断，已产生正文保留' : undefined }
 }
@@ -111,11 +117,23 @@ function originalMessages(entries: MemoryEntry[]): ChatMessage[] {
   }
   return messages
 }
+function chatWorkItem(step: ClusterEvent['data']): ChatMessage['workItem'] {
+  return typeof step.step_index === 'number' && Number.isInteger(step.step_index) && step.step_index > 0
+    ? { id: String(step.ticket_id ?? step.step_index), index: step.step_index, title: String(step.step_title ?? ''),
+      attempt: typeof step.attempt === 'number' && step.attempt > 1 ? step.attempt : 1 } : undefined
+}
 function eventMessages(event: ClusterEvent, profiles: AgentProfile[]): ChatMessage[] {
   const data = event.data, base = { order: event.seq, at: event.at, source: '事件 #' + event.seq + ' · 任务版本 ' + event.version }
-  if (event.type === 'assistant.message') return [assistantChatMessage(data as unknown as AssistantMessage)]
+  const workItem = chatWorkItem(data)
+  if (event.type === 'collaboration.progress') {
+    if (typeof data.text !== 'string' || !['progress', 'thinking'].includes(String(data.kind))) return []
+    return [{ ...base, key: 'event:' + event.seq, text: data.text,
+      author: typeof data.agent_name === 'string' ? data.agent_name : typeof data.role === 'string' ? roleName(data.role) : 'Agent',
+      agentId: typeof data.agent_id === 'string' ? data.agent_id : undefined, workItem,
+      kind: data.kind === 'thinking' ? '思考摘要' : '过程同步', progress: data as unknown as ProgressBroadcast }]
+  }
   if (event.type === 'delivery.completed' || event.type === 'delivery.rejected') return [{ ...base, key: 'delivery:' + event.seq,
-    author: '任务流程', kind: '交付回执', text: event.type === 'delivery.completed' ? '你已确认交付，任务已完成。' : '你已退回交付，可补充修改要求并交给总控安排返工。' }]
+    author: '任务流程', kind: '交付回执', text: event.type === 'delivery.completed' ? data.automatic ? '任务已完成，交付成果已保留。' : '你已确认交付，任务已完成。' : '你已退回交付，可补充修改要求并交给总控安排返工。' }]
   if (event.type === 'self_check.result' && data.status !== 'unchecked') return [{ ...base, key: 'self-check:' + String(data.agent_id),
     author: '总控', agentId: 'orchestrator', text: `${String(data.agent_name ?? data.role)}：${data.status === 'reachable' ? '可达' : '不可达'}。${String(data.detail ?? '')}`,
     kind: '可达性回执', failure: data.status === 'unreachable' }]
@@ -146,7 +164,7 @@ function eventMessages(event: ClusterEvent, profiles: AgentProfile[]): ChatMessa
     const agent = typeof data.agent_name === 'string' ? data.agent_name : typeof data.role === 'string' ? roleName(data.role) : '子 Agent'
     const displayText = command ? `${profiles.find(profile => profile.id === 'orchestrator')?.chat_dispatch ?? DEFAULT_CHAT_DISPATCH} @${agent}` : started ? '收到' : question ? '有问题需要总控确认。'
       : data.state === 'ready' ? replies.success : ['blocked', 'failed'].includes(String(data.state)) ? replies.failure : '已向总控提交回复。'
-    return [{ ...base, key: 'event:' + event.seq, author: command ? '总控' : agent, agentId: command ? 'orchestrator' : typeof data.agent_id === 'string' ? data.agent_id : undefined, recipient: command ? agent : '总控', text: data.text, blocks: Array.isArray(data.blocks) ? data.blocks as VisualBlock[] : undefined, displayText, receipt: started || data.host_receipt === true,
+    return [{ ...base, key: 'event:' + event.seq, workItem, author: command ? '总控' : agent, agentId: command ? 'orchestrator' : typeof data.agent_id === 'string' ? data.agent_id : undefined, recipient: command ? agent : '总控', text: data.text, blocks: Array.isArray(data.blocks) ? data.blocks as VisualBlock[] : undefined, displayText, receipt: started || data.host_receipt === true,
       kind: command ? '任务指令' : started ? '开始执行' : question ? '工作项提问'
         : data.state === 'ready' ? '工作项完成' : data.state === 'blocked' ? '工作项受阻' : data.state === 'failed' ? '工作项失败' : '工作项回复',
       source: base.source + ' · 工作项 ' + String(data.ticket_id) + ' · 执行尝试 ' + String(data.assignment_id) + (data.thread_id ? ' · 会话 ' + String(data.thread_id) : '') }]
@@ -156,7 +174,8 @@ function eventMessages(event: ClusterEvent, profiles: AgentProfile[]): ChatMessa
   const phases: Record<string, string> = { prepare: '准备上下文', runtime: '调用运行时', output: '处理返回结果', save: '保存结果' }
   const failureDetails = diagnostic ? '\n失败阶段：' + (phases[diagnostic.phase ?? ''] ?? '未知')
     + (diagnostic.name ? ' · ' + diagnostic.name : '') + (diagnostic.code ? ' · ' + diagnostic.code : '') : ''
-  const text = ['execution.blocked', 'orchestrator.notice_failed'].includes(event.type)
+  const text = event.type === 'orchestrator.notice_failed' && data.source === 'delivery.completed' && typeof data.reason === 'string'
+    ? data.reason : ['execution.blocked', 'orchestrator.notice_failed'].includes(event.type)
     ? (typeof data.reason === 'string' ? `${EVENTS[event.type]}：${data.reason}` : `${EVENTS[event.type]}，请查看任务阻塞原因。`)
     : event.type === 'planning.failed' && typeof data.reason === 'string'
     ? '本次总控调用失败：' + data.reason + failureDetails + '\n可以继续询问故障原因；点击“重试原任务”才会重新处理原目标。'
@@ -172,15 +191,15 @@ function useConversation(id: string) {
   const task = useTaskLive(id)
   const create = () => ({ id, initialized: false, events: new Map<number, ClusterEvent>(), entries: new Map<number, MemoryEntry>(),
     messages: new Map<string, { seq: number; active: boolean }>(),
-    communication: undefined as Activity['communication'],
+    delivery_failure: undefined as number | undefined, communication: undefined as Activity['communication'],
     next_event: 0, next_entry: 0, before_event: 0, before_entry: 0, has_older: false, loading: false, history_revision: 0,
-    snapshot: undefined as { events: ClusterEvent[]; entries: MemoryEntry[]; communication: Activity['communication']; has_older: boolean; history_revision: number } | undefined })
+    snapshot: undefined as { delivery_failure?: number; events: ClusterEvent[]; entries: MemoryEntry[]; communication: Activity['communication']; has_older: boolean; history_revision: number } | undefined })
   const ref = useRef(create())
   if (ref.current.id !== id) ref.current = create()
   const feed = ref.current
   const [loading, setLoading] = useState(false), [failure, setFailure] = useState('')
   function merge(page: Activity) {
-    feed.communication = page.communication
+    feed.communication = page.communication; feed.delivery_failure = page.delivery_failure
     for (const event of page.events) {
       feed.events.set(event.seq, event)
       const message = event.data as unknown as TaskMessage
@@ -204,10 +223,10 @@ function useConversation(id: string) {
       } while (page.has_more)
     }
     const previous = feed.snapshot
-    if (previous && previous.events.length === feed.events.size && previous.entries.length === feed.entries.size
+    if (previous && previous.delivery_failure === feed.delivery_failure && previous.events.length === feed.events.size && previous.entries.length === feed.entries.size
       && previous.has_older === feed.has_older && previous.history_revision === feed.history_revision
       && JSON.stringify(previous.communication) === JSON.stringify(feed.communication)) return previous
-    return feed.snapshot = { events: [...feed.events.values()].sort((a, b) => a.seq - b.seq), entries: [...feed.entries.values()].sort((a, b) => a.seq - b.seq), communication: feed.communication, has_older: feed.has_older, history_revision: feed.history_revision }
+    return feed.snapshot = { delivery_failure: feed.delivery_failure, events: [...feed.events.values()].sort((a, b) => a.seq - b.seq), entries: [...feed.entries.values()].sort((a, b) => a.seq - b.seq), communication: feed.communication, has_older: feed.has_older, history_revision: feed.history_revision }
   }, [id], () => feed.communication || [...feed.messages.values()].some(message => message.active) ? 1000 : taskPollDelay(task.data))
   async function older(beforeMerge: (revision: number) => void) {
     if (!feed.initialized || !feed.has_older || feed.loading) return false
@@ -226,15 +245,22 @@ function useConversation(id: string) {
 type TaskConversationProps = { id: string; chatOnly?: boolean; compose?: boolean; approvals?: boolean; title?: string; intro?: ChatMessage[]; toolEvents?: ChatToolEvent[]
   originalHistory?: { has_older: boolean; loading: boolean; load(beforeMerge?: () => void): Promise<void> } }
 const EMPTY_INTRO: ChatMessage[] = []
+export function ProgressToggle({ collapsed, onChange }: { collapsed: boolean; onChange: (collapsed: boolean) => void }) {
+  return <Button size="sm" aria-pressed={collapsed} onClick={() => onChange(!collapsed)}>{collapsed ? '展开过程播报' : '折叠过程播报'}</Button>
+}
 export function TaskConversation(props: TaskConversationProps) {
   return <TaskLiveProvider id={props.id}><TaskConversationContent {...props} /></TaskLiveProvider>
 }
 function TaskConversationContent({ id, chatOnly = false, compose = false, approvals = true, title, intro = EMPTY_INTRO, toolEvents, originalHistory }: TaskConversationProps) {
   const outbox = useMessageOutbox()
+  const [progressCollapsed, setProgressCollapsed] = useState(false)
   const { data, error, reload, older, loading, failure } = useConversation(id)
   const { call } = usePanel(), profiles = usePoll(() => call('GET agent-profiles'), [])
   const progress = useTaskLive(id)
   const detail = progress.data?.task.id === id ? progress.data : undefined
+  const [resending, setResending] = useState(false), [resendError, setResendError] = useState('')
+  const [opening, setOpening] = useState(0), [retrying, setRetrying] = useState(false), [retryError, setRetryError] = useState('')
+  useLayoutEffect(() => { setOpening(0); setResending(false); setResendError(''); setRetryError(''); setRetrying(false) }, [id])
   const task = detail?.task
   const planning = task?.stage === 'planning' && ['queued', 'running'].includes(task.planning?.state ?? '') ? task.planning : undefined
   const communication = data?.communication?.task_id === id && data.communication.state === 'running' ? data.communication : undefined
@@ -242,6 +268,28 @@ function TaskConversationContent({ id, chatOnly = false, compose = false, approv
     : planning?.state === 'queued' ? '总控已接收 · 等待处理'
     : planning?.kind === 'diagnostic' ? '总控正在分析故障' : task ? taskStatus(task) : ''
   const refresh = () => Promise.all([reload(), progress.reload()])
+  const manifest = detail?.delivery?.manifest
+  const failureSeq = data?.delivery_failure
+  const resend = async (messageId: string) => {
+    if (resending) return
+    setResending(true); setResendError('')
+    try {
+      await call('POST task-groups/:id/messages/:messageId/resend', { id, messageId, idempotency_key: crypto.randomUUID(), body: {} })
+      await refresh()
+    } catch (error) {
+      if (scrollId.current === id) setResendError(error instanceof Error ? error.message : '重发失败，请刷新。')
+    } finally { if (scrollId.current === id) setResending(false) }
+  }
+  const retrySummary = async () => {
+    if (!manifest || !failureSeq || retrying || data?.communication) return
+    setRetrying(true); setRetryError('')
+    try {
+      await call('POST task-groups/:id/delivery-summary', { id, idempotency_key: crypto.randomUUID(),
+        body: { manifest_hash: manifest.hash, failure_seq: failureSeq } })
+      await refresh()
+    } catch (error) { if (scrollId.current === id) setRetryError(error instanceof Error ? error.message : '汇报请求失败，请刷新。') }
+    finally { if (scrollId.current === id) setRetrying(false) }
+  }
   const scroll = useRef<HTMLDivElement>(null), follow = useRef(true), historyLoading = useRef(false)
   const scrollId = useRef(id)
   const anchor = useRef<{ height: number; top: number; revision: number }>()
@@ -279,13 +327,46 @@ function TaskConversationContent({ id, chatOnly = false, compose = false, approv
       return !indexed || !originals.has((indexed[1] === 'user' ? 'chat:' : 'reply:') + indexed[2])
     })
     for (const message of originalMessages(entries)) messages.set(message.key, message)
-    for (const event of data?.events ?? []) if (!chatOnly || ['planning.failed', 'self_check.result', 'orchestrator.notice_failed'].includes(event.type) || /^(assistant|collaboration|conversation|steering)\./.test(event.type))
-      for (const message of eventMessages(event, profiles.data ?? [])) messages.set(message.key, message)
+    const assignments = new Map<string, ClusterEvent['data']>()
+    for (const event of data?.events ?? []) {
+      if (event.type === 'assistant.message') {
+        // Older worker replies identify their assignment by the root input, even when replying to guidance.
+        const reply = event.data as unknown as AssistantMessage
+        const saved = assignments.get(reply.parent_input_id)
+        const run = saved && saved.agent_id === reply.agent_id ? saved : undefined
+        const name = reply.agent_name || (typeof run?.agent_name === 'string' && run.agent_name)
+          || detail?.envelope?.bindings?.find(binding => binding.configuration.agent.id === reply.agent_id)?.configuration.agent.name
+          || profiles.data?.find(profile => profile.id === reply.agent_id)?.name
+        const message = assistantChatMessage({ ...reply, agent_name: name })
+        message.workItem = chatWorkItem(reply.step_index === undefined && run ? run : event.data)
+        messages.set(message.key, message)
+        continue
+      }
+      if (event.type.startsWith('collaboration.') && typeof event.data.assignment_id === 'string' && typeof event.data.agent_id === 'string')
+        assignments.set(event.data.assignment_id, event.data)
+      if (!chatOnly || ['planning.failed', 'self_check.result', 'orchestrator.notice_failed'].includes(event.type) || /^(collaboration|conversation|steering)\./.test(event.type))
+        for (const message of eventMessages(event, profiles.data ?? [])) messages.set(message.key, message)
+    }
+    const settled = new Set<string>()
+    let latest: ClusterEvent | undefined
+    for (const event of data?.events ?? []) if (event.type.startsWith('conversation.')) {
+      latest = event
+      if (['failed', 'replied', 'cancelled', 'unknown'].includes(String(event.data.state))) settled.add(String(event.data.id))
+    }
+    // Superseded startup notices are transient. Preserve the original events and unrelated progress.
+    for (const event of data?.events ?? []) if (event.type === 'collaboration.progress'
+      && settled.has(String(event.data.input_id)) && startupNotice(String(event.data.text)))
+      messages.delete('event:' + event.seq)
+    if (latest?.type === 'conversation.failed' && latest.version === task?.version && !latest.data.qq
+      && String(latest.data.error).startsWith('原生 AGY 启动超时，未发送')) {
+      const failed = messages.get('message:' + latest.data.id)
+      if (failed) failed.resendId = String(latest.data.id)
+    }
     const combined = new Map([...intro, ...messages.values()].map(message => [message.sourceKey ?? message.key, message]))
     return outbox.merge([...combined.values()], id).filter(message => !message.pending)
-  }, [data, profiles.data, intro, chatOnly, outbox.entries])
+  }, [data, profiles.data, detail?.envelope?.bindings, intro, chatOnly, outbox.entries, task?.version])
   return <section className={'fc-conversation' + (compose || chatOnly ? ' is-chat' : '')} aria-label={chatOnly ? 'Agent 对话' : '协作消息'}>
-    <div className={'fc-section-heading' + (title ? ' fc-conversation-heading' : '')}>{title ? <h2>{title}</h2> : <h3>协作群聊</h3>}<div className="fc-actions"><Button variant="ghost" size="sm" aria-label="刷新协作消息" title="刷新协作消息" icon={<Icon name="refresh" />} onClick={() => { void refresh() }} /><TaskAttachmentList id={id} toolbar toolEvents={toolEvents} detail={detail} /></div></div>
+    <div className={'fc-section-heading' + (title ? ' fc-conversation-heading' : '')}>{title ? <h2>{title}</h2> : <h3>协作群聊</h3>}<div className="fc-actions"><ProgressToggle collapsed={progressCollapsed} onChange={setProgressCollapsed} /><Button variant="ghost" size="sm" aria-label="刷新协作消息" title="刷新协作消息" icon={<Icon name="refresh" />} onClick={() => { void refresh() }} /><TaskAttachmentList id={id} toolbar openRequest={opening} toolEvents={toolEvents} detail={detail} /></div></div>
     <AttachmentProgress id={id} />
     {approvals && <ChatApprovals key={'approvals:' + id} id={id} changed={reload} />}
     <div className="fc-conversation-scroll" ref={scroll} onScroll={event => {
@@ -295,7 +376,13 @@ function TaskConversationContent({ id, chatOnly = false, compose = false, approv
     }}>
     {(data?.has_older || originalHistory?.has_older) && <div className="fc-history-loader"><Button variant="ghost" disabled={loading || originalHistory?.loading} onClick={() => { void loadOlder() }}>{loading || originalHistory?.loading ? '正在加载历史…' : '加载更早消息'}</Button></div>}
     {(error || failure) && <Message error>{failure || error?.message}</Message>}{!data && !error && <p>正在读取消息…</p>}
-    <GroupChatMessages id={id} messages={ordered} />
+    <GroupChatMessages id={id} messages={ordered} progressCollapsed={progressCollapsed} onResend={resend} resending={resending} />
+    {resendError && <Message error>{resendError}</Message>}
+    {task?.stage === 'completed' && manifest && failureSeq && <div className="fc-actions">
+      {!!manifest.artifact_ids.length && <Button size="sm" onClick={() => setOpening(n => n + 1)}>查看交付文件</Button>}
+      <Button size="sm" disabled={retrying || !!data?.communication} onClick={() => { void retrySummary() }}>重新生成总结</Button>
+      {retryError && <Message error>{retryError}</Message>}
+    </div>}
     {(planning || communication) && <div className="fc-task-progress" role="status" aria-live="polite"><MessageStatus text={progressText} active={!!communication || planning?.state === 'running'} /></div>}
     {data && !ordered.length && <p>暂无可展示的消息。新的回复会显示在这里。</p>}
     </div>
@@ -303,25 +390,40 @@ function TaskConversationContent({ id, chatOnly = false, compose = false, approv
   </section>
 }
 /** All master conversations and task collaboration share the same message renderer. */
-export function GroupChatMessages({ id, messages }: { id: string; messages: ChatMessage[] }) {
+export function GroupChatMessages({ id, messages, progressCollapsed = false, onResend, resending }: { id: string; messages: ChatMessage[]; progressCollapsed?: boolean; onResend?: (id: string) => void; resending?: boolean }) {
   const [selected, setSelected] = useState<ChatMessage>()
-  useLayoutEffect(() => setSelected(undefined), [id])
-  return <><ol className="fc-chat-log" aria-live="polite" aria-relevant="additions text">{messages.map(message => <li key={message.key} data-message-key={message.key} data-send-state={message.submission?.state} className={message.user ? 'is-user' : message.failure ? 'is-failure' : message.recipient ? 'is-exchange' : message.kind === '状态记录' ? 'is-status' : ''}>
+  const [highlighted, setHighlighted] = useState<string>()
+  useLayoutEffect(() => { setSelected(undefined); setHighlighted(undefined) }, [id])
+  const activeWorkItem = messages.some(message => message.workItem?.id === highlighted) ? highlighted : undefined
+  const ordered = useMemo(() => [...messages].sort((a, b) => a.at.localeCompare(b.at) || a.order - b.order), [messages])
+  return <><ol className="fc-chat-log" aria-live="polite" aria-relevant="additions text">{ordered.filter(message => !progressCollapsed || !message.progress).map(message => <li key={message.key} data-message-key={message.key} data-send-state={message.submission?.state}
+      data-work-item={message.workItem?.id} data-work-color={message.workItem ? (message.workItem.index - 1) % 6 : undefined}
+      className={[(message.user ? 'is-user' : message.failure ? 'is-failure' : message.recipient ? 'is-exchange' : message.kind === '状态记录' ? 'is-status' : ''),
+        message.progress ? 'is-progress' : '', activeWorkItem && message.workItem ? message.workItem.id === activeWorkItem ? 'is-work-item-selected' : 'is-work-item-muted' : ''].filter(Boolean).join(' ')}>
       <AgentAvatar agentId={message.agentId} name={message.author} className="fc-chat-avatar" /><article role={message.failure ? 'alert' : undefined}>
-        <header><strong>{message.author}</strong>{message.recipient && <span className="fc-message-recipient">→ {message.recipient}</span>}<span className={message.kind === '来自 QQ' ? 'fc-qq-source' : undefined}>{message.kind}</span><time dateTime={message.at}>{new Date(message.at).toLocaleString('zh-CN', { hour12: false })}</time></header>
-        {message.displayText !== undefined ? <button type="button" className="fc-message-body fc-message-mask fc-preserve" title="点击查看原文" aria-haspopup="dialog"
+        <header><strong>{message.author}</strong>{message.workItem && <><span className="fc-work-separator" aria-hidden="true">·</span><button type="button" className="fc-work-item-tag" title={message.workItem.title}
+          aria-label={`高亮工作项 #${message.workItem.index} ${message.workItem.title}`} aria-pressed={activeWorkItem === message.workItem.id}
+          onClick={() => setHighlighted(activeWorkItem === message.workItem!.id ? undefined : message.workItem!.id)}>
+          <i aria-hidden="true" />#{message.workItem.index} {Array.from(message.workItem.title).slice(0, 12).join('')}{Array.from(message.workItem.title).length > 12 ? '…' : ''}</button>
+          {message.workItem.attempt > 1 && <span className="fc-work-attempt">第 {message.workItem.attempt} 次</span>}</>}
+          {message.recipient && <span className="fc-message-recipient">→ {message.recipient}</span>}<span className={message.progress ? 'fc-progress-label' : message.kind === '来自 QQ' ? 'fc-qq-source' : undefined}>{message.kind}</span><time dateTime={message.at}>{new Date(message.at).toLocaleString('zh-CN', { hour12: false })}</time></header>
+        {message.progress ? <button type="button" className="fc-message-body fc-progress-preview fc-preserve" title="查看完整过程播报" aria-haspopup="dialog"
+          onClick={() => setSelected(message)}>{progressPreview(message.text, message.progress.summary)}</button>
+          : message.displayText !== undefined ? <button type="button" className="fc-message-body fc-message-mask fc-preserve" title="点击查看原文" aria-haspopup="dialog"
           onClick={() => setSelected(message)}>{message.displayText}</button>
           : message.user ? <p className="fc-message-body fc-preserve">{message.text}</p> : <MessageContent className="fc-message-body" text={message.text} blocks={message.blocks} scopeId={message.scopeId ?? id} />}
         {message.status && <MessageStatus text={message.status} active={message.busy} />}
         {!!message.submission?.attachments && <small>{message.submission.attachments} 个附件</small>}
+        {message.resendId && onResend && <Button size="sm" disabled={resending} onClick={() => onResend(message.resendId!)}>重新发送</Button>}
         {message.submission?.state === 'failed' && message.retry && <Button size="sm" onClick={message.retry}>重试发送</Button>}
         {message.fileChangesRef && <FileChangesCard key={message.fileChangesRef} id={message.scopeId ?? id} replyId={message.fileChangesRef} />}
         <details className="fc-chat-source"><summary>{message.detail ? '执行详情' : '消息来源'}</summary><small>{message.source}</small>{message.detail && <pre>{message.detail}</pre>}</details>
       </article></li>)}</ol>
     <Modal open={!!selected} onClose={() => setSelected(undefined)} title="消息原文" closeLabel="关闭消息原文" className="fc-dialog fc-message-dialog">
-      {selected && <><p className="fc-message-meta">{selected.author}{selected.recipient ? ' → ' + selected.recipient : ''} · {selected.kind} · {new Date(selected.at).toLocaleString('zh-CN', { hour12: false })}</p>
+      {selected && <><p className="fc-message-meta">{selected.author}{selected.workItem ? ` · #${selected.workItem.index} ${selected.workItem.title}${selected.workItem.attempt > 1 ? ` · 第 ${selected.workItem.attempt} 次` : ''}` : ''}{selected.recipient ? ' → ' + selected.recipient : ''} · {selected.kind} · {new Date(selected.at).toLocaleString('zh-CN', { hour12: false })}</p>
         {selected.receipt && <p className="fc-field-note">{selected.kind === '开始执行' ? '“收到”由运行时实际启动事件生成，以下是该事件原文。' : '运行时未返回有效结果，以下是宿主保存的故障原文。'}</p>}
-        <MessageContent className="fc-message-body fc-message-preview" text={selected.text} blocks={selected.blocks} scopeId={selected.scopeId ?? id} />
+        {selected.progress ? <><pre className="fc-message-body fc-message-preview fc-preserve">{selected.text}</pre>{selected.progress.truncated && <p className="fc-field-note">原始播报已达到长度上限，以下为已保留的完整脱敏文本。</p>}</>
+          : <MessageContent className="fc-message-body fc-message-preview" text={selected.text} blocks={selected.blocks} scopeId={selected.scopeId ?? id} />}
         <details className="fc-message-raw"><summary>查看原始文本</summary><pre className="fc-message-original">{selected.originalText ?? selected.text}</pre></details>
         {!!selected.blocks?.length && <details><summary>查看可视化消息数据</summary><pre className="fc-message-block-source">{JSON.stringify(selected.blocks, null, 2)}</pre></details>}
         {selected.detail && <p className="fc-preserve">{selected.detail}</p>}<small className="fc-field-note">{selected.source}</small></>}

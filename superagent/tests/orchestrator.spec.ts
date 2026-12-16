@@ -235,7 +235,11 @@ it('persists a failed call, explains it without replanning, and resumes only thr
     if (context.mode === 'diagnostic') {
       expect(context.memory_context.recent).toContainEqual(expect.objectContaining({ kind: 'planning.failure', content: expect.stringContaining(reason) }))
       expect(context).not.toHaveProperty('history_capability'); expect(context).not.toHaveProperty('skill_capability')
-      expect(schema).not.toHaveProperty('properties.response')
+      // Codex requires an object root for the report and explicit visible-message action.
+      expect(schema).toMatchObject({ type: 'object', additionalProperties: false, required: ['response'], properties: { response: { anyOf: [
+        expect.objectContaining({ type: 'object', additionalProperties: false, required: ['title', 'reply'] }),
+        expect.objectContaining({ properties: expect.objectContaining({ action: expect.objectContaining({ const: 'emit_user_message' }) }) }),
+      ] } } })
       return result({ title: '失败原因', reply: '上次调用达到总时限；不能据此认定额度耗尽。' })
     }
     return result(plan)
@@ -247,6 +251,7 @@ it('persists a failed call, explains it without replanning, and resumes only thr
   const request = { expected_version: detail.task.version, feedback: '为什么失败？', intent: 'diagnose' }
   const first = await host.request('POST', `task-groups/${id}/plan-requests`, request, headers('diagnose'))
   detail = await settled(id)
+  expect(detail.task.planning?.error).toBeUndefined()
   expect(detail.task).toMatchObject({ stage: 'planning', mode: 'plan', planning: { kind: 'diagnostic', state: 'completed', retry_kind: 'plan' } })
   expect(detail.plan).toBeUndefined(); expect(detail.grant).toBeUndefined(); expect(detail.work_items).toEqual([])
   expect(host.store.memory.entries.list(id).filter(entry => entry.kind === 'planning.failure')).toHaveLength(1)
@@ -260,14 +265,20 @@ it('persists a failed call, explains it without replanning, and resumes only thr
 })
 
 it.each([['猫猫你在吗', '重新安排原任务'], ['猫猫不要规划了', '猫猫，继续处理原任务']])('keeps a stopped plan unchanged after %s, then accepts an explicit replan', async (text, reopenText) => {
-  const run = vi.fn<Reasoner['run']>(async (_role, input, schema, _signal, configuration) => {
+  const run = vi.fn<Reasoner['run']>(async (_role, input, schema, _signal, configuration, session) => {
     const body = JSON.parse(input)
     if (body.purpose === 'task_message') {
       expect(body.stage).toBe('cancelled')
-      expect(body.stopped_task_instruction).toContain('旧目标')
+      if (body.message === reopenText) {
+        expect(session?.resumed_thread).toBe('native-thread')
+        expect(body.stopped_task_instruction).toBeUndefined(); expect(body.control_instructions).toBeUndefined()
+      } else {
+        expect(body.stopped_task_instruction).toContain('旧目标')
+        expect(body.control_instructions).toContain('replan：')
+        expect(body.control_instructions).not.toContain('resume：')
+      }
       expect(configuration?.prompt_purpose).toBe('task_message')
-      expect(body.control_instructions).toContain('replan：')
-      expect(body.control_instructions).not.toContain('resume：')
+      expect(body.available_controls).toEqual(['replan'])
       expect(body.delivery_instruction).toBeUndefined()
       expect(JSON.stringify(schema.properties)).not.toContain('approve_delivery')
       return result({ reply: body.message === reopenText ? '正在申请重新安排。' : '在的，保持停止。', forward: null,

@@ -21,6 +21,8 @@ import { disjointTokens } from '../../cluster/token-usage.ts'
 import { SINGLE_AGENT_INSTRUCTIONS } from './single-agent.ts'
 import { formattedRun } from './output-format.ts'
 import { visibleText } from './visible-output.ts'
+import { redactValue } from '../../cluster/redaction.ts'
+import { createProgressBroadcast, reportProgress } from '../../cluster/progress-broadcast.ts'
 
 const PROVIDER = 'deepseek-official' // Official Harness route ID, not a model name.
 function checkHost(runtime: RuntimeConfiguration) {
@@ -74,7 +76,8 @@ export class DshInProcess implements Reasoner {
     checkHost(runtime); signal.throwIfAborted()
     const combined = AbortSignal.any([signal, AbortSignal.timeout(this.options.timeout_ms ?? (session ? 30 * 60_000 : 90000))])
     const key = this.options.apiKey(runtime)
-    const safe = (value: unknown): any => key ? JSON.parse(JSON.stringify(value).replaceAll(key, '[redacted]')) : value
+    const safe = (value: unknown): any => redactValue(value, { secrets: [key], maxLength: Infinity, maxArrayItems: Infinity })
+    const progress = createProgressBroadcast(update => reportProgress(configuration, update), { secrets: [key] })
     const tools = session ? await HarnessTools.create(session, combined, safe) : undefined, ctx = tools?.ctx ?? new Context()
     let handle: AgentHandle | undefined
     const guidance = new GuidanceInbox(), guided = new Map<string, GuidanceInput>()
@@ -95,10 +98,26 @@ export class DshInProcess implements Reasoner {
         `身份 ${role}；最终仅输出符合以下 JSON Schema 的 JSON：${JSON.stringify(schema)}`].filter(Boolean).join('\n\n') })
       ctx.on('agent/error', ({ error }) => { failure = error })
       let prompting = false, activeThread = ''
+      // Only the active attempt is tracked; committed reasoning blocks fill in blocks without deltas.
+      const streamedReasoning = new Set<number>()
+      ctx.on('agent/assistant-stream', ({ agent, frame }) => {
+        if (!prompting || agent.id !== activeThread) return
+        if (frame.type === 'start') streamedReasoning.clear()
+        if (frame.type === 'chunk' && frame.chunk.type === 'reasoning-delta') {
+          streamedReasoning.add(frame.chunk.index)
+          progress.push({ kind: 'thinking', text: frame.chunk.text, thread_id: agent.id, message_id: frame.attemptId })
+        }
+        if (frame.type === 'end') { progress.flush(); streamedReasoning.clear() }
+      })
       const visibleBySequence = new Map<number, string>()
       ctx.on('session/event', (_session, event) => {
         if (!prompting || _session.id !== activeThread) return
         if (event.type === 'assistant/message') {
+          event.data.message.content.forEach((block, index) => {
+            if (block.type === 'reasoning' && !streamedReasoning.has(index)) progress.push({ kind: 'thinking', text: block.text,
+              state: 'completed', thread_id: _session.id, message_id: String(event.seq) })
+          })
+          progress.flush()
           const text = event.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
           visibleBySequence.set(event.seq, visibleText(String(safe(text)), configuration, { thread_id: _session.id, message_id: String(event.seq) }))
         }
@@ -116,7 +135,7 @@ export class DshInProcess implements Reasoner {
         if (event.type === 'turn/end' && (event.data as any).reason?.kind !== 'completed') failure ??= new Error('DSH 原生轮次未正常完成')
       })
       ctx.on('tools/pre-execute', (exec, next) => {
-        session?.event('native.tool', safe({ call_id: exec.callId, name: exec.name, status: 'started', arguments: exec.arguments }))
+        session?.event('native.tool', safe({ call_id: exec.callId, name: exec.name, status: 'started', arguments: exec.arguments }), handle?.agent.id)
         return next()
       })
       ctx.on('tools/result', (exec, result) => {
@@ -125,7 +144,7 @@ export class DshInProcess implements Reasoner {
         const value = (result as any).value
         if (proof && !result.isError && !value?.timedOut && !value?.aborted && (value?.exitCode === undefined || value.exitCode === 0)) proof.tools++
         session?.event('native.tool', safe({ call_id: exec.callId, name: exec.name,
-          status: combined.aborted ? 'cancelled' : result.isError || value?.timedOut || value?.aborted || value?.exitCode ? 'failed' : 'completed', result: JSON.stringify(safe(result)).slice(0, 48000) }))
+          status: combined.aborted ? 'cancelled' : result.isError || value?.timedOut || value?.aborted || value?.exitCode ? 'failed' : 'completed', result: JSON.stringify(safe(result)).slice(0, 48000) }), handle?.agent.id)
       })
       const options = { agentOptions: { provider: PROVIDER, model, maxTokens: 16384,
         ...agent?.reasoning_effort ? { reasoningEffort: ReasoningEffortId(agent.reasoning_effort) } : {} }, signal: combined }
@@ -134,6 +153,7 @@ export class DshInProcess implements Reasoner {
         : await ctx.agents.create({ ...options, sessionId: `workbench-${randomUUID()}` as SessionId, meta: { cwd: session?.directory ?? resolve('.local-cluster/planning') } })
       combined.throwIfAborted()
       const native = handle.agent
+      if (resumed && native.id !== resumed) throw new Error('DSH 未恢复指定的原生会话。')
       session?.event('session.started', { thread_id: native.id })
       if (!session) configuration?.text_session?.started?.(native.id)
       const beforeSequence = native.session.snapshotEvents().at(-1)?.seq ?? 0
@@ -162,10 +182,11 @@ export class DshInProcess implements Reasoner {
       const last = native.session.snapshotEvents().filter(event => event.type === 'assistant/message' && event.seq > beforeSequence).at(-1)
       if (last?.type !== 'assistant/message') throw new Error('DSH 没有返回完整回复')
       const text = last.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
-      return { output: safe(visibleBySequence.get(last.seq) ?? visibleText(text, configuration, { thread_id: native.id, message_id: String(last.seq) })), thread_id: native.id, turn_id: `${native.id}:${last.seq}` }
+      return { output: safe(visibleBySequence.get(last.seq) ?? visibleText(String(safe(text)), configuration, { thread_id: native.id, message_id: String(last.seq) })), thread_id: native.id, turn_id: `${native.id}:${last.seq}` }
     } catch {
       throw new Error(combined.aborted ? 'DSH 调用已取消或超时；请核对真实执行记录，没有自动重放。' : 'DSH 调用未确认成功，请检查宿主、凭据、模型、工具记录与文件；没有自动重放。')
     } finally {
+      progress.close()
       observe?.(undefined); guidance.close()
       combined.removeEventListener('abort', stop)
       if (handle) { await stopBackground(ctx, handle.agent.id, 'Workbench session ended'); await handle.dispose() }
@@ -204,13 +225,14 @@ export class DshReasoner implements Reasoner {
       const completed = new Promise<ReasoningResult>((yes, no) => {
         child.on('message', (message: any) => {
           try {
-            if (message.type === 'event') session?.event(message.event, message.data)
+            if (message.type === 'event') session?.event(message.event, message.data, message.thread_id)
             else if (message.type === 'request' && session) {
               void session.request(message.method, message.params).then(value => {
                 if (child.connected) child.send({ type: 'request-response', id: message.id, value }, () => {})
               }, () => { if (child.connected) child.send({ type: 'request-response', id: message.id, error: true }, () => {}) })
             }
             else if (message.type === 'usage') configuration.on_token_usage?.(message.usage)
+            else if (message.type === 'progress') reportProgress(configuration, message.update)
             else if (message.type === 'visible-message') configuration.visible_output?.emit(message.action, message.source)
             else if (message.type === 'text-session') configuration.text_session?.started(message.id)
             else if (message.type === 'turn') observe?.(message.turn ? { ...message.turn, steer: async (text: string, attachments) => {
@@ -246,7 +268,7 @@ export class DshReasoner implements Reasoner {
         child.once('close', () => failure || !result ? no(failure ?? new Error('DSH 宿主中断，结果未知；没有自动重放。')) : yes(result))
       })
       if (signal.aborted) stop()
-      if (child.connected) child.send({ type: 'run', role, input, schema, configuration: { ...configuration, on_token_usage: undefined, on_runtime_text: undefined,
+      if (child.connected) child.send({ type: 'run', role, input, schema, configuration: { ...configuration, on_token_usage: undefined, on_runtime_text: undefined, on_progress: undefined,
         visible_output: configuration.visible_output ? { input_id: configuration.visible_output.input_id } : undefined,
         text_session: configuration.text_session ? { id: configuration.text_session.id, key: configuration.text_session.key } : undefined },
         key: this.options.apiKey(configuration.runtime), sessionsDirectory: this.options.sessionsDirectory, timeout_ms: this.options.timeout_ms,

@@ -1,18 +1,32 @@
 /** Real CLI framing: init lists the inventory; strict mode and the native hook gate tool execution. */
 import { createInterface } from 'node:readline'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync, appendFileSync } from 'node:fs'
+import { join } from 'node:path'
 const scenario = process.argv[2], args = process.argv.slice(3)
 const send = value => process.stdout.write(`${JSON.stringify(value)}\n`)
 if (args.includes('--version')) { process.stdout.write(scenario === 'old' ? '1.5.19' : '1.5.20'); process.exit(0) }
-const profile = readFileSync('.agents/agents/cluster-text.md', 'utf8')
+const rules = args[args.indexOf('--add-dir') + 1]
+const profile = readFileSync(join(rules, '.agents/agents/cluster-text.md'), 'utf8')
 const settings = JSON.parse(args[args.indexOf('--settings') + 1])
 if (settings.toolPermission !== 'strict' || settings.agentMode !== '' || !settings.trustedWorkspaces.includes(process.cwd())
   || !['read_file(*)', 'write_file(*)', 'command(*)', 'unsandboxed(*)', 'mcp(*)', 'read_url(*)', 'execute_url(*)'].every(rule => settings.permissions.deny.includes(rule))) process.exit(6)
-const hooks = JSON.parse(readFileSync('.agents/hooks.json', 'utf8'))
-if (hooks['cluster-text-guard']?.PreToolUse?.[0]?.hooks?.[0]?.command !== 'node deny-tools.cjs') process.exit(7)
+const hooks = JSON.parse(readFileSync(join(rules, '.agents/hooks.json'), 'utf8'))
+const command = hooks['cluster-text-guard']?.PreToolUse?.[0]?.hooks?.[0]?.command
+if (!command?.includes('Buffer.from(')) process.exit(7)
 if (args.includes('--print')) {
   if (args[args.indexOf('--print') + 1] !== '/hooks') process.exit(8)
-  if (scenario !== 'missing-hook') process.stdout.write('cluster-text-guard\tenabled\tPreToolUse\t*\tcommand\tnode deny-tools.cjs\n')
+  if (scenario.startsWith('check-')) {
+    appendFileSync('checks.txt', 'x')
+    const attempt = readFileSync('checks.txt', 'utf8').length
+    if (scenario === 'check-network' || scenario === 'check-recovered' && attempt === 1) {
+      process.stderr.write('Get https://private.invalid/?token=private-marker: EOF')
+      process.exit(1)
+    }
+    if (scenario === 'check-auth') { process.stderr.write('eligibility check failed private-marker'); process.exit(1) }
+    if (scenario === 'check-changed') { process.stdout.write('cluster-text-guard\tenabled\tPreToolUse\t*\tcommand\tprivate-marker\n'); process.exit(0) }
+    if (scenario === 'check-hang') await new Promise(resolve => setTimeout(resolve, 30000))
+  }
+  if (scenario !== 'missing-hook') process.stdout.write('cluster-text-guard\tenabled\tPreToolUse\t*\tcommand\t' + command + '\n')
   process.exit(0)
 }
 if (scenario === 'schema-rejected') {

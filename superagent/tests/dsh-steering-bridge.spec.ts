@@ -17,6 +17,17 @@ vi.mock('node:child_process', async original => {
   }) }
 })
 import { DshReasoner } from '../src/executor/adapters/dsh-reasoner.ts'
+it('forwards explicit native thread provenance across worker IPC', async () => {
+  const event = vi.fn(), adapter = new DshReasoner({ apiKey: () => 'fixture', timeout_ms: 3000 })
+  const running = adapter.run('analyst', '{}', {}, new AbortController().signal, config,
+    { directory: '.', read_only: true, network_access: false, event, request: async () => ({}) })
+  await vi.waitFor(() => expect(state.sent.some(message => message.type === 'run')).toBe(true))
+  state.child.emit('message', { type: 'event', event: 'native.tool', data: { call_id: 'native' }, thread_id: 'worker-thread' })
+  expect(event).toHaveBeenCalledWith('native.tool', { call_id: 'native' }, 'worker-thread')
+  state.child.emit('message', { type: 'result', result: { thread_id: 'worker-thread', turn_id: 'worker-loop', output: {} } })
+  state.child.exitCode = 0; state.child.connected = false; state.child.emit('close', 0)
+  await running
+})
 const config: ReasoningConfiguration = { runtime: { version: 0, path: '', model: 'fixture', api_key_env: '' },
   agent: { id: 'analyst', role: 'analyst', name: '分析', description: '', runtime: 'dsh', model: '', enabled: true, version: 0, agent_md: '', skills: [], prompts: [] } }
 async function start() {

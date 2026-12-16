@@ -34,7 +34,9 @@ export function steeringHost(scenario = 'steer', worker?: Reasoner, master?: Rea
   function start(roles: AgentRole[] = ['executor'], parallel = false, projectId?: string) {
     let d = engine.createTaskGroup({ title: '长任务', goal: '继续原任务并检查文件', project_id: projectId }, identity())
     d = engine.saveTaskPlan(d.task.id, { expected_version: d.task.version, steps: roles.map((role, index) => ({ id: `s${index}`, role,
-      title: `工作项 ${index + 1}`, acceptance: '原任务正常完成', depends_on: parallel || !index ? [] : [`s${index - 1}`] })) }, identity())
+      title: `工作项 ${index + 1}`, acceptance: '原任务正常完成', depends_on: parallel || !index ? [] : [`s${index - 1}`],
+      // Concurrent steering fixtures do not write files. An undeclared scope would lock the entire directory.
+      ...(parallel ? { write_paths: [] } : {}) })) }, identity())
     d = engine.approveTaskStage(d.task.id, { expected_version: d.task.version, stage: 'plan', target_hash: d.plan!.hash, decision: 'approve' }, identity())
     d = engine.saveTaskEnvelope(d.task.id, { expected_version: d.task.version, runtime: 'agent_profiles', working_directory: directory,
       tools: ['native'], external_data: '合成测试数据', max_workers: parallel ? roles.length : 1, network_access: false }, identity())

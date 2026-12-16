@@ -55,3 +55,14 @@ it('keeps persisted counts visible when the first request after reopening fails'
   call.mockRejectedValueOnce(new Error('offline')); await render()
   expect(container.textContent).toContain('9,876'); expect(container.textContent).toContain('显示上次结果')
 })
+it('shows known zero, unknown and partial breakdowns without inventing an uncached difference', async () => {
+  call.mockResolvedValue({ ...report, today: { ...counts(100), cached_input_tokens: 0, reasoning_output_tokens: 0 },
+    cumulative: { ...counts(200), cached_input_tokens: 80 }, breakdown_coverage: {
+      today: { cached_input_tokens: 'complete', reasoning_output_tokens: 'complete' },
+      cumulative: { cached_input_tokens: 'partial', reasoning_output_tokens: 'unknown' } } })
+  await render()
+  const totals = container.querySelector('.fc-token-totals')!
+  expect(totals.textContent).toContain('缓存输入 0'); expect(totals.textContent).toContain('推理输出 0')
+  expect(totals.textContent).toContain('未缓存输入 100'); expect(totals.textContent).toContain('80（部分覆盖）')
+  expect(totals.textContent).toContain('推理输出 未知'); expect(totals.textContent).not.toContain('未缓存输入 120')
+})

@@ -7,15 +7,16 @@ import type { Store } from '../app/store.ts'
 import { ClusterError } from './model.ts'
 import { permissionMode, type PermissionMode } from './workflow-permissions.ts'
 import { verifyEnvironment } from './project-environment.ts'
-import type { NativeSession } from '../executor/adapters/native-session.ts'
+import { sessionDiagnostic, type NativeSession } from '../executor/adapters/native-session.ts'
 import { delegationTool } from '../executor/adapters/single-agent.ts'
 import { observeFileChanges } from './file-changes.ts'
+import { createProgressBroadcast, type ProgressBroadcast } from './progress-broadcast.ts'
 
 export interface ChatToolRequest {
   id: string; message_id: string; method: string; params: Record<string, unknown>
   state: 'pending' | 'approved' | 'rejected' | 'cancelled'; created_at: string
 }
-export interface ChatToolEvent { type: string; tool?: string; at: string }
+export interface ChatToolEvent { type: string; tool?: string; at: string; message_id?: string; agent_id?: string; agent_name?: string; progress?: ProgressBroadcast; diagnostic?: Record<string, unknown> }
 export interface ChatToolState { requests: ChatToolRequest[]; events: ChatToolEvent[] }
 export const ChatToolAnswerSchema = z.object({ decision: z.enum(['approve', 'reject']),
   answers: z.record(z.string(), z.array(z.string())).optional() }).strict()
@@ -35,6 +36,16 @@ export class ChatTools {
     }
   }
   state(id: string): ChatToolState { return this.store.get<ChatToolState>(prefix + id) ?? { requests: [], events: [] } }
+  /** Display-only events use the existing incremental chat cursor, never the message/memory ledger. */
+  progress(id: string, messageId: string, agent: { id: string; name: string }, signal: AbortSignal, secrets: readonly (string | undefined)[] = []) {
+    return createProgressBroadcast(progress => {
+      if (signal.aborted) return
+      const state = this.state(id)
+      state.events.push({ type: 'conversation.progress', at: new Date().toISOString(), message_id: messageId,
+        agent_id: agent.id, agent_name: agent.name, progress })
+      this.store.set(prefix + id, state)
+    }, { secrets })
+  }
   answer(id: string, requestId: string, input: ChatToolAnswer, owner: string): void {
     const body = ChatToolAnswerSchema.parse(input), state = this.state(id), request = state.requests.find(item => item.id === requestId)
     const pending = this.pending.get(requestId)
@@ -92,6 +103,11 @@ export class ChatTools {
       environment: project?.environment, request,
       event: (type, data) => {
         signal.throwIfAborted()
+        if (type === 'session.diagnostic') {
+          const state = this.state(id)
+          state.events.push({ type, message_id: messageId, at: new Date().toISOString(), diagnostic: sessionDiagnostic(data) })
+          this.store.set(prefix + id, state); return
+        }
         files.event(type, data)
         const item = data.item as Record<string, unknown> | undefined
         const content = (data.message as { content?: { type?: string; name?: string }[] } | undefined)?.content

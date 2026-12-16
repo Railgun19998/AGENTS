@@ -40,7 +40,8 @@ it('runs the complete master search/read/plan/worker handoff with same-title tas
       const node = value as Record<string, any>
       expect(node.oneOf).toBeUndefined()
       if (node.properties) {
-        const optional = node.properties.action?.const === 'emit_user_message' ? ['blocks', 'revision', 'state'] : ['blocks']
+        const optional = node.properties.action?.const === 'emit_user_message' ? ['blocks', 'revision', 'state']
+          : node.properties.action?.const === 'read_history' ? ['blocks', 'offset', 'limit'] : ['blocks']
         expect(node.required).toEqual(Object.keys(node.properties).filter(key => !optional.includes(key)))
       }
       for (const [key, child] of Object.entries(node)) if (key !== 'blocks') { if (Array.isArray(child)) child.forEach(check); else check(child) }

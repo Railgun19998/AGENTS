@@ -3,6 +3,12 @@ import { DshInProcess } from './dsh-reasoner.ts'
 import { dshPlugin } from './dsh-runtime.ts'
 import { randomUUID } from 'node:crypto'
 import type { LiveTurn } from './codex-reasoner.ts'
+import { createProgressBroadcast, type ProgressBroadcast } from '../../cluster/progress-broadcast.ts'
+
+/** Redact and bound display updates before crossing the child-process boundary. */
+export function createDshWorkerProgress(send: (value: { type: 'progress'; update: ProgressBroadcast }) => void, key?: string) {
+  return createProgressBroadcast(update => send({ type: 'progress', update }), { secrets: [key] })
+}
 
 const abort = new AbortController()
 let started = false
@@ -10,7 +16,7 @@ let turn: LiveTurn | undefined
 const send = (value: unknown) => { if (process.connected) process.send?.(value, () => {}) }
 const requests = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>()
 abort.signal.addEventListener('abort', () => { for (const pending of requests.values()) pending.reject(new Error('权限请求已取消')); requests.clear() })
-process.on('message', async (message: any) => {
+if (process.send) process.on('message', async (message: any) => {
   if (message.type === 'steer') {
     if (!turn || abort.signal.aborted || turn.thread_id !== message.turn?.thread_id || turn.turn_id !== message.turn?.turn_id) {
       send({ type: 'steer-result', id: message.id, result: { state: 'rejected', code: 'turn_ended', message: '原 DSH 活动调用已结束。' } }); return
@@ -18,7 +24,8 @@ process.on('message', async (message: any) => {
     try {
       const { confirmation, ...result } = await turn.steer(message.text, message.attachments)
       send({ type: 'steer-result', id: message.id, result })
-      if (confirmation) void confirmation.then(result => send({ type: 'steer-confirmation', id: message.id, result }))
+      if (confirmation) void confirmation.then(result => send({ type: 'steer-confirmation', id: message.id, result }), () =>
+        send({ type: 'steer-confirmation', id: message.id, result: { state: 'unknown', code: 'receipt_lost', message: 'DSH 未确认接收。' } }))
     } catch { send({ type: 'steer-result', id: message.id, result: { state: 'rejected', code: 'input_rejected', message: 'DSH 未接收本条补充输入。' } }) }
     return
   }
@@ -31,6 +38,7 @@ process.on('message', async (message: any) => {
   if (message.type === 'cancel') { abort.abort(); return }
   if (message.type !== 'run' || started) return
   started = true
+  const progress = createDshWorkerProgress(send, message.key)
   let releaseProxy: (() => Promise<void>) | undefined
   try {
     const proxy = await dshPlugin('dsh-http-proxy')
@@ -39,11 +47,12 @@ process.on('message', async (message: any) => {
     const adapter = new DshInProcess({ apiKey: () => message.key, sessionsDirectory: message.sessionsDirectory, timeout_ms: message.timeout_ms })
     const result = await adapter.run(message.role, message.input, message.schema, abort.signal,
       { ...message.configuration,
+        on_progress: progress.push,
         ...(message.configuration?.visible_output ? { visible_output: { ...message.configuration.visible_output,
           emit: (action: unknown, source: unknown) => send({ type: 'visible-message', action, source }) } } : {}),
         ...(message.configuration?.text_session ? { text_session: { ...message.configuration.text_session, started: (id: string) => send({ type: 'text-session', id }) } } : {}),
         on_token_usage: (usage: unknown) => send({ type: 'usage', usage }) },
-      message.session ? { ...message.session, event: (event: string, data: unknown) => send({ type: 'event', event, data }),
+      message.session ? { ...message.session, event: (event: string, data: unknown, thread_id?: string) => send({ type: 'event', event, data, thread_id }),
         request: (method: string, params: Record<string, unknown>) => new Promise((resolve, reject) => {
           if (abort.signal.aborted) { reject(new Error('权限请求已取消')); return }
           const id = randomUUID(); requests.set(id, { resolve, reject }); send({ type: 'request', id, method, params })
@@ -51,8 +60,9 @@ process.on('message', async (message: any) => {
           turn = live
           send({ type: 'turn', turn: live ? { thread_id: live.thread_id, turn_id: live.turn_id, delivery: live.delivery } : undefined })
         })
+    progress.close()
     send({ type: 'result', result })
   } catch { send({ type: 'error' }) }
-  finally { await releaseProxy?.(); if (process.connected) process.disconnect() }
+  finally { progress.close(); await releaseProxy?.(); if (process.connected) process.disconnect() }
 })
-process.once('disconnect', () => abort.abort())
+if (process.send) process.once('disconnect', () => abort.abort())

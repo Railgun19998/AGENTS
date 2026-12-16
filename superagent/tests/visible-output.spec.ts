@@ -137,7 +137,7 @@ it('queues guidance arriving at the native end boundary exactly once as the foll
       await new Promise<void>(resolve => { finish = resolve })
       return { thread_id: 'native', turn_id: 'turn', output: { title: 'Original', reply: '原任务结果' } }
     }
-    return { thread_id: 'next', turn_id: 'turn', output: { title: 'Greeting', reply: '你好。' } }
+    return { thread_id: _n?.resumed_thread ?? 'next', turn_id: 'next-turn', output: { title: 'Greeting', reply: '你好。' } }
   })
   host = clusterHost({ supportsSteering: true, run })
   const identity = () => ({ actor: 'local-owner', idempotency_key: crypto.randomUUID() })

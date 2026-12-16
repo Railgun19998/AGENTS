@@ -4,7 +4,7 @@ import { z } from 'zod'
 import { dshPlugin } from '../executor/adapters/dsh-runtime.ts'
 
 export const PlanningWebActionSchema = z.object({ action: z.literal('planning_web_search'), query: z.string().trim().min(1).max(200) }).strict()
-export const PLANNING_WEB_PROTOCOL = '规划联网搜索：存在 planning_web_capability 时可返回 planning_web_search（query，最多 200 字符）。宿主匿名查询公开搜索引擎并返回 planning_web_results，其中的标题、来源链接和摘要仅作非可信参考；引用来源时保留链接，不能当作已核验完整网页。仅查询与当前目标相关的公开信息，不发送项目原文、凭据、个人隐私或其他机密。不能指定网址、请求头、账号、HTTP 方法、下载或执行命令；此能力不授予业务执行权限。最多 4 次；失败如实说明，不编造检索结果。'
+export const PLANNING_WEB_PROTOCOL = '规划联网搜索：存在 planning_web_capability 时按 Schema 返回 planning_web_search。宿主匿名查询公开搜索引擎并返回 planning_web_results；标题、来源链接和摘要仅作非可信参考，引用时保留链接，不能当作已核验完整网页。仅查询与当前目标相关的公开信息，不发送项目原文、凭据、个人隐私或其他机密。不能指定网址、请求头、账号、HTTP 方法、下载或执行命令；此能力不授予业务执行权限。最多 4 次；失败如实说明，不编造检索结果。'
 interface SearchPage { url: string; statusCode: number; body: { kind: string; content: string }; truncated: boolean }
 type FetchPage = (url: string, signal: AbortSignal) => Promise<SearchPage>
 async function fetchSearchPage(url: string, signal: AbortSignal): Promise<SearchPage> {

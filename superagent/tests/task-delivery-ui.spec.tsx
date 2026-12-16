@@ -157,6 +157,51 @@ it.each(['success', 'failure'] as const)('shows only animated running completion
   expect(h.engine.taskGroup(detail.task.id, 'local-owner').task.stage).toBe('completed')
   status.mockRestore()
 })
+it('retires only settled AGY notices and resends the failed task message once', async () => {
+  const id = detail.task.id, messageId = crypto.randomUUID()
+  const add = (type: string, data: Record<string, unknown>) => h.store.cluster.events.add({ task_group_id: id,
+    at: new Date().toISOString(), version: detail.task.version, type, data })
+  const text = 'AGY 正在检查启动与工具策略，尚未发送本轮内容。'
+  add('collaboration.progress', { input_id: messageId, kind: 'progress', text, state: 'completed' })
+  add('collaboration.progress', { input_id: 'other', kind: 'progress', text: '保留其他进度', state: 'completed' })
+  add('conversation.failed', { id: messageId, task_id: id, actor: 'local-owner', text: '合成消息', state: 'failed',
+    created_at: new Date().toISOString(), error: '原生 AGY 启动超时，未发送工作项目标。' })
+  await act(async () => root.render(<PanelProvider loadState={false} t={((key: string) => key) as T}><TaskConversation id={id} chatOnly /></PanelProvider>))
+  await flush()
+  expect(container.textContent).not.toContain(text)
+  expect(container.textContent).toContain('保留其他进度')
+  await click('重新发送')
+  expect(posts).toEqual([expect.objectContaining({ url: expect.stringContaining('/messages/' + messageId + '/resend'), body: {} })])
+  const retry = (mid: string) => h.orchestrator.resendMessage(id, mid, { actor: 'local-owner', idempotency_key: crypto.randomUUID() })
+  const duplicate = retry(messageId)
+  expect(duplicate.text).toBe('合成消息')
+  expect(h.engine.taskGroup(id,'local-owner').events.filter(e => e.type === 'conversation.queued')).toHaveLength(1)
+  expect(container.textContent).not.toContain('重新发送')
+  add('conversation.failed', { ...duplicate, state: 'failed', error: '原生 AGY 调用超时，未自动重试。' })
+  expect(() => retry(duplicate.id)).toThrow('状态已变更')
+})
+it('offers existing files and a manifest-bound summary retry without sending a normal task message', async () => {
+  const id = detail.task.id, manifest = detail.delivery!.manifest!
+  detail.task.stage = 'completed'; manifest.completed_at = new Date().toISOString()
+  h.store.cluster.groups.save(detail.task); h.store.cluster.deliveries.save(id, detail.delivery!)
+  h.store.cluster.events.add({ task_group_id: id, at: new Date().toISOString(), version: detail.task.version,
+    type: 'orchestrator.notice_failed', data: { source: 'delivery.completed', manifest_hash: manifest.hash, reason: '任务已完成，但总控收尾汇报失败。' } })
+  const retry = vi.spyOn(h.orchestrator, 'retryDelivery').mockReturnValue({ queued: true })
+  await act(async () => root.render(<PanelProvider loadState={false} t={((key: string) => key) as T}><TaskConversation id={id} chatOnly /></PanelProvider>))
+  await flush()
+  expect(container.textContent).toContain('任务已完成，但总控收尾汇报失败')
+  await click('查看交付文件')
+  expect(container.querySelector('.fc-attachment-menu')?.textContent).toContain('核查结果.txt')
+  await click('重新生成总结')
+  expect(posts).toEqual([expect.objectContaining({ url: expect.stringContaining('/delivery-summary'),
+    body: { manifest_hash: manifest.hash, failure_seq: expect.any(Number) } })])
+  expect(retry).toHaveBeenCalledOnce()
+  h.store.cluster.events.add({ task_group_id: id, at: new Date().toISOString(), version: detail.task.version,
+    type: 'orchestrator.message', data: { source: 'delivery.completed', manifest_hash: manifest.hash } })
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click()); await flush()
+  expect(container.textContent).not.toContain('重新生成总结')
+  retry.mockRestore()
+})
 it('offers output-only ordinary chat files from persisted resources and counts a delivered visual file once', async () => {
   const chatId = crypto.randomUUID(), at = new Date().toISOString()
   h.store.set('master-chat:' + chatId, { id: chatId, owner: 'local-owner', title: '文件对话', created_at: at, updated_at: at, next_seq: 0 })

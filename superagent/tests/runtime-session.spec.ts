@@ -4,9 +4,10 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Store } from '../src/app/store.ts'
+import { appendMemory } from '../src/cluster/memory-store.ts'
 import { persistentReasoner } from '../src/cluster/runtime-session.ts'
 import type { ReasoningConfiguration } from '../src/cluster/configuration-model.ts'
-import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
+import type { Reasoner, LiveTurn, SteeringAck } from '../src/executor/adapters/codex-reasoner.ts'
 import type { NativeSession } from '../src/executor/adapters/native-session.ts'
 
 const cleanup: (() => void)[] = []
@@ -35,13 +36,245 @@ function fixture() {
   return { store, path, raw, invoke, input }
 }
 
+const source = { id: 'source', name: 'source.txt', kind: 'text' as const, media_type: 'text/plain', bytes: 1,
+  sha256: 'source-hash', created_at: '', data: 'eA==', text: 'x' }
+const sourceReceipt = { id: source.id, sha256: source.sha256, representation: 'source_text' as const }
+it('restores worker context when authorization or static configuration changes and keeps every current scope', async () => {
+  const h = fixture(), value = { work_item: { id: 's', acceptance: '0/null' }, worker_authorization: { plan_hash: 'p', grant_id: 'g' },
+    approved_scope: { permission_mode: 'ask' }, file_writes: ['one.txt'] }
+  await h.invoke(value); await h.invoke(value)
+  expect(h.input().work_item).toBeUndefined(); expect(h.input().approved_scope).toEqual(value.approved_scope)
+  await h.invoke({ ...value, worker_authorization: { plan_hash: 'p2', grant_id: 'g2' }, file_writes: [] })
+  expect(h.input().work_item).toEqual(value.work_item); expect(h.input().file_writes).toEqual([])
+  await h.invoke(value, { ...config(), agent: { ...config().agent, version: 2, agent_md: 'new safety rule' } })
+  expect(h.input().work_item).toEqual(value.work_item)
+  await h.invoke({ ...value, worker_authorization: { ...value.worker_authorization, assignment_id: 'retry-attempt' } })
+  expect(h.input().work_item).toEqual(value.work_item)
+})
+async function guided(h: ReturnType<typeof fixture>, ack: ReturnType<LiveTurn['steer']>, signal = new AbortController().signal) {
+  let receipt: Awaited<ReturnType<LiveTurn['steer']>> | undefined
+  h.raw.mockImplementationOnce(async (_r, _i, _s, _a, configuration, _n, observe) => {
+    const id = configuration?.text_session?.id ?? 'guided-thread'
+    configuration!.text_session!.started(id)
+    observe?.({ thread_id: id, turn_id: 'guided-turn', steer: () => ack })
+    await Promise.resolve()
+    return { thread_id: id, turn_id: 'guided-turn', output: {} }
+  })
+  await persistentReasoner(h.store, 'task:master', { run: h.raw }).run('orchestrator', '{}', {}, signal, config(), undefined,
+    turn => { if (turn) void turn.steer('guidance', [source]).then(value => { receipt = value }) })
+  return receipt
+}
+it('consumes immediate attachment receipts across request IDs and resends changed hashes or selections', async () => {
+  const h = fixture()
+  await guided(h, Promise.resolve({ state: 'delivered', code: 'ok', message: '', delivered_attachments: [sourceReceipt] }))
+  const ctx = { turn: 'one', request: 'different', archived: false }
+  // Guidance remains on the original logical turn; the next host request is not a new attachment batch.
+  await h.invoke({}, { ...config(), attachments: [source] })
+  expect(h.raw.mock.calls.at(-1)![4]?.attachments).toEqual([])
+  await h.invoke({}, { ...config(), attachments: [{ ...source, sha256: 'changed' }], attachment_context: ctx })
+  expect(h.raw.mock.calls.at(-1)![4]?.attachments).toHaveLength(1)
+  await h.invoke({}, { ...config(), attachments: [{ ...source, selection: { text_start: 0, text_end: 1 } }], attachment_context: ctx })
+  expect(h.raw.mock.calls.at(-1)![4]?.attachments).toHaveLength(1)
+})
+it('commits late confirmation once without waiting for it and rejects stale generations', async () => {
+  const h = fixture()
+  let confirm!: (ack: SteeringAck) => void
+  const confirmation = new Promise<SteeringAck>(resolve => { confirm = resolve })
+  const receipt = await guided(h, Promise.resolve({ state: 'queued', code: 'queued', message: '', confirmation }))
+  expect(receipt?.confirmation).toBe(confirmation)
+  confirm({ state: 'delivered', code: 'ok', message: '', delivered_attachments: [sourceReceipt, sourceReceipt] })
+  await confirmation; await Promise.resolve()
+  const key = h.store.keys('cluster-runtime-session:')[0]!
+  expect(h.store.get<any>(key).delivered_attachments).toEqual([sourceReceipt])
+  let stale!: (ack: SteeringAck) => void
+  const late = new Promise<SteeringAck>(resolve => { stale = resolve })
+  await guided(h, Promise.resolve({ state: 'queued', code: 'queued', message: '', confirmation: late }))
+  await h.invoke({})
+  const before = h.store.get(key)
+  stale({ state: 'delivered', code: 'ok', message: '', delivered_attachments: [{ ...sourceReceipt, sha256: 'stale' }] })
+  await late; await Promise.resolve()
+  expect(h.store.get(key)).toEqual(before)
+})
+it.each(['unknown', 'rejected'] as const)('does not consume %s attachment receipts or confuse text with images', async state => {
+  const h = fixture()
+  await guided(h, Promise.resolve({ state, code: state, message: '', delivered_attachments: [sourceReceipt] }))
+  await h.invoke({}, { ...config(), attachments: [source] })
+  expect(h.raw.mock.calls.at(-1)![4]?.attachments).toHaveLength(1)
+  await h.invoke({}, { ...config(), attachments: [{ ...source, kind: 'image', media_type: 'image/png' }] })
+  expect(h.raw.mock.calls.at(-1)![4]?.attachments).toHaveLength(1)
+})
+it('does not attribute events lacking explicit invocation provenance to the most recently started thread', async () => {
+  const h = fixture(), event = vi.fn(), session: NativeSession = { directory: 'fixture', read_only: true, network_access: false,
+    event, request: async () => ({}) }
+  h.raw.mockImplementationOnce(async (_r, _i, _s, _a, _c, native) => {
+    native!.event('native.tool', { call_id: 'early' }, 'one')
+    native!.event('session.started', { thread_id: 'one' })
+    native!.event('native.tool', { call_id: 'missing' })
+    native!.event('native.tool', { call_id: 'wrong' }, 'two')
+    native!.event('native.tool', { call_id: 'actual' }, 'one')
+    return { thread_id: 'one', turn_id: 'turn', output: {} }
+  })
+  await h.invoke({}, config(), session)
+  expect(event.mock.calls.filter(call => call[0] === 'native.tool').map(call => call[2])).toEqual(['one', undefined, undefined, 'one'])
+})
+
+it('acknowledges the actual snapshot and replays a missed lower seq, including after reopening', async () => {
+  const h = fixture()
+  const entry = (key: string) => appendMemory(h.store.memory, { task_group_id: 'task', scope: '', key,
+    kind: 'planning.project_probe', content: key, at: '', actor: 'host', trust: 'context', source_ids: [] })[0]!
+  const missed = entry('missed'), sent = entry('sent')
+  const first = await h.invoke({ memory_context: { recent: [sent], summaries: [] } })
+  const later = entry('external')
+  const reopened = new Store(h.path)
+  try {
+    await persistentReasoner(reopened, 'task:master', { run: h.raw }).run('orchestrator',
+      JSON.stringify({ memory_context: { recent: [missed, sent, later], summaries: [] } }), {}, new AbortController().signal, config())
+    expect(h.input().memory_context.recent).toEqual([missed, later])
+    expect(h.raw.mock.calls.at(-1)![4]?.text_session?.id).toBe(first.thread_id)
+  } finally { reopened.close() }
+})
+
+it('keeps a changed representation, new summary and unconfirmed rows on a continued thread', async () => {
+  const h = fixture(), raw = { seq: 20, content: 'a' }, summary = { id: 's1', source_ids: [20], items: [] }
+  await h.invoke({ memory: { recent: [raw], summaries: [] } })
+  await h.invoke({ memory: { recent: [{ ...raw, content: 'b' }], summaries: [summary] } })
+  expect(h.input().memory).toMatchObject({ recent: [{ ...raw, content: 'b' }], summaries: [summary] })
+  await h.invoke({ memory: { recent: [], summaries: [summary] } })
+  expect(h.input().memory.summaries).toEqual([])
+})
+
+it('does not upgrade a legacy through_seq to confirmed delivery', async () => {
+  const h = fixture(), { thread_id } = await h.invoke({})
+  h.store.set(h.store.keys('cluster-runtime-session:')[0]!, { thread_id, through_seq: 900, completed: true })
+  const recent = [{ seq: 1, content: 'original' }]
+  await h.invoke({ memory: { recent, summaries: [] } })
+  expect(h.input().memory.recent).toEqual(recent)
+})
+
+it('sends external events recorded during invocation and suppresses only originals owned by its exact native thread', async () => {
+  const h = fixture(), runtime = config().agent.runtime
+  const add = (kind: string, thread_id: string, source?: 'output' | 'tool' | 'steering') => appendMemory(h.store.memory, {
+    task_group_id: 'task', scope: '@master', key: crypto.randomUUID(), kind, content: kind, actor: 'host', trust: 'context', at: '', source_ids: [],
+    thread_id, native_history: source ? { runtime, source } : undefined,
+  })[0]!
+  h.raw.mockImplementationOnce(async (_r, _i, _s, _a, configuration) => {
+    configuration!.text_session!.started('one')
+    add('discussion.native_tool', 'one', 'tool'); add('conversation.reply', 'one', 'output')
+    add('agent.reply', 'one', 'output'); add('conversation.user', 'one', 'steering')
+    add('planning.web_search', 'one'); add('planning.project_probe', 'one'); add('skill.result', 'one')
+    add('plan', 'one'); add('user.note', ''); add('discussion.native_tool', 'two', 'tool')
+    return { thread_id: 'one', turn_id: 'turn', output: {} }
+  })
+  await h.invoke({ memory: { recent: [] } })
+  const recent = h.store.memory.entries.list('task')
+  await h.invoke({ memory: { recent } })
+  expect(h.input().memory.recent).toEqual(recent.slice(4))
+  await h.invoke({ memory: { recent } })
+  expect(h.input().memory.recent).toEqual([])
+  for (const runtime of ['provider_api', 'local_api'] as const) {
+    await h.invoke({ memory: { recent } }, config(runtime))
+    expect(h.input().memory.recent).toEqual(recent)
+  }
+})
+
+it('commits memory fingerprints by representation and keeps receipts unchanged on failure, cancellation and wrong thread', async () => {
+  const h = fixture(), packet = (representation: string, version = 1) => ({ memory_context: { recent: [
+    { seq: 1, content: 'body-marker', representation, representation_version: version }], summaries: [] } })
+  await h.invoke(packet('raw'))
+  const key = h.store.keys('cluster-runtime-session:')[0]!, state = () => h.store.get<any>(key)
+  for (const representation of ['tool_summary', 'tool_index']) {
+    await h.invoke(packet(representation))
+    expect(h.input().memory_context.recent).toHaveLength(1)
+    expect(state().memory_delivery.entries['1']).toMatchObject({ representation, version: 1 })
+    await h.invoke(packet(representation))
+    expect(h.input().memory_context.recent).toEqual([])
+  }
+  const before = state()
+  h.raw.mockRejectedValueOnce(new Error('lost'))
+  await expect(h.invoke(packet('tool_index', 2))).rejects.toThrow('lost')
+  expect(state()).toEqual(before)
+  h.raw.mockResolvedValueOnce({ thread_id: 'wrong', turn_id: 'x', output: {} })
+  await expect(h.invoke(packet('tool_index', 2))).rejects.toThrow()
+  const abort = new AbortController()
+  h.raw.mockImplementationOnce(async () => { abort.abort(); return { thread_id: before.thread_id, turn_id: 'x', output: {} } })
+  await h.invoke(packet('tool_index', 2), config(), undefined, abort.signal)
+  expect(state()).toEqual(before)
+  await h.invoke(packet('tool_index', 2))
+  expect(h.input().memory_context.recent).toHaveLength(1)
+  expect(JSON.stringify(state())).not.toContain('body-marker')
+})
+
+it('stores only identity at session start and sends the full snapshot after an interrupted first invocation', async () => {
+  const h = fixture(), recent = [{ seq: 23, content: 'original' }]
+  h.raw.mockImplementationOnce(async (_r, _i, _s, _a, configuration) => {
+    configuration!.text_session!.started('first')
+    expect(h.store.get(h.store.keys('cluster-runtime-session:')[0]!)).toEqual({ thread_id: 'first' })
+    throw new Error('lost')
+  })
+  await expect(h.invoke({ memory: { recent } })).rejects.toThrow('lost')
+  await h.invoke({ memory: { recent } })
+  expect(h.input().memory.recent).toEqual(recent)
+})
+
+it('does not replace a newer thread when an earlier invocation finishes late', async () => {
+  const h = fixture(), session: NativeSession = { directory: 'fixture', read_only: true, network_access: false,
+    event() {}, request: async () => ({}) }
+  let release!: () => void
+  h.raw.mockImplementationOnce(async (_r, _i, _s, _a, _c, native) => {
+    native!.event('session.started', { thread_id: 'earlier' })
+    await new Promise<void>(resolve => { release = resolve })
+    return { thread_id: 'earlier', turn_id: 'slow', output: {} }
+  })
+  const earlier = h.invoke({ memory: { recent: [{ seq: 1 }] } }, config(), session)
+  const newer = { memory: { recent: [{ seq: 2 }] } }
+  await h.invoke(newer, config(), { ...session, resumed_thread: 'newer' })
+  release(); await earlier
+  await h.invoke(newer, config(), session)
+  expect(h.raw.mock.calls.at(-1)![5]?.resumed_thread).toBe('newer')
+  expect(h.input().memory.recent).toEqual([])
+})
+
+it('records successful path-index, source-text and image delivery separately', async () => {
+  const h = fixture(), ctx = { turn: 'one', request: 'one', archived: false }
+  const textFile = { id: 'document', sha256: 'h1', text: 'marker', data: '', created_at: '', bytes: 6,
+    name: 'document', kind: 'text' as const, media_type: 'text/plain' }
+  const image = { ...textFile, id: 'picture', name: 'picture', kind: 'image' as const, media_type: 'image/png', sha256: 'h2', data: 'aW1n' }
+  const value = { native_file_context: { files: [{ id: 'original', sha256: 'h3', path: 'fixture-path' }] } }
+  await h.invoke(value, { ...config(), attachment_context: ctx, attachments: [textFile, image] })
+  const state = h.store.get<any>(h.store.keys('cluster-runtime-session:')[0]!)
+  expect(state.delivered_attachments).toEqual([{ id: 'document', sha256: 'h1', representation: 'source_text' },
+    { id: 'picture', sha256: 'h2', representation: 'image' }, { id: 'original', sha256: 'h3', representation: 'path_index' }])
+  expect(JSON.stringify(state)).not.toContain('fixture-path')
+})
+
+it('recognizes verified legacy output after reopening and retains unlinked 16k tool data verbatim', async () => {
+  const h = fixture(), { thread_id, turn_id } = await h.invoke({})
+  const add = (kind: string, key: string, content: string) => appendMemory(h.store.memory, { task_group_id: 'task', scope: '@master', key, kind,
+    actor: kind === 'model.output' ? 'orchestrator' : 'host', thread_id, turn_id, content, at: '', trust: 'context', source_ids: [] })
+  add('model.output', 'planning-output:job1', 'original answer')
+  add('planning.native_tool', 'planning-native:job1:event', 'x'.repeat(16000))
+  const stored = () => h.store.db.prepare('SELECT seq,value FROM cluster_memory_entry ORDER BY seq').all()
+  const original = stored()
+  h.store.db.prepare('INSERT INTO cluster_plan VALUES (?,?,?)').run('p', 'task', JSON.stringify({ generated_by: { runtime: config().agent.runtime, thread_id, turn_id } }))
+  const reopened = new Store(h.path)
+  try {
+    const recent = reopened.memory.entries.list('task')
+    expect(recent[0]).toMatchObject({ native_history: { runtime: config().agent.runtime, source: 'output' } })
+    await persistentReasoner(reopened, 'task:master', { run: h.raw }).run('orchestrator', JSON.stringify({ memory: { recent } }), {}, new AbortController().signal, config())
+    expect(h.input().memory.recent.map((entry: { content: string }) => entry.content).join('')).toBe('x'.repeat(16000))
+    expect(stored()).toEqual(original)
+  } finally { reopened.close() }
+})
+
 it.each(['antigravity_cli', 'codex_app_server', 'claude_cli', 'dsh'] as const)('sends only new history and Skill results to a resumed %s turn', async runtime => {
   const h = fixture(), configuration = config(runtime)
   const first = await h.invoke({ history_results: [a], skill_results: [skill], project_probe_results: [probe], planning_web_results: [web] }, configuration)
   expect(h.input()).toEqual({ history_results: [a], skill_results: [skill], project_probe_results: [probe], planning_web_results: [web] })
   const second = await h.invoke({ history_results: [a, b], skill_results: [skill], project_probe_results: [probe], planning_web_results: [web] }, configuration)
   expect(second.thread_id).toBe(first.thread_id)
-  expect(h.input()).toEqual({ history_results: [b], skill_results: [], project_probe_results: [], planning_web_results: [] })
+  expect(h.input()).toEqual({ history_results: [b], skill_results: [], project_probe_results: [], planning_web_results: [], native_context_delta: {
+    version: 1, results: { '/history_results': { offset: 1, length: 2 }, '/skill_results': { offset: 1, length: 1 },
+      '/project_probe_results': { offset: 1, length: 1 }, '/planning_web_results': { offset: 1, length: 1 } } } })
   expect(h.raw.mock.calls.at(-1)![4]?.agent).toEqual(configuration.agent)
   expect(h.raw.mock.calls.at(-1)![1]).not.toContain('original A')
   await h.invoke({ history_results: [a, b, b] }, configuration)
@@ -62,7 +295,7 @@ it('resends complete results for a new logical input or a changed model', async 
   const h = fixture(), value = { history_results: [a, b] }
   await h.invoke(value)
   await h.invoke(value, { ...config(), input_id: 'planning-two' })
-  expect(h.input()).toEqual(value)
+  expect(h.input()).toEqual({ ...value, native_context_delta: { version: 1, input_id: 'planning-two', reset_results: true } })
   await h.invoke(value, { ...config(), agent: { ...config().agent, model: 'different' } })
   expect(h.input()).toEqual(value)
   expect(h.raw.mock.calls.at(-1)![4]?.text_session?.id).toBeUndefined()
@@ -119,4 +352,39 @@ it('persists only result fingerprints and restores delivery progress after reope
     await persistentReasoner(reopened, 'task:master', { run: h.raw }).run('orchestrator', JSON.stringify({ history_results: [a, b] }), {}, new AbortController().signal, config())
     expect(h.input().history_results).toEqual([b])
   } finally { reopened.close() }
+})
+
+it('deltas independent large fields and explicitly clears deleted, empty and revoked context after successful delivery only', async () => {
+  const h = fixture(), value = { purpose: 'task_message', goal: 'original task', message: 'current request', input_id: 'one',
+    instruction: 'fixed one', reporting_instruction: 'fixed two', work_items: [{ id: 'work', result: 'large'.repeat(1000) }],
+    execution_scope: { tools: ['read'] }, current_plan: { steps: [1] }, project_memory: { content: 'project'.repeat(1000) },
+    planning_web_capability: { enabled: true }, available_controls: ['pause'], stage: 'running' }
+  await h.invoke(value)
+  await h.invoke({ ...value, message: 'next request', input_id: 'two', instruction: 'changed one' })
+  const input = h.input()
+  expect(input).toMatchObject({ message: 'next request', input_id: 'two', instruction: 'changed one', available_controls: ['pause'], stage: 'running' })
+  for (const name of ['goal', 'reporting_instruction', 'work_items', 'execution_scope', 'current_plan', 'project_memory', 'planning_web_capability']) expect(input).not.toHaveProperty(name)
+  const next = { message: 'revoked', work_items: [], execution_scope: null, project_memory: '' }
+  h.raw.mockRejectedValueOnce(new Error('retry'))
+  await expect(h.invoke(next)).rejects.toThrow('retry')
+  await h.invoke(next)
+  expect(h.input().native_context_delta.cleared_fields).toEqual(expect.arrayContaining(['/current_plan', '/planning_web_capability', '/execution_scope', '/project_memory', '/work_items']))
+  expect(h.input()).toMatchObject(next)
+})
+it('deltas inspection and per-file results with explicit replacement offsets, shortening and removal', async () => {
+  const h = fixture(), original = { inspection_results: [a, b], native_file_context: { instruction: 'file rules',
+    files: [{ id: 'one', sha256: 'h1' }, { id: 'two', sha256: 'h2' }], results: [a, b], failures: [] } }
+  await h.invoke(original)
+  await h.invoke({ ...original, inspection_results: [a, b, b], native_file_context: { ...original.native_file_context,
+    files: [{ id: 'one', sha256: 'changed' }], results: [a] } })
+  expect(h.input().inspection_results).toEqual([b])
+  expect(h.input().native_file_context.results).toEqual([])
+  expect(h.input().native_file_context.files).toEqual([{ id: 'one', sha256: 'changed' }])
+  expect(h.input().native_context_delta).toMatchObject({ removed_file_ids: ['two'], results: {
+    '/inspection_results': { offset: 2, length: 3 }, '/native_file_context/results': { offset: 1, length: 1, truncate_to: 1 } } })
+  await h.invoke({})
+  expect(h.input().native_context_delta.cleared_fields).toEqual(expect.arrayContaining(['/inspection_results', '/native_file_context/results']))
+  await h.invoke(original, { ...config(), input_id: 'new-input' })
+  expect(h.input().inspection_results).toEqual([a, b])
+  expect(h.input().native_file_context.results).toEqual([a, b])
 })

@@ -1,0 +1,203 @@
+/** Worker-only, invocation-scoped original reads. No database/file capability is exposed to the model. */
+import { createHash } from 'node:crypto'
+import { z } from 'zod'
+import type { Store } from '../app/store.ts'
+import type { Reasoner } from '../executor/adapters/codex-reasoner.ts'
+import { extendHostEnvelope } from '../executor/adapters/host-envelope.ts'
+import { isApiRuntime } from './model.ts'
+import { TaskMemory } from './memory.ts'
+import { TaskDelivery } from './delivery.ts'
+import { digest } from './engine.ts'
+
+export const WORKER_REPORT_ITEM_LIMIT = 3200
+export const WORKER_REPORT_TOTAL_LIMIT = 18000
+export const WORKER_ORIGINAL_PAGE_LIMIT = 6000
+export const WORKER_ORIGINAL_PROTOCOL = '工作项报告投影仅是索引，不代替原文验收。read_worker_original 按本轮 ref、sha256、offset、length 读取宿主授权的确定版本，单页最多6000个UTF-16单元。worker_original_results 返回原文、版本及 next_offset；分片按offset还原。冻结文本候选必须完整读取后才能填 passed；读不到则填 pending。引用不扩大工具、网络、文件或执行授权。'
+const readSchema = z.object({ action: z.literal('read_worker_original'), ref: z.string().min(1).max(500), sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  offset: z.number().int().min(0), length: z.number().int().min(1).max(WORKER_ORIGINAL_PAGE_LIMIT) }).strict()
+const hash = (text: string) => createHash('sha256').update(text).digest('hex')
+interface Original { ref: string; sha256: string; utf16_length: number; utf8_bytes: number }
+interface Source { original: Original; text: string; validate(): void; artifact?: string; requires_read?: boolean; read: [number, number][] }
+
+/** Exact text stays in storage; excerpts preserve leading/trailing facts and labelled numeric/error fragments. */
+function excerpt(text: string, budget: number) {
+  if (text.length <= budget) return { preview: text, source_ranges: [[0, text.length]], included: text.length }
+  if (budget < 100) return { preview: text.slice(0, Math.max(0, budget)), source_ranges: [[0, Math.max(0, budget)]], included: Math.max(0, budget) }
+  const third = Math.floor((budget - 40) / 3), ranges: [number, number][] = [[0, third], [text.length - third, text.length]]
+  let facts = third
+  // Failure/blocked reasons take priority over numeric windows, including on one very long line.
+  for (const pattern of [/\b(?:failed|blocked|pending|error|unverified)\b|失败|受阻|未验证|阻断/gi, /\bnull\b|\d+(?:\.\d+)?\s*(?:MPa|GPa|mm|kg|%|ms|bytes)/gi])
+    for (const match of text.matchAll(pattern)) {
+      if (facts <= 0) break
+      if (ranges.some(([start, end]) => match.index! >= start && match.index! + match[0].length <= end)) continue
+      const length = Math.min(facts, 300), start = Math.max(0, match.index! - Math.min(60, Math.floor(length / 4))), end = Math.min(text.length, start + length)
+      ranges.push([start, end]); facts -= end - start
+    }
+  const merged: [number, number][] = []
+  for (const range of ranges.sort(([a], [b]) => a - b)) {
+    const last = merged.at(-1)
+    if (last && range[0] <= last[1]) last[1] = Math.max(last[1], range[1]); else merged.push(range)
+  }
+  return { preview: merged.map(([start, end]) => text.slice(start, end)).join('\n[…]\n'), source_ranges: merged,
+    included: merged.reduce((sum, [start, end]) => sum + end - start, 0) }
+}
+
+/** The dispatcher supplies live authorization; each page rechecks task, attempt, plan and exact source identity. */
+export function workerContextReasoner(store: Store, ticketId: string, assignmentId: string, live: () => void, adapter: Reasoner): Reasoner {
+  return { supportsSteering: adapter.supportsSteering, capabilities: adapter.capabilities,
+    async run(role, input, schema, signal, configuration, session, observe) {
+      if (!configuration || isApiRuntime(configuration.agent.runtime)) return adapter.run(role, input, schema, signal, configuration, session, observe)
+      const value = JSON.parse(input), sources = new Map<string, Source>(), delivery = new TaskDelivery(store, () => new Date().toISOString())
+      const ticket = store.tickets.get(ticketId)!, group = store.cluster.groups.get(ticket.cluster!.taskGroupId)!
+      const plan = store.cluster.plans.get(group.plan_id!)!, step = plan.steps.find(item => item.id === ticket.cluster!.stepId)!
+      const identity = { owner: group.owner, plan: plan.hash, grant: group.grant_id, envelope: group.envelope_id }
+      function authorize() {
+        signal.throwIfAborted(); live()
+        const current = store.cluster.groups.get(group.id), attempt = store.tickets.get(ticketId)
+        if (!current || current.deleted_at || current.owner !== identity.owner || current.grant_id !== identity.grant || current.envelope_id !== identity.envelope
+          || store.cluster.plans.get(current.plan_id ?? '')?.hash !== identity.plan || !current.ticket_ids.includes(ticketId)
+          || attempt?.ended || attempt?.assignments.at(-1)?.id !== assignmentId)
+          throw new Error('工作项原文读取授权或版本已失效。')
+      }
+      authorize()
+      function register(kind: string, id: string, text: string, validate: () => void, artifact?: string): Original {
+        authorize(); validate()
+        const sha256 = hash(text), ref = `${kind}:${id}:${sha256}`
+        const original = { ref, sha256, utf16_length: text.length, utf8_bytes: Buffer.byteLength(text) }
+        sources.set(ref, { original, text, validate, artifact, read: [] }); return original
+      }
+      const seen = new Map<string, Original>(), reportZone: string[] = []
+      for (const dependency of value.dependencies ?? []) if (dependency.report !== undefined && dependency.ticket_id && dependency.assignment_id) {
+        const text = JSON.stringify(dependency.report), original = register('dependency', `${dependency.ticket_id}@${dependency.assignment_id}`, text, () => {
+          const source = store.tickets.get(dependency.ticket_id)
+          if (!source?.cluster || source.cluster.taskGroupId !== group.id || !step.depends_on.includes(source.cluster.stepId)
+            || source.assignments.at(-1)?.id !== dependency.assignment_id || JSON.stringify(source.assignments.at(-1)?.report) !== text)
+            throw new Error('工作项依赖报告版本已变化。')
+        })
+        seen.set(hash(text), original)
+      }
+      let remaining = WORKER_REPORT_TOTAL_LIMIT
+      const memoryReports = (value.memory?.recent ?? []).filter((row: any) => ['worker.report', 'handoff', 'file.handoff'].includes(row.kind))
+      const rawReports: string[] = [
+        ...(value.dependencies ?? []).filter((row: any) => row.report !== undefined).map((row: any) => JSON.stringify(row.report)),
+        ...(value.delivery_candidates ?? []).filter((row: any) => typeof row.report_text === 'string').map((row: any) => JSON.stringify(row.report_text)),
+        ...memoryReports.map((row: any) => JSON.stringify(row.content)),
+      ]
+      const projectAll = rawReports.reduce((sum, text) => sum + text.length, 0) > WORKER_REPORT_TOTAL_LIMIT
+      const reference = (original: Original) => JSON.stringify({ representation: 'worker_report_reference_v1', original })
+      // Reserve exact encoded reference/retained-body costs before sharing space among excerpts.
+      const duplicates = memoryReports.filter((row: any) => seen.has(hash(String(row.content))))
+      const retainedCost = rawReports.slice(0, rawReports.length - memoryReports.length)
+        .filter(text => !projectAll && text.length <= WORKER_REPORT_ITEM_LIMIT).reduce((sum, text) => sum + text.length, 0)
+        + memoryReports.reduce((sum: number, row: any) => {
+          const duplicate = seen.get(hash(String(row.content))), encoded = JSON.stringify(row.content)
+          return sum + (duplicate ? JSON.stringify(reference(duplicate)).length : !projectAll && encoded.length <= WORKER_REPORT_ITEM_LIMIT ? encoded.length : 0)
+        }, 0)
+      const projectionCount = Math.max(1, rawReports.filter(text => projectAll || text.length > WORKER_REPORT_ITEM_LIMIT).length
+        - duplicates.filter((row: any) => projectAll || JSON.stringify(row.content).length > WORKER_REPORT_ITEM_LIMIT).length)
+      const fairBudget = Math.floor(Math.max(0, WORKER_REPORT_TOTAL_LIMIT - retainedCost) / projectionCount)
+      const project = (text: string, original: Original, encoded = false) => {
+        const budget = Math.max(0, Math.min(WORKER_REPORT_ITEM_LIMIT, fairBudget, remaining) - 80)
+        // The budget covers serialized projection metadata as well as its excerpt.
+        let result = { preview: '', source_ranges: [] as number[][], original, omitted_utf16: text.length, representation: 'worker_report_projection_v1' }
+        const overhead = JSON.stringify(result).length
+        if (overhead + 10 > budget) throw new Error('工作项报告索引超过18000个UTF-16单元的总区预算，请分批交接原文；未发送不完整背景。')
+        let available = Math.max(0, budget - overhead - 100)
+        do {
+          const clipped = excerpt(text, available)
+          result = { ...result, preview: clipped.preview, source_ranges: clipped.source_ranges, omitted_utf16: text.length - clipped.included }
+          available = Math.max(0, available - 100)
+        } while ((encoded ? JSON.stringify(JSON.stringify(result)).length : JSON.stringify(result).length) > budget && result.preview.length)
+        remaining -= encoded ? JSON.stringify(JSON.stringify(result)).length : JSON.stringify(result).length
+        return result
+      }
+      for (const dependency of value.dependencies ?? []) if (dependency.report !== undefined && dependency.ticket_id && dependency.assignment_id) {
+        const text = JSON.stringify(dependency.report), original = seen.get(hash(text))!
+        if (projectAll || text.length > WORKER_REPORT_ITEM_LIMIT) {
+          const projected = project(text, original)
+          dependency.report = { state: dependency.report.state, at: dependency.report.at, ...projected }
+          remaining -= JSON.stringify(dependency.report).length - JSON.stringify(projected).length
+        } else remaining -= text.length
+      }
+      for (const candidate of value.delivery_candidates ?? []) if (typeof candidate.report_text === 'string') {
+        const text = candidate.report_text, original = register('candidate', candidate.id, text, () => {
+          const current = delivery.inputs(group.id, step).find(item => item.id === candidate.id)
+          if (!current || current.sha256 !== candidate.sha256 || current.revision !== candidate.revision || hash(text) !== current.sha256
+            || Buffer.from(delivery.file(group.id, candidate.id, identity.owner).data, 'base64').toString('utf8') !== text)
+            throw new Error('工作项冻结候选版本已变化或不匹配。')
+        }, candidate.id)
+        if (projectAll || JSON.stringify(text).length > WORKER_REPORT_ITEM_LIMIT) {
+          const projected = project(text, original)
+          const { original: _reference, ...body } = projected
+          delete candidate.report_text; candidate.report_original = original; candidate.report_projection = body
+          remaining -= JSON.stringify({ report_original: original, report_projection: body }).length - JSON.stringify(projected).length
+          sources.get(original.ref)!.requires_read = true
+        } else remaining -= JSON.stringify(text).length
+      }
+      for (const entry of value.memory?.recent ?? []) {
+        if (!['plan', 'worker.report', 'handoff', 'file.handoff'].includes(entry.kind)) continue
+        const text = String(entry.content), snapshot = digest(entry)
+        const original = register('memory', String(entry.seq), text, () => {
+          const current = new TaskMemory(store).entry(group.id, entry.seq, identity.owner, ticketId)
+          if (digest(current) !== snapshot) throw new Error('工作项记忆原文版本已变化。')
+        })
+        if (entry.kind === 'plan') {
+          let planIdentity: unknown = { saved_fragment: true }
+          try {
+            const source = JSON.parse(text), current = value.plan_projection
+            const same = current?.id === plan.id && current.hash === plan.hash && current.revision === plan.revision
+              && source.id === plan.id && source.hash === plan.hash && source.revision === plan.revision && digest(source.steps) === digest(plan.steps)
+            planIdentity = { id: source.id, revision: source.revision, hash: source.hash,
+              ...same ? {} : { steps: source.steps?.filter((item: { id: string }) => item.id === step.id || step.depends_on.includes(item.id)) } }
+          } catch { /* Split historical originals remain independently readable. */ }
+          entry.content = JSON.stringify({ representation: 'worker_plan_projection_v1', plan: planIdentity, original })
+        } else if (projectAll || JSON.stringify(text).length > WORKER_REPORT_ITEM_LIMIT || seen.has(hash(text))) {
+          const duplicate = seen.get(hash(text))
+          entry.content = duplicate ? reference(duplicate) : JSON.stringify(project(text, original, true))
+          if (duplicate) remaining -= JSON.stringify(entry.content).length
+        } else remaining -= JSON.stringify(entry.content).length
+      }
+      reportZone.push(
+        ...(value.dependencies ?? []).filter((row: any) => row.report !== undefined).map((row: any) => JSON.stringify(row.report)),
+        ...(value.delivery_candidates ?? []).filter((row: any) => row.report_original || typeof row.report_text === 'string').map((row: any) => row.report_original
+          ? JSON.stringify({ report_original: row.report_original, report_projection: row.report_projection }) : JSON.stringify(row.report_text)),
+        ...memoryReports.map((row: any) => JSON.stringify(row.content)),
+      )
+      if (reportZone.some(text => text.length > WORKER_REPORT_ITEM_LIMIT) || reportZone.reduce((sum, text) => sum + text.length, 0) > WORKER_REPORT_TOTAL_LIMIT)
+        throw new Error('工作项报告投影和引用超过序列化预算，请分批交接原文；未发送不完整背景。')
+      const envelope = extendHostEnvelope(schema, [z.toJSONSchema(readSchema)]), results: unknown[] = []
+      for (let round = 0; round < 128; round++) {
+        authorize()
+        const result = await adapter.run(role, JSON.stringify({ ...value, worker_original_results: results }), envelope.schema, signal,
+          { ...configuration, context_protocol: [configuration.context_protocol, WORKER_ORIGINAL_PROTOCOL].filter(Boolean).join('\n') }, session, observe)
+        authorize()
+        const output = envelope.value(result.output), action = readSchema.safeParse(output)
+        if (!action.success) {
+          if (output && typeof output === 'object' && (output as any).action === 'read_worker_original') throw new Error('工作项原文分页请求无效或超过预算。')
+          for (const check of (output as any)?.delivery?.checks ?? []) {
+            const allowed = delivery.inputs(group.id, step).find(item => item.id === check.artifact_id && item.sha256 === check.sha256)
+            if (!allowed) throw new Error('工作项验收引用没有当前计划的交接授权或版本不匹配。')
+            if (check.status !== 'passed') continue
+            const source = [...sources.values()].find(source => source.artifact === check.artifact_id)
+            if (!source) continue
+            source.validate()
+            if (check.sha256 !== source.original.sha256) throw new Error('工作项验收未对应冻结原文版本。')
+            // Only compressed candidates require host page receipts; short originals were supplied verbatim.
+            if (!source.requires_read) continue
+            const intervals = [...source.read].sort(([a], [b]) => a - b)
+            let through = 0
+            for (const [start, end] of intervals) { if (start > through) break; through = Math.max(through, end) }
+            if (through < source.text.length) throw new Error('工作项冻结候选原文尚未完整读取，不能仅凭摘要验收通过；应标记 pending。')
+          }
+          return { ...result, output: envelope.finish(result.output) }
+        }
+        const request = action.data, source = sources.get(request.ref)
+        if (!source || source.original.sha256 !== request.sha256 || request.offset > source.text.length) throw new Error('工作项原文引用越权、失效或版本不匹配。')
+        source.validate(); authorize()
+        const end = Math.min(source.text.length, request.offset + request.length), text = source.text.slice(request.offset, end)
+        source.read.push([request.offset, end])
+        results.push({ request, result: { ...source.original, offset: request.offset, text, next_offset: end < source.text.length ? end : null } })
+      }
+      throw new Error('工作项原文读取超过128页预算；未声明验收通过。')
+    } }
+}

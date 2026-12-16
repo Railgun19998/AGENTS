@@ -16,12 +16,78 @@ import { SINGLE_AGENT_INSTRUCTIONS } from './single-agent.ts'
 import { OutputFormat, OutputFormatError } from './output-format.ts'
 import { GuidanceInbox, guidanceAccepted } from './guidance-inbox.ts'
 import { visibleText, VisibleMessageSchema } from './visible-output.ts'
+import { redactValue } from '../../cluster/redaction.ts'
+import { createProgressBroadcast, reportProgress } from '../../cluster/progress-broadcast.ts'
 
 /** Public diagnostics deliberately omit provider bodies and credentials. */
 class ProviderError extends Error {}
 
+/** Retain partial delimiters across transport chunks. Raw assistant content is kept separately for tool history. */
+function thinkingText(emit: (text: string) => void) {
+  let pending = '', thinking = false, output = ''
+  const drain = (final = false) => {
+    while (pending) {
+      const tag = thinking ? '</think>' : '<think>', index = pending.toLowerCase().indexOf(tag)
+      let end = index >= 0 ? index : pending.length
+      if (index < 0 && !final) {
+        for (let size = Math.min(tag.length - 1, pending.length); size > 0; size--)
+          if (tag.startsWith(pending.slice(-size).toLowerCase())) { end -= size; break }
+      }
+      const text = pending.slice(0, end)
+      if (thinking) emit(text); else output += text
+      pending = pending.slice(end)
+      if (index < 0) break
+      pending = pending.slice(tag.length); thinking = !thinking
+    }
+  }
+  return { push(text: string) { pending += text; drain() }, finish() { drain(true); return output } }
+}
+
+/** Assemble one choice without redacting the protocol fields needed by the next tool round. */
+function completionStream(emit: (text: string, id?: string) => void) {
+  const response: any = { choices: [{ message: { role: 'assistant', content: null }, finish_reason: null }] }
+  const message = response.choices[0].message, calls = new Map<number, any>()
+  const text = thinkingText(value => emit(value, response.id))
+  return {
+    append(value: any) {
+      if (value.error) throw new ProviderError('模型 API 流式请求失败；未自动重试。')
+      if (typeof value.id === 'string') response.id = value.id
+      if (value.usage) response.usage = value.usage
+      const choice = value.choices?.find((item: any) => (item.index ?? 0) === 0)
+      if (!choice) return
+      if (choice.finish_reason != null) response.choices[0].finish_reason = choice.finish_reason
+      const delta = choice.delta
+      if (!delta) return
+      if (typeof delta.role === 'string') message.role = delta.role
+      for (const field of ['content', 'reasoning_content', 'reasoning', 'refusal']) {
+        if (typeof delta[field] !== 'string') continue
+        message[field] = (message[field] ?? '') + delta[field]
+        if (field === 'content') text.push(delta[field])
+        else if (field === 'reasoning_content' || field === 'reasoning') emit(delta[field], response.id)
+      }
+      // Unsupported protocols must still reach the existing rejection checks.
+      for (const field of ['function_call', 'server_tool_calls']) if (delta[field]) message[field] = delta[field]
+      if (delta.tool_calls !== undefined) {
+        if (!Array.isArray(delta.tool_calls)) throw new ProviderError('模型 API 工具流无效，未执行。')
+        for (const part of delta.tool_calls) {
+          if (!Number.isInteger(part.index) || part.index < 0 || part.index >= 16) throw new ProviderError('模型 API 工具流编号无效，未执行。')
+          let call = calls.get(part.index)
+          if (!call) { call = { id: '', type: '', function: { name: '', arguments: '' } }; calls.set(part.index, call) }
+          if (typeof part.id === 'string') call.id += part.id
+          if (typeof part.type === 'string') call.type = part.type
+          for (const field of ['name', 'arguments']) if (typeof part.function?.[field] === 'string') call.function[field] += part.function[field]
+        }
+      }
+    },
+    finish() {
+      if (calls.size) message.tool_calls = [...calls].sort(([a], [b]) => a - b).map(([, call]) => call)
+      return { ...response, outputContent: text.finish() }
+    },
+  }
+}
+
 async function request(runtime: RuntimeConfiguration, proxy: ProxySettings | undefined, key: string | undefined,
-  path: string, signal: AbortSignal, body?: unknown): Promise<any> {
+  path: string, signal: AbortSignal, body?: unknown, thinking?: (text: string, id?: string) => void): Promise<any> {
   const url = new URL(`${runtime.path.replace(/\/+$/, '')}/${path}`)
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash)
     throw new ProviderError('模型 API 基础地址无效，请检查接入配置。')
@@ -41,14 +107,55 @@ async function request(runtime: RuntimeConfiguration, proxy: ProxySettings | und
         : response.status === 429 ? '请求受限，请稍后手动重试。' : `请求失败（HTTP ${response.status}），请检查地址、模型和供应商状态。`
       throw new ProviderError(`模型 API ${detail}`)
     }
-    const chunks: Buffer[] = []
+    const chunks: Buffer[] = [], decoder = new TextDecoder(), completion = thinking && completionStream(thinking)
+    const declaredSse = response.headers.get('content-type')?.toLowerCase().includes('text/event-stream')
+    let sse: boolean | undefined = completion ? undefined : false
+    let pending = '', data: string[] = [], done = false
+    const line = (value: string) => {
+      if (!value) {
+        if (!data.length) return
+        const payload = data.join('\n'); data = []
+        if (payload === '[DONE]') done = true
+        else completion!.append(JSON.parse(payload))
+      } else if (value.startsWith('data:')) data.push(value.slice(5).replace(/^ /, ''))
+    }
+    const consume = (text: string, final = false) => {
+      pending += text
+      let match: RegExpExecArray | null
+      while (!done && (match = /\r\n|\r|\n/.exec(pending))) {
+        // A trailing CR may be the first half of CRLF in the next byte chunk.
+        if (!final && match[0] === '\r' && match.index === pending.length - 1) break
+        line(pending.slice(0, match.index)); pending = pending.slice(match.index + match[0].length)
+      }
+      if (final && !done) { line(pending); pending = ''; line('') }
+    }
     let bytes = 0
     for await (const chunk of response.body!) {
+      signal.throwIfAborted()
       bytes += chunk.length
       if (bytes > 4 * 1024 * 1024) throw new ProviderError('模型 API 响应超过限制，未保存结果。')
-      chunks.push(Buffer.from(chunk))
+      if (sse === undefined) {
+        chunks.push(Buffer.from(chunk))
+        const prefix = Buffer.concat(chunks).toString('utf8').trimStart()
+        if (!prefix) continue
+        // Some compatible servers omit the SSE header, or return JSON despite the requested stream.
+        if (/^[{[]/.test(prefix)) sse = false
+        else if (/^(?:data|event|id|retry):|^:/.test(prefix)) sse = true
+        else if (prefix.includes('\n') || prefix.length >= 6) sse = !!declaredSse
+        if (sse) { consume(decoder.decode(Buffer.concat(chunks), { stream: true })); chunks.length = 0 }
+      } else if (sse) consume(decoder.decode(chunk, { stream: true }))
+      else chunks.push(Buffer.from(chunk))
+      if (done) break
     }
-    return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    signal.throwIfAborted()
+    if (sse) { consume(decoder.decode(), true); return completion!.finish() }
+    const result = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    if (thinking && result.choices?.[0]?.message) {
+      const message = result.choices[0].message, text = thinkingText(value => thinking(value, result.id))
+      for (const field of ['reasoning_content', 'reasoning']) if (typeof message[field] === 'string') thinking(message[field], result.id)
+      if (typeof message.content === 'string') { text.push(message.content); result.outputContent = text.finish() }
+    }
+    return result
   } finally { await dispatcher.close() }
 }
 
@@ -91,10 +198,9 @@ export class ProviderReasoner implements Reasoner {
     let tools: Awaited<ReturnType<typeof AgentsTools.create>> | undefined
     const timeout = AbortSignal.timeout(this.options.timeout_ms ?? (session ? 30 * 60_000 : 90000))
     const combined = AbortSignal.any([signal, timeout]), thread = `api-${randomUUID()}`
-    const key = this.options.apiKey(runtime), safe = (value: unknown) => {
-      const text = JSON.stringify(value)
-      return key ? JSON.parse(text.replaceAll(key, '[redacted]')) : value
-    }
+    // Keep schema payload sizes intact; the transport and tool loop enforce their own budgets.
+    const key = this.options.apiKey(runtime), safe = (value: unknown): any => redactValue(value, { secrets: [key], maxLength: Infinity, maxArrayItems: Infinity })
+    const progress = createProgressBroadcast(update => reportProgress(configuration, update), { secrets: [key] })
     const guidance = new GuidanceInbox()
     try {
       let format: OutputFormat
@@ -122,16 +228,18 @@ export class ProviderReasoner implements Reasoner {
         const response = await request(runtime, proxy, key, 'chat/completions', combined, {
           model, messages, ...agent?.reasoning_effort ? { reasoning_effort: agent.reasoning_effort } : {},
           ...definitions && !correcting ? { tools: definitions.map(tool => ({ type: 'function', function: tool })), tool_choice: 'auto' } : {},
-          ...session ? {} : { response_format: { type: 'json_object' } }, stream: false, max_tokens: 16384,
-        })
+          ...session ? {} : { response_format: { type: 'json_object' } }, stream: true, stream_options: { include_usage: true }, max_tokens: 16384,
+        }, (text, id) => progress.push({ kind: 'thinking', text, thread_id: thread, message_id: id }))
+        progress.flush()
         configuration?.on_token_usage?.({ id: `${thread}:${round}`, kind: 'request', counts: apiTokens(response?.usage) })
         combined.throwIfAborted()
         const choice = response?.choices?.[0], message = choice?.message
         if (!message || typeof response.id !== 'string' || !response.id || message.function_call || message.server_tool_calls?.length)
           throw new ProviderError('模型 API 未返回支持的完整结果或请求了未接入的工具协议；未自动重试。')
         for (const item of supplemental) item.confirm(guidanceAccepted)
-        const visibleContent = !correcting && typeof message.content === 'string'
-          ? visibleText(String(safe(message.content)), configuration, { thread_id: thread, message_id: response.id }) : message.content
+        const content = typeof response.outputContent === 'string' ? String(safe(response.outputContent)) : message.content
+        const visibleContent = !correcting && typeof content === 'string'
+          ? visibleText(content, configuration, { thread_id: thread, message_id: response.id }) : content
         session?.event('session.turn', { turn_id: response.id })
         if (message.tool_calls?.length) {
           if (!tools || correcting || choice.finish_reason !== 'tool_calls' || !Array.isArray(message.tool_calls) || message.tool_calls.length > 16)
@@ -189,13 +297,13 @@ export class ProviderReasoner implements Reasoner {
           if (!correcting) baseline = formatError.value
           correcting = true
           // Correct only this text response in the existing context. No tools or task side effects are replayed.
-          messages.push({ role: 'assistant', content: safe(message.content.slice(0, 32000)) },
+          messages.push({ role: 'assistant', content: safe(content.slice(0, 32000)) },
             { role: 'user', content: safe(format.feedback(new OutputFormatError(formatError.detail, baseline))) })
           continue
         }
         const visible = VisibleMessageSchema.safeParse(output?.response ?? output)
         if (!correcting && configuration?.visible_output && visible.success) {
-          configuration.visible_output.emit(visible.data, { thread_id: thread, message_id: response.id })
+          configuration.visible_output.emit(safe(visible.data), { thread_id: thread, message_id: response.id })
           messages.push(message, { role: 'user', content: '该中间消息已发送。继续原目标；原目标已完成时直接提交已有最终结果，不重跑工具或重复发送相同消息。' })
           continue
         }
@@ -208,6 +316,6 @@ export class ProviderReasoner implements Reasoner {
       if (signal.aborted) throw new Error('总控请求已取消。')
       if (error instanceof ProviderError) throw error
       throw new ProviderError('模型 API 调用失败或未返回有效 JSON，请检查模型、网络或超时；未自动重试。')
-    } finally { observe?.(undefined); guidance.close(); await tools?.close() }
+    } finally { progress.close(); observe?.(undefined); guidance.close(); await tools?.close() }
   }
 }

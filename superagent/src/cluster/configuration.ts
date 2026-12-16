@@ -33,6 +33,7 @@ import { avatarKey } from './avatars.ts'
 
 const key = record<ClusterConfiguration>('cluster-configuration')
 const catalogSnapshots = record<Record<string, { until: number; data: RuntimeModels; scope?: string }>>('cluster-model-catalog-cache')
+const accountSnapshots = record<Record<string, { path: string; data: RuntimeAccount }>>('cluster-runtime-account-cache')
 const CATALOG_CACHE_MS = 24 * 60 * 60 * 1000
 const receipts = family<{ hash: string; result: unknown }, [string, string]>('cluster-configuration-command:', (...parts) => JSON.stringify(parts))
 const version = z.number().int().nonnegative()
@@ -76,7 +77,7 @@ export class ClusterSettings {
   private readonly secrets: RuntimeSecrets
   private readonly modelCatalogs = new Map<string, { until: number; result: Promise<RuntimeModels> }>()
   private readonly usageCache = new Map<string, { until: number; result: Promise<ProviderUsage> }>()
-  private readonly accountCache = new Map<string, { until: number; result: Promise<RuntimeAccount> }>()
+  private readonly accountCache = new Map<string, { path: string; pending: boolean; result: Promise<RuntimeAccount> }>()
   constructor(private readonly store: Store, secretsFile?: string) {
     this.secrets = new RuntimeSecrets(secretsFile ?? join(dirname(String(store.db.prepare('PRAGMA database_list').get()!.file)), '.env.local'))
   }
@@ -265,12 +266,24 @@ export class ClusterSettings {
   }
   account(id: string, fresh = false): Promise<RuntimeAccount> {
     const runtime = z.enum(['codex_app_server', 'claude_cli', 'antigravity_cli']).parse(id), configuration = this.runtime(runtime), proxy = this.harness().proxy
-    const key = digest({ runtime, path: runtimeEntry(runtime, configuration.path).path, proxy }), cached = this.accountCache.get(key)
-    if (cached && (cached.until === Infinity || !fresh && cached.until > Date.now())) return cached.result
-    const result = runtimeAccount(runtime, configuration.path, proxy), entry = { until: Infinity, result }
-    for (const [key, entry] of this.accountCache) if (entry.until <= Date.now()) this.accountCache.delete(key)
-    this.accountCache.set(key, entry)
-    void result.then(() => { if (this.accountCache.get(key) === entry) entry.until = Date.now() + 60000 })
+    // Identity belongs to the saved CLI entry, independently of quota windows and proxy changes.
+    const path = runtimeEntry(runtime, configuration.path).path, cached = this.accountCache.get(runtime)
+    if (cached?.path === path && (cached.pending || !fresh)) return cached.result
+    const saved = this.store.get(accountSnapshots)?.[runtime], previous = saved?.path === path ? saved.data : undefined
+    if (!fresh && previous) return Promise.resolve(previous)
+    const result = Promise.resolve().then(() => runtimeAccount(runtime, configuration.path, proxy)).then(data => {
+      const incomplete = runtime === 'antigravity_cli' && data.status === 'available' && !data.email && previous?.email
+      const next = previous?.status === 'available' && (['unavailable', 'unsupported'].includes(data.status) || incomplete)
+        ? { ...previous, refresh_error: { detail: data.detail, checked_at: data.checked_at } } : data
+      // Definite logout/missing-entry results replace the identity; transient failures retain it with its original timestamp.
+      if (this.accountCache.get(runtime) === entry && runtimeEntry(runtime, this.runtime(runtime).path).path === path
+        && ['available', 'logged_out', 'not_installed'].includes(next.status))
+        this.store.set(accountSnapshots, { ...this.store.get(accountSnapshots), [runtime]: { path, data: next } })
+      return next
+    })
+    const entry = { path, pending: true, result }
+    this.accountCache.set(runtime, entry)
+    void result.then(() => { entry.pending = false }, () => { if (this.accountCache.get(runtime) === entry) this.accountCache.delete(runtime) })
     return result
   }
   async usage(_fresh = false): Promise<ProviderUsage[]> {

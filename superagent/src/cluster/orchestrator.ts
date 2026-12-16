@@ -1,4 +1,5 @@
 /** Durable master conversations with explicit attachments. Provider output cannot authorize execution. */
+import { traceInput } from './input-read-guard.ts'
 import { z } from 'zod'
 import { randomUUID } from 'node:crypto'
 import type { Store } from '../app/store.ts'
@@ -20,17 +21,18 @@ import { ProviderReasoner } from '../executor/adapters/provider-reasoner.ts'
 import { DshReasoner } from '../executor/adapters/dsh-reasoner.ts'
 import { TaskMemory } from './memory.ts'
 import { ProjectMemory } from './project-memory.ts'
-import { MASTER_MEMORY_SCOPE, type MemoryJob } from './memory-model.ts'
+import { MASTER_MEMORY_SCOPE, nativeHistory, outputOrigin, type MemoryJob } from './memory-model.ts'
 import { Effects, Later, type EffectPayloads } from '../app/effects.ts'
 import { HealthBoard } from '../infra/health.ts'
-import { ProjectHistory, HistoryQuerySchema, type HistoryResult } from './history.ts'
+import { ProjectHistory, HistoryQuerySchema, CURRENT_MEMORY_PROTOCOL, currentReadSchema, currentIndexSchema, type HistoryResult } from './history.ts'
 import { SkillActionSchema, SKILL_PROTOCOL } from './skills.ts'
 import { taskSteering } from './steering.ts'
 import { meteredReasoner } from './token-usage.ts'
 import { Conversations, type ConversationMessage } from './conversations.ts'
-import { VisualBlocksSchema, VISUAL_PROTOCOL } from './visual-model.ts'
+import { VisualBlocksSchema, VISUAL_PROTOCOL, CHAT_VISUAL_PROTOCOL } from './visual-model.ts'
 import { prepareVisuals } from './visuals.ts'
-import { persistentReasoner } from './runtime-session.ts'
+import { hasProjectHistory, persistentReasoner } from './runtime-session.ts'
+import { markHostEnvelope } from '../executor/adapters/host-envelope.ts'
 import { attachmentReasoner } from './attachment-context.ts'
 import { attachmentRunKey, controlAttachmentRun, recoverAttachmentRuns, saveAttachmentRun, type AttachmentRun } from './attachment-batches.ts'
 import { closeOutputInput, recordAssistantFinal, recoverAssistantMessages } from './assistant-messages.ts'
@@ -39,6 +41,7 @@ import { bindFileChanges } from './file-changes.ts'
 import { PlanningProbe, PlanningProbeActionSchema, PLANNING_PROBE_PROTOCOL } from './planning-probe.ts'
 import { PlanningWeb, PlanningWebActionSchema, PLANNING_WEB_PROTOCOL } from './planning-web.ts'
 import { masterReadonly, inspectionReasoner, MASTER_READONLY_INSTRUCTIONS } from './master-readonly.ts'
+import { progressReasoner } from './progress-broadcast.ts'
 
 const PLAN_OUTPUT = z.toJSONSchema(PlanningOutputSchema)
 const CHAT_OUTPUT = z.toJSONSchema(ChatOutputSchema)
@@ -49,6 +52,16 @@ const MESSAGE_OUTPUT = z.object({ reply: z.string().trim().min(1).max(16000), bl
 const PING_OUTPUT = { type: 'object', additionalProperties: false, properties: { role: { type: 'string' }, reply: { type: 'string', enum: ['ready'] } }, required: ['role', 'reply'] }
 export const CHILD_ROLES = ROLES.filter(role => role !== 'orchestrator')
 const MAX_ACTIVE_CALLS = 7
+
+// Codex supplies typed item notifications. Other native adapters normalize their tool events.
+function masterAuditSource(type: string, data: Record<string, unknown>, runtime: RuntimeId) {
+  if (type === 'native.tool') return 'tool'
+  if (type === 'session.permissions' || type === 'session.tool_policy') return 'host'
+  if (runtime === 'codex_app_server' && (type === 'item/started' || type === 'item/completed')) {
+    const item = data.item as { type?: string } | undefined
+    if (item?.type && ['commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall', 'webSearch', 'imageView'].includes(item.type)) return 'tool'
+  }
+}
 
 /** Serializes each conversation/task while allowing independent scopes to use bounded concurrent calls. */
 export class Orchestrator {
@@ -61,6 +74,7 @@ export class Orchestrator {
   private readonly ownsMemoryEffects: boolean
   private readonly active = new Map<string, { abort: AbortController; conversationMessageId?: string }>()
   private draining = false
+  private shutdownDrain?: Promise<void>
   private closed = false
   private readonly memoryTimer: ReturnType<typeof setInterval>
   private readonly messageSteering = new Map<string, { taskId: string; promise: Promise<TaskMessage> }>()
@@ -75,8 +89,15 @@ export class Orchestrator {
   }
   private settings() { return new ClusterSettings(this.store, this.secretsFile) }
   private taskReasoner(id: string, runtime: RuntimeId, chat = false, turn: string = randomUUID()) {
-    return attachmentReasoner(this.store, id, this.store.cluster.groups.get(id)!.owner, turn,
-      persistentReasoner(this.store, id + ':master', this.reasonerFor(runtime, chat)))
+    const master = this.settings().agents().find(agent => agent.id === 'orchestrator')!
+    return progressReasoner(attachmentReasoner(this.store, id, this.store.cluster.groups.get(id)!.owner, turn,
+      persistentReasoner(this.store, id + ':master', this.reasonerFor(runtime, chat))), (progress, configuration) => {
+      const group = this.store.cluster.groups.get(id)
+      if (!group || this.closed || this.active.get(id)?.abort.signal.aborted) return
+      this.store.cluster.events.add({ task_group_id: id, at: new Date().toISOString(), version: group.version,
+        type: 'collaboration.progress', data: { ...progress, agent_id: master.id, agent_name: master.name, role: 'orchestrator',
+          input_id: configuration?.input_id ?? turn } })
+    }, { secrets: this.settings().providerSecrets() })
   }
   private reasonerFor(runtime: RuntimeId, chat = false): Reasoner {
     if (chat && (runtime === 'antigravity_cli' || runtime === 'claude_cli')) return meteredReasoner(this.store, new NativeCli(runtime))
@@ -267,11 +288,16 @@ export class Orchestrator {
     if (active?.conversationMessageId
       && this.store.get<ConversationMessage>('master-chat-message:' + id + ':' + active.conversationMessageId)?.state === 'cancelled') active.abort.abort()
   }
+  async closeAndDrain(): Promise<void> {
+    this.close()
+    await this.shutdownDrain
+  }
   close(): void {
+    if (this.closed) return
     this.closed = true
     clearInterval(this.memoryTimer)
     this.stopMemoryListener()
-    if (this.ownsMemoryEffects) void this.memoryEffects.drain()
+    if (this.ownsMemoryEffects) this.shutdownDrain = this.memoryEffects.drain()
     for (const active of this.active.values()) active.abort.abort()
   }
   /** Accept a master-directed message without replanning, stopping workers or changing their grant. */
@@ -304,6 +330,24 @@ export class Orchestrator {
       this.recordMessage(message)
       this.memoryEffects.enqueue('master_message', message.id, { taskId, messageId: message.id })
       return message
+    })
+  }
+  /** Manual retry is a new user turn. Never revive the failed effect or reuse its output. */
+  resendMessage(taskId: string, messageId: string, identity: CommandIdentity): TaskMessage {
+    return this.store.atomic(() => {
+      const task = this.engine.taskGroup(taskId, identity.actor).task
+      const row = this.store.db.prepare(`SELECT value FROM cluster_event WHERE group_id=?
+        AND json_extract(value,'$.type') LIKE 'conversation.%' ORDER BY seq DESC LIMIT 1`).get(taskId)
+      const latest = row && JSON.parse(String(row.value))
+      const message: TaskMessage | undefined = latest?.data
+      const key = 'resend:' + messageId
+      if (message?.key === key && message.actor === identity.actor) return message
+      if (!message || message.id !== messageId || latest.version !== task.version || message.actor !== identity.actor
+        || message.qq || message.state !== 'failed' || !message.error?.startsWith('原生 AGY 启动超时，未发送'))
+        throw new ClusterError(409, 'stale_message', '消息或任务状态已变更，请刷新后确认。')
+      const refs = [...new Set([...(message.attachment_ids ?? []), ...(message.reference_attachment_ids ?? [])])]
+      return this.message(taskId, { text: message.text, ...(refs.length ? { reference_attachment_ids: refs } : {}) },
+        { ...identity, idempotency_key: key })
     })
   }
   private savedMessage(taskId: string, messageId: string, actor: string): TaskMessage {
@@ -377,8 +421,6 @@ export class Orchestrator {
         const result: TaskMessage = { ...message, state: receipt.state === 'rejected' ? 'queued' : 'steered', steering: receipt,
           error: receipt.state === 'rejected' ? receipt.message : undefined }
         this.recordMessage(result)
-        if (receipt.state === 'delivered') this.memory.record(taskId, { scope: MASTER_MEMORY_SCOPE, key: 'conversation-user:' + message.id,
-          kind: 'conversation.user', actor: message.actor, trust: 'user', content: message.text })
         if (result.state === 'queued') this.memoryEffects.enqueue('master_message', message.id, { taskId, messageId })
         else this.memoryEffects.cancel('master_message', message.id)
         return result
@@ -416,6 +458,7 @@ export class Orchestrator {
     // A new reply on an already stopped task is valid only for that unchanged stopped version.
     const ended = (fresh: TaskGroup | undefined) => !fresh || !!fresh.deleted_at || fresh.stage === 'cancelling'
       || (task.stage === 'cancelled' ? fresh.stage !== 'cancelled' || fresh.version !== task.version : fresh.stage === 'cancelled')
+    if (message.qq) traceInput(message.id, 'running')
     message.error = undefined
     this.recordMessage({ ...message, state: 'running' })
     try {
@@ -448,16 +491,18 @@ export class Orchestrator {
           || task.project_id && (!bound || bound.deleted_at || bound.owner !== task.owner || bound.working_directory !== project?.working_directory))
           throw new Error('任务讨论查看的项目或消息已失效。')
       }
-      const native = await masterReadonly(this.store, task, signal, inspectLive, (type, data) => {
-        if (['native.tool', 'session.permissions', 'session.tool_policy'].includes(type)) this.memory.record(taskId, {
+      const native = await masterReadonly(this.store, task, signal, inspectLive, (type, data, thread) => {
+        const source = masterAuditSource(type, data, master.runtime)
+        if (source) this.memory.record(taskId, {
           scope: MASTER_MEMORY_SCOPE, key: 'discussion-native:' + message.id + ':' + randomUUID(), kind: 'discussion.native_tool', actor: 'host', role: 'orchestrator', trust: 'context',
+          thread_id: thread, native_history: source === 'tool' ? nativeHistory(master.runtime, source, thread) ?? null : null,
           content: JSON.stringify({ type, data }).slice(0, 16000) })
       })
       let probe: PlanningProbe | undefined
       if (project?.working_directory) try { probe = new PlanningProbe(project.working_directory, inspectLive, signal, settings.providerSecrets(),
         file => { inspectLive(); return this.store.cluster.attachments.importProject(file, taskId, task.owner) }) } catch { inspectLive() }
       const inspection = inspectionReasoner(this.taskReasoner(taskId, master.runtime, false, message.id), probe,
-        new PlanningWeb(inspectLive, signal, settings.providerSecrets()))
+          new PlanningWeb(inspectLive, signal, settings.providerSecrets()), { history: this.history, id: taskId, owner: task.owner })
       const result = await taskSteering(this.store).run(taskId, { agent_id: master.id, label: `${master.name} · 回复`, runtime: master.runtime }, () => {
         const fresh = this.store.cluster.groups.get(taskId)
         if (this.closed || signal.aborted || ended(fresh)) throw new Error('总控回复轮次已结束。')
@@ -516,7 +561,7 @@ export class Orchestrator {
         }
         const blocks = prepareVisuals(this.store, { id: taskId, owner: task.owner }, output.blocks, output.reply)
         this.memory.record(taskId, { scope: MASTER_MEMORY_SCOPE, key: 'conversation-reply:' + message.id, kind: 'conversation.reply', blocks,
-          actor: 'orchestrator', role: 'orchestrator', trust: 'context', content: output.reply, thread_id: result.thread_id, turn_id: result.turn_id })
+          actor: 'orchestrator', role: 'orchestrator', trust: 'context', content: output.reply, ...outputOrigin(master.runtime, result) })
         this.recordMessage({ ...message, state: 'replied', reply: output.reply, blocks, ...(forwarded ? { forwarded } : {}), ...(control ? { control } : {}) })
       })
       if (output.control === 'stop') this.cancel(taskId)
@@ -593,7 +638,7 @@ export class Orchestrator {
         const latest = current()
         if (!latest) return
         this.memory.record(latest.id, { scope: '', key: 'communication-reply:' + key, kind: 'agent.reply', actor: 'orchestrator', blocks: prepareVisuals(this.store, { id: latest.id, owner: latest.owner }, output.blocks, output.reply),
-          role: 'orchestrator', trust: 'context', content: output.reply, thread_id: result.thread_id, turn_id: result.turn_id })
+          role: 'orchestrator', trust: 'context', content: output.reply, ...outputOrigin(master.runtime, result) })
         latest.reply = output.reply; latest.version++; this.store.cluster.groups.save(latest)
         this.store.cluster.events.add({ task_group_id: latest.id, at: new Date().toISOString(), version: latest.version,
           type: 'orchestrator.message', data: { source: 'execution.blocked', source_version: payload.version, thread_id: result.thread_id, turn_id: result.turn_id } })
@@ -611,7 +656,34 @@ export class Orchestrator {
       })
     }
   }
-  /** A confirmed manifest, rather than the revoked execution grant, authorizes this tool-free receipt. */
+  /** Only the latest failed report for this completed manifest can be requested again. */
+  deliveryFailure(id: string, hash: string): number | undefined {
+    const row = this.store.db.prepare(`SELECT seq, value ->> '$.type' AS type FROM cluster_event
+      WHERE group_id=? AND value ->> '$.data.source'='delivery.completed' AND value ->> '$.data.manifest_hash'=?
+      AND value ->> '$.type' IN ('orchestrator.message','orchestrator.notice_failed') ORDER BY seq DESC LIMIT 1`).get(id, hash)
+    return row?.type === 'orchestrator.notice_failed' ? Number(row.seq) : undefined
+  }
+  retryDelivery(id: string, input: unknown, identity: CommandIdentity) {
+    const { manifest_hash: hash, failure_seq: seq } = z.object({
+      manifest_hash: z.string().min(1).max(128), failure_seq: z.number().int().positive(),
+    }).strict().parse(input)
+    return this.store.atomic(() => {
+      const { task, delivery } = this.engine.taskGroup(id, identity.actor)
+      const manifest = delivery?.manifest
+      if (!identity.idempotency_key.trim() || identity.idempotency_key.length > 200) throw new ClusterError(400, 'idempotency_key_required', '请提供有效幂等键。')
+      if (this.closed || task.stage !== 'completed' || !task.plan_id || !manifest || manifest.hash !== hash
+        || !manifest.completed_at && !manifest.confirmed_at || this.deliveryFailure(id, hash) !== seq
+        || manifest.plan_hash !== this.store.cluster.plans.get(task.plan_id)?.hash)
+        throw new ClusterError(409, 'stale_delivery', '收尾记录已更新，请刷新当前交付。')
+      const key = 'delivery:' + hash + ':retry:' + seq
+      if (!this.memoryEffects.pending('communication', key)) {
+        if (this.communicationStatus(id, identity.actor)) throw new ClusterError(409, 'report_pending', '总控正在整理汇报。')
+        this.memoryEffects.enqueue('communication', key, { taskId: id, planId: task.plan_id, manifestHash: hash, retryOf: seq })
+      }
+      return { queued: true as const }
+    })
+  }
+  /** A completed manifest authorizes only the tool-free receipt. */
   private queueDeliveryNotice(id: string): void {
     const group = this.store.cluster.groups.get(id), manifest = this.store.cluster.deliveries.get(id)?.manifest
     if (!group || group.deleted_at || group.stage !== 'completed' || !group.plan_id || !(manifest?.completed_at || manifest?.confirmed_at)
@@ -622,11 +694,12 @@ export class Orchestrator {
     this.memoryEffects.enqueue('communication', key, { taskId: id, planId: group.plan_id, manifestHash: manifest.hash })
   }
   private async communicateDelivery(payload: Extract<EffectPayloads['communication'], { manifestHash: string }>, signal: AbortSignal): Promise<void> {
-    const key = `delivery:${payload.manifestHash}`
+    const key = 'delivery:' + payload.manifestHash + (payload.retryOf ? ':retry:' + payload.retryOf : '')
     const current = () => {
       const group = this.store.cluster.groups.get(payload.taskId), manifest = this.store.cluster.deliveries.get(payload.taskId)?.manifest
       return group && !group.deleted_at && group.stage === 'completed' && group.plan_id === payload.planId
         && (manifest?.completed_at || manifest?.confirmed_at) && manifest.hash === payload.manifestHash
+        && (!payload.retryOf || this.deliveryFailure(group.id, manifest.hash) === payload.retryOf)
         && manifest.plan_hash === this.store.cluster.plans.get(payload.planId)?.hash ? group : undefined
     }
     const recorded = (prefix: string) => this.store.db.prepare('SELECT 1 FROM cluster_memory_entry WHERE group_id=? AND entry_key=?')
@@ -654,7 +727,7 @@ export class Orchestrator {
         const latest = current()
         if (!latest || recorded('communication-reply:')) return
         this.memory.record(latest.id, { scope: '', key: 'communication-reply:' + key, kind: 'agent.reply', actor: 'orchestrator',
-          role: 'orchestrator', trust: 'context', content: output.reply, thread_id: result.thread_id, turn_id: result.turn_id,
+          role: 'orchestrator', trust: 'context', content: output.reply, ...outputOrigin(master.runtime, result),
           file_changes_ref: bindFileChanges(this.store, latest.id, latest.owner, key),
           blocks: prepareVisuals(this.store, { id: latest.id, owner: latest.owner }, output.blocks, output.reply) })
         latest.reply = output.reply; latest.version++; this.store.cluster.groups.save(latest)
@@ -669,7 +742,10 @@ export class Orchestrator {
         if (!latest || recorded('communication-reply:')) return
         const settings = this.settings(), secrets = settings.providerSecrets()
         const { reason, diagnostic } = planningError(error, 'runtime', undefined, secrets)
-        const message = '任务已完成，但总控收尾汇报失败：' + reason + '。交付结果保留，可向总控询问成果。'
+        const manifest = this.store.cluster.deliveries.get(latest.id)!.manifest!
+        const verification = manifest.verification === 'not_requested' ? '未安排独立核验' : '交付清单核验通过'
+        const message = '任务已完成，但总控收尾汇报失败。已保留 ' + manifest.artifact_ids.length + ' 份成果，'
+          + manifest.check_ids.length + ' 条核验记录。' + verification + '。具体业务验收结论请查看报告。\n' + reason
         this.memory.record(latest.id, { scope: MASTER_MEMORY_SCOPE, key: 'communication-reply:' + key, kind: 'communication.failed',
           actor: 'host', trust: 'context', content: message })
         this.store.cluster.events.add({ task_group_id: latest.id, at: new Date().toISOString(), version: latest.version,
@@ -731,13 +807,13 @@ export class Orchestrator {
         if (!payload.requestId && latest.group.stage === 'completed') {
           // Preserve the generated original, then let the manifest-bound receipt explain the new state.
           this.memory.record(group.id, { scope: MASTER_MEMORY_SCOPE, key: 'communication-output:' + key, kind: 'model.output',
-            actor: 'orchestrator', trust: 'context', content: JSON.stringify(output), thread_id: result.thread_id, turn_id: result.turn_id })
+            actor: 'orchestrator', trust: 'context', content: JSON.stringify(result.output), ...outputOrigin(master.runtime, result) })
           this.queueDeliveryNotice(group.id)
           return
         }
         const text = [output.reply, ...output.questions.map(item => item.question)].join('\n\n')
         this.memory.record(group.id, { scope: '', key: 'communication-reply:' + key, kind: 'agent.reply', actor: 'orchestrator', blocks: prepareVisuals(this.store, { id: group.id, owner: group.owner }, output.blocks, output.reply),
-          role: 'orchestrator', trust: 'context', content: text, thread_id: result.thread_id, turn_id: result.turn_id })
+          role: 'orchestrator', trust: 'context', content: text, ...outputOrigin(master.runtime, result) })
         if (latest.request) {
           latest.request.communication = { state: 'ready', reply: output.reply, questions: output.questions }
           this.store.tickets.save(latest.ticket)
@@ -800,9 +876,11 @@ export class Orchestrator {
           || current.planning.state !== 'running' || current.planning.kind !== 'plan' || group.project_id && (!bound || bound.deleted_at || bound.owner !== group.owner
           || bound.working_directory !== directory)) throw new Error('规划探查的项目绑定或当前轮次已失效。')
       }
-      const nativeAudit: NativeSession['event'] = (type, data) => {
-        if (['native.tool', 'session.permissions', 'session.tool_policy'].includes(type)) this.memory.record(group.id, {
+      const nativeAudit: NativeSession['event'] = (type, data, thread) => {
+        const source = masterAuditSource(type, data, master.runtime)
+        if (source) this.memory.record(group.id, {
           scope: MASTER_MEMORY_SCOPE, key: 'planning-native:' + job.id + ':' + randomUUID(), kind: 'planning.native_tool', actor: 'host', role: 'orchestrator', trust: 'context',
+          thread_id: thread, native_history: source === 'tool' ? nativeHistory(master.runtime, source, thread) ?? null : null,
           content: JSON.stringify({ type, data }).slice(0, 16000) })
       }
       let probe: PlanningProbe | undefined, probeUnavailable = false
@@ -831,16 +909,16 @@ export class Orchestrator {
         available_agents: (formal ? children.filter(agent => agent.enabled) : []).map(agent => ({ id: agent.id, name: agent.name, role: agent.role,
           description: agent.description, runtime: agent.runtime, model: agent.model || settings.runtime(agent.runtime).model,
           skills: settings.resolveAgentSkills(agent).skills.map(skill => ({ name: skill.name })) })) }
-      const enabled = !!group.project_id && !['self_check', 'diagnostic'].includes(job.kind)
+      const enabled = !['self_check', 'diagnostic'].includes(job.kind) && hasProjectHistory(this.store, group)
       const manageSkills = !formal && !['self_check', 'diagnostic'].includes(job.kind)
       const wrapped = formal || manageSkills
       // App Server structured outputs require an object at the root; the action/final union lives inside it.
-      const schema = wrapped ? { type: 'object', additionalProperties: false, properties: {
-        response: { anyOf: [formal ? planOutput : CHAT_OUTPUT, ...(enabled ? HistoryQuerySchema.options.map(option => z.toJSONSchema(option)) : []),
+      const schema = wrapped ? markHostEnvelope({ type: 'object', additionalProperties: false, properties: {
+        response: { anyOf: [formal ? planOutput : CHAT_OUTPUT, ...(enabled ? HistoryQuerySchema.options.map(option => z.toJSONSchema(option)) : [z.toJSONSchema(currentReadSchema(group.id)), z.toJSONSchema(currentIndexSchema(group.id))]),
           ...(probe ? PlanningProbeActionSchema.options.map(option => z.toJSONSchema(option)) : []),
           ...(web ? [z.toJSONSchema(PlanningWebActionSchema)] : []),
           ...(manageSkills ? SkillActionSchema.options.map(option => z.toJSONSchema(option)) : [])] },
-      }, required: ['response'] } : formal ? planOutput : CHAT_OUTPUT
+      }, required: ['response'] }) : formal ? planOutput : CHAT_OUTPUT
       const history_results: { request: unknown; result: unknown }[] = [], read = new Set<number>()
       const skill_results: { request: unknown; result: unknown }[] = []
       const project_probe_results: { request: unknown; result: unknown }[] = []
@@ -862,9 +940,10 @@ export class Orchestrator {
           ...(manageSkills ? { skill_capability: { library: { version: settings.skills().version,
             items: settings.skills().items.map(({ id, name, description }) => ({ id, name, description })) }, max_actions: 8 },
             ...(skill_results.length ? { skill_results } : {}) } : {}),
-          ...(enabled ? { history_capability: { project_id: group.project_id, max_queries: 8 },
-            ...(history_results.length ? { history_results } : {}) } : {}) }), schema, signal, { ...settings.reasoning(master), input_id: job.id, mode: formal ? 'plan' : 'agent', prompt_purpose: job.kind,
-              context_protocol: [formal ? MASTER_READONLY_INSTRUCTIONS : '', enabled ? HISTORY_PROTOCOL : '', manageSkills ? SKILL_PROTOCOL : '', probe ? PLANNING_PROBE_PROTOCOL : '', web ? PLANNING_WEB_PROTOCOL : '', VISUAL_PROTOCOL].filter(Boolean).join('\n'),
+          ...(enabled ? { history_capability: { project_id: group.project_id, max_queries: 8 } } : {}),
+          current_memory_capability: { task_id: group.id, max_queries: 8 }, ...(history_results.length ? { history_results } : {}) }), schema, signal, { ...settings.reasoning(master), input_id: job.id, mode: formal ? 'plan' : 'agent', prompt_purpose: job.kind,
+              context_protocol: [formal ? MASTER_READONLY_INSTRUCTIONS : '', CURRENT_MEMORY_PROTOCOL, enabled ? HISTORY_PROTOCOL : '', manageSkills ? SKILL_PROTOCOL : '', probe ? PLANNING_PROBE_PROTOCOL : '', web ? PLANNING_WEB_PROTOCOL : '',
+                job.kind === 'self_check' ? '' : formal ? VISUAL_PROTOCOL : CHAT_VISUAL_PROTOCOL].filter(Boolean).join('\n'),
               attachments: job.kind === 'self_check' ? [] : this.store.cluster.attachments.selected(job.attachment_ids ?? [], group.id, group.owner) }, native])
         phase = 'output'
         if (signal.aborted || this.closed || this.store.cluster.groups.get(group.id)?.planning?.state !== 'running') return
@@ -908,7 +987,7 @@ export class Orchestrator {
           continue
         }
         const request = HistoryQuerySchema.safeParse(result.output)
-        if (!enabled || !request.success) break
+        if (!request.success || !enabled && !(request.data.action !== 'search_history' && request.data.task_id === group.id)) break
         if (history_results.length >= 8) throw new Error('总控请求历史次数超过上限，请缩小查询范围后重试。')
         let value: HistoryResult | { error: string; message: string }
         try {
@@ -934,7 +1013,7 @@ export class Orchestrator {
       if ('steps' in output) for (const step of output.steps) for (const ref of step.references ?? [])
         if (ref.source_ids.some(seq => !read.has(seq))) throw new Error('总控请求引用尚未读取的历史原文。')
       if (formal) this.memory.record(group.id, { scope: MASTER_MEMORY_SCOPE, key: 'planning-output:' + job.id, kind: 'model.output', actor: 'orchestrator', role: 'orchestrator',
-        trust: 'context', content: JSON.stringify(result.output), thread_id: result.thread_id, turn_id: result.turn_id })
+        trust: 'context', content: JSON.stringify(result.output), ...outputOrigin(master.runtime, result) })
       if (job.kind === 'self_check') {
         // Every child role gets a fresh real session. One failure never skips the remaining roles.
         for (const agent of children) {
@@ -957,7 +1036,8 @@ export class Orchestrator {
       if (job.kind === 'self_check') (output as z.infer<typeof ChatOutputSchema>).reply = '子 Agent 可达性检查已结束，请查看各 Agent 的实际回执。'
       phase = 'save'
       if (!signal.aborted) this.engine.finishTaskPlanning(group.id, job.id, output,
-        { role: 'orchestrator', runtime: master.runtime, thread_id: result.thread_id, turn_id: result.turn_id },
+        { role: 'orchestrator', runtime: master.runtime, thread_id: result.thread_id, turn_id: result.turn_id,
+          native_output: job.kind === 'self_check' ? false : result.native_output },
         prepareVisuals(this.store, { id: group.id, owner: group.owner,
           ...native && native.environment?.kind !== 'docker' ? { directory: native.directory } : {} }, output.blocks, 'reply' in output ? output.reply : ''))
     } catch (error) {

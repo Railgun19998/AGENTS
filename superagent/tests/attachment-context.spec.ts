@@ -20,7 +20,7 @@ async function upload(name = '原件.txt', data: Buffer = Buffer.from('Strength=
 
 it('accepts more than eight mixed inputs across a chat and sends each source only in its own message', async () => {
   let calls = 0
-  const run = vi.fn<Reasoner['run']>(async (_role, _text, _schema, _signal, config) => ({ thread_id: 'native-' + ++calls, turn_id: crypto.randomUUID(),
+  const run = vi.fn<Reasoner['run']>(async (_role, _text, _schema, _signal, config, session) => ({ thread_id: session?.resumed_thread ?? 'native-' + ++calls, turn_id: crypto.randomUUID(),
     output: { response: answer(), attachment_notes: (config?.attachments ?? []).map(file => ({ attachment_id: file.id, summary: '已读取 ' + file.name })) } }))
   host = clusterHost({ run })
   const image = createCanvas(8, 8).toBuffer('image/png'), pdf = scanPdf(['SCOPED PDF 407'])
@@ -92,6 +92,7 @@ it('does not reattach a document on the next native host action within the same 
       : { response: { action: 'search_history', query: '旧记录', offset: 0 } } }
   })
   host = clusterHost({ run })
+  host.engine.createTaskGroup({ project_id: 'fixture-project', goal: '旧记录', title: '历史来源' }, { actor: 'local-owner', idempotency_key: 'history-source' })
   const ref = await upload()
   const first = await host.request('POST', 'conversations', { text: '查历史', project_id: 'fixture-project', attachment_ids: [ref.id] }, headers())
   await settled(first.body.conversation.id, 1)

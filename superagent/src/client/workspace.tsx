@@ -4,7 +4,7 @@ import { usePanel } from './provider.tsx'
 import { usePoll } from './api.ts'
 import { Button, Icon } from './controls.tsx'
 import { Message, useMutation } from './cluster-actions.tsx'
-import { assistantChatMessage, GroupChatMessages, TaskConversation, type ChatMessage } from './agents.tsx'
+import { assistantChatMessage, GroupChatMessages, ProgressToggle, TaskConversation, type ChatMessage } from './agents.tsx'
 import { steeringLabel } from './steering-status.ts'
 import STYLES from './fluent.css?raw'
 import { ProjectMenu } from './task-projects.tsx'
@@ -14,7 +14,7 @@ import { PermissionSelect, usePermissionDraft } from './workflow-permissions.tsx
 import { ChatToolInbox } from './chat-tools.tsx'
 import type { ConversationMessage, ChatInput } from '../cluster/conversations.ts'
 import { QueuedMessage } from './task-steering.tsx'
-import { useConversationPage } from './conversation-feed.ts'
+import { conversationProgressMessages, useConversationPage } from './conversation-feed.ts'
 import { qqDeliveryLabel } from '../cluster/qq-model.ts'
 import { useMessageOutbox, type MessageOutbox } from './message-outbox.ts'
 import type { AttachmentRef } from '../cluster/attachment-model.ts'
@@ -51,13 +51,15 @@ function chatMessages(messages: ConversationMessage[]): ChatMessage[] {
 }
 function ConversationView({ id, outbox }: { id: string; outbox: MessageOutbox }) {
   const { call } = usePanel(), page = useConversationPage(id)
+  const [progressCollapsed, setProgressCollapsed] = useState(false)
   const [history, setHistory] = useState<ConversationMessage[]>([]), [before, setBefore] = useState<number>(), [hasOlder, setHasOlder] = useState(false)
   const [loadingOlder, setLoadingOlder] = useState(false), [historyError, setHistoryError] = useState('')
   const [references, setReferences] = useState<AttachmentRef[]>([])
   const scroll = useRef<HTMLDivElement>(null), follow = useRef(true), anchor = useRef<{ top: number; height: number }>()
   const action = useMutation(page.reload), chat = page.data?.conversation
   const rows = useMemo(() => [...new Map([...history, ...(page.data?.messages ?? [])].map(message => [message.id, message])).values()].sort((a, b) => a.seq - b.seq), [history, page.data?.messages])
-  const messages = useMemo(() => outbox.merge(chatMessages(rows), id), [rows, outbox.entries, id])
+  const messages = useMemo(() => outbox.merge([...chatMessages(rows), ...conversationProgressMessages(page.data?.tools?.events ?? [], id,
+    new Set(rows.filter(row => ['failed','cancelled','replied','unknown'].includes(row.state)).map(row => row.id)))], id), [rows, page.data?.tools?.events, outbox.entries, id])
   useLayoutEffect(() => {
     if (!scroll.current) return
     if (anchor.current) { scroll.current.scrollTop = anchor.current.top + scroll.current.scrollHeight - anchor.current.height; anchor.current = undefined }
@@ -77,19 +79,19 @@ function ConversationView({ id, outbox }: { id: string; outbox: MessageOutbox })
   }
   const olderAvailable = before === undefined ? page.data?.has_older : hasOlder
   const busy = rows.some(message => ['queued', 'running', 'steering'].includes(message.state))
-  return <>{!chat?.task_id && !chat?.history_task_id && <header className="fc-section-heading fc-conversation-heading"><h2>{chat?.title ?? '正在读取对话…'}</h2><div className="fc-actions"><Button aria-label="刷新协作消息" title="刷新协作消息" icon={<Icon name="refresh" />} onClick={() => { void page.reload() }} /><TaskAttachmentList id={id} conversation toolbar toolEvents={page.data?.tools?.events}
+  return <>{!chat?.task_id && !chat?.history_task_id && <header className="fc-section-heading fc-conversation-heading"><h2>{chat?.title ?? '正在读取对话…'}</h2><div className="fc-actions"><ProgressToggle collapsed={progressCollapsed} onChange={setProgressCollapsed} /><Button aria-label="刷新协作消息" title="刷新协作消息" icon={<Icon name="refresh" />} onClick={() => { void page.reload() }} /><TaskAttachmentList id={id} conversation toolbar toolEvents={page.data?.tools?.events}
     onReference={file => { if (!references.some(item => item.id === file.id)) setReferences([...references, file]) }} /></div></header>}
     {(page.error || action.error || historyError) && <Message error>{page.error?.message ?? (action.error || historyError)}</Message>}
     {!chat?.task_id && !chat?.history_task_id && <AttachmentProgress id={id} />}
     {olderAvailable && !chat?.task_id && !chat?.history_task_id && <Button variant="ghost" disabled={loadingOlder} onClick={() => { void older() }}>加载更早消息</Button>}
-    {!chat && messages.length > 0 && <section className="fc-conversation is-chat" aria-label="Agent 对话"><div className="fc-conversation-scroll" ref={scroll}><GroupChatMessages id={id} messages={messages} /></div></section>}
+    {!chat && messages.length > 0 && <section className="fc-conversation is-chat" aria-label="Agent 对话"><div className="fc-conversation-scroll" ref={scroll}><GroupChatMessages id={id} messages={messages} progressCollapsed={progressCollapsed} /></div></section>}
     {chat && <>
       {!chat.task_id && <ChatToolInbox id={id} tools={page.data?.tools} changed={page.reload} />}
       {chat.task_id || chat.history_task_id ? <TaskConversation key={chat.task_id ?? chat.history_task_id} id={(chat.task_id ?? chat.history_task_id)!} chatOnly compose={!!chat.task_id} approvals={!!chat.task_id} title={chat.title} intro={messages} toolEvents={page.data?.tools?.events}
         originalHistory={{ has_older: !!olderAvailable, loading: loadingOlder, load: older }} />
         : <section className="fc-conversation is-chat" aria-label="Agent 对话">
           <div className="fc-conversation-scroll" ref={scroll} onScroll={event => { const el = event.currentTarget; follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64; if (el.scrollTop < 48 && !follow.current && olderAvailable) void older() }}>
-            <GroupChatMessages id={id} messages={messages} />
+            <GroupChatMessages id={id} messages={messages} progressCollapsed={progressCollapsed} />
           </div>
         </section>}
       {!chat.task_id && <ChatComposer id={id} projectId={chat.project_id} busy={busy} outbox={outbox} references={references} setReferences={setReferences} beforeSend={() => { follow.current = true }} created={() => {}} changed={page.reload}

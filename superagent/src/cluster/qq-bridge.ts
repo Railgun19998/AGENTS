@@ -1,4 +1,5 @@
 /** One bound QQ owner routes into the existing master inbox; no independent bot model. */
+import { traceInput } from './input-read-guard.ts'
 import { randomBytes, randomUUID, createHash } from 'node:crypto'
 import { z } from 'zod'
 import type { Store } from '../app/store.ts'
@@ -400,6 +401,7 @@ export class QQBridge {
         const queued = this.store.keys(imageInbox).some(key => { const entry = this.store.get(key)!; return entry.state === 'queued' && entry.row.target.id === target!.id && entry.row.target.kind === target!.kind })
         if (images.length || queued) {
           this.store.set(imageInbox(id), { row, text: content, images, state: 'queued' })
+          traceInput(id, 'queued')
           this.effects.enqueue('qq_receive', id, { id, scope: row.target.kind + ':' + row.target.id })
         } else this.store.atomic(() => this.submit(row, content))
         if (text === '发送草稿') this.store.delete(draftKey)
@@ -413,6 +415,7 @@ export class QQBridge {
     if (!alive()) { entry.state = 'cancelled'; this.store.set(imageInbox(id), entry); return }
     try {
       const ids = await this.images.receive(id, entry.images, alive)
+      traceInput(id, 'saved')
       if (!alive()) { entry.state = 'cancelled'; this.store.set(imageInbox(id), entry); return }
       const results = this.store.get<{ name: string; id?: string; error?: string }[]>('qq-attachment-results:' + id) ?? []
       const failures = results.filter(file => file.error)
@@ -452,6 +455,7 @@ export class QQBridge {
           { actor: this.owner, idempotency_key: 'qq-steer:' + row.id }).catch(() => {}) })
       }
     }
+    traceInput(row.id, 'submitted', row.message_id)
     this.store.set(inbound(row.id), row)
   }
   private message(row: QQInbound): ConversationMessage | TaskMessage | undefined {

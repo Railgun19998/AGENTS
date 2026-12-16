@@ -237,6 +237,60 @@ it('shows the current CLI email and plan inside its saved connection configurati
   await act(async () => [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === '刷新账号')!.click()); await flush()
   expect(call).toHaveBeenLastCalledWith('GET runtime-profiles/:id/account', { id: 'codex_app_server', query: { refresh: '1' } })
 })
+it('shows the cached account immediately on reopening and never polls on a timer or visibility change', async () => {
+  const profile: RuntimeProfile = { id: 'antigravity_cli', label: 'Antigravity', status: 'integrated', detail: '',
+    configuration: { version: 0, path: 'saved-agy.exe', model: '', api_key_env: '' } }
+  call.mockResolvedValue({ status: 'available', email: 'cached@example.com', plan: 'Google AI Pro', detail: '', checked_at: '2026-12-12T00:00:00Z' })
+  await act(async () => root.render(<RuntimeCard profile={profile} changed={async () => {}} />))
+  const toggle = () => container.querySelector<HTMLButtonElement>('.fc-profile-toggle')!
+  await act(async () => toggle().click()); await flush()
+  vi.useFakeTimers()
+  await act(async () => { await vi.advanceTimersByTimeAsync(300000); document.dispatchEvent(new Event('visibilitychange')) })
+  expect(call).toHaveBeenCalledTimes(1)
+  await act(async () => toggle().click())
+  call.mockImplementation(() => new Promise(() => {}))
+  await act(async () => toggle().click())
+  const account = container.querySelector('[aria-label="当前接入账号"]')!
+  expect(account.textContent).toContain('cached@example.com'); expect(account.textContent).not.toContain('正在读取 CLI 登录账号')
+})
+it('keeps the cached account visible when a refresh request fails and replaces it on confirmed logout', async () => {
+  call.mockResolvedValue({ status: 'available', email: 'cached@example.com', detail: '', checked_at: '2026-12-12T00:00:00Z' })
+  await act(async () => root.render(<RuntimeCard changed={async () => {}} profile={{ id: 'codex_app_server', label: 'Codex', status: 'integrated', detail: '' }} />))
+  await act(async () => container.querySelector<HTMLButtonElement>('.fc-profile-toggle')!.click()); await flush()
+  const refresh = () => [...container.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === '刷新账号')!
+  call.mockRejectedValueOnce(new Error('private transport error'))
+  await act(async () => refresh().click()); await flush()
+  expect(container.textContent).toContain('cached@example.com'); expect(container.textContent).toContain('刷新失败')
+  expect(container.textContent).not.toContain('private transport error')
+  call.mockResolvedValueOnce({ status: 'logged_out', detail: '当前 CLI 未登录账号。', checked_at: '2026-12-12T01:00:00Z' })
+  await act(async () => refresh().click()); await flush()
+  expect(container.textContent).toContain('未登录'); expect(container.textContent).not.toContain('cached@example.com')
+})
+it('restores the account after a full remount and drops it when the resolved CLI entry changes', async () => {
+  const profile: RuntimeProfile = { id: 'antigravity_cli', label: 'Antigravity', status: 'integrated', detail: '',
+    entry: { path: 'old-agy.exe', source: 'path', available: true } }
+  call.mockResolvedValue({ status: 'available', email: 'old@example.com', detail: '', checked_at: '2026-12-12T00:00:00Z' })
+  await act(async () => root.render(<RuntimeCard profile={profile} changed={async () => {}} />))
+  await act(async () => container.querySelector<HTMLButtonElement>('.fc-profile-toggle')!.click()); await flush()
+  act(() => root.unmount()); root = createRoot(container)
+  let finish!: (value: unknown) => void
+  call.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  await act(async () => root.render(<RuntimeCard profile={profile} changed={async () => {}} />))
+  await act(async () => container.querySelector<HTMLButtonElement>('.fc-profile-toggle')!.click())
+  expect(container.textContent).toContain('old@example.com')
+  call.mockResolvedValue({ status: 'available', email: 'new@example.com', detail: '', checked_at: '2026-12-12T01:00:00Z' })
+  await act(async () => root.render(<RuntimeCard profile={{ ...profile, entry: { ...profile.entry!, path: 'new-agy.exe' } }} changed={async () => {}} />))
+  await flush()
+  await act(async () => finish({ status: 'available', email: 'late-old@example.com', detail: '', checked_at: '' }))
+  expect(container.textContent).toContain('new@example.com'); expect(container.textContent).not.toContain('old@example.com')
+})
+it('ignores malformed account storage and still reads the saved CLI entry', async () => {
+  localStorage.setItem('agents.runtime-account.v1.antigravity_cli', '{broken')
+  call.mockResolvedValue({ status: 'available', email: 'valid@example.com', detail: '', checked_at: '' })
+  await act(async () => root.render(<RuntimeCard changed={async () => {}} profile={{ id: 'antigravity_cli', label: 'Antigravity', status: 'integrated', detail: '' }} />))
+  await act(async () => container.querySelector<HTMLButtonElement>('.fc-profile-toggle')!.click()); await flush()
+  expect(container.textContent).toContain('valid@example.com')
+})
 it('renders AGY quota groups, real zero credits, partial failure and its current CLI account', async () => {
   call.mockResolvedValueOnce([{ id: 'antigravity', label: 'Google · Antigravity', runtimes: ['antigravity_cli'], models: [], kind: 'quota', status: 'available',
     source: 'Antigravity CLI', detail: '模型组限额已读取，AI Credits 暂时无法查询。', checked_at: '', balances: [],

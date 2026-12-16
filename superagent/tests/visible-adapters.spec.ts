@@ -4,6 +4,7 @@ import { CodexReasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import { NativeCli } from '../src/executor/adapters/cli-native.ts'
 import { visibleReasoner } from '../src/executor/adapters/visible-output.ts'
 import type { ReasoningConfiguration } from '../src/cluster/configuration-model.ts'
+import { markHostEnvelope } from '../src/executor/adapters/host-envelope.ts'
 it.each(['codex', 'claude'] as const)('separates %s explicit intermediate output from final JSON and internal thought', async runtime => {
   const emit = vi.fn(), config: ReasoningConfiguration = { runtime: { version: 0, path: '', model: '', api_key_env: '' },
     agent: { id: 'orchestrator', role: 'orchestrator', name: 'Master', description: '', version: 0, runtime: runtime === 'codex' ? 'codex_app_server' : 'claude_cli',
@@ -26,9 +27,9 @@ it.each(['direct', 'action', 'wrapped'])('sends Codex an object root and preserv
       model: '', enabled: true, agent_md: '', skills: [], prompts: [] }, visible_output: { input_id: 'root', emit } }
   const report = { type: 'object', additionalProperties: false, properties: { state: { type: 'string', enum: ['ready'] }, summary: { type: 'string' },
     value: { type: ['number', 'null'] }, blocks: { type: 'array', items: { type: 'string' } } }, required: ['state', 'summary', 'value'] }
-  const schema = mode === 'wrapped' ? { type: 'object', additionalProperties: false, properties: { response: report,
-    attachment_notes: { type: 'array', items: { type: 'string' } } }, required: ['response', 'attachment_notes'] } : report
-  const before = structuredClone(schema)
+  const schema = mode === 'wrapped' ? markHostEnvelope({ type: 'object', additionalProperties: false, properties: { response: report,
+    attachment_notes: { type: 'array', items: { type: 'string' } } }, required: ['response', 'attachment_notes'] }) : report
+  const before = { ...schema, ...structuredClone(schema) }
   const adapter = visibleReasoner(new CodexReasoner({ binary: process.execPath,
     prefix: [resolve('tests/fixtures/codex-server.mjs'), 'visible-union-' + mode], timeout_ms: 5000 }))
   const result = await adapter.run('researcher', JSON.stringify({ goal: 'original goal' }), schema, new AbortController().signal, config)

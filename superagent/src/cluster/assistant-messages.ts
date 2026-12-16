@@ -5,12 +5,19 @@ import type { ConversationMessage } from './conversations.ts'
 import { VisibleMessageSchema, type VisibleMessageAction, type VisibleOutputContext } from '../executor/adapters/visible-output.ts'
 import type { VisualBlock } from './visual-model.ts'
 import { appendMemory } from './memory-store.ts'
+import { nativeHistory, type NativeHistory } from './memory-model.ts'
+import type { AgentRole, RuntimeId } from './model.ts'
 
-export interface AssistantMessage {
+export interface AssistantAttribution {
+  agent_name?: string; role?: AgentRole; ticket_id?: string; assignment_id?: string
+  step_index?: number; step_title?: string; attempt?: number
+}
+export interface AssistantMessage extends AssistantAttribution {
   id: string; scope: string; input_id: string; parent_input_id: string; run_id: string; seq: number; revision: number
   action_id: string; action_revision: number; text: string; state: 'streaming' | 'completed' | 'interrupted'
   kind: 'intermediate' | 'final'; completes_input: boolean; created_at: string; completed_at?: string
   thread_id?: string; native_message_id?: string; agent_id?: string; blocks?: VisualBlock[]
+  native_history?: NativeHistory
 }
 export interface OutputInput {
   id: string; scope: string; parent_input_id: string; run_id: string; created_at: string; closed_at?: string
@@ -42,8 +49,10 @@ function saveMessage(store: Store, message: AssistantMessage) {
   if (task && message.kind === 'intermediate') store.cluster.events.add({ task_group_id: task.id, at: new Date().toISOString(), version: task.version,
     type: 'assistant.message', data: { ...message } })
   if (message.state === 'completed' && message.kind === 'intermediate') appendMemory(store.memory, { task_group_id: message.scope, scope: '@master',
-    key: 'assistant-message:' + message.id, kind: 'agent.reply', actor: message.agent_id ?? 'orchestrator', role: 'orchestrator', trust: 'context',
-    content: message.text, at: message.completed_at ?? message.created_at, source_ids: [] })
+    key: 'assistant-message:' + message.id, kind: 'agent.reply', actor: message.agent_id ?? 'orchestrator', trust: 'context',
+    agent_id: message.agent_id, role: message.role ?? (!message.agent_id || message.agent_id === 'orchestrator' ? 'orchestrator' : undefined),
+    ticket_id: message.ticket_id, assignment_id: message.assignment_id,
+    content: message.text, at: message.completed_at ?? message.created_at, source_ids: [], thread_id: message.thread_id, native_history: message.native_history })
 }
 export function recordAssistantFinal(store: Store, scope: string, inputId: string, text: string, blocks?: VisualBlock[]) {
   return store.atomic(() => {
@@ -71,7 +80,8 @@ export function updateOutputReceipt(store: Store, scope: string, id: string, sta
   const input = getOutputInput(store, scope, id)
   if (input) store.set(inputKey(scope, id), { ...input, receipt: state, receipt_at: new Date().toISOString() })
 }
-export function createVisibleRun(store: Store, scope: string, root: string, agentId: string, signal: AbortSignal, validate: () => void) {
+export function createVisibleRun(store: Store, scope: string, root: string, agentId: string, signal: AbortSignal, validate: () => void,
+  runtime?: RuntimeId, attribution?: AssistantAttribution) {
   const runId = randomUUID(), inputs = new Set<string>(), now = () => new Date().toISOString()
   let active = true
   const register = (id: string) => {
@@ -103,10 +113,11 @@ export function createVisibleRun(store: Store, scope: string, root: string, agen
       const clock = 'assistant-message-seq:' + scope, seq = previous?.seq ?? (store.get<number>(clock) ?? 0) + 1
       if (!previous) store.set(clock, seq)
       const state = action.state ?? 'completed'
-      const message: AssistantMessage = { id, scope, input_id: action.reply_to_input_id, parent_input_id: root, run_id: runId, seq,
+      const message: AssistantMessage = { ...attribution, id, scope, input_id: action.reply_to_input_id, parent_input_id: root, run_id: runId, seq,
         revision: (previous?.revision ?? 0) + 1, action_id: action.id, action_revision: revision, text: action.text, state, kind: 'intermediate',
         completes_input: action.completes_input, created_at: previous?.created_at ?? now(), completed_at: state === 'completed' ? now() : undefined,
-        thread_id: source?.thread_id, native_message_id: source?.message_id, agent_id: agentId }
+        thread_id: source?.thread_id, native_message_id: source?.message_id, agent_id: agentId,
+        native_history: runtime && source?.native_output !== false ? nativeHistory(runtime, 'output', source?.thread_id) : undefined }
       saveMessage(store, message)
       store.set(inputKey(scope, action.reply_to_input_id), { ...input, message_ids: [...new Set([...input.message_ids, id])],
         ...state === 'completed' && action.completes_input ? { state: 'answered', closed_at: now() } : {} })

@@ -11,6 +11,7 @@ import type { ProxySettings } from './configuration-model.ts'
 export interface RuntimeAccount {
   status: 'available' | 'logged_out' | 'unavailable' | 'unsupported' | 'not_installed'
   email?: string; plan?: string; auth_method?: string; detail: string; checked_at: string
+  refresh_error?: { detail: string; checked_at: string }
 }
 const execute = promisify(execFile)
 const email = (value: unknown) => typeof value === 'string' && value.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value) ? value : undefined

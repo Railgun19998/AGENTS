@@ -17,7 +17,10 @@ it('persists queued guidance and later updates the promoted task message without
   expect(h.store.memory.entries.list(id).some(entry => entry.content === message.text)).toBe(false)
   for (const input of inbox.take()) input.confirm(guidanceAccepted)
   await vi.waitFor(() => expect(h.store.cluster.events.recent(id).filter(event => event.type === 'conversation.steered').at(-1)?.data.steering).toMatchObject({ state: 'delivered' }))
-  expect(h.store.memory.entries.list(id).filter(entry => entry.content === message.text)).toHaveLength(1)
+  expect(h.store.memory.entries.list(id).filter(entry => entry.content === message.text)).toMatchObject([{
+    key: 'conversation-user:' + message.id + ':0', thread_id: target.thread_id, turn_id: target.turn_id,
+    native_history: { runtime: target.runtime, source: 'steering' },
+  }])
   const replay = await taskSteering(h.store).send(id, { target_id: target.id, text: message.text }, { actor: 'local-owner', idempotency_key: accepted.steering!.key })
   expect(replay.state).toBe('delivered'); expect(steer).toHaveBeenCalledOnce()
   finish(); await h.effects.idle()
@@ -49,7 +52,11 @@ it('promotes a queued message to the original busy master once across concurrent
   const [first, second] = await Promise.all([h.request('POST', path, body, headers), h.request('POST', path, body, headers)])
   expect(first).toEqual(second)
   expect(first).toMatchObject({ status: 200, body: { state: 'steered', steering: { state: 'delivered', text: message.text, target: { thread_id: 'original-master', turn_id: 'original-turn' } } } })
-  expect(steer).toHaveBeenCalledOnce(); expect(steer).toHaveBeenCalledWith(message.text)
+  expect(steer).toHaveBeenCalledOnce()
+  expect(steer).toHaveBeenCalledWith(expect.stringContaining(message.text + '\n[AGENTS input_id=' + message.id + ';'))
+  expect(h.store.memory.entries.find!(id, 'conversation-user:' + message.id + ':0')).toMatchObject({
+    content: message.text, thread_id: target.thread_id, native_history: { runtime: target.runtime, source: 'steering' },
+  })
   expect((await h.request('GET', `task-groups/${id}/messages`)).body.items).toEqual([])
   expect(await h.request('POST', path, body, headers)).toEqual(first)
   expect((await h.request('POST', path, { target_id: 'changed' }, headers)).status).toBe(409)
@@ -145,7 +152,7 @@ it('enforces ownership, refuses already claimed messages, and does not redirect 
   expect((await h.request('POST', `task-groups/${id}/messages/${message.id}/withdraw`, {})).status).toBe(409)
 })
 
-it('promotes to an explicitly selected native worker, preserving one task, attempt, process and turn/start', async () => {
+it('delivers guidance to the original worker and supplies the queued attachment in its own batch', async () => {
   let finish!: () => void
   const run = vi.fn<Reasoner['run']>(async (_r, input, _s, signal) => {
     if (JSON.parse(input).purpose === 'master_communication') return { thread_id: 'communication', turn_id: 'reply', output: { reply: '已完成', questions: [] } }
@@ -165,14 +172,23 @@ it('promotes to an explicitly selected native worker, preserving one task, attem
   expect(result).toMatchObject({ status: 200, body: { state: 'steered', steering: { state: 'delivered', attachment_ids: [csv.id] } } })
   await h.effects.idle('launch')
   const protocol = readFileSync(join(h.directory, 'protocol.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
-  expect(protocol.filter(row => row.method === 'turn/start')).toHaveLength(1)
+  const turns = protocol.filter(row => row.method === 'turn/start')
+  expect(turns).toHaveLength(2)
+  expect(turns[0].params.input[0].text).not.toContain('score\\n407')
+  expect(turns[1].params.input[0].text).toContain('score\\n407')
   const steers = protocol.filter(row => row.method === 'turn/steer')
   expect(steers).toHaveLength(1); expect(steers[0].params).toMatchObject({ threadId: 'native-thread', expectedTurnId: 'native-turn' })
   expect(steers[0].params.input[0].text).toContain(message.text)
-  expect(steers[0].params.input[0].text).toContain('score\\n407')
-  expect(new Set(protocol.map(row => row.pid)).size).toBe(1)
+  expect(steers[0].params.input[0].text).not.toContain('score\\n407')
+  expect(steers[0].pid).toBe(turns[0].pid)
+  expect(result.body.steering.delivered_attachments ?? []).toEqual([])
+  expect(h.store.memory.entries.find!(id, 'conversation-user:' + message.id + ':0')).toMatchObject({
+    content: message.text, thread_id: target.thread_id, native_history: { runtime: target.runtime, source: 'steering' },
+  })
   expect(h.engine.taskGroup(id, 'local-owner').work_items).toMatchObject([{ attempts: 1, outcome: 'completed' }])
-  expect(h.store.cluster.grants.get(grant!.id)).toEqual(grant)
+  const { revoked_at, ...closedGrant } = h.store.cluster.grants.get(grant!.id)!
+  expect(closedGrant).toEqual(grant)
+  expect(revoked_at).toEqual(expect.any(String))
   finish(); await h.effects.idle()
   expect(run.mock.calls.filter(row => JSON.parse(row[1]).purpose === 'task_message').map(row => JSON.parse(row[1]).message)).toEqual(['本任务的总控长回复'])
 })

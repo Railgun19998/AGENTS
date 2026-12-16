@@ -11,12 +11,16 @@ import { memorySubject, type MemorySubject } from './memory-source.ts'
 export const HistoryQuerySchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('search_history'), query: z.string().trim().min(1).max(200), offset: z.number().int().min(0).max(10000) }).strict(),
   z.object({ action: z.literal('inspect_history'), task_id: z.string().min(1).max(100), after_seq: z.number().int().nonnegative() }).strict(),
-  z.object({ action: z.literal('read_history'), task_id: z.string().min(1).max(100), source_ids: z.array(z.number().int().positive()).min(1).max(6) }).strict(),
+  z.object({ action: z.literal('read_history'), task_id: z.string().min(1).max(100), source_ids: z.array(z.number().int().positive()).min(1).max(6),
+    offset: z.number().int().nonnegative().optional(), limit: z.number().int().min(1).max(12000).optional() }).strict(),
 ])
 export type HistoryQuery = z.infer<typeof HistoryQuerySchema>
+export const CURRENT_MEMORY_PROTOCOL = '工具投影的原文引用可用 read_history：task_id 必须等于当前任务/对话，source_ids 每次一个 seq，offset 从0开始，limit 最大12000；按 next_offset 续读，仅已保存片段可查，original_total_length=null 表示原始总长未知。工具索引 next_page 使用 inspect_history 按 after_seq 分页，仅列当前总控可见工具片段。不允许读取其他任务或工作项私有记忆。'
+export const currentReadSchema = (id: string) => HistoryQuerySchema.options[2].extend({ task_id: z.literal(id) })
+export const currentIndexSchema = (id: string) => HistoryQuerySchema.options[1].extend({ task_id: z.literal(id) })
 export interface HistoryCard { task_id: string; title: string; status: string; kind?: 'conversation'; reports: { seq: number; kind: string; preview: string }[] }
 export type HistoryResult = { items: HistoryCard[]; next_offset: number | null; memory_matches?: ProjectMemoryMatch[] } | { task: Omit<HistoryCard, 'reports'>; records: { seq: number; kind: string; preview: string }[]; next_seq: number | null }
-  | { entries: MemoryEntry[] }
+  | { entries: MemoryEntry[]; next_offset?: number | null; saved_length?: number; source_range?: { start: number; end: number }; original_total_length?: null }
 
 export function historySource(repo: Pick<Repositories, 'cluster' | 'memory'>, current: Pick<TaskGroup, 'id' | 'owner' | 'project_id'>, sourceId: string): MemorySubject {
   const source = memorySubject(repo, sourceId)
@@ -41,6 +45,28 @@ export class ProjectHistory {
   query(currentId: string, actor: string, input: unknown): HistoryResult {
     const request = HistoryQuerySchema.parse(input), current = memorySubject(this.store, currentId)
     if (!current || current.owner !== actor) throw new ClusterError(403, 'history_scope', '无权查询此任务的历史。')
+    if (request.action === 'inspect_history' && request.task_id === current.id) {
+      const project = current.project_id ? this.store.cluster.projects.get(current.project_id) : undefined
+      if (current.project_id && (!project || project.deleted_at || project.owner !== actor)) throw new ClusterError(403, 'history_scope', '当前项目已不可用。')
+      const rows = this.store.db.prepare(`SELECT seq,value FROM cluster_memory_entry WHERE group_id=? AND seq>? AND scope IN ('','@master')
+        AND value ->> '$.kind' IN ('planning.native_tool','discussion.native_tool') ORDER BY seq LIMIT 11`).all(current.id, request.after_seq)
+      const records = rows.slice(0, 10).map(row => this.preview({ ...JSON.parse(String(row.value)), seq: Number(row.seq) }))
+      return { task: this.card(current), records, next_seq: rows.length > 10 ? records.at(-1)!.seq : null }
+    }
+    if (request.action === 'read_history' && request.task_id === current.id) {
+      const project = current.project_id ? this.store.cluster.projects.get(current.project_id) : undefined
+      if (current.project_id && (!project || project.deleted_at || project.owner !== actor)) throw new ClusterError(403, 'history_scope', '当前项目已不可用。')
+      if (request.source_ids.length !== 1) throw new ClusterError(400, 'history_budget', '当前任务原文每次按一个编号分页读取。')
+      const entry = this.store.memory.entries.get(request.source_ids[0]!)
+      if (!entry || entry.task_group_id !== current.id || !['', MASTER_MEMORY_SCOPE].includes(entry.scope) || entry.kind === 'history.query')
+        throw new ClusterError(403, 'history_scope', '原文编号不属于当前总控可见范围。')
+      const start = request.offset ?? 0, end = Math.min(entry.content.length, start + (request.limit ?? 6000))
+      if (start > entry.content.length) throw new ClusterError(400, 'history_budget', '续读位置超出已保存原文。')
+      const result = { entries: [{ ...entry, content: entry.content.slice(start, end) }], saved_length: entry.content.length,
+        source_range: { start, end }, next_offset: end < entry.content.length ? end : null, original_total_length: null }
+      if (JSON.stringify(result).length > 24000) throw new ClusterError(400, 'history_budget', '本次读取过多，请缩小原文范围。')
+      return result
+    }
     if (!current.project_id) throw new ClusterError(403, 'history_scope', '请先由用户指定任务所属项目。')
     if (request.action === 'search_history') {
       // SQL filters project and owner BEFORE touching originals. Literal substring matching avoids wildcard injection.

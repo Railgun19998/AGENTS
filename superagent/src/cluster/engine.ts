@@ -5,7 +5,7 @@ import type { Repositories } from '../core/ports.ts'
 import type { Ticket } from '../core/model.ts'
 import type { EngineOptions } from '../core/part.ts'
 import { appendMemory } from './memory-store.ts'
-import { MASTER_MEMORY_SCOPE } from './memory-model.ts'
+import { MASTER_MEMORY_SCOPE, outputOrigin } from './memory-model.ts'
 import { localTrigger } from '../sources/local.ts'
 import { ApprovalSchema, AssignProjectSchema, ChatOutputSchema, CreateTaskSchema, EnvelopeSchema, GeneratedPlanSchema, GoalSchema, PlanSchema, RequestPlanSchema, VersionSchema } from './schema.ts'
 import { referenceEntries } from './history.ts'
@@ -189,7 +189,7 @@ export class ClusterCommands {
       group.stage = group.planning.kind === 'diagnostic' ? 'planning' : group.planning.kind === 'self_check' ? 'self_checked' : 'replied'
       if (group.planning.kind !== 'diagnostic') delete group.blocker
       appendMemory(this.repo.memory, { task_group_id: id, scope: '', key: 'reply:' + jobId, kind: 'agent.reply', actor: 'orchestrator',
-        role: 'orchestrator', trust: 'context', content: result.reply, blocks: blocks ?? result.blocks, at: this.now(), source_ids: [], thread_id: source.thread_id, turn_id: source.turn_id })
+        role: 'orchestrator', trust: 'context', content: result.reply, blocks: blocks ?? result.blocks, at: this.now(), source_ids: [], ...outputOrigin(source.runtime, source) })
       this.event(group, group.stage === 'self_checked' ? 'self_check.finished' : 'agent.replied', { thread_id: source.thread_id, turn_id: source.turn_id })
       return
     }

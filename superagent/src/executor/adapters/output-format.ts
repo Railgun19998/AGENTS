@@ -5,6 +5,7 @@ import type { ReasoningConfiguration } from '../../cluster/configuration-model.t
 import type { ReasoningResult } from './codex-reasoner.ts'
 import type { NativeSession } from './native-session.ts'
 import { visibleText } from './visible-output.ts'
+import { isHostEnvelope } from './host-envelope.ts'
 
 type Schema = Record<string, any>
 export class OutputFormatError extends Error {
@@ -38,7 +39,8 @@ export class OutputFormat {
     let validator = this.validators.get(schema)
     if (!validator) {
       validator = typeof schema === 'boolean' ? schema ? z.unknown() : z.never()
-        : z.fromJSONSchema(withoutDefaults({ ...this.schema.$defs ? { $defs: this.schema.$defs } : {}, ...schema }))
+        : z.fromJSONSchema(withoutDefaults({ ...schema,
+          ...(this.schema.$defs || schema.$defs ? { $defs: { ...schema.$defs, ...this.schema.$defs } } : {}) }))
       this.validators.set(schema, validator)
     }
     return validator
@@ -49,7 +51,7 @@ export class OutputFormat {
     if (this.accepts(schema, value)) return value
     schema = this.resolve(schema)
     // A single required response envelope can be restored without changing report facts.
-    if (schema.type === 'object' && schema.properties?.response && Object.keys(schema.properties).length === 1
+    if (isHostEnvelope(schema) && schema.type === 'object' && schema.properties?.response && Object.keys(schema.properties).length === 1
       && schema.required?.length === 1 && schema.required[0] === 'response'
       && value && typeof value === 'object' && !('response' in value) && this.accepts(schema.properties.response, value)) return { response: value }
     if (typeof value === 'string' && (schema.type === 'object' || schema.properties || schema.type === 'array' || schema.items)) {
@@ -126,7 +128,7 @@ export async function formattedRun(schema: Schema, signal: AbortSignal, timeoutM
       try {
         const output = format.read(raw)
         if (captured) format.preserve(baseline, output)
-        return { ...original, output }
+        return { ...original, output, ...(captured ? { native_output: false as const } : {}) }
       } catch (error) {
         if (!(error instanceof OutputFormatError)) throw error
         if (!captured) { baseline = error.value; captured = true }

@@ -17,6 +17,37 @@ async function ready(h: ReturnType<typeof host>, taskId: string) {
 }
 const protocol = (h: ReturnType<typeof host>) => readFileSync(join(h.directory, 'protocol.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
 
+it('keeps host and early events while omitting confirmed tool and assistant history on the next discussion', async () => {
+  const run = vi.fn<Reasoner['run']>(async (_r, input, _schema, _signal, config, session) => {
+    const thread = 'discussion-thread', root = JSON.parse(input).input_id
+    session!.event('native.tool', { marker: 'early-unbound', args: { thread_id: thread, native_history: { source: 'tool' } } })
+    session!.event('session.started', { thread_id: thread })
+    session!.event('native.tool', { marker: 'confirmed-tool' }, thread)
+    session!.event('session.permissions', { mode: 'ask' })
+    session!.event('session.tool_policy', { network_access: false })
+    config!.visible_output!.emit({ action: 'emit_user_message', id: 'intermediate', reply_to_input_id: root,
+      text: 'intermediate output', completes_input: false }, { thread_id: thread, message_id: 'actual-id' })
+    return { thread_id: thread, turn_id: root, output: { reply: 'final output', forward: null } }
+  })
+  const h = host({ run }), group = h.engine.createTaskGroup({ goal: '讨论', title: '讨论' }, identity()).task
+  h.effects.start()
+  for (const text of ['first', 'second']) {
+    const item = h.orchestrator.message(group.id, { text }, identity())
+    await h.effects.idle('master_message')
+    expect(message(h, group.id, item.id).state).toBe('replied')
+  }
+  const recent = JSON.parse(run.mock.calls[1]![1]).memory_context.recent
+  const payload = JSON.stringify(recent)
+  expect(payload).toContain('early-unbound')
+  expect(payload).toContain('session.permissions')
+  expect(payload).toContain('session.tool_policy')
+  for (const original of ['confirmed-tool', 'intermediate output', 'final output']) expect(payload).not.toContain(original)
+  const originals = h.store.memory.entries.list(group.id)
+  expect(originals.find(entry => entry.content === 'intermediate output')).toMatchObject({
+    thread_id: 'discussion-thread', native_history: { runtime: 'codex_app_server', source: 'output' },
+  })
+})
+
 it('accepts an explicit chat confirmation of the reviewed plan and scope in one control action', async () => {
   const run = vi.fn<Reasoner['run']>(async (_role, input) => {
     expect(JSON.parse(input)).toMatchObject({ available_controls: expect.arrayContaining(['approve_plan_and_execution']),

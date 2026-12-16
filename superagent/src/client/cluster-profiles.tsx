@@ -11,6 +11,8 @@ import { AgentSkillSelection } from './cluster-skills.tsx'
 import { AgentAvatar } from './agent-avatar.tsx'
 import { AgentAvatarEditor } from './agent-avatar-editor.tsx'
 import type { RuntimeCatalog, RuntimeModel } from '../cluster/configuration-model.ts'
+import type { RuntimeAccount } from '../cluster/runtime-account.ts'
+import { readRuntimeAccount, saveRuntimeAccount } from './runtime-account-cache.ts'
 
 const time = (at: string) => new Date(at).toLocaleString('zh-CN', { hour12: false })
 const CHECK_NAMES = { reachable: '已接通', available: '入口可用', failed: '检测失败', unsupported: '暂不支持此检查' }
@@ -51,12 +53,13 @@ function RuntimeEditor({ profile, changed }: { profile: RuntimeProfile; changed:
   }
   const api = isApiRuntime(profile.id), local = isLocalRuntime(profile.id)
   const desktopCodex = profile.id === 'codex_app_server' && path === 'codex-desktop'
+  const accountScope = JSON.stringify([profile.id, saved.path, profile.entry?.path ?? ''])
   return <form className="fc-form" onSubmit={event => { void submit(event) }}>
     {local && <label>接口名称<Input required value={label} maxLength={120} disabled={action.busy} onChange={event => setLabel(event.target.value)} /></label>}
     {profile.id === 'codex_app_server' && <label className="fc-checkbox" style={{ flexDirection: 'row', alignItems: 'center' }}><input type="checkbox" checked={desktopCodex} disabled={action.busy} onChange={event => { setPath(event.target.checked ? 'codex-desktop' : ''); setNotice('') }} />自动发现桌面版 Codex</label>}
     {desktopCodex ? <p className="fc-field-note">通过 Windows 安装信息定位，应用更新后自动使用新版。未安装桌面版时会提示入口不可用。</p> : <label>{api ? 'API 基础地址' : '可执行文件路径'}<Input value={path} disabled={action.busy} maxLength={2048} onChange={event => { setPath(event.target.value); setNotice('') }} placeholder={api ? 'https://api.deepseek.com' : profile.id === 'antigravity_cli' ? 'Google 官方 agy.exe 路径；留空从 PATH 查找' : '填写完整路径，留空使用系统默认入口'} /></label>}
     {!path && profile.entry?.path && <p className="fc-field-note">留空时使用：<code>{profile.entry.path}</code>（{ENTRY_NAMES[profile.entry.source]}）</p>}
-    {['codex_app_server', 'claude_cli', 'antigravity_cli'].includes(profile.id) && <RuntimeAccountInfo id={profile.id} version={saved.version} dirty={path !== saved.path} />}
+    {['codex_app_server', 'claude_cli', 'antigravity_cli'].includes(profile.id) && <RuntimeAccountInfo key={accountScope} id={profile.id} scope={accountScope} dirty={path !== saved.path} />}
     {local && <p className="fc-field-note">填写 OpenAI 兼容服务的基础地址，例如 Ollama：http://127.0.0.1:11434/v1，LM Studio：http://127.0.0.1:1234/v1。模型请求直连此地址；工具仍按会话权限调度。</p>}
     <label>默认模型<Input value={model} disabled={action.busy} maxLength={200} onChange={event => { setModel(event.target.value); setNotice('') }} placeholder={local ? '填写服务中已安装或已加载的模型 ID' : '留空使用运行时默认模型'} /></label>
     {api && <p className="fc-field-note" role="note">API 模型暂未实现上下文压缩。长对话或大量工具输出可能达到所选模型的上下文上限；届时请新建会话并交接必要资料。后台任务记忆和项目记忆仍可整理，不能代替当前会话的上下文压缩。</p>}
@@ -82,20 +85,32 @@ export function AddLocalRuntime({ changed }: { changed: () => Promise<unknown> }
     </form>}
   </section>
 }
-function RuntimeAccountInfo({ id, version, dirty }: { id: RuntimeProfile['id']; version: number; dirty: boolean }) {
-  const { call } = usePanel(), force = useRef(false), [busy, setBusy] = useState(false)
-  const { data, error, reload } = usePoll(() => {
-    const refresh = force.current; force.current = false
-    return call('GET runtime-profiles/:id/account', { id, ...refresh ? { query: { refresh: '1' } } : {} })
-  }, [id, version], 60000)
+function RuntimeAccountInfo({ id, scope, dirty }: { id: RuntimeProfile['id']; scope: string; dirty: boolean }) {
+  const { call } = usePanel(), [busy, setBusy] = useState(false), [failed, setFailed] = useState(false)
+  const [data, setData] = useState(() => readRuntimeAccount(id, scope)), current = useRef(data), generation = useRef(0)
+  const load = useCallback(async (refresh = false) => {
+    const epoch = generation.current
+    setBusy(true)
+    try {
+      const value = await call('GET runtime-profiles/:id/account', { id, ...refresh ? { query: { refresh: '1' as const } } : {} })
+      if (epoch !== generation.current) return
+      const previous = current.current
+      const next: RuntimeAccount = previous?.status === 'available' && ['unavailable', 'unsupported'].includes(value.status)
+        ? { ...previous, refresh_error: { detail: value.detail, checked_at: value.checked_at } } : value
+      current.current = next; saveRuntimeAccount(id, scope, next); setData(next); setFailed(false)
+    } catch { if (epoch === generation.current) setFailed(true) }
+    finally { if (epoch === generation.current) setBusy(false) }
+  }, [call, id, scope])
+  // A remount checks the host's durable snapshot once. No timer or visibility listener starts another CLI query.
+  useEffect(() => { void load(); return () => { generation.current++ } }, [load])
   return <div className="fc-runtime-account" role="status" aria-label="当前接入账号">
-    <div className="fc-section-heading"><strong>当前接入账号</strong><Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => {
-      force.current = true; setBusy(true); void reload().finally(() => setBusy(false))
-    }}>{busy ? '读取中…' : '刷新账号'}</Button></div>
-    {error ? <p>账号读取失败，请重试。</p> : !data ? <p>正在读取 CLI 登录账号…</p> : <>
+    <div className="fc-section-heading"><strong>当前接入账号</strong><Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => { void load(true) }}>{busy ? '读取中…' : '刷新账号'}</Button></div>
+    {!data ? <p>{failed ? '账号读取失败，请重试。' : '正在读取 CLI 登录账号…'}</p> : <>
       <p><strong>{data.email ?? (data.status === 'available' ? '已认证 · CLI 未提供账号邮箱' : data.status === 'logged_out' ? '未登录' : data.status === 'not_installed' ? 'CLI 未安装或路径不可用' : data.status === 'unsupported' ? '暂不支持读取账号' : '暂时无法读取账号')}</strong></p>
       {(data.plan || data.auth_method) && <p>{[data.plan, data.auth_method].filter(Boolean).join(' · ')}</p>}
       <small>{data.detail}</small>
+      {data.checked_at && <small>上次读取：{time(data.checked_at)}</small>}
+      {(failed || data.refresh_error) && <p>刷新失败，显示上次读取的账号。{data.refresh_error?.checked_at && ` 最近尝试：${time(data.refresh_error.checked_at)}。`}</p>}
     </>}
     {dirty && <small>显示的是已保存入口的账号；保存新路径后重新读取。</small>}
   </div>

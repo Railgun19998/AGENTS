@@ -1,6 +1,17 @@
 ﻿/** Durable task memory contracts. Summaries are derived context and never carry execution authority. */
 import { z } from 'zod'
 import type { AgentRole, RuntimeId } from './model.ts'
+import { isApiRuntime } from './model.ts'
+
+export interface NativeHistory { runtime: RuntimeId; source: 'output' | 'tool' | 'steering' }
+/** Only host writers with a native receipt call this. Never spread tool arguments into entry metadata. */
+export function nativeHistory(runtime: RuntimeId, source: NativeHistory['source'], thread?: string): NativeHistory | undefined {
+  if (thread?.trim() && !isApiRuntime(runtime)) return { runtime, source }
+}
+export function outputOrigin(runtime: RuntimeId, result: { thread_id: string; turn_id: string; native_output?: false }) {
+  return { thread_id: result.thread_id, turn_id: result.turn_id,
+    native_history: result.native_output === false ? null : nativeHistory(runtime, 'output', result.thread_id) ?? null }
+}
 
 export const MEMORY_BATCH_CHARS = 24000
 /** Background memory extraction is separate from the runtime's context compaction. */
@@ -19,6 +30,7 @@ export interface MemoryEntry {
   seq: number; task_group_id: string; scope: string; key: string; kind: string; actor: string; trust: 'user' | 'context'
   at: string; content: string; hash: string; source_ids: number[]
   blocks?: import('./visual-model.ts').VisualBlock[]
+  native_history?: NativeHistory | null
   file_changes_ref?: string
   conversation_state?: string
   role?: AgentRole; agent_id?: string; ticket_id?: string; assignment_id?: string; plan_hash?: string; thread_id?: string; turn_id?: string

@@ -1,6 +1,7 @@
 /** Per-call supplemental input; only confirmed consumption becomes delivered, and nothing is replayed. */
 import type { ModelAttachment } from '../../cluster/attachment-model.ts'
 import type { SteeringAck, SteeringDelivery } from './codex-reasoner.ts'
+import { inlineDelivery } from './native-session.ts'
 
 export interface GuidanceInput {
   text: string; attachments?: ModelAttachment[]
@@ -17,7 +18,10 @@ export class GuidanceInbox {
     if (this.closed) return { state: 'rejected', code: 'turn_ended', message: '原活动调用已结束，未发送。' }
     if (this.pending.length + this.claimed.size >= 32) return { state: 'rejected', code: 'guidance_full', message: '当前调用的补充消息已达上限，请等待处理。' }
     const confirmation = new Promise<SteeringAck>(resolve => {
-      const input: GuidanceInput = { text, attachments, confirm: result => { this.claimed.delete(input); resolve(result) } }
+      const input: GuidanceInput = { text, attachments, confirm: result => {
+        this.claimed.delete(input)
+        resolve(result.state === 'delivered' && attachments?.length ? { ...result, delivered_attachments: inlineDelivery(attachments) } : result)
+      } }
       this.pending.push(input)
     })
     return { state: 'queued', code: this.delivery + '_queued', message: this.delivery === 'next_turn'

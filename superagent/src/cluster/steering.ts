@@ -8,13 +8,14 @@ import { digest } from './engine.ts'
 import { AttachmentIds } from './attachments.ts'
 import type { Conversation, ConversationMessage } from './conversations.ts'
 import { appendMemory } from './memory-store.ts'
-import { MASTER_MEMORY_SCOPE } from './memory-model.ts'
+import { MASTER_MEMORY_SCOPE, nativeHistory } from './memory-model.ts'
 import { saveConversationMessage } from './conversation-store.ts'
 import { createVisibleRun, updateOutputReceipt } from './assistant-messages.ts'
 import { visibleReasoner, VISIBLE_OUTPUT_PROTOCOL } from '../executor/adapters/visible-output.ts'
 
 export interface SteeringTarget {
   id: string; agent_id: string; label: string; runtime: RuntimeId; ticket_id?: string; assignment_id?: string
+  step_index?: number; step_title?: string; attempt?: number
   thread_id?: string; turn_id?: string; available: boolean; reason: string
   delivery?: LiveTurn['delivery']
   capabilities?: Reasoner['capabilities']
@@ -24,6 +25,7 @@ export interface SteeringReceipt {
   id: string; task_id: string; actor: string; key: string; hash: string; text: string; target: SteeringTarget
   state: 'pending' | 'queued' | 'delivered' | 'rejected' | 'unknown'; code: string; message: string
   attachment_ids?: string[]
+  delivered_attachments?: import('../executor/adapters/native-session.ts').AttachmentDelivery[]
   input_id?: string; parent_input_id?: string
 }
 const INPUT = z.object({ target_id: z.string().min(1).max(200), text: z.string().min(1).max(16000).refine(text => !!text.trim()), attachment_ids: AttachmentIds.optional() }).strict()
@@ -51,7 +53,12 @@ export class TaskSteering {
     const target: SteeringTarget = { ...recipient, id: `${this.host}:${randomUUID()}`, capabilities: adapter.capabilities, available: false,
       reason: adapter.supportsSteering ? '活动轮次正在启动。' : '此运行时尚未验证运行中引导能力。' }
     const root = args[4]?.input_id ?? recipient.assignment_id ?? randomUUID()
-    const output = createVisibleRun(this.store, taskId, root, recipient.agent_id, args[3], validate)
+    const { ticket_id, assignment_id, step_index, step_title, attempt } = recipient
+    const agent = args[4]?.agent
+    const output = createVisibleRun(this.store, taskId, root, recipient.agent_id, args[3], validate, recipient.runtime, {
+      role: args[0], agent_name: agent?.id === recipient.agent_id ? agent.name : undefined,
+      ticket_id, assignment_id, step_index, step_title, attempt,
+    })
     const entry = { taskId, target, validate, output, turn: undefined as LiveTurn | undefined }
     this.active.set(target.id, entry)
     const remember = () => {
@@ -108,12 +115,16 @@ export class TaskSteering {
         const row = this.store.db.prepare(`SELECT value FROM cluster_event WHERE group_id=? AND json_extract(value,'$.type') LIKE 'conversation.%'
           AND json_extract(value,'$.data.id')=? ORDER BY seq DESC LIMIT 1`).get(receipt.task_id, messageId)
         const message = row ? JSON.parse(String(row.value)).data : undefined
+        if (receipt.state === 'delivered' && message?.steering_key && message.text === receipt.text && message.steering_target_id === receipt.target.id
+          && receipt.key === 'queue-steer:' + messageId + ':' + digest(message.steering_key)) {
+          appendMemory(this.store.memory, { task_group_id: receipt.task_id, scope: MASTER_MEMORY_SCOPE, key: 'conversation-user:' + messageId,
+            kind: 'conversation.user', actor: receipt.actor, trust: 'user', content: receipt.text, thread_id: receipt.target.thread_id,
+            turn_id: receipt.target.turn_id, native_history: nativeHistory(receipt.target.runtime, 'steering', receipt.target.thread_id),
+            at: new Date().toISOString(), source_ids: [] })
+        }
         if (message?.state === 'steered' && message.steering?.id === receipt.id) {
           this.store.cluster.events.add({ task_group_id: receipt.task_id, at: new Date().toISOString(), version: task!.version,
             type: 'conversation.steered', data: { ...message, steering: receipt } })
-          if (receipt.state === 'delivered') appendMemory(this.store.memory, { task_group_id: receipt.task_id, scope: MASTER_MEMORY_SCOPE,
-            key: 'conversation-user:' + messageId, kind: 'conversation.user', actor: receipt.actor, trust: 'user', content: receipt.text,
-            at: new Date().toISOString(), source_ids: [] })
         }
       }
       if (task && receipt.key.startsWith('conversation-forward:')) {

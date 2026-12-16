@@ -452,6 +452,23 @@
 .fc-message-original { white-space: pre-wrap; overflow-wrap: anywhere; margin: 12px 0; padding: 16px; border: 1px solid var(--fc-stroke); border-radius: 6px; background: var(--fc-surface); color: var(--fc-text); font: 13px/1.7 Consolas, 'Microsoft YaHei UI', monospace; }
 .fc-chat-log article small { display: block; color: var(--fc-muted); font-size: 11px; margin-top: 6px; overflow-wrap: anywhere; }
 .fc-chat-log .is-user article > .fc-message-body { border-color: var(--fc-accent); }
+.fc-chat-log > li[data-work-color='0'] { --fc-work-color: #397eae; }
+.fc-chat-log > li[data-work-color='1'] { --fc-work-color: #558c63; }
+.fc-chat-log > li[data-work-color='2'] { --fc-work-color: #9272ad; }
+.fc-chat-log > li[data-work-color='3'] { --fc-work-color: #b27c3a; }
+.fc-chat-log > li[data-work-color='4'] { --fc-work-color: #ae6e86; }
+.fc-chat-log > li[data-work-color='5'] { --fc-work-color: #4e9292; }
+.fc-work-item-tag { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; padding: 2px 7px; border: 1px solid transparent; border-radius: 5px; background: color-mix(in srgb, var(--fc-work-color) 9%, var(--fc-surface)); color: var(--fc-text); font: inherit; font-size: 12px; cursor: pointer; overflow-wrap: anywhere; }
+.fc-work-item-tag i { width: 6px; height: 6px; flex-shrink: 0; border-radius: 50%; background: var(--fc-work-color); }
+.fc-work-item-tag[aria-pressed='true'] { border-color: var(--fc-work-color); background: color-mix(in srgb, var(--fc-work-color) 18%, var(--fc-surface)); }
+.fc-chat-log > .is-work-item-selected article { border-left: 2px solid var(--fc-work-color); padding-left: 10px; }
+.fc-chat-log > .is-work-item-muted { opacity: .55; }
+.is-chat .fc-chat-log article header > :is(.fc-work-separator, .fc-work-attempt, .fc-progress-label) { display: inline; }
+.fc-chat-log article header .fc-progress-label { padding: 1px 6px; border-radius: 4px; background: color-mix(in srgb, var(--fc-muted) 7%, var(--fc-surface)); font-size: 11px; }
+.fc-chat-log > .is-progress article > .fc-message-body { background: color-mix(in srgb, var(--fc-muted) 5%, var(--fc-surface)); border-color: transparent; padding: 8px 12px; color: var(--fc-muted); font-size: 13px; line-height: 1.65; text-align: left; }
+.fc-progress-preview { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; cursor: pointer; }
+.fc-progress-preview:hover { text-decoration: underline; text-decoration-style: dotted; text-underline-offset: 3px; }
+.fc-message-dialog pre.fc-message-preview { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
 .fc-message-body.dt-md, .fc-message-body .dt-md { display: block; font: inherit; line-height: 1.7; overflow-wrap: anywhere; }
 .fc-message-body.dt-md > :first-child, .fc-message-body .dt-md > :first-child { margin-top: 0; }
 .fc-message-body.dt-md > :last-child, .fc-message-body .dt-md > :last-child { margin-bottom: 0; }

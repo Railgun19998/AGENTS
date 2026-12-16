@@ -138,19 +138,21 @@ it('rejects forged artifact hashes without saving partial acceptance or completi
 it('reports verification problems through the master and handles discussion and rework through ordinary task messages', async () => {
   const h = await run(adapter('failed')), originalPlan = h.final.plan!, originalGrant = h.final.grant!
   const explanation = '独立核查未通过：两份成果仍有问题，请在聊天中说明修改要求。'
+  const masterThread = crypto.randomUUID()
+  const masterReply = (output: unknown) => ({ ...response(output), thread_id: masterThread })
   const master: Reasoner = { run: async (_role, input) => {
     const context = JSON.parse(input)
     if (context.purpose === 'master_communication') {
       expect(context.stage).toBe('verifying'); expect(context.blocker).toContain('尚未全部通过')
       expect(context.delivery_instruction).toContain('现有输入框')
-      return response({ reply: explanation, questions: [] })
+      return masterReply({ reply: explanation, questions: [] })
     }
     if (context.purpose === 'task_message') {
       expect(context.blocker).toContain('尚未全部通过'); expect(context.available_controls).toContain('replan')
-      return response({ reply: context.message === '哪里没通过' ? '需要修正成果内容。' : '已安排本轮修正与复验，等待确认计划。',
+      return masterReply({ reply: context.message === '哪里没通过' ? '需要修正成果内容。' : '已安排本轮修正与复验，等待确认计划。',
         forward: null, control: context.message === '哪里没通过' ? null : 'replan' })
     }
-    return response({ title: '修正与复验', execution: { runtime: 'agent_profiles', working_directory: h.directory,
+    return masterReply({ title: '修正与复验', execution: { runtime: 'agent_profiles', working_directory: h.directory,
       tools: ['native'], network_access: true, external_data: '仅合成内容', max_workers: 1 }, steps: [
       { id: 'review', role: 'verifier', title: '重新验收', acceptance: '核对选定版本', depends_on: [],
         reuse_artifact_ids: h.final.delivery!.artifacts.map(item => item.id) },
@@ -496,17 +498,19 @@ it.each(['解释一下这份成果', '你好', '先不要规划，只聊一下�
 })
 it.each(['继续修改刚才交付的说明文件', '启动一个任务，让实现 agent 建立一个 md 文件，内容为 1111'])('starts a new reviewed plan in the same delivered chat after %s', async text => {
   const h = await run()
+  const masterThread = crypto.randomUUID()
+  const masterReply = (output: unknown) => ({ ...response(output), thread_id: masterThread })
   const master: Reasoner = { run: async (_role, input) => {
     const context = JSON.parse(input)
-    if (context.purpose === 'master_communication') return response({ reply: '此前成果已确认交付。', questions: [] })
+    if (context.purpose === 'master_communication') return masterReply({ reply: '此前成果已确认交付。', questions: [] })
     if (context.purpose === 'task_message') {
       expect(context).toMatchObject({ stage: 'completed', mode: 'plan', message: text, available_controls: ['replan'], available_targets: [] })
       expect(context.control_instructions).toContain('已交付')
-      return response({ reply: '正在根据新要求安排下一轮计划，等待确认。', forward: null, control: 'replan' })
+      return masterReply({ reply: '正在根据新要求安排下一轮计划，等待确认。', forward: null, control: 'replan' })
     }
     expect(context.feedback).toBe(text)
     expect(context.delivery.artifacts).toEqual(confirmed.delivery!.artifacts)
-    return response({ title: '下一轮工作', execution: { runtime: 'agent_profiles', working_directory: h.directory,
+    return masterReply({ title: '下一轮工作', execution: { runtime: 'agent_profiles', working_directory: h.directory,
       tools: ['native'], network_access: true, external_data: '隔离合成资料', max_workers: 1 }, steps: [
       { id: 'next-build', role: 'executor', title: '处理本条要求', acceptance: text, depends_on: [] },
       { id: 'next-verify', role: 'verifier', title: '核对本轮成果', acceptance: '独立核对修改', depends_on: ['next-build'] },
@@ -584,6 +588,29 @@ it('shows a completion-report failure in chat while preserving confirmed deliver
   ])
   h.effects.enqueue('communication', 'same-failed-notice', { taskId: h.id, planId: done.task.plan_id!, manifestHash: done.delivery!.manifest!.hash })
   await h.effects.idle(); expect(calls).toBe(1)
+})
+it('retries only the latest failed delivery summary, coalesces double clicks, and retains the manifest', async () => {
+  const h = await run(), done = h.final, original = structuredClone(done.delivery!.manifest!)
+  const calls = vi.fn<Reasoner['run']>(async () => { throw new Error('synthetic') })
+  const master: Reasoner = { run: calls }
+  const o = new Orchestrator(h.store, h.engine, master, master, h.effects); clean.push(() => o.close())
+  o.recover(); await h.effects.idle()
+  const owner = { actor: 'local-owner', idempotency_key: crypto.randomUUID() }
+  const input = { manifest_hash: original.hash, failure_seq: o.deliveryFailure(h.id, original.hash)! }
+  expect(input.failure_seq).toBeGreaterThan(0)
+  expect(() => o.retryDelivery(h.id, input, { ...owner, actor: 'other' })).toThrow()
+  expect(() => o.retryDelivery(h.id, { ...input, manifest_hash: 'stale' }, owner)).toThrow()
+  expect(() => o.retryDelivery(h.id, { ...input, failure_seq: input.failure_seq + 1 }, owner)).toThrow()
+  calls.mockResolvedValueOnce(response({ reply: '交付汇报成功', questions: [] }))
+  o.retryDelivery(h.id, input, owner); o.retryDelivery(h.id, input, owner)
+  await h.effects.idle()
+  expect(calls).toHaveBeenCalledTimes(2)
+  expect(calls.mock.calls[1]![5]).toBeUndefined()
+  expect(JSON.parse(calls.mock.calls[1]![1]).source).toBe('delivery.completed')
+  expect(o.deliveryFailure(h.id, original.hash)).toBeUndefined()
+  expect(() => o.retryDelivery(h.id, input, owner)).toThrow()
+  expect(h.engine.taskGroup(h.id,'local-owner').delivery!.manifest).toEqual(original)
+  expect(h.engine.taskGroup(h.id,'local-owner').task.reply).toBe('交付汇报成功')
 })
 it.each(['deleted', 'replaced_manifest'] as const)('rejects a queued completion notice after its task or delivery snapshot is %s', async change => {
   const h = await run(); let calls = 0
