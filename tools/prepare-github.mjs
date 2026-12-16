@@ -22,7 +22,7 @@ const outputParent = batch ? join(exportsRoot, batch) : exportsRoot
 const output = join(outputParent, 'AGENTS')
 const sha256 = content => createHash('sha256').update(content).digest('hex')
 const topFiles = ['README.md', '\u5f00\u53d1\u6587\u6863.md', '\u9879\u76ee\u4ecb\u7ecd.md', '\u542f\u52a8AGENTS.cmd', 'LICENSE', '.gitignore',
-  'docs/model-integration.md', 'tools/prepare-github.mjs']
+  '\u7ec8\u6b62AGENTS.cmd', 'docs/model-integration.md', 'tools/prepare-github.mjs']
 const implementationFiles = ['.gitignore', '.env.example', 'LICENSE', 'README.md', 'SETUP.md', 'package.json',
   'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'cordis.patch.yml', 'tsconfig.json', 'tsdown.config.ts',
   'tsdown.local.config.ts', 'vitest.config.ts'].map(file => `superagent/${file}`)

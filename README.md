@@ -1,6 +1,6 @@
 # AGENTS
 
-当前版本为 **ver1.1**，本次更新[完善了文件传输链路和子 Agent 调度规则](superagent/docs/release-ver1.1.md)。
+当前版本为 **ver1.1.1**，新增 Windows [终止脚本](#停止服务)。[查看 ver1.1 的文件传输与子 Agent 调度更新](superagent/docs/release-ver1.1.md)。
 
 规划与任务讨论默认只读查看项目，可检索公开资料；修改与执行仍需确认。附件按所选运行时的实际能力处理，大原件按路径按需读取，少量本轮小图可直接输入。
 
@@ -22,6 +22,14 @@ pnpm local:serve
 浏览器打开 <http://127.0.0.1:4178>。
 
 首次安装如遇依赖构建权限提示，请检查 [pnpm-workspace.yaml](superagent/pnpm-workspace.yaml) 的 `allowBuilds` 配置后重试。完成安装和构建后，Windows 用户以后可直接双击根目录的 `启动AGENTS.cmd`，后台启动服务并打开页面。
+
+## 停止服务
+
+关闭浏览器后，后台服务仍会运行。双击同一目录下的 `终止AGENTS.cmd` 即可停止由 `启动AGENTS.cmd` 启动的本地服务。再次双击启动脚本即可恢复使用。
+
+- 有任务或对话正在处理、无法确认空闲，或 4178 端口属于其他程序时，脚本会保留进程并提示原因。等任务结束后再试。
+- 只想检查状态时，在项目根目录运行 `.\终止AGENTS.cmd -CheckOnly`。
+- 如果在终端里用 `pnpm local:serve` 前台启动，请在原终端按 `Ctrl+C`。
 
 ## 配置模型
 
