@@ -67,13 +67,20 @@ export class TaskSteering {
         version: task.version, type: 'turn.steering_target', data: { target: { ...target } } })
     }
     remember()
-    let failed = false
+    let failed = false, published = false
     try {
       let input = args[1]
       try { input = JSON.stringify({ ...JSON.parse(input), input_id: root }) } catch { input += '\ninput_id: ' + root }
       const configuration = args[4] && { ...args[4], input_id: root, visible_output: output.context,
         context_protocol: [args[4].context_protocol, VISIBLE_OUTPUT_PROTOCOL].filter(Boolean).join('\n') }
       return await visibleReasoner(adapter).run(args[0], input, args[2], args[3], configuration, args[5], turn => {
+        // An adapter may start another turn for an attachment batch. Never retarget an old UI handle.
+        if (turn && published && (!entry.turn || entry.turn.thread_id !== turn.thread_id || entry.turn.turn_id !== turn.turn_id)) {
+          this.active.delete(target.id)
+          target.id = `${this.host}:${randomUUID()}`
+          this.active.set(target.id, entry)
+        }
+        if (turn) published = true
         entry.turn = turn
         Object.assign(target, { available: !!turn, reason: turn ? '' : '该轮次已结束。', thread_id: turn?.thread_id, turn_id: turn?.turn_id, delivery: turn?.delivery ?? 'native',
           ...turn && adapter.capabilities ? { capabilities: { ...adapter.capabilities, steer: turn.delivery ?? 'native' } } : {} })

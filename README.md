@@ -1,6 +1,6 @@
 # AGENTS
 
-当前版本为 **ver1.1.1**，新增 Windows [终止脚本](#停止服务)。[查看 ver1.1 的文件传输与子 Agent 调度更新](superagent/docs/release-ver1.1.md)。
+当前版本为 **ver1.2.0**。按任务核对 Token 用量时，可通过 API 组合筛选逻辑输入、Agent、运行时、线程和轮次。统计基于提供方上报的用量，实际费用以提供方账单为准。本版还修复了会话恢复、AGY 等待与引导回执等问题。
 
 规划与任务讨论默认只读查看项目，可检索公开资料；修改与执行仍需确认。附件按所选运行时的实际能力处理，大原件按路径按需读取，少量本轮小图可直接输入。
 
@@ -9,6 +9,10 @@ AGENTS 是一个本地多 Agent 工作台：与总控交流需求，由总控安
 [记忆合同](superagent/docs/project-memory.md)。
 
 ## 安装与启动
+
+**Windows x64 预编译版**可从 [ver1.2.0 发布页](https://github.com/Railgun19998/AGENTS/releases/tag/ver1.2.0) 下载 `AGENTS-ver1.2.0-windows-x64.zip`。完整解压到可写目录，双击 `启动AGENTS.cmd` 即可，无需另装 Node.js、pnpm 或自行编译。按需配置模型服务和对应的外部 CLI。升级前请先停止旧实例并备份数据，新目录默认独立保存数据。
+
+### 从源码运行
 
 准备 Node.js `^22.19.0 || >=24.0.0` 和 pnpm `11.7.0`，在项目根目录打开终端：
 

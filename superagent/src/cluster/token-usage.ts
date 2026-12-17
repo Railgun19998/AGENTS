@@ -17,7 +17,10 @@ export interface TokenUsageUpdate {
   kind: 'request' | 'counter' | 'baseline' | 'missing'
   resumed?: boolean
 }
-interface UsageCall {
+export interface UsageFilter {
+  agent_id?: string; runtime?: string; input_id?: string; thread_id?: string; turn_id?: string
+}
+interface UsageCall extends UsageFilter {
   provider: string; label: string; started_at: string
   days: Record<string, TokenCounts>; reported: boolean; incomplete: boolean
   coverage_days?: Record<string, DetailCoverage>
@@ -99,7 +102,13 @@ export function meteredReasoner(store: Store, adapter: Reasoner): Reasoner {
   return { supportsSteering: adapter.supportsSteering, capabilities: adapter.capabilities, async run(role, input, schema, signal, configuration, session, observe) {
     if (!configuration || signal.aborted) return adapter.run(role, input, schema, signal, configuration, session, observe)
     const provider = tokenProvider(configuration), key = calls(randomUUID()), now = new Date().toISOString()
-    const row: UsageCall = { provider: provider.id, label: provider.label, started_at: now, days: {}, reported: false, incomplete: false }
+    const row: UsageCall = { provider: provider.id, label: provider.label, started_at: now, days: {}, reported: false, incomplete: false,
+      agent_id: configuration.agent.id, runtime: configuration.agent.runtime, input_id: configuration.input_id }
+    const bind = (turn: { thread_id?: string; turn_id?: string }) => {
+      if (turn.thread_id) row.thread_id = turn.thread_id
+      if (turn.turn_id) row.turn_id = turn.turn_id
+      store.set(key, row)
+    }
     const requests = new Map<string, TokenCounts>()
     store.set(key, row)
     const report = (update: TokenUsageUpdate) => store.atomic(() => {
@@ -137,11 +146,14 @@ export function meteredReasoner(store: Store, adapter: Reasoner): Reasoner {
       add(row.days[date] ??= zero(), delta)
       store.set(key, row)
     })
-    return adapter.run(role, input, schema, signal, { ...configuration, on_token_usage: report }, session, observe)
+    const result = await adapter.run(role, input, schema, signal, { ...configuration, on_token_usage: report }, session,
+      observe && (turn => { if (turn) bind(turn); observe(turn) }))
+    bind(result)
+    return result
   } }
 }
 
-export function tokenUsage(store: Store, at = new Date()): TokenUsageReport {
+export function tokenUsage(store: Store, at = new Date(), filter: UsageFilter = {}): TokenUsageReport {
   const date = day(at), report: TokenUsageReport = { date, timezone: 'Asia/Hong_Kong', today: zero(), cumulative: zero(), providers: [] }
   const providers = new Map<string, ProviderTokens>()
   const coverage = new Map<string, { today: DetailCoverage; cumulative: DetailCoverage }>()
@@ -149,7 +161,10 @@ export function tokenUsage(store: Store, at = new Date()): TokenUsageReport {
   const combined = { today: emptyCoverage(), cumulative: emptyCoverage() }
   const merge = (target: DetailCoverage, next: DetailCoverage) => { for (const field of details) { target[field].known ||= next[field].known; target[field].unknown ||= next[field].unknown } }
   const view = (source: DetailCoverage): Coverage => Object.fromEntries(details.map(field => [field, !source[field].known ? 'unknown' : source[field].unknown ? 'partial' : 'complete'])) as Coverage
-  for (const item of store.db.prepare("SELECT value FROM kv WHERE key GLOB 'cluster-token-call:*'").iterate()) {
+  // Closed column list, bound values. Missing historical dimensions match only unfiltered totals.
+  const fields = (['agent_id', 'runtime', 'input_id', 'thread_id', 'turn_id'] as const).filter(field => filter[field] !== undefined)
+  const where = fields.map(field => " AND json_extract(value, '$." + field + "') = ?").join('')
+  for (const item of store.db.prepare("SELECT value FROM kv WHERE key GLOB 'cluster-token-call:*'" + where).iterate(...fields.map(field => filter[field]!))) {
     const call = JSON.parse(String(item.value)) as UsageCall
     if (!report.started_at || call.started_at < report.started_at) report.started_at = call.started_at
     let provider = providers.get(call.provider)

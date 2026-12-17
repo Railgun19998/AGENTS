@@ -92,6 +92,7 @@ process.stdin.on('end', () => {
         if (type === 'session.started' && typeof data.thread_id === 'string') configuration?.text_session?.started(data.thread_id)
       },
     }, { binary, prefix: [...prefix, ...policy, '--disable-slash-commands'], timeout_ms: this.options.timeout_ms ?? 15 * 60000, tool_free: true, startup_timeout_ms: this.options.startup_timeout_ms,
+      idle_timeout_ms: this.options.idle_timeout_ms,
       instructions: [HOST_ACTION_TEXT_INSTRUCTIONS, role, instructions, configuration?.context_protocol, multimodal].join('\n') }, observe)
     const totalMs = this.options.timeout_ms ?? 15 * 60000
     // stream-json has no periodic heartbeat: native thinking can stay silent until a response step completes.

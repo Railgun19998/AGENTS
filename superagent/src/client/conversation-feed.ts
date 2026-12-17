@@ -4,7 +4,7 @@ import { usePoll } from './api.ts'
 import { usePanel } from './provider.tsx'
 import type { ConversationPage } from '../cluster/conversations.ts'
 import type { ChatToolEvent } from '../cluster/chat-tools.ts'
-import type { ChatMessage } from './agents.tsx'
+import type { ChatMessage } from './chat-message.ts'
 
 /** Tool cursors identify distinct broadcasts, even when their text/message ID is identical. */
 export function startupNotice(text: string): boolean {

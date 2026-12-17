@@ -12,7 +12,11 @@ import { z } from 'zod'
 import { VisualBlocksSchema } from '../src/cluster/visual-model.ts'
 
 const clean: (() => void | Promise<void>)[] = []
-afterEach(async () => { for (const close of clean.splice(0).reverse()) await close() })
+afterEach(async () => {
+  const errors: unknown[] = []
+  for (const close of clean.splice(0).reverse()) try { await close() } catch (error) { errors.push(error) }
+  if (errors.length) throw new AggregateError(errors, 'Runtime fixture failed')
+})
 function workspace() {
   const root = mkdtempSync(join(tmpdir(), 'agents-runtime-test-')), directory = join(root, 'approved')
   mkdirSync(directory); mkdirSync(join(root, 'outside'))
@@ -35,14 +39,24 @@ const config = (path: string): ReasoningConfiguration => ({
     description: '', agent_md: '执行合成验收', skills: [], prompts: [] },
 })
 async function endpoint(handler: (request: any) => unknown | Promise<unknown>) {
-  const server: Server = createServer(async (req, res) => {
-    const chunks = []; for await (const chunk of req) chunks.push(chunk)
-    const result = await handler(JSON.parse(Buffer.concat(chunks).toString()))
-    if (res.destroyed) return
-    res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(result))
+  const failures: unknown[] = []
+  const server: Server = createServer((req, res) => {
+    void respond().catch(error => {
+      failures.push(error)
+      if (!res.destroyed) { res.statusCode = 500; res.end() }
+    })
+    async function respond() {
+      const chunks = []; for await (const chunk of req) chunks.push(chunk)
+      const result = await handler(JSON.parse(Buffer.concat(chunks).toString()))
+      if (res.destroyed) return
+      res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(result))
+    }
   })
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
-  clean.push(async () => { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())) })
+  clean.push(async () => {
+    server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve()))
+    if (failures.length) throw failures[0]
+  })
   return `http://127.0.0.1:${(server.address() as { port: number }).port}`
 }
 const completion = (round: number, tool?: [string, object], id = `call-${round}`) => ({ id: `turn-${round}`, choices: [{
@@ -186,16 +200,21 @@ it('does not accept a text-only success as evidence that tools executed', async 
   const { directory } = workspace(), url = await endpoint(() => completion(0))
   await expect(new ProviderReasoner({ apiKey: () => 'key' }).run('executor', '', {}, new AbortController().signal, config(url), session(directory))).rejects.toThrow('没有成功执行')
 })
-it('removes the real host credential from canonical tool values before provider receipts and public events', async () => {
+it('removes a synthetic host credential from canonical tool values before provider receipts and public events', async () => {
   const { directory } = workspace(), secret = 'fixture-credential-never-returned', scope = session(directory)
   writeFileSync(join(directory, 'input.txt'), secret)
-  let round = 0
+  const requests: any[] = []
   const url = await endpoint(body => {
-    if (round) { expect(JSON.stringify(body)).not.toContain(secret); expect(body.messages.at(-1).content).toContain('[redacted]') }
-    return round++ ? completion(1) : completion(0, ['read', { file_path: 'input.txt' }])
+    requests.push(body)
+    return requests.length === 2 ? completion(1) : completion(0, ['read', { file_path: 'input.txt' }])
   })
   await new ProviderReasoner({ apiKey: () => secret }).run('executor', '', {}, new AbortController().signal, config(url), scope)
-  expect(JSON.stringify(vi.mocked(scope.event).mock.calls)).not.toContain(secret)
+  expect(requests).toHaveLength(2)
+  expect(JSON.stringify(requests).includes(secret)).toBe(false)
+  expect(requests[1].messages.at(-1)).toMatchObject({ role: 'tool', tool_call_id: 'call-0', content: expect.stringContaining('[REDACTED]') })
+  const events = vi.mocked(scope.event).mock.calls
+  expect(JSON.stringify(events).includes(secret)).toBe(false)
+  expect(events.find(([type, data]) => type === 'native.tool' && data.status === 'completed')?.[1].result).toContain('[REDACTED]')
   expect(readFileSync(join(directory, 'input.txt'), 'utf8')).toBe(secret)
 })
 it('cancellation terminates the command descendant created by this task', async () => {

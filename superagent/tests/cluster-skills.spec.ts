@@ -87,24 +87,33 @@ it('resolves only selected project skills into real master and child calls along
 
 it('lets only the master install and uninstall through a bounded host protocol with actual receipts and audit records', async () => {
   host.close()
-  const run = vi.fn<Reasoner['run']>(async (role, text, _schema, _signal, config) => {
+  const inputs: any[] = []
+  const run = vi.fn<Reasoner['run']>(async (_role, text) => {
     const input = JSON.parse(text)
-    expect(role).toBe('orchestrator'); expect(config?.context_protocol).toContain('Skill 管理协议')
-    const results = input.skill_results ?? []
-    if (!results.length) return { thread_id: 'master', turn_id: '1', output: { response: { action: 'install_skill', ...fields } } }
-    if (results.length === 1) {
-      expect(input.skill_capability.library.version).toBe(1)
-      expect(results[0].result.name).toBe(fields.name)
-      return { thread_id: 'master', turn_id: '2', output: { response: { action: 'uninstall_skill', id: results[0].result.id, expected_version: 1 } } }
+    inputs.push(input)
+    if (inputs.length === 1) return { thread_id: 'master', turn_id: '1', output: { response: { action: 'install_skill', ...fields } } }
+    if (inputs.length === 2) {
+      return { thread_id: 'master', turn_id: '2', output: { response: { action: 'uninstall_skill', id: input.skill_results[0].result.id, expected_version: 1 } } }
     }
     return { thread_id: 'master', turn_id: '3', output: { response: { title: '管理 Skill', reply: '安装和卸载完成' } } }
   })
   host = clusterHost({ run })
   const task = await host.request('POST', 'task-groups', { goal: '安装材料核对 Skill，正文：保留 Strength=0，null 为未测试。安装后再卸载。' }, headers('manage'))
   await vi.waitFor(() => expect(host.store.cluster.groups.get(task.body.task.id)?.stage).toBe('replied'))
+  expect(run).toHaveBeenCalledTimes(3)
+  for (const [role, , , , config] of run.mock.calls) {
+    expect(role).toBe('orchestrator'); expect(config?.context_protocol).toContain('Skill 管理协议')
+  }
+  expect(inputs.map(input => input.skill_capability.library.version)).toEqual([0, 1, 2])
+  const installed = inputs[1].skill_results[0].result
+  expect(installed).toMatchObject({ id: expect.any(String), name: fields.name, content: fields.content, version: 1 })
+  expect(inputs[1].skill_results).toHaveLength(1)
+  expect(inputs[2].native_context_delta.results['/skill_results']).toEqual({ offset: 1, length: 2 })
+  expect(inputs[2].skill_results).toEqual([{ request: { action: 'uninstall_skill', id: installed.id, expected_version: 1 }, result: { deleted: installed.id } }])
   expect(new ClusterSettings(host.store).skills().version).toBe(2)
   expect(new ClusterSettings(host.store).skills().items.some(item => item.name === fields.name)).toBe(false)
-  expect(host.store.memory.entries.list(task.body.task.id).filter(entry => entry.kind === 'skill.management')).toHaveLength(2)
+  const audit = host.store.memory.entries.list(task.body.task.id).filter(entry => entry.kind === 'skill.management')
+  expect(audit.map(entry => JSON.parse(entry.content))).toEqual([...inputs[1].skill_results, ...inputs[2].skill_results])
   expect(host.store.cluster.approvals.list(task.body.task.id)).toEqual([])
 })
 

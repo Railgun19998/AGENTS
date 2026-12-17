@@ -57,6 +57,27 @@ it('attributes by actual connection, merges official DeepSeek API/DSH, and keeps
   expect(tokenProvider(config('provider_api', 'https://api.openai.com/v1')).id).toBe('openai')
   expect(JSON.stringify(tokenUsage(store))).not.toContain('private prompt')
 })
+it('filters durable agent, runtime and turn dimensions without allocating legacy usage or duplicating counts', async () => {
+  const { store, path } = database()
+  const legacy = { provider: 'deepseek', label: 'DeepSeek', started_at: '2025-01-01', reported: true, incomplete: false, days: { '2025-01-01': counts(1, 2) } }
+  store.set('cluster-token-call:legacy', legacy)
+  for (const [id, runtime, tokens] of [['alpha','dsh',10], ['beta','dsh',20], ['alpha','provider_api',30]] as const) {
+    const cfg = config(runtime, 'https://api.deepseek.com/v1')
+    cfg.agent.id = id; cfg.input_id = 'input-' + tokens
+    const worker = adapter([update('call', tokens, 0), update('call', tokens, 0)])
+    await meteredReasoner(store, { run: async (...args) => ({ ...await worker.run(...args), turn_id: 'turn-' + tokens }) })
+      .run('orchestrator', 'private prompt', {}, new AbortController().signal, cfg)
+  }
+  const reopened = new Store(path); cleanup.push(() => reopened.close())
+  const totals = (filter: Parameters<typeof tokenUsage>[2]) => tokenUsage(reopened, new Date(), filter).cumulative
+  expect(totals({})).toEqual(counts(61, 2))
+  expect(totals({ agent_id: 'alpha' })).toEqual(counts(40, 0))
+  expect(totals({ runtime: 'dsh' })).toEqual(counts(30, 0))
+  expect(totals({ agent_id: 'alpha', runtime: 'dsh', thread_id: 'fixture', turn_id: 'turn-10', input_id: 'input-10' })).toEqual(counts(10, 0))
+  expect(totals({ runtime: 'dsh', turn_id: 'turn-30' })).toEqual(counts(0, 0))
+  expect(reopened.get('cluster-token-call:legacy')).toEqual(legacy)
+  expect(reopened.keys('cluster-token-call:')).toHaveLength(4)
+})
 it('deduplicates cumulative notifications and preserves checkpoints and totals after reopening SQLite', async () => {
   const { store, path } = database()
   await run(store, [update('thread', 100, 10, 'counter'), update('thread', 100, 10, 'counter'), update('thread', 150, 20, 'counter')])
@@ -118,6 +139,8 @@ it('serves only aggregate provider data through the existing HTTP authorization 
   const response = await host.request('GET', 'token-usage')
   expect(response.status).toBe(200); expect(response.body.cumulative).toEqual(counts(50, 10))
   expect(JSON.stringify(response.body)).not.toContain('thread_id')
+  expect((await host.request('GET', 'token-usage?agent_id=test&runtime=codex_app_server&turn_id=turn')).body.cumulative).toEqual(counts(50, 10))
+  expect((await host.request('GET', 'token-usage?agent_id=other')).body.cumulative).toEqual(counts(0, 0))
   expect((await host.request('GET', 'token-usage', undefined, { 'x-orchestrator-request': undefined })).status).toBe(403)
 })
 it('meters actual master planning through the Orchestrator entry point', async () => {

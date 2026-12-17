@@ -27,21 +27,14 @@ import { steeringLabel } from './steering-status.ts'
 import type { AssistantMessage } from '../cluster/assistant-messages.ts'
 import type { ProgressBroadcast } from '../cluster/progress-broadcast.ts'
 import { progressPreview, startupNotice } from './conversation-feed.ts'
+import type { ChatMessage } from './chat-message.ts'
+export type { ChatMessage } from './chat-message.ts'
 
 const EVENTS: Record<string, string> = { 'planning.queued': '已收到指令', 'self_check.queued': '已收到自检指令',
   'planning.started': '开始处理指令', 'planning.failed': '总控调用失败；这条历史记录没有保存具体原因。',
   'plan.revised': '保存了正式计划，等待确认', 'execution.prepared': '保存了执行范围，等待确认',
   'execution.blocked': '执行启动检查受阻', 'orchestrator.notice_failed': '总控故障说明暂不可用',
   'approval.approved': '已确认阶段', 'approval.rejected': '已退回修改', 'task.cancelling': '正在终止任务', 'task.cancelled': '已终止任务并撤销授权' }
-export interface ChatMessage { key: string; order: number; at: string; author: string; recipient?: string; text: string; kind: string; source: string
-  sourceKey?: string; submission?: { keys: string[]; state: 'sending' | 'accepted' | 'failed'; attachments: number }; retry?: () => void
-  resendId?: string
-  agentId?: string
-  progress?: ProgressBroadcast
-  workItem?: { id: string; index: number; title: string; attempt: number }
-  fileChangesRef?: string
-  blocks?: VisualBlock[]; scopeId?: string; originalText?: string
-  user?: boolean; failure?: boolean; status?: string; busy?: boolean; detail?: string; pending?: boolean; displayText?: string; receipt?: boolean }
 const DELIVERY = { pending: '正在发送引导', queued: '排队中', delivered: '运行时已接收', rejected: '未送达', unknown: '接收结果未知' }
 export function assistantChatMessage(message: AssistantMessage): ChatMessage {
   const agentId = message.agent_id ?? 'orchestrator'

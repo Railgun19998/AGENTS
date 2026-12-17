@@ -20,7 +20,7 @@ import { Orchestrator } from '../cluster/orchestrator.ts'
 import type { ProjectMemoryView } from '../cluster/project-memory.ts'
 import { ClusterSettings } from '../cluster/configuration.ts'
 import type { ProviderUsage } from '../cluster/usage-model.ts'
-import { tokenUsage, type TokenUsageReport } from '../cluster/token-usage.ts'
+import { tokenUsage, type TokenUsageReport, type UsageFilter } from '../cluster/token-usage.ts'
 import type { RuntimeAccount } from '../cluster/runtime-account.ts'
 import type { AgentFields, AgentProfile, RuntimeConfiguration, SaveRuntime, CreateLocalRuntime, SaveAgent, ProfileVersion, HarnessSettings, SaveHarness } from '../cluster/configuration-model.ts'
 import type { InstallSkill, ProjectSkill, SkillLibrary } from '../cluster/configuration-model.ts'
@@ -121,7 +121,7 @@ export interface ClusterApi {
   'GET runtime-profiles': { response: RuntimeProfile[] }
   'POST runtime-profiles': Mutation & { body: CreateLocalRuntime; response: RuntimeProfile }
   'GET provider-usage': { query?: { refresh?: '1' }; response: ProviderUsage[] }
-  'GET token-usage': { response: TokenUsageReport }
+  'GET token-usage': { query?: UsageFilter; response: TokenUsageReport }
   'GET runtime-profiles/:id/account': { query?: { refresh?: '1' }; response: RuntimeAccount }
   'GET runtime-profiles/:id/models': { query?: { refresh?: '1'; model?: string }; response: RuntimeCatalog }
   'PUT runtime-profiles/:id': Mutation & { body: SaveRuntime; response: RuntimeConfiguration }
@@ -336,7 +336,7 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
     'GET runtime-profiles': () => settings.profiles(),
     'POST runtime-profiles': async ({ body, headers }) => settings.createLocalRuntime(await body(), identity(headers)),
     'GET provider-usage': ({ query }) => settings.usage(query.refresh === '1'),
-    'GET token-usage': () => tokenUsage(store),
+  'GET token-usage': ({ query }) => tokenUsage(store, new Date(), query),
     'GET runtime-profiles/:id/account': ({ params, query }) => settings.account(params.id!, query.refresh === '1'),
     'GET runtime-profiles/:id/models': ({ params, query }) => settings.runtimeCatalog(params.id!, query.refresh === '1', query.model),
     'PUT runtime-profiles/:id': async ({ params, body, headers }) => settings.saveRuntime(params.id!, await body(), identity(headers)),

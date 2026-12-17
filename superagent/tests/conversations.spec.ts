@@ -1,6 +1,8 @@
 /** Real persistence and HTTP tests for chats that never enter the task state machine. */
 import { afterEach, expect, it, vi } from 'vitest'
 import { Store } from '../src/app/store.ts'
+import { ClusterSettings } from '../src/cluster/configuration.ts'
+import { persistentReasoner } from '../src/cluster/runtime-session.ts'
 import { clusterHost } from './fixtures/cluster.ts'
 import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import { GuidanceInbox, guidanceAccepted } from '../src/executor/adapters/guidance-inbox.ts'
@@ -109,10 +111,76 @@ it('rejects another chat recipient and cancels queued ordinary-chat messages wit
   for (const finish of finishes) finish()
   expect(host.orchestrator.conversations.page(aid, 'local-owner').messages.map(message => message.state)).toEqual(['cancelled', 'cancelled'])
 })
+it('retires the original steering handle when a second turn starts inside one adapter invocation', async () => {
+  const steer = vi.fn(async () => guidanceAccepted)
+  let rotate!: () => void, finish!: () => void
+  host = clusterHost({ supportsSteering: true, run: async (_role, _input, _schema, signal, _config, _session, observe) => {
+    observe?.({ thread_id: 'chat-thread', turn_id: 'first', steer })
+    await new Promise<void>(resolve => { rotate = resolve; signal.addEventListener('abort', () => resolve(), { once: true }) })
+    observe?.(undefined)
+    observe?.({ thread_id: 'chat-thread', turn_id: 'second', steer })
+    await new Promise<void>(resolve => { finish = resolve; signal.addEventListener('abort', () => resolve(), { once: true }) })
+    return reply()
+  } })
+  const first = await host.request('POST', 'conversations', { text: 'original' }, headers()), id = first.body.conversation.id
+  const current = () => host.orchestrator.conversations.page(id, 'local-owner').guidance!.targets[0]!
+  await vi.waitFor(() => expect(current()?.turn_id).toBe('first'))
+  const old = current().id
+  rotate()
+  await vi.waitFor(() => expect(current()?.turn_id).toBe('second'))
+  expect(current().id).not.toBe(old)
+  const queued = await host.request('POST', 'conversations/' + id + '/messages', { text: 'first only', delivery: 'queue' }, headers())
+  const attempt = await host.request('POST', 'conversations/' + id + '/messages/' + queued.body.messages.at(-1).id + '/steer', { target_id: old }, headers())
+  expect(attempt.body.steering).toMatchObject({ state: 'rejected', code: 'turn_ended' })
+  expect(steer).not.toHaveBeenCalled()
+  await host.request('POST', 'conversations/' + id + '/messages/' + queued.body.messages.at(-1).id + '/withdraw', {}, headers())
+  finish()
+  await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages[0]?.state).toBe('replied'))
+})
 async function settled(id: string) {
   await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages.at(-1)?.state).toBe('replied'))
   return host.orchestrator.conversations.page(id, 'local-owner')
 }
+it('freezes resolved chat rules at creation across resume, SQLite reopen and permission rotation', async () => {
+  const run = vi.fn<Reasoner['run']>(async () => reply())
+  host = clusterHost({ run }, false)
+  const settings = new ClusterSettings(host.store)
+  async function change(md: string, ids: string[]) {
+    const { id, version, ...old } = settings.agents().find(a => a.id === 'orchestrator')!
+    expect((await host.request('PUT', 'agent-profiles/' + id, { ...old, agent_md: md, skill_ids: ids,
+      expected_version: version }, headers())).status).toBe(200)
+  }
+  const skill = await host.request('POST', 'project-skills', { name: 'frozen', description: 'sample', content: 'original skill', expected_version: 0 }, headers())
+  await change('original md', [skill.body.id])
+  const first = await host.request('POST', 'conversations', { text: 'first', permission_mode: 'ask' }, headers())
+  const id = first.body.conversation.id
+  await settled(id)
+  await host.request('DELETE', 'project-skills/' + skill.body.id, { expected_version: 1 }, headers())
+  await change('replacement md', [settings.skills().items[0]!.id])
+  await host.request('POST', 'conversations/' + id + '/messages', { text: 'resume', permission_mode: 'ask' }, headers())
+  await settled(id)
+  const frozen = run.mock.calls[0]![4]!.agent
+  expect(frozen.skills.map(s => s.content)).toEqual(['original skill'])
+  expect(run.mock.calls[1]![5]?.resumed_thread).toBe('chat-thread')
+  expect(run.mock.calls[1]![4]?.agent).toMatchObject({ agent_md: 'original md', skills: frozen.skills })
+  const reopened = new Store(host.store.path)
+  try {
+    const cfg = settings.reasoning(settings.agents().find(a => a.id === 'orchestrator')!)
+    await persistentReasoner(reopened, id + ':master', { run }).run('orchestrator', '{}', {}, new AbortController().signal,
+      { ...cfg, prompt_purpose: 'chat' }, { ...run.mock.calls[0]![5]!, event: vi.fn(), permission_mode: 'auto' })
+    expect(run.mock.calls[2]![4]?.agent).toMatchObject({ agent_md: 'original md', skills: frozen.skills })
+    expect(run.mock.calls[2]![5]).toMatchObject({ permission_mode: 'auto', no_subagents: true, resumed_thread: undefined })
+  } finally { reopened.close() }
+  const next = await host.request('POST', 'conversations', { text: 'new' }, headers())
+  await settled(next.body.conversation.id)
+  expect(run.mock.calls[3]![4]?.agent.agent_md).toBe('replacement md')
+  expect(run.mock.calls[3]![4]?.agent.skills.map(s => s.id)).toEqual([settings.skills().items[0]!.id])
+  host.store.delete('cluster-chat-rules:' + id + ':master')
+  await host.request('POST', 'conversations/' + id + '/messages', { text: 'legacy', permission_mode: 'ask' }, headers())
+  await settled(id)
+  expect(run.mock.calls[4]![4]?.agent).toMatchObject({ agent_md: '', skills: [], skill_ids: [] })
+  expect(run.mock.calls[4]![5]).toMatchObject({ resumed_thread: 'chat-thread', no_subagents: true, permission_mode: 'ask' })
+})
 it('saves a chat, continues it with exact originals, reopens it and creates no tasks, grants or planning jobs', async () => {
   const run = vi.fn<Reasoner['run']>(async () => reply())
   host = clusterHost({ run }, false)

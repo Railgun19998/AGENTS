@@ -9,13 +9,15 @@ const unsafeDiagnostic = { ...diagnostic, stderr: 'private-stderr-sentinel', cre
 it('persists only structured AGY diagnostics through the actual dispatcher event path', async () => {
   const host = deliveryHost({ async run(_role, _input, _schema, _signal, _config, session) {
     session!.event('session.diagnostic', unsafeDiagnostic)
+    session!.event('session.diagnostic', { ...unsafeDiagnostic, category: 'stderr', hint: 'network', truncated: true, prompt_sent: true })
     throw new Error('原生 AGY 需要登录验证。')
   } })
   try {
     const id = host.prepare().task.id; host.effects.start(); await host.effects.idle()
     const events = host.store.cluster.events.list(0, id, 200).filter(row => row.type === 'native.session.diagnostic')
-    expect(events).toHaveLength(1)
+    expect(events).toHaveLength(2)
     expect(events[0]!.data).toMatchObject(diagnostic)
+    expect(events[1]!.data).toMatchObject({ category: 'stderr', hint: 'network', truncated: true, prompt_sent: true })
     expect(JSON.stringify(events)).not.toMatch(/private-(?:stderr|credential|message)-sentinel/)
   } finally { await host.close() }
 })

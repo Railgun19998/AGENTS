@@ -18,12 +18,12 @@ beforeEach(() => {
   requests.length = 0
   summary = { scope_id: 'chat-one', reply_id: 'delivery:first', partial: false, files: Array.from({ length: 5 }, (_, index) => ({ path: `输出目录/报告 (${index}).txt`, kind: 'added', bytes: 12, added: index + 1, removed: 0, diff: `+<script>unsafe</script>\n+Strength=0-${index}` })) }
   container = document.createElement('div'); document.body.append(container); root = createRoot(container)
-  vi.stubGlobal('fetch', async (path: string) => {
+  vi.stubGlobal('fetch', vi.fn(async (path: string, _init?: RequestInit) => {
     const url = new URL(path, 'http://127.0.0.1:4178'); requests.push(url)
     const details = url.searchParams.get('details') === '1'
     const value = { ...summary, files: summary.files.map(file => { if (details) return file; const { diff, ...metadata } = file; return metadata }) }
     return new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json' } })
-  })
+  }))
 })
 afterEach(() => { act(() => root.unmount()); container.remove(); vi.unstubAllGlobals() })
 async function render(messages = [message('reply', { fileChangesRef: 'delivery:first' })]) {
@@ -77,7 +77,9 @@ it('keeps registered results on their frozen preview and download routes and hid
 })
 it('does not attach a delivery card to plans, progress, acceptance reports or unrelated replies', async () => {
   await render([message('plan', { kind: '工作计划' }), message('progress'), message('acceptance')])
-  expect(document.querySelector('.fc-file-changes')).toBeNull(); expect(requests).toEqual([])
+  expect(document.querySelector('.fc-file-changes')).toBeNull()
+  expect(requests.map(url => url.href)).toEqual(['http://127.0.0.1:4178/orchestrator/api/agent-avatars'])
+  expect(vi.mocked(fetch).mock.calls[0]?.[1]?.method ?? 'GET').toBe('GET')
 })
 it('keeps separately bound batches on their own replies after history is reopened', async () => {
   vi.stubGlobal('fetch', async (path: string) => {

@@ -38,7 +38,7 @@ export class NativeCli implements Reasoner {
   readonly capabilities = { steer: 'native', intermediate: 'explicit', attribution: 'explicit', streaming: false } as const
   readonly supportsSteering = true
   constructor(private readonly runtime: 'claude_cli' | 'antigravity_cli',
-    private readonly options: { directory?: string; binary?: string; prefix?: string[]; timeout_ms?: number } = {}) {}
+    private readonly options: { directory?: string; binary?: string; prefix?: string[]; timeout_ms?: number; startup_timeout_ms?: number; idle_timeout_ms?: number } = {}) {}
   async run(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal,
     configuration?: ReasoningConfiguration, session?: NativeSession, observe?: Parameters<Reasoner['run']>[6]): Promise<ReasoningResult> {
     return formattedRun(schema, signal, this.options.timeout_ms ?? 30 * 60000, configuration, session,

@@ -60,6 +60,8 @@ export interface NativeSession {
 /** Persist only host diagnostic enums, never native stderr, protocol payloads or credentials. */
 export function sessionDiagnostic(data: Record<string, unknown>): Record<string, unknown> {
   const pick = (key: string, values: readonly unknown[]) => values.includes(data[key]) ? { [key]: data[key] } : {}
+  if (data.category === 'stderr') return { category: 'stderr', ...pick('hint', ['network', 'authentication', 'quota', 'other']),
+    ...pick('truncated', [true, false]), ...pick('prompt_sent', [true, false]) }
   return { category: typeof data.category === 'string' && ['authentication_required', 'mode_unavailable', 'protocol_error'].includes(data.category) ? data.category : 'protocol_error',
     ...pick('requested_mode', ['ask', 'auto', 'full']), ...pick('native_mode', ['default', 'auto', 'plan', 'accept-edits']),
     ...pick('os_sandbox', ['not_requested', 'requested_unverified']), ...pick('prompt_sent', [true, false]) }

@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
+import koffi from 'koffi'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Store, SCHEMA_VERSION } from '../src/app/store.ts'
 import { MemoryRepositories, key, type Assignment, type Decision, type Repositories, type Thread, type Ticket } from '../src/core/index.ts'
@@ -246,10 +247,42 @@ it('lists in the same order in SQLite and in memory, and undoes a failed nested 
   store.close()
 })
 
+function assertPrivateWindowsAcl(path: string, directory: boolean) {
+  const adv = koffi.load('advapi32.dll'), kernel = koffi.load('kernel32.dll')
+  const read = adv.func('int __stdcall GetFileSecurityW(str16, uint32_t, void *, uint32_t, _Out_ uint32_t *)')
+  const describe = adv.func('int __stdcall ConvertSecurityDescriptorToStringSecurityDescriptorW(void *, uint32_t, uint32_t, _Out_ void **, void *)')
+  const free = kernel.func('void * __stdcall LocalFree(void *)')
+  const security = Buffer.alloc(65536), out = [null], token = [null]
+  expect(read(path, 5, security, security.length, [0])).toBe(1)
+  expect(describe(security, 1, 5, out, null)).toBe(1)
+  let actual: string
+  try { actual = koffi.decode.string16(out[0]) } finally { free(out[0]) }
+  const open = adv.func('int __stdcall OpenProcessToken(intptr_t, uint32_t, _Out_ void **)')
+  const info = adv.func('int __stdcall GetTokenInformation(void *, int, void *, uint32_t, _Out_ uint32_t *)')
+  const stringify = adv.func('int __stdcall ConvertSidToStringSidW(void *, _Out_ void **)')
+  expect(open(-1, 8, token)).toBe(1)
+  try {
+    const sid = (kind: number) => {
+      const bytes = Buffer.alloc(1024), text = [null]
+      expect(info(token[0], kind, bytes, bytes.length, [0])).toBe(1)
+      expect(stringify(koffi.decode(bytes, kind === 1 ? 0 : koffi.sizeof('void *'), 'void *'), text)).toBe(1)
+      try { return koffi.decode.string16(text[0]) } finally { free(text[0]) }
+    }
+    const owner = sid(1), principals = [owner]
+    if (adv.func('int __stdcall IsTokenRestricted(void *)')(token[0])) principals.push(sid(28))
+    const expected = 'O:' + owner + 'D:P' + principals.map(id => '(A;' + (directory ? 'OICI' : '') + ';FA;;;' + id + ')').join('')
+    // Compare the entire protected ACL, including absence of all other grants. Keep SIDs out of failures.
+    expect(actual === expected).toBe(true)
+  } finally { kernel.func('int __stdcall CloseHandle(void *)')(token[0]) }
+}
+
 it('creates the state directory for its owner alone, and the database readable by its owner alone', () => {
   const path = join(directory, 'state', 'orchestrator.sqlite')
   new Store(path).close()
-  expect([statSync(dirname(path)).mode & 0o777, statSync(path).mode & 0o777]).toEqual([0o700, 0o600])
+  if (process.platform === 'win32') {
+    assertPrivateWindowsAcl(dirname(path), true)
+    assertPrivateWindowsAcl(path, false)
+  } else expect([statSync(dirname(path)).mode & 0o777, statSync(path).mode & 0o777]).toEqual([0o700, 0o600])
 })
 
 it('reads `%` and `_` in a key prefix and a search query as written, not as patterns', () => {

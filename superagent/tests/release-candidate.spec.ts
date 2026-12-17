@@ -91,7 +91,7 @@ it('installs a verified fresh candidate while preserving unrelated files', () =>
   expect(readFileSync(join(h.app, 'local-host.js'), 'utf8')).toBe('new host')
   expect(readFileSync(join(h.app, 'shared.js'), 'utf8')).toBe('old shared')
 })
-it.each(['planning-files', 'qq-button-permission', 'qq-intake', 'native-context-envelope', 'agy-sandbox-codex-worker', 'agy-worker-m1-followup', 'runtime-account-cache', 'agy-delivery-reliability', 'agy-acp-startup'])('runs the same source, backup and install guards for %s', phase => {
+it.each(['planning-files', 'qq-button-permission', 'qq-intake', 'native-context-envelope', 'agy-sandbox-codex-worker', 'agy-worker-m1-followup', 'runtime-account-cache', 'agy-delivery-reliability', 'agy-acp-startup', 'assistant-author'])('runs the same source, backup and install guards for %s', phase => {
   const h = fixture(phase)
   for (const mode of ['prepare', 'guard', 'install']) {
     const result = h.run(mode); expect(result.code, result.output).toBe(0)
@@ -99,6 +99,21 @@ it.each(['planning-files', 'qq-button-permission', 'qq-intake', 'native-context-
   expect(h.backups()).toHaveLength(1)
   expect(readFileSync(join(h.app, 'local-host.js'), 'utf8')).toBe('new host')
   expect(readFileSync(join(h.app, 'shared.js'), 'utf8')).toBe('old shared')
+})
+it('checks assistant-author startup indexes against the original conversation and preserves original rows', () => {
+  const h = fixture('assistant-author')
+  const db = new DatabaseSync(join(h.root, '.local-cluster/data/orchestrator.sqlite'))
+  try {
+    db.prepare('INSERT INTO kv VALUES (?,?)').run('master-chat:empty', '{}')
+    expect(h.run('prepare').code).toBe(0)
+    db.prepare('INSERT INTO kv VALUES (?,?)').run('master-chat-memory-index:empty', '0')
+    expect(h.run('verify-data').code).toBe(0)
+    db.prepare('UPDATE kv SET value=? WHERE key=?').run('1', 'master-chat-memory-index:empty')
+    expect(h.run('verify-data').output).toContain('Derived index does not match original revision')
+    db.prepare('UPDATE kv SET value=? WHERE key=?').run('0', 'master-chat-memory-index:empty')
+    db.prepare('UPDATE kv SET value=? WHERE key=?').run('{"changed":true}', 'master-chat:empty')
+    expect(h.run('verify-data').output).toContain('Original KV changed')
+  } finally { db.close() }
 })
 it('allows only schema 14 to 15 in the M1 preservation check and rejects other business changes', () => {
   const h = fixture('native-file-m1'), filename = join(h.root, '.local-cluster/data/orchestrator.sqlite')

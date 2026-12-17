@@ -82,9 +82,7 @@ it('preserves owner boundaries and exposes only public metadata, then removes re
 })
 it.each([false, true])('automatically observes actual ordinary-chat writes even when the call fails (%s)', async failure => {
   const root = directory()
-  const run = vi.fn(async (_role, input, _schema, _signal, _config, native) => {
-    const request = JSON.parse(input)
-    expect(request.reporting_instruction).toContain('不再逐项重复文件路径')
+  const run = vi.fn(async (_role, _input, _schema, _signal, _config, native) => {
     writeFileSync(join(native.directory, 'output.txt'), 'actual output')
     if (failure) throw new Error('synthetic failure')
     return { output: { response: { title: '实际写入', reply: '已生成文件。' } }, thread_id: 'fixture', turn_id: 'fixture' }
@@ -95,6 +93,10 @@ it.each([false, true])('automatically observes actual ordinary-chat writes even 
   const id = created.body.conversation.id
   await vi.waitFor(() => expect(h!.orchestrator.conversations.page(id, 'local-owner').messages[0]?.state).toBe(failure ? 'failed' : 'replied'))
   expect(run).toHaveBeenCalledTimes(1)
+  const instruction = JSON.parse(run.mock.calls[0]![1]).reporting_instruction
+  expect(instruction).toMatch(/文件汇总卡片展示路径和变更清单，正文及正式交付清单不逐项重复/)
+  expect(instruction).toContain('用户要求或解释问题必要时展开完整路径')
+  expect(instruction).toContain('不编造清单或声称统计完整')
   expect(fileChanges(h.store, id, 'local-owner').files).toMatchObject([{ path: 'output.txt', kind: 'added' }])
   const ref = h.orchestrator.conversations.page(id, 'local-owner').messages[0]!.file_changes_ref
   expect(ref).toBe('chat:' + created.body.messages[0].id)

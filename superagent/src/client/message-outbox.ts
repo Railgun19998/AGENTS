@@ -1,6 +1,6 @@
 /** Optimistic messages belong to the scrollable transcript and retain their React key after acknowledgement. */
 import { useRef, useState } from 'react'
-import type { ChatMessage } from './agents.tsx'
+import type { ChatMessage } from './chat-message.ts'
 
 type Entry = { scope: string; message: ChatMessage }
 export type MessageOutbox = ReturnType<typeof useMessageOutbox>

@@ -55,7 +55,8 @@ function guidedOutput(text: string, schema: Record<string, unknown>, accepted: n
 
 export async function agyNative(input: string, schema: Record<string, unknown>, signal: AbortSignal,
   configuration: ReasoningConfiguration | undefined, session: NativeSession,
-  options: { binary?: string; prefix?: string[]; timeout_ms?: number; startup_timeout_ms?: number; tool_free?: boolean; instructions?: string; directory?: string }, observe?: Parameters<import('./codex-reasoner.ts').Reasoner['run']>[6]): Promise<ReasoningResult> {
+  options: { binary?: string; prefix?: string[]; timeout_ms?: number; startup_timeout_ms?: number; idle_timeout_ms?: number;
+    heartbeat_ms?: number; steering_timeout_ms?: number; tool_free?: boolean; instructions?: string; directory?: string }, observe?: Parameters<import('./codex-reasoner.ts').Reasoner['run']>[6]): Promise<ReasoningResult> {
   const deadline = performance.now() + (options.timeout_ms ?? 30 * 60000)
   for (let attempt = 1; ; attempt++) {
     signal.throwIfAborted()
@@ -113,6 +114,16 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
   let acceptingGuidance = false, primaryPromptId = -1, guidanceCount = 0, acceptedGuidance = 0
   const guiding = new Set<Promise<SteeringAck>>()
   const permissions = new Set<string | number>(), tools = new Map<string, Record<string, any>>()
+  const idleMs = options.idle_timeout_ms ?? 180000
+  let idle: NodeJS.Timeout | undefined, heartbeat: NodeJS.Timeout | undefined, lastActivity = started, approvals = 0
+  // Keep only a bounded prefix in memory. Only fixed categories can cross the diagnostic boundary.
+  let stderr = '', stderrTruncated = false
+  child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+    stderrTruncated ||= stderr.length + chunk.length > 4096
+    stderr += chunk.slice(0, 4096 - stderr.length)
+  })
+  const diagnostic = () => /ECONN|ENOTFOUND|ETIMEDOUT|network|proxy/i.test(stderr) ? 'network'
+    : /auth|unauthorized|login/i.test(stderr) ? 'authentication' : /quota|rate limit/i.test(stderr) ? 'quota' : 'other'
   const fail = (message: string | Error) => {
     if (terminal) return
     terminal = true; failure = typeof message === 'string' ? new Error(message) : message
@@ -123,11 +134,21 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
     if (!terminal && !signal.aborted) child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message as object }) + '\n',
       error => { if (error) fail('原生 AGY 输入连接断开。') })
   }
-  const rpc = (method: string, params: unknown): Promise<any> => new Promise((resolve, reject) => {
+  const rpc = (method: string, params: unknown, receiptMs?: number): Promise<any> => new Promise((resolve, reject) => {
     if (terminal) { reject(failure ?? new Error('原生 AGY 会话已结束。')); return }
     const id = ++sequence
-    pending.set(id, { resolve, reject }); send({ id, method, params })
+    const timer = receiptMs === undefined ? undefined : setTimeout(() => {
+      if (pending.delete(id)) reject(new Error('AGY 引导确认超时。'))
+    }, receiptMs)
+    pending.set(id, { resolve(value) { clearTimeout(timer); resolve(value) }, reject(error) { clearTimeout(timer); reject(error) } })
+    try { send({ id, method, params }) } catch { fail('原生 AGY 输入连接断开。') }
   })
+  const activity = () => {
+    if (!acceptingGuidance || terminal || approvals) return
+    lastActivity = performance.now()
+    clearTimeout(idle)
+    idle = setTimeout(() => fail('原生 AGY 生成空闲超时，' + idleMs + 'ms 未收到本轮有效进展，未自动重试。'), idleMs)
+  }
   const record = (type: string, data: Record<string, unknown>) => {
     try {
       if (type === 'native.tool') session.event(type, data, thread)
@@ -178,17 +199,20 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
       if (session.read_only && !full && !['read', 'search', 'think', ...session.purpose === 'master_readonly' ? ['fetch'] : []].includes(tool.kind)) {
         respond(false, '已批准的执行范围为原生工具只读，此工具需要执行或修改能力；未发起人工审批。'); return
       }
+      approvals++; clearTimeout(idle)
       void Promise.resolve().then(() => session.request(tool.kind === 'edit' ? 'item/fileChange/requestApproval' : 'item/commandExecution/requestApproval',
         { tool: tool.title ?? tool.kind, kind: tool.kind, arguments: tool.rawInput ?? {}, locations: tool.locations ?? [],
           cwd: session.directory, native_request_id: String(message.id) })).then((value: any) => respond(value?.decision === 'accept'),
-        () => fail('原生 AGY 权限答复已失效，未执行待批准操作。'))
+        () => fail('原生 AGY 权限答复已失效，未执行待批准操作。')).finally(() => { approvals--; activity() })
       return
     }
     if (message.id !== undefined) {
       const request = pending.get(message.id)
       if (!request) return
       pending.delete(message.id)
-      if (message.id === primaryPromptId) acceptingGuidance = false
+      if (message.id === primaryPromptId) {
+        acceptingGuidance = false; clearTimeout(idle); clearInterval(heartbeat)
+      }
       if (message.error) {
         if (full) { request.reject(new AgyRpcRejection(`原生 AGY 协议请求失败（${Number.isInteger(message.error.code) ? message.error.code : 'unknown'}）。`)); return }
         const authentication = message.error.code === -32000 && message.error.message === 'Authentication required'
@@ -217,6 +241,10 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
     if (update?.sessionUpdate === 'current_mode_update' && update.currentModeId !== nativeMode) {
       fail('原生 AGY 改变了已批准的权限模式，已停止调用。'); return
     }
+    if (['agent_thought_chunk', 'agent_message_chunk'].includes(update?.sessionUpdate) && update.content?.type === 'text') {
+      if (typeof update.content.text !== 'string') { fail('原生 AGY 文本块无效。'); return }
+      if (update.content.text.trim()) activity()
+    }
     if (update?.sessionUpdate === 'agent_thought_chunk' && update.content?.type === 'text') {
       reportProgress(configuration, { kind: 'thinking', text: update.content.text, thread_id: thread, message_id: update.messageId })
     } else if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
@@ -238,6 +266,8 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
         reportProgress(configuration, { kind: 'progress', text, state: 'completed', thread_id: thread, message_id: messageId })
         visible = outputParser(configuration, outputSource)
       } catch { fail('AGY 中间输出尚未完整结束。'); return }
+      if (typeof update.toolCallId === 'string' && update.toolCallId && (!tools.has(update.toolCallId)
+        || update.status && tools.get(update.toolCallId)?.status !== update.status || update.content?.length || update.rawOutput != null)) activity()
       tools.set(update.toolCallId, { ...tools.get(update.toolCallId), ...update })
       answer = ''; messageId = ''
       record('native.tool', update)
@@ -273,11 +303,10 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
     fail(new StartupTimeout('原生 AGY 启动超时，未发送本轮内容。第 ' + attempt + ' 次，等待 ' + stage
       + '，共 ' + Math.round(performance.now() - started) + 'ms（' + history.join('，') + '）。', thread))
   }, limit)
-  const timeout = setTimeout(() => fail('原生 AGY 调用超时，未自动重试。'), total)
+  const timeout = setTimeout(() => fail('原生 AGY 调用超时，已达总时限，未自动重试。'), total)
   child.on('error', () => fail('原生 AGY 无法启动，请检查路径与登录。'))
   child.on('close', () => { if (!terminal) fail('原生 AGY 子进程提前退出，未自动重试。') })
   child.stdin.on('error', () => fail('原生 AGY 输入连接断开。'))
-  child.stderr.resume() // Never copy credentials or raw host diagnostics into task history.
   if (signal.aborted) onAbort()
   try {
     const init = await setupRpc('initialize', { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'agents-native', version: '1' } })
@@ -326,6 +355,16 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
     // https://antigravity.google/docs/ide/extensions/acp/#work-with-the-agent
     primaryPromptId = sequence + 1; acceptingGuidance = true
     const running = rpc('session/prompt', { sessionId: thread, prompt })
+    // The dispatcher gates follow-up inputs on session.turn. Publish before waiting for the primary response.
+    void running.catch(() => {}) // An observer can throw before we reach await running below.
+    record('session.turn', { turn_id: turnId })
+    if (failure) throw failure
+    activity()
+    heartbeat = setInterval(() => {
+      if (!terminal && acceptingGuidance && !approvals && performance.now() - lastActivity >= (options.heartbeat_ms ?? 30000))
+        reportProgress(configuration, { kind: 'progress', state: 'completed', thread_id: thread,
+        text: 'AGY 正在等待本轮输出，距上次有效进展 ' + Math.floor((performance.now() - lastActivity) / 1000) + ' 秒。' })
+    }, options.heartbeat_ms ?? 30000)
     observe?.({ thread_id: thread, turn_id: turnId, delivery: 'native', steer: async (text, attachments) => {
       if (!acceptingGuidance || terminal || signal.aborted) return { state: 'rejected', code: 'turn_ended', message: '原 AGY 轮次已结束，未发送。' }
       if (attachmentImages(attachments).length && init.agentCapabilities?.promptCapabilities?.image !== true)
@@ -334,8 +373,9 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
       const confirmation: Promise<SteeringAck> = rpc('session/prompt', { sessionId: thread, prompt: [
         { type: 'text', text: attachmentText(text, attachments) },
         ...attachmentImages(attachments).map(file => ({ type: 'image', mimeType: file.media_type, data: file.data })),
-      ] }).then(result => {
-        if (result?.stopReason !== 'end_turn') return { state: 'unknown' as const, code: 'receipt_mismatch', message: 'AGY 未返回有效引导回执，结果未知；未自动重发。' }
+      ] }, options.steering_timeout_ms ?? 15000).then(result => {
+        if (result?.stopReason !== 'end_turn' || result.sessionId !== undefined && result.sessionId !== thread)
+          return { state: 'unknown' as const, code: 'receipt_mismatch', message: 'AGY 未返回有效引导回执，结果未知；未自动重发。' }
         acceptedGuidance++
         return { state: 'delivered' as const, code: 'runtime_accepted', message: 'AGY 原活动轮次已接收引导；是否落实请查看后续结果。',
           ...(attachments?.length ? { delivered_attachments: inlineDelivery(attachments) } : {}) }
@@ -343,14 +383,17 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
       error => error instanceof AgyRpcRejection
         ? { state: 'rejected' as const, code: 'runtime_rejected', message: 'AGY 拒绝了本次引导，未自动重发。' }
         : { state: 'unknown' as const, code: 'receipt_lost', message: 'AGY 引导回执丢失，结果未知；未自动重发。' })
-      guiding.add(confirmation); void confirmation.finally(() => guiding.delete(confirmation))
-      return { state: 'queued', code: 'native_prompt_sent', message: '引导已写入原 ACP 连接，等待运行时确认。', confirmation }
+      guiding.add(confirmation)
+      const settled = () => guiding.delete(confirmation)
+      void confirmation.then(settled, settled)
+      return { state: 'queued', code: 'native_prompt_sent', message: '引导已提交原 ACP 连接，等待运行时确认。', confirmation }
     } })
     const result = await running
     acceptingGuidance = false
     if (failure) throw failure
     if (result?.stopReason !== 'end_turn') throw new Error('原生 AGY 本轮未成功结束，未自动重试。')
     await Promise.all([...guiding])
+    if (failure) throw failure
     try { configuration?.on_token_usage?.({ id: turnId, kind: 'request', counts: agyTokens({
       total_tokens: result?.usage?.totalTokens, output_tokens: result?.usage?.outputTokens }) }) }
     catch { throw new Error('原生 AGY Token 用量无法保存，调用已停止。') }
@@ -365,9 +408,27 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
     terminal = true
     delivery.confirm(thread)
     return { output, thread_id: thread, turn_id: turnId, ...(denied ? { native_output: false as const } : {}) }
+  } catch (error) {
+    if (stderr) record('session.diagnostic', { category: 'stderr', hint: diagnostic(), truncated: stderrTruncated, prompt_sent: prompting })
+    throw error
   } finally {
-    observe?.(undefined); acceptingGuidance = false
+    acceptingGuidance = false; clearTimeout(idle); clearInterval(heartbeat)
+    for (const request of pending.values()) request.reject(new Error('原生 AGY 会话已结束。'))
+    pending.clear()
     terminal = true; clearTimeout(timeout); clearTimeout(startup); clearTimeout(slow); signal.removeEventListener('abort', onAbort)
-    lines.close(); await stopOwnedProcess(child); await closed
+    lines.close()
+    try { observe?.(undefined) } finally {
+      // Do not retry startup if termination of this child cannot be confirmed.
+      let timer: NodeJS.Timeout | undefined
+      try {
+        await Promise.race([stopOwnedProcess(child).then(() => closed), new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            try { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL') } catch { /* Exit remains unconfirmed. */ }
+            child.stdin.destroy(); child.stdout.destroy(); child.stderr.destroy()
+            reject(new Error('原生 AGY 进程清理超时，无法确认退出，未自动重试。'))
+          }, 5000)
+        })])
+      } finally { clearTimeout(timer) }
+    }
   }
 }

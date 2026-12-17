@@ -1,5 +1,6 @@
 /** Reuse native history within one task/work item. The current invocation still owns its permissions. */
 import type { Store } from '../app/store.ts'
+import type { AgentProfile } from './configuration-model.ts'
 import { randomUUID } from 'node:crypto'
 import type { Reasoner } from '../executor/adapters/codex-reasoner.ts'
 import { digest } from './engine.ts'
@@ -91,8 +92,29 @@ export function hasProjectHistory(store: Store, current: { id: string; owner: st
     .get(current.id, current.owner, current.project_id)
 }
 
+// A logical chat can span several native bindings. Never freeze permissions, runtime or host protocols.
+type ChatRules = Pick<AgentProfile, 'agent_md' | 'skills' | 'skill_ids'>
+export function pinChatRules(store: Store, scope: string, agent: ChatRules): ChatRules {
+  const key = 'cluster-chat-rules:' + scope
+  const saved = store.get<ChatRules>(key)
+  if (saved) return { agent_md: saved.agent_md, skills: saved.skills, skill_ids: saved.skill_ids }
+  const rules = { agent_md: agent.agent_md, skills: agent.skills, skill_ids: agent.skill_ids ?? [] }
+  store.set(key, rules)
+  return rules
+}
 export function persistentReasoner(store: Store, scope: string, reasoner: Reasoner): Reasoner {
   return { supportsSteering: reasoner.supportsSteering, capabilities: reasoner.capabilities, async run(role, input, schema, signal, configuration, session, observe) {
+    if (role === 'orchestrator' && configuration?.prompt_purpose === 'chat') {
+      const agent = configuration.agent
+      let rules = store.get<ChatRules>('cluster-chat-rules:' + scope)
+      if (!rules) {
+        // Pre-snapshot chats cannot recover historical custom text from prompt fingerprints.
+        const existing = session?.resumed_thread || store.get('master-chat:' + scope.split(':')[0])
+          || store.keys('cluster-runtime-session:' + scope + ':').length
+        rules = pinChatRules(store, scope, existing ? { agent_md: '', skills: [], skill_ids: [] } : agent)
+      }
+      configuration = { ...configuration, agent: { ...agent, agent_md: rules.agent_md, skills: rules.skills, skill_ids: rules.skill_ids } }
+    }
     if (!configuration || isApiRuntime(configuration.agent.runtime))
       return reasoner.run(role, input, schema, signal, configuration, session, observe)
     let value: Record<string, unknown> | undefined

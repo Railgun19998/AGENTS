@@ -2,6 +2,7 @@
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import { chmodSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
+import { prepareWindowsState } from './windows-state.ts'
 import { key, threadKey, type ChannelRef, type Decision, type OutboundMessage, type ReplyStatus, type Repositories, type Thread, type ThreadFact,
   type ThreadFacts, type Ticket, type Trigger, type TriggerDisposition } from '../core/index.ts'
 import { KV, type Family, type Key } from '../kv.ts'
@@ -60,7 +61,8 @@ export class Store implements Repositories {
    * @throws When the database schema is older than `OLDEST_SCHEMA` (10), newer than `SCHEMA_VERSION` (15), or when migration fails; the SQLite handle is closed so a later attempt in the same process can open it.
    */
   constructor(readonly path: string, private readonly report: (error: unknown) => void = () => {}) {
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+    if (process.platform === 'win32' && path !== ':memory:') prepareWindowsState(path)
+    else mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
     this.db = new DatabaseSync(path)
     this.cluster = clusterRepository(this.db)
     this.memory = memoryRepository(this.db)
