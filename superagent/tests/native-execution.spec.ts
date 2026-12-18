@@ -6,6 +6,7 @@ import { Store } from '../src/app/store.ts'
 import { Effects } from '../src/app/effects.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 import { Engine } from '../src/core/engine.ts'
+import { workerParticipation } from '../src/cluster/participants.ts'
 import { NativeDispatcher } from '../src/executor/dispatcher.ts'
 import { CodexReasoner, type Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import { NativeCli } from '../src/executor/adapters/cli-native.ts'
@@ -65,6 +66,20 @@ it.each(ROLES)('preserves visual blocks and resource snapshots from the %s agent
   expect(event.data.blocks).toEqual(report.blocks); expect(final.work_items[0]!.blocks).toEqual(report.blocks)
   expect(h.store.memory.entries.list(detail.task.id).find(entry => entry.kind === 'worker.report')?.content).toContain('artifact_id')
 })
+it('shows only dispatched agents and retains completed work across live reads and replanning', async () => {
+  let finish!: () => void
+  const h = host({ run: async () => { await new Promise<void>(resolve => { finish = resolve }); return success() } })
+  const detail = h.approve(h.create(['executor']))
+  const members = () => workerParticipation(h.store, h.store.cluster.groups.get(detail.task.id)!)
+  expect(members()).toEqual([])
+  h.effects.start()
+  await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+  expect(members()).toMatchObject([{ agent_id: detail.envelope!.bindings![0]!.configuration.agent.id, state: 'running' }])
+  finish(); await h.effects.idle()
+  expect(members()).toMatchObject([{ state: 'completed' }])
+  expect(workerParticipation(h.store, { ...detail.task, ticket_ids: [] })).toMatchObject([{ state: 'completed' }])
+})
+
 function host(adapter: Reasoner, reviewer?: Reasoner) {
   const base = resolve('.cache/native-workspaces'); mkdirSync(base, { recursive: true })
   const directory = mkdtempSync(join(base, 'cluster-native-')), store = new Store(join(directory, 'state.sqlite'))
@@ -133,6 +148,7 @@ it.each([
   detail = h.approve(detail); h.effects.start()
   await vi.waitFor(() => expect(h.engine.taskGroup(detail.task.id, 'owner').native_requests).toHaveLength(1))
   const waiting = h.engine.taskGroup(detail.task.id, 'owner'), request = waiting.native_requests![0]!
+  expect(workerParticipation(h.store, waiting.task)).toMatchObject([{ state: 'approval' }])
   expect(request.params.arguments).toMatchObject({ CommandLine: 'Write-Output fixture' })
   h.dispatcher.respond(detail.task.id, request.id, { expected_version: waiting.task.version, decision }, identity())
   await h.effects.idle()
@@ -476,6 +492,7 @@ it('has the master relay a worker question and explain results, with owner repli
   release()
   await vi.waitFor(() => expect(h.engine.taskGroup(detail.task.id, 'owner').native_requests![0]!.communication?.state).toBe('ready'))
   const current = h.engine.taskGroup(detail.task.id, 'owner')
+  expect(workerParticipation(h.store, current.task)).toMatchObject([{ state: 'input' }])
   expect(current.native_requests![0]!.communication!.questions).toEqual([{ id: 'audience', question: '这次演讲面向哪些人？' }])
   expect(() => h.dispatcher.respond(detail.task.id, pending.id, { expected_version: current.task.version, decision: 'approve', answers: {} }, identity())).toThrow('完整回答')
   const response = { expected_version: current.task.version, decision: 'approve', answers: { audience: ['项目组'] } }, command = identity()

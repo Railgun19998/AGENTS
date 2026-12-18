@@ -118,21 +118,24 @@ it('keeps completed output files in the chat toolbar with preview, download and 
   await flush()
   expect(container.querySelector('[aria-label="成果与交付"]')).toBeNull()
   expect(container.querySelector('.fc-delivery-results')).toBeNull()
-  const trigger = container.querySelector<HTMLButtonElement>('[aria-label="任务文件（2）"]')!
-  expect(trigger.closest('.fc-conversation-heading')).toBeTruthy()
-  await act(async () => trigger.click()); await flush()
-  const menu = container.querySelector('.fc-attachment-menu')!
-  expect(menu.textContent).toContain('输入文件（1）'); expect(menu.textContent).toContain('输出文件（1）')
-  expect(menu.textContent).toContain('核查结果.txt'); expect(menu.textContent).toContain('已保留零值与缺失值')
-  expect(menu.querySelector<HTMLDetailsElement>('.fc-hash')!.open).toBe(false)
-  expect(menu.querySelector<HTMLAnchorElement>('a[download="核查结果.txt"]')!.getAttribute('href')).toContain('/results/result-file/download')
-  const preview = [...menu.querySelectorAll<HTMLButtonElement>('button')].filter(button => button.textContent === '预览').at(-1)!
+  expect(container.querySelector('.fc-conversation-heading .fc-attachment-trigger')).toBeNull()
+  expect(container.querySelector('[aria-label="刷新协作消息"]')).toBeNull()
+  const drawerToggle = container.querySelector<HTMLButtonElement>('[aria-label="概览面板"]')!
+  expect(drawerToggle.textContent?.trim()).toBe('概览')
+  if (drawerToggle.getAttribute('aria-expanded') !== 'true') { await act(async () => drawerToggle.click()); await flush() }
+  const filesTab = [...container.querySelectorAll<HTMLButtonElement>('.fc-drawer-tabs [role="tab"]')].find(item => item.textContent?.startsWith('文件'))!
+  await vi.waitFor(() => expect(filesTab.textContent).toBe('文件 (2)'))
+  await act(async () => filesTab.click()); await flush()
+  const drawer = container.querySelector('.fc-context-drawer')!
+  expect(drawer.textContent).toContain('输入文件（1）'); expect(drawer.textContent).toContain('输出文件（1）')
+  expect(drawer.textContent).toContain('核查结果.txt'); expect(drawer.textContent).toContain('已保留零值与缺失值')
+  expect(drawer.querySelector<HTMLDetailsElement>('.fc-hash')!.open).toBe(false)
+  expect(drawer.querySelector<HTMLAnchorElement>('a[download="核查结果.txt"]')!.getAttribute('href')).toContain('/results/result-file/download')
+  const preview = [...drawer.querySelectorAll<HTMLButtonElement>('button')].filter(button => button.textContent === '预览').at(-1)!
   await act(async () => preview.click())
   expect(document.querySelector('iframe')!.getAttribute('sandbox')).toBe('allow-scripts')
   await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
-  expect(document.querySelector('iframe')).toBeNull(); expect(container.querySelector('.fc-attachment-menu')).toBeTruthy()
-  await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
-  expect(container.querySelector('.fc-attachment-menu')).toBeNull()
+  expect(document.querySelector('iframe')).toBeNull(); expect(container.querySelector('.fc-context-drawer')).toBeTruthy()
   expect(h.engine.taskGroup(detail.task.id, 'local-owner').delivery!.manifest!.hash).toBe(detail.delivery!.manifest!.hash)
 })
 it.each(['success', 'failure'] as const)('shows only animated running completion progress, hides queued work and clears it on %s', async outcome => {
@@ -143,7 +146,7 @@ it.each(['success', 'failure'] as const)('shows only animated running completion
   expect(container.querySelector('.fc-task-progress')).toBeNull()
   expect(container.textContent).not.toContain('等待整理收尾答复')
   status.mockReturnValue({ task_id: detail.task.id, kind: 'delivery', state: 'running' })
-  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click()); await flush()
+  await act(async () => document.dispatchEvent(new Event('visibilitychange'))); await flush()
   expect(container.querySelector('[role="status"]')?.textContent).toBe('总控正在整理收尾答复')
   expect(container.querySelectorAll('.fc-task-progress .is-active .fc-status-dots i')).toHaveLength(3)
   status.mockReturnValue(undefined)
@@ -151,7 +154,7 @@ it.each(['success', 'failure'] as const)('shows only animated running completion
     kind: 'agent.reply', role: 'orchestrator', actor: 'orchestrator', trust: 'context', content: '正式交付已完成。' })
   else h.store.cluster.events.add({ task_group_id: detail.task.id, at: new Date().toISOString(), version: detail.task.version,
     type: 'orchestrator.notice_failed', data: { source: 'delivery.completed', reason: '总控收尾回复合成失败，交付结果保留。' } })
-  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click()); await flush()
+  await act(async () => document.dispatchEvent(new Event('visibilitychange'))); await flush()
   expect(container.querySelector('.fc-task-progress')).toBeNull()
   expect(container.textContent).toContain(outcome === 'success' ? '正式交付已完成。' : '总控收尾回复合成失败')
   expect(h.engine.taskGroup(detail.task.id, 'local-owner').task.stage).toBe('completed')
@@ -191,14 +194,14 @@ it('offers existing files and a manifest-bound summary retry without sending a n
   await flush()
   expect(container.textContent).toContain('任务已完成，但总控收尾汇报失败')
   await click('查看交付文件')
-  expect(container.querySelector('.fc-attachment-menu')?.textContent).toContain('核查结果.txt')
+  expect(container.querySelector('.fc-context-drawer')?.textContent).toContain('核查结果.txt')
   await click('重新生成总结')
   expect(posts).toEqual([expect.objectContaining({ url: expect.stringContaining('/delivery-summary'),
     body: { manifest_hash: manifest.hash, failure_seq: expect.any(Number) } })])
   expect(retry).toHaveBeenCalledOnce()
   h.store.cluster.events.add({ task_group_id: id, at: new Date().toISOString(), version: detail.task.version,
     type: 'orchestrator.message', data: { source: 'delivery.completed', manifest_hash: manifest.hash } })
-  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click()); await flush()
+  await act(async () => document.dispatchEvent(new Event('visibilitychange'))); await flush()
   expect(container.textContent).not.toContain('重新生成总结')
   retry.mockRestore()
 })

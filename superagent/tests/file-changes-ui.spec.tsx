@@ -37,7 +37,7 @@ it('keeps the delivery summary beneath its closing reply when later questions an
   expect(document.querySelectorAll('.fc-file-changes')).toHaveLength(1)
   expect(article.closest('li')).toBe(document.querySelectorAll('.fc-chat-log > li')[3])
   expect(article.querySelector('.fc-message-body')!.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-  expect(card.compareDocumentPosition(article.querySelector('.fc-chat-source')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  expect(card.compareDocumentPosition(article.querySelector('.fc-message-actions')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   expect(card.closest('form')).toBeNull()
   expect(card.textContent).toContain('已汇总 5 个文件'); expect(card.textContent).toContain('+15')
   expect(card.querySelectorAll('li')).toHaveLength(3)

@@ -25,6 +25,11 @@ export function indexConversationMessage(store: Store, message: ConversationMess
   const chat = store.cluster.conversations?.get(message.conversation_id)
   if (!chat) return
   const source = { task_group_id: chat.id, scope: '', source_ids: [] as number[], conversation_state: message.state }
+  if (message.meeting_id) {
+    appendMemory(store.memory, { ...source, key: 'meeting:' + message.meeting_id, kind: 'agent.reply', actor: 'meeting',
+      trust: 'context', content: message.text, at: message.created_at })
+    return
+  }
   const target = message.state === 'steered' && message.steering?.state === 'delivered' && message.steering.text === message.text
     ? message.steering.target : undefined
   appendMemory(store.memory, { ...source, key: 'chat-user:' + message.id, kind: 'user.message', actor: chat.owner,

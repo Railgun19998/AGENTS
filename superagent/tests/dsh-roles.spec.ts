@@ -52,6 +52,12 @@ class FixtureAdapter extends LlmAdapter {
       yield { type: 'block-start', index: 0, blockType: 'tool-call' }
       yield { type: 'tool-call-delta', index: 0, id, name: call[0], argumentsDelta: arguments_ }
       yield { type: 'block-end', index: 0, block: { type: 'tool-call', id, name: call[0], arguments: arguments_ } }
+      if (holdFirst && this.round === 2) {
+        const text = '已收到补充，正在检查。'
+        yield { type: 'block-start', index: 1, blockType: 'text' }
+        yield { type: 'text-delta', index: 1, text }
+        yield { type: 'block-end', index: 1, block: { type: 'text', text } }
+      }
       yield { type: 'finish', reason: { kind: 'tool-calls' } }
     } else {
       const text = reportOutputs.shift() ?? JSON.stringify(options.tools?.length ? { state: 'ready', summary: 'checked native tools' } : { role: 'text', reply: 'checked text role' })
@@ -91,8 +97,8 @@ it('uses the real DSH next-step inbox without restarting or replaying completed 
   const active = new Promise<LiveTurn>(resolve => { ready = resolve })
   const directory = mkdtempSync(join(tmpdir(), 'dsh-guidance-')); directories.push(directory)
   writeFileSync(join(directory, 'sample.ts'), 'role-marker')
-  const events = vi.fn(), running = new DshInProcess({ apiKey: () => undefined, sessionsDirectory: join(directory, 'sessions'), timeout_ms: 10000 })
-    .run('analyst', 'original', {}, new AbortController().signal, configuration('analyst'),
+  const events = vi.fn(), updates = vi.fn(), running = new DshInProcess({ apiKey: () => undefined, sessionsDirectory: join(directory, 'sessions'), timeout_ms: 10000 })
+    .run('analyst', 'original', {}, new AbortController().signal, { ...configuration('analyst'), on_progress: updates },
       { directory, read_only: false, network_access: true, no_subagents: true, event: events, request: async () => ({}) }, turn => { if (turn) ready(turn) })
   const turn = await active
   await vi.waitFor(() => expect(release).toBeTypeOf('function'))
@@ -102,6 +108,8 @@ it('uses the real DSH next-step inbox without restarting or replaying completed 
   const result = await running
   expect(result.thread_id).toBe(turn.thread_id)
   expect(JSON.stringify(observed[1]?.messages)).toContain('supplement-marker')
+  expect(updates.mock.calls.map(([value]) => value).filter(value => value.kind === 'native_message'))
+    .toEqual([expect.objectContaining({ text: '已收到补充，正在检查。' })])
   expect(observed).toHaveLength(4)
   expect(events.mock.calls.filter(([type]) => type === 'session.started')).toHaveLength(1)
 })

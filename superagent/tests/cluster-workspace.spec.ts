@@ -12,6 +12,14 @@ import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
 let host: ReturnType<typeof clusterHost>
 const headers = (key: string = crypto.randomUUID()) => ({ 'idempotency-key': key })
 const result = (output: unknown) => ({ output, thread_id: 'native-chat', turn_id: 'turn-chat' })
+// A confirmed native continuation retains the prior reply in its thread and local history, without resending its text.
+function expectContinuation(id: string, next: Parameters<Reasoner['run']>, reply: string) {
+  const saved = host.store.memory.entries.list(id).find(entry => entry.kind === 'agent.reply')
+  expect(saved).toMatchObject({ content: reply, thread_id: 'native-chat', native_history: { source: 'output' } })
+  expect(next[5]?.resumed_thread ?? next[4]?.text_session?.id).toBe(saved!.thread_id)
+  expect(JSON.parse(next[1]).memory_context.continued_session).toBe(true)
+  expect(next[1]).not.toContain(reply)
+}
 const settled = async (id: string) => { await vi.waitFor(() => expect(host.store.cluster.groups.get(id)?.planning?.state).toBe('completed')); return host.engine.taskGroup(id, 'local-owner') }
 beforeEach(() => { host = clusterHost() })
 afterEach(() => { host.close(); vi.unstubAllEnvs() })
@@ -62,11 +70,25 @@ it('continues ordinary conversation with original messages and replies in contex
   await host.request('POST', `task-groups/${first.task.id}/plan-requests`, { expected_version: first.task.version, feedback: '复述这个区别' }, headers())
   const second = await settled(first.task.id)
   expect(second.task.planning?.kind).toBe('chat'); expect(second.plan).toBeUndefined()
-  expect(run.mock.calls[1]![1]).toContain('0 是实测值，null 是未测试。')
+  expectContinuation(first.task.id, run.mock.calls[1]!, '0 是实测值，null 是未测试。')
   expect(run.mock.calls.find(call => JSON.parse(call[1]).feedback === '复述这个区别')?.[4]?.mode).toBe('agent')
   const entries = host.store.memory.entries.list(first.task.id)
   expect(entries.filter(entry => entry.kind === 'agent.reply')).toHaveLength(2)
   expect(entries.find(entry => entry.kind === 'user.feedback')?.content).toBe('复述这个区别')
+})
+it.each(['fixture-project', undefined])('resends the original reply if the saved native binding is missing (%s)', async project_id => {
+  host.close()
+  const reply = '0 是实测值，null 是未测试。'
+  const run = vi.fn<Reasoner['run']>(async () => result({ title: '连续对话', reply }))
+  host = clusterHost({ run }, !!project_id)
+  const created = await host.request('POST', 'task-groups', { project_id, goal: '记住这个区别' }, headers())
+  const first = await settled(created.body.task.id)
+  const bindings = host.store.keys('cluster-runtime-session:' + first.task.id + ':master:')
+  expect(bindings).toHaveLength(1)
+  host.store.delete(bindings[0]!)
+  await host.request('POST', `task-groups/${first.task.id}/plan-requests`, { expected_version: first.task.version, feedback: '复述' }, headers())
+  await settled(first.task.id)
+  expect(run.mock.calls[1]![1]).toContain(reply)
 })
 it.each(['failed', 'diagnostic', 'replied'] as const)('answers chat in a %s planning task without changing it, then accepts an explicit plan adjustment', async state => {
   host.close()
@@ -114,7 +136,7 @@ it.each([undefined, 'agent'] as const)('allows %s ordinary conversation with no 
   await host.request('POST', `task-groups/${first.task.id}/plan-requests`, { expected_version: first.task.version, feedback: '继续，复述' }, headers())
   const next = await settled(first.task.id)
   expect(next.task.project_id).toBeUndefined(); expect(next.task.reply).toContain('实测值')
-  expect(run.mock.calls[1]![1]).toContain('已记住：0 是实测值。')
+  expectContinuation(first.task.id, run.mock.calls[1]!, '已记住：0 是实测值。')
   expect(run).toHaveBeenCalledTimes(2); expect(history).not.toHaveBeenCalled(); expect(host.store.memory.jobs.list()).toEqual([])
   expect((await host.request('GET', 'projects')).body).toEqual([])
   const reopened = new Store(String(host.store.db.prepare('PRAGMA database_list').get()!.file))

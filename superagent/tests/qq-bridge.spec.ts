@@ -233,6 +233,45 @@ it('handles conversation aliases and creates a chat in an empty project without 
   expect(run).toHaveBeenCalledOnce()
   expect(h.orchestrator.conversations.get(target.id, 'local-owner').title).toBe('手机资料核查')
 })
+it.each(['chat', 'task'] as const)('auto-steers plain QQ messages once to the busy %s master and respects queue ordering', async kind => {
+  let finish!: () => void
+  const steer = vi.fn(async (_text: string) => ({ state: 'delivered' as const, code: 'accepted', message: 'accepted' }))
+  const run = vi.fn<Reasoner['run']>(async (role, input, schema, signal, config, session, observe) => {
+    if (input.includes('等待插话') && !finish) {
+      observe?.({ thread_id: 'busy-master', turn_id: 'held', delivery: 'native', steer })
+      await new Promise<void>(resolve => { finish = resolve })
+      observe?.(undefined)
+    }
+    return reply.run(role, input, schema, signal, config, session, observe)
+  })
+  const h = host({ supportsSteering: true, capabilities: { steer: 'native', intermediate: 'native', attribution: 'unknown', streaming: false }, run })
+  h.bind()
+  const id = kind === 'task' ? h.engine.createTaskGroup({ title: 'QQ 工作', goal: '比对数据', project_id: 'fixture-project' }, identity()).task.id : h.chat('QQ 对话').id
+  if (kind === 'chat') await settle(h, id)
+  else h.store.cluster.groups.save({ ...h.store.cluster.groups.get(id)!, mode: 'plan' })
+  h.choose(id)
+  expect(h.bridge.binding()?.target).toMatchObject({ kind, id })
+  h.bridge.receive(event('等待插话'))
+  try {
+    await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+    const follow = event('你在干什么？')
+    h.bridge.receive(follow); h.bridge.receive(follow)
+    await vi.waitFor(() => expect(steer).toHaveBeenCalledOnce())
+    expect(steer.mock.calls[0]![0]).toBe('你在干什么？')
+    h.bridge.receive(event('排队 稍后再说'))
+    h.bridge.receive(event('保持队列顺序'))
+    h.bridge.receive(event('引导 立即调整'))
+    await vi.waitFor(() => expect(steer.mock.calls.map(([text]) => text)).toEqual(['你在干什么？', '立即调整']))
+    await vi.waitFor(() => {
+      const queued = kind === 'task' ? h.orchestrator.queuedMessages(id, 'local-owner').items
+        : h.orchestrator.conversations.page(id, 'local-owner').messages.filter(message => ['queued', 'steering'].includes(message.state))
+      expect(queued.map(message => message.text)).toEqual(['稍后再说', '保持队列顺序'])
+    })
+  } finally { finish?.() }
+  await vi.waitFor(() => expect(run.mock.calls.length).toBe(kind === 'task' ? 3 : 4))
+  await qqIdle(h)
+})
+
 it('closes an unattributed QQ follow-up without borrowing its parent answer after switching targets', async () => {
   let finish!: () => void
   const steer = vi.fn(async () => ({ state: 'delivered' as const, code: 'accepted', message: 'accepted' }))

@@ -316,7 +316,7 @@ export class QQBridge {
       try {
         if (/^(允许|拒绝|回答|查看审批|审批状态)(\s|$)/.test(text)) { const response = this.approvals.respond(bound, text, replyContext); if (response) reply(response); return }
         if (['帮助', '/帮助', '/help'].includes(text)) {
-          reply('远控命令：\n最近对话 / 切换对话 / 切换聊天\n切换任务\n列出项目 / 按项目查找\n选择 N / 切换 N / 进入项目 N\n下一页 / 上一页\n新建对话 [名称]\n当前状态 / 当前聊天\n审批状态 <编号>\n引导 <内容> / 排队 <内容>\n命令由宿主处理，不调用聊天模型。'); return
+          reply('远控命令：\n最近对话 / 切换对话 / 切换聊天\n切换任务\n列出项目 / 按项目查找\n选择 N / 切换 N / 进入项目 N\n下一页 / 上一页\n新建对话 [名称]\n当前状态 / 当前聊天\n审批状态 <编号>\n直接发消息会尝试引导正在工作的总控，无法引导时排队。\n引导 <内容> / 排队 <内容>\n命令由宿主处理，不调用聊天模型。'); return
         }
         if (['当前聊天', '当前状态', '/当前'].includes(text)) {
           const project = bound.project_id ? this.store.cluster.projects.get(bound.project_id)?.name ?? '项目已不可用' : bound.target?.project ?? '未分配项目'
@@ -449,9 +449,13 @@ export class QQBridge {
     } else {
       const message = this.orchestrator.message(row.target.id, { text, attachment_ids: row.attachment_ids, reference_attachment_ids: row.reference_attachment_ids }, identity)
       row.message_id = message.id; this.orchestrator.markQQ(row.target.id, row.message_id, { inbound_id: row.id }, this.owner)
-      if (row.delivery === 'steer') {
-        const target = taskSteering(this.store).view(row.target.id, this.owner).targets.find(target => target.available && target.agent_id === 'orchestrator')
-        if (target) this.store.afterCommit(() => { void this.orchestrator.steerMessage(row.target.id, message.id, { target_id: target.id },
+      if (row.delivery !== 'queue') {
+        // QQ selects a task, never an individual worker. Keep the ordinary master inbox when no unique live master can receive it.
+        const masters = taskSteering(this.store).view(row.target.id, this.owner).targets.filter(target => target.available && target.agent_id === 'orchestrator')
+        const target = masters.length === 1 ? masters[0] : undefined
+        if (target && (row.delivery === 'steer' || target.delivery !== 'next_turn'
+          && this.orchestrator.queuedMessages(row.target.id, this.owner).items[0]?.id === message.id))
+          this.store.afterCommit(() => { void this.orchestrator.steerMessage(row.target.id, message.id, { target_id: target.id },
           { actor: this.owner, idempotency_key: 'qq-steer:' + row.id }).catch(() => {}) })
       }
     }
@@ -502,7 +506,9 @@ export class QQBridge {
             if (!outputs.some(message => message.state === 'completed')) this.delivery.enqueue({ id: 'input-ended:' + row.id,
               app_id: row.app_id, user: row.user, generation: row.generation, target: row.target, inbound_id: row.id,
               reply_to: row.external_id, received_at: row.at, text: outputInput.state === 'unknown' ? '本次输入处理结果未知，请在网页核实；未自动重发。'
-                : outputInput.state === 'cancelled' ? '本次输入所在轮次已取消。' : '本次输入所在轮次已结束，没有生成与本次输入关联的独立答复。' })
+                : outputInput.state === 'cancelled' ? '本次输入所在轮次已取消。'
+                : outputInput.receipt === 'delivered' ? '运行时已接收引导，没有生成与本次输入关联的独立答复。可在网页查看本轮消息。'
+                : '本次输入所在轮次已结束，没有生成与本次输入关联的独立答复。' })
             row.handled = true; this.store.set(key, row)
           }
           continue

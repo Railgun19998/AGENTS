@@ -84,15 +84,23 @@ export class ClusterSettings {
   read(): ClusterConfiguration {
     const settings: ClusterConfiguration = this.store.get(key) ?? { runtimes: {}, agents: ROLES.map(role => ({ id: role, version: 0, role, name: ROLE_NAMES[role]!,
       description: ROLE_DESCRIPTIONS[role]!, runtime: 'codex_app_server', model: '', enabled: true, agent_md: ROLE_INSTRUCTIONS[role]!, skills: [], prompts: [] })) }
+    // A meeting participant is never a candidate for a work item, even with a custom role of the same name.
+    if (!settings.agents.some(agent => agent.id === 'planner')) {
+      const master = settings.agents.find(agent => agent.id === 'orchestrator')!
+      settings.agents.splice(1, 0, { id: 'planner', role: 'planner', name: '规划', version: 0, enabled: true,
+        runtime: master.runtime, model: master.model, skills: [], prompts: [],
+        description: '与用户和总控讨论需求、技术路线、里程碑和验收标准。',
+        agent_md: '你是规划 Agent。独立审视方案，指出风险和分歧，向用户或总控提问。维护完整规划草稿，不代替用户决策，不派发或执行任务。' })
+    }
     return { ...settings, agents: settings.agents.map(agent => ({ ...agent,
       name: agent.role === 'reporter' && agent.name === '汇报' ? ROLE_NAMES.reporter! : agent.name,
       description: Object.hasOwn(LEGACY_DESCRIPTIONS, agent.role) && LEGACY_DESCRIPTIONS[agent.role]!.includes(agent.description) ? ROLE_DESCRIPTIONS[agent.role]! : agent.description,
       agent_md: agent.role === 'orchestrator' ? masterAgentMd(agent, settings.runtimes[agent.runtime]?.model)
         : Object.hasOwn(LEGACY_INSTRUCTIONS, agent.role) && LEGACY_INSTRUCTIONS[agent.role]!.includes(agent.agent_md) ? ROLE_INSTRUCTIONS[agent.role]! : agent.agent_md })) }
   }
-  agents(): AgentProfile[] { return this.read().agents }
+  agents(): AgentProfile[] { return this.read().agents.filter(agent => agent.id !== 'planner') }
   private agent(id: string): AgentProfile {
-    const agent = this.agents().find(agent => agent.id === id)
+    const agent = this.read().agents.find(agent => agent.id === id)
     if (!agent) throw new ClusterError(404, 'agent_not_found', '该 Agent 已被删除。')
     return agent
   }
@@ -287,7 +295,7 @@ export class ClusterSettings {
     return result
   }
   async usage(_fresh = false): Promise<ProviderUsage[]> {
-    const agents = this.agents().filter(agent => agent.enabled), proxy = this.harness().proxy
+    const agents = this.read().agents.filter(agent => agent.enabled), proxy = this.harness().proxy
     const groups: { row: ProviderUsage; source?: UsageSource }[] = []
     const add = (id: string, label: string, runtime: RuntimeId, source?: UsageSource) => {
       const previous = groups.find(group => group.row.id === id)
@@ -389,7 +397,7 @@ export class ClusterSettings {
     const parsed = id ? SaveAgentSchema.parse(input) : AgentSchema.parse(input)
     const previous = this.previous(identity, digest({ operation: `agent:${id ?? 'new'}`, input }))
     if (previous !== undefined) return previous as AgentProfile
-    const currentAgent = this.agents().find(agent => agent.id === id)
+    const currentAgent = this.read().agents.find(agent => agent.id === id)
     if (parsed.reasoning_effort && (!currentAgent || currentAgent.runtime !== parsed.runtime || currentAgent.model !== parsed.model || currentAgent.reasoning_effort !== parsed.reasoning_effort)) {
       const runtime = this.runtime(parsed.runtime), harness = this.harness()
       let catalog: RuntimeModels
@@ -407,6 +415,7 @@ export class ClusterSettings {
       const existing = id ? settings.agents.find(agent => agent.id === id) : undefined
       if (id && !existing) throw new ClusterError(404, 'agent_not_found', '该 Agent 已被删除。')
       if (existing) this.check(existing.version, (parsed as z.infer<typeof SaveAgentSchema>).expected_version)
+      if (id === 'planner' && (parsed.role !== 'planner' || !parsed.enabled)) throw new ClusterError(400, 'invalid_planner', '规划 Agent 必须保持启用和原角色。')
       if ((id === 'orchestrator' && (parsed.role !== 'orchestrator' || !parsed.enabled)) || (id !== 'orchestrator' && parsed.role === 'orchestrator')) throw new ClusterError(400, 'invalid_master', '保留唯一且启用的总控；新建 Agent 请选择子角色。')
       const fields = AgentSchema.parse(Object.fromEntries(Object.entries(parsed).filter(([name]) => name !== 'expected_version')))
       this.runtime(fields.runtime)
@@ -423,6 +432,7 @@ export class ClusterSettings {
   deleteAgent(id: string, input: unknown, identity: CommandIdentity): { deleted: string } {
     const { expected_version } = ProfileVersionSchema.parse(input)
     return this.change(`delete-agent:${id}`, input, identity, settings => {
+      if (id === 'planner') throw new ClusterError(400, 'planner_required', '规划 Agent 不能删除。')
       if (id === 'orchestrator') throw new ClusterError(400, 'master_required', '总控不能删除。')
       const agent = settings.agents.find(item => item.id === id)
       if (!agent) throw new ClusterError(404, 'agent_not_found', '该 Agent 已被删除。')

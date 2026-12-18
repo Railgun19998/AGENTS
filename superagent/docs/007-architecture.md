@@ -1,5 +1,11 @@
 # 007 Architecture
 
+## AGY startup recovery and ordinary chat failures, 2026-12-17
+
+The ACP adapter distinguishes incomplete startup metadata from a session that lists modes and models but omits the selected mode. Missing permission information never authorizes a prompt. Incomplete setup and the startup watchdog share a single pre-prompt retry after confirmed process shutdown, within the original deadline and permission scope. The retry loads the same session when its ID is known. A configuration disconnect in bounded stderr can help classify missing metadata. Raw diagnostics stay out of chat. The rule cache retries exclusive acquisition when a competing holder releases the lock before inspection.
+
+Ordinary chat persists `failed_at` independently of `replied_at`. For historical failures the read path can recover the matching unanswered input's closure time without modifying stored messages. See `agy-worker-boundaries`, `agy-worker-followup`, `agy-watchdog`, `agy-rule-cache` and `group-chat-progress` regression tests.
+
 Subsequent authorized loading, 2026-12-11 20:02 Hong Kong: phase `agy-worker-m1-followup` loads the sealed follow-up parent through the existing provenance/idle/backup/second-guard/install/data checks. The 100-file parent remains immutable; a separate 103-file deployment derivative preserves three source-only immutable chunks. Only the host, DSH worker and new shared chunk change. Full installed-tree, actual served UI and HTTP checks pass; 20 data tables, all 2296 original KV rows and secrets are preserved, with no added KV. Sixteen loader protection tests pass after red. Source changes at this stage only register the phase in JS/PowerShell and its regression. The prior offline full-suite failure and QQ error-composition difference remain open, as do real tool/OS sandbox/approval acceptance. Loading evidence, independent post-load review and the AGENTS acceptance prompt are kept separately under `.cache/candidates/agy-worker-m1-followup-2026-12-11-release1/load/`; the offline paragraphs below retain their historical scope.
 
 Targeted follow-up, 2026-12-11 (offline; not loaded): structured `session.diagnostic` events now survive both the real dispatcher ledger and ordinary chat. A shared enum-only whitelist rejects raw stderr, credentials and arbitrary protocol fields; sanitized `原生 AGY` errors reach the chat error field. Worker blockers beginning with `工作项` survive the dispatcher's redacted failure path. Report allocation reserves encoded duplicate-reference and retained-short-body costs before sharing excerpt space, debits actual serialized lengths, and retains the 3200/item and 18000/zone guards. A memory plan matching the current top-level plan ID/revision/hash and saved steps carries only identity plus its original reference; historical plans and stored originals remain intact.
@@ -521,8 +527,15 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `src/client/attachments.tsx` | Direct paste/drop uploads without a persistent attachment button or hint; conditional previews, retry/removal and original downloads shared by conversation entry points |
 | `src/cluster/file-changes.ts`, `src/client/file-changes.tsx` | Bounded programmatic file observations and exact text diffs; owner-scoped immutable reply snapshots, frozen-result references and a Codex-style summary bound to the post-delivery closing reply or originating ordinary-chat reply; full diffs load only on demand |
 | `src/cluster/steering.ts` | Live master/worker turn ownership, fixed recipient selection, current authorization checks and idempotent steering receipts in the existing task activity table; unknown receipts never auto-replay |
-| `src/cluster/conversations.ts` | Independent persistent master conversations, recent and legacy records, paginated originals, durable reply queue, context-preserving plan promotion and project purge |
+| `src/client/context-drawer.tsx` | Active and past participants, member telemetry, files and memory tabs |
+| `src/cluster/participants.ts` | Per-task worker dispatch receipts, current requests, outcomes and self-check participation |
+| `src/cluster/memory-call.ts` | Memory call retries, validity checks and failure descriptions |
+| `src/cluster/conversations.ts` | Persistent master conversations, recent and legacy records, paginated originals, durable replies, plan promotion, version-checked deletion of unassigned and project chats with scoped memory cleanup, and project purge |
+| `src/cluster/consultations.ts` | Read-only temporary collaboration, follow-ups, activity checks and cleanup when deleting a chat |
+| `src/cluster/meetings.ts` | Project discussions, participant investigation, meeting decisions and confirmed plan transfers |
+| `src/client/meetings.tsx`, `meetings.css` | Meeting navigation, discussion and plan review in the project workbench |
 | `src/cluster/chat-tools.ts`, `src/client/chat-tools.tsx` | Message-bound native chat sessions, permission/input requests, ownership and stale-receipt checks, inline approvals and tool records |
+| `src/client/chat-message.ts` | Shared message fields for the conversation timeline, source details and progress |
 | `src/client/chat-status.tsx`, `code-highlight.ts`, `code-highlight.css` | Shared in-progress status dots and local syntax highlighting with unchanged plain-text fallback |
 | `src/client/message-outbox.ts` | Optimistic transcript rows, stable identity across acknowledgement, server-key reconciliation and immutable explicit retries within the original conversation |
 | `src/executor/adapters/single-agent.ts`, `codex-chat-schema.ts` | Native delegation restrictions and AGY hook verification; Codex strict schema transport for all invocation modes |
@@ -623,6 +636,7 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `src/app/outbox.ts` | The Outbox: the Engine's `Outbox` port, the receipts and the `reply` effects that send them |
 | `src/app/notices.ts` | The main Session's notices and relays: `eventNotice`, `reportRelay`, `resultRelay` and `followupRelay` |
 | `src/app/store.ts` | The Store, and `Receipt`, a message of the outbox |
+| `src/app/windows-state.ts` | Private access control for newly created Windows SQLite state |
 | `src/app/store-read.ts` | `storeReads`: the Store's read queries for the views, the tools and the Sources' polls, which never write |
 | `src/app/migration.ts` | The schema 11 migration: one step from schema 10 that writes every stored record in its current shape |
 | `src/app/effects.ts` | Effects |
@@ -782,10 +796,16 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `tests/worker-originals.spec.ts` | Actual dispatcher/SQLite original reads, frozen report integrity, forged/mismatched references, page limits, revoked authority and summary-only acceptance denial |
 | `tests/token-breakdown.spec.ts` | Included Codex breakdowns, independent cumulative baselines, duplicates, late/missing fields, resets and coverage without rewriting totals |
 | `tests/agy-worker-boundaries.spec.ts` | Synthetic approval-before-operation traces, allow-once, refusal/cancellation/expiry, observed auth diagnostics, missing auto and unsupported client capabilities |
+| `tests/agy-watchdog.spec.ts` | Startup recovery, bounded diagnostics, generation deadlines, guidance and confirmed process shutdown |
 | `tests/agy-worker-followup.spec.ts` | Real dispatcher/chat diagnostic persistence and private-field exclusion, native chat errors, exact worker blockers, duplicate-reference mixed-report budgets, current-plan identity deduplication and original retention |
 | `tests/planning-probe.spec.ts` | Planning path/source/secret bounds, extension-independent text, shared Office conversion, async revalidation, immutable snapshots and six-runtime attachment image/PDF-page pipelines |
 | `tests/planning-cli.spec.ts`, `tests/planning-web.spec.ts` | Owned CLI protocol fixtures and bounded planning search contracts |
-| `tests/chat-memory.spec.ts` | Ordinary-chat 5000-character eligibility, six-hour idle extraction, backfill, history references, race rejection, retries, batching and deletion |
+| `tests/agy-preflight.spec.ts` | AGY preflight, failure and cache checks |
+| `tests/member-telemetry-ui.spec.tsx` | Actual participant filtering, per-agent status and usage details |
+| `tests/chat-memory.spec.ts` | Ordinary-chat 5000-character eligibility, six-hour idle extraction, backfill, history references, race rejection, retries, batching and deletion with and without a project |
+| `tests/consultations.spec.ts`, `managed-collaboration-ui.spec.tsx` | Consultation lifecycle, isolation, membership and chat controls |
+| `tests/meetings.spec.ts`, `managed-meetings.spec.ts`, `meetings-ui.spec.tsx` | Meeting lifecycle, planner invitations, independent probes and confirmation in the workbench |
+| `tests/runtime-prompt-alignment.spec.ts` | Runtime prompt consistency, read-only operation and network permissions |
 | `tests/cluster-history.spec.ts` | Master history response loop, same-title project separation, original-ID and reference checks, scoped worker handoff, legacy assignment/reopen and zero-query direct replies |
 | `tests/cluster-project-purge.spec.ts` | Permanent archived-project deletion, complete record and cached-original cleanup, other-project preservation, confirmation, active-work guard, idempotency and rollback |
 | `tests/core-engine.spec.ts` | Domain rules on in-memory repositories: receiving, Eval, fan-out, resume and stop, interrupted Assignments, the pause, Policy changes, reports and outcomes, attaching, replies, failed deliveries and dismissed problems |

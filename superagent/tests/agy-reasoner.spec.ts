@@ -24,6 +24,10 @@ function fixture(scenario: string, timeout_ms = 3000, timeouts: { startup_timeou
   const directory = mkdtempSync(join(tmpdir(), 'agy-protocol-')); directories.push(directory)
   return { directory, reasoner: new AgyReasoner({ directory, binary: process.execPath, prefix: [resolve('tests/fixtures/agy-server.mjs'), scenario], timeout_ms, ...timeouts }) }
 }
+it('classifies a broken TLS stream without forwarding stderr', async () => {
+  await expect(fixture('tls-failed').reasoner.run('orchestrator', 'private-goal', {}, new AbortController().signal))
+    .rejects.toThrow(/^AGY 网络连接中断。$/)
+})
 it('reports native schema rejection without leaking stderr or misdiagnosing login', async () => {
   await expect(fixture('schema-rejected').reasoner.run('researcher', 'private-goal', {}, new AbortController().signal))
     .rejects.toThrow(/AGY.*Schema.*type: object/)

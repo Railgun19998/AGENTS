@@ -15,7 +15,7 @@ import { SINGLE_AGENT_INSTRUCTIONS } from './single-agent.ts'
 import { codexChatSchema } from './codex-chat-schema.ts'
 import { formattedRun } from './output-format.ts'
 import { outputParser, visibleText, type VisibleOutputParser } from './visible-output.ts'
-import { reportProgress, type ProgressUpdate } from '../../cluster/progress-broadcast.ts'
+import { reportAssistantText, reportProgress, type ProgressUpdate } from '../../cluster/progress-broadcast.ts'
 export { ROLE_INSTRUCTIONS, COMMUNICATION_INSTRUCTIONS } from '../../cluster/agent-defaults.ts'
 
 export interface ReasoningResult { output: unknown; thread_id: string; turn_id: string; native_output?: false }
@@ -24,7 +24,9 @@ export interface SteeringDelivery extends Omit<SteeringAck, 'state'> { state: St
 export interface LiveTurn {
   thread_id: string; turn_id: string
   delivery?: 'native' | 'next_step' | 'next_turn'
-  steer(text: string, attachments?: import('../../cluster/attachment-model.ts').ModelAttachment[]): Promise<SteeringDelivery>
+  /** Host-only attachment bookkeeping. Never serialize this context into a native prompt. */
+  steer(text: string, attachments?: import('../../cluster/attachment-model.ts').ModelAttachment[],
+    context?: { input_id?: string; original: string }): Promise<SteeringDelivery>
 }
 export interface Reasoner {
   readonly supportsSteering?: boolean
@@ -76,7 +78,7 @@ function errorReason(info: unknown, message?: unknown): string | undefined {
 /** Starts one owned stdio child per call, disables inherited tools, and always closes that child. */
 export class CodexReasoner implements Reasoner {
   readonly supportsSteering = true
-  readonly capabilities = { steer: 'native', intermediate: 'explicit', attribution: 'explicit', streaming: true } as const
+  readonly capabilities = { steer: 'native', intermediate: 'native', attribution: 'unknown', streaming: false } as const
   constructor(private readonly options: { directory?: string; binary?: string; prefix?: string[]; timeout_ms?: number; steer_timeout_ms?: number;
     startup_timeout_ms?: number; idle_timeout_ms?: number } = {}) {}
   async run(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal, configuration?: ReasoningConfiguration, session?: NativeSession,
@@ -107,6 +109,12 @@ export class CodexReasoner implements Reasoner {
     const visible = new Map<string, VisibleOutputParser>()
     const reasoningStreamed = new Map<string, Set<'summary' | 'text'>>()
     const progressMessages = new Set<string>()
+    let guided = false
+    const commentary = (item: any, text: string) => {
+      if (progressMessages.has(item.id)) return
+      progressMessages.add(item.id)
+      reportAssistantText(configuration, guided && item.phase === 'commentary', text, threadId, item.id)
+    }
     const pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void }>()
     let complete!: (value: unknown) => void, fail!: (error: Error) => void
     const finished = new Promise<unknown>((yes, no) => { complete = yes; fail = no })
@@ -120,8 +128,12 @@ export class CodexReasoner implements Reasoner {
       pending.clear(); fail(error)
     }
     const recordUsage = (params: any, baseline = false) => {
+      const ctxWindow = typeof params.tokenUsage?.modelContextWindow === 'number' ? params.tokenUsage.modelContextWindow : undefined
+      const lastCtx = typeof params.tokenUsage?.last?.totalTokens === 'number' ? params.tokenUsage.last.totalTokens
+        : typeof params.tokenUsage?.last?.inputTokens === 'number' ? params.tokenUsage.last.inputTokens : undefined
       try { configuration?.on_token_usage?.({ id: params.threadId, kind: baseline ? 'baseline' : 'counter',
-        counts: codexTokens(params.tokenUsage?.total), resumed: !!(session?.resumed_thread || configuration?.text_session?.id) }) }
+        counts: codexTokens(params.tokenUsage?.total), resumed: !!(session?.resumed_thread || configuration?.text_session?.id),
+        ...(ctxWindow ? { context_window: ctxWindow } : {}), ...(lastCtx ? { last_context_tokens: lastCtx } : {}) }) }
       catch { failure('Token 用量无法保存，调用已停止。') }
     }
     const totalMs = this.options.timeout_ms ?? 15 * 60000
@@ -200,10 +212,7 @@ export class CodexReasoner implements Reasoner {
         if (message.method === 'item/completed' && params.item?.type === 'agentMessage') {
           const text = visible.get(params.item.id)?.finish() ?? visibleText(params.item.text, configuration, { thread_id: threadId, message_id: params.item.id })
           if (!params.item.phase || params.item.phase === 'final_answer') messages.set(params.item.id, text)
-          else {
-            progressMessages.add(params.item.id)
-            reportProgress(configuration, { kind: 'progress', text, state: 'completed', thread_id: threadId, message_id: params.item.id })
-          }
+          else commentary(params.item, text)
         }
       } catch { failure('Codex 中间输出协议无效或无法保存。'); return }
       if (message.method === 'turn/completed') {
@@ -214,7 +223,7 @@ export class CodexReasoner implements Reasoner {
             if (item.phase && item.phase !== 'final_answer' && progressMessages.has(item.id)) continue
             const text = visible.get(item.id)?.finish() ?? visibleText(item.text, configuration, { thread_id: threadId, message_id: item.id })
             if (!item.phase || item.phase === 'final_answer') messages.set(item.id, text)
-            else if (!progressMessages.has(item.id)) reportProgress(configuration, { kind: 'progress', text, state: 'completed', thread_id: threadId, message_id: item.id })
+            else commentary(item, text)
           } else if (item.type === 'reasoning')
             for (const update of codexProgress('item/completed', { threadId, item }, reasoningStreamed.get(item.id))) reportProgress(configuration, update)
         } }
@@ -254,7 +263,7 @@ export class CodexReasoner implements Reasoner {
       const resumed = session?.resumed_thread ?? configuration?.text_session?.id
       const staticInstructions = session
         ? [executionInstructions(session), `本次身份为 ${role}。`, instructions, session.no_subagents ? SINGLE_AGENT_INSTRUCTIONS : '', configuration?.context_protocol].filter(Boolean).join('\n\n')
-        : `${HOST_ACTION_TEXT_INSTRUCTIONS}\n${instructions}\n${configuration?.mode === 'agent' ? '本次使用普通 Agent 模式，直接回复用户，不生成正式计划或要求阶段确认。' : ''}\n本次身份为 ${role}。只输出指定 JSON。\n${configuration?.context_protocol ?? ''}`
+        : `${HOST_ACTION_TEXT_INSTRUCTIONS}\n${instructions}\n${configuration?.mode === 'agent' && configuration?.prompt_purpose !== 'chat' ? '本次使用普通 Agent 模式，直接回复用户，不生成正式计划或要求阶段确认。' : ''}\n本次身份为 ${role}。只输出指定 JSON。\n${configuration?.context_protocol ?? ''}`
       const delivery = nativePrompt(configuration, resumed, staticInstructions, schema, { role, purpose: configuration?.prompt_purpose, mode: configuration?.mode, sandbox, policy, reviewer })
       const started = await rpc(resumed ? 'thread/resume' : 'thread/start', { cwd: directory, sandbox, approvalPolicy: policy, approvalsReviewer: reviewer, ephemeral: !session && !configuration?.text_session,
         ...resumed ? { threadId: resumed } : {},
@@ -292,6 +301,7 @@ export class CodexReasoner implements Reasoner {
         if (terminal || signal.aborted) return { state: 'rejected', code: 'turn_ended', message: '目标轮次已结束或取消，未发送。' }
         let timer: ReturnType<typeof setTimeout> | undefined
         try {
+          guided = true
           const response = await Promise.race([
             rpc('turn/steer', { threadId, expectedTurnId: turnId, input: [{ type: 'text', text: attachmentText(text, attachments), text_elements: [] },
               ...attachmentImages(attachments).map(file => ({ type: 'image', url: imageUrl(file) }))] }),

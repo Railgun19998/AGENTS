@@ -12,7 +12,7 @@ vi.mock('../src/executor/adapters/agy-rule-cache.ts', () => ({
 }))
 afterEach(() => { vi.useRealTimers(); vi.clearAllMocks() })
 
-async function fixture(stallFirst = false, request = vi.fn(), noClose = false) {
+async function fixture(stallFirst = false, request = vi.fn(), noClose = false, disconnected = false, defaultTimeouts = false) {
   vi.useFakeTimers()
   const progress = vi.fn(), event = vi.fn(), prompts: any[] = [], stop = vi.fn()
   const controller = new AbortController()
@@ -27,7 +27,13 @@ async function fixture(stallFirst = false, request = vi.fn(), noClose = false) {
       if (!method) return
       if (stallFirst && !stop.mock.calls.length) return
       if (method === 'session/prompt') { prompts.push({ id, params }); return }
-      write({ id, result: method === 'initialize' ? { protocolVersion: 1, agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } } }
+      if (disconnected && method === 'session/new') {
+        stderr.write('Post "https://private.invalid/v1internal:loadCodeAssist": EOF')
+        write({ id, result: { sessionId: 'original', models: { availableModels: [{ modelId: 'cached' }] },
+          modes: { availableModes: [{ id: 'plan' }] } } })
+        return
+      }
+      write({ id, result: method === 'initialize' ? { protocolVersion: 1, agentCapabilities: { loadSession: true, _meta: { antigravity: { systemPrompt: { append: true } } } } }
         : { sessionId: 'original', modes: { availableModes: [{ id: 'default' }] } } })
     })
     vi.mocked(cleanupEnvironmentProcess).mockImplementationOnce(async target => { stop(); if (!noClose) target.emit('close') })
@@ -36,7 +42,9 @@ async function fixture(stallFirst = false, request = vi.fn(), noClose = false) {
   const config = { agent: { id: 'analyst', runtime: 'antigravity_cli' }, runtime: {}, on_progress: progress } as unknown as ReasoningConfiguration
   const running = agyNative('synthetic task', {}, controller.signal, config, {
     directory: process.cwd(), read_only: false, network_access: false, event, request,
-  }, { binary: 'synthetic', startup_timeout_ms: 50, idle_timeout_ms: 100, heartbeat_ms: 25, timeout_ms: 2000, steering_timeout_ms: 60 },
+  }, { binary: 'synthetic', ...defaultTimeouts ? {} : {
+    startup_timeout_ms: 50, idle_timeout_ms: 100, heartbeat_ms: 25, timeout_ms: 2000, steering_timeout_ms: 60,
+  } },
   turn => { if (turn) live = turn })
   const outcome = running.catch((error: Error) => error.message)
   await vi.advanceTimersByTimeAsync(stallFirst ? 51 : 1)
@@ -46,6 +54,16 @@ async function fixture(stallFirst = false, request = vi.fn(), noClose = false) {
   return { live, prompts, finish, write, update, progress, stderr, stop, event, outcome, controller }
 }
 
+it('recovers a disconnected config load even with cached models and keeps raw diagnostics private', async () => {
+  const h = await fixture(false, vi.fn(), false, true)
+  expect(h.prompts).toHaveLength(1)
+  expect(h.prompts[0].params.sessionId).toBe('original')
+  h.update('ok'); h.finish(0)
+  expect(await h.outcome).toMatchObject({ output: 'ok' })
+  expect(h.event).toHaveBeenCalledWith('session.diagnostic', expect.objectContaining({ hint: 'network', prompt_sent: false }))
+  expect(JSON.stringify([h.progress.mock.calls, h.event.mock.calls])).not.toContain('private.invalid')
+  expect(h.stop).toHaveBeenCalledTimes(2)
+})
 it('expires silent generation despite local heartbeats, metadata and stderr, reaping without replay', async () => {
   const h = await fixture()
   await vi.advanceTimersByTimeAsync(70)
@@ -90,10 +108,29 @@ it('routes by original session and RPC ID while primary is pending, bounds missi
   expect(await a.confirmation).toMatchObject({ state: 'unknown' })
   await vi.advanceTimersByTimeAsync(61)
   expect(await c.confirmation).toMatchObject({ state: 'unknown' })
-  h.finish(3); h.update('ok'); h.finish(0)
-  expect(await h.outcome).toMatchObject({ output: 'ok' })
+  h.finish(3); h.update('{"reply":"ok"}'); h.finish(0)
+  expect(await h.outcome).toMatchObject({ output: '{"reply":"ok"}' })
   expect(await h.live.steer('late')).toMatchObject({ state: 'rejected' })
   expect(h.prompts).toHaveLength(4)
+})
+it('accepts a default AGY steering receipt after 15 seconds and expires a missing receipt at exactly 90 seconds', async () => {
+  const h = await fixture(false, vi.fn(), false, false, true)
+  const delayed = await h.live.steer('delayed'), missing = await h.live.steer('missing')
+  const settled = vi.fn()
+  void missing.confirmation!.then(settled)
+  await vi.advanceTimersByTimeAsync(20_000)
+  h.finish(1)
+  expect(await delayed.confirmation).toMatchObject({ state: 'delivered' })
+  h.update('{"reply":"done"}'); h.finish(0)
+  await vi.advanceTimersByTimeAsync(69_999)
+  expect(settled).not.toHaveBeenCalled()
+  expect(h.stop).not.toHaveBeenCalled()
+  await vi.advanceTimersByTimeAsync(1)
+  expect(settled).toHaveBeenCalledWith(expect.objectContaining({ state: 'unknown', code: 'receipt_lost' }))
+  expect(await h.outcome).toMatchObject({ output: '{"reply":"done"}' })
+  expect(h.prompts).toHaveLength(3)
+  expect(h.stop).toHaveBeenCalledOnce()
+  expect(vi.getTimerCount()).toBe(0)
 })
 it('settles outstanding guidance on cancellation without waiting for primary', async () => {
   const h = await fixture(), ack = await h.live.steer('cancel')
@@ -104,10 +141,10 @@ it('settles outstanding guidance on cancellation without waiting for primary', a
 })
 it('bounds a lost acknowledgement even after a valid primary reply and never resubmits it', async () => {
   const h = await fixture(), ack = await h.live.steer('follow up')
-  h.update('done'); h.finish(0)
+  h.update('{"reply":"done"}'); h.finish(0)
   await vi.advanceTimersByTimeAsync(61)
   expect(await ack.confirmation).toMatchObject({ state: 'unknown' })
-  expect(await h.outcome).toMatchObject({ output: 'done' })
+  expect(await h.outcome).toMatchObject({ output: '{"reply":"done"}' })
   expect(h.prompts).toHaveLength(2); expect(h.stop).toHaveBeenCalledOnce()
 })
 it('waits for genuine host approval, then restarts the idle deadline', async () => {
@@ -122,4 +159,61 @@ it('waits for genuine host approval, then restarts the idle deadline', async () 
   await vi.advanceTimersByTimeAsync(101)
   expect(await h.outcome).toContain('生成空闲超时')
   expect(h.stop).toHaveBeenCalledOnce()
+})
+it('preserves generated answer when a late tool_call_update arrives after agent_message_chunk and emits merged tool metadata', async () => {
+  const h = await fixture()
+  h.write({ method: 'session/update', params: { sessionId: 'original', update: { sessionUpdate: 'tool_call', toolCallId: 't1', kind: 'read', title: 'Read' } } })
+  h.update('{"response":{"title":"完成","reply":"保留正文"}}')
+  h.write({ method: 'session/update', params: { sessionId: 'original', update: { sessionUpdate: 'tool_call_update', toolCallId: 't1', status: 'completed' } } })
+  h.finish(0)
+  expect(await h.outcome).toMatchObject({ output: '{"response":{"title":"完成","reply":"保留正文"}}' })
+  const toolEvents = h.event.mock.calls.filter(call => call[0] === 'native.tool').map(call => call[1])
+  expect(toolEvents.at(-1)).toMatchObject({ sessionUpdate: 'tool_call_update', toolCallId: 't1', kind: 'read', title: 'Read', status: 'completed' })
+})
+it('intercepts empty output and classifies bad record mac / TLS handshake timeout / connection reset as network', async () => {
+  const h = await fixture()
+  h.stderr.write('read tcp: remote error: tls: bad record mac')
+  h.finish(0)
+  expect(await h.outcome).toMatch(/^AGY 网络连接异常/)
+  expect(h.event).toHaveBeenCalledWith('session.diagnostic', expect.objectContaining({ category: 'stderr', hint: 'network' }))
+})
+it('intercepts plain-text upstream network errors returned with end_turn', async () => {
+  const h = await fixture()
+  h.update('⚠ There was a network issue connecting to the server. Please try again.')
+  h.finish(0)
+  expect(await h.outcome).toMatch(/^AGY 网络连接中断/)
+})
+it('rejects a racing steer as turn_ended when primary ends with no new model output or tool calls', async () => {
+  const h = await fixture()
+  h.update('{"state":"ready","summary":"primary done"}')
+  const ack = await h.live.steer('late follow-up')
+  h.finish(0)
+  h.finish(1)
+  expect(await ack.confirmation).toMatchObject({ state: 'rejected', code: 'turn_ended' })
+  expect(await h.outcome).toMatchObject({ output: '{"state":"ready","summary":"primary done"}' })
+})
+it('invokes on_guard_violation when ACP encounters a permission mode drift', async () => {
+  vi.useFakeTimers()
+  const onGuardViolation = vi.fn()
+  vi.mocked(spawnEnvironment).mockImplementationOnce(() => {
+    const stdout = new PassThrough(), stdin = new PassThrough(), stderr = new PassThrough()
+    const child = Object.assign(new EventEmitter(), { stdout, stdin, stderr, exitCode: null, pid: undefined })
+    const write = (frame: object) => stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n')
+    stdin.on('data', data => {
+      const { method, id } = JSON.parse(data.toString())
+      if (method === 'initialize') write({ id, result: { protocolVersion: 1, agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } } } })
+      else if (method === 'session/new') write({ id, result: { sessionId: 'original', modes: { availableModes: [{ id: 'default' }] } } })
+      else if (method === 'session/set_mode') write({ id, result: {} })
+      else if (method === 'session/prompt') write({ method: 'session/update', params: { sessionId: 'original', update: { sessionUpdate: 'current_mode_update', currentModeId: 'auto' } } })
+    })
+    vi.mocked(cleanupEnvironmentProcess).mockImplementationOnce(async target => { target.emit('close') })
+    return child as unknown as ReturnType<typeof spawnEnvironment>
+  })
+  const running = agyNative('task', {}, new AbortController().signal, undefined, {
+    directory: process.cwd(), read_only: false, network_access: false, event: vi.fn(), request: vi.fn(),
+  }, { binary: 'synthetic', on_guard_violation: onGuardViolation })
+  const outcome = running.catch((error: Error) => error.message)
+  await vi.advanceTimersByTimeAsync(1)
+  expect(await outcome).toContain('改变了已批准的权限模式')
+  expect(onGuardViolation).toHaveBeenCalledOnce()
 })

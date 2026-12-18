@@ -1,4 +1,4 @@
-﻿/** Task memory review: originals, master summaries, scoped notes and cited cross-role handoffs. */
+/** Task memory review: originals, master summaries, scoped notes and cited cross-role handoffs. */
 import { useState, type FormEvent } from 'react'
 import { usePoll } from './api.ts'
 import { usePanel } from './provider.tsx'
@@ -27,7 +27,8 @@ export function MemoryPanel({ detail }: { detail: TaskGroupDetail }) {
     event.preventDefault()
     if (await action.mutate('POST task-groups/:id/memory/notes', { id: detail.task.id, body: { ...body, text: note } })) setNote('')
   }
-  const latest = data?.summaries.filter((item, index, all) => all.findIndex(other => other.scope === item.scope) === index) ?? []
+  const segments = new Set(data?.summaries.map(summary => summary.previous_segment_id).filter(Boolean))
+  const latest = data?.summaries.filter((item, index, all) => segments.has(item.id) || all.findIndex(other => other.scope === item.scope) === index) ?? []
   const latestJob = data?.jobs.find(job => !job.parent_job_id && job.kind !== 'handoff')
   return <section className="fc-card fc-memory" aria-label="任务记忆">
     <div className="fc-section-heading"><div><h3>任务记忆</h3><p>总控整理要点，原始资料保留，可随时回查。</p></div>
@@ -82,7 +83,7 @@ export function ProjectMemoryPanel({ id, standalone = false }: { id: string; sta
   const size = (value: number) => `${(value / 1024).toFixed(1)} KiB`
   const revision = data?.revision ? ` · v${data.revision}` : ''
   const contentView = <>
-    <p>任务收尾后等待空闲整理；项目普通聊天正文累计至少 5000 字符、停止交流至少 6 小时后，由总控筛选有价值的内容。原始聊天始终保留。</p>
+    <p>任务收尾后等待空闲整理；项目普通聊天正文累计至少 5000 字符、停止交流至少 6 小时后，由总控筛选有价值的内容。自动整理会保留原始聊天。通过项目对话列表删除聊天时，会一并清除相关记忆。</p>
     {error && <Message error>{error.message}</Message>}{(readError || action.error) && <Message error>{readError || action.error}</Message>}
     {!data && !error && <p>正在读取项目记忆…</p>}
     {data && <><p>{data.revision ? `已保存 ${size(data.total_bytes)} / ${size(data.limits.total)}` : '尚未整理项目记忆。'} · 索引上限 {size(data.limits.summary)} · 手册上限 {size(data.limits.handbook)}</p>
@@ -93,13 +94,20 @@ export function ProjectMemoryPanel({ id, standalone = false }: { id: string; sta
           .catch(error => setReadError(error instanceof Error ? error.message : String(error)))
       }}>{file.path}</Button> · {size(file.bytes)}</li>)}</ul>
       <p className="fc-muted">{data.directory}</p>
-      {data.jobs.slice(0, 3).map(job => <div key={job.id}><p>项目记忆 · {STATES[job.state]}{job.error && `：${job.error}`}</p>
-        {job.state === 'failed' && job.conversation_id && <Button variant="outline" disabled={action.busy} onClick={() => {
+      {data.jobs.filter((job, index) => index < 3 || job.retryable).map(job => <div key={job.id}><p>项目记忆 · {STATES[job.state]} · {new Date(job.created_at).toLocaleString('zh-CN')}
+        {!!job.completed_batches && ` · 已保存 ${job.completed_batches} 批摘要`}</p>
+        {job.source_title && <p className="fc-muted">{job.source_title}{(job.task_ids?.length ?? 0) > 1 && ` 等 ${job.task_ids!.length} 个来源`}</p>}
+        {job.error && <p>{job.error}{job.retry_note}</p>}
+        {job.state === 'failed' && job.conversation_id && (job.retryable || !job.task_hashes) && <Button variant="outline" disabled={action.busy} onClick={() => {
           setReadError('')
           void call('GET conversations/:id', { id: job.conversation_id! }).then(page => action.mutate('POST conversations/:id/memory/retry', {
             id: job.conversation_id!, body: { expected_revision: page.next_revision ?? 0 } }))
             .catch(error => setReadError(error instanceof Error ? error.message : String(error)))
-        }}>重试对话记忆</Button>}</div>)}
+        }}>重试对话记忆</Button>}
+        {job.retryable && !job.conversation_id && <Button variant="outline" disabled={action.busy} onClick={() => {
+          setReadError('')
+          void action.mutate('POST projects/:id/memory/retry', { id, body: { job_id: job.id, expected_revision: data.revision } })
+        }}>重试项目记忆</Button>}</div>)}
     </>}
     <Modal open={!!content} onClose={() => setContent('')} title="项目记忆文件" closeLabel="关闭项目记忆" className="fc-dialog"><pre className="fc-memory-text">{content}</pre></Modal>
   </>

@@ -44,34 +44,31 @@ it('uploads through the actual HTTP boundary, submits a file-only message and re
   const original = host.store.cluster.attachments.list(chat.id, 'local-owner')[0]!
   expect((await host.store.cluster.attachments.extract(original.id, chat.id, 'local-owner')).text).toContain('from-file,407')
   await flush()
-  const attachments = document.querySelector<HTMLButtonElement>('[aria-label="对话文件（1）"]')!
-  expect(attachments.closest('.fc-conversation-heading')).toBeTruthy()
-  expect(attachments.getAttribute('aria-expanded')).toBe('false')
-  expect(document.querySelector('.fc-attachment-menu')).toBeNull()
-  await act(async () => attachments.click()); await flush()
+  expect(document.querySelector('.fc-conversation-heading .fc-attachment-trigger')).toBeNull()
+  expect(document.querySelector('[aria-label="刷新协作消息"]')).toBeNull()
+  const drawerToggle = document.querySelector<HTMLButtonElement>('[aria-label="概览面板"]')!
+  expect(drawerToggle.textContent?.trim()).toBe('概览')
+  if (drawerToggle.getAttribute('aria-expanded') !== 'true') { await act(async () => drawerToggle.click()); await flush() }
+  expect(document.querySelector('.fc-drawer-tabs')?.textContent).toContain('记忆')
+  const filesTab = () => [...document.querySelectorAll<HTMLButtonElement>('.fc-drawer-tabs [role="tab"]')].find(item => item.textContent?.startsWith('文件'))!
+  await vi.waitFor(() => expect(filesTab().textContent).toBe('文件 (1)'))
+  await act(async () => filesTab().click()); await flush()
   await act(async () => button('预览').click()); await flush()
   expect(document.querySelector('iframe')?.getAttribute('src')).toBe(`/orchestrator/api/attachments/${original.id}/preview`)
-  await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
-  expect(document.querySelector('.fc-attachment-menu')).toBeNull()
-  expect(document.activeElement).toBe(attachments)
-  await act(async () => attachments.click())
-  await act(async () => document.querySelector('textarea')!.dispatchEvent(new Event('pointerdown', { bubbles: true })))
-  expect(document.querySelector('.fc-attachment-menu')).toBeNull()
+  await act(async () => button('收起').click()); await flush()
+  expect(document.querySelector('iframe')).toBeNull()
   host.store.set('master-chat-tools:' + chat.id, { requests: [], events: [
     { type: 'tool.call', tool: 'Read', at: new Date().toISOString() },
     { type: 'tool.call', tool: 'Write', at: new Date().toISOString() },
   ] })
-  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click()); await flush()
-  expect(attachments.getAttribute('aria-label')).toBe('对话文件与工具记录（3）')
-  expect(attachments.querySelector('span')?.textContent).toBe('3')
+  await act(async () => document.dispatchEvent(new Event('visibilitychange'))); await flush()
+  expect(filesTab().textContent).toBe('文件 (3)')
   expect(document.querySelector('.fc-chat-tool-inbox')).toBeNull()
-  await act(async () => attachments.click())
-  const panel = document.querySelector('.fc-attachment-menu')!
+  const panel = document.querySelector('.fc-context-drawer')!
   expect(panel.querySelector('.fc-attachments')?.textContent).toContain('sample.csv')
   expect(panel.querySelector('summary')?.textContent).toBe('工具记录（2）')
   expect(panel.querySelectorAll('details li')).toHaveLength(2)
   expect(panel.querySelector<HTMLDetailsElement>('details')!.open).toBe(false)
-  await act(async () => document.querySelector('textarea')!.dispatchEvent(new Event('pointerdown', { bubbles: true })))
   const field = document.querySelector<HTMLFormElement>('.fc-chat-composer')!
   await drop([new File(['followup'], 'more.txt')], field)
   await act(async () => button('发送').click()); await flush()
@@ -89,14 +86,13 @@ it('saves unsupported originals without requiring extraction, permits draft remo
   await act(async () => document.querySelector('textarea')!.dispatchEvent(paste)); await flush(); await flush()
   expect(document.body.textContent).toContain('paste.txt')
 })
-it('uploads files through the composer file picker and exposes both attachment entry points', async () => {
+it('uploads files through the composer file picker attachment button', async () => {
   await setup()
   const field = document.querySelector<HTMLInputElement>('input[type="file"]')!
   expect(field.multiple).toBe(true); expect(field.accept).toBe('')
   const choose = vi.spyOn(field, 'click')
   await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="添加附件"]')!.click())
-  await act(async () => button('文件').click())
-  expect(choose).toHaveBeenCalledTimes(2)
+  expect(choose).toHaveBeenCalledTimes(1)
   Object.defineProperty(field, 'files', { configurable: true, value: [new File(['picker-content'], 'picker.txt')] })
   await act(async () => field.dispatchEvent(new Event('change', { bubbles: true })))
   await vi.waitFor(() => expect(document.body.textContent).toContain('原件已保存'))

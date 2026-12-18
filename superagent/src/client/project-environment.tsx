@@ -2,14 +2,15 @@
 import { useEffect, useRef, useState } from 'react'
 import type { EnvironmentCatalog, ProjectEnvironment, TaskProject } from '../cluster/model.ts'
 import { usePanel } from './provider.tsx'
-import { Button } from './controls.tsx'
+import { Button, Icon, Modal } from './controls.tsx'
 import { Message, useMutation } from './cluster-actions.tsx'
 
 export function projectEnvironmentLabel(environment?: ProjectEnvironment): string {
   return !environment || environment.kind === 'local' ? '本机默认环境' : environment.kind === 'conda' ? `Conda · ${environment.prefix}`
     : `Docker · ${environment.container_id.slice(0, 12)} · ${environment.directory}`
 }
-export function ProjectEnvironmentPage({ project, changed }: { project: TaskProject; changed: () => Promise<unknown> }) {
+
+function ProjectEnvironmentForm({ project, changed, inModal = false, onClose }: { project: TaskProject; changed: () => Promise<unknown>; inModal?: boolean; onClose?: () => void }) {
   const { call } = usePanel(), action = useMutation(changed)
   const [kind, setKind] = useState<ProjectEnvironment['kind']>(project.environment?.kind ?? 'local')
   const [value, setValue] = useState(JSON.stringify(project.environment ?? { kind: 'local' }))
@@ -26,10 +27,14 @@ export function ProjectEnvironmentPage({ project, changed }: { project: TaskProj
   const options = kind === 'conda' ? catalog?.conda.environments : kind === 'docker' ? catalog?.docker.containers : undefined
   const selected = value ? JSON.parse(value) as ProjectEnvironment : undefined
   const current = selected?.kind === kind ? value : ''
-  return <section className="fc-card"><form className="fc-form" onSubmit={event => { event.preventDefault(); if (!current) return
+  return <form className="fc-form" onSubmit={event => { event.preventDefault(); if (!current) return
     setSaved(false); void action.mutate('PUT projects/:id/environment', { id: project.id, body: { expected_version: project.version ?? 1, environment: JSON.parse(current) } }).then(result => { if (result) setSaved(true) })
-  }}><div className="fc-section-heading"><h2>项目执行环境</h2><Button variant="outline" disabled={loading} onClick={() => { void refresh() }}>{loading ? '正在读取…' : '刷新环境列表'}</Button></div>
-    <p>项目文件夹：{project.working_directory ?? '尚未设置'}</p>
+  }}>
+    <div className="fc-section-heading">
+      {inModal ? <p className="fc-env-dir">项目文件夹：{project.working_directory ?? '尚未设置'}</p> : <h2>项目执行环境</h2>}
+      <Button variant="outline" size={inModal ? 'sm' : 'md'} disabled={loading} onClick={() => { void refresh() }}>{loading ? '正在读取…' : '刷新环境列表'}</Button>
+    </div>
+    {!inModal && <p>项目文件夹：{project.working_directory ?? '尚未设置'}</p>}
     <label>环境类型<select value={kind} disabled={action.busy} onChange={event => { const next = event.target.value as ProjectEnvironment['kind']; setKind(next); setValue(next === 'local' ? JSON.stringify({ kind: 'local' }) : ''); setSaved(false) }}>
       <option value="local">本机默认环境</option><option value="conda">Conda 环境</option><option value="docker">Docker 容器</option></select></label>
     {kind !== 'local' && <><label>{kind === 'conda' ? 'Conda 环境' : 'Docker 容器'}<select value={current} disabled={loading || action.busy} onChange={event => { setValue(event.target.value); setSaved(false) }}>
@@ -40,6 +45,31 @@ export function ProjectEnvironmentPage({ project, changed }: { project: TaskProj
     {kind === 'docker' && <p>选择已有 Linux 容器，并将此项目文件夹绑定到容器。Codex、Claude、agy 需要已在容器内安装和登录；API / DSH 的模型连接由本机管理，代码命令在容器执行。</p>}
     <p>新任务准备执行时使用此设置。已确认的任务继续使用原环境；环境不可用时停止并报告原因。</p>
     {(error || action.error) && <Message error>{error || action.error}</Message>}{saved && <Message>项目执行环境已保存。</Message>}
-    <div className="fc-actions"><Button variant="primary" type="submit" disabled={action.busy || !current}>{action.busy ? '正在保存…' : '保存执行环境'}</Button></div>
-  </form></section>
+    <div className="fc-actions">
+      {onClose && <Button variant="outline" disabled={action.busy} onClick={onClose}>关闭</Button>}
+      <Button variant="primary" type="submit" disabled={action.busy || !current}>{action.busy ? '正在保存…' : '保存执行环境'}</Button>
+    </div>
+  </form>
+}
+
+export function ProjectEnvironmentPage({ project, changed }: { project: TaskProject; changed: () => Promise<unknown> }) {
+  return <section className="fc-card"><ProjectEnvironmentForm project={project} changed={changed} /></section>
+}
+
+export function ProjectEnvironmentControl({ project, changed, disabled = false }: { project?: TaskProject; changed: () => Promise<unknown>; disabled?: boolean }) {
+  const [open, setOpen] = useState(false)
+  useEffect(() => { if (!project) setOpen(false) }, [project])
+  const kind = project?.environment?.kind
+  const label = kind === 'conda' ? '执行环境 · Conda' : kind === 'docker' ? '执行环境 · Docker' : '执行环境'
+  return <>
+    <button type="button" className="fc-context-chip fc-env-chip" data-selected={!!kind && kind !== 'local'}
+      aria-label="执行环境" aria-haspopup="dialog" aria-expanded={open}
+      title={project ? `执行环境：${projectEnvironmentLabel(project.environment)}` : '选择所属项目后可设置执行环境'}
+      disabled={disabled || !project} onClick={() => setOpen(true)}>
+      <Icon name="settings" size={14} /><span>{label}</span>
+    </button>
+    <Modal open={open && !!project} onClose={() => setOpen(false)} title={`项目执行环境${project ? ` · ${project.name}` : ''}`} closeLabel="关闭执行环境设置" className="fc-dialog fc-env-dialog">
+      {project && <ProjectEnvironmentForm project={project} changed={changed} inModal onClose={() => setOpen(false)} />}
+    </Modal>
+  </>
 }

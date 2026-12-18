@@ -16,14 +16,24 @@ export interface TokenUsageUpdate {
   id: string; counts?: TokenCounts
   kind: 'request' | 'counter' | 'baseline' | 'missing'
   resumed?: boolean
+  context_window?: number
+  last_context_tokens?: number
+  /** True when counts.input_tokens is a multi-step sum or throwaway call, not the session's active context occupancy. */
+  aggregate?: boolean
 }
 export interface UsageFilter {
-  agent_id?: string; runtime?: string; input_id?: string; thread_id?: string; turn_id?: string
+  task_id?: string; agent_id?: string; runtime?: string; input_id?: string; thread_id?: string; turn_id?: string
 }
 interface UsageCall extends UsageFilter {
   provider: string; label: string; started_at: string
   days: Record<string, TokenCounts>; reported: boolean; incomplete: boolean
   coverage_days?: Record<string, DetailCoverage>
+  model?: string; reasoning_effort?: string; context_window?: number; last_context_tokens?: number
+}
+export interface UsageTelemetry {
+  model?: string; runtime?: string; reasoning_effort?: string
+  context_window?: number; last_context_tokens?: number
+  calls: number; last_call_at?: string
 }
 export interface ProviderTokens {
   id: string; label: string; today: TokenCounts; cumulative: TokenCounts
@@ -34,6 +44,8 @@ export interface TokenUsageReport {
   started_at?: string; date: string; timezone: 'Asia/Hong_Kong'
   today: TokenCounts; cumulative: TokenCounts; providers: ProviderTokens[]
   breakdown_coverage?: CoverageReport
+  telemetry?: UsageTelemetry
+  agents?: Record<string, UsageTelemetry>
 }
 const calls = family<UsageCall>('cluster-token-call:')
 const counters = family<TokenCounts>('cluster-token-counter:')
@@ -53,32 +65,85 @@ const add = (target: TokenCounts, value: TokenCounts) => {
 }
 /** Provider input includes cache; reasoning is already inside output. */
 export const codexTokens = (value: any) => counts(value?.inputTokens, value?.outputTokens, { cached_input_tokens: value?.cachedInputTokens, reasoning_output_tokens: value?.reasoningOutputTokens })
-export const apiTokens = (value: any) => counts(value?.prompt_tokens ?? value?.input_tokens, value?.completion_tokens ?? value?.output_tokens)
+export const apiTokens = (value: any) => counts(value?.prompt_tokens ?? value?.input_tokens, value?.completion_tokens ?? value?.output_tokens, {
+  cached_input_tokens: value?.prompt_tokens_details?.cached_tokens ?? value?.prompt_cache_hit_tokens ?? value?.input_tokens_details?.cached_tokens ?? value?.cached_input_tokens,
+  reasoning_output_tokens: value?.completion_tokens_details?.reasoning_tokens ?? value?.output_tokens_details?.reasoning_tokens ?? value?.reasoning_tokens ?? value?.reasoning_output_tokens,
+})
 /** AGY's final total is authoritative; cache and thinking are breakdowns, not extra charges. */
 export function agyTokens(value: any): TokenCounts | undefined {
-  if (valid(value?.total_tokens) && valid(value?.output_tokens)) return counts(value.total_tokens - value.output_tokens, value.output_tokens)
-  return apiTokens(value)
+  const total = value?.total_tokens ?? value?.totalTokens
+  const output = value?.output_tokens ?? value?.outputTokens
+  const breakdown: Partial<TokenCounts> = {
+    cached_input_tokens: value?.cache_read_tokens ?? value?.cached_read_tokens ?? value?.cachedReadTokens ?? value?.cached_input_tokens,
+    reasoning_output_tokens: value?.thinking_tokens ?? value?.thought_tokens ?? value?.thoughtTokens ?? value?.thinkingTokens ?? value?.reasoning_output_tokens,
+  }
+  if (valid(total) && valid(output)) return counts(total - output, output, breakdown)
+  const fallback = apiTokens(value)
+  return fallback ? counts(fallback.input_tokens, fallback.output_tokens, {
+    cached_input_tokens: breakdown.cached_input_tokens ?? fallback.cached_input_tokens,
+    reasoning_output_tokens: breakdown.reasoning_output_tokens ?? fallback.reasoning_output_tokens,
+  }) : undefined
 }
 /** Claude and DSH report uncached input separately from cache reads/writes. */
 export function disjointTokens(value: any, format: 'claude' | 'dsh'): TokenCounts | undefined {
   const input = format === 'claude' ? value?.input_tokens : value?.inputTokens
-  const read = (format === 'claude' ? value?.cache_read_input_tokens : value?.cacheReadTokens) ?? 0
+  const rawRead = format === 'claude' ? value?.cache_read_input_tokens : value?.cacheReadTokens
+  const read = rawRead ?? 0
   const write = (format === 'claude' ? value?.cache_creation_input_tokens : value?.cacheWriteTokens) ?? 0
   if (!valid(input) || !valid(read) || !valid(write)) return
-  return counts(input + read + write, format === 'claude' ? value?.output_tokens : value?.outputTokens)
+  const reasoning = format === 'dsh' ? value?.reasoningTokens : undefined
+  return counts(input + read + write, format === 'claude' ? value?.output_tokens : value?.outputTokens, {
+    ...(rawRead !== undefined ? { cached_input_tokens: rawRead } : {}),
+    ...(reasoning !== undefined ? { reasoning_output_tokens: reasoning } : {}),
+  })
 }
 /** Streaming snapshots and the final run aggregate replace one another, rather than being added twice. */
 export function cliTokenReporter(configuration: ReasoningConfiguration | undefined, format: 'claude' | 'agy') {
   const snapshots = new Map<string, TokenCounts>()
-  return (value: any, id?: string) => {
+  let lastStepContext: number | undefined
+  let contextWindow: number | undefined
+  return (value: any, id?: string, meta?: Pick<TokenUsageUpdate, 'context_window' | 'last_context_tokens' | 'aggregate'>) => {
     if (!configuration?.on_token_usage) return
+    const reportedWindow = meta?.context_window ?? value?.context_window ?? value?.contextWindow
+    if (valid(reportedWindow) && reportedWindow > 0) contextWindow = reportedWindow
     const next = format === 'claude' ? disjointTokens(value, 'claude') : agyTokens(value)
-    if (!id || !next) { configuration.on_token_usage({ id: 'cli-run', kind: 'request', counts: next }); return }
+    if (!id || !next) {
+      const lastContext = meta?.last_context_tokens ?? lastStepContext
+      configuration.on_token_usage({
+        id: 'cli-run', kind: 'request', counts: next,
+        ...(contextWindow ? { context_window: contextWindow } : {}),
+        ...(lastContext ? { last_context_tokens: lastContext } : meta?.aggregate ? { aggregate: true } : {}),
+      })
+      return
+    }
     const previous = snapshots.get(id)
-    snapshots.set(id, counts(Math.max(next.input_tokens, previous?.input_tokens ?? 0), Math.max(next.output_tokens, previous?.output_tokens ?? 0))!)
+    const cached = next.cached_input_tokens !== undefined || previous?.cached_input_tokens !== undefined
+      ? Math.max(next.cached_input_tokens ?? 0, previous?.cached_input_tokens ?? 0) : undefined
+    const reasoning = next.reasoning_output_tokens !== undefined || previous?.reasoning_output_tokens !== undefined
+      ? Math.max(next.reasoning_output_tokens ?? 0, previous?.reasoning_output_tokens ?? 0) : undefined
+    const merged = counts(Math.max(next.input_tokens, previous?.input_tokens ?? 0), Math.max(next.output_tokens, previous?.output_tokens ?? 0), {
+      ...(cached !== undefined ? { cached_input_tokens: cached } : {}),
+      ...(reasoning !== undefined ? { reasoning_output_tokens: reasoning } : {}),
+    })!
+    snapshots.set(id, merged)
+    if (merged.input_tokens > 0) lastStepContext = merged.input_tokens
     const total = zero()
-    for (const usage of snapshots.values()) add(total, usage)
-    configuration.on_token_usage({ id: 'cli-run', kind: 'request', counts: total })
+    let allCached = true, allReasoning = true
+    for (const usage of snapshots.values()) {
+      total.input_tokens += usage.input_tokens; total.output_tokens += usage.output_tokens; total.total_tokens += usage.total_tokens
+      if (usage.cached_input_tokens !== undefined) total.cached_input_tokens = (total.cached_input_tokens ?? 0) + usage.cached_input_tokens
+      else if (usage.input_tokens > 0) allCached = false
+      if (usage.reasoning_output_tokens !== undefined) total.reasoning_output_tokens = (total.reasoning_output_tokens ?? 0) + usage.reasoning_output_tokens
+      else if (usage.output_tokens > 0) allReasoning = false
+    }
+    if (!allCached) delete total.cached_input_tokens
+    if (!allReasoning) delete total.reasoning_output_tokens
+    const lastContext = meta?.last_context_tokens ?? lastStepContext
+    configuration.on_token_usage({
+      id: 'cli-run', kind: 'request', counts: total,
+      ...(contextWindow ? { context_window: contextWindow } : {}),
+      ...(lastContext ? { last_context_tokens: lastContext } : {}),
+    })
   }
 }
 export function tokenProvider(configuration: ReasoningConfiguration): { id: string; label: string } {
@@ -103,7 +168,9 @@ export function meteredReasoner(store: Store, adapter: Reasoner): Reasoner {
     if (!configuration || signal.aborted) return adapter.run(role, input, schema, signal, configuration, session, observe)
     const provider = tokenProvider(configuration), key = calls(randomUUID()), now = new Date().toISOString()
     const row: UsageCall = { provider: provider.id, label: provider.label, started_at: now, days: {}, reported: false, incomplete: false,
-      agent_id: configuration.agent.id, runtime: configuration.agent.runtime, input_id: configuration.input_id }
+      task_id: configuration.task_id, agent_id: configuration.agent.id, runtime: configuration.agent.runtime, input_id: configuration.input_id,
+      model: configuration.agent.model || configuration.runtime.model || undefined,
+      reasoning_effort: configuration.agent.reasoning_effort || undefined }
     const bind = (turn: { thread_id?: string; turn_id?: string }) => {
       if (turn.thread_id) row.thread_id = turn.thread_id
       if (turn.turn_id) row.turn_id = turn.turn_id
@@ -142,6 +209,9 @@ export function meteredReasoner(store: Store, adapter: Reasoner): Reasoner {
           if (delta[total] > 0 || after !== undefined) coverage[field].unknown = true
         }
       }
+      if (valid(update.context_window) && update.context_window > 0) row.context_window = update.context_window
+      if (valid(update.last_context_tokens) && update.last_context_tokens > 0) row.last_context_tokens = update.last_context_tokens
+      else if (update.kind === 'request' && !update.aggregate && next.input_tokens > 0) row.last_context_tokens = next.input_tokens
       row.reported = true
       add(row.days[date] ??= zero(), delta)
       store.set(key, row)
@@ -162,11 +232,38 @@ export function tokenUsage(store: Store, at = new Date(), filter: UsageFilter = 
   const merge = (target: DetailCoverage, next: DetailCoverage) => { for (const field of details) { target[field].known ||= next[field].known; target[field].unknown ||= next[field].unknown } }
   const view = (source: DetailCoverage): Coverage => Object.fromEntries(details.map(field => [field, !source[field].known ? 'unknown' : source[field].unknown ? 'partial' : 'complete'])) as Coverage
   // Closed column list, bound values. Missing historical dimensions match only unfiltered totals.
-  const fields = (['agent_id', 'runtime', 'input_id', 'thread_id', 'turn_id'] as const).filter(field => filter[field] !== undefined)
+  const fields = (['task_id', 'agent_id', 'runtime', 'input_id', 'thread_id', 'turn_id'] as const).filter(field => filter[field] !== undefined)
   const where = fields.map(field => " AND json_extract(value, '$." + field + "') = ?").join('')
-  for (const item of store.db.prepare("SELECT value FROM kv WHERE key GLOB 'cluster-token-call:*'" + where).iterate(...fields.map(field => filter[field]!))) {
+  const telemetry: UsageTelemetry = { calls: 0 }
+  const agentTelemetry = new Map<string, UsageTelemetry>()
+  const telemetryThread = new WeakMap<UsageTelemetry, string>()
+  const recordTelemetry = (target: UsageTelemetry, call: UsageCall) => {
+    target.calls++
+    if (!target.last_call_at || call.started_at >= target.last_call_at) {
+      const switched = (call.runtime && target.runtime && call.runtime !== target.runtime)
+        || (call.model && target.model && call.model !== target.model)
+      const prevThread = telemetryThread.get(target)
+      const threadChanged = Boolean(call.thread_id && prevThread && call.thread_id !== prevThread)
+      if (switched) { delete target.context_window; delete target.last_context_tokens }
+      else if (threadChanged) delete target.last_context_tokens
+      target.last_call_at = call.started_at
+      if (call.thread_id) telemetryThread.set(target, call.thread_id)
+      if (call.model) target.model = call.model
+      if (call.runtime) target.runtime = call.runtime
+      if (call.reasoning_effort) target.reasoning_effort = call.reasoning_effort
+      if (valid(call.context_window) && call.context_window > 0) target.context_window = call.context_window
+      if (valid(call.last_context_tokens) && call.last_context_tokens > 0) target.last_context_tokens = call.last_context_tokens
+    }
+  }
+  for (const item of store.db.prepare("SELECT value FROM kv WHERE key GLOB 'cluster-token-call:*'" + where + " ORDER BY json_extract(value, '$.started_at') ASC").iterate(...fields.map(field => filter[field]!))) {
     const call = JSON.parse(String(item.value)) as UsageCall
     if (!report.started_at || call.started_at < report.started_at) report.started_at = call.started_at
+    recordTelemetry(telemetry, call)
+    if (filter.task_id !== undefined && filter.agent_id === undefined && call.agent_id) {
+      let agent = agentTelemetry.get(call.agent_id)
+      if (!agent) { agent = { calls: 0 }; agentTelemetry.set(call.agent_id, agent) }
+      recordTelemetry(agent, call)
+    }
     let provider = providers.get(call.provider)
     if (!provider) { provider = { id: call.provider, label: call.label, today: zero(), cumulative: zero(), unreported_calls: 0 }; providers.set(call.provider, provider); coverage.set(call.provider, { today: emptyCoverage(), cumulative: emptyCoverage() }) }
     if (call.days[date]) add(provider.today, call.days[date]!)
@@ -186,5 +283,7 @@ export function tokenUsage(store: Store, at = new Date(), filter: UsageFilter = 
     merge(combined.today, detail.today); merge(combined.cumulative, detail.cumulative)
   }
   report.breakdown_coverage = { today: view(combined.today), cumulative: view(combined.cumulative) }
+  if (fields.length > 0) report.telemetry = telemetry
+  if (filter.task_id !== undefined && filter.agent_id === undefined) report.agents = Object.fromEntries(agentTelemetry)
   return report
 }

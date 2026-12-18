@@ -16,6 +16,7 @@ import { TaskDelivery } from '../cluster/delivery.ts'
 import type { VisualArtifact } from '../cluster/visual-model.ts'
 import type { FileResponse, StreamFileResponse } from './file-response.ts'
 import type { Store } from './store.ts'
+import { workerParticipation } from '../cluster/participants.ts'
 import { Orchestrator } from '../cluster/orchestrator.ts'
 import type { ProjectMemoryView } from '../cluster/project-memory.ts'
 import { ClusterSettings } from '../cluster/configuration.ts'
@@ -33,6 +34,7 @@ import type { HistoryQuery, HistoryResult } from '../cluster/history.ts'
 import type { NativeDispatcher } from '../executor/dispatcher.ts'
 import type { AgentModels, SaveAgentModel, RuntimeCatalog } from '../cluster/configuration-model.ts'
 import { taskSteering, type SteeringInput, type SteeringReceipt, type SteeringTarget } from '../cluster/steering.ts'
+import type { Meetings, MeetingView, MeetingCommand, StartMeeting } from '../cluster/meetings.ts'
 import type { Conversation, ConversationMessage, ConversationPage, StartConversation, ChatInput, ConversationTaskInput } from '../cluster/conversations.ts'
 import type { ChatToolAnswer } from '../cluster/chat-tools.ts'
 import { AgentAvatars } from '../cluster/avatars.ts'
@@ -55,9 +57,14 @@ export interface ClusterApi {
   'GET artifacts/:id': { query: { scope_id: string }; response: VisualArtifact }
   'GET artifacts/:id/preview': { query: { scope_id: string }; response: FileResponse | StreamFileResponse }
   'GET artifacts/:id/download': { query: { scope_id: string }; response: FileResponse | StreamFileResponse }
+  'GET projects/:id/meetings': { response: ReturnType<Meetings['list']> }
+  'GET meetings/:id': { response: MeetingView }
+  'POST meetings': Mutation & { body: StartMeeting; response: MeetingView }
+  'POST meetings/:id': Mutation & { body: MeetingCommand; response: MeetingView | null }
   'GET conversations': { response: { items: Conversation[] } }
   'POST conversations': Mutation & { body: StartConversation; response: ConversationPage }
   'GET conversations/:id': { query?: { before_seq?: number; after_revision?: number; after_tool?: number }; response: ConversationPage }
+  'DELETE conversations/:id': Mutation & { body: { expected_token: string }; response: { deleted: string } }
   'POST conversations/:id/messages': Mutation & { body: ChatInput; response: ConversationPage }
   'POST conversations/:id/memory/retry': Mutation & { body: { expected_revision: number }; response: { job: MemoryJob } }
   'POST conversations/:id/messages/:messageId/steer': Mutation & { body: { target_id: string }; response: ConversationMessage }
@@ -67,6 +74,7 @@ export interface ClusterApi {
   'POST conversations/:id/stop': Mutation & { body: Record<string, never>; response: { stopped: string } }
   'GET conversations/:id/attachments': { response: AttachmentRef[] }
   'GET projects/:id/memory': { response: ProjectMemoryView }
+  'POST projects/:id/memory/retry': Mutation & { body: { job_id: string; expected_revision: number }; response: { job: MemoryJob } }
   'GET projects/:id/memory/file': { query: { path: string }; response: { content: string } }
   'POST attachments': Mutation & { body: AttachmentUpload; response: AttachmentRef }
   'GET attachments': { query: { scope_id: string; offset?: number; limit?: number }; response: { items: AttachmentRef[]; total: number; next_offset: number | null } }
@@ -149,7 +157,7 @@ export type ManagementRoutes = Record<string, (input: ManagementInput) => unknow
 export const LOCAL_OWNER = 'local-owner'
 export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrator = new Orchestrator(store, engine), secretsFile?: string, native?: NativeDispatcher, qq?: QQBridge): ManagementRoutes {
   const settings = new ClusterSettings(store, secretsFile)
-  const avatars = new AgentAvatars(store, settings)
+  const avatars = new AgentAvatars(store, { agents: () => settings.read().agents })
   const projects = new TaskProjects(store)
   const qqService = () => { if (!qq) throw new ClusterError(503, 'qq_host_required', 'QQ 集成需要支持它的本机宿主。'); return qq }
   // This identity is assigned by the loopback host, never taken from a JSON body or a model message.
@@ -178,6 +186,14 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
     'GET artifacts/:id': ({ params, query }) => readArtifact(store, params.id!, query.scope_id ?? '', LOCAL_OWNER),
     'GET artifacts/:id/preview': ({ params, query, signal }) => artifactContent(store, params.id!, query.scope_id ?? '', LOCAL_OWNER, true, signal),
     'GET artifacts/:id/download': ({ params, query, signal }) => artifactContent(store, params.id!, query.scope_id ?? '', LOCAL_OWNER, false, signal),
+    'GET projects/:id/meetings': ({ params }) => orchestrator.meetings.list(params.id!, LOCAL_OWNER),
+    'GET meetings/:id': ({ params }) => orchestrator.meetings.get(params.id!, LOCAL_OWNER),
+    'POST meetings': async ({ body, headers }) => orchestrator.meetings.start(await body(), identity(headers)),
+    'POST meetings/:id': async ({ params, body, headers }) => {
+      const result = orchestrator.meetings.update(params.id!, await body(), identity(headers))
+      orchestrator.wake()
+      return result
+    },
     'GET conversations': () => ({ items: orchestrator.conversations.list(LOCAL_OWNER) }),
     'POST conversations': async ({ body, headers }) => {
       const result = orchestrator.conversations.start(await body() as StartConversation, identity(headers)); orchestrator.wake(); return result
@@ -185,6 +201,7 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
     'GET conversations/:id': ({ params, query }) => orchestrator.conversations.page(params.id!, LOCAL_OWNER,
       query.before_seq === undefined ? undefined : Number(query.before_seq), query.after_revision === undefined ? undefined : Number(query.after_revision),
       query.after_tool === undefined ? undefined : Number(query.after_tool)),
+    'DELETE conversations/:id': async ({ params, body, headers }) => orchestrator.deleteConversation(params.id!, await body(), identity(headers)),
     'POST conversations/:id/messages': async ({ params, body, headers }) => orchestrator.conversations.send(params.id!, await body() as ChatInput, identity(headers)),
     'POST conversations/:id/memory/retry': async ({ params, body, headers }) => ({ job: orchestrator.projectMemory.retryConversation(params.id!, await body(), identity(headers)) }),
     'POST conversations/:id/messages/:messageId/steer': async ({ params, body, headers }) => orchestrator.conversations.steer(params.id!, params.messageId!, await body(), identity(headers)),
@@ -220,6 +237,7 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
     'GET task-groups/:id/attachments': ({ params }) => { engine.taskGroup(params.id!, LOCAL_OWNER); return store.cluster.attachments.list(params.id!, LOCAL_OWNER) },
     'GET projects': ({ query }) => projects.list(LOCAL_OWNER, query.include_deleted === '1'),
     'GET projects/:id/memory': ({ params }) => orchestrator.projectMemory.view(params.id!, LOCAL_OWNER),
+    'POST projects/:id/memory/retry': async ({ params, body, headers }) => ({ job: orchestrator.projectMemory.retry(params.id!, await body(), identity(headers)) }),
     'GET projects/:id/memory/file': ({ params, query }) => orchestrator.projectMemory.file(params.id!, LOCAL_OWNER, query.path ?? ''),
     'GET project-folders': ({ query }) => projectFolders(query.path),
     'GET projects/:id/environments': ({ params }) => {
@@ -264,7 +282,11 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
       orchestrator.wake()
       return result
     },
-    'GET task-groups/:id': ({ params, query }) => engine.taskGroup(params.id!, LOCAL_OWNER, query.view !== 'live'),
+    'GET task-groups/:id': ({ params, query }) => {
+      const detail = engine.taskGroup(params.id!, LOCAL_OWNER, query.view !== 'live')
+      const job = detail.task.planning
+      return { ...detail, participants: workerParticipation(store, detail.task, job?.state === 'running' ? orchestrator.checkingAgent(job.id) : undefined) }
+    },
     'DELETE task-groups/:id': async ({ params, body, headers }) => engine.deleteTaskGroup(params.id!, await body() as Versioned, identity(headers)),
     'GET task-groups/:id/steering': ({ params }) => taskSteering(store).view(params.id!, LOCAL_OWNER),
     'POST task-groups/:id/steering': async ({ params, body, headers }) => taskSteering(store).send(params.id!, await body(), identity(headers)),
@@ -341,7 +363,7 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
     'GET runtime-profiles/:id/models': ({ params, query }) => settings.runtimeCatalog(params.id!, query.refresh === '1', query.model),
     'PUT runtime-profiles/:id': async ({ params, body, headers }) => settings.saveRuntime(params.id!, await body(), identity(headers)),
     'POST runtime-profiles/:id/check': async ({ params, body, headers }) => settings.checkRuntime(params.id!, await body(), identity(headers)),
-    'GET agent-profiles': () => settings.agents(),
+    'GET agent-profiles': () => settings.read().agents,
     'GET agent-avatars': () => avatars.list(),
     'GET agent-profiles/:id/avatar/preview': ({ params }) => avatars.preview(params.id!),
     'PUT agent-profiles/:id/avatar': async ({ params, body, headers }) => {

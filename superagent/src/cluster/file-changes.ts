@@ -1,13 +1,12 @@
 /** Programmatic file observations, independent of model reports and formal delivery artifacts. */
 import { createHash } from 'node:crypto'
-import { readdirSync, realpathSync, watch, type FSWatcher } from 'node:fs'
-import { isAbsolute, relative, resolve } from 'node:path'
+import { closeSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, watch, type FSWatcher } from 'node:fs'
+import { isAbsolute, join, relative, resolve } from 'node:path'
 import type { Store } from '../app/store.ts'
 import type { NativeSession } from '../executor/adapters/native-session.ts'
 import type { Conversation } from './conversations.ts'
 import { ClusterError } from './model.ts'
 import { projectDirectory } from './paths.ts'
-import { localFile } from './visuals.ts'
 import { TaskDelivery } from './delivery.ts'
 import { canonical, normalizeFilePath } from './file-storage.ts'
 
@@ -20,8 +19,9 @@ export interface FileChangeSummary {
   scope_id: string; files: FileChange[]; partial: boolean; updated_at?: string; reply_id?: string
 }
 interface Version { hash: string; bytes: number; text?: string }
+interface Meta { mtimeNs: bigint; ctimeNs: bigint; size: number }
 interface Saved {
-  owner: string; directory: string; base: Record<string, Version | null>; files: Record<string, FileChange>
+  owner: string; directory: string; base: Record<string, Version | null>; last?: Record<string, Version>; files: Record<string, FileChange>
   partial: boolean; updated_at: string
 }
 const prefix = 'cluster-file-changes:'
@@ -30,9 +30,114 @@ interface ReplySnapshot extends FileChangeSummary { owner: string; directory?: s
 const snapshotKey = (id: string, reply: string) => snapshots + id + ':' + encodeURIComponent(reply)
 const ignored = /^(?:\.git|\.env(?:\..*)?|\.ssh|\.aws|\.codex|\.agents|\.npmrc|\.pypirc|node_modules|\.pnpm-store|\.local-cluster|\.venv|venv|__pycache__)$/i
 // Large generated trees are observed through native file-tool paths instead of recursive enumeration.
-const generated = /^(?:\.cache|dist|build|lib|target)$/i
-const MAX_FILES = 2500, MAX_BYTES = 32 * 1024 * 1024, MAX_TRACKED = 256
+const generated = /^(?:\.cache|\.artifacts|\.next|\.nuxt|dist|build|out|lib|target|coverage|vendor)$/i
+const MAX_FILES = 2500, MAX_TRACKED = 256, TEXT_DIFF_LIMIT = 65536, GITIGNORE_MAX_BYTES = 256 * 1024
 const inside = (root: string, path: string) => { const part = relative(root, path); return part !== '..' && !part.startsWith('..' + (process.platform === 'win32' ? '\\' : '/')) && !isAbsolute(part) }
+const READONLY_TOOLS = new Set([
+  'read', 'readfile', 'viewfile', 'viewfileoutline', 'viewcodeitem', 'glob', 'grep', 'grepsearch',
+  'listdir', 'listdirectory', 'ls', 'search', 'searchfiles', 'findbyname', 'documentread',
+  'readurl', 'websearch', 'searchweb', 'webfetch', 'think', 'finish', 'structuredoutput',
+  'notebookread', 'tasklist', 'taskget', 'askuserquestion',
+])
+const isReadOnlyTool = (name: string) => READONLY_TOOLS.has(name.toLowerCase().replace(/[^a-z0-9]/g, ''))
+const LIFECYCLE_EVENTS = new Set(['session.started', 'session.turn', 'session.permissions', 'session.tool_policy', 'session.diagnostic', 'native.result', 'turn/completed', 'permission.rejected', 'report.format_correction'])
+const NON_MUTATING_ITEMS = new Set(['userMessage', 'agentMessage', 'reasoning', 'plan', 'contextCompaction', 'webSearch'])
+const READONLY_KINDS = new Set(['read', 'search', 'think', 'fetch'])
+
+function isMutationEvent(type: string, data: Record<string, unknown>): boolean {
+  if (LIFECYCLE_EVENTS.has(type)) return false
+  if (type === 'tool.approval') {
+    const method = String(data.method ?? '')
+    return method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval'
+  }
+  if (type === 'item/started' || type === 'item/completed') {
+    const item = data.item as { type?: string; changes?: unknown[] } | undefined
+    if (Array.isArray(item?.changes) && item.changes.length > 0) return true
+    const itemType = String(item?.type ?? '')
+    return !itemType || !NON_MUTATING_ITEMS.has(itemType)
+  }
+  if (type === 'native.tool' || type === 'tool.call') {
+    if (typeof data.kind === 'string' && data.kind) return !READONLY_KINDS.has(data.kind.toLowerCase())
+    if (typeof data.method === 'string' && data.method)
+      return data.method === 'item/commandExecution/requestApproval' || data.method === 'item/fileChange/requestApproval'
+    const content = (data.message as { content?: { type?: string; name?: string }[] } | undefined)?.content
+    if (Array.isArray(content)) {
+      const uses = content.filter(block => block.type === 'tool_use')
+      return uses.some(block => !isReadOnlyTool(String(block.name ?? '')))
+    }
+    const name = data.name ?? data.tool ?? data.title
+    if (typeof name === 'string' && name) return !isReadOnlyTool(name)
+    return true
+  }
+  return false
+}
+
+function globBody(pattern: string): string {
+  let out = ''
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!
+    if (ch === '\\' && i + 1 < pattern.length) {
+      out += pattern[++i]!.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    } else if (ch === '*') {
+      if (pattern[i + 1] === '*') {
+        const before = i === 0 || pattern[i - 1] === '/'
+        const after = i + 2 === pattern.length || pattern[i + 2] === '/'
+        if (before && after && pattern[i + 2] === '/') { out += '(?:.*/)?'; i += 2 }
+        else { out += '.*'; i += 1 }
+      } else out += '[^/]*'
+    } else if (ch === '?') {
+      out += '[^/]'
+    } else if (ch === '[') {
+      let end = i + 1
+      if (end < pattern.length && (pattern[end] === '!' || pattern[end] === '^')) end++
+      if (end < pattern.length && pattern[end] === ']') end++
+      while (end < pattern.length && pattern[end] !== ']') end++
+      if (end < pattern.length) {
+        const inner = pattern.slice(i + 1, end)
+        out += '[' + (inner.startsWith('!') ? '^' + inner.slice(1) : inner) + ']'
+        i = end
+      } else out += '\\['
+    } else {
+      out += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    }
+  }
+  return out
+}
+
+function loadGitignore(root: string): (relPath: string, isDir: boolean) => boolean {
+  const rules: { regex: RegExp; negated: boolean; dirOnly: boolean }[] = []
+  try {
+    const file = join(root, '.gitignore')
+    const stat = lstatSync(file)
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > GITIGNORE_MAX_BYTES) return () => false
+    const flags = process.platform === 'win32' ? 'i' : ''
+    for (const raw of readFileSync(file, 'utf8').split(/\r?\n/)) {
+      let line = raw.replace(/(?<!\\) +$/, '')
+      if (!line || line.startsWith('#')) continue
+      let negated = false
+      if (line.startsWith('!')) { negated = true; line = line.slice(1) }
+      else if (line.startsWith('\\#') || line.startsWith('\\!')) line = line.slice(1)
+      if (!line) continue
+      const dirOnly = line.endsWith('/')
+      if (dirOnly) line = line.replace(/\/+$/, '')
+      if (!line) continue
+      const leadingSlash = line.startsWith('/')
+      if (leadingSlash) line = line.slice(1)
+      const anchored = leadingSlash || line.includes('/')
+      const body = globBody(line)
+      rules.push({ regex: new RegExp((anchored ? '^' : '(?:^|/)') + body + '$', flags), negated, dirOnly })
+    }
+  } catch { /* No root .gitignore or unreadable; proceed with default ignore lists. */ }
+  if (!rules.length) return () => false
+  return (relPath: string, isDir: boolean) => {
+    let matched = false
+    for (const rule of rules) {
+      if (rule.dirOnly && !isDir) continue
+      if (rule.regex.test(relPath)) matched = !rule.negated
+    }
+    return matched
+  }
+}
 function ownerOf(store: Store, id: string): string | undefined {
   const task = store.cluster.groups.get(id)
   if (task && !task.deleted_at) return task.owner
@@ -105,9 +210,11 @@ export function observedFileDirectory(store: Store, id: string, owner: string, r
 }
 
 const lines = (text: string) => text === '' ? [] : text.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n')
-/** Bounded exact line comparison; oversized comparisons have no invented line counts. */
-function difference(path: string, before: Version | undefined, after: Version | undefined): Pick<FileChange, 'added' | 'removed' | 'diff' | 'diff_truncated'> {
-  if (before && before.text === undefined || after && after.text === undefined) return {}
+/** Bounded exact line comparison; oversized or uncaptured comparisons have no invented line counts. */
+function difference(kind: 'added' | 'modified' | 'deleted', path: string, before: Version | undefined, after: Version | undefined): Pick<FileChange, 'added' | 'removed' | 'diff' | 'diff_truncated'> {
+  if (kind === 'modified' && (!before || before.text === undefined || !after || after.text === undefined)) return {}
+  if (kind === 'deleted' && (!before || before.text === undefined)) return {}
+  if (kind === 'added' && (!after || after.text === undefined)) return {}
   const a = lines(before?.text ?? ''), b = lines(after?.text ?? '')
   let start = 0, end = 0
   while (start < a.length && start < b.length && a[start] === b[start]) start++
@@ -141,60 +248,122 @@ export function observeFileChanges(store: Store, id: string, owner: string, sess
     root = realpathSync(session.directory)
     if (process.platform === 'win32' && !projectDirectory(root) || relative(root, resolve(session.directory)) !== '') return noop
   } catch { return noop }
-  let limited = false, finished = false
+  let limited = false, finished = false, sawLifecycle = false, sawMutation = false
   let completed: FileChangeSummary | undefined
-  const hints = new Set<string>()
+  const hints = new Set<string>(), beforeVersions = new Map<string, Version>()
   const database = resolve(store.path)
   const internal = (path: string) => [database, database + '-wal', database + '-shm'].some(file => relative(file, resolve(root, path)) === '')
-  const read = (path: string): Version | undefined => {
+  const gitignored = loadGitignore(root)
+  const safePath = (relPath: string): string | undefined => {
     try {
-      if (internal(path) || realpathSync(root) !== root || !inside(root, resolve(root, path)) || path.split(/[\\/]/).some(part => ignored.test(part))) return
-      const file = localFile({ id, owner, directory: root }, path), data = file.data
-      const text = data.length <= 65536 && !data.includes(0) ? data.toString('utf8') : undefined
-      return { hash: createHash('sha256').update(data).digest('hex'), bytes: data.length,
-        ...(text !== undefined && Buffer.from(text).equals(data) ? { text } : {}) }
+      if (!relPath || internal(relPath) || realpathSync(root) !== root) return
+      const parts = relPath.replaceAll('\\', '/').split('/').filter(Boolean)
+      if (!parts.length || parts.some(part => part === '.' || part === '..' || ignored.test(part))) return
+      let current = root
+      for (const part of parts) {
+        current = resolve(current, part)
+        if (lstatSync(current).isSymbolicLink()) return
+      }
+      const actual = realpathSync(current)
+      if (!inside(root, actual) || canonical(actual) !== canonical(current)) return
+      return actual
     } catch { return }
   }
-  const snapshot = () => {
-    const files = new Map<string, Version>(), unknown = new Set<string>()
-    let bytes = 0, count = 0
+  const statMeta = (relPath: string): Meta | undefined => {
+    const actual = safePath(relPath)
+    if (!actual) return
+    try {
+      const stat = lstatSync(actual, { bigint: true })
+      if (stat.isSymbolicLink() || !stat.isFile()) return
+      return { mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs, size: Number(stat.size) }
+    } catch { return }
+  }
+  const readVersion = (relPath: string): Version | undefined => {
+    const actual = safePath(relPath)
+    if (!actual) return
+    try {
+      const fd = openSync(actual, 'r')
+      try {
+        const stat = fstatSync(fd)
+        if (!stat.isFile() || realpathSync(actual) !== actual) return
+        const hash = createHash('sha256')
+        const buf = Buffer.allocUnsafe(128 * 1024)
+        const chunks: Buffer[] | undefined = stat.size <= TEXT_DIFF_LIMIT ? [] : undefined
+        let bytes = 0, n: number
+        while ((n = readSync(fd, buf, 0, buf.length, null)) > 0) {
+          const slice = buf.subarray(0, n)
+          hash.update(slice)
+          bytes += n
+          if (chunks && bytes <= TEXT_DIFF_LIMIT) chunks.push(Buffer.from(slice))
+        }
+        let text: string | undefined
+        if (chunks && bytes <= TEXT_DIFF_LIMIT) {
+          const full = Buffer.concat(chunks, bytes)
+          if (!full.includes(0)) {
+            const decoded = full.toString('utf8')
+            if (Buffer.from(decoded).equals(full)) text = decoded
+          }
+        }
+        return { hash: hash.digest('hex'), bytes, ...(text !== undefined ? { text } : {}) }
+      } finally { closeSync(fd) }
+    } catch { return }
+  }
+  const scanMeta = () => {
+    const files = new Map<string, Meta>(), unknown = new Set<string>()
+    let count = 0
     const walk = (directory: string) => {
       let entries
       try { if (!inside(root, realpathSync(directory))) return; entries = readdirSync(directory, { withFileTypes: true }) } catch { limited = true; return }
       for (const entry of entries) {
-        if (++count > MAX_FILES || bytes > MAX_BYTES) { limited = true; return }
+        if (++count > MAX_FILES) { limited = true; return }
         if (entry.isSymbolicLink() || ignored.test(entry.name)) continue
-        const path = relative(root, resolve(directory, entry.name)).replaceAll('\\', '/')
+        const full = resolve(directory, entry.name)
+        const path = relative(root, full).replaceAll('\\', '/')
         if (internal(path)) continue
-        if (entry.isDirectory()) { if (!generated.test(entry.name)) walk(resolve(root, path)); continue }
-        if (!entry.isFile()) continue
-        const version = read(path)
-        if (version) { files.set(path, version); bytes += version.bytes } else { unknown.add(path); limited = true }
+        if (entry.isDirectory()) {
+          if (!generated.test(entry.name) && !gitignored(path, true)) walk(full)
+          continue
+        }
+        if (!entry.isFile() || gitignored(path, false)) continue
+        try {
+          const stat = lstatSync(full, { bigint: true })
+          if (stat.isSymbolicLink() || !stat.isFile()) continue
+          files.set(path, { mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs, size: Number(stat.size) })
+        } catch { unknown.add(path); limited = true }
       }
     }
     walk(root)
     return { files, unknown }
   }
-  const before = snapshot()
+  const before = scanMeta()
   return {
     event(type, data) {
       if (finished) return
+      sawLifecycle = true
+      if (isMutationEvent(type, data)) sawMutation = true
       const item = data.item as { changes?: { path?: string }[] } | undefined
-      const content = (data.message as { content?: { type?: string; input?: { file_path?: string; path?: string } }[] } | undefined)?.content
-      const args = (data.arguments ?? data.rawInput) as { file_path?: string; path?: string } | undefined
+      const content = (data.message as { content?: { type?: string; input?: { file_path?: string; path?: string; TargetFile?: string; AbsolutePath?: string; target_path?: string; destination?: string } }[] } | undefined)?.content
+      const args = (data.arguments ?? data.rawInput) as { file_path?: string; path?: string; TargetFile?: string; AbsolutePath?: string; target_path?: string; destination?: string } | undefined
       const paths = [...(item?.changes ?? []).map(change => change.path),
-        ...(Array.isArray(content) ? content.filter(block => block.type === 'tool_use').map(block => block.input?.file_path ?? block.input?.path) : []),
-        ...(Array.isArray(data.locations) ? data.locations.map(location => (location as { path?: string }).path) : []), args?.file_path ?? args?.path]
+        ...(Array.isArray(content) ? content.filter(block => block.type === 'tool_use').map(block => block.input?.file_path ?? block.input?.path ?? block.input?.TargetFile ?? block.input?.AbsolutePath ?? block.input?.target_path ?? block.input?.destination) : []),
+        ...(Array.isArray(data.locations) ? data.locations.map(location => (location as { path?: string }).path) : []),
+        args?.file_path ?? args?.path ?? args?.TargetFile ?? args?.AbsolutePath ?? args?.target_path ?? args?.destination]
       for (const value of paths) {
         if (typeof value !== 'string' || !inside(root, resolve(root, value))) continue
         const path = relative(root, resolve(root, value)).replaceAll('\\', '/')
-        if (path.split('/').some(part => ignored.test(part)) || hints.has(path)) continue
+        if (!path || path.split('/').some(part => ignored.test(part)) || hints.has(path)) continue
         if (hints.size >= MAX_TRACKED) { limited = true; break }
         hints.add(path)
-        // Only pre-execution events can establish a missing baseline in an excluded generated tree.
-        if (!before.files.has(path) && ['item/started', 'native.tool', 'tool.call'].includes(type)) {
-          const version = read(path)
-          if (version) before.files.set(path, version)
+        // Capture pre-execution version on demand so edited/deleted files still produce exact diffs.
+        if (['item/started', 'native.tool', 'tool.call'].includes(type)) {
+          if (!before.files.has(path)) {
+            const meta = statMeta(path)
+            if (meta) before.files.set(path, meta)
+          }
+          if (!beforeVersions.has(path)) {
+            const version = readVersion(path)
+            if (version) beforeVersions.set(path, version)
+          }
         }
       }
     },
@@ -202,24 +371,44 @@ export function observeFileChanges(store: Store, id: string, owner: string, sess
       if (finished) return completed
       finished = true
       if (ownerOf(store, id) !== owner) return
-      const after = snapshot()
-      for (const path of hints) { const version = read(path); if (version) after.files.set(path, version) }
+      if (sawLifecycle && !sawMutation) {
+        completed = { scope_id: id, files: [], partial: false, updated_at: new Date().toISOString() }
+        return completed
+      }
+      const after = scanMeta()
+      for (const path of hints) {
+        if (after.files.has(path)) continue
+        const meta = statMeta(path)
+        if (meta) after.files.set(path, meta)
+      }
       const previous = store.get<Saved>(prefix + id)
-      const value: Saved = previous?.directory === root && previous.owner === owner ? previous
-        : { owner, directory: root, base: {}, files: {}, partial: false, updated_at: '' }
+      const value: Saved = previous?.directory === root && previous.owner === owner
+        ? { ...previous, last: previous.last ?? {} }
+        : { owner, directory: root, base: {}, last: {}, files: {}, partial: false, updated_at: '' }
       const changed: FileChange[] = []
-      for (const path of new Set([...before.files.keys(), ...after.files.keys()])) {
-        const old = before.files.get(path), current = after.files.get(path)
-        if (old?.hash === current?.hash || before.unknown.has(path) || after.unknown.has(path) || limited && (!old || !current) && !hints.has(path)) continue
-        if (changed.length < MAX_TRACKED) changed.push({ path, kind: !old ? 'added' : !current ? 'deleted' : 'modified', bytes: current?.bytes ?? 0, ...difference(path, old, current) })
+      for (const path of new Set([...before.files.keys(), ...after.files.keys(), ...hints])) {
+        const oldMeta = before.files.get(path), newMeta = after.files.get(path)
+        if (before.unknown.has(path) || after.unknown.has(path) || limited && (!oldMeta || !newMeta) && !hints.has(path)) continue
+        const metaSame = !!oldMeta && !!newMeta && oldMeta.mtimeNs === newMeta.mtimeNs && oldMeta.ctimeNs === newMeta.ctimeNs && oldMeta.size === newMeta.size
+        if (metaSame && !hints.has(path) && !Object.hasOwn(value.files, path)) continue
+        const current = newMeta ? readVersion(path) : undefined
+        if (newMeta && !current) continue
+        const oldVersion = beforeVersions.get(path) ?? (value.last && Object.hasOwn(value.last, path) ? value.last[path] : undefined)
+        if (oldMeta && newMeta && oldVersion && oldVersion.hash === current?.hash) continue
+        if (metaSame && !oldVersion) continue
+        const kind = !oldMeta ? 'added' : !newMeta ? 'deleted' : 'modified'
+        if (changed.length < MAX_TRACKED) changed.push({ path, kind, bytes: current?.bytes ?? 0, ...difference(kind, path, oldVersion, current) })
         else limited = true
         if (!Object.hasOwn(value.base, path)) {
           if (Object.keys(value.base).length >= MAX_TRACKED) { limited = true; break }
-          Object.defineProperty(value.base, path, { value: old ?? null, enumerable: true, writable: true, configurable: true })
+          Object.defineProperty(value.base, path, { value: oldVersion ?? (oldMeta ? { hash: '', bytes: oldMeta.size } : null), enumerable: true, writable: true, configurable: true })
         }
-        const base = value.base[path] ?? undefined
-        if (base?.hash === current?.hash) { delete value.files[path]; continue }
-        Object.defineProperty(value.files, path, { value: { path, kind: !base ? 'added' : !current ? 'deleted' : 'modified', bytes: current?.bytes ?? 0, ...difference(path, base, current) }, enumerable: true, writable: true, configurable: true })
+        if (current) Object.defineProperty(value.last!, path, { value: current, enumerable: true, writable: true, configurable: true })
+        else if (Object.hasOwn(value.last!, path)) delete value.last![path]
+        const base = Object.hasOwn(value.base, path) ? value.base[path] ?? undefined : undefined
+        if (!base && !current || base?.hash && current && base.hash === current.hash) { delete value.files[path]; continue }
+        const netKind = !base ? 'added' : !current ? 'deleted' : 'modified'
+        Object.defineProperty(value.files, path, { value: { path, kind: netKind, bytes: current?.bytes ?? 0, ...difference(netKind, path, base?.hash ? base : undefined, current) }, enumerable: true, writable: true, configurable: true })
       }
       value.partial ||= limited; value.updated_at = new Date().toISOString()
       if (Object.keys(value.files).length || value.partial || previous) store.set(prefix + id, value)

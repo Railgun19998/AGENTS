@@ -104,6 +104,8 @@ export function pinChatRules(store: Store, scope: string, agent: ChatRules): Cha
 }
 export function persistentReasoner(store: Store, scope: string, reasoner: Reasoner): Reasoner {
   return { supportsSteering: reasoner.supportsSteering, capabilities: reasoner.capabilities, async run(role, input, schema, signal, configuration, session, observe) {
+    const scopeTaskId = scope.split(':')[0]
+    if (configuration && scopeTaskId && !configuration.task_id) configuration = { ...configuration, task_id: scopeTaskId }
     if (role === 'orchestrator' && configuration?.prompt_purpose === 'chat') {
       const agent = configuration.agent
       let rules = store.get<ChatRules>('cluster-chat-rules:' + scope)

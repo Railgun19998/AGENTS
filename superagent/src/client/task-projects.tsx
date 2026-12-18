@@ -8,8 +8,14 @@ import type { TaskGroup, PlanStep, HistoryReference, TaskProject as Project, Pro
 import type { MemoryEntry } from '../cluster/memory-model.ts'
 
 /** Compact project context for a new command. Selecting a project never submits the draft. */
-export function ProjectMenu({ value, onChange, disabled = false }: { value: string; onChange: (id: string) => void; disabled?: boolean }) {
-  const { call } = usePanel(), { data, error, reload } = usePoll(() => call('GET projects'), [])
+export function ProjectMenu({ value, onChange, disabled = false, projects, projectsError, reloadProjects }: {
+  value: string; onChange: (id: string) => void; disabled?: boolean
+  projects?: Project[]; projectsError?: Error; reloadProjects?: () => Promise<unknown>
+}) {
+  const { call } = usePanel(), polled = usePoll(() => call('GET projects'), [], reloadProjects ? null : 5000)
+  const data = reloadProjects ? projects : polled.data
+  const error = reloadProjects ? projectsError : polled.error
+  const reload = reloadProjects ?? polled.reload
   const [open, setOpen] = useState(false), [query, setQuery] = useState(''), [adding, setAdding] = useState(false)
   const root = useRef<HTMLDivElement>(null), trigger = useRef<HTMLButtonElement>(null)
   useEffect(() => {

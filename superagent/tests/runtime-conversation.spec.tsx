@@ -56,7 +56,7 @@ it('shows one steered user input when its optimistic bubble and linked memory in
     user: true, kind: '用户消息', source: '对话原文', status: '运行时已接收' }]
   await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}><TaskConversation id={id} intro={intro} /></PanelProvider>)); await flush()
   expect([...container.querySelectorAll('.fc-message-body')].filter(body => body.textContent === content)).toHaveLength(1)
-  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click()); await flush()
+  await act(async () => document.dispatchEvent(new Event('visibilitychange'))); await flush()
   expect([...container.querySelectorAll('.fc-message-body')].filter(body => body.textContent === content)).toHaveLength(1)
   expect(host.store.memory.entries.list(id).some(entry => entry.content === content)).toBe(true)
 })
@@ -94,13 +94,13 @@ it('updates one visible reply in place before final completion and preserves its
   await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
   await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}><WorkspacePage conversationId={id} onSelect={() => {}} /></PanelProvider>)); await flush()
   const action = { action: 'emit_user_message' as const, id: 'hello', reply_to_input_id: inputId, text: '你', completes_input: false, state: 'streaming' as const }
-  await act(async () => { emit!.emit(action); container.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click() }); await flush()
+  await act(async () => { emit!.emit(action); document.dispatchEvent(new Event('visibilitychange')) }); await flush()
   const row = [...container.querySelectorAll('.fc-message-body')].find(body => body.textContent === '你')!.closest('li')
-  await act(async () => { emit!.emit({ ...action, text: '你好。', state: 'completed', revision: 1 }); container.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click() }); await flush()
+  await act(async () => { emit!.emit({ ...action, text: '你好。', state: 'completed', revision: 1 }); document.dispatchEvent(new Event('visibilitychange')) }); await flush()
   expect([...container.querySelectorAll('.fc-message-body')].find(body => body.textContent === '你好。')!.closest('li')).toBe(row)
   expect(host.orchestrator.conversations.page(id, 'local-owner').messages[0]!.state).toBe('running')
   await act(async () => finish()); await flush()
-  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click()); await flush()
+  await act(async () => document.dispatchEvent(new Event('visibilitychange'))); await flush()
   expect([...container.querySelectorAll('.fc-message-body')].filter(body => body.textContent === '你好。')).toHaveLength(1)
   expect(container.textContent).toContain('完整补测方案')
 })
@@ -263,7 +263,7 @@ it.each(['master', 'worker', 'forwarded'])('animates only the in-progress %s rec
   expect(document.querySelectorAll('.fc-message-status.is-active .fc-status-dots i')).toHaveLength(3)
   expect(document.querySelector('.fc-status-dots')?.getAttribute('aria-hidden')).toBe('true')
   add(false)
-  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click()); await flush()
+  await act(async () => document.dispatchEvent(new Event('visibilitychange'))); await flush()
   expect(document.querySelector('.fc-status-dots')).toBeNull()
   expect(document.querySelector('.fc-chat-log')?.textContent).toContain(kind === 'master' ? '总控已回复' : '运行时已接收')
 })
@@ -277,7 +277,7 @@ it.each([
   await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}><TaskConversation id={id} chatOnly approvals={false} /></PanelProvider>))
   await flush()
   const refresh = async () => {
-    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click()); await flush()
+    await act(async () => document.dispatchEvent(new Event('visibilitychange'))); await flush()
   }
   expect(document.querySelector('.fc-task-progress')?.textContent).toBe('总控已接收 · 等待处理')
   expect(document.querySelector('.fc-task-progress .fc-status-dots')).toBeNull()
@@ -415,7 +415,7 @@ it.each([false, true])('keeps a split plan behind one detail entry and preserves
     expect(host.store.memory.entries.get(entry.seq)?.content).toBe(entry.content)
   }
   await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
-  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click()); await flush()
+  await act(async () => document.dispatchEvent(new Event('visibilitychange'))); await flush()
   expect(log.querySelectorAll('.fc-message-mask')).toHaveLength(1)
 })
 
@@ -441,7 +441,7 @@ it('merges the saved plan and its visual reply from the same turn without hiding
     expect(host.store.memory.entries.get(entry.seq)?.content).toBe(entry.content)
   }
   await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
-  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click()); await flush()
+  await act(async () => document.dispatchEvent(new Event('visibilitychange'))); await flush()
   expect(log.querySelectorAll('.fc-message-mask')).toHaveLength(1)
 })
 
@@ -711,7 +711,7 @@ it.each([false, true])('shows directed master/worker exchanges in sequence in th
   expect(messages.every(item => !item.classList.contains('is-status'))).toBe(true)
   expect(messages.every(item => getComputedStyle(item.querySelector('header span')!).display !== 'none')).toBe(true)
   expect(messages[2]!.textContent).toContain('工作项完成'); expect(messages[2]!.textContent).toContain('会话 worker-session')
-  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click()); await flush()
+  await act(async () => document.dispatchEvent(new Event('visibilitychange'))); await flush()
   expect([...document.querySelectorAll('.fc-chat-log li')].filter(item => item.textContent?.includes('工作项 work-one'))).toHaveLength(3)
 })
 
@@ -734,7 +734,7 @@ it('opens at the newest page, prepends history and drains more than one page of 
   }
   expect(texts()).toContain('history-1-end')
   for (let index = 1; index <= 150; index++) add(`live-${index}-end`)
-  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click()); await flush()
+  await act(async () => document.dispatchEvent(new Event('visibilitychange'))); await flush()
   expect(texts()).toContain('history-1-end'); expect(texts()).toContain('live-1-end'); expect(texts()).toContain('live-150-end')
   expect(texts().filter(text => text === 'history-205-end')).toHaveLength(1)
 })
@@ -810,7 +810,7 @@ it('collapses internal command protocols and shows a receipt beside its user mes
   expect(document.querySelector('.fc-chat-log')!.textContent).not.toContain(receipt.text)
   expect(queued.compareDocumentPosition(document.querySelector('.fc-chat-composer')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   host.store.cluster.events.add({ task_group_id: id, at, version: task.version, type: 'conversation.replied', data: { ...receipt, state: 'replied', reply: '执行 Agent 正在运行，暂未返回结果。' } })
-  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click()); await flush()
+  await act(async () => document.dispatchEvent(new Event('visibilitychange'))); await flush()
   const rows = [...document.querySelectorAll('.fc-chat-log li')]
   expect(rows.filter(item => item.querySelector('.fc-message-body')?.textContent === receipt.text)).toHaveLength(1)
   const answer = rows.find(item => item.querySelector('.fc-message-body')?.textContent === '执行 Agent 正在运行，暂未返回结果。')!
@@ -858,7 +858,7 @@ it('submits a skip request through the group chat and shows one message with the
   await render(); expect(document.querySelector('.fc-composer-status')).toBeNull()
   await type('跳过报错的子 Agent，保留成果继续验证'); await act(async () => send().click())
   await vi.waitFor(() => expect(host.store.cluster.groups.get(id)?.stage).toBe('awaiting_plan_approval'))
-  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click()); await flush()
+  await act(async () => document.dispatchEvent(new Event('visibilitychange'))); await flush()
   const rows = [...document.querySelectorAll('.fc-chat-log .fc-message-body')]
   expect(rows.filter(row => row.textContent === '跳过报错的子 Agent，保留成果继续验证')).toHaveLength(1)
   expect(document.querySelector('.fc-chat-log')?.textContent).toContain('已提交本任务计划调整，新计划需确认')
@@ -898,11 +898,11 @@ it('opens read-only group chats at the newest message, follows replies, preserve
     const viewport = document.querySelector<HTMLDivElement>('.fc-conversation-scroll')!
     expect(viewport.scrollTop).toBeGreaterThan(0); expect(viewport.scrollTop).toBe(viewport.scrollHeight)
     add('底部继续跟随的回复')
-    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click()); await flush()
+    await act(async () => document.dispatchEvent(new Event('visibilitychange'))); await flush()
     expect(viewport.scrollTop).toBe(viewport.scrollHeight)
     await act(async () => { viewport.scrollTop = 20; viewport.dispatchEvent(new Event('scroll', { bubbles: true })) })
     add('阅读旧记录时到达的回复')
-    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click()); await flush()
+    await act(async () => document.dispatchEvent(new Event('visibilitychange'))); await flush()
     expect(viewport.scrollTop).toBe(20)
     const next = await chat('切换后新对话的独有内容')
     await show(next)
@@ -932,7 +932,7 @@ it('keeps the reading position when live updates arrive while an older page is l
   const older = [...document.querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent === '加载更早消息')!
   await act(async () => older.click()); await flush()
   add('live-while-loading')
-  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="刷新协作消息"]')!.click()); await flush()
+  await act(async () => document.dispatchEvent(new Event('visibilitychange'))); await flush()
   expect(viewport.scrollTop).toBe(30)
   const height = viewport.scrollHeight
   await act(async () => release()); await flush()

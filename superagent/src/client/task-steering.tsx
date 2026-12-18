@@ -1,5 +1,6 @@
 /** The master is the stable default; direct worker messages require an explicit, immutable recipient. */
-import { useLayoutEffect, useRef, useState, type FormEvent } from 'react'
+import { MeetingNavigation, invitesPlanner } from './meetings.tsx'
+import { useContext, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 import { usePanel } from './provider.tsx'
 import { ApiError, usePoll } from './api.ts'
 import { Button, Icon } from './controls.tsx'
@@ -65,6 +66,8 @@ export function GuidanceComposer({ id, changed, outbox, beforeSend }: { id: stri
   const queue = usePoll(() => call('GET task-groups/:id/messages', { id }), [id], () => taskPollDelay(detail.data))
   const [text, setText] = useState(''), [target, setTarget] = useState<SteeringTarget>()
   const [busy, setBusy] = useState(false), [failure, setFailure] = useState(''), [status, setStatus] = useState('')
+  const nav = useContext(MeetingNavigation)
+  const meetingAttempt = useRef<{ signature: string; key: string }>()
   const pending = useRef<Pending>(), locked = useRef(false), input = useRef<HTMLTextAreaElement>(null)
   const retrySend = useRef<(send: Pending, retry: boolean) => void>()
   const attachments = useAttachmentDraft(busy || !!pending.current)
@@ -82,6 +85,18 @@ export function GuidanceComposer({ id, changed, outbox, beforeSend }: { id: stri
     event.preventDefault()
     if (!locked.current && resend) pending.current = resend
     if (locked.current || attachments.blocked || !pending.current && (!available || !retry && !text.trim() && !attachments.hasFiles)) return
+    if (!pending.current && !target && !retry && task?.project_id && task.mode === 'plan' && nav && invitesPlanner(text)) {
+      locked.current = true; setBusy(true); setFailure('')
+      try {
+        const body = { project_id: task.project_id, conversation_id: id, text, attachment_ids: attachments.ids }
+        const signature = JSON.stringify(body)
+        if (meetingAttempt.current?.signature !== signature) meetingAttempt.current = { signature, key: crypto.randomUUID() }
+        const room = await call('POST meetings', { body, idempotency_key: meetingAttempt.current.key })
+        nav.room(task.project_id, room.id)
+      } catch (error) { setFailure(error instanceof Error ? error.message : '未能发起讨论。') }
+      finally { locked.current = false; setBusy(false) }
+      return
+    }
     if (!pending.current) {
       const attachment_ids = attachments.ids.length ? attachments.ids : undefined
       const key = crypto.randomUUID()

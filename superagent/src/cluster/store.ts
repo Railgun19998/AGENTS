@@ -16,6 +16,8 @@ export function migrateCluster(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS cluster_grant (id TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS cluster_event (seq INTEGER PRIMARY KEY AUTOINCREMENT, group_id TEXT NOT NULL, value TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS cluster_event_group ON cluster_event(group_id, seq);
+    CREATE INDEX IF NOT EXISTS cluster_event_participants ON cluster_event(group_id, seq)
+      WHERE value ->> '$.type' IN ('collaboration.command','collaboration.started','collaboration.reply');
     CREATE TABLE IF NOT EXISTS cluster_command (actor TEXT NOT NULL, key TEXT NOT NULL, hash TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(actor, key));
   `)
 }

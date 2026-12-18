@@ -28,6 +28,8 @@ import { ProjectHistory, HistoryQuerySchema, CURRENT_MEMORY_PROTOCOL, currentRea
 import { SkillActionSchema, SKILL_PROTOCOL } from './skills.ts'
 import { taskSteering } from './steering.ts'
 import { meteredReasoner } from './token-usage.ts'
+import { Meetings } from './meetings.ts'
+import { Consultations } from './consultations.ts'
 import { Conversations, type ConversationMessage } from './conversations.ts'
 import { VisualBlocksSchema, VISUAL_PROTOCOL, CHAT_VISUAL_PROTOCOL } from './visual-model.ts'
 import { prepareVisuals } from './visuals.ts'
@@ -40,7 +42,7 @@ import { planningError, type PlanningDiagnostic } from './planning-error.ts'
 import { bindFileChanges } from './file-changes.ts'
 import { PlanningProbe, PlanningProbeActionSchema, PLANNING_PROBE_PROTOCOL } from './planning-probe.ts'
 import { PlanningWeb, PlanningWebActionSchema, PLANNING_WEB_PROTOCOL } from './planning-web.ts'
-import { masterReadonly, inspectionReasoner, MASTER_READONLY_INSTRUCTIONS } from './master-readonly.ts'
+import { masterReadonly, readonlyInvestigation, inspectionReasoner, MASTER_READONLY_INSTRUCTIONS } from './master-readonly.ts'
 import { progressReasoner } from './progress-broadcast.ts'
 
 const PLAN_OUTPUT = z.toJSONSchema(PlanningOutputSchema)
@@ -48,7 +50,8 @@ const CHAT_OUTPUT = z.toJSONSchema(ChatOutputSchema)
 const MESSAGE_INPUT = z.object({ text: z.string().trim().min(1).max(16000), attachment_ids: AttachmentIds.optional(), reference_attachment_ids: AttachmentIds.optional() }).strict()
 const MESSAGE_OUTPUT = z.object({ reply: z.string().trim().min(1).max(16000), blocks: VisualBlocksSchema, forward: z.object({
   target_id: z.string().min(1), text: z.string().trim().min(1).max(16000),
-}).strict().nullable(), control: z.enum(['replan', 'resume', 'pause', 'stop', 'approve_plan', 'approve_plan_and_execution', 'approve_execution', 'reject_plan', 'reject_execution', 'approve_delivery', 'reject_delivery']).nullable().optional() }).strict()
+}).strict().nullable(), control: z.enum(['replan', 'resume', 'pause', 'stop', 'approve_plan', 'approve_plan_and_execution', 'approve_execution', 'reject_plan', 'reject_execution', 'approve_delivery', 'reject_delivery']).nullable().optional(),
+  invite_planner: z.object({ topic: z.string().trim().min(1).max(16000), focus: z.string().trim().max(4000).optional(), budget: z.number().int().min(2).max(12).optional() }).strict().nullable().optional() }).strict()
 const PING_OUTPUT = { type: 'object', additionalProperties: false, properties: { role: { type: 'string' }, reply: { type: 'string', enum: ['ready'] } }, required: ['role', 'reply'] }
 export const CHILD_ROLES = ROLES.filter(role => role !== 'orchestrator')
 const MAX_ACTIVE_CALLS = 7
@@ -65,6 +68,8 @@ function masterAuditSource(type: string, data: Record<string, unknown>, runtime:
 
 /** Serializes each conversation/task while allowing independent scopes to use bounded concurrent calls. */
 export class Orchestrator {
+  readonly meetings: Meetings
+  readonly consultations: Consultations
   readonly conversations: Conversations
   readonly memory: TaskMemory
   readonly projectMemory: ProjectMemory
@@ -72,7 +77,10 @@ export class Orchestrator {
   private readonly stopMemoryListener: () => void
   private readonly memoryEffects: Effects
   private readonly ownsMemoryEffects: boolean
+  private readonly checking = new Map<string, string>()
+  checkingAgent(jobId: string) { return this.checking.get(jobId) }
   private readonly active = new Map<string, { abort: AbortController; conversationMessageId?: string }>()
+  private readonly activeConsultations = new Map<string, AbortController>()
   private draining = false
   private shutdownDrain?: Promise<void>
   private closed = false
@@ -113,6 +121,24 @@ export class Orchestrator {
     this.dsh = new DshReasoner({ apiKey: runtime => this.settings().providerKey(runtime) })
     this.memoryEffects = effects ?? new Effects(store, new HealthBoard())
     this.conversations = new Conversations(store, this.memoryEffects, engine, () => this.settings().harness().permission_mode)
+    this.consultations = new Consultations(store, this.memoryEffects, this.conversations.tools, id => this.activeConsultations.get(id)?.abort())
+    this.meetings = new Meetings(store, this.memoryEffects, engine, this.conversations, id => this.active.get(id)?.abort.abort())
+    this.conversations.bind({ consultations: this.consultations, meetings: this.meetings })
+    this.memoryEffects.handle('meeting', async ({ id, generation }) => {
+      await this.withActive(id, signal => this.meetings.run(id, generation, this.settings(), (runtime, hasSession) => this.reasonerFor(runtime, !!hasSession), signal, this.projectMemory))
+    }, { limit: () => this.closed ? 0 : MAX_ACTIVE_CALLS, quiet: true, ordered: true, scope: ({ id }) => id, ready: ({ id }) => this.available(id) })
+    this.memoryEffects.handle('consultation', async ({ conversationId, messageId, consultationId }) => {
+      if (this.closed) return
+      const abort = new AbortController()
+      this.activeConsultations.set(consultationId, abort)
+      try {
+        await this.consultations.run(conversationId, messageId, consultationId, this.settings(), (runtime, hasSession) => this.reasonerFor(runtime, hasSession), abort.signal)
+      } finally {
+        this.activeConsultations.delete(consultationId)
+        this.memoryEffects.kick()
+      }
+    }, { limit: () => this.closed ? 0 : MAX_ACTIVE_CALLS, quiet: true, ordered: false, scope: ({ consultationId }) => consultationId,
+      ready: ({ consultationId }) => !this.closed && this.activeConsultations.size < MAX_ACTIVE_CALLS && !this.activeConsultations.has(consultationId) })
     this.ownsMemoryEffects = !effects
     this.memory = new TaskMemory(store, jobId => this.memoryEffects.enqueue('memory', jobId, { jobId }))
     this.projectMemory = new ProjectMemory(store, this.memory, jobId => this.memoryEffects.enqueue('memory', jobId, { jobId }), () => {
@@ -163,7 +189,8 @@ export class Orchestrator {
         finally { if (!this.closed) this.projectMemory.queue(conversationId) }
       }, messageId)
     }, { limit: () => this.closed ? 0 : MAX_ACTIVE_CALLS, ordered: true, quiet: true, scope: ({ conversationId }) => conversationId,
-      ready: ({ conversationId }) => this.available(conversationId) && !this.conversations.isSteering(conversationId) })
+      ready: ({ conversationId, messageId }) => this.available(conversationId) && !this.conversations.isSteering(conversationId)
+        && !this.conversations.blockedByWaitingConsultation(conversationId, messageId) })
     this.memoryEffects.handle('attachment_read', async ({ scope, input }) => this.withActive(scope, async signal => {
       const run = this.store.get<AttachmentRun>(attachmentRunKey(scope, input))
       if (!run || run.state !== 'active') return
@@ -196,6 +223,7 @@ export class Orchestrator {
         && group.ticket_ids.every(id => this.store.tickets.get(id)?.ended?.outcome === 'completed')) this.engine.dispatchTaskGroup(group.id)
       if (this.store.cluster.deliveries.get(group.id)?.manifest?.completed_at) this.queueDeliveryNotice(group.id)
     }
+    this.meetings.recover()
     this.conversations.recover()
     this.memory.recover()
     this.projectMemory.recover()
@@ -240,9 +268,13 @@ export class Orchestrator {
       return { task_id: id, kind, state: this.memoryEffects.running('communication', String(row.key)) ? 'running' : 'queued' }
     }
   }
+  deleteConversation(id: string, input: unknown, identity: CommandIdentity) {
+    return this.conversations.remove(id, input, identity, this.projectMemory, scope => this.busyTask(scope)
+      || [...this.messageSteering.values()].some(entry => entry.taskId === scope))
+  }
   private busyTask(id: string): boolean {
     const owner = this.store.cluster.groups.get(id)?.owner ?? this.store.cluster.conversations?.get(id)?.owner ?? ''
-    if (this.active.has(id) || taskSteering(this.store).view(id, owner).targets.length) return true
+    if (this.active.has(id) || this.meetings.discussingSource(id) || this.consultations.hasActiveForConversation(id) || taskSteering(this.store).view(id, owner).targets.length) return true
     const states = new Map<unknown, unknown>()
     for (const event of this.store.cluster.events.recent(id, 200).reverse()) if (event.type.startsWith('conversation.') && !states.has(event.data.id))
       states.set(event.data.id, event.data.state)
@@ -299,6 +331,7 @@ export class Orchestrator {
     this.stopMemoryListener()
     if (this.ownsMemoryEffects) this.shutdownDrain = this.memoryEffects.drain()
     for (const active of this.active.values()) active.abort.abort()
+    for (const abort of this.activeConsultations.values()) abort.abort()
   }
   /** Accept a master-directed message without replanning, stopping workers or changing their grant. */
   controlAttachments(scope: string, input: string, body: unknown, owner: string) {
@@ -483,26 +516,34 @@ export class Orchestrator {
       if (['planning', 'awaiting_plan_approval', 'preparing_execution', 'awaiting_execution_approval', 'waiting_input', 'replied', 'running', 'verifying', 'awaiting_delivery_approval'].includes(stage)) controls.push('stop')
       // QQ approvals require a current explicit action token; conversational agreement cannot authorize them.
       if (message.qq) for (let i = controls.length - 1; i >= 0; i--) if (/^(approve|reject)_/.test(controls[i]!)) controls.splice(i, 1)
-      const messageOutput = MESSAGE_OUTPUT.extend({ control: controls.length ? z.enum(controls).nullable().optional() : z.null().optional() })
       const project = task.project_id ? this.store.cluster.projects.get(task.project_id) : undefined
+      const plannerAgent = settings.read().agents.find(agent => agent.id === 'planner')
+      const plannerInviteAvailable = mode === 'plan' && !!task.project_id && !project?.deleted_at && !message.qq && !!plannerAgent?.enabled
+      const messageOutput = MESSAGE_OUTPUT.extend({
+        control: controls.length ? z.enum(controls).nullable().optional() : z.null().optional(),
+        invite_planner: plannerInviteAvailable
+          ? z.object({ topic: z.string().trim().min(1).max(16000), focus: z.string().trim().max(4000).optional(), budget: z.number().int().min(2).max(12).optional() }).strict().nullable().optional()
+          : z.null().optional(),
+      })
       const inspectLive = () => {
         const fresh = this.store.cluster.groups.get(taskId), bound = task.project_id ? this.store.cluster.projects.get(task.project_id) : undefined
         if (this.closed || signal.aborted || ended(fresh) || fresh?.project_id !== task.project_id
           || task.project_id && (!bound || bound.deleted_at || bound.owner !== task.owner || bound.working_directory !== project?.working_directory))
           throw new Error('任务讨论查看的项目或消息已失效。')
       }
-      const native = await masterReadonly(this.store, task, signal, inspectLive, (type, data, thread) => {
+      const discussionNetwork = detail.envelope?.network_access !== false
+      const native = await readonlyInvestigation(this.store, task, signal, inspectLive, (type, data, thread) => {
         const source = masterAuditSource(type, data, master.runtime)
         if (source) this.memory.record(taskId, {
           scope: MASTER_MEMORY_SCOPE, key: 'discussion-native:' + message.id + ':' + randomUUID(), kind: 'discussion.native_tool', actor: 'host', role: 'orchestrator', trust: 'context',
           thread_id: thread, native_history: source === 'tool' ? nativeHistory(master.runtime, source, thread) ?? null : null,
           content: JSON.stringify({ type, data }).slice(0, 16000) })
-      })
+      }, { network_access: discussionNetwork })
       let probe: PlanningProbe | undefined
       if (project?.working_directory) try { probe = new PlanningProbe(project.working_directory, inspectLive, signal, settings.providerSecrets(),
         file => { inspectLive(); return this.store.cluster.attachments.importProject(file, taskId, task.owner) }) } catch { inspectLive() }
       const inspection = inspectionReasoner(this.taskReasoner(taskId, master.runtime, false, message.id), probe,
-          new PlanningWeb(inspectLive, signal, settings.providerSecrets()), { history: this.history, id: taskId, owner: task.owner })
+        discussionNetwork ? new PlanningWeb(inspectLive, signal, settings.providerSecrets()) : undefined, { history: this.history, id: taskId, owner: task.owner })
       const result = await taskSteering(this.store).run(taskId, { agent_id: master.id, label: `${master.name} · 回复`, runtime: master.runtime }, () => {
         const fresh = this.store.cluster.groups.get(taskId)
         if (this.closed || signal.aborted || ended(fresh)) throw new Error('总控回复轮次已结束。')
@@ -513,6 +554,7 @@ export class Orchestrator {
         reporting_instruction: RESULT_REPORTING_INSTRUCTIONS,
         project_memory: this.projectMemory.context(task),
         available_targets: targets, available_controls: controls,
+        planner_invite_available: plannerInviteAvailable,
         stopped_task_instruction: stage === 'cancelled' ? MASTER_STOPPED_INSTRUCTIONS : undefined,
         control_instructions: masterControlInstructions(controls),
         current_plan: detail.plan && { hash: detail.plan.hash, steps: detail.plan.steps },
@@ -528,7 +570,8 @@ export class Orchestrator {
       if (signal.aborted || this.closed || ended(fresh)) {
         this.recordMessage({ ...message, state: this.closed ? 'unknown' : 'cancelled' }); return
       }
-      if (output.control && (output.forward || !controls.includes(output.control))) throw new Error('总控请求的任务控制不在当前允许范围内，未改变任务。')
+      if (output.control && (output.forward || output.invite_planner || !controls.includes(output.control))) throw new Error('总控请求的任务控制不在当前允许范围内，未改变任务。')
+      if (output.invite_planner && (output.forward || !plannerInviteAvailable)) throw new Error('当前任务不允许邀请规划 Agent，未发起会议。')
       let forwarded: TaskMessage['forwarded']
       if (output.forward) {
         if (!targets.some(target => target.id === output.forward!.target_id)) throw new Error('总控选择的工作轮次不在本次可转交范围内，未转发。')
@@ -559,10 +602,21 @@ export class Orchestrator {
           control = { action: output.control, version: changed.task.version,
             ...(output.control === 'replan' ? { planning_id: changed.task.planning!.id } : {}) }
         }
+        let invitedMeeting: { id: string; topic: string } | undefined
+        if (output.invite_planner && task.project_id) {
+          const refs = [...new Set([...(message.reference_attachment_ids ?? []), ...(message.attachment_ids ?? [])])]
+          const invited = this.meetings.inviteFromMaster({
+            project_id: task.project_id, task_id: taskId, topic: output.invite_planner.topic, focus: output.invite_planner.focus,
+            attachment_ids: refs, permission_mode: task.permission_mode,
+            network_access: detail.envelope?.network_access !== false, budget: output.invite_planner.budget,
+          }, { actor: message.actor, idempotency_key: 'task-invite-planner:' + message.id })
+          invitedMeeting = { id: invited.meeting.id, topic: output.invite_planner.topic }
+        }
         const blocks = prepareVisuals(this.store, { id: taskId, owner: task.owner }, output.blocks, output.reply)
         this.memory.record(taskId, { scope: MASTER_MEMORY_SCOPE, key: 'conversation-reply:' + message.id, kind: 'conversation.reply', blocks,
           actor: 'orchestrator', role: 'orchestrator', trust: 'context', content: output.reply, ...outputOrigin(master.runtime, result) })
-        this.recordMessage({ ...message, state: 'replied', reply: output.reply, blocks, ...(forwarded ? { forwarded } : {}), ...(control ? { control } : {}) })
+        this.recordMessage({ ...message, state: 'replied', reply: output.reply, blocks, ...(forwarded ? { forwarded } : {}), ...(control ? { control } : {}),
+          ...(invitedMeeting ? { invited_meeting_id: invitedMeeting.id, invited_meeting_topic: invitedMeeting.topic } : {}) })
       })
       if (output.control === 'stop') this.cancel(taskId)
     } catch (error) {
@@ -1022,6 +1076,7 @@ export class Orchestrator {
           const role = agent.role
           const start = Date.now()
           let check: Reachability
+          this.checking.set(job.id, agent.id)
           try {
             const response = await this.reasonerFor(agent.runtime).run(role, `总控发起可达性自检。仅回复 JSON：role 为 ${role}，reply 为 ready。不要执行任何业务任务。`, PING_OUTPUT, signal,
               settings.reasoning(agent))
@@ -1029,6 +1084,7 @@ export class Orchestrator {
             check = { role: output.role, runtime: agent.runtime, status: 'reachable', detail: '独立会话已返回有效身份回执。',
               thread_id: response.thread_id, turn_id: response.turn_id }
           } catch { check = { role, runtime: agent.runtime, status: 'unreachable', detail: !isApiRuntime(agent.runtime) && !['codex_app_server', 'antigravity_cli', 'claude_cli', 'dsh'].includes(agent.runtime) ? '所选运行时的文本会话适配尚未接入。' : '未收到有效回执：账号、网络、模型、超时、策略或身份校验失败。' } }
+          finally { this.checking.delete(job.id) }
           if (signal.aborted || this.closed) return
           this.engine.recordTaskCheck(group.id, job.id, { ...check, agent_id: agent.id, agent_name: agent.name, checked_at: new Date().toISOString(), duration_ms: Date.now() - start })
         }

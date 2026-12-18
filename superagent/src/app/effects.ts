@@ -16,6 +16,9 @@ export interface EffectPayloads {
   /** Process one durably accepted button after its independent transport confirmation. */
   qq_interaction: { id: string }
   /** A persistent chat reply, without creating a task or execution grant. */
+  meeting: { id: string; generation: number }
+  /** A host-managed temporary read-only subagent consultation inside an ordinary chat turn. */
+  consultation: { conversationId: string; messageId: string; consultationId: string }
   conversation_message: { conversationId: string; messageId: string }
   /** Explicit, tool-free continuation of saved attachment reads; never replays a business task. */
   attachment_read: { scope: string; input: string }

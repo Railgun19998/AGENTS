@@ -226,7 +226,7 @@ export class ClusterCommands {
     const request = PlanSchema.parse(input)
     return this.command(identity, `plan:${id}`, request, () => {
       const group = this.require(id, identity.actor)
-      if (group.planning && group.planning.kind !== 'plan') throw new ClusterError(409, 'plan_mode_required', '只有明确选择计划模式的任务才能保存正式计划。')
+      if (group.planning && group.planning.kind !== 'plan') throw new ClusterError(409, 'plan_mode_required', '只有已进入正式规划流程的任务才能保存执行计划。')
       const directory = group.project_id ? this.records.projects.get(group.project_id)?.working_directory : undefined
       if (request.execution && (!directory || win32.resolve(request.execution.working_directory).toLowerCase() !== win32.resolve(directory).toLowerCase()))
         throw new ClusterError(400, 'project_directory_mismatch', '总控执行设定必须使用已选择的项目文件夹。')

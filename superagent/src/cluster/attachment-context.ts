@@ -20,7 +20,7 @@ const notes = z.array(z.object({ attachment_id: z.string().uuid(), summary: z.st
 const protocol = '附件原件保存与模型读取分开。历史只给索引和摘要，细节用 read_attachments 按 ID 读取；list_attachments 分页。新附件全部在 pending 清单，引用优先；只读取与用户目标有关的原件。需要全部资料时用 continue_attachments 逐批继续，直到无待处理项；只需部分资料可直接答复并说明未读范围。预算按编码后的载荷核算，默认24MiB（预留5%）、32张图片/页图、30万字符，明确的运行时限制可收紧。批间只交接原始目标、约束、读过的来源范围、简短结论与待办，前批原图/全文不重传。精确比较需重新读取相关原件，保留ID、哈希、页码/文本范围；摘要不能代替原文。attachment_notes只写本批实际读取部分的简短摘要；不另起总结请求。'
 
 async function steerForBatch(store: Store, scope: string, owner: string, turn: string, input: string,
-  budget: ReturnType<typeof attachmentBudget>, live: LiveTurn, text: string, files: ModelAttachment[] = []) {
+  budget: ReturnType<typeof attachmentBudget>, live: LiveTurn, text: string, files: ModelAttachment[] = [], context?: Parameters<LiveTurn['steer']>[2]) {
   let run = store.get<AttachmentRun>(attachmentRunKey(scope, turn))
   if (!run) {
     let goal = input; try { goal = String(JSON.parse(input).goal ?? input) } catch { /* Plain role probes. */ }
@@ -30,9 +30,8 @@ async function steerForBatch(store: Store, scope: string, owner: string, turn: s
   const fresh = files.filter(file => !savedIds.has(file.id)), planned = planAttachmentBatches(fresh, budget)
   run.saved += fresh.length; run.failures.push(...planned.failures)
   for (const batch of planned.batches) run.batches.push({ id: `${turn}:${run.batches.length + 1}`, files: batch.map(({ id, selection }) => ({ id, ...(selection ? { selection } : {}) })), state: 'pending', attempts: 0 })
-  const marker = text.lastIndexOf('[AGENTS input_id='), metadata = marker >= 0 ? /\[AGENTS input_id=([^;]+);/.exec(text.slice(marker)) : undefined
   const id = (run.guidance?.length ?? 0) + 1
-  run.guidance = [...(run.guidance ?? []), { id, input_id: metadata?.[1], text: marker >= 0 ? text.slice(0, marker).trimEnd() : text, state: 'pending', at: new Date().toISOString() }]
+  run.guidance = [...(run.guidance ?? []), { id, input_id: context?.input_id, text: context?.original ?? text, state: 'pending', at: new Date().toISOString() }]
   saveAttachmentRun(store, run)
   const update = (state: NonNullable<AttachmentRun['guidance']>[number]['state']) => {
     const current = store.get<AttachmentRun>(attachmentRunKey(scope, turn))
@@ -71,7 +70,7 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
     if (!configuration?.attachments?.length && !all.length) {
       let result
       try { result = await adapter.run(role, input, schema, signal, { ...configuration!, attachment_context: { turn, request: `${turn}:input`, archived: false } }, session,
-        live => observe?.(live && { ...live, steer: (text, files) => steerForBatch(store, scope, owner, turn, input, budget, live, text, files) })) }
+        live => observe?.(live && { ...live, steer: (...args) => steerForBatch(store, scope, owner, turn, input, budget, live, ...args) })) }
       catch (error) {
         const pending = store.get<AttachmentRun>(attachmentRunKey(scope, turn))
         if (pending) { pending.state = signal.aborted ? 'cancelled' : 'paused'; saveAttachmentRun(store, pending) }
@@ -139,8 +138,8 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
         completed: run.batches.filter(batch => batch.state === 'completed').slice(-4).map(batch => ({ id: batch.id, files: batch.files, notes: batch.notes?.slice(0, 6).map(note => ({ ...note, summary: note.summary.slice(0, 160) })) })),
         failures: run.failures, state: run.state, budget }
       let prompt: string
-      const guidance = run.guidance?.filter(entry => entry.state === 'delivered').map(entry => ({ ...entry,
-        already_answered: !!entry.input_id && getOutputInput(store, scope, entry.input_id)?.state === 'answered' }))
+      const guidance = run.guidance?.filter(entry => entry.state === 'delivered').map(({ input_id, ...entry }) => ({
+        ...entry, ...(configuration?.visible_output ? { input_id } : {}), already_answered: !!input_id && getOutputInput(store, scope, input_id)?.state === 'answered' }))
       try {
         const base = JSON.parse(input)
         if (run.handoff) delete base.attachment_prelude
@@ -153,7 +152,7 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
         result = await adapter.run(role, prompt, transport, signal, { ...configuration!, attachments: files,
           attachment_context: { turn, request, archived: all.length > 0, batch: request },
           context_protocol: [configuration?.context_protocol, protocol].filter(Boolean).join('\n') }, session, live => observe?.(live && {
-            ...live, steer: (text, attachments) => steerForBatch(store, scope, owner, turn, input, budget, live, text, attachments),
+            ...live, steer: (...args) => steerForBatch(store, scope, owner, turn, input, budget, live, ...args),
           }))
         signal.throwIfAborted()
         const activeId = active?.id

@@ -9,6 +9,7 @@ import { ProjectMemory, PROJECT_MEMORY_LIMITS } from '../src/cluster/project-mem
 import { ClusterSettings } from '../src/cluster/configuration.ts'
 import { TaskProjects } from '../src/cluster/projects.ts'
 import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
+import { callMemory } from '../src/cluster/memory-call.ts'
 
 let host: ReturnType<typeof clusterHost> | undefined
 afterEach(async () => { await new Promise(resolve => setTimeout(resolve, 0)); host?.close(); host = undefined })
@@ -35,6 +36,160 @@ async function create(project = 'fixture-project', goal: string = crypto.randomU
   await vi.waitFor(() => expect(host!.store.memory.jobs.list(id).findLast(job => job.kind === 'project')?.state).toBe(expected))
   return id
 }
+
+function isolatedTask() {
+  host = clusterHost({ run }); host.orchestrator.close()
+  const task = host.engine.createTaskGroup({ project_id: 'fixture-project', title: '测试', goal: '资料来源' }, identity()).task
+  host.store.cluster.groups.save({ ...task, stage: 'completed' })
+  const memory = new TaskMemory(host.store), project = new ProjectMemory(host.store, memory, () => {})
+  const settings = new ClusterSettings(host.store), config = settings.reasoning(settings.agents()[0]!)
+  memory.seed(task.id)
+  const append = (key: string) => memory.record(task.id, { key, kind: 'agent.reply', actor: 'orchestrator', scope: '', trust: 'context', content: key.repeat(12000) })
+  const execute = (job: string, fn: Reasoner['run']) => project.run(job, { run: fn }, config, new AbortController().signal)
+  return { id: task.id, memory, project, append, execute, store: host.store }
+}
+const longResult = (sources: number[], count: number) => result({ items: Array.from({ length: count }, (_, i) =>
+  ({ category: 'reference', text: ('资料' + i).repeat(600), source_ids: sources })) })
+
+it('freezes large segments, keeps original coverage and renders each segment, including on a later merge', async () => {
+  const { id, memory, project, append, execute, store } = isolatedTask()
+  append('甲'); append('乙'); append('丙')
+  let batch = 0
+  await execute(project.queue(id, true)!.id, async (...args) => {
+    const input = JSON.parse(args[1])
+    if (input.purpose === 'memory_compaction') {
+      expect(args[4]?.agent.agent_md).toContain('16000')
+      expect(input.previous_summary).toBeNull()
+      if (++batch === 1) return longResult(input.originals.map((e: any) => e.seq), 7)
+    } else expect(input.task_memories).toHaveLength(2)
+    return run(...args)
+  })
+  expect(batch).toBe(2)
+  const summaries = memory.context(id, 'local-owner').summaries
+  expect(summaries).toHaveLength(2)
+  expect(new Set(summaries.flatMap(s => s.items.flatMap(item => item.source_ids)))).toEqual(new Set(store.memory.entries.list(id).map(e => e.seq)))
+  const files = () => project.view('fixture-project', 'local-owner').files.filter(f => f.path.startsWith('rollout_summaries/'))
+  expect(files()).toHaveLength(2)
+  append('丁'); await execute(project.queue(id, true)!.id, run)
+  expect(files()).toHaveLength(2)
+  expect(memory.context(id, 'local-owner').summaries[0]?.id).toBe(summaries[0]!.id)
+})
+
+it('merges a long task in windows without publishing partial results or repeating extraction on manual retry', async () => {
+  const { id, project, append, execute, store } = isolatedTask()
+  for (let i = 0; i < 32; i++) append(String.fromCharCode(0x4e00 + i))
+  const windows: number[] = []
+  const extract = vi.fn((ids: number[]) => longResult(ids, 7))
+  const merge: Reasoner['run'] = async (...args) => {
+    const input = JSON.parse(args[1])
+    if (input.purpose === 'memory_compaction') return extract(input.originals.map((entry: any) => entry.seq))
+    windows.push(input.task_memories.length)
+    if (windows.length === 2) {
+      expect(input.previous_items).toHaveLength(1)
+      return result({ items: [{ ...input.previous_items[0], source_ids: [999999] }] })
+    }
+    return run(...args)
+  }
+  const job = project.queue(id, true)!
+  await execute(job.id, merge)
+  expect(windows).toEqual([16, 1])
+  expect(project.view('fixture-project', 'local-owner')).toMatchObject({ revision: 0, files: [] })
+  expect(store.memory.jobs.get(job.id)?.error).toContain('引用了未提供的原文编号')
+  await execute(project.queue(id, true)!.id, merge)
+  expect(extract).toHaveBeenCalledTimes(17)
+  expect(windows).toEqual([16, 1, 16, 1])
+  const view = project.view('fixture-project', 'local-owner')
+  expect(view.revision).toBe(1)
+  expect(view.files.filter(f => f.path.startsWith('rollout_summaries/'))).toHaveLength(17)
+})
+
+it('gives oversized output one shorter pass and diagnoses a legacy overflow without changing its receipt', async () => {
+  const { id, project, execute, store } = isolatedTask()
+  const first = project.queue(id, true)!
+  const huge = vi.fn<Reasoner['run']>(async (...args) => longResult(JSON.parse(args[1]).originals.map((e: any) => e.seq), 9))
+  await execute(first.id, huge)
+  expect(huge).toHaveBeenCalledTimes(2)
+  expect(store.memory.jobs.get(first.id)?.error).toContain('超过 16000')
+  const legacy = { ...first, state: 'failed' as const, error: '后台记忆抽取或项目合并失败、引用无效或超过容量上限' }
+  store.memory.jobs.save(legacy)
+  const view = project.view('fixture-project', 'local-owner')
+  expect(view.jobs[0]?.error).toContain('超过 16000')
+  expect(store.memory.jobs.get(first.id)).toEqual(legacy)
+  let calls = 0
+  await execute(project.queue(id, true)!.id, async (...args) => ++calls === 1 ? huge(...args) : run(...args))
+  expect(project.view('fixture-project', 'local-owner').revision).toBe(1)
+})
+
+it('retries only the interrupted extraction and merge, with no repeated successful batches', async () => {
+  const { id, project, append, execute, store } = isolatedTask()
+  append('甲'); append('乙')
+  const calls: string[] = []
+  const job = project.queue(id, true)!
+  await execute(job.id, async (...args) => {
+    const input = JSON.parse(args[1]), key = input.originals?.[0].seq.toString() ?? 'merge'
+    calls.push(key)
+    if ([2, 4].includes(calls.length)) throw new Error('private-marker tls: bad record MAC')
+    return run(...args)
+  })
+  expect(calls).toEqual([calls[0], calls[1], calls[1], 'merge', 'merge'])
+  expect(calls[0]).not.toBe(calls[1])
+  expect(store.memory.jobs.get(job.id)).toMatchObject({ state: 'completed', retries: 1 })
+  expect(store.memory.jobs.list(id).filter(j => j.parent_job_id).map(j => j.retries)).toEqual([undefined, 1])
+})
+
+it('bounds network retries, checks validity before another call and stops on abort', async () => {
+  const invoke = vi.fn(async () => { throw new Error('ECONNRESET private-marker') })
+  const abort = new AbortController()
+  await expect(callMemory(invoke, abort.signal, () => true, () => {})).rejects.toThrow(/^网络连接中断，已自动重试 2 次$/)
+  expect(invoke).toHaveBeenCalledTimes(3)
+  const pending = callMemory(invoke, abort.signal, () => true, () => {})
+  abort.abort()
+  await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+  expect(invoke).toHaveBeenCalledTimes(4)
+  await expect(callMemory(invoke, new AbortController().signal, () => false, () => {})).rejects.toThrow('版本已变化')
+  expect(invoke).toHaveBeenCalledTimes(4)
+}, 10000)
+
+it('allows only the latest failed generation to retry and resumes from the saved cursor via HTTP', async () => {
+  const { id, project, append, execute, store } = isolatedTask()
+  append('甲'); append('乙')
+  const first = project.queue(id, true)!
+  let calls = 0
+  await execute(first.id, async (...args) => ++calls === 2 ? result({ items: [{ category: 'decision', text: '错', source_ids: [9999] }] }) : run(...args))
+  const view = project.view('fixture-project', 'local-owner')
+  expect(view.jobs[0]).toMatchObject({ retryable: true, completed_batches: 1, error: expect.stringContaining('引用缺失') })
+  const path = 'projects/fixture-project/memory/retry', body = { job_id: first.id, expected_revision: 0 }
+  const headers = { 'idempotency-key': crypto.randomUUID() }
+  expect(() => project.retry('fixture-project', body, { ...identity(), actor: 'other' })).toThrow('无权')
+  expect((await host!.request('POST', path, { ...body, expected_revision: 1 }, headers)).status).toBe(409)
+  const retry = await host!.request('POST', path, body, headers)
+  expect(retry.status).toBe(200)
+  expect((await host!.request('POST', path, body, headers)).body).toEqual(retry.body)
+  expect((await host!.request('POST', path, body, { 'idempotency-key': 'duplicate' })).status).toBe(409)
+  const spy = vi.fn(run)
+  await execute(retry.body.job.id, spy)
+  expect(spy).toHaveBeenCalledTimes(2)
+  expect(store.memory.jobs.get(retry.body.job.id)?.state).toBe('completed')
+  const children = store.memory.jobs.list(id).filter(j => j.parent_job_id)
+  expect(children[2]?.source_ids).toEqual(children[1]?.source_ids)
+  expect(project.view('fixture-project', 'local-owner').jobs[1]?.retryable).toBe(false)
+})
+
+it('keeps old failures without output unclassified and rejects retries after cancellation', async () => {
+  const { id, project, execute, store } = isolatedTask()
+  const job = project.queue(id, true)!
+  const fail = vi.fn(async () => { throw new Error('401 auth private-marker EOF') })
+  await execute(job.id, fail)
+  expect(fail).toHaveBeenCalledOnce()
+  store.memory.jobs.save({ ...job, state: 'failed', error: '后台记忆抽取或项目合并失败、引用无效或超过容量上限' })
+  const view = () => project.view('fixture-project', 'local-owner').jobs[0]!
+  expect(view()).toMatchObject({ retryable: true, error: expect.stringContaining('历史记录未保存具体原因') })
+  const task = store.cluster.groups.get(id)!
+  store.cluster.groups.save({ ...task, stage: 'cancelled' })
+  expect(view().retryable).toBe(false)
+  expect(() => project.retry('fixture-project', { job_id: job.id, expected_revision: 0 }, identity())).toThrow('状态已变化')
+  expect(JSON.stringify(view())).not.toContain('private-marker')
+})
 
 it('explicitly extracts a short task, including its recent tail, and writes cited project files', async () => {
   const spy = vi.fn(run); host = clusterHost({ run: spy })

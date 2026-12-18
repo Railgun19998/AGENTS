@@ -63,13 +63,13 @@ function NewTask({ close, changed, created, projectId }: { close: () => void; ch
     if (result) { attachments.clear(); close(); created(result.task.id) }
   }
   return <Modal open onClose={() => { if (!action.busy) close() }} title="给总控下达指令" closeLabel="关闭" className="fc-dialog"
-    description="由总控与你交流。规划与任务讨论默认只读查看项目，可检索公开资料；修改与执行仍需确认。计划模式下，总控安排计划细节与执行设定。输入“自检”可检查子 Agent 可达性。"
+    description="由总控与你交流。规划与任务讨论默认只读查看项目，可检索公开资料；修改与执行仍需确认。可由总控制定待确认的执行计划。输入“自检”可检查子 Agent 可达性。"
     footer={<><Button variant="outline" disabled={action.busy} onClick={close}>取消</Button><Button variant="primary" type="submit" form="fc-new-task" disabled={action.busy || permissions.blocked || attachments.blocked || !goal.trim() && !attachments.hasFiles}>{action.busy ? '正在提交…' : '提交给总控'}</Button></>}>
     <form id="fc-new-task" className="fc-form" onDragOver={attachments.onDragOver} onDrop={attachments.onDrop} onSubmit={event => { void submit(event) }}>
       {!projectId && planning && <ProjectPicker value={project} onChange={setProject} disabled={action.busy} />}
       <label>目标与验收要求<textarea autoFocus required={!attachments.hasFiles} onPaste={attachments.onPaste} maxLength={16000} rows={6} value={goal} onChange={event => setGoal(event.target.value)} placeholder="说明目标、成果和限制，或输入“自检”。" /></label>
       {attachments.picker}
-      <label className="fc-mode-switch"><input type="checkbox" checked={planning} onChange={event => setPlanning(event.target.checked)} />计划模式</label>
+      <label className="fc-mode-switch"><input type="checkbox" checked={planning} onChange={event => setPlanning(event.target.checked)} />生成执行计划</label>
       <PermissionSelect value={permissions.value} onChange={permissions.onChange} disabled={action.busy || permissions.blocked} />
       {action.error && <Message error>{action.error}</Message>}
     </form>

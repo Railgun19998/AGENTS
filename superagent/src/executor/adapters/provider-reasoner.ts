@@ -7,7 +7,7 @@ import { DEFAULT_PROXY, networkDispatcher } from '../../cluster/network.ts'
 import { type Reasoner, type ReasoningResult } from './codex-reasoner.ts'
 import { agentInstructions, HOST_ACTION_TEXT_INSTRUCTIONS } from './agent-instructions.ts'
 import type { NativeSession } from './native-session.ts'
-import { EXECUTION_INSTRUCTIONS } from './native-session.ts'
+import { executionInstructions } from './native-session.ts'
 import { AgentsTools } from './dsh-runtime.ts'
 import { attachmentImages, attachmentText, imageUrl, AttachmentError } from '../../cluster/attachments.ts'
 import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
@@ -191,8 +191,8 @@ export class ProviderReasoner implements Reasoner {
     const model = agent?.model || runtime?.model
     if (!runtime?.path || !model) throw new ProviderError('模型 API 请先配置基础地址和模型。')
     const instructions = [agentInstructions(role, configuration),
-      configuration?.mode === 'agent' ? '本次使用普通 Agent 模式，直接回复用户，不生成正式计划或要求阶段确认。' : '',
-      `本次身份为 ${role}。${session ? EXECUTION_INSTRUCTIONS : HOST_ACTION_TEXT_INSTRUCTIONS}`,
+      configuration?.mode === 'agent' && configuration?.prompt_purpose !== 'chat' ? '本次使用普通 Agent 模式，直接回复用户，不生成正式计划或要求阶段确认。' : '',
+      `本次身份为 ${role}。${session ? executionInstructions(session) : HOST_ACTION_TEXT_INSTRUCTIONS}`,
       session?.no_subagents ? SINGLE_AGENT_INSTRUCTIONS : '',
       configuration?.context_protocol, `只输出符合以下 JSON Schema 的 JSON 对象，不要输出 Markdown。对象和数组字段必须保留原类型，不得 JSON.stringify 成字符串；所有必需字段都要提供：\n${JSON.stringify(schema)}`].filter(Boolean).join('\n\n')
     let tools: Awaited<ReturnType<typeof AgentsTools.create>> | undefined

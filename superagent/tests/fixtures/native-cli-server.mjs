@@ -42,6 +42,8 @@ createInterface({ input: process.stdin }).on('line', line => {
     if (input.uuid) {
       if (input.session_id !== 'native-cli' || !args.includes('--replay-user-messages')) process.exit(41)
       if (scenario !== 'guidance-no-ack') send({ ...input, session_id: scenario === 'guidance-foreign' ? 'other-session' : 'native-cli' })
+      if (scenario === 'guidance-text') send({ type: 'assistant', session_id: 'native-cli', message: { id: 'claude-note',
+        content: [{ type: 'text', text: '收到。' }, { type: 'tool_use', name: 'Read', input: { path: 'private-path' } }] } })
       send({ type: 'result', session_id: 'native-cli', subtype: 'success', structured_output: { state: 'ready', summary: input.message.content, pid: process.pid } })
     } else {
       send({ type: 'system', subtype: 'init', session_id: 'native-cli', tools: ['Read'], mcp_servers: [], permissionMode: args[args.indexOf('--permission-mode') + 1] })
@@ -88,7 +90,8 @@ createInterface({ input: process.stdin }).on('line', line => {
     }
     send({ type: 'assistant', session_id: 'native-cli', message: { content: [{ type: 'tool_use', name: offline && scenario !== 'offline-unsafe-call' ? 'Read' : 'Bash', input: { command: 'echo test' } }] } })
     send({ type: 'result', session_id: 'native-cli', subtype: 'success', is_error: false, structured_output: { state: 'ready', summary: 'native CLI verified' },
-      ...scenario === 'token-usage' ? { usage: { input_tokens: 40, output_tokens: 20, cache_read_input_tokens: 100, cache_creation_input_tokens: 20 } } : {},
+      ...scenario === 'token-usage' ? { usage: { input_tokens: 40, output_tokens: 20, cache_read_input_tokens: 100, cache_creation_input_tokens: 20 },
+        modelUsage: { chosen: { contextWindow: 200000 } } } : {},
       permission_denials: scenario === 'denied' ? [{ tool_name: 'Bash' }] : [] })
 })
 }

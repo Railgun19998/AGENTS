@@ -7,7 +7,7 @@ import type { EngineForCluster } from '../core/engine.ts'
 import type { Reasoner } from '../executor/adapters/codex-reasoner.ts'
 import { family } from '../kv.ts'
 import { digest } from './engine.ts'
-import { ClusterError, isApiRuntime, type CommandIdentity, type RuntimeId } from './model.ts'
+import { ClusterError, isApiRuntime, type CommandIdentity, type RuntimeId, type WorkerParticipation } from './model.ts'
 import { ClusterSettings } from './configuration.ts'
 import { AttachmentError, AttachmentIds } from './attachments.ts'
 import { ChatOutputSchema } from './schema.ts'
@@ -27,19 +27,31 @@ import { attachmentReasoner } from './attachment-context.ts'
 import { taskSteering, type SteeringReceipt, type SteeringTarget } from './steering.ts'
 import { bindFileChanges, purgeFileChanges, type FileChangeSummary } from './file-changes.ts'
 import { saveConversationMessage } from './conversation-store.ts'
+import { getOutputInput } from './assistant-messages.ts'
+import { ConsultAgentsActionSchema, WaitConsultationsActionSchema, CONSULTATION_PROTOCOL, MAX_PARALLEL_CONSULTATIONS, MAX_TOTAL_CONSULTATIONS, purgeConsultations, type Consultation, type Consultations } from './consultations.ts'
+import type { Meetings } from './meetings.ts'
 
 export interface Conversation {
   id: string; owner: string; title: string; project_id?: string; created_at: string; updated_at: string; next_seq: number
   task_id?: string; history_task_id?: string
   custom_title?: boolean
+  /** List-only guard covers message edits, plan promotion and linked task versions. */
+  delete_token?: string
 }
 export interface ConversationMessage {
+  team_requested?: boolean
+  waiting_consultations?: boolean
+  invited_meeting_id?: string
+  invited_meeting_topic?: string
+  planner_requested?: { topic: string; focus?: string }
+  network_access?: boolean
+  meeting_id?: string
   reply_origin?: ReturnType<typeof outputOrigin>
   qq?: import('./qq-model.ts').QQSource
   assistant_message_ids?: string[]
   assistant_messages?: import('./assistant-messages.ts').AssistantMessage[]
   id: string; seq: number; conversation_id: string; text: string; attachment_ids: string[]; created_at: string
-  state: 'queued' | 'running' | 'replied' | 'failed' | 'cancelled' | 'steering' | 'steered' | 'withdrawn' | 'unknown'; reply?: string; replied_at?: string; error?: string
+  state: 'queued' | 'running' | 'replied' | 'failed' | 'cancelled' | 'steering' | 'steered' | 'withdrawn' | 'unknown'; reply?: string; replied_at?: string; error?: string; failed_at?: string
   steering?: SteeringReceipt; steering_key?: string; steering_target_id?: string
   blocks?: VisualBlock[]
   file_changes_ref?: string
@@ -49,15 +61,26 @@ export interface ConversationMessage {
 }
 export interface ConversationPage { conversation: Conversation; messages: ConversationMessage[]; has_older: boolean; tools?: ChatToolState
   guidance?: { targets: SteeringTarget[]; receipts: SteeringReceipt[] }
+  consultations?: Consultation[]
+  participants?: WorkerParticipation[]
   next_revision?: number; next_tool?: number; incremental?: boolean; has_more?: boolean; reset_tools?: boolean }
-export interface ChatInput { text: string; attachment_ids?: string[]; reference_attachment_ids?: string[]; permission_mode?: PermissionMode; delivery?: 'auto' | 'queue' | 'steer' }
+export interface ChatInput { text: string; attachment_ids?: string[]; reference_attachment_ids?: string[]; permission_mode?: PermissionMode; network_access?: boolean; delivery?: 'auto' | 'queue' | 'steer' }
 export interface StartConversation extends ChatInput { project_id?: string; mode?: 'chat' | 'plan'; permission_mode?: z.infer<typeof PermissionModeSchema> }
 export interface ConversationTaskInput extends ChatInput { project_id?: string; permission_mode?: z.infer<typeof PermissionModeSchema> }
+const TeamRequest = z.object({ action: z.literal('request_team'), reason: z.string().trim().min(1).max(1000) }).strict()
+const InvitePlannerActionSchema = z.object({
+  action: z.literal('invite_planner'),
+  topic: z.string().trim().min(1).max(16000),
+  focus: z.string().trim().max(4000).optional(),
+  attachment_ids: AttachmentIds.optional(),
+  budget: z.number().int().min(2).max(12).optional(),
+}).strict()
+const INVITE_PLANNER_PROTOCOL = '主动邀请规划协议：遇到方案取舍、技术路线权衡或重大设计分歧，且规划 Agent 可用时，可返回 action=invite_planner（填写 topic 与可选 focus、attachment_ids、budget）。宿主会在会议室创建或复用关联讨论并在原对话展示会议入口和停止按钮，不抢占用户界面；会议结论会作为非授权参考资料返回原对话，正式计划和范围变更仍由用户确认。用户明确要求“自己完成”“不要讨论”时不得发起邀请。'
 const chats = family<Conversation>('master-chat:')
 const messages = family<ConversationMessage, [string, string]>('master-chat-message:')
 const commands = family<{ hash: string; id: string }, [string, string]>('master-chat-command:')
 const messageSchema = z.object({ text: z.string().trim().min(1).max(16000), attachment_ids: AttachmentIds.optional(), reference_attachment_ids: AttachmentIds.optional(),
-  delivery: z.enum(['auto', 'queue', 'steer']).optional(), permission_mode: PermissionModeSchema.optional() }).strict()
+  delivery: z.enum(['auto', 'queue', 'steer']).optional(), permission_mode: PermissionModeSchema.optional(), network_access: z.boolean().optional() }).strict()
 const startSchema = messageSchema.extend({ project_id: z.string().min(1).optional(), mode: z.enum(['chat', 'plan']).optional(), permission_mode: PermissionModeSchema.optional() })
 const taskSchema = messageSchema.extend({ project_id: z.string().min(1).optional(), permission_mode: PermissionModeSchema.optional() })
 
@@ -65,13 +88,20 @@ const taskSchema = messageSchema.extend({ project_id: z.string().min(1).optional
 export function purgeConversations(store: Store, projectId: string, owner: string): void {
   const owned = store.keys(chats).map(key => store.get(key)!).filter(chat => chat.project_id === projectId)
   if (owned.some(chat => chat.owner !== owner)) throw new ClusterError(403, 'project_scope', '项目包含其他所有者的对话。')
+  purgeChatRecords(store, owned, owner, true)
+}
+
+function purgeChatRecords(store: Store, owned: Conversation[], owner: string, wholeProject: boolean) {
   const ids = new Set(owned.map(chat => chat.id))
-  const messageKeys = store.keys(messages).filter(key => ids.has(store.get(key)!.conversation_id))
-  if (messageKeys.some(key => ['queued', 'running', 'steering'].includes(store.get(key)!.state)))
+  const messageKeys = owned.flatMap(chat => store.keys(messages.prefix + chat.id + ':'))
+  if (messageKeys.some(key => ['queued', 'running', 'steering'].includes(store.get<ConversationMessage>(key)!.state)))
     throw new ClusterError(409, 'project_busy', '项目仍有正在处理的对话，请先停止回复。')
+  if (owned.some(chat => store.keys('consultation:' + chat.id + ':').some(key => ['queued', 'running'].includes(store.get<Consultation>(key)!.state))))
+    throw new ClusterError(409, 'project_busy', '项目仍有正在进行的临时协作，请先停止回复。')
   if (owned.some(chat => store.memory.jobs.list(chat.id).some(job => job.state === 'running')))
     throw new ClusterError(409, 'project_busy', '项目仍有正在整理的对话记忆，请稍后再彻底删除。')
   for (const chat of owned) {
+    purgeConsultations(store, chat.id)
     for (const job of store.memory.jobs.list(chat.id)) {
       store.db.prepare("DELETE FROM effect WHERE kind='memory' AND key=?").run(job.id)
       store.db.prepare('DELETE FROM cluster_memory_job WHERE id=?').run(job.id)
@@ -86,11 +116,16 @@ export function purgeConversations(store: Store, projectId: string, owner: strin
     purgeVisuals(store, chat.id)
     store.afterCommit(store.cluster.attachments.purgeScope(chat.id, owner))
     for (const key of store.keys('master-chat-history:' + chat.id + ':')) store.delete(key)
-    for (const key of store.keys('master-chat-guidance:' + chat.id + ':')) store.delete(key)
+    for (const prefix of ['master-chat-guidance:', 'assistant-message:', 'output-input:', 'attachment-run:'])
+      for (const key of store.keys(prefix + chat.id + ':')) store.delete(key)
+    store.delete('assistant-message-seq:' + chat.id)
+    store.db.prepare("DELETE FROM effect WHERE kind='attachment_read' AND json_extract(value,'$.scope')=?").run(chat.id)
     store.delete(chats(chat.id))
   }
   for (const id of ids) store.delete('master-chat-revision:' + id)
-  for (const key of messageKeys) { const message = store.get(key)!; store.db.prepare("DELETE FROM effect WHERE kind='conversation_message' AND key=?").run(message.id); store.delete(key) }
+  for (const key of messageKeys) { const message = store.get<ConversationMessage>(key)!; store.db.prepare("DELETE FROM effect WHERE kind='conversation_message' AND key=?").run(message.id); store.delete(key) }
+  // Retain hash-only command receipts on single deletion so replaying a start cannot recreate the chat.
+  if (!wholeProject) return
   for (const key of store.keys(commands)) if (ids.has(store.get(key)!.id)) store.delete(key)
   for (const key of store.keys('cluster-memory-command:')) {
     const result = store.get<{ result?: { task_group_id?: string } }>(key)?.result
@@ -100,10 +135,30 @@ export function purgeConversations(store: Store, projectId: string, owner: strin
 
 export class Conversations {
   readonly tools: ChatTools
+  private consultations?: Consultations
+  private meetings?: Meetings
   private readonly steering = new Map<string, { id: string; promise: Promise<ConversationMessage> }>()
   private readonly confirming = new Map<string, string>()
   isSteering(id: string) { return [...this.steering.values()].some(entry => entry.id === id) || [...this.confirming.values()].includes(id) }
   constructor(private readonly store: Store, private readonly effects: Effects, private readonly engine: EngineForCluster, private readonly defaultPermission?: () => PermissionMode | undefined) { this.tools = new ChatTools(store) }
+  bind(deps: { consultations?: Consultations; meetings?: Meetings }) {
+    this.consultations = deps.consultations ?? this.consultations
+    this.meetings = deps.meetings ?? this.meetings
+  }
+  blockedByWaitingConsultation(conversationId: string, messageId: string): boolean {
+    return this.rows(conversationId).some(row => row.state === 'running' && row.waiting_consultations
+      && (row.id !== messageId || !!this.consultations?.hasActive(conversationId, row.id)))
+  }
+  assignProject(id: string, projectId: string, owner: string): Conversation {
+    const chat = this.get(id, owner)
+    if (chat.project_id && chat.project_id !== projectId) throw new ClusterError(403, 'project_scope', '不能切换已有对话的项目归属。')
+    if (!chat.project_id) {
+      chat.project_id = projectId
+      chat.updated_at = new Date().toISOString()
+      this.store.set(chats(chat.id), chat)
+    }
+    return chat
+  }
   private saved(id: string) { return this.store.get(chats(id)) }
   private pinRules(id: string) {
     const settings = new ClusterSettings(this.store)
@@ -130,8 +185,45 @@ export class Conversations {
     const linked = new Set(saved.flatMap(chat => [chat.id, chat.task_id, chat.history_task_id].filter(Boolean)))
     return [...saved, ...this.store.cluster.groups.list().filter(task => task.owner === owner && !task.deleted_at && !linked.has(task.id)).map(task => this.legacy(task.id)!)].map(chat => {
       const task = chat.task_id && this.store.cluster.groups.get(chat.task_id)
-      return task ? { ...chat, title: task.title, updated_at: task.updated_at > chat.updated_at ? task.updated_at : chat.updated_at } : chat
+      const item = task ? { ...chat, title: task.title, updated_at: task.updated_at > chat.updated_at ? task.updated_at : chat.updated_at } : chat
+      return { ...item, delete_token: this.deleteToken(chat) }
     }).sort((a, b) => b.updated_at.localeCompare(a.updated_at) || b.id.localeCompare(a.id))
+  }
+  private deleteToken(chat: Conversation) {
+    return digest([chat.id, chat.project_id, chat.next_seq, this.store.get<number>('master-chat-revision:' + chat.id) ?? 0,
+      this.consultations?.list(chat.id).map(item => [item.id, item.state, item.updated_at]) ?? [],
+      ...[chat.task_id, chat.history_task_id].map(id => id && [id, this.store.cluster.groups.get(id)?.version, this.store.cluster.events.lastSeq(id)])])
+  }
+  remove(id: string, input: unknown, identity: CommandIdentity, memory: ProjectMemory, busy: (id: string) => boolean) {
+    const request = z.object({ expected_token: z.string().min(1) }).strict().parse(input)
+    const deleted = this.store.atomic(() => this.command(identity, { remove: id, request }, () => {
+      const chat = this.get(id, identity.actor)
+      if (this.deleteToken(chat) !== request.expected_token)
+        throw new ClusterError(409, 'version_conflict', '对话已更新，请刷新后重新确认删除。')
+      const ids = new Set([id, ...[chat.task_id, chat.history_task_id].filter((value): value is string => !!value)])
+      if (this.store.keys(chats).some(key => {
+        const other = this.store.get(key)!
+        return other.id !== id && [other.id, other.task_id, other.history_task_id].some(link => link && ids.has(link))
+      })) throw new ClusterError(409, 'conversation_link', '请从关联的项目对话删除。')
+      for (const scope of ids) {
+        const task = this.store.cluster.groups.get(scope)
+        if ((!task && scope !== id) || task && (task.owner !== identity.actor || task.project_id !== chat.project_id))
+          throw new ClusterError(403, 'project_scope', '关联任务不属于当前项目。')
+        if (busy(scope) || this.isSteering(scope) || this.consultations?.hasActiveForConversation(scope) || this.rows(scope).some(row => ['queued', 'running', 'steering'].includes(row.state))
+          || task && !['completed', 'cancelled', 'replied', 'self_checked'].includes(task.stage))
+          throw new ClusterError(409, 'conversation_busy', '对话或关联任务仍在处理中，请先停止或等待结束。')
+        if (task) this.engine.deleteTaskGroup(scope, { expected_version: task.version },
+          { actor: identity.actor, idempotency_key: 'chat-delete:' + digest([scope, identity.idempotency_key]) })
+      }
+      memory.forgetSources(chat.project_id, identity.actor, ids)
+      if (this.saved(id)) purgeChatRecords(this.store, [chat], identity.actor, false)
+      for (const scope of ids) {
+        for (const prefix of ['cluster-runtime-session:', 'cluster-runtime-generation:'])
+          for (const key of this.store.keys(prefix + scope + ':')) this.store.delete(key)
+      }
+      return id
+    }))
+    return { deleted }
   }
   private rows(id: string): ConversationMessage[] {
     return this.store.keys(messages.prefix + id + ':').map(key => this.store.get<ConversationMessage>(key)!).sort((a, b) => a.seq - b.seq)
@@ -151,10 +243,18 @@ export class Conversations {
       : "SELECT value FROM kv WHERE key LIKE ? ESCAPE '\\' AND value ->> '$.seq'<? ORDER BY value ->> '$.seq' DESC LIMIT 51")
       .all(prefix, incremental ? afterRevision! : before).map(row => JSON.parse(String(row.value)) as ConversationMessage)
     const selected = rows.slice(0, 50), tools = this.tools.state(id), resetTools = afterTool !== undefined && afterTool > tools.events.length
+    // Older failures have no timestamp on the message. Project the matching closed input without rewriting history.
+    for (const message of selected) if (message.state === 'failed' && !message.failed_at) {
+      const input = getOutputInput(this.store, id, message.id)
+      if (input?.state === 'ended_without_answer' && input.closed_at) message.failed_at = input.closed_at
+    }
     const expanded = (incremental ? selected : selected.reverse()).map(message => ({ ...message,
       assistant_messages: (message.assistant_message_ids ?? []).map(id => this.store.get<import('./assistant-messages.ts').AssistantMessage>(`assistant-message:${message.conversation_id}:${id}`)).filter((value): value is import('./assistant-messages.ts').AssistantMessage => !!value) }))
+    const consultations = this.saved(id) && !conversation.task_id ? this.consultations?.list(id) ?? [] : []
+    const participants = this.saved(id) && !conversation.task_id ? this.consultations?.participants(id) ?? [] : []
     return { conversation, messages: expanded, has_older: !incremental && rows.length > 50,
       tools: { requests: tools.requests, events: tools.events.slice(resetTools ? 0 : afterTool ?? 0) },
+      consultations, participants,
       next_revision: incremental && rows.length > 50 ? selected.at(-1)!.revision : revision,
       next_tool: tools.events.length, incremental, has_more: incremental && rows.length > 50, ...(resetTools ? { reset_tools: true } : {}),
       ...this.saved(id) && !conversation.task_id ? { guidance: taskSteering(this.store).view(id, owner) } : {} }
@@ -288,6 +388,7 @@ export class Conversations {
     const target = taskSteering(this.store).view(chat.id, chat.owner).targets.find(target => target.available && target.agent_id === 'orchestrator')
     if (target?.delivery === 'next_turn') message.delivery_hint = 'next_turn'
     message.permission_mode = input.permission_mode ?? this.defaultPermission?.() ?? 'ask'
+    if (input.network_access !== undefined) message.network_access = input.network_access
     chat.updated_at = message.created_at
     this.store.set(chats(chat.id), chat); this.saveMessage(message)
     this.effects.enqueue('conversation_message', message.id, { conversationId: chat.id, messageId: message.id })
@@ -341,20 +442,50 @@ export class Conversations {
     }))
     return this.page(id, identity.actor)
   }
+  meetingContext(chat: Conversation) {
+    return this.context(chat).slice(-16).map(({ role, text }) => ({ role, text: text.slice(0, 3000) }))
+  }
+  addMeetingNote(chat: Conversation, meetingId: string, text: string) {
+    const at = new Date().toISOString()
+    this.saveMessage({ id: randomUUID(), seq: ++chat.next_seq, conversation_id: chat.id, meeting_id: meetingId, text,
+      attachment_ids: [], state: 'replied', created_at: at, replied_at: at })
+    chat.updated_at = at
+    this.store.set(chats(chat.id), chat)
+  }
   private context(chat: Conversation, before = Number.MAX_SAFE_INTEGER) {
     const legacy = chat.history_task_id ? this.store.memory.entries.list(chat.history_task_id, undefined, 0, Number.MAX_SAFE_INTEGER).filter(entry => !entry.scope && !entry.key.startsWith('chat-') && (entry.kind.startsWith('user.') || entry.kind === 'agent.reply'))
       .map(entry => ({ role: entry.kind.startsWith('user.') ? 'user' : 'assistant', text: entry.content })) : []
     return [...legacy, ...this.rows(chat.id).filter(message => message.seq < before && !['withdrawn', 'unknown', 'steering'].includes(message.state)
       && (message.state !== 'steered' || message.steering?.state === 'delivered')).flatMap(message => [
-      { role: 'user', text: message.text },
+      { role: message.meeting_id ? 'assistant' : 'user', text: message.text },
       ...(message.assistant_message_ids ?? []).flatMap(id => {
         const output = this.store.get<import('./assistant-messages.ts').AssistantMessage>(`assistant-message:${chat.id}:${id}`)
         return output?.state === 'completed' ? [{ role: 'assistant', text: output.text }] : []
       }),
-      ...(message.reply ? [{ role: 'assistant', text: message.reply, blocks: message.blocks }] : []),
+      ...(message.reply ? [{ role: 'assistant', text: message.reply, blocks: message.blocks }]
+        : message.state === 'failed' ? [{ role: 'system', status: 'failed', delivered_to_user: false, text: `该轮调用失败，最终答复未送达用户（原因：${message.error ?? '调用失败'}）。即使原生会话历史中存在该轮草稿或回复，用户也从未看到该内容。` }]
+        : message.state === 'cancelled' ? [{ role: 'system', status: 'cancelled', delivered_to_user: false, text: '该轮调用已取消，最终答复未送达用户。' }]
+        : []),
     ])]
   }
+  private undeliveredTurns(chat: Conversation, before: number) {
+    const prior = this.rows(chat.id).filter(message => message.seq < before)
+    const lastReplied = prior.findLastIndex(message => message.state === 'replied')
+    return prior.slice(lastReplied + 1)
+      .filter(message => (message.state === 'failed' || message.state === 'cancelled') && !message.reply)
+      .map(message => ({
+        seq: message.seq,
+        user_text: message.text,
+        state: message.state,
+        ...(message.error ? { error: message.error } : {}),
+        delivered_to_user: false,
+        note: message.state === 'failed'
+          ? '该轮在宿主侧执行失败，最终答复未送达用户；即使原生会话历史中存在该轮输出，用户也从未看到，不能假定用户已收到该答复。'
+          : '该轮在宿主侧已取消，最终答复未送达用户。',
+      }))
+  }
   recover() {
+    this.consultations?.recover()
     this.tools.recover()
     for (const key of this.store.keys(messages)) {
       const message = this.store.get(key)!
@@ -362,7 +493,8 @@ export class Conversations {
         message.state = 'unknown'; message.error = '上次引导中断，接收结果未知，未自动重发。'
         this.saveMessage(message); this.effects.cancel('conversation_message', message.id)
       } else if (message.state === 'running') {
-        message.state = 'failed'; message.error = '上次回复因服务退出而中断，原消息保留；可发送新消息继续。'
+        delete message.waiting_consultations
+        message.state = 'failed'; message.failed_at = new Date().toISOString(); message.error = '上次回复因服务退出而中断，原消息保留；可发送新消息继续。'
         this.saveMessage(message); this.effects.cancel('conversation_message', message.id)
       } else if (message.state === 'queued') this.effects.enqueue('conversation_message', message.id, { conversationId: message.conversation_id, messageId: message.id })
     }
@@ -371,18 +503,24 @@ export class Conversations {
     this.store.atomic(() => this.command(identity, { stop: id }, () => {
       this.get(id, identity.actor)
       for (const message of this.rows(id)) if (['queued', 'running', 'steering'].includes(message.state)) {
+        delete message.waiting_consultations
         message.state = 'cancelled'; this.saveMessage(message); this.effects.cancel('conversation_message', message.id)
       }
       return id
     }))
+    this.consultations?.cancelConversation(id)
   }
   async run(id: string, messageId: string, reasoner: (runtime: RuntimeId) => Reasoner, settings: ClusterSettings, signal: AbortSignal, projectMemory?: ProjectMemory,
     reviewer?: (runtime: RuntimeId) => Reasoner) {
     const key = messages(id, messageId), message = this.store.get(key)
-    if (!message || message.state !== 'queued') return
-    message.state = 'running'; this.saveMessage(message)
+    const resuming = message?.state === 'running' && message.waiting_consultations === true
+    if (!message || (message.state !== 'queued' && !resuming)) return
+    message.state = 'running'
+    delete message.waiting_consultations
+    this.saveMessage(message)
     let finishFiles: (() => FileChangeSummary | undefined) | undefined
     let progress: ReturnType<ChatTools['progress']> | undefined
+    let yielded = false
     try {
       const chat = this.get(id, this.saved(id)!.owner), current = settings.agents().find(agent => agent.id === 'orchestrator')!
       // Legacy chats have no recoverable custom text. Keep the host rules, including permission review.
@@ -392,6 +530,8 @@ export class Conversations {
       const reasoning = () => ({ ...settings.reasoning({ ...master, skill_ids: [] }), agent: master })
       progress = this.tools.progress(id, message.id, master, signal, settings.providerSecrets())
       const context = this.context(chat, message.seq)
+      const undelivered = this.undeliveredTurns(chat, message.seq)
+      const networkAccess = message.network_access ?? true
       const native = await this.tools.session(id, message.id, chat.owner, chat.project_id, message.permission_mode ?? this.defaultPermission?.(), signal,
         reviewer ? async (method, params) => {
           const schema = z.object({ risk: z.enum(['low', 'medium', 'high']), decision: z.enum(['approve', 'ask', 'reject']), reason: z.string().min(1) }).strict()
@@ -400,34 +540,109 @@ export class Conversations {
           z.toJSONSchema(schema), signal, { ...reasoning(), prompt_purpose: 'permission_review' })
           const review = schema.parse(result.output)
           return review.decision === 'approve' && review.risk !== 'high'
-        } : undefined)
+        } : undefined, { network_access: networkAccess })
       finishFiles = native.finish_files
       if (isApiRuntime(master.runtime) && JSON.stringify(context).length > 180000)
         throw new Error('模型 API 暂未实现上下文压缩，本段对话输入过长；请新建聊天并交接必要资料，原文保留。')
       const history = new ProjectHistory(this.store, projectMemory), historyResults: { request: unknown; result: unknown }[] = []
       const skillResults: { request: unknown; result: unknown }[] = []
-      const projectEnabled = !!chat.project_id && !this.store.cluster.projects.get(chat.project_id)?.deleted_at
+      const consultationNotices: { error: string; message: string }[] = []
+      const project = chat.project_id ? this.store.cluster.projects.get(chat.project_id) : undefined
+      const projectEnabled = !!chat.project_id && !project?.deleted_at
       const enabled = hasProjectHistory(this.store, chat)
-      const schema = markHostEnvelope({ type: 'object', additionalProperties: false, properties: { response: { anyOf: [z.toJSONSchema(ChatOutputSchema),
-          ...(enabled ? HistoryQuerySchema.options.map(option => z.toJSONSchema(option)) : [z.toJSONSchema(currentReadSchema(id)), z.toJSONSchema(currentIndexSchema(id))]), ...SkillActionSchema.options.map(option => z.toJSONSchema(option))] } }, required: ['response'] })
+      const team = (!chat.project_id || projectEnabled) && !message.qq ? settings.agents().filter(agent => agent.enabled && agent.id !== 'orchestrator')
+        .map(({ id, role, name, description, runtime, model }) => ({ id, role, name, description, runtime, model: model || settings.runtime(runtime).model })) : []
+      const consultEnabled = !!this.consultations && team.length > 0
+      const plannerAgent = settings.read().agents.find(agent => agent.id === 'planner')
+      const plannerAvailable = !!this.meetings && !message.qq && !!plannerAgent?.enabled && (!chat.project_id || projectEnabled)
+      const schema = markHostEnvelope({ type: 'object', additionalProperties: false, properties: { response: { anyOf: [
+        z.toJSONSchema(ChatOutputSchema),
+        ...(team.length ? [z.toJSONSchema(TeamRequest)] : []),
+        ...(consultEnabled ? [z.toJSONSchema(ConsultAgentsActionSchema), z.toJSONSchema(WaitConsultationsActionSchema)] : []),
+        ...(plannerAvailable ? [z.toJSONSchema(InvitePlannerActionSchema)] : []),
+        ...(enabled ? HistoryQuerySchema.options.map(option => z.toJSONSchema(option)) : [z.toJSONSchema(currentReadSchema(id)), z.toJSONSchema(currentIndexSchema(id))]),
+        ...SkillActionSchema.options.map(option => z.toJSONSchema(option)),
+      ] } }, required: ['response'] })
       const adapter = attachmentReasoner(this.store, id, chat.owner, message.id, persistentReasoner(this.store, id + ':master', reasoner(master.runtime)))
       const inputs = this.store.cluster.attachments.selected([...new Set([...(message.reference_attachment_ids ?? []), ...message.attachment_ids])], id, chat.owner)
       let result
-      for (;;) {
+      for (let loop = 0; ; loop++) {
+        if (loop >= 24) throw new Error('总控本轮动作交互次数达到上限，已停止循环。')
+        const existingConsultations = this.consultations ? this.consultations.summaryForModel(id, message.id) : []
+        const activeConsults = existingConsultations.filter(item => item.state === 'queued' || item.state === 'running').length
+        const totalConsults = existingConsultations.filter(item => item.state !== 'cancelled').length
+        const masterNotes = this.consultations?.readNotes(id, message.id)
+        const capabilities = {
+          consult_agents: consultEnabled ? {
+            available: true, read_only: true, max_parallel: MAX_PARALLEL_CONSULTATIONS, max_total: MAX_TOTAL_CONSULTATIONS,
+            active_count: activeConsults, remaining_calls: Math.max(0, MAX_TOTAL_CONSULTATIONS - totalConsults),
+            project_files_available: !!project?.working_directory, network_access: networkAccess,
+          } : { available: false },
+          invite_planner: plannerAvailable ? { available: true, project_bound: !!chat.project_id, requires_project: !chat.project_id } : { available: false },
+          request_team: team.length ? { available: true, project_bound: !!chat.project_id, requires_project: !chat.project_id, requires_user_approval: true } : { available: false },
+        }
         result = await taskSteering(this.store).run(id, { agent_id: master.id, label: master.name + ' · 回复', runtime: master.runtime }, () => {
           if (signal.aborted || this.store.get(key)?.state !== 'running') throw new Error('原对话轮次已结束。')
         }, adapter, ['orchestrator', JSON.stringify({ purpose: 'chat', mode: 'chat', goal: message.text,
-        conversation: context, project: chat.project_id ? this.store.cluster.projects.get(chat.project_id)?.name : undefined,
+        conversation: context, ...(undelivered.length ? { undelivered_turns: undelivered } : {}),
+        project: project?.name,
         project_memory: projectEnabled ? projectMemory?.context(chat) : undefined,
         skill_capability: { library: { version: settings.skills().version, items: settings.skills().items.map(({ id, name, description }) => ({ id, name, description })) }, max_actions: 8 }, skill_results: skillResults,
         ...(enabled ? { history_capability: { max_queries: 8 } } : {}), current_memory_capability: { task_id: id, max_queries: 8 }, history_results: historyResults,
         working_directory: native.environment?.kind === 'docker' ? native.environment.directory : native.directory,
+        network_access: networkAccess,
+        ...(team.length || plannerAvailable ? { collaboration_capabilities: capabilities } : {}),
+        ...(existingConsultations.length || consultationNotices.length ? { consultation_results: [...existingConsultations, ...consultationNotices] } : {}),
+        ...(masterNotes ? { master_parallel_notes: masterNotes } : {}),
+        ...(team.length ? { available_agents: team, delegation: '普通对话中由你自主判断处理方式（禁止通过关键词机械触发，严格尊重用户明确指定成员、独立完成、禁止委派或暂不执行的要求）：1) 简单或独立任务直接用自身工具完成；2) 需要已启用子 Agent 协助只读分析、文献检索、代码审阅或交叉核查时，返回 action=consult_agents（支持并行，mode="continue" 可边等边继续自己的工作，随后用 action=wait_consultations 回收结果；无需开启规划模式或正式计划）；3) 需要与规划 Agent 讨论路线或设计取舍且规划 Agent 可用时，返回 action=invite_planner 在会议室发起讨论；4) 需要多角色写入文件、依赖编排或正式交付时，返回 action=request_team 与 reason 起草待审批正式计划。禁止调用运行时原生子 Agent 工具。' } : {}),
         instruction: MASTER_CHAT_INSTRUCTIONS, reporting_instruction: RESULT_REPORTING_INSTRUCTIONS,
         }), schema, signal, { ...reasoning(), on_progress: progress.push, input_id: message.id, output_finalized_by_host: true, mode: 'agent', prompt_purpose: 'chat',
-          context_protocol: [CURRENT_MEMORY_PROTOCOL, enabled ? HISTORY_PROTOCOL : '', SKILL_PROTOCOL, CHAT_VISUAL_PROTOCOL].filter(Boolean).join('\n'),
+          context_protocol: [CURRENT_MEMORY_PROTOCOL, enabled ? HISTORY_PROTOCOL : '', SKILL_PROTOCOL, CHAT_VISUAL_PROTOCOL,
+            consultEnabled ? CONSULTATION_PROTOCOL : '', plannerAvailable ? INVITE_PLANNER_PROTOCOL : ''].filter(Boolean).join('\n'),
           attachments: inputs }, native])
         if (signal.aborted || this.store.get(key)?.state !== 'running') return
         if (result.output && typeof result.output === 'object' && 'response' in result.output) result = { ...result, output: result.output.response }
+        if (consultEnabled) {
+          const consult = ConsultAgentsActionSchema.safeParse(result.output)
+          if (consult.success) {
+            const outcome = this.consultations!.dispatch(chat, message, consult.data.requests, {
+              settings, network_access: networkAccess, allowedAttachments: inputs.map(file => file.id), note: consult.data.note,
+            })
+            if (outcome.rejected) {
+              consultationNotices.push(outcome.rejected)
+              continue
+            }
+            if (consult.data.mode === 'continue') continue
+            let shouldYield = false
+            this.store.atomic(() => {
+              const fresh = this.store.get(key)
+              if (!fresh || fresh.state !== 'running') return
+              if (this.consultations!.hasActive(id, message.id)) {
+                fresh.waiting_consultations = true
+                this.saveMessage(fresh)
+                shouldYield = true
+              }
+            })
+            if (shouldYield) { yielded = true; return }
+            continue
+          }
+          const waitAction = WaitConsultationsActionSchema.safeParse(result.output)
+          if (waitAction.success) {
+            if (waitAction.data.master_notes) this.consultations!.saveNotes(id, message.id, waitAction.data.master_notes)
+            let shouldYield = false
+            this.store.atomic(() => {
+              const fresh = this.store.get(key)
+              if (!fresh || fresh.state !== 'running') return
+              if (this.consultations!.hasActive(id, message.id)) {
+                fresh.waiting_consultations = true
+                this.saveMessage(fresh)
+                shouldYield = true
+              }
+            })
+            if (shouldYield) { yielded = true; return }
+            continue
+          }
+        }
         const skill = SkillActionSchema.safeParse(result.output)
         if (skill.success) {
           if (skillResults.length >= 8) throw new Error('总控 Skill 操作超过上限。')
@@ -451,30 +666,96 @@ export class Conversations {
         historyResults.push({ request: request.data, result: value })
       }
       if (signal.aborted || this.store.get(key)?.state !== 'running') return
-      const output = ChatOutputSchema.parse(result.output)
+      const requestTeam = team.length && TeamRequest.safeParse(result.output)
+      const invitePlanner = plannerAvailable && InvitePlannerActionSchema.safeParse(result.output)
+      const output = requestTeam && requestTeam.success
+        ? { title: chat.title, reply: requestTeam.data.reason, blocks: undefined }
+        : invitePlanner && invitePlanner.success
+          ? { title: chat.title, reply: invitePlanner.data.topic, blocks: undefined }
+          : ChatOutputSchema.parse(result.output)
+      if (this.consultations?.hasActive(id, message.id)) {
+        this.consultations.cancelMessage(id, message.id, '总控已完成本轮答复，未完成的临时协作已停止。')
+      }
       this.store.atomic(() => {
         const files = finishFiles?.()
         if (files) message.file_changes_ref = bindFileChanges(this.store, id, chat.owner, 'chat:' + message.id, files)
         message.blocks = prepareVisuals(this.store, { id, owner: chat.owner,
           ...native.environment?.kind === 'docker' ? {} : { directory: native.directory } }, output.blocks, output.reply)
         message.reply_origin = outputOrigin(master.runtime, result)
-        message.state = 'replied'; message.reply = output.reply; message.replied_at = new Date().toISOString(); this.saveMessage(message)
-        const current = this.get(id, chat.owner); if (message.seq === 1 && !current.custom_title) current.title = output.title
+        const current = this.get(id, chat.owner)
+        // A later input takes precedence over the decision made for this turn.
+        const currentTurnValid = current.next_seq === message.seq && !current.task_id
+          && current.project_id === chat.project_id && (!current.project_id || !this.store.cluster.projects.get(current.project_id)?.deleted_at)
+        const promote = requestTeam && requestTeam.success && currentTurnValid
+        if (promote && !current.project_id) message.team_requested = true
+        let replyText = output.reply
+        if (requestTeam && requestTeam.success) {
+          replyText += message.team_requested ? '\n请选择所属项目，再发起协作。' : promote ? '\n已提交协作需求，执行计划和范围仍需确认。' : '\n对话或项目已变化，未发起协作。'
+        } else if (invitePlanner && invitePlanner.success) {
+          if (!currentTurnValid) {
+            replyText = `已拟议讨论「${invitePlanner.data.topic}」，但对话或项目已变化，未发起会议。`
+          } else if (!current.project_id) {
+            message.planner_requested = { topic: invitePlanner.data.topic, focus: invitePlanner.data.focus }
+            replyText = `建议与规划 Agent 讨论「${invitePlanner.data.topic}」。请先选择所属项目，再发起会议室讨论。`
+          } else {
+            const selectedFiles = invitePlanner.data.attachment_ids ?? inputs.map(file => file.id)
+            const invited = this.meetings!.inviteFromMaster({
+              project_id: current.project_id, conversation_id: id, topic: invitePlanner.data.topic, focus: invitePlanner.data.focus,
+              attachment_ids: selectedFiles, permission_mode: message.permission_mode, network_access: networkAccess, budget: invitePlanner.data.budget,
+            }, { actor: chat.owner, idempotency_key: 'invite-planner:' + message.id })
+            message.invited_meeting_id = invited.meeting.id
+            message.invited_meeting_topic = invitePlanner.data.topic
+            replyText = invited.reused
+              ? `已关联正在进行的会议室讨论「${invited.meeting.title}」。你可以在原对话继续交流，或随时进入会议室查看、插话与停止讨论。`
+              : `已邀请规划 Agent 在会议室讨论「${invited.meeting.title}」。你可以留在当前对话继续工作，或随时进入会议室旁观、插话与停止讨论；讨论结论会作为参考返回本对话，正式计划仍需你确认。`
+          }
+        }
+        message.state = 'replied'; message.reply = replyText; message.replied_at = new Date().toISOString(); this.saveMessage(message)
+        for (const row of this.rows(id)) {
+          if (row.id === message.id || row.state !== 'steered') continue
+          const outputInput = getOutputInput(this.store, id, row.id)
+          const belongsToTurn = row.steered_into === message.id || row.steering?.parent_input_id === message.id || outputInput?.parent_input_id === message.id
+          if (!belongsToTurn) continue
+          const receiptState = row.steering?.state
+          if (outputInput?.state === 'cancelled') continue
+          if (outputInput?.state === 'unknown' || receiptState === 'unknown') {
+            this.saveMessage({ ...row, state: 'unknown', error: row.steering?.message || '引导接收结果未知，无法确认是否已产生副作用，未自动重发。' })
+            this.effects.cancel('conversation_message', row.id)
+            continue
+          }
+          // Native steering can change the ongoing task without producing a separate answer.
+          // Only an explicit rejection allows resending it as a new turn.
+          const needsStandaloneReply = !row.qq && row.steering?.target.capabilities?.intermediate !== 'native'
+          if (receiptState === 'rejected' || (needsStandaloneReply && outputInput?.state === 'ended_without_answer')) {
+            this.saveMessage({ ...row, state: 'queued', steered_into: undefined, error: undefined })
+            this.effects.enqueue('conversation_message', row.id, { conversationId: id, messageId: row.id })
+          }
+        }
+        if (message.seq === 1 && !current.custom_title) current.title = output.title
         current.updated_at = message.replied_at; this.store.set(chats(id), current)
+        if (promote && current.project_id) this.plan(id, { text: message.text, permission_mode: message.permission_mode,
+          reference_attachment_ids: inputs.map(file => file.id) }, { actor: chat.owner, idempotency_key: 'team:' + message.id })
       })
     } catch (error) {
       if (signal.aborted || this.store.get(key)?.state !== 'running') return
-      message.state = 'failed'; message.error = error instanceof AttachmentError || error instanceof Error && /^(Codex|AGY|原生 AGY|模型 API|找不到 Codex|本段对话|所选运行时)/.test(error.message)
+      this.consultations?.cancelMessage(id, message.id, '原总控回复失败，未完成的临时协作已取消。')
+      delete message.team_requested; delete message.waiting_consultations; delete message.planner_requested
+      delete message.invited_meeting_id; delete message.invited_meeting_topic
+      delete message.reply; delete message.replied_at; delete message.blocks; delete message.reply_origin
+      message.state = 'failed'; message.failed_at = new Date().toISOString()
+      message.error = error instanceof AttachmentError || error instanceof Error && /^(Codex|AGY|原生 AGY|原生结构化输出|原生调用超时|原生会话|模型 API|找不到 Codex|本段对话|所选运行时|总控本轮动作)/.test(error.message)
         ? error.message : '总控回复失败，请检查运行时、模型或网络配置。原消息已保存。'
       this.saveMessage(message)
     } finally {
       progress?.close()
-      const files = finishFiles?.(), saved = this.store.get(key)
-      if (files && saved && !saved.file_changes_ref && ['failed', 'cancelled'].includes(saved.state)) {
-        const owner = this.saved(id)?.owner
-        if (owner) {
-          saved.file_changes_ref = bindFileChanges(this.store, id, owner, 'chat:' + messageId, files)
-          this.saveMessage(saved)
+      if (!yielded) {
+        const files = finishFiles?.(), saved = this.store.get(key)
+        if (files && saved && !saved.file_changes_ref && ['failed', 'cancelled'].includes(saved.state)) {
+          const owner = this.saved(id)?.owner
+          if (owner) {
+            saved.file_changes_ref = bindFileChanges(this.store, id, owner, 'chat:' + messageId, files)
+            this.saveMessage(saved)
+          }
         }
       }
       this.tools.release(messageId)

@@ -91,7 +91,12 @@ export interface TaskGroup {
 export interface ClusterEvent {
   seq: number; task_group_id: string; type: string; at: string; version: number; data: Record<string, unknown>
 }
+export interface WorkerParticipation {
+  agent_id: string; agent_name: string; role: AgentRole; ticket_id: string; index: number; title: string
+  runtime?: RuntimeId; state: 'checking' | 'reachable' | 'unreachable' | 'running' | 'approval' | 'input' | 'blocked' | 'failed' | 'stopped' | 'completed' | 'paused' | 'queued' | 'unknown'
+}
 export interface TaskGroupDetail {
+  participants?: WorkerParticipation[]
   delivery?: import('./delivery-model.ts').TaskDeliveryState
   attachments?: import('./attachment-model.ts').AttachmentRef[]
   task: TaskGroup; plan?: PlanRevision; envelope?: ExecutionEnvelope; grant?: ExecutionGrant; approvals: StageApproval[]
@@ -135,6 +140,8 @@ export interface TaskMessage {
   forwarded?: import('./steering.ts').SteeringReceipt
   steering?: import('./steering.ts').SteeringReceipt
   steering_key?: string; steering_target_id?: string
+  invited_meeting_id?: string
+  invited_meeting_topic?: string
   control?: { action: 'replan' | 'resume' | 'pause' | 'stop' | 'approve_plan' | 'approve_plan_and_execution' | 'approve_execution' | 'reject_plan' | 'reject_execution' | 'approve_delivery' | 'reject_delivery'; version: number; planning_id?: string }
 }
 export interface SavePlan extends Versioned { steps: PlanStep[]; execution?: ExecutionScope }

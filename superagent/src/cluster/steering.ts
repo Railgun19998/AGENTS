@@ -12,6 +12,7 @@ import { MASTER_MEMORY_SCOPE, nativeHistory } from './memory-model.ts'
 import { saveConversationMessage } from './conversation-store.ts'
 import { createVisibleRun, updateOutputReceipt } from './assistant-messages.ts'
 import { visibleReasoner, VISIBLE_OUTPUT_PROTOCOL } from '../executor/adapters/visible-output.ts'
+import { NATIVE_INTERMEDIATE_INSTRUCTIONS } from '../executor/adapters/native-session.ts'
 
 export interface SteeringTarget {
   id: string; agent_id: string; label: string; runtime: RuntimeId; ticket_id?: string; assignment_id?: string
@@ -69,11 +70,17 @@ export class TaskSteering {
     remember()
     let failed = false, published = false
     try {
+      // Native event streams own the turn. Never extend their output schema or prompt with a second message protocol.
+      const native = target.capabilities?.intermediate === 'native'
       let input = args[1]
-      try { input = JSON.stringify({ ...JSON.parse(input), input_id: root }) } catch { input += '\ninput_id: ' + root }
-      const configuration = args[4] && { ...args[4], input_id: root, visible_output: output.context,
-        context_protocol: [args[4].context_protocol, VISIBLE_OUTPUT_PROTOCOL].filter(Boolean).join('\n') }
-      return await visibleReasoner(adapter).run(args[0], input, args[2], args[3], configuration, args[5], turn => {
+      const configuration = args[4] && { ...args[4], input_id: root, visible_output: native ? undefined : output.context }
+      if (native) {
+        if (args[5] && configuration) configuration.context_protocol = [configuration.context_protocol, NATIVE_INTERMEDIATE_INSTRUCTIONS].filter(Boolean).join('\n')
+      } else {
+        try { input = JSON.stringify({ ...JSON.parse(input), input_id: root }) } catch { input += '\ninput_id: ' + root }
+        if (configuration) configuration.context_protocol = [configuration.context_protocol, VISIBLE_OUTPUT_PROTOCOL].filter(Boolean).join('\n')
+      }
+      return await (native ? adapter : visibleReasoner(adapter)).run(args[0], input, args[2], args[3], configuration, args[5], turn => {
         // An adapter may start another turn for an attachment batch. Never retarget an old UI handle.
         if (turn && published && (!entry.turn || entry.turn.thread_id !== turn.thread_id || entry.turn.turn_id !== turn.turn_id)) {
           this.active.delete(target.id)
@@ -203,10 +210,12 @@ export class TaskSteering {
   }
   private async deliver(receipt: SteeringReceipt, turn: LiveTurn): Promise<SteeringReceipt> {
     let result: Awaited<ReturnType<LiveTurn['steer']>>
-    const text = receipt.input_id ? `${receipt.text}\n[AGENTS input_id=${receipt.input_id}; parent_input_id=${receipt.parent_input_id}]\n独立短答请用emit_user_message明确关联本条input_id；答完本条后继续未完成的原任务。` : receipt.text
-    try { result = receipt.attachment_ids?.length
-      ? await turn.steer(text, this.store.cluster.attachments.selected(receipt.attachment_ids, receipt.task_id, receipt.actor))
-      : await turn.steer(text) }
+    const native = receipt.target.capabilities?.intermediate === 'native'
+    const text = !native && receipt.input_id ? `${receipt.text}\n[AGENTS input_id=${receipt.input_id}; parent_input_id=${receipt.parent_input_id}]\n独立短答请用emit_user_message明确关联本条input_id；答完本条后继续未完成的原任务。` : receipt.text
+    try {
+      const files = receipt.attachment_ids?.length ? this.store.cluster.attachments.selected(receipt.attachment_ids, receipt.task_id, receipt.actor) : undefined
+      result = await turn.steer(text, files, { input_id: receipt.input_id, original: receipt.text })
+    }
     catch { result = { state: 'unknown', code: 'receipt_lost', message: '未收到运行时确认，结果未知；没有自动重发。' } }
     const { confirmation, ...status } = result
     const saved = this.record({ ...receipt, ...status })

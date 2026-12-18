@@ -96,3 +96,8 @@ it('shares the original deadline with report correction and strips task attachme
   })
   await expect(formattedRun(schema, new AbortController().signal, 50, config as any, undefined, async () => receipt({}), correct)).rejects.toThrow()
 })
+it.each(['', '   \n\t  ', undefined, null])('fails immediately on empty response (%j) without invoking format correction', async empty => {
+  const correct = vi.fn(async () => receipt(report))
+  await expect(formattedRun(schema, new AbortController().signal, 1000, undefined, undefined, async () => receipt(empty), correct)).rejects.toThrow(OutputFormatError)
+  expect(correct).not.toHaveBeenCalled()
+})

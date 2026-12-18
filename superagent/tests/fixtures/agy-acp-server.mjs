@@ -11,6 +11,7 @@ export function serveAgy(scenario, args, auditPath) {
   let promptId, sessionId = 'native-cli', mode, model, effort, prompts = 0, guidedText = ''
   const update = value => send({ method: 'session/update', params: { sessionId: scenario === 'foreign' ? 'wrong-session' : sessionId, update: value } })
   const finish = text => {
+    if (scenario === 'usage-update') update({ sessionUpdate: 'usage_update', used: 53000, size: 200000 })
     update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
     send({ id: promptId, result: { stopReason: 'end_turn', usage: { inputTokens: 20, outputTokens: 10,
       cachedReadTokens: 50, cachedWriteTokens: 0, thoughtTokens: 5, totalTokens: 80 } } })
@@ -40,10 +41,15 @@ export function serveAgy(scenario, args, auditPath) {
         sessionId = p.sessionId
         update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '{"state":"ready","summary":"old replay"}' } })
       }
+      const incomplete = scenario === 'partial-always' || scenario === 'partial-once' && message.method === 'session/new'
+      if (scenario.startsWith('partial-') && sessionId !== 'native-cli') process.exit(51)
+      const modes = incomplete || scenario === 'missing-auto' ? ['default', 'plan'] : ['default', 'auto', 'plan']
       send({ id: message.id, result: { ...message.method === 'session/new' ? { sessionId } : {},
-        modes: { currentModeId: 'auto', availableModes: (scenario === 'missing-auto' ? ['default', 'plan'] : ['default', 'auto', 'plan']).map(id => ({ id, name: id })) }, configOptions } })
+        ...scenario === 'empty-modes' ? {} : { modes: { currentModeId: 'default', availableModes: modes.map(id => ({ id, name: id })) } },
+        models: { availableModels: incomplete ? [] : [{ modelId: 'fixture' }] }, configOptions } })
     } else if (message.method === 'session/set_mode') {
       mode = p.modeId
+      if (scenario.startsWith('partial-') && mode !== 'auto') process.exit(52)
       if (scenario.startsWith('permission-') && mode !== (full ? 'auto' : scenario === 'permission-ask' ? 'default' : 'auto')) process.exit(22)
       send({ id: message.id, result: {} })
     } else if (message.method === 'session/set_model') { model = p.modelId; send({ id: message.id, result: {} }) }
@@ -52,6 +58,21 @@ export function serveAgy(scenario, args, auditPath) {
       send({ id: message.id, result: { configOptions: configOptions.map(o => ({ ...o, currentValue: effort })) } })
     } else if (message.method === 'session/prompt') {
       audit('prompt')
+      if (scenario.startsWith('natural-')) {
+        if (++prompts === 1) { promptId = message.id; return }
+        if (prompts !== 2 || p.prompt[0].text !== '你在干什么？') process.exit(53)
+        if (scenario !== 'natural-lost') send({ id: message.id, result: { stopReason: 'end_turn' } })
+        update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'private thought' } })
+        for (const text of ['正在', '排查。']) update({ sessionUpdate: 'agent_message_chunk', messageId: 'step-80', content: { type: 'text', text } })
+        if (scenario === 'natural-boundary') {
+          update({ sessionUpdate: 'agent_message_chunk', messageId: 'step-81', content: { type: 'text', text: '{"state":"ready","summary":"done"}' } })
+          send({ id: promptId, result: { stopReason: 'end_turn' } })
+          return
+        }
+        if (scenario !== 'natural-only') update({ sessionUpdate: 'tool_call', toolCallId: 'read', kind: 'read', title: 'Check', rawInput: { text: 'private tool argument' } })
+        finish(scenario === 'natural-only' ? '' : '{"state":"ready","summary":"done"}')
+        return
+      }
       if (scenario === 'unsupported-client') { send({ id: 'unsupported', method: 'fs/read_text_file', params: { sessionId, path: 'private' } }); return }
       if (scenario.startsWith('multiple-')) {
         const first = JSON.stringify({ reply: 'before: {"quoted":"}"}', forward: null, control: 'resume', values: [0, null] })

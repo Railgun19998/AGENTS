@@ -41,6 +41,8 @@ const TEXT = {
   'health.memory': ['任务记忆整理', 'Task memory'],
   'health.communication': ['总控交流', 'Master communication'],
   'health.master_message': ['总控消息', 'Master messages'],
+  'health.meeting': ['会议讨论', 'Meeting discussion'],
+  'health.consultation': ['临时协作', 'Temporary consultation'],
   'health.conversation_message': ['群聊回复', 'Conversation replies'],
   'health.attachment_read': ['附件只读处理', 'Attachment reads'],
   'health.qq_send': ['QQ 消息投递', 'QQ message delivery'],

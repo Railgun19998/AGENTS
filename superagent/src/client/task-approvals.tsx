@@ -129,7 +129,16 @@ export function ChatApprovals({ id, changed }: { id: string; changed: () => Prom
   }
   return <>
     {!!requests.length && <div className="fc-chat-approvals" aria-label="群聊待确认请求">{requests.map(item => <div className="fc-approval-bar" key={item.key}>
-      <strong><Icon name="shield" /> {item.title}</strong><Button variant="outline" size="sm" disabled={busy} onClick={() => { if (data) { seen.current.add(item.key); setReview({ item, detail: data }) } }}>查看请求</Button>
+      <div className="fc-approval-bar-head">
+        <strong className="fc-approval-bar-title"><Icon name="shield" size={16} /> {item.title}</strong>
+        <Button variant="primary" size="sm" disabled={busy} onClick={() => { if (data) { seen.current.add(item.key); setReview({ item, detail: data }) } }}>查看请求</Button>
+      </div>
+      {data && (item.kind === 'plan' || item.kind === 'execution') && <div className="fc-approval-bar-pills">
+        <span className="fc-approval-pill is-primary">版本 v{data.task.version}</span>
+        {data.plan && <span className="fc-approval-pill">{data.plan.steps.length} 个工作项</span>}
+        {data.plan && <span className={'fc-approval-pill' + (data.plan.steps.some(step => step.role === 'verifier') ? ' is-verified' : '')}>{data.plan.steps.some(step => step.role === 'verifier') ? '已安排独立验收' : '未安排独立验收'}</span>}
+        {data.envelope && <span className="fc-approval-pill">权限：{permissionLabel(data.task.permission_mode)}</span>}
+      </div>}
     </div>)}</div>}
     <Modal open={!!review} title={review?.item.title ?? '权限请求'} closeLabel="稍后处理" className="fc-dialog"
       onClose={() => { if (!busy) setReview(undefined) }} footer={<>

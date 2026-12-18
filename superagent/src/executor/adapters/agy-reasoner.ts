@@ -1,5 +1,5 @@
 /** Guarded Google agy reasoning; user-facing multimodal turns reuse the native ACP adapter. */
-import { verifyAgyHooks } from './agy-preflight.ts'
+import { invalidateAgyHooksCache, verifyAgyHooks } from './agy-preflight.ts'
 import { mkdirSync, mkdtempSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -10,6 +10,7 @@ import { agentInstructions, HOST_ACTION_TEXT_INSTRUCTIONS } from './agent-instru
 import { runtimeEnvironment } from '../../cluster/network.ts'
 import { runtimeEntry } from '../../cluster/runtime-entry.ts'
 import { executionInstructions, nativePrompt, nativeRuleIdentity, stopOwnedProcess } from './native-session.ts'
+import { SINGLE_AGENT_INSTRUCTIONS } from './single-agent.ts'
 import { acquireAgyRules } from './agy-rule-cache.ts'
 import { attachmentImages, attachmentText, rejectImages } from '../../cluster/attachments.ts'
 import { agyNative } from './agy-native.ts'
@@ -21,7 +22,7 @@ import type { ProjectEnvironment } from '../../cluster/model.ts'
 
 /** Verifies strict mode and a native hook that permits only internal result finalization. */
 export class AgyReasoner implements Reasoner {
-  readonly capabilities = { steer: 'next_turn', intermediate: 'explicit', attribution: 'explicit', streaming: false } as const
+  readonly capabilities = { steer: 'next_turn', intermediate: 'native', attribution: 'unknown', streaming: false } as const
   readonly supportsSteering = true
   constructor(private readonly options: { directory?: string; binary?: string; prefix?: string[]; timeout_ms?: number; startup_timeout_ms?: number; idle_timeout_ms?: number; environment?: ProjectEnvironment } = {}) {}
   async run(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal, configuration?: ReasoningConfiguration,
@@ -29,7 +30,8 @@ export class AgyReasoner implements Reasoner {
     if (signal.aborted) throw new Error('总控请求已取消。')
     if (_session) return formattedRun(schema, signal, this.options.timeout_ms ?? 15 * 60000, configuration, _session,
       abort => agyNative(attachmentText(input, configuration?.attachments), schema, abort, configuration, _session,
-        { ...this.options, instructions: [executionInstructions(_session), `本次身份：${role}`, agentInstructions(role, configuration), configuration?.context_protocol].filter(Boolean).join('\n\n') }, observe),
+        { ...this.options, instructions: [executionInstructions(_session), `本次身份：${role}`, agentInstructions(role, configuration),
+          _session.no_subagents ? SINGLE_AGENT_INSTRUCTIONS : '', configuration?.context_protocol].filter(Boolean).join('\n\n') }, observe),
       (report, abort, config) => this.runRaw(role, report, schema, abort, config, _session))
     return formattedRun(schema, signal, this.options.timeout_ms ?? 15 * 60000, configuration, undefined,
       abort => this.runRaw(role, input, schema, abort, configuration, undefined, observe),
@@ -56,7 +58,7 @@ export class AgyReasoner implements Reasoner {
     const delivery = nativePrompt(configuration, configuration?.text_session?.id,
       [HOST_ACTION_TEXT_INSTRUCTIONS, role, instructions, configuration?.context_protocol, multimodal].join('\n'), schema,
       { purpose: configuration?.prompt_purpose, mode: configuration?.mode })
-    ruleFiles['.agents/agents/cluster-text.md'] = `---\nname: cluster-text\ndescription: Guarded cluster reasoning\nmainAgent: true\nsubagent: false\ntools: [finish]\ninheritMcp: false\nmcpServers: []\nskills: []\nplugins: []\ncommandExecutionPolicy: off\n---\n本次身份为 ${role}。仅输出指定 JSON。${HOST_ACTION_TEXT_INSTRUCTIONS}\n${instructions}\n${configuration?.mode === 'agent' ? '本次使用普通 Agent 模式，直接回复用户，不生成正式计划或要求阶段确认。' : ''}\n${configuration?.context_protocol ?? ''}\n${multimodal ? '本轮资料通过消息原文和原图直接输入。阅读图像不需要文件或工具；禁止任何工具调用，直接返回符合 JSON Schema 的对象。' : '结构化结果提交：仅允许原生内部 finish 提交答案。提交参数必须是下方 JSON Schema 要求的对象；对象和数组字段必须保留原类型，不得 JSON.stringify 成字符串。尤其 response 字段要求对象时，直接提交该对象。如果 finish 报参数类型错误，根据原生错误在本轮内修正后重新提交，不能改用其他工具。'}\nJSON Schema：\n${JSON.stringify(schema)}\n`
+    ruleFiles['.agents/agents/cluster-text.md'] = `---\nname: cluster-text\ndescription: Guarded cluster reasoning\nmainAgent: true\nsubagent: false\ntools: [finish]\ninheritMcp: false\nmcpServers: []\nskills: []\nplugins: []\ncommandExecutionPolicy: off\n---\n本次身份为 ${role}。仅输出指定 JSON。${HOST_ACTION_TEXT_INSTRUCTIONS}\n${instructions}\n${configuration?.mode === 'agent' && configuration?.prompt_purpose !== 'chat' ? '本次使用普通 Agent 模式，直接回复用户，不生成正式计划或要求阶段确认。' : ''}\n${configuration?.context_protocol ?? ''}\n${multimodal ? '本轮资料通过消息原文和原图直接输入。阅读图像不需要文件或工具；禁止任何工具调用，直接返回符合 JSON Schema 的对象。' : '结构化结果提交：仅允许原生内部 finish 提交答案。提交参数必须是下方 JSON Schema 要求的对象；对象和数组字段必须保留原类型，不得 JSON.stringify 成字符串。尤其 response 字段要求对象时，直接提交该对象。如果 finish 报参数类型错误，根据原生错误在本轮内修正后重新提交，不能改用其他工具。'}\nJSON Schema：\n${JSON.stringify(schema)}\n`
     // Empty tool lists inherit defaults in the real CLI; its init inventory is not an effective permission list.
     // ACP denies every tool; stream-json permits only its internal result finalization.
     const hookSource = `let input = ''
@@ -82,8 +84,9 @@ process.stdin.on('end', () => {
     const env = runtimeEnvironment(configuration?.proxy), prefix = this.options.prefix ?? []
     const policy = ['--add-dir', pinned.directory, '--agent', 'cluster-text', '--settings', JSON.stringify({ agentMode: '', toolPermission: 'strict', trustedWorkspaces: [directory, pinned.directory],
       permissions: { deny: ['read_file(*)', 'write_file(*)', 'command(*)', 'unsandboxed(*)', 'mcp(*)', 'read_url(*)', 'execute_url(*)'] } })]
-    await verifyAgyHooks({ binary, prefix, cwd: directory, environment, signal, configuration, timeout_ms: this.options.timeout_ms,
-      guard: 'cluster-text-guard', command: hookCommand, args: policy })
+    const hookCheck = { binary, prefix, cwd: directory, environment, signal, configuration, timeout_ms: this.options.timeout_ms,
+      guard: 'cluster-text-guard' as const, command: hookCommand, args: policy }
+    await verifyAgyHooks(hookCheck)
     if (multimodal) return await agyNative(`本次身份：${role}\n${input}`, schema, signal, configuration, {
       directory, resumed_thread: configuration?.text_session?.id, environment,
       read_only: true, permission_mode: 'ask', network_access: false,
@@ -92,7 +95,7 @@ process.stdin.on('end', () => {
         if (type === 'session.started' && typeof data.thread_id === 'string') configuration?.text_session?.started(data.thread_id)
       },
     }, { binary, prefix: [...prefix, ...policy, '--disable-slash-commands'], timeout_ms: this.options.timeout_ms ?? 15 * 60000, tool_free: true, startup_timeout_ms: this.options.startup_timeout_ms,
-      idle_timeout_ms: this.options.idle_timeout_ms,
+      idle_timeout_ms: this.options.idle_timeout_ms, on_guard_violation: () => invalidateAgyHooksCache(hookCheck),
       instructions: [HOST_ACTION_TEXT_INSTRUCTIONS, role, instructions, configuration?.context_protocol, multimodal].join('\n') }, observe)
     const totalMs = this.options.timeout_ms ?? 15 * 60000
     // stream-json has no periodic heartbeat: native thinking can stay silent until a response step completes.
@@ -111,12 +114,15 @@ process.stdin.on('end', () => {
     let supplemental: GuidanceInput[] = [], rounds = 0
     let finishError: string | undefined, failedFinishIndex = -1
     let stderr = '', schemaError: string | undefined
+    const connectionError = (detail: unknown) => typeof detail === 'string'
+      && /bad record mac|\b(?:EOF|ECONNRESET|EAI_AGAIN|ETIMEDOUT)\b|connection reset|TLS handshake timeout/i.test(detail)
+      ? 'AGY 网络连接中断。' : undefined
     let reject!: (error: Error) => void
     const completed = new Promise<ReasoningResult>((yes, no) => {
       reject = no
       child.once('close', code => {
         if (failure) no(failure)
-        else if (code !== 0 || !result) no(new Error(finishError ?? schemaError ?? 'AGY 未成功返回结构化文本结果，请检查登录、模型与 CLI 版本。'))
+        else if (code !== 0 || !result) no(new Error(finishError ?? schemaError ?? connectionError(stderr) ?? 'AGY 未成功返回结构化文本结果，请检查登录、模型与 CLI 版本。'))
         else yes(result)
       })
     })
@@ -142,7 +148,7 @@ process.stdin.on('end', () => {
         const event = JSON.parse(line)
         if (event.event === 'init') {
           if (initialized || !Array.isArray(event.init?.tools) || event.init.permission_mode !== 'strict' || event.init.agent !== 'cluster-text'
-            || typeof event.conversation_id !== 'string' || !event.conversation_id) { stop('AGY 未接受严格文本策略，未发送用户目标。'); return }
+            || typeof event.conversation_id !== 'string' || !event.conversation_id) { invalidateAgyHooksCache(hookCheck); stop('AGY 未接受严格文本策略，未发送用户目标。'); return }
           if (configuration?.text_session?.id && event.conversation_id !== configuration.text_session.id) { stop('AGY 未恢复指定的原生会话。'); return }
           conversation = event.conversation_id
           configuration?.text_session?.started(conversation)
@@ -162,7 +168,7 @@ process.stdin.on('end', () => {
           const step = event.step_update
           if (!initialized || step?.conversation_id !== conversation || !['user_input', 'agent_response', 'system_message', 'checkpoint', 'finish'].includes(step?.step_type)
             || step.tool_info || step.subagent_info || step.tool_name || step.step_type === 'finish' && !['ACTIVE', 'DONE', 'ERROR'].includes(step.state)) {
-            stop('AGY 返回了工具调用或无效会话事件，已终止。'); return
+            invalidateAgyHooksCache(hookCheck); stop('AGY 返回了工具调用或无效会话事件，已终止。'); return
           }
           // A failed internal submission can be corrected by the native agent in this same turn.
           // It never permits business tools, starts another turn, or counts as a successful result.
@@ -178,10 +184,11 @@ process.stdin.on('end', () => {
           if (['ACTIVE', 'DONE', 'ERROR'].includes(step.state)) touch()
         } else if (event.event === 'result') {
           const value = event.result
-          if (initialized && value?.conversation_id === conversation) reportUsage(value.usage)
+          if (initialized && value?.conversation_id === conversation)
+            reportUsage(value.usage, undefined, { aggregate: typeof value.num_turns === 'number' && value.num_turns > 1 })
           if (!initialized || result || value?.conversation_id !== conversation) { stop('AGY 会话未成功结束。'); return }
           if (finishError) { stop(finishError); return }
-          if (value.status !== 'SUCCESS') { stop('AGY 会话未成功结束。'); return }
+          if (value.status !== 'SUCCESS') { stop(connectionError(value.error?.message ?? value.error) ?? connectionError(stderr) ?? 'AGY 会话未成功结束。'); return }
           const output = value.structured_output ?? value.response
           for (const item of supplemental) item.confirm(guidanceAccepted)
           if (guidance.waiting) {

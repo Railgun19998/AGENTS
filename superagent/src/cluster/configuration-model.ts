@@ -51,7 +51,7 @@ export interface ProxySettings { mode: 'environment' | 'direct' | 'manual'; url:
 export interface HarnessSettings { version: number; proxy: ProxySettings; lan_port: number; permission_mode?: import('./workflow-permissions.ts').PermissionMode }
 export interface SaveHarness extends ProfileVersion { proxy: ProxySettings; lan_port: number; permission_mode?: import('./workflow-permissions.ts').PermissionMode }
 export interface ClusterConfiguration { runtimes: Partial<Record<RuntimeId, RuntimeConfiguration>>; agents: AgentProfile[]; harness?: HarnessSettings; skill_library?: SkillLibrary }
-export type MasterPromptPurpose = 'chat' | 'plan' | 'task_message' | 'diagnostic' | 'preflight_failure' | 'result' | 'self_check'
+export type MasterPromptPurpose = 'meeting' | 'consultation' | 'chat' | 'plan' | 'task_message' | 'diagnostic' | 'preflight_failure' | 'result' | 'self_check'
   | 'memory' | 'project_memory' | 'permission_review' | 'format_correction' | 'attachment_read'
 export interface ReasoningConfiguration { runtime: RuntimeConfiguration; agent: AgentProfile; proxy?: ProxySettings; mode?: 'agent' | 'plan'; context_protocol?: string
   /** Host-selected scene, independent of a task's persistent workflow mode. Never changes execution permissions. */
@@ -69,5 +69,6 @@ export interface ReasoningConfiguration { runtime: RuntimeConfiguration; agent: 
   /** Adapter text channel only. Reasoning and tool arguments never enter this callback. */
   on_runtime_text?: (event: { thread_id: string; message_id?: string; type: 'delta' | 'message' | 'end'; text?: string }) => void
   input_id?: string
+  task_id?: string
   output_finalized_by_host?: boolean
   visible_output?: import('../executor/adapters/visible-output.ts').VisibleOutputContext }

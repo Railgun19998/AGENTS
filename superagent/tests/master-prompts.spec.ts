@@ -2,7 +2,8 @@ import { expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { agentInstructions } from '../src/executor/adapters/agent-instructions.ts'
 import { defaultAgentMd, masterAgentMd, roleInstructions, COMMUNICATION_INSTRUCTIONS } from '../src/cluster/agent-defaults.ts'
-import { MASTER_BASE_INSTRUCTIONS, MASTER_PLAN_DELIVERY_INSTRUCTIONS, masterControlInstructions } from '../src/cluster/master-prompts.ts'
+import { MASTER_BASE_INSTRUCTIONS, MASTER_CHAT_INSTRUCTIONS, MASTER_PLAN_DELIVERY_INSTRUCTIONS, masterControlInstructions } from '../src/cluster/master-prompts.ts'
+import { SINGLE_AGENT_INSTRUCTIONS } from '../src/executor/adapters/single-agent.ts'
 import { ROLE_DESCRIPTIONS, type ReasoningConfiguration } from '../src/cluster/configuration-model.ts'
 
 const legacy = readFileSync(new URL('./fixtures/legacy-master-agent.md', import.meta.url), 'utf8').trimEnd()
@@ -75,4 +76,12 @@ it('includes only the host-offered task controls, preserving the approval and re
   expect(approval).toContain('暂不执行')
   expect(approval).toContain('且已准备执行范围')
   expect(masterControlInstructions([])).toBeUndefined()
+})
+
+it('keeps single-agent guard focused on native subagent tools without contradicting host delegation or planning mode', () => {
+  expect(SINGLE_AGENT_INSTRUCTIONS).toContain('request_team')
+  expect(SINGLE_AGENT_INSTRUCTIONS).not.toContain('无需开启正式计划')
+  expect(SINGLE_AGENT_INSTRUCTIONS).not.toContain('所有工作由当前 Agent 自己完成')
+  expect(MASTER_CHAT_INSTRUCTIONS).toContain('规划模式')
+  expect(MASTER_CHAT_INSTRUCTIONS).toContain('会议室')
 })

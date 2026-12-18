@@ -406,7 +406,11 @@ export class NativeDispatcher {
         environment: envelope.environment,
         resumed_thread: assignment.resumeThreadId,
         network_access: envelope.network_access ?? false, event: (type, data) => { files?.event(type, data); this.event(ticketId, assignmentId, type, data) },
-        request: (method, params) => this.request(ticketId, assignmentId, method, params) }
+        request: async (method, params) => {
+          const answer = await this.request(ticketId, assignmentId, method, params)
+          if ((answer as { decision?: string } | undefined)?.decision === 'accept') files?.event('tool.approval', { method, ...params })
+          return answer
+        } }
       files = observeFileChanges(this.store, group.id, group.owner, session)
       this.store.atomic(() => this.collaboration(ticketId, assignmentId, 'command',
         [`任务：${step.title}`, `验收：${step.acceptance}`, ...(dependencies.length ? [`依赖：${dependencies.map(item => item.step).join('、')}`] : []), instruction].join('\n\n')))
@@ -462,7 +466,7 @@ export class NativeDispatcher {
         this.effects.enqueue('communication', assignmentId, { ticketId, assignmentId })
     } catch (error) {
       if (!abort.signal.aborted && !this.closed && this.current(ticketId, assignmentId))
-        this.block(ticketId, assignmentId, `${error instanceof ClusterError || error instanceof Error && /^(Codex|DSH|模型 API|原生|工作项)/.test(error.message) ? (error as Error).message + ' ' : ''}原生调用未确认成功，可能存在部分操作；请检查原生会话与文件后明确恢复或重新规划。`)
+        this.block(ticketId, assignmentId, `${error instanceof ClusterError || error instanceof Error && /^(Codex|AGY|DSH|模型 API|原生|工作项)/.test(error.message) ? (error as Error).message + ' ' : ''}原生调用未确认成功，可能存在部分操作；请检查原生会话与文件后明确恢复或重新规划。`)
     } finally {
       files?.finish()
       this.active.delete(assignmentId); this.writes.release(assignmentId); this.fileWaits.delete(assignmentId); this.effects.kick(); this.expire(ticketId, assignmentId)

@@ -11,6 +11,7 @@ import { purgeProjectMemory } from './project-memory.ts'
 import { ClusterError, type CommandIdentity, type TaskProject, type ProjectFolders } from './model.ts'
 import { projectDirectory } from './paths.ts'
 import { ProjectEnvironmentSchema } from './project-environment.ts'
+import { purgeMeetings } from './meetings.ts'
 import { purgeConversations } from './conversations.ts'
 import { purgeVisuals } from './visuals.ts'
 import { purgeFileChanges } from './file-changes.ts'
@@ -124,6 +125,7 @@ export class TaskProjects {
         || groups.some(group => this.store.memory.jobs.list(group.id).some(job => job.state === 'running')))
         throw new ClusterError(409, 'project_busy', '项目仍有处理中任务，请结束当前处理后再彻底删除。')
       const db = this.store.db
+      purgeMeetings(this.store, id, identity.actor)
       purgeConversations(this.store, id, identity.actor)
       for (const group of groups) {
         this.store.afterCommit(this.store.cluster.attachments.purgeScope(group.id, identity.actor))

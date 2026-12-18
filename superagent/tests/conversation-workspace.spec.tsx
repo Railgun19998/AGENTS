@@ -4,6 +4,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { ProjectWorkbench } from '../src/client/project-workbench.tsx'
+import { WorkspacePage } from '../src/client/workspace.tsx'
 import { PanelProvider } from '../src/client/provider.tsx'
 import type { T } from '../src/client/text.ts'
 import { clusterHost } from './fixtures/cluster.ts'
@@ -34,6 +35,8 @@ beforeEach(() => {
   posts.length = 0; localStorage.clear()
   host = clusterHost({ run: async (_role, input, _schema, _signal, _configuration, native) => {
     const request = JSON.parse(input)
+    if (request.purpose === 'meeting') return { thread_id: _role, turn_id: crypto.randomUUID(),
+      output: { text: '核对前面的讨论', next: 'ready', draft: '验证 0 与 null 的区别' } }
     return { thread_id: 'fixture', turn_id: 'fixture', output: request.mode === 'plan'
       ? { title: '验证计划', steps: [{ id: 'one', agent_id: 'analyst', role: 'analyst', title: '核查数据', acceptance: '保留原始值', depends_on: [] }] }
       : { title: request.goal === '独立话题' ? '独立话题' : '数据讨论', reply: native?.resumed_thread || request.conversation?.length ? '继续：0 是实测值。' : '### 数据说明\n\n0 是实测值，null 是未测试。' } }
@@ -114,25 +117,23 @@ it('shows native chat approvals inline and resumes the same reply after one appr
   } })
   await render(); await type('执行合成命令'); await click('发送指令')
   await vi.waitFor(async () => { await refresh(); expect(document.body.textContent).toContain('工具需要批准') })
-  const tools = document.querySelector<HTMLButtonElement>('[aria-label="对话文件与工具记录（1）"]')!
-  expect(tools).toBeTruthy()
-  expect(tools.getAttribute('aria-expanded')).toBe('false')
+  expect(document.querySelector('.fc-conversation-heading .fc-attachment-trigger')).toBeNull()
   expect(document.querySelector('.fc-chat-tool-inbox')?.textContent).not.toContain('工具记录')
-  expect(document.querySelector('.fc-attachment-menu')).toBeNull()
-  await act(async () => tools.click())
-  const records = document.querySelector<HTMLDetailsElement>('.fc-attachment-menu details')!
+  await click('概览面板')
+  const filesTab = () => [...document.querySelectorAll<HTMLButtonElement>('.fc-drawer-tabs [role="tab"]')].find(item => item.textContent?.startsWith('文件'))!
+  await vi.waitFor(() => expect(filesTab().textContent).toBe('文件 (1)'))
+  await act(async () => filesTab().click()); await flush()
+  const records = document.querySelector<HTMLDetailsElement>('.fc-context-drawer details')!
   expect(records.querySelector('summary')?.textContent).toBe('工具记录（1）')
   expect(records.open).toBe(false)
   expect(records.querySelector('li')?.textContent).toBe('Bash')
   await act(async () => records.querySelector('summary')!.click())
   expect(records.open).toBe(true)
-  await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
-  expect(document.activeElement).toBe(tools)
   await click('允许本次')
   await vi.waitFor(async () => { await refresh(); expect(document.body.textContent).toContain('本次工具已完成。') })
   expect(document.body.textContent).not.toContain('工具需要批准')
   expect(document.querySelector('.fc-chat-tool-inbox')).toBeNull()
-  expect(document.querySelector('[aria-label="对话文件与工具记录（1）"]')).toBeTruthy()
+  expect(filesTab().textContent).toBe('文件 (1)')
   expect(host.store.cluster.groups.list()).toEqual([])
   expect(posts.some(path => path.includes('/tool-requests/') && path.endsWith('/respond'))).toBe(true)
 })
@@ -158,13 +159,69 @@ it('adds recent chats to the sidebar, reopens them after remount, and never show
   expect(document.querySelector('.fc-chat-log')?.textContent).not.toContain('独立话题')
   expect(host.orchestrator.conversations.list('local-owner')).toHaveLength(2)
 })
+it('confirms deletion in recent chats without switching the open chat when removing a different row', async () => {
+  const create = (title: string) => host.orchestrator.conversations.create({ title },
+    { actor: 'local-owner', idempotency_key: crypto.randomUUID() }).conversation.id
+  const a = create('甲'), b = create('乙'), c = create('丙')
+  await render(); await click('打开对话：甲')
+  await click('删除对话：乙')
+  expect(document.querySelector('[role="dialog"]')?.getAttribute('aria-label')).toBe('删除普通对话')
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('“乙”')
+  await click('取消')
+  expect(host.orchestrator.conversations.get(b, 'local-owner')).toBeTruthy()
+  await click('删除对话：乙'); await click('确认删除')
+  expect(button('打开对话：乙')).toBeUndefined()
+  expect(button('打开对话：甲').getAttribute('aria-current')).toBe('page')
+  await click('删除对话：甲'); await click('确认删除')
+  expect(button('打开对话：丙').getAttribute('aria-current')).toBe('page')
+  expect((await host.request('GET', 'conversations/' + a)).status).toBe(404)
+  await click('删除对话：丙'); await click('确认删除')
+  expect((await host.request('GET', 'conversations/' + c)).status).toBe(404)
+  expect(document.querySelector('.fc-command-hero')).toBeTruthy()
+  expect(document.querySelector('.fc-nav-empty')).toBeTruthy()
+})
+it('keeps the version shown in the confirmation dialog even after a background refresh', async () => {
+  const create = host.orchestrator.conversations.create({ title: '更新测试' }, { actor: 'local-owner', idempotency_key: crypto.randomUUID() })
+  const id = create.conversation.id
+  await render(); await click('删除对话：更新测试')
+  saveConversationMessage(host.store, { id: 'new', seq: 1, conversation_id: id, state: 'replied', text: '新内容',
+    attachment_ids: [], created_at: new Date().toISOString(), reply: '已收到' })
+  await refresh(); await click('确认删除')
+  expect(document.querySelector('[role="dialog"] [role="alert"]')?.textContent).toContain('对话已更新')
+  expect(host.orchestrator.conversations.page(id, 'local-owner').messages).toHaveLength(1)
+  await click('取消'); await click('删除对话：更新测试'); await click('确认删除')
+  expect(button('打开对话：更新测试')).toBeUndefined()
+})
+it('also supports deleting a standalone chat from the embedded workspace', async () => {
+  host.orchestrator.conversations.create({ title: '独立工作区' }, { actor: 'local-owner', idempotency_key: crypto.randomUUID() })
+  await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}><WorkspacePage /></PanelProvider>))
+  await flush(); await click('独立工作区'); await click('删除对话：独立工作区'); await click('确认删除')
+  expect(document.querySelector('.fc-command-hero')).toBeTruthy()
+  expect(host.orchestrator.conversations.list('local-owner')).toEqual([])
+})
+it('confirms project chat deletion, switches the active chat and opens a draft after the last deletion', async () => {
+  for (const title of ['第一条', '第二条']) host.orchestrator.conversations.create({ project_id: 'fixture-project', title },
+    { actor: 'local-owner', idempotency_key: crypto.randomUUID() })
+  await render(); await click('测试项目工作空间'); await click('第一条总控对话')
+  await click('删除对话：第一条')
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('项目记忆')
+  await click('取消')
+  expect(host.orchestrator.conversations.list('local-owner')).toHaveLength(2)
+  await click('删除对话：第一条'); await click('确认删除')
+  expect(button('第二条总控对话').getAttribute('aria-pressed')).toBe('true')
+  expect(button('第一条总控对话')).toBeUndefined()
+  await click('删除对话：第二条'); await click('确认删除')
+  expect(document.querySelector('.fc-command-hero')).toBeTruthy()
+  expect(host.orchestrator.conversations.list('local-owner')).toEqual([])
+})
+
 it('restores an ordinary project chat from the project entry after leaving and remounting', async () => {
   await render(); await click('测试项目工作空间')
   await type('项目中保留 0 与 null 的区别'); await click('发送指令')
   await vi.waitFor(() => expect(document.querySelector('.fc-chat-log h3')?.textContent).toBe('数据说明'))
   const original = host.orchestrator.conversations.list('local-owner')[0]!
   expect(original.project_id).toBe('fixture-project'); expect(original.task_id).toBeUndefined()
-  await click('Agent 对话'); await click('测试项目工作空间')
+  await click('新聊天'); await click('测试项目工作空间')
   expect(document.querySelector('.fc-chat-log')?.textContent).toContain('项目中保留 0 与 null 的区别')
   expect(document.querySelector('.fc-command-hero')).toBeNull()
   expect(button('收起项目对话').textContent).toContain('历史对话')
@@ -245,10 +302,16 @@ it('keeps project chats out of navigation, reopens them in project Runtime and e
   const chat = host.orchestrator.conversations.list('local-owner')[0]!
   host.store.set('master-chat-tools:' + chat.id, { requests: [], events: [{ type: 'tool.call', tool: 'Read', at: new Date().toISOString() }] })
   await refresh()
-  expect(document.querySelector('[aria-label="对话文件与工具记录（1）"]')).toBeTruthy()
+  expect(document.querySelector('.fc-conversation-heading .fc-attachment-trigger')).toBeNull()
+  await click('概览面板')
+  await vi.waitFor(() => expect(document.querySelector('.fc-drawer-tabs')?.textContent).toContain('文件 (1)'))
   await type('按前面的讨论制定验证计划')
   await act(async () => document.querySelector<HTMLInputElement>('.fc-mode-switch input')!.click())
   await click('发送指令')
+  await vi.waitFor(async () => { await refresh(); expect(button('查看并确认规划')).toBeTruthy() })
+  expect(host.store.cluster.groups.list()).toHaveLength(0)
+  await click('查看并确认规划')
+  await click('确认规划并转入运行时')
   await vi.waitFor(() => expect(host.store.cluster.groups.list()[0]?.stage).toBe('awaiting_plan_approval'))
   await refresh()
   expect(document.querySelectorAll('.fc-chat-log')).toHaveLength(1)
@@ -258,7 +321,9 @@ it('keeps project chats out of navigation, reopens them in project Runtime and e
   expect(document.querySelector('[aria-label="消息原文"]')?.textContent).toContain('核查数据')
   await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
   expect(document.querySelector('[aria-label="消息接收方"]')).toBeTruthy()
-  await vi.waitFor(() => expect(document.querySelector('[aria-label="任务文件与工具记录（1）"]')).toBeTruthy())
+  expect(document.querySelector('.fc-conversation-heading .fc-attachment-trigger')).toBeNull()
+  await click('概览面板')
+  await vi.waitFor(() => expect(document.querySelector('.fc-drawer-tabs')?.textContent).toContain('文件 (1)'))
   expect(document.querySelector('.fc-chat-tool-inbox')).toBeNull()
   expect(host.orchestrator.conversations.list('local-owner')).toHaveLength(1)
 })
@@ -322,4 +387,23 @@ it('opens new chat only for an explicit request or a loaded empty project, and s
   expect(container.querySelector('[data-conversation]')?.getAttribute('data-conversation')).toBe(chats[1]!.id)
   await show('empty-project', [])
   expect(container.textContent).toContain('主动新聊天')
+})
+it('omits the @ shortcut button and renders the stop-reply action as a pause icon button', async () => {
+  host.close()
+  let finish!: () => void
+  host = clusterHost({ run: async (_role, _text, _schema, signal) => {
+    await new Promise<void>(resolve => { finish = resolve; signal.addEventListener('abort', () => resolve(), { once: true }) })
+    return { thread_id: 'pause-chat', turn_id: 'pause-turn', output: { title: '暂停测试', reply: '回复内容' } }
+  } })
+  await render(); await click('测试项目工作空间')
+  expect([...document.querySelectorAll('.fc-composer-context button')].some(item => item.textContent?.trim() === '@')).toBe(false)
+  await type('测试暂停图标'); await click('发送指令')
+  await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+  const pause = document.querySelector<HTMLButtonElement>('.fc-composer-pause[aria-label="停止回复"]')!
+  expect(pause).toBeTruthy()
+  expect(pause.getAttribute('title')).toBe('停止回复')
+  expect(pause.querySelector('svg')).toBeTruthy()
+  expect(pause.querySelector('.fc-sr-only')?.textContent).toBe('停止回复')
+  await act(async () => pause.click()); await flush()
+  expect(posts.some(path => path.endsWith('/stop'))).toBe(true)
 })

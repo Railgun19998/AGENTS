@@ -67,13 +67,16 @@ export class ChatTools {
   }
   async session(id: string, messageId: string, owner: string, projectId: string | undefined,
     mode: PermissionMode | undefined, signal: AbortSignal,
-    review?: (method: string, params: Record<string, unknown>) => Promise<boolean>): Promise<NativeSession> {
+    review?: (method: string, params: Record<string, unknown>) => Promise<boolean>,
+    options?: { network_access?: boolean }): Promise<NativeSession> {
     const project = projectId ? this.store.cluster.projects.get(projectId) : undefined
     if (projectId && (!project || project.deleted_at || project.owner !== owner)) throw new Error('本段对话的项目已不可用，未启动工具。')
     const directory = resolve(project?.working_directory ?? `.local-cluster/chat-workspaces/${id}`)
     mkdirSync(directory, { recursive: true })
     await verifyEnvironment(project?.environment ?? { kind: 'local' }, directory, false, true, signal)
     const selected = permissionMode(mode)
+    const networkAccess = options?.network_access ?? true
+    const files = observeFileChanges(this.store, id, owner, { directory, environment: project?.environment })
     const request: NativeSession['request'] = async (method, params) => {
       if (signal.aborted) return Promise.reject(new Error('本段对话已停止。'))
       if (delegationTool(String(params.tool ?? params.tool_name ?? ''))) return Promise.resolve({ decision: 'decline' })
@@ -82,7 +85,7 @@ export class ChatTools {
       if (method === 'item/tool/requestUserInput') z.object({ questions: z.array(z.object({ id: z.string().min(1), question: z.string(),
         options: z.array(z.object({ label: z.string(), description: z.string().optional() }).passthrough()).optional() }).passthrough()).max(32) }).parse(params)
       if (selected === 'auto' && params.harnessTool && review) {
-        try { if (await review(method, params)) { signal.throwIfAborted(); return { decision: 'accept' } } } catch { signal.throwIfAborted() }
+        try { if (await review(method, params)) { signal.throwIfAborted(); files.event('tool.approval', { method, ...params }); return { decision: 'accept' } } } catch { signal.throwIfAborted() }
       }
       const state = this.state(id), value: ChatToolRequest = { id: randomUUID(), message_id: messageId, method, params,
         state: 'pending', created_at: new Date().toISOString() }
@@ -93,13 +96,16 @@ export class ChatTools {
           if (item?.state === 'pending') { item.state = 'cancelled'; this.store.set(prefix + id, current) }
           this.pending.delete(value.id); cleanup(); no(new Error('本段对话已停止，工具请求已撤销。'))
         }
-        this.pending.set(value.id, { conversation: id, owner, resolve: answer => { cleanup(); yes(answer) } })
+        this.pending.set(value.id, { conversation: id, owner, resolve: answer => {
+          cleanup()
+          if ((answer as { decision?: string } | undefined)?.decision === 'accept') files.event('tool.approval', { method, ...params })
+          yes(answer)
+        } })
         state.requests.push(value); this.store.set(prefix + id, state)
         signal.addEventListener('abort', cancelled, { once: true }); if (signal.aborted) cancelled()
       })
     }
-    const files = observeFileChanges(this.store, id, owner, { directory, environment: project?.environment })
-    return { directory, permission_mode: selected, no_subagents: true, read_only: false, network_access: true, finish_files: files.finish,
+    return { directory, permission_mode: selected, no_subagents: true, read_only: false, network_access: networkAccess, finish_files: files.finish,
       environment: project?.environment, request,
       event: (type, data) => {
         signal.throwIfAborted()

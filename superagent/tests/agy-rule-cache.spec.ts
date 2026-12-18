@@ -1,5 +1,5 @@
 /** Cross-call and crash-safe leases; unknown, linked and modified trees are never reclaimed. */
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { mkdtempSync, rmSync, readdirSync, readFileSync, writeFileSync, symlinkSync, existsSync, mkdirSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
@@ -24,6 +24,23 @@ it('publishes one immutable version under concurrent acquisition, isolates scope
   await two.close(); await changed.close(); await foreign.close()
   await ruleDirectoryOperation({ operation: 'collect', root: h.root, keep: 0 })
   expect(existsSync(two.directory)).toBe(false)
+})
+it('reacquires a lock released between exclusive creation and inspection', async () => {
+  const h = fixture(), one = await h.acquire(), lock = join(h.root, '.lock-' + one.key)
+  writeFileSync(lock, 'held')
+  let released = false
+  vi.doMock('node:fs', async () => {
+    const fs = await vi.importActual<typeof import('node:fs')>('node:fs')
+    return { ...fs, lstatSync(file: string) {
+      if (file === lock && !released) { released = true; fs.unlinkSync(lock) }
+      return fs.lstatSync(file)
+    } }
+  })
+  try {
+    await one.close()
+    expect(released).toBe(true)
+    expect(existsSync(join(h.root, '.leases', one.key, one.token + '.json'))).toBe(false)
+  } finally { vi.doUnmock('node:fs') }
 })
 it('refuses modified versions and foreign ownership without overwriting them', async () => {
   const h = fixture(), one = await h.acquire(), file = join(one.directory, '.agents/agents/rules.md')

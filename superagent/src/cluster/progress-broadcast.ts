@@ -4,7 +4,7 @@ import type { ReasoningConfiguration } from './configuration-model.ts'
 import { redactText } from './redaction.ts'
 
 export interface ProgressUpdate {
-  kind: 'progress' | 'thinking'
+  kind: 'progress' | 'thinking' | 'native_message'
   text: string
   summary?: string
   state?: 'streaming' | 'completed'
@@ -34,6 +34,19 @@ export function reportProgress(configuration: ReasoningConfiguration | undefined
     thread_id: update.thread_id ?? null, message_id: update.message_id ?? null }) } catch { /* Display failures cannot change execution. */ }
 }
 
+/** A completed assistant text segment belongs to the turn, never implicitly to the last user input. */
+export function nativeMessageText(text: string): boolean {
+  return typeof text === 'string' && !!text.trim()
+    && !/(?:^|\n)\s*(?:\{|\[(?![^\]\n]+\]\()|```(?:json)?\s*[\[{])|<agents-message>|"(?:response|action|tool_calls)"\s*:/i.test(text)
+}
+
+export function reportAssistantText(configuration: ReasoningConfiguration | undefined, guided: boolean,
+  text: string, thread_id: string, message_id?: string) {
+  if (!configuration?.visible_output && !nativeMessageText(text)) return
+  reportProgress(configuration, { kind: guided && !configuration?.visible_output ? 'native_message' : 'progress',
+    text, state: 'completed', thread_id, message_id })
+}
+
 /** Keep an unfinished token/JSON span/PEM block until redaction can see the whole value. */
 function stablePrefix(text: string): number {
   let end = text.search(/\S*$/), start = -1, depth = 0, quoted = false, escaped = false
@@ -57,16 +70,20 @@ export function createProgressBroadcast(emit: (update: ProgressBroadcast) => voi
   const limits = { ...PROGRESS_LIMITS, ...options }
   const pending: ProgressUpdate[] = []
   let timer: ReturnType<typeof setTimeout> | undefined, count = 0, chars = 0, closed = false
+  // A long tool loop can consume the process budget before the first follow-up arrives.
+  let nativeCount = 0, nativeChars = 0
   const flush = (final = true) => {
     clearTimeout(timer); timer = undefined
     const retained: ProgressUpdate[] = []
     for (const update of pending) {
-      if (count >= limits.round_messages || chars >= limits.round_chars) break
+      const native = update.kind === 'native_message'
+      const remaining = limits.round_chars - (native ? nativeChars : chars)
+      if ((native ? nativeCount : count) >= limits.round_messages || remaining <= 0) continue
       const end = !final && update.state !== 'completed' ? stablePrefix(update.text) : update.text.length
       if (end < update.text.length) retained.push({ ...update, text: update.text.slice(end) })
       // Redact the whole merged paragraph before either length limit. Never copy native objects.
       const safe = redactText(update.text.slice(0, end), { secrets: options.secrets, maxLength: Number.MAX_SAFE_INTEGER })
-      const budget = Math.max(0, Math.min(limits.message_chars, limits.round_chars - chars))
+      const budget = Math.min(limits.message_chars, remaining)
       const text = safe.slice(0, budget).trim()
       if (!text) continue
       const summary = text.split('\n').slice(0, limits.summary_lines).join('\n').slice(0, limits.summary_chars)
@@ -74,7 +91,8 @@ export function createProgressBroadcast(emit: (update: ProgressBroadcast) => voi
         state: update.state === 'completed' ? 'completed' : 'streaming', truncated: !!update.truncated || safe.length > budget,
         thread_id: typeof update.thread_id === 'string' ? redactText(update.thread_id, { secrets: options.secrets, maxLength: 200 }) : null,
         message_id: typeof update.message_id === 'string' ? redactText(update.message_id, { secrets: options.secrets, maxLength: 200 }) : null }
-      count++; chars += text.length
+      if (native) { nativeCount++; nativeChars += text.length }
+      else { count++; chars += text.length }
       try { emit(value) } catch { /* Observability must not alter the result or acceptance state. */ }
     }
     pending.length = 0
@@ -82,6 +100,14 @@ export function createProgressBroadcast(emit: (update: ProgressBroadcast) => voi
   }
   return {
     push(update: ProgressUpdate) {
+      // Keep individual native messages separate, even when several arrive within the debounce window.
+      if (update?.kind === 'native_message' && update.state === 'completed' && typeof update.text === 'string') {
+        if (closed || !nativeMessageText(update.text)) return
+        flush()
+        pending.push(update)
+        flush()
+        return
+      }
       if (closed || count >= limits.round_messages || chars >= limits.round_chars || !update
         || !['progress', 'thinking'].includes(update.kind) || typeof update.text !== 'string' || !update.text) return
       if (pending.at(-1) && pending.at(-1)!.kind !== update.kind) pending.at(-1)!.state = 'completed'

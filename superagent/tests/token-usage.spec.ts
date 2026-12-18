@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { Store } from '../src/app/store.ts'
-import { apiTokens, codexTokens, agyTokens, disjointTokens, meteredReasoner, tokenProvider, tokenUsage, type TokenUsageUpdate } from '../src/cluster/token-usage.ts'
+import { apiTokens, codexTokens, agyTokens, cliTokenReporter, disjointTokens, meteredReasoner, tokenProvider, tokenUsage, type TokenUsageUpdate } from '../src/cluster/token-usage.ts'
+import { formattedRun } from '../src/executor/adapters/output-format.ts'
 import type { ReasoningConfiguration } from '../src/cluster/configuration-model.ts'
 import { CodexReasoner, type Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import { NativeCli } from '../src/executor/adapters/cli-native.ts'
@@ -37,10 +38,13 @@ async function run(store: Store, updates: TokenUsageUpdate[], configuration = co
 }
 it('normalizes cache and reasoning fields according to each runtime, preserving real zero and unknown', () => {
   expect(codexTokens({ inputTokens: 100, outputTokens: 20, cachedInputTokens: 80, reasoningOutputTokens: 10 })).toEqual({ ...counts(100, 20), cached_input_tokens: 80, reasoning_output_tokens: 10 })
-  expect(apiTokens({ prompt_tokens: 100, completion_tokens: 20, prompt_cache_hit_tokens: 80, completion_tokens_details: { reasoning_tokens: 10 } })).toEqual(counts(100, 20))
-  expect(disjointTokens({ input_tokens: 10, output_tokens: 20, cache_read_input_tokens: 80, cache_creation_input_tokens: 10 }, 'claude')).toEqual(counts(100, 20))
-  expect(disjointTokens({ inputTokens: 10, outputTokens: 20, cacheReadTokens: 80, cacheWriteTokens: 10, reasoningTokens: 5 }, 'dsh')).toEqual(counts(100, 20))
-  expect(agyTokens({ input_tokens: 100, output_tokens: 20, total_tokens: 120, thinking_tokens: 15, cache_read_tokens: 80 })).toEqual(counts(100, 20))
+  expect(apiTokens({ prompt_tokens: 100, completion_tokens: 20, prompt_cache_hit_tokens: 80, completion_tokens_details: { reasoning_tokens: 10 } })).toEqual({ ...counts(100, 20), cached_input_tokens: 80, reasoning_output_tokens: 10 })
+  expect(disjointTokens({ input_tokens: 10, output_tokens: 20, cache_read_input_tokens: 80, cache_creation_input_tokens: 10 }, 'claude')).toEqual({ ...counts(100, 20), cached_input_tokens: 80 })
+  expect(disjointTokens({ input_tokens: 10, output_tokens: 20 }, 'claude')).toEqual(counts(10, 20))
+  expect(disjointTokens({ inputTokens: 10, outputTokens: 20, cacheReadTokens: 80, cacheWriteTokens: 10, reasoningTokens: 5 }, 'dsh')).toEqual({ ...counts(100, 20), cached_input_tokens: 80, reasoning_output_tokens: 5 })
+  expect(agyTokens({ input_tokens: 100, output_tokens: 20, total_tokens: 120, thinking_tokens: 15, cache_read_tokens: 80 })).toEqual({ ...counts(100, 20), cached_input_tokens: 80, reasoning_output_tokens: 15 })
+  expect(agyTokens({ inputTokens: 20, outputTokens: 10, cachedReadTokens: 50, cachedWriteTokens: 0, thoughtTokens: 5, totalTokens: 80 })).toEqual({ ...counts(70, 10), cached_input_tokens: 50, reasoning_output_tokens: 5 })
+  expect(agyTokens({ inputTokens: 20, outputTokens: 10, cachedReadTokens: 0, totalTokens: 30 })).toEqual({ ...counts(20, 10), cached_input_tokens: 0 })
   expect(apiTokens({ prompt_tokens: 0, completion_tokens: 0 })).toEqual(counts(0, 0))
   for (const value of [undefined, {}, { prompt_tokens: '20', completion_tokens: 1 }, { prompt_tokens: -1, completion_tokens: 3 }, { prompt_tokens: Infinity, completion_tokens: 1 }]) expect(apiTokens(value)).toBeUndefined()
 })
@@ -122,9 +126,57 @@ it.each(['token-success', 'token-failure'])('collects real Codex stdio events fo
 it('counts Claude stream snapshots once and replaces them with the final run aggregate', async () => {
   const { store, directory } = database()
   const native = new NativeCli('claude_cli', { binary: process.execPath, prefix: [resolve('tests/fixtures/native-cli-server.mjs'), 'claude', 'token-usage'], timeout_ms: 5000 })
-  await meteredReasoner(store, native).run('analyst', 'check', {}, new AbortController().signal, config('claude_cli'),
+  await meteredReasoner(store, native).run('analyst', 'check', {}, new AbortController().signal, { ...config('claude_cli'), task_id: 'claude-task' },
     { directory, network_access: true, read_only: false, event: () => {}, request: async () => ({}) })
-  expect(tokenUsage(store).cumulative).toEqual(counts(160, 20))
+  const report = tokenUsage(store, new Date(), { task_id: 'claude-task', agent_id: 'test' })
+  expect(report.cumulative).toEqual({ ...counts(160, 20), cached_input_tokens: 100 })
+  expect(report.telemetry).toMatchObject({ last_context_tokens: 80, context_window: 200000 })
+})
+it('preserves breakdowns and single-step context across CLI snapshots, aggregate results, format repairs and thread switches', async () => {
+  const { store } = database()
+  const events: TokenUsageUpdate[] = []
+  const reporter = cliTokenReporter({ ...config('antigravity_cli'), on_token_usage: u => events.push(u) }, 'agy')
+  reporter({ total_tokens: 110, output_tokens: 10, cache_read_tokens: 60, thinking_tokens: 4 }, 'step:1')
+  reporter({ total_tokens: 160, output_tokens: 20, cache_read_tokens: 110, thinking_tokens: 6 }, 'step:2')
+  reporter({ total_tokens: 270, output_tokens: 30, cache_read_tokens: 170, thinking_tokens: 10 }, undefined, { aggregate: true })
+  expect(events.at(-1)).toMatchObject({
+    counts: { input_tokens: 240, output_tokens: 30, total_tokens: 270, cached_input_tokens: 170, reasoning_output_tokens: 10 },
+    last_context_tokens: 140,
+  })
+
+  // Format repair charges tokens without overwriting the main session's context window or occupancy.
+  vi.useFakeTimers()
+  vi.setSystemTime(new Date('2026-12-17T10:00:00Z'))
+  const taskCfg = { ...config('antigravity_cli'), task_id: 'ctx-task' }
+  const wrapped = meteredReasoner(store, {
+    run: (_role, _input, schema, signal, cfg) => formattedRun(schema, signal, 5000, cfg, undefined,
+      async () => {
+        cfg?.on_token_usage?.({ id: 'main', kind: 'request', counts: { input_tokens: 50000, output_tokens: 500, total_tokens: 50500, cached_input_tokens: 40000 },
+          context_window: 1000000, last_context_tokens: 48000 })
+        return { output: 'not json', thread_id: 'th-1', turn_id: 't-1' }
+      },
+      async (_prompt, _sig, repairCfg) => {
+        repairCfg?.on_token_usage?.({ id: 'repair', kind: 'request', counts: { input_tokens: 3000, output_tokens: 200, total_tokens: 3200, cached_input_tokens: 0 },
+          context_window: 128000, last_context_tokens: 3000 })
+        return { output: { ok: true }, thread_id: 'th-repair', turn_id: 't-repair' }
+      }),
+  })
+  await wrapped.run('orchestrator', 'hi', { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] }, new AbortController().signal, taskCfg)
+  let report = tokenUsage(store, new Date(), { task_id: 'ctx-task', agent_id: 'test' })
+  expect(report.cumulative).toMatchObject({ input_tokens: 53000, output_tokens: 700, cached_input_tokens: 40000 })
+  expect(report.telemetry).toMatchObject({ context_window: 1000000, last_context_tokens: 48000 })
+
+  // A new native thread with multi-step aggregate usage clears stale last_context_tokens while retaining same-model context_window.
+  vi.setSystemTime(new Date('2026-12-17T10:01:00Z'))
+  await meteredReasoner(store, {
+    run: async (_r, _i, _s, _sig, cfg) => {
+      cfg?.on_token_usage?.({ id: 'agg', kind: 'request', counts: { input_tokens: 900000, output_tokens: 1000, total_tokens: 901000, cached_input_tokens: 800000 }, aggregate: true })
+      return { output: {}, thread_id: 'th-2', turn_id: 't-2' }
+    },
+  }).run('orchestrator', 'hi', {}, new AbortController().signal, taskCfg)
+  report = tokenUsage(store, new Date(), { task_id: 'ctx-task', agent_id: 'test' })
+  expect(report.telemetry?.context_window).toBe(1000000)
+  expect(report.telemetry?.last_context_tokens).toBeUndefined()
 })
 it('records API response usage before rejecting invalid model output', async () => {
   const { store } = database()

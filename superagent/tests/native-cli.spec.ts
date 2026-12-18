@@ -20,6 +20,18 @@ it.each(['claude_cli', 'antigravity_cli'] as const)('delivers guidance through t
   if (runtime === 'antigravity_cli') expect(result.output).toMatchObject({ prompts: 2 })
   expect((await turn.steer('too late')).state).toBe('rejected')
 })
+it('shows only native Claude text from the guided tool step', async () => {
+  const adapter = new NativeCli('claude_cli', { binary: process.execPath, prefix: [resolve('tests/fixtures/native-cli-server.mjs'), 'claude', 'guidance-text'], timeout_ms: 4000 })
+  const text: string[] = []
+  const result = await adapter.run('analyst', 'original', {}, new AbortController().signal, {
+    runtime: { version: 0, path: '', model: '', api_key_env: '' },
+    agent: { id: 'analyst', name: 'Analyst', version: 0, role: 'analyst', runtime: 'claude_cli', enabled: true, model: '', description: '', skills: [], prompts: [], agent_md: '' },
+    on_progress: update => { if (update.kind === 'native_message') text.push(update.text) },
+  }, { directory: resolve('.'), read_only: false, network_access: true, event() {}, request: async () => ({}) },
+  turn => { if (turn) void turn.steer('进展？') })
+  expect(text).toEqual(['收到。'])
+  expect(result.output).toMatchObject({ summary: '进展？' })
+})
 it('keeps Claude guidance unknown when stdout never acknowledges the submitted message', async () => {
   let ready!: (turn: LiveTurn) => void
   const active = new Promise<LiveTurn>(resolve => { ready = resolve })

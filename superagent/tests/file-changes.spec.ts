@@ -22,6 +22,8 @@ it('observes script outputs, text edits, deletions and binary bytes, with exact 
   writeFileSync(join(root, 'edit.txt'), 'first\nold\nlast\n')
   writeFileSync(join(root, 'deleted.txt'), 'remove\n')
   const first = observe()
+  first.event('native.tool', { kind: 'edit', rawInput: { file_path: 'edit.txt' } })
+  first.event('native.tool', { kind: 'edit', rawInput: { file_path: 'deleted.txt' } })
   writeFileSync(join(root, 'edit.txt'), 'first\nnew\nlast\n')
   writeFileSync(join(root, 'created.txt'), '0\nnull\n')
   writeFileSync(join(root, 'binary.bin'), Buffer.from([0, 1, 2]))
@@ -192,4 +194,72 @@ it('keeps historical 6000-character chunk identities on a repeated append after 
   }
   expect(appendMemory(h!.store.memory, entry)).toEqual(saved)
   expect(saved.map(part => part.content).join('')).toBe(content)
+})
+it('skips after-scan for pure-chat and read-only tool turns', () => {
+  const { root, id, observe } = setup()
+  const pureChat = observe()
+  pureChat.event('session.started', { thread_id: 't1' })
+  pureChat.event('session.turn', { turn_id: 't1:1' })
+  pureChat.event('native.result', { thread_id: 't1' })
+  writeFileSync(join(root, 'external-noise.txt'), 'not from agent')
+  expect(pureChat.finish()?.files).toEqual([])
+  expect(fileChanges(h!.store, id, 'local-owner').files).toEqual([])
+
+  const readOnly = observe()
+  readOnly.event('session.started', { thread_id: 't2' })
+  readOnly.event('native.tool', { sessionUpdate: 'tool_call', toolCallId: 'r1', kind: 'read', title: 'read_file', rawInput: { file_path: 'external-noise.txt' } })
+  readOnly.event('native.tool', { sessionUpdate: 'tool_call_update', toolCallId: 'r1', kind: 'read', title: 'read_file', status: 'completed' })
+  readOnly.event('native.tool', { message: { content: [{ type: 'tool_use', name: 'Grep', input: { path: 'external-noise.txt' } }] } })
+  writeFileSync(join(root, 'external-noise-2.txt'), 'still ignored on readonly turn')
+  expect(readOnly.finish()?.files).toEqual([])
+})
+it('surfaces AGY error messages verbatim on formal dispatched work items', async () => {
+  const native = deliveryHost({ run: async () => { throw new Error('AGY 网络连接异常，本轮返回空响应；请检查网络或代理连接。') } })
+  try {
+    const task = native.prepare(); native.effects.start(); await native.effects.idle()
+    expect(native.engine.taskGroup(task.task.id, 'local-owner').task.blocker).toContain('AGY 网络连接异常，本轮返回空响应')
+  } finally { await native.close() }
+})
+it('respects .gitignore and expanded generated directories while keeping credentials isolated', () => {
+  const { root, id, observe } = setup()
+  writeFileSync(join(root, '.gitignore'), '*.log\n!keep.log\nignored-dir/\n!.env.local\n')
+  const changes = observe()
+  mkdirSync(join(root, '.artifacts'), { recursive: true })
+  mkdirSync(join(root, '.next'), { recursive: true })
+  mkdirSync(join(root, 'coverage'), { recursive: true })
+  mkdirSync(join(root, 'vendor'), { recursive: true })
+  mkdirSync(join(root, 'ignored-dir'), { recursive: true })
+  writeFileSync(join(root, '.artifacts', 'bundle.bin'), 'artifact')
+  writeFileSync(join(root, '.next', 'cache.json'), '{}')
+  writeFileSync(join(root, 'coverage', 'lcov.info'), 'SF:a')
+  writeFileSync(join(root, 'vendor', 'pkg.js'), 'module.exports={}')
+  writeFileSync(join(root, 'ignored-dir', 'skip.txt'), 'skip')
+  writeFileSync(join(root, 'debug.log'), 'ignored')
+  writeFileSync(join(root, 'keep.log'), 'kept\n')
+  writeFileSync(join(root, '.env.local'), 'SECRET=1')
+  writeFileSync(join(root, 'src.ts'), 'export const x = 1\n')
+  changes.finish()
+  expect(fileChanges(h!.store, id, 'local-owner').files.map(file => file.path)).toEqual(['keep.log', 'src.ts'])
+})
+it('handles files larger than 8 MiB without false partial flag or reading unchanged large files', () => {
+  const { root, id, observe } = setup()
+  const nineMiB = Buffer.alloc(9 * 1024 * 1024, 0x41)
+  writeFileSync(join(root, 'existing-large.bin'), nineMiB)
+
+  // Unchanged 9 MiB file must not trigger partial=true or appear as changed.
+  const first = observe()
+  first.event('native.tool', { kind: 'edit', rawInput: { file_path: 'note.txt' } })
+  writeFileSync(join(root, 'note.txt'), 'small\n')
+  const firstSummary = first.finish()!
+  expect(firstSummary.partial).toBe(false)
+  expect(firstSummary.files.map(file => file.path)).toEqual(['note.txt'])
+
+  // Newly added 9 MiB file records bytes without diff and without partial=true.
+  const second = observe()
+  second.event('native.tool', { kind: 'execute', title: 'Generate binary' })
+  writeFileSync(join(root, 'created-large.bin'), nineMiB)
+  const secondSummary = second.finish()!
+  expect(secondSummary.partial).toBe(false)
+  expect(secondSummary.files).toEqual([{ path: 'created-large.bin', kind: 'added', bytes: nineMiB.length }])
+  expect(fileChanges(h!.store, id, 'local-owner').partial).toBe(false)
 })

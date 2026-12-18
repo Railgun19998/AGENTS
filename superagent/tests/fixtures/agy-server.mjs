@@ -29,6 +29,10 @@ if (args.includes('--print')) {
   if (scenario !== 'missing-hook') process.stdout.write('cluster-text-guard\tenabled\tPreToolUse\t*\tcommand\t' + command + '\n')
   process.exit(0)
 }
+if (scenario === 'tls-failed') {
+  process.stderr.write('private-stderr: stream reading error: local error: tls: bad record MAC')
+  process.exit(1)
+}
 if (scenario === 'schema-rejected') {
   process.stderr.write('private-stderr token=synthetic-secret\nError: invalid --json-')
   setTimeout(() => { process.stderr.write('schema: schema root must specify "type": "object"\n'); process.exit(1) }, 20)

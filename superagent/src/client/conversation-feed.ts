@@ -15,7 +15,7 @@ export function conversationProgressMessages(events: ChatToolEvent[], scopeId: s
     && !(event.message_id && settled.has(event.message_id) && startupNotice(event.progress.text)) ? [{
     key: `progress:${scopeId}:${index}`, order: index, at: event.at, author: event.agent_name ?? '总控',
     agentId: event.agent_id ?? 'orchestrator', text: event.progress.text, progress: event.progress,
-    kind: event.progress.kind === 'thinking' ? '思考摘要' : '过程同步', scopeId,
+    kind: event.progress.kind === 'native_message' ? '原生消息' : event.progress.kind === 'thinking' ? '思考摘要' : '过程同步', scopeId,
     source: '对话过程播报 · 输入 ' + (event.message_id ?? ''),
   }] : [])
 }
@@ -46,13 +46,17 @@ export function useConversationPage(id: string) {
       const tools = previous?.tools?.events === events && previous.tools.requests === requests ? previous.tools : { events, requests }
       const conversation = equal(previous?.conversation, update.conversation) ? previous!.conversation : update.conversation
       const guidance = equal(previous?.guidance, update.guidance) ? previous?.guidance : update.guidance
+      const consultations = equal(previous?.consultations, update.consultations) ? previous?.consultations : update.consultations
+      const participants = equal(previous?.participants, update.participants) ? previous?.participants : update.participants
       const hasOlder = update.incremental ? previous?.has_older ?? false : update.has_older
       feed.data = previous && previous.messages === messages && previous.tools === tools && previous.conversation === conversation
-        && previous.guidance === guidance && previous.has_older === hasOlder && previous.next_revision === update.next_revision
-        && previous.next_tool === update.next_tool ? previous : { ...update, conversation, messages, tools, guidance, has_older: hasOlder }
+        && previous.guidance === guidance && previous.consultations === consultations && previous.participants === participants
+        && previous.has_older === hasOlder && previous.next_revision === update.next_revision
+        && previous.next_tool === update.next_tool ? previous : { ...update, conversation, messages, tools, guidance, consultations, participants, has_older: hasOlder }
     } while (update.has_more)
     return feed.data!
   }, [id], data => !data || data.messages.some(message => ['queued', 'running', 'steering'].includes(message.state)
     || ['pending', 'queued'].includes(message.steering?.state ?? ''))
+    || data.consultations?.some(item => item.state === 'queued' || item.state === 'running')
     || data.tools?.requests.some(request => request.state === 'pending') ? 1000 : 15000)
 }

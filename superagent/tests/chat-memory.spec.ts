@@ -1,4 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { clusterHost } from './fixtures/cluster.ts'
 import { saveConversationMessage } from '../src/cluster/conversation-store.ts'
 import { MEMORY_IDLE_MS } from '../src/cluster/memory-model.ts'
@@ -28,6 +30,172 @@ function chat(length = 5000, project: string | null = 'fixture-project', owner =
   if (!project_id || host.store.cluster.projects.get(project_id)?.owner === owner) host.orchestrator.projectMemory.queue(id)
   return { conversation, message }
 }
+const headers = () => ({ 'idempotency-key': crypto.randomUUID() })
+function deletion(id: string) {
+  const item = host.orchestrator.conversations.list('local-owner').find(chat => chat.id === id)!
+  return { expected_token: item.delete_token! }
+}
+
+it('deletes just one unassigned chat and its local data, without reading or rewriting project memory', async () => {
+  run.mockClear()
+  host = clusterHost({ run })
+  const a = chat(80, null), other = chat(80, null), project = chat(80)
+  const keep = [other, project].map(({ conversation }) => host.store.memory.entries.list(conversation.id))
+  const id = a.conversation.id, path = 'conversations/' + id
+  const uploaded = await host.request('POST', 'attachments', { name: 'notes.txt', data: Buffer.from('isolated').toString('base64') }, headers())
+  host.store.cluster.attachments.bind([uploaded.body.id], id, a.conversation.owner)
+  const projectKey = 'cluster-project-memory:fixture-project'
+  host.store.set(projectKey, { marker: 'untouched' })
+  host.store.set('cluster-runtime-session:' + id + ':master:binding', { thread_id: 'isolated' })
+  host.store.set('consultation:' + id + ':worker', { id: 'worker', state: 'completed', created_at: a.message.created_at })
+  const h = headers(), body = deletion(id)
+  const result = await host.request('DELETE', path, body, h)
+  expect(result).toEqual({ status: 200, body: { deleted: id } })
+  expect(await host.request('DELETE', path, body, h)).toEqual(result)
+  expect((await host.request('GET', path)).status).toBe(404)
+  expect((await host.request('POST', path + '/messages', { text: '已删除' }, headers())).status).toBe(404)
+  expect(host.store.cluster.attachments.list(id, a.conversation.owner)).toEqual([])
+  for (const prefix of ['master-chat-message:', 'assistant-message:', 'output-input:', 'cluster-runtime-session:', 'consultation:'])
+    expect(host.store.keys(prefix + id + ':')).toEqual([])
+  expect(host.store.memory.entries.list(id)).toEqual([])
+  expect(host.store.get(projectKey)).toEqual({ marker: 'untouched' })
+  expect([other, project].map(({ conversation }) => host.store.memory.entries.list(conversation.id))).toEqual(keep)
+  expect(run).not.toHaveBeenCalled()
+})
+
+it('rejects deletion during an unassigned reply, after project assignment or by another owner', async () => {
+  host = clusterHost()
+  const a = chat(80, null), id = a.conversation.id, path = 'conversations/' + id
+  const body = deletion(id)
+  expect(() => host.orchestrator.deleteConversation(id, body, { ...identity(), actor: 'someone-else' })).toThrow()
+  saveConversationMessage(host.store, { ...a.message, state: 'running' })
+  expect((await host.request('DELETE', path, deletion(id), headers())).status).toBe(409)
+  saveConversationMessage(host.store, a.message)
+  const beforeMove = deletion(id)
+  host.orchestrator.conversations.assignProject(id, 'fixture-project', a.conversation.owner)
+  expect((await host.request('DELETE', path, beforeMove, headers())).status).toBe(409)
+  expect((await host.request('GET', path)).body.conversation.project_id).toBe('fixture-project')
+})
+
+it('removes legacy standalone chat memory even when no projects exist, and prevents recovery from reindexing it', async () => {
+  host = clusterHost(undefined, false)
+  const created = await host.request('POST', 'task-groups', { goal: '旧版普通对话' }, headers())
+  const id = created.body.task.id
+  await vi.waitFor(() => expect(host.store.cluster.groups.get(id)?.stage).toBe('replied'))
+  expect(host.store.memory.entries.list(id).length).toBeGreaterThan(0)
+  expect((await host.request('DELETE', 'conversations/' + id, deletion(id), headers())).status).toBe(200)
+  host.orchestrator.memory.seed(id)
+  host.orchestrator.recover()
+  expect(host.store.cluster.groups.get(id)?.deleted_at).toBeTruthy()
+  expect(host.store.memory.entries.list(id)).toEqual([])
+  expect((await host.request('GET', 'conversations')).body.items).toEqual([])
+  expect(host.store.cluster.projects.list()).toEqual([])
+})
+
+it('forgets only the selected sources including mixed claims, preserving peers in one completed batch without another call', async () => {
+  const model = vi.fn<Reasoner['run']>(async (...args) => {
+    const request = JSON.parse(args[1])
+    if (request.purpose === 'memory_compaction') return run(...args)
+    const item = (text: string, source_ids: number[]) => ({ topic: text, text, category: 'constraint', keywords: [text], source_ids })
+    const [left, right] = request.task_memories.map((row: any) => row.summary.items[0].source_ids[0])
+    return { thread_id: 'fake', turn_id: 'fake', output: { items: [item('单一来源', [left]), item('混合判断', [left, right]), item('保留来源', [right])] } }
+  })
+  host = clusterHost({ run: model })
+  const a = chat().conversation, b = chat().conversation
+  const project = a.project_id!, memory = host.orchestrator.projectMemory
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + MEMORY_IDLE_MS + 1000)
+  host.orchestrator.maintainMemory()
+  await vi.waitFor(() => expect(memory.view(project, a.owner).jobs[0]?.state).toBe('completed'))
+  const job = memory.view(project, a.owner).jobs[0]!
+  const [target, keep] = job.task_ids!
+  expect([target, keep].sort()).toEqual([a.id, b.id].sort())
+  const otherEntries = host.store.memory.entries.list(keep!)
+  const before = memory.view(project, a.owner), root = before.directory
+  const files = before.files.filter(item => item.path.startsWith('rollout_summaries/')).map(row => join(root, row.path))
+  const removed = files.find(path => readFileSync(path, 'utf8').includes(target!))!
+  expect(files.length).toBe(2)
+  const calls = model.mock.calls.length, body = deletion(target!), h = headers(), path = 'conversations/' + target
+  const result = await host.request('DELETE', path, body, h)
+  expect(result).toEqual({ status: 200, body: { deleted: target } })
+  expect(await host.request('DELETE', path, body, h)).toEqual(result)
+  expect((await host.request('GET', path)).status).toBe(404)
+  expect(existsSync(removed)).toBe(false)
+  expect(existsSync(files.find(path => path !== removed)!)).toBe(true)
+  expect(memory.search(project, a.owner, '混合判断')).toEqual([])
+  expect(memory.search(project, a.owner, '单一来源')).toEqual([])
+  expect(memory.search(project, a.owner, '保留来源')).toHaveLength(1)
+  expect(memory.view(project, a.owner).revision).toBe(before.revision + 1)
+  expect(memory.view(project, a.owner).jobs).toMatchObject([{ task_ids: [keep], state: 'completed' }])
+  for (const file of memory.view(project, a.owner).files) expect(readFileSync(join(root, file.path), 'utf8')).not.toContain(target!)
+  expect(host.store.memory.entries.list(keep!)).toEqual(otherEntries)
+  expect(host.store.memory.summaries.list(target!)).toEqual([])
+  expect(host.store.memory.jobs.list(target!)).toEqual([])
+  expect(host.store.keys('assistant-message:' + target + ':')).toEqual([])
+  memory.recover(); host.orchestrator.maintainMemory()
+  expect(host.store.memory.entries.list(target!)).toEqual([])
+  expect(host.store.get('cluster-memory-candidate:' + target)).toBeUndefined()
+  expect(model).toHaveBeenCalledTimes(calls)
+})
+
+it('rejects stale, cross-origin and active deletions and rolls back history removal if the command fails', async () => {
+  host = clusterHost()
+  const { conversation: a, message } = chat(80), current = chat(80).conversation
+  const path = 'conversations/' + a.id, old = deletion(a.id)
+  expect((await host.request('DELETE', path, old)).status).toBe(400)
+  expect((await host.request('DELETE', path, old, { ...headers(), origin: 'https://other.example' })).status).toBe(403)
+  expect(() => host.orchestrator.deleteConversation(a.id, old, { ...identity(), actor: 'other' })).toThrow()
+  saveConversationMessage(host.store, { ...message, state: 'running' })
+  expect((await host.request('DELETE', path, old, headers())).status).toBe(409)
+  expect((await host.request('DELETE', path, deletion(a.id), headers())).status).toBe(409)
+  saveConversationMessage(host.store, message)
+  const body = deletion(a.id)
+  host.store.db.exec("CREATE TEMP TRIGGER refuse_delete BEFORE INSERT ON kv WHEN NEW.key GLOB 'master-chat-command:*' BEGIN SELECT RAISE(ABORT,'test'); END")
+  expect((await host.request('DELETE', path, body, headers())).status).toBe(500)
+  expect(host.store.memory.entries.list(a.id)).toHaveLength(2)
+  expect((await host.request('GET', path)).status).toBe(200)
+  host.store.db.exec('DROP TRIGGER refuse_delete')
+  expect((await host.request('DELETE', path, body, headers())).status).toBe(200)
+  expect(host.orchestrator.history.query(current.id, current.owner, { action: 'search_history', query: 'null', offset: 0 })).toMatchObject({ items: [] })
+  expect(() => host.orchestrator.history.query(current.id, current.owner, { action: 'inspect_history', task_id: a.id, after_seq: 0 })).toThrow()
+})
+
+it('deletes a promoted conversation and the stopped task together, without backfilling either', async () => {
+  host = clusterHost()
+  const { conversation } = chat(80)
+  const old = deletion(conversation.id), path = 'conversations/' + conversation.id
+  const promoted = await host.request('POST', path + '/plan', { text: '核对资料' }, headers())
+  expect(promoted.status).toBe(200)
+  const task = promoted.body.conversation.task_id
+  expect((await host.request('DELETE', path, old, headers())).status).toBe(409)
+  await vi.waitFor(() => expect(host.store.cluster.groups.get(task)?.planning?.state).not.toBe('queued'))
+  await vi.waitFor(() => expect(host.store.cluster.groups.get(task)?.planning?.state).not.toBe('running'))
+  expect((await host.request('DELETE', path, deletion(conversation.id), headers())).status).toBe(409)
+  host.engine.stopTaskGroup(task, { expected_version: host.store.cluster.groups.get(task)!.version }, identity())
+  expect((await host.request('DELETE', path, deletion(conversation.id), headers())).status).toBe(200)
+  expect(host.store.cluster.groups.get(task)?.deleted_at).toBeTruthy()
+  expect(host.orchestrator.conversations.list('local-owner')).toEqual([])
+  host.orchestrator.memory.seed(task)
+  expect(host.store.memory.entries.list(task)).toEqual([])
+  expect(host.store.memory.entries.list(conversation.id)).toEqual([])
+})
+
+it('refuses an active consolidation and removes queued memory before it can run or recover', async () => {
+  run.mockClear()
+  host = clusterHost({ run })
+  const a = chat().conversation, id = a.id, body = deletion(id)
+  const job = { id: crypto.randomUUID(), task_group_id: id, kind: 'project' as const, scope: '@project', state: 'running' as const,
+    archive: true, task_ids: [id], source_ids: [], input_hash: 'fixture', created_at: a.created_at }
+  host.store.memory.jobs.save(job)
+  expect((await host.request('DELETE', 'conversations/' + id, body, headers())).status).toBe(409)
+  expect(host.store.memory.entries.list(id)).toHaveLength(2)
+  host.store.memory.jobs.save({ ...job, state: 'queued' })
+  expect((await host.request('DELETE', 'conversations/' + id, body, headers())).status).toBe(200)
+  host.orchestrator.recover()
+  expect(host.store.memory.jobs.get(job.id)).toBeUndefined()
+  expect(host.store.memory.entries.list(id)).toEqual([])
+  expect(run).not.toHaveBeenCalled()
+})
+
 it('uses the chosen 5000-character threshold and six idle hours before extracting ordinary chat memory', async () => {
   run.mockClear(); host = clusterHost({ run })
   const short = chat(4999), eligible = chat(5000)

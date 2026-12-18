@@ -147,6 +147,24 @@ it('shows persisted project memory below the task list and clears it when switch
   await show()
   expect(document.querySelector('[aria-label="项目记忆"]')).toBeNull()
 })
+it('identifies a failed task and retries its project job without dispatching the original work', async () => {
+  const task = host.engine.createTaskGroup({ project_id: 'fixture-project', title: '长任务甲', goal: '资料提取' },
+    { actor: LOCAL_OWNER, idempotency_key: 'failed-memory' }).task
+  host.store.cluster.groups.save({ ...task, stage: 'completed' })
+  const job = host.orchestrator.projectMemory.queue(task.id, true)!
+  host.store.memory.jobs.save({ ...job, state: 'failed', error: '任务摘要失败，网络连接中断，已自动重试 2 次。' })
+  const retry = vi.spyOn(host.orchestrator.projectMemory, 'retry')
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><ClusterPage projectId="fixture-project" /></PanelProvider>))
+  await flush()
+  const memory = document.querySelector<HTMLElement>('[aria-label="项目记忆"]')!
+  expect(memory.textContent).toContain('长任务甲')
+  expect(memory.textContent).toContain('网络连接中断')
+  await click('重试项目记忆')
+  expect(retry).toHaveBeenCalledOnce()
+  expect(retry.mock.calls[0]?.slice(0, 2)).toEqual(['fixture-project', { job_id: job.id, expected_revision: 0 }])
+  expect(host.store.cluster.groups.get(task.id)?.stage).toBe('completed')
+  expect(host.store.memory.jobs.list(task.id).filter(j => j.archive)).toHaveLength(2)
+})
 it('shows the 5000-character ordinary-chat policy and retries a failed chat from project memory', async () => {
   const id = crypto.randomUUID(), at = new Date(Date.now() - 7 * 60 * 60 * 1000).toISOString()
   host.store.set('master-chat:' + id, { id, owner: LOCAL_OWNER, project_id: 'fixture-project', title: '长聊天', created_at: at, updated_at: at, next_seq: 1 })
@@ -563,7 +581,12 @@ it('imports a SKILL.md file into a reviewable installation form and reports inva
 it('keeps explicit reachability checks in the shared group chat and reopens their history', async () => {
   await act(async () => { root.render(<PanelProvider t={t} loadState={false}><WorkspacePage /></PanelProvider>) }); await flush()
   expect(contents()).toContain('我们聊些什么？')
-  await click('检查子 Agent 可达性')
+  expect(document.querySelector('.fc-command-suggestions')).toBeNull()
+  await act(async () => {
+    const input = document.querySelector<HTMLTextAreaElement>('[aria-label="给总控的指令"]')!
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, '自检')
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
   expect(document.querySelector<HTMLTextAreaElement>('[aria-label="给总控的指令"]')?.value).toBe('自检')
   await click('发送')
   await vi.waitFor(() => expect(contents()).toContain('可达性检查已结束'))
@@ -595,9 +618,11 @@ it('groups collapsible project modules, filters their tasks, and keeps Agents an
   expect(document.querySelectorAll('.fc-nav-project')).toHaveLength(2)
   expect(document.querySelectorAll('.fc-nav-project[open]')).toHaveLength(0)
   expect(document.querySelectorAll('.fc-nav-projects .fc-nav-project-children .fc-nav-project')).toHaveLength(2)
-  expect(document.querySelector('nav')!.textContent).toContain('Agent 对话')
+  expect(document.querySelector('[aria-label="功能导航"]')!.textContent).not.toContain('Agent 对话')
   expect(document.querySelector('nav')!.textContent).not.toContain('未归属任务与历史')
-  expect(document.querySelectorAll('.fc-nav-project .fc-nav-modules button')).toHaveLength(8)
+  expect(document.querySelectorAll('.fc-nav-project .fc-nav-modules button')).toHaveLength(4)
+  expect(document.querySelectorAll('.fc-nav-modules [aria-label$="待处理事项"]')).toHaveLength(0)
+  expect(document.querySelectorAll('.fc-nav-modules [aria-label$="执行环境"]')).toHaveLength(0)
   expect(document.querySelectorAll('.fc-nav-modules [aria-label$="Agents"]')).toHaveLength(0)
   const select = async (label: string) => { await act(async () => document.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`)!.click()); await flush() }
   await select('测试项目 · 任务中心')
@@ -606,6 +631,14 @@ it('groups collapsible project modules, filters their tasks, and keeps Agents an
   await select('项目乙 · 任务中心')
   expect(document.querySelector('main')!.textContent).toContain('乙项目独有任务')
   expect(document.querySelector('main')!.textContent).not.toContain('甲项目独有任务')
+  const projectsToggle = document.querySelector<HTMLButtonElement>('[aria-label="折叠项目工作空间"]')!
+  const projectsList = document.querySelector<HTMLElement>('#fc-projects-list')!
+  expect(projectsToggle.getAttribute('aria-expanded')).toBe('true'); expect(projectsList.hidden).toBe(false)
+  await act(async () => projectsToggle.click())
+  expect(projectsList.hidden).toBe(true)
+  expect(document.querySelector<HTMLButtonElement>('[aria-label="展开项目工作空间"]')?.getAttribute('aria-expanded')).toBe('false')
+  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="展开项目工作空间"]')!.click())
+  expect(projectsList.hidden).toBe(false)
   const folder = document.querySelector<HTMLDetailsElement>('.fc-nav-project')!
   await act(async () => folder.querySelector<HTMLElement>('summary')!.click()); expect(folder.open).toBe(true)
   await act(async () => folder.querySelector<HTMLElement>('summary')!.click()); expect(folder.open).toBe(false)
@@ -651,7 +684,7 @@ it('keeps management destinations in the narrow rail and opens both navigation c
   expect(toggle.getAttribute('aria-expanded')).toBe('false')
   expect(rail.classList.contains('is-open')).toBe(false); expect(history.classList.contains('is-open')).toBe(false)
   await click('已删除项目'); expect(document.querySelector('main')?.textContent).toContain('暂无已删除项目')
-  await click('Agent 对话'); expect(document.querySelector('main')?.textContent).toContain('我们聊些什么？')
+  await click('新聊天'); expect(document.querySelector('main')?.textContent).toContain('我们聊些什么？')
 })
 it('opens ordinary chat with zero projects and sends without a project selector', async () => {
   host.close(); host = clusterHost(undefined, false)
@@ -757,6 +790,9 @@ it('creates and deletes a project from navigation, supports cancelling, and keep
   expect(project).toBeTruthy()
   expect(document.querySelector('[aria-label="可删除项目工作空间"]')?.closest('.fc-nav-project-children')).toBeTruthy()
   host.engine.createTaskGroup({ project_id: project.id, title: '删除后保留的任务记录', goal: '3 行缺少单位' }, { actor: 'local-owner', idempotency_key: 'archive-ui' })
+  const removeBtn = document.querySelector<HTMLButtonElement>('[aria-label="删除项目 可删除项目"]')!
+  expect(removeBtn.closest('summary')).toBeTruthy()
+  expect(removeBtn.textContent?.trim()).toBe('')
   const remove = async () => { await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="删除项目 可删除项目"]')!.click()); await flush() }
   await remove(); expect(document.querySelector('[role="dialog"]')?.textContent).toContain('任务和记忆保留')
   await click('取消'); expect(host.store.cluster.projects.get(project.id)?.deleted_at).toBeUndefined()

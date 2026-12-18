@@ -2,6 +2,7 @@
 import { z } from 'zod'
 import { isDeepStrictEqual } from 'node:util'
 import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
+import type { TokenUsageUpdate } from '../../cluster/token-usage.ts'
 import type { ReasoningResult } from './codex-reasoner.ts'
 import type { NativeSession } from './native-session.ts'
 import { visibleText } from './visible-output.ts'
@@ -9,7 +10,7 @@ import { isHostEnvelope } from './host-envelope.ts'
 
 type Schema = Record<string, any>
 export class OutputFormatError extends Error {
-  constructor(readonly detail: string, readonly value: unknown) { super(`原生结构化输出校验失败：${detail}`) }
+  constructor(readonly detail: string, readonly value: unknown, readonly repairable = true) { super(`原生结构化输出校验失败：${detail}`) }
 }
 const parse = (text: string): unknown => {
   const fenced = /^\s*```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i.exec(text)
@@ -79,14 +80,16 @@ export class OutputFormat {
     return value
   }
   read(raw: unknown): unknown {
-    let value = raw
+    if (raw === undefined) throw new OutputFormatError('返回内容为空。', raw, false)
+    let value: unknown = raw
     if (typeof value === 'string') {
       const text = value
-      try { value = parse(text) } catch { throw new OutputFormatError(text.trim() ? '输出不是合法 JSON。' : '返回内容为空。', raw) }
+      if (!text.trim()) throw new OutputFormatError('返回内容为空。', raw, false)
+      try { value = parse(text) } catch { throw new OutputFormatError('输出不是合法 JSON。', raw) }
     }
     value = this.normalize(this.schema, value)
     const result = this.validator(this.schema).safeParse(value)
-    if (!result.success) throw new OutputFormatError(JSON.stringify(result.error.issues).slice(0, 2000), value)
+    if (!result.success) throw new OutputFormatError(JSON.stringify(result.error.issues).slice(0, 2000), value, raw !== null)
     // Do not use validator.data: schema defaults must never fabricate missing report fields.
     return value
   }
@@ -120,8 +123,11 @@ export async function formattedRun(schema: Schema, signal: AbortSignal, timeoutM
     combined.throwIfAborted()
     const original = await invoke(combined)
     let raw = typeof original.output === 'string' ? visibleText(original.output, configuration, { thread_id: original.thread_id }) : original.output, baseline: unknown, captured = false
-    const repairConfiguration = configuration && { ...configuration, prompt_purpose: 'format_correction' as const, mode: undefined, context_protocol: undefined,
-      attachments: undefined, text_session: undefined, visible_output: undefined, on_runtime_text: undefined, agent: { ...configuration.agent, skills: [], prompts: [],
+    const repairUsage = configuration?.on_token_usage
+    const repairConfiguration: ReasoningConfiguration | undefined = configuration && { ...configuration, prompt_purpose: 'format_correction' as const, mode: undefined, context_protocol: undefined,
+      attachments: undefined, text_session: undefined, visible_output: undefined, on_runtime_text: undefined,
+      on_token_usage: repairUsage && ((update: TokenUsageUpdate) => repairUsage({ ...update, context_window: undefined, last_context_tokens: undefined, aggregate: true })),
+      agent: { ...configuration.agent, skills: [], prompts: [],
       agent_md: '只修复已提供最终报告的格式，禁止执行任务、工具调用或改变已有事实。' } }
     for (let attempt = 0; ; attempt++) {
       combined.throwIfAborted()
@@ -131,6 +137,7 @@ export async function formattedRun(schema: Schema, signal: AbortSignal, timeoutM
         return { ...original, output, ...(captured ? { native_output: false as const } : {}) }
       } catch (error) {
         if (!(error instanceof OutputFormatError)) throw error
+        if (!error.repairable) throw error
         if (!captured) { baseline = error.value; captured = true }
         if (attempt >= 2) throw new OutputFormatError(`${error.detail} 本轮已达到 3 次提交上限，未重放已执行工具或原任务。`, undefined)
         combined.throwIfAborted()

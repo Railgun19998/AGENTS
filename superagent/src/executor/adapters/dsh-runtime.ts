@@ -133,8 +133,9 @@ export class HarnessTools {
           if (result.aborted || result.timedOut || result.exitCode !== 0) throw new Error(JSON.stringify(result))
           return result },
       })
+      const readonlyBlocked = () => ['write', 'edit', ...COMMAND_TOOLS, 'request_user_input', 'ask_user_question', ...(!session.network_access ? ['web_fetch'] : [])]
       ctx.on('tools/pre-execute', async (exec, next) => {
-        if (session.purpose === 'master_readonly' && ['write', 'edit', ...COMMAND_TOOLS].includes(exec.name)) return { kind: 'deny', reason: '规划与讨论仅允许读取和公开检索；修改/执行须走原任务授权。' }
+        if (session.purpose === 'master_readonly' && readonlyBlocked().includes(exec.name)) return { kind: 'deny', reason: '只读调查与讨论仅允许读取和许可范围内的公开检索；修改/执行须走原任务授权。' }
         if (session.no_subagents && delegationTool(exec.name)) return { kind: 'deny', reason: '普通对话禁止子 Agent，未执行委派。' }
         if (!session.permission_mode || full || environmentCalls.has(exec.callId) || !BASIC_TOOLS.includes(exec.name)) return next()
         const args = exec.arguments as Record<string, unknown>
@@ -157,7 +158,7 @@ export class HarnessTools {
           signal.throwIfAborted()
           if (tools.closed || ++tools.calls > 128) return '工具调用已结束或超过 128 次限制'
           if (!BASIC_TOOLS.includes(exec.name)) return '工具未获授权'
-          if (session.purpose === 'master_readonly' && ['write', 'edit', ...COMMAND_TOOLS].includes(exec.name)) return '规划与讨论禁止业务执行或写入'
+          if (session.purpose === 'master_readonly' && readonlyBlocked().includes(exec.name)) return '只读调查与讨论禁止业务执行、写入或未授权联网'
           if (session.environment && session.environment.kind !== 'local' && ['pwsh', 'bash'].includes(exec.name) && !environmentCalls.has(exec.callId)) return '项目已选择执行环境，请使用 run_command；禁止直接在宿主执行命令'
           if (exec.name === 'run_command' && (!session.environment || session.environment.kind === 'local')) return '没有选择项目执行环境'
           const args = exec.arguments as Record<string, unknown>
@@ -191,7 +192,7 @@ export class HarnessTools {
     } catch (error) { await ctx.fiber.dispose(); throw error }
   }
   schemas() { return this.ctx.tools.schemas().filter(tool => BASIC_TOOLS.includes(tool.name) && !(this.session.no_subagents && delegationTool(tool.name))
-    && !(this.session.purpose === 'master_readonly' && ['write', 'edit', ...COMMAND_TOOLS].includes(tool.name))
+    && !(this.session.purpose === 'master_readonly' && ['write', 'edit', ...COMMAND_TOOLS, 'request_user_input', 'ask_user_question', ...(!this.session.network_access ? ['web_fetch'] : [])].includes(tool.name))
     && (!this.session.environment || this.session.environment.kind === 'local' || !['pwsh', 'bash'].includes(tool.name))) }
   async execute(callId: string, name: string, args: unknown) {
     return this.ctx.tools.execute({ callId: callId as never, name, arguments: args, signal: this.signal })

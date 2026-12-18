@@ -32,6 +32,19 @@ it('queues steered image and text originals for a safe batch boundary while keep
   expect(JSON.stringify(taskSteering(h.store).view(d.task.id, 'local-owner').receipts)).not.toContain(image)
 })
 
+it('displays a native Codex message once without treating it as a report or writing process text to memory', async () => {
+  const h = host('steer-commentary'), d = h.start(), recipient = await target(h, d.task.id)
+  expect(recipient.capabilities).toMatchObject({ intermediate: 'native', attribution: 'unknown' })
+  const receipt = await taskSteering(h.store).send(d.task.id, { target_id: recipient.id, text: '进展如何？' }, identity())
+  expect(receipt.state).toBe('delivered')
+  await h.effects.idle('launch')
+  const final = h.engine.taskGroup(d.task.id, 'local-owner')
+  expect(final.events.filter(event => event.type === 'collaboration.progress' && event.data.kind === 'native_message')
+    .map(event => event.data.text)).toEqual(['正在比对数据。'])
+  expect(JSON.stringify(h.store.memory.entries.list(d.task.id))).not.toContain('正在比对数据。')
+  expect(final.task.stage).toBe('completed')
+})
+
 it('steers the same owned Codex process once across concurrent HTTP retries and completes the original attempt', async () => {
   const h = host(), d = h.start(), recipient = await target(h, d.task.id)
   const input = { target_id: recipient.id, text: '继续当前任务，但最后加一张对比表\n保留 0 与 null。' }, headers = { 'idempotency-key': 'once' }
@@ -48,7 +61,8 @@ it('steers the same owned Codex process once across concurrent HTTP retries and 
   expect(messages.filter(item => item.method === 'turn/start')).toHaveLength(1)
   expect(steering).toHaveLength(1)
   expect(steering[0].params).toEqual({ threadId: 'native-thread', expectedTurnId: 'native-turn', input: [{ type: 'text', text: expect.stringContaining(input.text), text_elements: [] }] })
-  expect(steering[0].params.input[0].text).toContain('[AGENTS input_id=' + receipts[0]!.body.input_id)
+  expect(steering[0].params.input[0].text).toBe(input.text)
+  expect(JSON.stringify(messages.filter(item => ['turn/start', 'turn/steer'].includes(item.method)))).not.toMatch(/emit_user_message|agents-message|\[AGENTS input_id=/)
   expect(new Set(messages.map(item => item.pid)).size).toBe(1)
   expect(final.events.filter(event => event.type.startsWith('steering.')).map(event => event.type)).toEqual(['steering.pending', 'steering.delivered'])
   expect(await h.request('POST', `task-groups/${d.task.id}/steering`, input, headers)).toEqual(receipts[0])

@@ -12,21 +12,25 @@ const headers = (key: string = crypto.randomUUID()) => ({ 'idempotency-key': key
 const reply = (text = '已记住 0 是实测值。') => ({ thread_id: 'chat-thread', turn_id: 'chat-turn', output: { title: '数值讨论', reply: text } })
 it('automatically steers a running chat while explicit queue messages wait for their own turn', async () => {
   let finish!: () => void
-  const steer = vi.fn(async () => guidanceAccepted)
-  const run = vi.fn<Reasoner['run']>(async (_role, text, _schema, _signal, _config, _session, observe) => {
+  const steer = vi.fn(async (_text: string) => guidanceAccepted)
+  const run = vi.fn<Reasoner['run']>(async (_role, text, _schema, _signal, config, _session, observe) => {
     if (JSON.parse(text).goal === '多步任务') {
+      expect(config?.visible_output).toBeUndefined()
+      expect(JSON.stringify([text, _schema, config?.context_protocol])).not.toMatch(/emit_user_message|agents-message/)
       observe?.({ thread_id: 'live', turn_id: 'original', delivery: 'native', steer })
       await new Promise<void>(resolve => { finish = resolve }); observe?.(undefined)
     }
     return reply()
   })
-  host = clusterHost({ supportsSteering: true, run })
+  host = clusterHost({ supportsSteering: true, capabilities: { steer: 'native', intermediate: 'native', attribution: 'unknown', streaming: false }, run })
   const first = await host.request('POST', 'conversations', { text: '多步任务' }, headers()), id = first.body.conversation.id
   await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
-  await host.request('POST', `conversations/${id}/messages`, { text: '立即调整' }, headers())
+  const guidance = '立即调整\n[AGENTS input_id=literal;] 是用户原文'
+  await host.request('POST', `conversations/${id}/messages`, { text: guidance }, headers())
   await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages[1]).toMatchObject({ state: 'steered', steering: { state: 'delivered' }, steered_into: first.body.messages[0].id }))
   await host.request('POST', `conversations/${id}/messages`, { text: '下轮再做', delivery: 'queue' }, headers())
   expect(run).toHaveBeenCalledTimes(1); expect(steer).toHaveBeenCalledOnce()
+  expect(steer.mock.calls[0]![0]).toBe(guidance)
   finish(); await settled(id)
   expect(run).toHaveBeenCalledTimes(2); expect(JSON.parse(run.mock.calls[1]![1]).goal).toBe('下轮再做')
 })
@@ -62,9 +66,16 @@ it('guides an ordinary chat once, updates its confirmation and withdraws unsent 
   const inbox = new GuidanceInbox()
   let finish!: () => void
   const steer = vi.fn(async (text: string) => inbox.enqueue(text))
-  const run = vi.fn<Reasoner['run']>(async (_role, text, _schema, signal, _config, _session, observe) => {
+  const run = vi.fn<Reasoner['run']>(async (_role, text, _schema, signal, config, _session, observe) => {
     if (JSON.parse(text).goal === '原聊天') {
-      observe?.({ thread_id: 'original-chat', turn_id: 'original-turn', delivery: 'next_step', steer })
+      observe?.({ thread_id: 'original-chat', turn_id: 'original-turn', delivery: 'next_step', steer: async (value) => {
+        const result = await steer(value)
+        const id = /\[AGENTS input_id=([^;]+);/.exec(value)?.[1]
+        if (id) void result.confirmation?.then(final => {
+          if (final.state === 'delivered') config?.visible_output?.emit({ action: 'emit_user_message', id: 'ans-' + id, reply_to_input_id: id, text: '已补充。', completes_input: true })
+        })
+        return result
+      } })
       await new Promise<void>(resolve => { finish = resolve; signal.addEventListener('abort', () => resolve(), { once: true }) })
       observe?.(undefined)
     }
@@ -417,4 +428,85 @@ it('preserves explicitly requested Skill management in chat without creating a t
   await settled(first.body.conversation.id)
   expect((await host.request('GET', 'project-skills')).body.items.some((skill: { name: string }) => skill.name === 'zero-check')).toBe(true)
   expect(host.store.cluster.groups.list()).toEqual([])
+})
+it('requeues ended_without_answer steered messages on turn end, while keeping cancelled and unknown messages unqueued', async () => {
+  let finish!: () => void
+  let steerMode: 'unanswered' | 'unknown' = 'unanswered'
+  const run = vi.fn<Reasoner['run']>(async (_role, text, _schema, _signal, _config, _session, observe) => {
+    const goal = JSON.parse(text).goal
+    if (goal === '主轮任务') {
+      observe?.({ thread_id: 'live', turn_id: 'main', delivery: 'native', steer: async () =>
+        steerMode === 'unknown'
+          ? { state: 'unknown', code: 'receipt_lost', message: '回执丢失，结果未知；未自动重发。' }
+          : guidanceAccepted })
+      await new Promise<void>(resolve => { finish = resolve })
+      observe?.(undefined)
+      return reply('主轮已完成。')
+    }
+    return reply('后续轮次已回复：' + goal)
+  })
+  host = clusterHost({ supportsSteering: true, run })
+  const first = await host.request('POST', 'conversations', { text: '主轮任务' }, headers()), id = first.body.conversation.id
+  await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+
+  // 1. Delivered steer without an intermediate answer -> ended_without_answer -> must auto-requeue.
+  const unanswered = await host.request('POST', `conversations/${id}/messages`, { text: '未生效的引导', delivery: 'steer' }, headers())
+  const unansweredId = unanswered.body.messages.at(-1).id as string
+  await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages.find(m => m.id === unansweredId)?.state).toBe('steered'))
+
+  // 2. Cancelled OutputInput -> must NOT requeue.
+  const cancelledMsg = await host.request('POST', `conversations/${id}/messages`, { text: '用户已取消的引导', delivery: 'steer' }, headers())
+  const cancelledId = cancelledMsg.body.messages.at(-1).id as string
+  await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages.find(m => m.id === cancelledId)?.state).toBe('steered'))
+  const cancelledKey = `output-input:${id}:${cancelledId}`
+  host.store.set(cancelledKey, { ...host.store.get<Record<string, unknown>>(cancelledKey)!, state: 'cancelled' })
+
+  // 3. Unknown receipt -> must NOT requeue and must expose unknown state with explicit prompt.
+  steerMode = 'unknown'
+  const unknownMsg = await host.request('POST', `conversations/${id}/messages`, { text: '状态未知的引导', delivery: 'steer' }, headers())
+  const unknownId = unknownMsg.body.messages.at(-1).id as string
+  await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages.find(m => m.id === unknownId)?.steering?.state).toBe('unknown'))
+
+  finish()
+  await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages.find(m => m.id === unansweredId)?.state).toBe('replied'))
+
+  const page = host.orchestrator.conversations.page(id, 'local-owner')
+  expect(page.messages.find(m => m.id === unansweredId)).toMatchObject({ state: 'replied', reply: '后续轮次已回复：未生效的引导' })
+  expect(page.messages.find(m => m.id === cancelledId)?.state).toBe('steered')
+  expect(page.messages.find(m => m.id === unknownId)).toMatchObject({ state: 'unknown', error: expect.stringContaining('未知') })
+  expect(run.mock.calls.map(call => JSON.parse(call[1]).goal)).toEqual(['主轮任务', '未生效的引导'])
+})
+it.each([
+  '原生结构化输出校验失败：返回内容为空。',
+  '原生调用超时：已达到 60 秒总时限；未重放原任务或已执行工具。',
+  '原生会话编号不匹配。',
+])('surfaces real runtime error prefix instead of generic fallback: %s', async errorMessage => {
+  host = clusterHost({ run: async () => { throw new Error(errorMessage) } })
+  const first = await host.request('POST', 'conversations', { text: '触发报错' }, headers()), id = first.body.conversation.id
+  await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages[0]?.state).toBe('failed'))
+  expect(host.orchestrator.conversations.page(id, 'local-owner').messages[0]?.error).toBe(errorMessage)
+})
+it('annotates failed undelivered turns in both context and resumed follow-up payloads', async () => {
+  let attempt = 0
+  const run = vi.fn<Reasoner['run']>(async () => {
+    attempt++
+    if (attempt === 2) throw new Error('原生 AGY 生成空闲超时，180000ms 未收到本轮有效进展，未自动重试。')
+    return reply('第 ' + attempt + ' 轮回复')
+  })
+  host = clusterHost({ run })
+  const first = await host.request('POST', 'conversations', { text: '第一轮成功' }, headers()), id = first.body.conversation.id
+  await settled(id)
+  await host.request('POST', `conversations/${id}/messages`, { text: '第二轮超时' }, headers())
+  await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages[1]?.state).toBe('failed'))
+  await host.request('POST', `conversations/${id}/messages`, { text: '怎么回事' }, headers())
+  await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages[2]?.state).toBe('replied'))
+
+  const thirdPayload = JSON.parse(run.mock.calls[2]![1])
+  expect(thirdPayload.undelivered_turns).toEqual([
+    expect.objectContaining({ seq: 2, user_text: '第二轮超时', state: 'failed', delivered_to_user: false, error: expect.stringContaining('180000ms') }),
+  ])
+  // Subsequent turn after a successful reply no longer carries stale undelivered_turns.
+  await host.request('POST', `conversations/${id}/messages`, { text: '第四轮正常' }, headers())
+  await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages[3]?.state).toBe('replied'))
+  expect(JSON.parse(run.mock.calls[3]![1]).undelivered_turns).toBeUndefined()
 })

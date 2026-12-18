@@ -44,7 +44,11 @@ export async function ruleDirectoryOperation(request: RuleRequest): Promise<{ di
       try { fs.writeFileSync(lock, text, { flag: 'wx', mode: 0o600 }); break }
       catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-        real(lock)
+        try { real(lock) } catch (inspection) {
+          // The holder can release between exclusive creation and lstat. Compete for a new lock.
+          if ((inspection as NodeJS.ErrnoException).code === 'ENOENT' && attempt < 250) continue
+          throw inspection
+        }
         try {
           const priorText = fs.readFileSync(lock, 'utf8'), prior = JSON.parse(priorText)
           if (prior.owner === owner.owner && !alive(prior.pid) && fs.readFileSync(lock, 'utf8') === priorText) { fs.unlinkSync(lock); continue }

@@ -22,7 +22,7 @@ it('persists only structured AGY diagnostics through the actual dispatcher event
   } finally { await host.close() }
 })
 
-it.each(['authentication_required', 'mode_unavailable'])('retains %s diagnostics and sanitized native errors in ordinary chat', async category => {
+it.each(['authentication_required', 'mode_unavailable', 'startup_incomplete'])('retains %s diagnostics and sanitized native errors in ordinary chat', async category => {
   const message = category === 'authentication_required' ? '原生 AGY 需要登录验证：可能未登录，或代理/网络异常导致静默刷新令牌失败。' : '原生 AGY 未提供所选权限模式 auto。'
   const host = clusterHost({ async run(_role, _text, _schema, _signal, _config, session) {
     session!.event('session.diagnostic', { ...unsafeDiagnostic, category })
@@ -34,8 +34,28 @@ it.each(['authentication_required', 'mode_unavailable'])('retains %s diagnostics
     await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages[0]?.state).toBe('failed'))
     const page = host.orchestrator.conversations.page(id, 'local-owner')
     expect(page.messages[0]!.error).toBe(message)
+    expect(Date.parse(page.messages[0]!.failed_at!)).toBeGreaterThanOrEqual(Date.parse(page.messages[0]!.created_at))
+    expect(page.messages[0]!.replied_at).toBeUndefined()
     expect(page.tools?.events).toMatchObject([{ type: 'session.diagnostic', message_id: first.body.messages[0].id, diagnostic: { ...diagnostic, category } }])
     expect(JSON.stringify(page.tools)).not.toMatch(/private-(?:stderr|credential|message)-sentinel/)
+  } finally { host.close() }
+})
+
+it('uses the closed input for a historical failure without changing the saved message', async () => {
+  const host = clusterHost({ async run() { throw new Error('fixture') } })
+  try {
+    const first = await host.request('POST', 'conversations', { text: 'history' }, { 'idempotency-key': crypto.randomUUID() })
+    const id = first.body.conversation.id, messageId = first.body.messages[0].id
+    const key = 'master-chat-message:' + id + ':' + messageId
+    await vi.waitFor(() => expect(host.store.get<any>(key)?.state).toBe('failed'))
+    const message = host.store.get<any>(key)
+    expect(message.failed_at).toBeTruthy()
+    delete message.failed_at
+    host.store.set(key, message)
+    const closed = new Date(Date.parse(message.created_at) + 26000).toISOString()
+    host.store.set('output-input:' + id + ':' + messageId, { state: 'ended_without_answer', closed_at: closed })
+    expect(host.orchestrator.conversations.page(id, 'local-owner').messages[0]!.failed_at).toBe(closed)
+    expect(host.store.get<any>(key).failed_at).toBeUndefined()
   } finally { host.close() }
 })
 

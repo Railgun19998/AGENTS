@@ -59,8 +59,8 @@ createInterface({ input: process.stdin }).on('line', line => {
       { send({ id, error: { code: -32009 } }); return }
     if (['configured', 'vision-pages'].includes(scenario) ? params.effort !== 'high' : Object.hasOwn(params, 'effort')) { send({ id, error: { code: -32004 } }); return }
     send({ id, result: { turn: { id: 'turn-test' } } })
-    if (scenario === 'intermediate') {
-      const text = '<agents-message>' + JSON.stringify({ action: 'emit_user_message', id: 'hello', reply_to_input_id: 'root', text: '你好。', completes_input: false }) + '</agents-message>'
+    if (scenario === 'intermediate' || scenario === 'native-commentary') {
+      const text = scenario === 'native-commentary' ? 'Checking the file.' : '<agents-message>' + JSON.stringify({ action: 'emit_user_message', id: 'hello', reply_to_input_id: 'root', text: '你好。', completes_input: false }) + '</agents-message>'
       const base = { threadId: 'thread-test', turnId: 'turn-test', itemId: 'hello' }
       send({ method: 'item/reasoning/summaryTextDelta', params: { ...base, delta: text.replace('hello', 'private') } })
       for (const delta of [text.slice(0, 9), text.slice(9)]) send({ method: 'item/agentMessage/delta', params: { ...base, delta } })

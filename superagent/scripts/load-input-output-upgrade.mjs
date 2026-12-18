@@ -6,7 +6,7 @@ import { resolve, join, relative } from 'node:path'
 import assert from 'node:assert/strict'
 import { releaseTree as tree, verifyReleaseCandidate } from './release-candidate.mjs'
 const [mode, phase = 'phase1'] = process.argv.slice(2)
-assert.ok(['phase1', 'phase2', 'frame-parser', 'attachment-receipt', 'codex-schema', 'agy-guided', 'native-result-deltas', 'qq-approval-cards', 'qq-button-permission', 'qq-reliability', 'qq-intake', 'optional-verifier', 'planning-readonly', 'agy-recovery', 'planning-files', 'native-file-m1', 'native-file-m23', 'delivery-plan-isolation', 'codex-discovery', 'native-context-envelope', 'agy-sandbox-codex-worker', 'agy-worker-m1-followup', 'runtime-account-cache', 'agy-delivery-reliability', 'agy-acp-startup', 'assistant-author', 'repair-1217'].includes(phase))
+assert.ok(['phase1', 'phase2', 'frame-parser', 'attachment-receipt', 'codex-schema', 'agy-guided', 'native-result-deltas', 'qq-approval-cards', 'qq-button-permission', 'qq-reliability', 'qq-intake', 'optional-verifier', 'planning-readonly', 'agy-recovery', 'planning-files', 'native-file-m1', 'native-file-m23', 'delivery-plan-isolation', 'codex-discovery', 'native-context-envelope', 'agy-sandbox-codex-worker', 'agy-worker-m1-followup', 'runtime-account-cache', 'agy-delivery-reliability', 'agy-acp-startup', 'assistant-author', 'repair-1217', 'meetings-1217', 'agy-mode-recovery', 'managed-collab-1217', 'native-steer-prompt-1218', 'ordinary-delete-1218'].includes(phase))
 const project = resolve('.'), base = resolve('.cache/input-output-upgrade'), app = resolve('.local-cluster/app'), candidate = join(base, phase, 'app')
 assert.ok(relative(project, app) === '.local-cluster\\app' || relative(project, app) === '.local-cluster/app')
 const hash = data => createHash('sha256').update(data).digest('hex')
@@ -25,6 +25,8 @@ async function idle(online = true) {
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM effect').get().n, 0, 'Effects pending')
   const rows = db.prepare('SELECT key,value FROM kv').all()
   assert.ok(!rows.some(row => row.key.startsWith('master-chat-message:') && ['queued', 'running', 'steering'].includes(JSON.parse(row.value).state)), 'Conversation active')
+  assert.ok(!rows.some(row => row.key.startsWith('consultation:') && ['queued', 'running'].includes(JSON.parse(row.value).state)), 'Consultation active')
+  assert.ok(!rows.some(row => row.key.startsWith('meeting:') && JSON.parse(row.value).state === 'discussing'), 'Meeting active')
   assert.ok(!rows.some(row => /^(qq-image-inbox:|qq-delivery:)/.test(row.key) && ['queued', 'pending', 'sending'].includes(JSON.parse(row.value).state)), 'QQ work active')
   assert.ok(!rows.some(row => row.key.startsWith('attachment-run:') && JSON.parse(row.value).batches?.some(batch => batch.state === 'running')), 'Attachment batch active')
   // A blocked interrupted assignment can retain domain state=running. Confirm its live turn is gone before treating it as idle.
@@ -43,7 +45,7 @@ function snapshot() {
 function verifyPreservation(before) {
   const current = snapshot(), derived = []
   let originalKvRows
-  if (['codex-schema', 'agy-guided', 'optional-verifier', 'planning-readonly', 'agy-recovery', 'planning-files', 'native-file-m1', 'native-file-m23', 'delivery-plan-isolation', 'native-context-envelope', 'agy-sandbox-codex-worker', 'agy-worker-m1-followup', 'assistant-author', 'repair-1217'].includes(phase)) {
+  if (['codex-schema', 'agy-guided', 'optional-verifier', 'planning-readonly', 'agy-recovery', 'planning-files', 'native-file-m1', 'native-file-m23', 'delivery-plan-isolation', 'native-context-envelope', 'agy-sandbox-codex-worker', 'agy-worker-m1-followup', 'assistant-author', 'repair-1217', 'meetings-1217', 'managed-collab-1217', 'native-steer-prompt-1218', 'ordinary-delete-1218'].includes(phase)) {
     const saved = new DatabaseSync(join(before.directory, 'orchestrator.sqlite'), { readOnly: true })
     try {
       const original = new Map(saved.prepare('SELECT key,value FROM kv').all().map(row => [row.key, row.value]))

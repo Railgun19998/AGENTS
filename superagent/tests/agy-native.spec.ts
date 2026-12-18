@@ -13,6 +13,21 @@ const session = (extra: Partial<NativeSession> = {}): NativeSession => ({ direct
 const run = (scenario: string, scope = session(), signal = new AbortController().signal) =>
   adapter(scenario).run('analyst', 'Inspect the synthetic fixture.', {}, signal, undefined, scope)
 
+it.each(['natural-guided', 'natural-boundary', 'natural-only', 'natural-lost'])('keeps an AGY steer reply separate from completion: %s', async scenario => {
+  const on_progress = vi.fn()
+  let delivery!: ReturnType<LiveTurn['steer']>
+  const result = agyNative('original', {}, new AbortController().signal,
+    { runtime: { version: 1, path: '', model: '', api_key_env: '' }, agent: { id: 'analyst', name: 'analyst', role: 'analyst',
+      description: '', version: 0, runtime: 'antigravity_cli', model: '', enabled: true, agent_md: '', skills: [], prompts: [] }, on_progress },
+    session(), { binary: process.execPath, prefix: [resolve('tests/fixtures/native-cli-server.mjs'), 'agy', scenario],
+      timeout_ms: 5000, steering_timeout_ms: 200 }, turn => { if (turn) delivery = turn.steer('你在干什么？') })
+  if (scenario === 'natural-only') await expect(result).rejects.toThrow('原任务缺少最终结果')
+  else expect(JSON.parse(String((await result).output))).toEqual({ state: 'ready', summary: 'done' })
+  await expect((await delivery).confirmation).resolves.toMatchObject({ state: scenario === 'natural-lost' ? 'unknown' : 'delivered' })
+  expect(on_progress.mock.calls.map(([update]) => update).filter(update => update.kind === 'native_message'))
+    .toEqual([expect.objectContaining({ message_id: 'step-80', text: '正在排查。' })])
+})
+
 it.each(['multiple-guided', 'multiple-incomplete', 'multiple-invalid', 'multiple-rejected', 'multiple-unguided'])(
   'keeps complete guided AGY reports separate without hiding invalid output: %s', async scenario => {
     const schema = { type: 'object', additionalProperties: false, properties: { reply: { type: 'string' }, forward: { type: 'null' },
@@ -122,5 +137,18 @@ it('counts this prompt usage including cache, without adding thinking tokens or 
   }, session({ resumed_thread: 'old-session' }))
   expect(usage).toHaveBeenCalledTimes(1)
   expect(usage).toHaveBeenCalledWith({ id: expect.stringContaining('old-session:'), kind: 'request',
-    counts: { input_tokens: 70, output_tokens: 10, total_tokens: 80 } })
+    counts: { input_tokens: 70, output_tokens: 10, total_tokens: 80, cached_input_tokens: 50, reasoning_output_tokens: 5 },
+    aggregate: true })
+})
+it('captures ACP usage_update context window and active occupancy alongside cache and thinking breakdowns', async () => {
+  const usage = vi.fn()
+  await adapter('usage-update').run('analyst', 'synthetic check', {}, new AbortController().signal, {
+    runtime: { version: 0, path: '', model: '', api_key_env: '' },
+    agent: { id: 'analyst', version: 0, name: '分析', description: '', role: 'analyst', runtime: 'antigravity_cli',
+      model: '', enabled: true, agent_md: '', skills: [], prompts: [] }, on_token_usage: usage,
+  }, session())
+  expect(usage).toHaveBeenCalledTimes(1)
+  expect(usage).toHaveBeenCalledWith({ id: expect.stringContaining('native-cli:'), kind: 'request',
+    counts: { input_tokens: 70, output_tokens: 10, total_tokens: 80, cached_input_tokens: 50, reasoning_output_tokens: 5 },
+    context_window: 200000, last_context_tokens: 53000 })
 })

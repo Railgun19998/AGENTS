@@ -1,23 +1,28 @@
-/** Persistent conversations share the collaboration group chat; only plan mode creates tasks. */
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type Dispatch, type SetStateAction } from 'react'
+/** Persistent conversations share the collaboration group chat; managed collaboration and meeting confirmation can create tasks. */
+import { invitesPlanner, MeetingLinks, MeetingNavigation } from './meetings.tsx'
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type Dispatch, type SetStateAction } from 'react'
 import { usePanel } from './provider.tsx'
 import { usePoll } from './api.ts'
 import { Button, Icon } from './controls.tsx'
-import { Message, useMutation } from './cluster-actions.tsx'
-import { assistantChatMessage, GroupChatMessages, ProgressToggle, TaskConversation, type ChatMessage } from './agents.tsx'
+import { Message, useConversationDeletion, useMutation } from './cluster-actions.tsx'
+import { assistantChatMessage, GroupChatMessages, TaskConversation, type ChatMessage } from './agents.tsx'
 import { steeringLabel } from './steering-status.ts'
 import STYLES from './fluent.css?raw'
 import { ProjectMenu } from './task-projects.tsx'
+import { ProjectEnvironmentControl } from './project-environment.tsx'
 import { AgentModelPicker } from './agent-model-picker.tsx'
-import { AttachmentProgress, TaskAttachmentList, useAttachmentDraft } from './attachments.tsx'
+import { AttachmentProgress, useAttachmentDraft } from './attachments.tsx'
 import { PermissionSelect, usePermissionDraft } from './workflow-permissions.tsx'
 import { ChatToolInbox } from './chat-tools.tsx'
 import type { ConversationMessage, ChatInput } from '../cluster/conversations.ts'
+import type { Consultation } from '../cluster/consultations.ts'
 import { QueuedMessage } from './task-steering.tsx'
 import { conversationProgressMessages, useConversationPage } from './conversation-feed.ts'
 import { qqDeliveryLabel } from '../cluster/qq-model.ts'
 import { useMessageOutbox, type MessageOutbox } from './message-outbox.ts'
 import type { AttachmentRef } from '../cluster/attachment-model.ts'
+import type { AgentProfile } from '../cluster/configuration-model.ts'
+import { HybridContextDrawer } from './context-drawer.tsx'
 
 export function WorkspacePage({ projectId, conversationId, onSelect }: { projectId?: string; conversationId?: string; onSelect?: (id?: string) => void } = {}) {
   const outbox = useMessageOutbox()
@@ -25,41 +30,73 @@ export function WorkspacePage({ projectId, conversationId, onSelect }: { project
   const selected = onSelect ? conversationId : localSelected
   const select = (id?: string) => { if (onSelect) onSelect(id); else setLocalSelected(id) }
   const { call } = usePanel(), recent = usePoll(() => call('GET conversations'), [!!onSelect], onSelect ? null : 15000)
+  const items = recent.data?.items.filter(chat => !projectId || chat.project_id === projectId)
+  const removal = useConversationDeletion(recent.reload, id => {
+    if (selected === id) select(items?.find(item => item.id !== id && !item.project_id)?.id)
+  })
   return <><style>{STYLES}</style><div className={'fc-workspace fc-command-workspace' + (selected || outbox.merge([], 'new').length ? ' has-task' : '')}>
     {selected ? <ConversationView key={selected} id={selected} outbox={outbox} /> : <>
       {outbox.merge([], 'new').length ? <section className="fc-conversation is-chat" aria-label="Agent 对话"><div className="fc-conversation-scroll"><GroupChatMessages id="new" messages={outbox.merge([], 'new')} /></div></section>
-        : <div className="fc-command-hero"><h2>我们聊些什么？</h2></div>}
+        : <div className="fc-command-hero">
+          <span className="fc-command-mark" aria-hidden="true"><Icon name="session" size={26} /></span>
+          <div className="fc-command-hero-body">
+            <h2>我们聊些什么？</h2>
+            <p>总控可以按需安排协作。开启「规划模式」，与总控和规划 Agent 在会议室讨论方案。</p>
+          </div>
+        </div>}
       <ChatComposer key={projectId ?? 'unassigned'} projectId={projectId} outbox={outbox} created={id => { select(id); void recent.reload() }} />
     </>}
     {!onSelect && <section className="fc-recent-commands"><h3>最近对话</h3>{recent.error && <Message error>{recent.error.message}</Message>}
-      <ul>{recent.data?.items.filter(chat => !projectId || chat.project_id === projectId).map(chat => <li key={chat.id}>
+      <ul>{items?.map(chat => <li key={chat.id}>
         <button type="button" aria-current={selected === chat.id ? 'page' : undefined} onClick={() => select(chat.id)}><Icon name="message" /><span>{chat.title}</span></button>
+        {!chat.project_id && removal.button(chat)}
       </li>)}</ul>
+      {removal.dialog}
     </section>}
   </div></>
 }
-function chatMessages(messages: ConversationMessage[]): ChatMessage[] {
-  return messages.flatMap(message => [{ key: 'chat:' + message.id, sourceKey: 'chat:' + message.id, order: message.seq * 2, at: message.created_at, author: '你', recipient: '总控',
-    text: message.text, user: true, kind: message.qq ? '来自 QQ' : '用户消息', source: '对话原文 #' + message.seq, busy: message.state === 'running',
-    pending: ['queued', 'steering', 'withdrawn'].includes(message.state),
-    status: message.state === 'steered' && message.steering ? steeringLabel(message.steering) : message.state === 'queued' ? '排队中' : message.state === 'steering' ? '正在发送引导'
-      : message.state === 'withdrawn' ? '已删除排队消息' : message.state === 'running' ? '总控正在回复' : message.state === 'cancelled' ? '已停止回复' : message.state === 'unknown' ? '接收结果未知' : undefined },
-    ...(message.assistant_messages ?? []).map(assistantChatMessage),
-    ...(message.reply || message.error ? [{ key: 'reply:' + message.id, sourceKey: 'reply:' + message.id, order: message.seq * 2 + 1, at: message.replied_at ?? message.created_at,
-      author: message.error ? '系统' : '总控', agentId: message.error ? undefined : 'orchestrator', text: message.reply ?? message.error!, blocks: message.blocks, scopeId: message.conversation_id, fileChangesRef: message.file_changes_ref, kind: message.error ? '回复失败' : '总控回复',
-      source: '对话原文 #' + message.seq, status: qqDeliveryLabel(message.qq?.delivery), failure: !!message.error }] : [])])
+function chatMessages(messages: ConversationMessage[], consultations: Consultation[] = [], projectId?: string): ChatMessage[] {
+  const byMessage = new Map<string, Consultation[]>()
+  for (const item of consultations) {
+    const list = byMessage.get(item.message_id) ?? []
+    list.push(item)
+    byMessage.set(item.message_id, list)
+  }
+  return messages.flatMap(message => {
+    const msgConsultations = byMessage.get(message.id) ?? []
+    const hasReply = !!(message.reply || message.error)
+    return [{ key: 'chat:' + message.id, sourceKey: 'chat:' + message.id, order: message.seq * 2, at: message.created_at, author: message.meeting_id ? '会议室' : '你', recipient: '总控',
+      text: message.text, user: !message.meeting_id, kind: message.meeting_id ? '讨论结论' : message.qq ? '来自 QQ' : '用户消息', source: '对话原文 #' + message.seq, busy: message.state === 'running',
+      pending: ['queued', 'steering', 'withdrawn'].includes(message.state),
+      ...(!hasReply && msgConsultations.length ? { consultations: msgConsultations } : {}),
+      status: message.state === 'steered' && message.steering ? steeringLabel(message.steering) : message.state === 'queued' ? '排队中' : message.state === 'steering' ? '正在发送引导'
+        : message.state === 'withdrawn' ? '已删除排队消息' : message.state === 'running' ? (message.waiting_consultations ? '正在协同成员处理' : '总控正在回复') : message.state === 'cancelled' ? '已停止回复' : message.state === 'unknown' ? '接收结果未知' : undefined },
+      ...(message.assistant_messages ?? []).map(assistantChatMessage),
+      ...(hasReply ? [{ key: 'reply:' + message.id, sourceKey: 'reply:' + message.id, order: message.seq * 2 + 1, at: message.failed_at ?? message.replied_at ?? message.created_at,
+        author: message.error ? '系统' : '总控', agentId: message.error ? undefined : 'orchestrator', text: message.reply ?? message.error!, blocks: message.blocks, scopeId: message.conversation_id, fileChangesRef: message.file_changes_ref, kind: message.error ? '回复失败' : '总控回复',
+        ...(msgConsultations.length ? { consultations: msgConsultations } : {}),
+        ...(message.invited_meeting_id && projectId ? { invitedMeeting: { projectId, id: message.invited_meeting_id, topic: message.invited_meeting_topic } } : {}),
+        source: '对话原文 #' + message.seq, status: qqDeliveryLabel(message.qq?.delivery), failure: !!message.error }] : [])]
+  })
 }
 function ConversationView({ id, outbox }: { id: string; outbox: MessageOutbox }) {
   const { call } = usePanel(), page = useConversationPage(id)
-  const [progressCollapsed, setProgressCollapsed] = useState(false)
+  const [drawerOpen, setDrawerOpen] = useState(() => typeof window !== 'undefined' && window.innerWidth >= 1180)
+  const [profiles, setProfiles] = useState<AgentProfile[]>()
   const [history, setHistory] = useState<ConversationMessage[]>([]), [before, setBefore] = useState<number>(), [hasOlder, setHasOlder] = useState(false)
   const [loadingOlder, setLoadingOlder] = useState(false), [historyError, setHistoryError] = useState('')
   const [references, setReferences] = useState<AttachmentRef[]>([])
   const scroll = useRef<HTMLDivElement>(null), follow = useRef(true), anchor = useRef<{ top: number; height: number }>()
   const action = useMutation(page.reload), chat = page.data?.conversation
+  useEffect(() => {
+    if (!drawerOpen || profiles !== undefined || chat?.task_id || chat?.history_task_id) return
+    let cancelled = false
+    void call('GET agent-profiles').then(value => { if (!cancelled) setProfiles(value) }, () => {})
+    return () => { cancelled = true }
+  }, [call, drawerOpen, profiles, chat?.task_id, chat?.history_task_id])
   const rows = useMemo(() => [...new Map([...history, ...(page.data?.messages ?? [])].map(message => [message.id, message])).values()].sort((a, b) => a.seq - b.seq), [history, page.data?.messages])
-  const messages = useMemo(() => outbox.merge([...chatMessages(rows), ...conversationProgressMessages(page.data?.tools?.events ?? [], id,
-    new Set(rows.filter(row => ['failed','cancelled','replied','unknown'].includes(row.state)).map(row => row.id)))], id), [rows, page.data?.tools?.events, outbox.entries, id])
+  const messages = useMemo(() => outbox.merge([...chatMessages(rows, page.data?.consultations, chat?.project_id), ...conversationProgressMessages(page.data?.tools?.events ?? [], id,
+    new Set(rows.filter(row => ['failed','cancelled','replied','unknown'].includes(row.state)).map(row => row.id)))], id), [rows, page.data?.consultations, chat?.project_id, page.data?.tools?.events, outbox.entries, id])
   useLayoutEffect(() => {
     if (!scroll.current) return
     if (anchor.current) { scroll.current.scrollTop = anchor.current.top + scroll.current.scrollHeight - anchor.current.height; anchor.current = undefined }
@@ -78,23 +115,39 @@ function ConversationView({ id, outbox }: { id: string; outbox: MessageOutbox })
     finally { setLoadingOlder(false) }
   }
   const olderAvailable = before === undefined ? page.data?.has_older : hasOlder
+  const request = page.data?.tools?.requests.find(item => item.state === 'pending')
+  const masterStatus = request ? request.method === 'item/tool/requestUserInput' ? '等待补充' : '等待审批'
+    : rows.some(row => row.state === 'running' && row.waiting_consultations) ? '协同中'
+    : rows.some(row => row.state === 'running') ? '思考中' : rows.some(row => ['queued', 'steering'].includes(row.state)) ? '排队中'
+    : ({ failed: '回复失败', cancelled: '已停止', replied: '已回复', unknown: '状态未知' } as Record<string, string>)[rows.at(-1)?.state ?? ''] ?? '待命'
   const busy = rows.some(message => ['queued', 'running', 'steering'].includes(message.state))
-  return <>{!chat?.task_id && !chat?.history_task_id && <header className="fc-section-heading fc-conversation-heading"><h2>{chat?.title ?? '正在读取对话…'}</h2><div className="fc-actions"><ProgressToggle collapsed={progressCollapsed} onChange={setProgressCollapsed} /><Button aria-label="刷新协作消息" title="刷新协作消息" icon={<Icon name="refresh" />} onClick={() => { void page.reload() }} /><TaskAttachmentList id={id} conversation toolbar toolEvents={page.data?.tools?.events}
-    onReference={file => { if (!references.some(item => item.id === file.id)) setReferences([...references, file]) }} /></div></header>}
+    || !!page.data?.consultations?.some(item => item.state === 'queued' || item.state === 'running')
+  return <>{!chat?.task_id && !chat?.history_task_id && <header className="fc-section-heading fc-conversation-heading"><h2>{chat?.title ?? '正在读取对话…'}</h2><div className="fc-actions"><Button variant="ghost" size="sm" className="fc-drawer-toggle" aria-label="概览面板" aria-expanded={drawerOpen} icon={<Icon name="team" size={14} />} onClick={() => setDrawerOpen(!drawerOpen)}>概览</Button></div></header>}
     {(page.error || action.error || historyError) && <Message error>{page.error?.message ?? (action.error || historyError)}</Message>}
     {!chat?.task_id && !chat?.history_task_id && <AttachmentProgress id={id} />}
     {olderAvailable && !chat?.task_id && !chat?.history_task_id && <Button variant="ghost" disabled={loadingOlder} onClick={() => { void older() }}>加载更早消息</Button>}
-    {!chat && messages.length > 0 && <section className="fc-conversation is-chat" aria-label="Agent 对话"><div className="fc-conversation-scroll" ref={scroll}><GroupChatMessages id={id} messages={messages} progressCollapsed={progressCollapsed} /></div></section>}
+    {!chat && messages.length > 0 && <section className="fc-conversation is-chat" aria-label="Agent 对话"><div className="fc-conversation-scroll" ref={scroll}><GroupChatMessages id={id} messages={messages} active={busy} /></div></section>}
     {chat && <>
+      {chat.project_id && <MeetingLinks project={chat.project_id} conversation={id} task={chat.task_id} />}
       {!chat.task_id && <ChatToolInbox id={id} tools={page.data?.tools} changed={page.reload} />}
       {chat.task_id || chat.history_task_id ? <TaskConversation key={chat.task_id ?? chat.history_task_id} id={(chat.task_id ?? chat.history_task_id)!} chatOnly compose={!!chat.task_id} approvals={!!chat.task_id} title={chat.title} intro={messages} toolEvents={page.data?.tools?.events}
         originalHistory={{ has_older: !!olderAvailable, loading: loadingOlder, load: older }} />
-        : <section className="fc-conversation is-chat" aria-label="Agent 对话">
-          <div className="fc-conversation-scroll" ref={scroll} onScroll={event => { const el = event.currentTarget; follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64; if (el.scrollTop < 48 && !follow.current && olderAvailable) void older() }}>
-            <GroupChatMessages id={id} messages={messages} progressCollapsed={progressCollapsed} />
+        : <div className="fc-chat-stage">
+          <div className="fc-chat-stage-main">
+            <section className="fc-conversation is-chat" aria-label="Agent 对话">
+              <div className="fc-conversation-scroll" ref={scroll} onScroll={event => { const el = event.currentTarget; follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64; if (el.scrollTop < 48 && !follow.current && olderAvailable) void older() }}>
+                <GroupChatMessages id={id} messages={messages} active={busy} />
+              </div>
+            </section>
+            <ChatComposer id={id} projectId={chat.project_id} latest={rows.at(-1)} busy={busy} outbox={outbox} references={references} setReferences={setReferences} beforeSend={() => { follow.current = true }} created={() => {}} changed={page.reload}
+              queue={rows.some(message => ['queued', 'steering'].includes(message.state)) && <ol className="fc-message-queue" aria-label="待发送消息">{rows.filter(message => ['queued', 'steering'].includes(message.state)).map(message =>
+                <QueuedMessage key={message.id} id={id} message={message} targets={page.data?.guidance?.targets ?? []} conversation changed={page.reload} />)}</ol>}
+              stop={() => { void action.mutate('POST conversations/:id/stop', { id, body: {} }) }} />
           </div>
-        </section>}
-      {!chat.task_id && <ChatComposer id={id} projectId={chat.project_id} busy={busy} outbox={outbox} references={references} setReferences={setReferences} beforeSend={() => { follow.current = true }} created={() => {}} changed={page.reload}
+          <HybridContextDrawer open={drawerOpen} scopeId={id} scopeTitle={chat.title} profiles={profiles} participants={page.data?.participants} masterStatus={masterStatus} conversation toolEvents={page.data?.tools?.events}
+            onReference={file => { if (!references.some(item => item.id === file.id)) setReferences([...references, file]) }} />
+        </div>}
+      {chat.history_task_id && !chat.task_id && <ChatComposer id={id} projectId={chat.project_id} latest={rows.at(-1)} busy={busy} outbox={outbox} references={references} setReferences={setReferences} beforeSend={() => { follow.current = true }} created={() => {}} changed={page.reload}
         queue={rows.some(message => ['queued', 'steering'].includes(message.state)) && <ol className="fc-message-queue" aria-label="待发送消息">{rows.filter(message => ['queued', 'steering'].includes(message.state)).map(message =>
           <QueuedMessage key={message.id} id={id} message={message} targets={page.data?.guidance?.targets ?? []} conversation changed={page.reload} />)}</ol>}
         stop={() => { void action.mutate('POST conversations/:id/stop', { id, body: {} }) }} />}
@@ -102,32 +155,42 @@ function ConversationView({ id, outbox }: { id: string; outbox: MessageOutbox })
   </>
 }
 type ChatSubmission = { key: string; input: ChatInput; draft: string; planning: boolean; project: string }
-function ChatComposer({ id, projectId, created, changed = async () => {}, busy = false, stop, queue, outbox, beforeSend, references = [], setReferences }: {
+function ChatComposer({ id, projectId, latest, created, changed = async () => {}, busy = false, stop, queue, outbox, beforeSend, references = [], setReferences }: {
   id?: string; projectId?: string; created: (id: string) => void; changed?: () => Promise<unknown>; busy?: boolean; stop?: () => void; queue?: ReactNode
-  outbox: MessageOutbox; beforeSend?: () => void
+  latest?: ConversationMessage; outbox: MessageOutbox; beforeSend?: () => void
   references?: AttachmentRef[]; setReferences?: Dispatch<SetStateAction<AttachmentRef[]>>
 }) {
+  const { call } = usePanel(), projects = usePoll(() => call('GET projects'), [])
   const [project, setProject] = useState(projectId ?? ''), [text, setText] = useState(''), [planning, setPlanning] = useState(false), [modelBusy, setModelBusy] = useState(false)
+  const nav = useContext(MeetingNavigation), meeting = planning || invitesPlanner(text)
   const [delivery, setDelivery] = useState<'auto' | 'queue'>('auto')
+  const currentProject = projects.data?.find(item => item.id === project)
   const form = useRef<HTMLFormElement>(null), locked = useRef(false), retrySend = useRef<(send: ChatSubmission) => void>(), attempt = useRef<ChatSubmission>()
   const action = useMutation(async () => {}), attachments = useAttachmentDraft(action.busy), permissions = usePermissionDraft()
   retrySend.current = send => { void submit({ preventDefault() {} } as FormEvent, send) }
   async function submit(event: FormEvent, resend?: ChatSubmission) {
     event.preventDefault()
-    if (locked.current || action.busy || !resend && (modelBusy || attachments.blocked || permissions.blocked || !text.trim() && !attachments.hasFiles && !references.length || planning && (!project || busy))) return
+    if (locked.current || action.busy || !resend && (modelBusy || attachments.blocked || permissions.blocked || !text.trim() && !attachments.hasFiles && !references.length || meeting && (!project || busy))) return
     let send: ChatSubmission = resend ?? { key: crypto.randomUUID(), input: { text: text.trim() || '请阅读并分析附件。', permission_mode: permissions.value,
       ...(!planning ? { delivery } : {}),
       ...(references.length ? { reference_attachment_ids: references.map(file => file.id) } : {}),
-      ...(attachments.ids.length ? { attachment_ids: attachments.ids } : {}) }, draft: text, planning, project }
+      ...(attachments.ids.length ? { attachment_ids: attachments.ids } : {}) }, draft: text, planning: meeting, project }
     if (!resend && attempt.current && JSON.stringify({ ...send, key: '' }) === JSON.stringify({ ...attempt.current, key: '' })) send = attempt.current
     attempt.current = send
     const { input, key, draft } = send, clearDraft = !resend || text === draft
+    if (send.planning) {
+      const room = await action.mutate('POST meetings', { body: { text: input.text, project_id: send.project,
+        conversation_id: id, permission_mode: input.permission_mode, attachment_ids: input.attachment_ids,
+        reference_attachment_ids: input.reference_attachment_ids } }, undefined, key)
+      if (room) { attempt.current = undefined; attachments.clear(); setReferences?.([]); setText(''); setPlanning(false); nav?.room(room.project_id, room.id) }
+      return
+    }
     locked.current = true; if (clearDraft) setText('')
     beforeSend?.()
     outbox.begin(id ?? 'new', key, input.text, '总控', input.attachment_ids?.length ?? 0, () => retrySend.current?.(send))
     const accepted = (result: { conversation: { id: string; task_id?: string }; messages: ConversationMessage[] }) => {
       const sent = result.messages.at(-1)
-      outbox.accept(key, result.conversation.id, send.planning ? ['goal:0'] : sent ? ['chat:' + sent.id] : [],
+      outbox.accept(key, result.conversation.id, sent ? ['chat:' + sent.id] : [],
         sent?.state === 'running' ? '总控正在回复' : sent?.state === 'queued' ? '排队中' : '已发送', sent?.state === 'running')
     }
     const settled = (ok: boolean) => {
@@ -146,34 +209,54 @@ function ChatComposer({ id, projectId, created, changed = async () => {}, busy =
       if (result) created(result.task.id)
       return
     }
-    const result = id ? send.planning
-      ? await action.mutate('POST conversations/:id/plan', { id, body: { ...input, ...(!projectId && send.project ? { project_id: send.project } : {}) } }, accepted, key)
-      : await action.mutate('POST conversations/:id/messages', { id, body: input }, accepted, key)
-      : await action.mutate('POST conversations', { body: { ...input, ...(send.project ? { project_id: send.project } : {}), mode: send.planning ? 'plan' : 'chat' } }, accepted, key)
+    const result = id ? await action.mutate('POST conversations/:id/messages', { id, body: input }, accepted, key)
+      : await action.mutate('POST conversations', { body: { ...input, ...(send.project ? { project_id: send.project } : {}), mode: 'chat' } }, accepted, key)
     settled(!!result)
     if (result) created(result.conversation.id)
   }
-  return <div className="fc-command-input">{queue}<form ref={form} className="fc-composer fc-chat-composer" aria-label="群聊消息" onDragOver={attachments.onDragOver} onDrop={attachments.onDrop} onSubmit={event => { void submit(event) }}>
+  async function startTeam() {
+    if (!id || !project || !latest?.team_requested) return
+    const result = await action.mutate('POST conversations/:id/plan', { id, body: { text: latest.text, project_id: project,
+      permission_mode: latest.permission_mode, reference_attachment_ids: [...new Set([...latest.attachment_ids, ...latest.reference_attachment_ids ?? []])] } })
+    if (result) { void changed(); nav?.runtime(project, id) }
+  }
+  async function startInvitedMeeting() {
+    if (!id || !project || !latest?.planner_requested) return
+    const topic = latest.planner_requested.topic + (latest.planner_requested.focus ? '\n关注点：' + latest.planner_requested.focus : '')
+    const room = await action.mutate('POST meetings', { body: { project_id: project, conversation_id: id, text: topic,
+      permission_mode: latest.permission_mode, reference_attachment_ids: [...new Set([...latest.attachment_ids, ...latest.reference_attachment_ids ?? []])] } })
+    if (room) { void changed(); nav?.room(room.project_id, room.id) }
+  }
+  return <div className="fc-command-input">{queue}
+    {latest?.team_requested && !busy && <div className="fc-actions">
+      <Button variant="outline" disabled={!project || action.busy} onClick={() => void startTeam()}>在所选项目发起协作</Button>
+    </div>}
+    {latest?.planner_requested && !busy && <div className="fc-actions">
+      <Button variant="outline" disabled={!project || action.busy} onClick={() => void startInvitedMeeting()}>在所选项目发起讨论</Button>
+    </div>}<div className="fc-sender-shell"><form ref={form} className="fc-composer fc-chat-composer" aria-label="群聊消息" onDragOver={attachments.onDragOver} onDrop={attachments.onDrop} onSubmit={event => { void submit(event) }}>
     <textarea aria-label="给总控的指令" rows={2} required={!attachments.hasFiles && !references.length} maxLength={16000} value={text} disabled={action.busy} onPaste={attachments.onPaste}
-      onChange={event => setText(event.target.value)} placeholder={planning ? '描述需要总控安排的任务…' : '和总控聊聊…'} onKeyDown={event => {
+      onChange={event => setText(event.target.value)} placeholder={meeting ? '在会议室讨论项目目标和方案…' : '和总控聊聊，或 @规划 发起讨论…'} onKeyDown={event => {
         if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit() }
       }} />
     {attachments.picker}
     {!!references.length && <ul className="fc-attachments" aria-label="本条引用附件">{references.map(file => <li key={file.id}><span>引用：{file.name}</span>
       <Button aria-label={`取消引用 ${file.name}`} disabled={action.busy} onClick={() => setReferences?.(references.filter(item => item.id !== file.id))}>移除</Button></li>)}</ul>}
-    <div className="fc-composer-tools">{attachments.addButton}<div className="fc-composer-actions"><AgentModelPicker disabled={action.busy} onBusyChange={setModelBusy} />
-      {busy && stop && <Button aria-label="停止回复" disabled={action.busy} onClick={stop}>停止回复</Button>}
-      <Button className="fc-composer-send" type="submit" variant="primary" aria-label="发送指令" disabled={action.busy || modelBusy || attachments.blocked || permissions.blocked || planning && (!project || busy) || !text.trim() && !attachments.hasFiles && !references.length} icon={<Icon name="arrow-up" size={18} />}><span className="fc-sr-only">发送</span></Button>
+    <div className="fc-composer-tools"><div className="fc-composer-actions"><AgentModelPicker disabled={action.busy} onBusyChange={setModelBusy} />
+      {busy && stop && <Button className="fc-composer-pause" aria-label="停止回复" title="停止回复" disabled={action.busy} onClick={stop} icon={<Icon name="pause" size={16} />}><span className="fc-sr-only">停止回复</span></Button>}
+      <Button className="fc-composer-send" type="submit" variant="primary" aria-label="发送指令" disabled={action.busy || modelBusy || attachments.blocked || permissions.blocked || meeting && (!project || busy) || !text.trim() && !attachments.hasFiles && !references.length} icon={<Icon name="arrow-up" size={18} />}><span className="fc-sr-only">发送</span></Button>
     </div></div>
-  </form><div className="fc-composer-context"><ProjectMenu value={project} onChange={value => { setProject(value); if (!value) setPlanning(false) }} disabled={!!id && !!projectId || action.busy} />
-    <Button className="fc-context-chip" disabled={action.busy} onClick={attachments.browse} icon={<Icon name="file" />}>文件</Button>
+  </form><div className="fc-composer-context">{attachments.addButton}
+    <ProjectMenu value={project} onChange={value => { setProject(value); if (!value) setPlanning(false) }} disabled={!!id && !!projectId || action.busy} projects={projects.data} projectsError={projects.error} reloadProjects={projects.reload} />
     <PermissionSelect value={permissions.value} onChange={permissions.onChange} disabled={action.busy || permissions.blocked} />
-    {busy && !planning && <FollowupMenu value={delivery} onChange={setDelivery} disabled={action.busy} />}
-    <label className="fc-context-chip fc-mode-switch"><input type="checkbox" checked={planning} disabled={action.busy || busy} onChange={event => setPlanning(event.target.checked)} />计划模式</label>
-  </div>
-  {planning && !project && <p className="fc-composer-hint" role="status">选择所属项目后，由总控安排计划与执行设定。</p>}
+    {busy && !meeting && <FollowupMenu value={delivery} onChange={setDelivery} disabled={action.busy} />}
+    <div className="fc-composer-context-end">
+      <ProjectEnvironmentControl project={currentProject} changed={projects.reload} disabled={action.busy} />
+      <label className="fc-context-chip fc-mode-switch"><input type="checkbox" checked={planning} disabled={action.busy || busy} onChange={event => setPlanning(event.target.checked)} />规划模式</label>
+    </div>
+  </div></div>
+  {meeting && busy && <p className="fc-composer-hint" role="status">请等待当前回复结束，再进入会议室。</p>}
+  {meeting && !project && <p className="fc-composer-hint" role="status">请选择所属项目，再进入会议室。</p>}
   {action.error && <Message error>{action.error}</Message>}
-  {!id && <div className="fc-command-suggestions"><Button variant="outline" onClick={() => { setText('自检'); setPlanning(false) }}>检查子 Agent 可达性</Button></div>}
   </div>
 }
 

@@ -73,6 +73,15 @@ createInterface({ input: process.stdin }).on('line', line => {
     if (scenario === 'steer-rejected') { send({ id, error: { code: -32001 } }); finish(); return }
     if (scenario === 'steer-lost') return
     if (scenario === 'steer-disconnect') { process.exit(0); return }
+    if (scenario === 'steer-commentary') {
+      send({ id, result: { turnId: 'native-turn' } })
+      const params = { threadId: 'native-thread', turnId: 'native-turn',
+        item: { id: 'note', type: 'agentMessage', phase: 'commentary', text: '正在比对数据。' } }
+      send({ method: 'item/completed', params })
+      send({ method: 'item/completed', params })
+      finish()
+      return
+    }
     if (scenario === 'steer-approval') {
       send({ id, result: { turnId: 'native-turn' } })
       send({ id: 900, method: 'item/commandExecution/requestApproval', params: { threadId: 'native-thread', turnId: 'native-turn', command: 'fixture-command' } })

@@ -1,7 +1,8 @@
 /** Shared cluster form actions retain their command key after uncertain failures. */
-import { useRef, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { usePanel } from './provider.tsx'
-import { Button, Icon } from './controls.tsx'
+import { Button, Icon, Modal } from './controls.tsx'
+import type { Conversation } from '../cluster/conversations.ts'
 import { ApiError } from './api.ts'
 import type { ApiRequest, ApiResponse } from '../app/api.ts'
 import type { ClusterApi } from '../app/cluster-http.ts'
@@ -32,6 +33,54 @@ export function useMutation(onChanged: () => Promise<unknown>) {
 }
 export function Message({ children, error = false }: { children: ReactNode; error?: boolean }) {
   return <div className={`fc-info${error ? ' fc-error' : ''}`} role={error ? 'alert' : 'status'}><Icon name={error ? 'alert' : 'shield'} /><div>{children}</div></div>
+}
+
+/** Pin a fresh version for confirmation. Later polling must never silently change the target. */
+export function useConversationDeletion(reload: () => Promise<void>, onDeleted: (id: string) => void) {
+  const { call } = usePanel(), action = useMutation(reload)
+  const [target, setTarget] = useState<Conversation>()
+  const [confirmedVersion, setConfirmedVersion] = useState<Conversation>()
+  const [error, setError] = useState('')
+  const [attempted, setAttempted] = useState(false)
+  useEffect(() => {
+    if (!target) return
+    let active = true
+    void call('GET conversations').then(({ items }) => {
+      if (!active) return
+      const current = items.find(item => item.id === target.id)
+      if (!current?.delete_token || current.project_id !== target.project_id) {
+        setError('对话已移除或项目归属已变化，请关闭后重新选择。')
+        void reload()
+      } else setConfirmedVersion(current)
+    }, failure => { if (active) setError(failure instanceof Error ? failure.message : '无法核对对话，请稍后重试。') })
+    return () => { active = false }
+  }, [call, reload, target])
+  const close = () => { if (!action.busy) setTarget(undefined) }
+  async function remove() {
+    if (!confirmedVersion?.delete_token) return
+    setAttempted(true)
+    const result = await action.mutate('DELETE conversations/:id', {
+      id: confirmedVersion.id, body: { expected_token: confirmedVersion.delete_token },
+    }, ({ deleted }) => { setTarget(undefined); onDeleted(deleted) })
+    if (!result) void reload()
+  }
+  const chat = confirmedVersion ?? target
+  return {
+    button: (item: Conversation) => item.delete_token && <button type="button" className="fc-conversation-delete"
+      title="删除对话" aria-label={`删除对话：${item.title}`} disabled={action.busy}
+      onClick={() => { setConfirmedVersion(undefined); setAttempted(false); setError(''); setTarget(item) }}><Icon name="trash" size={15} /></button>,
+    dialog: <Modal open={!!target} title={chat?.project_id ? '删除项目对话' : '删除普通对话'} closeLabel="关闭" className="fc-dialog"
+      onClose={close} footer={<><Button variant="outline" disabled={action.busy} onClick={close}>取消</Button>
+        <Button variant="primary" disabled={!confirmedVersion || action.busy} onClick={() => { void remove() }}>{action.busy ? '正在删除…' : '确认删除'}</Button></>}>
+      <p>删除“{chat?.title}”及其记忆？此操作无法撤销。</p>
+      {chat?.project_id
+        ? <p>将清除对话记录、专属附件副本、摘要和引用该对话的项目记忆。混合来源的条目也会移除。其他对话和项目目录中的文件会保留。</p>
+        : <p>将清除这条对话的消息、专属附件副本、临时协作记录和本地记忆。其他对话、项目记忆和原始文件会保留。</p>}
+      {(chat?.task_id || chat?.history_task_id) && <p>关联任务也会从任务中心移除，保留任务审计记录。</p>}
+      {!confirmedVersion && !error && <p role="status">正在核对对话…</p>}
+      {(error || attempted && action.error) && <Message error>{error || action.error}</Message>}
+    </Modal>,
+  }
 }
 
 /** Stop is an explicit owner command; it never requires another model call or confirmation. */

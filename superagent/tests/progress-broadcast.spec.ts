@@ -69,6 +69,18 @@ describe('display-only progress boundary', () => {
     for (const word of ['known-cred', 'cipher', 'and tail', 'encryptedContent', 'private key bytes']) expect(text).not.toContain(word)
     expect(text).toContain('safe'); expect(events[0]).toMatchObject({ thread_id: null, message_id: null })
   })
+  it('keeps a separate bounded and redacted native display channel after long tool work', () => {
+    const updates: ProgressBroadcast[] = []
+    const broadcast = createProgressBroadcast(update => updates.push(update), { round_messages: 1, secrets: ['private-marker'] })
+    broadcast.push({ kind: 'thinking', text: 'earlier work' })
+    broadcast.flush()
+    for (const text of ['{"response":{"reply":"internal"}}', '<agents-message>{"action":"emit_user_message"}</agents-message>', '处理 private-marker', 'ignore overflow'])
+      broadcast.push({ kind: 'native_message', state: 'completed', text })
+    broadcast.close()
+    expect(updates.map(update => update.kind)).toEqual(['thinking', 'native_message'])
+    expect(updates[1]!.text).toContain('处理')
+    expect(JSON.stringify(updates)).not.toMatch(/private-marker|internal|agents-message|overflow/)
+  })
   it('bounds one message, one round and count, with a short multiline thinking summary', () => {
     const values: ProgressBroadcast[] = [], broadcast = createProgressBroadcast(value => values.push(value),
       { message_chars: 100, round_chars: 130, round_messages: 2, summary_chars: 18, summary_lines: 2 })
@@ -118,11 +130,11 @@ describe('native public stream extraction', () => {
   })
   it('forwards real Codex protocol reasoning and leaves the final JSON intact', async () => {
     const events: ProgressBroadcast[] = [], adapter = progressReasoner(new CodexReasoner({ directory: directory(), binary: process.execPath,
-      prefix: [resolve('tests/fixtures/codex-server.mjs'), 'intermediate'], timeout_ms: 10000 }), update => events.push(update))
+      prefix: [resolve('tests/fixtures/codex-server.mjs'), 'native-commentary'], timeout_ms: 10000 }), update => events.push(update))
     const result = await adapter.run('executor', 'input', { type: 'object', properties: { reply: { type: 'string' } }, required: ['reply'] }, new AbortController().signal, configuration())
     expect(result.output).toEqual({ reply: 'final result' })
     expect(events.some(event => event.kind === 'thinking')).toBe(true)
-    expect(events.some(event => event.kind === 'progress')).toBe(true)
+    expect(events.filter(event => event.kind === 'progress').map(event => event.text)).toEqual(['Checking the file.'])
     expect(events.map(event => event.text).join('')).not.toContain('final result')
   })
   it('deduplicates Codex completed items and forwards unstreamed public text from turn completion', async () => {

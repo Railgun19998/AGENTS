@@ -20,7 +20,7 @@ import { GuidanceInbox, guidanceAccepted, type GuidanceInput } from './guidance-
 import { formattedRun } from './output-format.ts'
 import { visibleText } from './visible-output.ts'
 import { AgyReasoner } from './agy-reasoner.ts'
-import { reportProgress, type ProgressUpdate } from '../../cluster/progress-broadcast.ts'
+import { reportAssistantText, reportProgress, type ProgressUpdate } from '../../cluster/progress-broadcast.ts'
 
 export function claudeProgress(event: any): ProgressUpdate[] {
   if (event.type !== 'assistant' || !Array.isArray(event.message?.content)) return []
@@ -35,7 +35,7 @@ export function claudeProgress(event: any): ProgressUpdate[] {
 
 /** Streams the official CLI's own tools and retains its permission decisions and session identity. */
 export class NativeCli implements Reasoner {
-  readonly capabilities = { steer: 'native', intermediate: 'explicit', attribution: 'explicit', streaming: false } as const
+  readonly capabilities = { steer: 'native', intermediate: 'native', attribution: 'unknown', streaming: false } as const
   readonly supportsSteering = true
   constructor(private readonly runtime: 'claude_cli' | 'antigravity_cli',
     private readonly options: { directory?: string; binary?: string; prefix?: string[]; timeout_ms?: number; startup_timeout_ms?: number; idle_timeout_ms?: number } = {}) {}
@@ -74,8 +74,8 @@ export class NativeCli implements Reasoner {
           '--settings', '{"disableAllHooks":true,"autoMemoryEnabled":false}', '--no-chrome', '--disable-slash-commands', '--permission-mode', 'dontAsk'] : offline ? offline.args : ['--permission-mode', full ? 'bypassPermissions' : session.read_only ? 'plan' : mode === 'auto' ? 'auto' : 'default',
           ...full ? ['--dangerously-skip-permissions'] : session.permission_mode ? ['--permission-prompt-tool', 'stdio'] : []],
         '--append-system-prompt', instructions, ...session.resumed_thread ? ['--resume', session.resumed_thread] : []]
-    const masterTools = ['Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch']
-    if (session.purpose === 'master_readonly') args.push('--tools', masterTools.join(','), '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+    const masterTools = session.network_access ? ['Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch'] : ['Read', 'Glob', 'Grep']
+    if (session.purpose === 'master_readonly' && !offline) args.push('--tools', masterTools.join(','), '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
       '--setting-sources=', '--settings', '{"disableAllHooks":true,"autoMemoryEnabled":false}', '--no-chrome', '--disable-slash-commands')
     for (const directory of new Set((session.read_paths ?? []).map(path => dirname(path)))) args.push('--add-dir', directory)
     if (session.no_subagents) args.push('--disallowedTools', ...CLAUDE_DELEGATION_TOOLS)
@@ -91,6 +91,7 @@ export class NativeCli implements Reasoner {
     let result: ReasoningResult | undefined, failure: Error | undefined, bytes = 0, thread = '', initialized = false, stopping: Promise<void> | undefined
     const guidance = new GuidanceInbox(), guided = new Map<string, GuidanceInput>()
     let inputClosed = false, guidanceCount = 0
+    const shownMessages = new Set<string>()
     const fail = (message: string) => { failure ??= new Error(message); stopping ??= stopOwnedProcess(child) }
     const onAbort = () => fail('原生调用已取消。')
     signal.addEventListener('abort', onAbort, { once: true }); if (signal.aborted) onAbort()
@@ -160,10 +161,14 @@ export class NativeCli implements Reasoner {
         if (['assistant', 'user', 'system'].includes(event.type)) {
           const progress = claudeProgress(event)
           for (const update of progress) if (update.kind === 'thinking') reportProgress(configuration, update)
-          if (event.type === 'assistant') for (const block of event.message?.content ?? []) if (block.type === 'text' && typeof block.text === 'string') {
+          if (event.type === 'assistant' && Array.isArray(event.message?.content)) {
             const source = { thread_id: thread, message_id: event.message?.id }
-            const text = visibleText(block.text, configuration, source)
-            if (progress.some(update => update.kind === 'progress')) reportProgress(configuration, { ...source, kind: 'progress', text, state: 'completed' })
+            const blocks = event.message.content.filter((block: any) => block.type === 'text' && typeof block.text === 'string')
+            const text = blocks.map((block: any) => visibleText(block.text, configuration, source)).join('')
+            if (text && progress.some(update => update.kind === 'progress') && !shownMessages.has(source.message_id)) {
+              if (source.message_id) shownMessages.add(source.message_id)
+              reportAssistantText(configuration, guidanceCount > 0, text, thread, source.message_id)
+            }
           }
           if (event.type === 'assistant' && event.message?.usage && event.message?.id) reportUsage(event.message.usage, event.message.id)
           // Process text has its own channel and must not enter native-tool memory/audit receipts.
@@ -173,12 +178,20 @@ export class NativeCli implements Reasoner {
         }
         else if (event.type === 'result') {
           const value = event
-          reportUsage(value?.usage)
+          const modelEntries = value?.modelUsage && typeof value.modelUsage === 'object' ? Object.entries<any>(value.modelUsage) : []
+          const matchedEntry = model ? modelEntries.find(([name]) => name === model) : undefined
+          const ctxWindow = (matchedEntry?.[1] ?? modelEntries.find(([, info]) => typeof info?.contextWindow === 'number' && info.contextWindow > 0)?.[1])?.contextWindow
+          reportUsage(value?.usage, undefined, {
+            ...(typeof ctxWindow === 'number' && Number.isSafeInteger(ctxWindow) && ctxWindow > 0 ? { context_window: ctxWindow } : {}),
+            aggregate: typeof value.num_turns === 'number' && value.num_turns > 1,
+          })
           if (result && !guidanceCount || offline && !initialized || value.is_error || value.subtype !== 'success') { fail('原生 CLI 未成功结束。'); return }
           const output = value.structured_output ?? value.result
           const refused = 'Claude 原生权限策略拒绝了部分工具；被拒绝的操作未执行，请核对工具记录。'
-          result = { output: value.permission_denials?.length ? session.no_subagents
-            ? { response: { title: '工具权限未获批准', reply: refused } } : { state: 'blocked', summary: refused } : output,
+          result = { output: value.permission_denials?.length
+            ? configuration?.prompt_purpose === 'meeting' ? { text: refused, next: 'user', draft: '' }
+              : configuration?.prompt_purpose === 'consultation' ? { state: 'blocked', reply: refused, evidence: [], read_scope: [], limitations: '存在未获批准的只读范围外工具请求，已阻止。' }
+              : session.no_subagents ? { response: { title: '工具权限未获批准', reply: refused } } : { state: 'blocked', summary: refused } : output,
             thread_id: thread, turn_id: `${thread}:${value.uuid ?? value.num_turns ?? 1}`, ...(value.permission_denials?.length ? { native_output: false as const } : {}) }
           session.event('native.result', { thread_id: thread, usage: value.usage ?? null })
           if (!inputClosed) { inputClosed = true; observe?.(undefined); child.stdin.end() }

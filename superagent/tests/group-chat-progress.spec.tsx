@@ -44,7 +44,7 @@ async function render(node: ReactNode) {
 async function task() {
   await render(<TaskConversation id="task" chatOnly approvals={false} />)
 }
-async function refresh() { await click('刷新协作消息') }
+async function refresh() { await act(async () => { document.dispatchEvent(new Event('visibilitychange')); await new Promise(resolve => setTimeout(resolve, 0)) }) }
 
 beforeEach(() => {
   events = []; tools = []; localStorage.clear()
@@ -114,10 +114,12 @@ it('renders each collaboration broadcast in chronological order beside formal re
     event(3, 'collaboration.progress', { ...worker(2), ...broadcast('第三条', 'thinking') })]
   await task()
   expect(previews().map(item => item.textContent)).toEqual(['第一条', '第二条', '第三条'])
-  expect(rows().map(item => item.dataset.messageKey)).toEqual(['event:1', 'event:2', 'event:3', 'event:4'])
+  expect([...log().querySelectorAll<HTMLLIElement>('[data-message-key]')].map(item => item.dataset.messageKey)).toEqual(['event:1', 'event:2', 'event:3', 'event:4'])
+  expect(log().querySelectorAll('.fc-thought-chain')).toHaveLength(1)
+  expect(log().querySelector('.fc-thought-chain-body')).toBeTruthy()
   expect(log().querySelectorAll('.fc-progress-label')).toHaveLength(3)
   expect(log().textContent).toContain('过程同步'); expect(log().textContent).toContain('思考摘要')
-  expect(rows()[3]!.classList.contains('is-progress')).toBe(false)
+  expect(rows()[1]!.classList.contains('is-progress')).toBe(false)
   expect(log().querySelector('.fc-message-mask')).toBeTruthy()
 })
 
@@ -132,7 +134,7 @@ it('uses the same numbered short task header for commands, starts, replies and r
     expect(tag.textContent).toBe('#1 ' + Array.from(longTitle).slice(0, 12).join('') + '…')
     expect(tag.title).toBe(longTitle)
   }
-  expect(rows()[4]!.querySelector('header')?.textContent).toContain('执行员·#1')
+  expect(rows()[4]!.querySelector('.fc-thought-step-meta')?.textContent).toContain('执行员·#1')
   expect(rows()[4]!.textContent).toContain('第 3 次')
   expect(log().querySelectorAll('.fc-work-attempt')).toHaveLength(1)
   await click(previews()[0]!)
@@ -150,7 +152,7 @@ it('highlights all messages for a ticket across reruns and cancels on another cl
   expect(log().querySelectorAll('.is-work-item-selected')).toHaveLength(3)
   expect(log().querySelectorAll('.is-work-item-muted')).toHaveLength(1)
   expect(log().querySelectorAll('.fc-work-item-tag[aria-pressed="true"]')).toHaveLength(3)
-  expect(rows()[0]!.dataset.workColor).not.toBe(rows()[3]!.dataset.workColor)
+  expect(rows()[0]!.dataset.workColor).not.toBe(log().querySelector<HTMLLIElement>('[data-message-key="event:4"]')!.dataset.workColor)
   await click(tag)
   expect(log().querySelectorAll('.is-work-item-selected, .is-work-item-muted')).toHaveLength(0)
 })
@@ -178,18 +180,26 @@ it('bounds a long single-line preview even when no server summary is present', a
   expect(document.querySelector('.fc-message-preview')?.textContent).toBe(text)
 })
 
-it('collapses broadcasts from the task toolbar, retains replies and includes new broadcasts on expansion', async () => {
+it('collapses broadcasts from the ThoughtChain card without a top-right toggle, retains replies and includes new broadcasts on expansion', async () => {
   events = [event(1, 'collaboration.progress', { ...worker(), ...broadcast('初始同步') }),
     event(2, 'collaboration.reply', { ...worker(), text: '回复原文', state: 'ready' })]
   await task()
-  await click('折叠过程播报')
-  expect(button('展开过程播报').getAttribute('aria-pressed')).toBe('true')
+  expect(button('折叠过程播报')).toBeUndefined()
+  await click('收起')
+  expect(button('展开').getAttribute('aria-expanded')).toBe('false')
   expect(previews()).toHaveLength(0); expect(log().querySelector('.fc-message-mask')).toBeTruthy()
   events.push(event(3, 'collaboration.progress', { ...worker(), ...broadcast('折叠期间的新同步') }))
   await refresh()
-  expect(previews()).toHaveLength(0)
-  await click('展开过程播报')
+  expect(previews()).toHaveLength(1)
+  await click('展开')
   expect(previews().map(item => item.textContent)).toEqual(['初始同步', '折叠期间的新同步'])
+})
+
+it('shows the failure time separately from submission and preserves old rows without a failure time', async () => {
+  const failed = { ...page.messages[0]!, state: 'failed' as const, reply: undefined, replied_at: undefined, error: '启动失败' }
+  page.messages = [{ ...failed, failed_at: at(26) }, { ...failed, id: 'legacy', seq: 2, created_at: at(30) }]
+  await render(<WorkspacePage conversationId="chat" onSelect={() => {}} />)
+  expect(rows().map(row => row.querySelector('time')?.dateTime)).toEqual([at(0), at(26), at(30), at(30)])
 })
 
 it('merges ordinary conversation progress incrementally without duplicates or a #1 label', async () => {
@@ -197,18 +207,32 @@ it('merges ordinary conversation progress incrementally without duplicates or a 
     { type: 'conversation.progress', at: at(2), agent_name: '总控', message_id: 'input', progress: broadcast('聊天同步') }]
   await render(<WorkspacePage conversationId="chat" onSelect={() => {}} />)
   expect(previews().map(item => item.textContent)).toEqual(['聊天同步'])
-  expect(rows().map(item => item.dataset.messageKey)).toEqual(['chat:input', 'progress:chat:1', 'reply:input'])
+  expect([...log().querySelectorAll<HTMLLIElement>('[data-message-key]')].map(item => item.dataset.messageKey)).toEqual(['chat:input', 'progress:chat:1', 'reply:input'])
   expect([...log().querySelectorAll('header')].map(item => item.textContent).join('')).not.toContain('#1')
   expect(log().querySelector('.fc-work-item-tag')).toBeNull()
   const first = previews()[0]
   tools.push({ type: 'conversation.progress', at: at(3), agent_name: '总控', message_id: 'input', progress: broadcast('聊天思考', 'thinking') })
   await refresh()
   expect(previews().map(item => item.textContent)).toEqual(['聊天同步', '聊天思考'])
+  expect(log().querySelectorAll('.fc-thought-chain')).toHaveLength(1)
   expect(previews()[0]).toBe(first)
   await refresh(); expect(previews()).toHaveLength(2)
-  await click('折叠过程播报')
+  expect(button('折叠过程播报')).toBeUndefined()
+  await click('收起')
   expect(previews()).toHaveLength(0); expect(log().textContent).toContain('正式回复')
-  await click('展开过程播报'); expect(previews()).toHaveLength(2)
+  await click('展开'); expect(previews()).toHaveLength(2)
+})
+
+it('displays native text outside the collapsed work record, as literal text with no invented input attribution', async () => {
+  const messages = conversationProgressMessages([
+    { type: 'conversation.progress', at: at(1), progress: broadcast('思考', 'thinking') },
+    { type: 'conversation.progress', at: at(2), progress: { ...broadcast('正在检查 <img src=x>'), kind: 'native_message', state: 'completed' } },
+  ], 'first')
+  await render(<GroupChatMessages id="first" messages={messages} />)
+  const item = container.querySelector('[data-message-key="progress:first:1"]')!
+  expect(item.textContent).toContain('正在检查 <img src=x>')
+  expect(item.querySelector('img')).toBeNull()
+  expect(item.textContent).toContain('原生消息')
 })
 
 it('keeps identical ordinary progress paragraphs as separate bubbles and leaves input events unchanged', () => {

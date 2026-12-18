@@ -292,7 +292,7 @@ it('lets the master forward once to the original live worker and deduplicates HT
   await h.effects.idle('master_message'); await h.effects.idle('launch')
   expect(message(h, d.task.id, replies[0]!.body.id)).toMatchObject({ state: 'replied', forwarded: { state: 'delivered' } })
   expect(protocol(h).filter(row => row.method === 'turn/start')).toHaveLength(1)
-  expect(protocol(h).filter(row => row.method === 'turn/steer')).toMatchObject([{ params: { expectedTurnId: 'native-turn', input: [{ text: expect.stringContaining(body.text + '\n[AGENTS input_id=') }] } }])
+  expect(protocol(h).filter(row => row.method === 'turn/steer')).toMatchObject([{ params: { expectedTurnId: 'native-turn', input: [{ text: body.text }] } }])
   expect(h.engine.taskGroup(d.task.id, 'local-owner').work_items).toMatchObject([{ attempts: 1, outcome: 'completed' }])
   const { revoked_at, ...preservedGrant } = h.store.cluster.grants.get(grant!.id)!
   expect(preservedGrant).toEqual(grant)
