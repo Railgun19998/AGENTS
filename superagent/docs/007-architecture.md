@@ -804,7 +804,7 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `tests/member-telemetry-ui.spec.tsx` | Actual participant filtering, per-agent status and usage details |
 | `tests/chat-memory.spec.ts` | Ordinary-chat 5000-character eligibility, six-hour idle extraction, backfill, history references, race rejection, retries, batching and deletion with and without a project |
 | `tests/consultations.spec.ts`, `managed-collaboration-ui.spec.tsx` | Consultation lifecycle, isolation, membership and chat controls |
-| `tests/meetings.spec.ts`, `managed-meetings.spec.ts`, `meetings-ui.spec.tsx` | Meeting lifecycle, planner invitations, independent probes and confirmation in the workbench |
+| `tests/meetings.spec.ts`, `managed-meetings.spec.ts`, `meetings-autonomy.spec.ts`, `meetings-ui.spec.tsx` | Meeting lifecycle, autonomous turn-taking, draft history, planner invitations, independent probes and confirmation in the workbench |
 | `tests/runtime-prompt-alignment.spec.ts` | Runtime prompt consistency, read-only operation and network permissions |
 | `tests/cluster-history.spec.ts` | Master history response loop, same-title project separation, original-ID and reference checks, scoped worker handoff, legacy assignment/reopen and zero-query direct replies |
 | `tests/cluster-project-purge.spec.ts` | Permanent archived-project deletion, complete record and cached-original cleanup, other-project preservation, confirmation, active-work guard, idempotency and rollback |

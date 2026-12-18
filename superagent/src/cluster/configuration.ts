@@ -23,7 +23,7 @@ import type { AgentModels, RuntimeModels, RuntimeCatalog } from './configuration
 import { runtimeModels } from './runtime-models.ts'
 import { AgentRoleSchema, RuntimeIdSchema } from './schema.ts'
 import { PermissionModeSchema } from './workflow-permissions.ts'
-import { defaultAgentMd, masterAgentMd, LEGACY_DESCRIPTIONS, LEGACY_INSTRUCTIONS } from './agent-defaults.ts'
+import { defaultAgentMd, masterAgentMd, LEGACY_DESCRIPTIONS, LEGACY_INSTRUCTIONS, PLANNER_DEFAULT_INSTRUCTIONS } from './agent-defaults.ts'
 import { DshReasoner } from '../executor/adapters/dsh-reasoner.ts'
 import { runtimeUsage, type UsageSource } from './runtime-usage.ts'
 import type { ProviderUsage } from './usage-model.ts'
@@ -90,7 +90,7 @@ export class ClusterSettings {
       settings.agents.splice(1, 0, { id: 'planner', role: 'planner', name: '规划', version: 0, enabled: true,
         runtime: master.runtime, model: master.model, skills: [], prompts: [],
         description: '与用户和总控讨论需求、技术路线、里程碑和验收标准。',
-        agent_md: '你是规划 Agent。独立审视方案，指出风险和分歧，向用户或总控提问。维护完整规划草稿，不代替用户决策，不派发或执行任务。' })
+        agent_md: PLANNER_DEFAULT_INSTRUCTIONS })
     }
     return { ...settings, agents: settings.agents.map(agent => ({ ...agent,
       name: agent.role === 'reporter' && agent.name === '汇报' ? ROLE_NAMES.reporter! : agent.name,

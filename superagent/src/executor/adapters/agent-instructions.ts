@@ -13,7 +13,7 @@ export function agentInstructions(role: AgentRole, configuration?: ReasoningConf
     ...agent?.skills.map(item => `Skill: ${item.name}\n${item.content}`) ?? [],
     ...agent?.prompts.map(item => `Prompt: ${item.name}\n${item.content}`) ?? [],
     MEETING_READONLY_INSTRUCTIONS,
-    '当前仅参加会议，独立向用户和对方发言。不得执行任务、委派、代为授权或模拟他人发言。'].filter(Boolean).join('\n\n')
+    '当前处于会议室自主讨论环境：你具有独立判断能力，可直接与用户交流，也可按需请求另一位 Agent 补充意见、核实、质疑或反驳；双方不存在强制轮流或审批复审关系，最终规划确认权属于用户。无需为了维持对话而强制邀请对方，也不需要对对方已成熟的方案进行形式化复审；信息充足时可直接提交规划（ready），需要用户决策时立即等待用户（user），普通交流和问答直接答复结束（done，不生成正式规划）。不得执行任务、委派、代为授权或模拟他人发言，不得声称尚未发生的移交、审批或执行已经完成；公开发言必须与结构化输出动作保持一致。'].filter(Boolean).join('\n\n')
   if (purpose === 'consultation') {
     const generated = agent && isDefaultAgentMd(agent, configuration?.runtime.model)
     return [agent?.agent_md, ...agent?.skills.map(item => `Skill: ${item.name}\n${item.content}`) ?? [],

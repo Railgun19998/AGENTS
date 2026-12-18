@@ -15,7 +15,9 @@ export const MeetingNavigation = createContext<{
   runtime: (project: string, conversation: string) => void
 } | undefined>(undefined)
 export const invitesPlanner = (text: string) => /^(?:@总控[\s，、,]*)?@规划/.test(text.trim())
-const states = { discussing: '讨论中', paused: '已暂停', waiting: '等待回复', ready: '待确认', transferred: '已转执行', ended: '已结束' }
+const states: Record<Meeting['state'], string> = {
+  discussing: '讨论中', paused: '已暂停', waiting: '等待回复', idle: '已回复', ready: '待确认', transferred: '已转执行', ended: '已结束',
+}
 
 export function InvitedMeetingCard({ project, meetingId, topic }: { project: string; meetingId: string; topic?: string }) {
   const nav = useContext(MeetingNavigation), { call } = usePanel()
@@ -119,7 +121,7 @@ function Room({ project, id, source, open, toggle, reload }: { project: string; 
         <span className="fc-command-mark" aria-hidden="true"><Icon name="team" size={26} /></span>
         <div className="fc-room-empty-body">
           <h2>一起讨论项目方案</h2>
-          <p>总控评估可行性，规划 Agent 梳理需求和取舍。你可以随时插话，或输入 @ 指定一方回答。</p>
+          <p>总控与规划 Agent 各自独立判断并按需协作：默认由总控先回应，需要时再邀请规划 Agent，或输入 @总控 / @规划 / @总控 @规划 指定发言。</p>
           {source && <p className="fc-room-source-note">将带入原对话和任务进度。讨论期间，已有执行仍按原状态进行。</p>}
           <div className="fc-room-participants" aria-label="会议参与角色">
             <span className="fc-room-role-pill">总控 · 评估可行性</span>
@@ -141,10 +143,11 @@ function Room({ project, id, source, open, toggle, reload }: { project: string; 
           </div>
           {entry.files?.length ? <small className="fc-room-entry-files">附件 · {entry.files.join('、')}</small> : null}
           {entry.receipts?.length ? <details className="fc-room-receipts"><summary>调查记录（{entry.receipts.length}）</summary><ul>{entry.receipts.map((item, j) => <li key={j}><span>{item.kind}</span> · <code>{item.tool}</code></li>)}</ul></details> : null}
-          {entry.draft && <details className="fc-room-draft"><summary>查看本轮草稿</summary><MessageContent text={entry.draft} scopeId={m.id} /></details>}
+          {entry.draft && <details className="fc-room-draft"><summary>查看本轮草稿{entry.draft_version ? `（v${entry.draft_version}）` : ''}</summary><MessageContent text={entry.draft} scopeId={m.id} /></details>}
         </div>
       </article>)}</div>}
       {running && <div className="fc-room-status-row" role="status" aria-live="polite"><MessageStatus text={`${m?.speaker === 'planner' ? '规划 Agent' : '总控'} 正在发言`} active /></div>}
+      {m?.state === 'waiting' && <p className="fc-room-notice" role="status">正在等待你的回复或决定，请直接在下方输入。</p>}
       {m?.state === 'paused' && !m.remaining && <p className="fc-room-notice">已达到本轮发言上限，可继续讨论或请总控总结。</p>}
       {m?.error && <div className="fc-room-notice"><Message error>{m.error}</Message></div>}
     </div>
@@ -185,13 +188,23 @@ function Room({ project, id, source, open, toggle, reload }: { project: string; 
         </div>}
       </div>
     </div>
-    <Modal open={!!review} closeLabel="关闭" title="项目规划" className="fc-dialog fc-room-review-dialog" onClose={() => setReview(undefined)}
+    <Modal open={!!review} closeLabel="关闭" title={review?.draft_version ? `项目规划（v${review.draft_version}）` : '项目规划'} className="fc-dialog fc-room-review-dialog" onClose={() => setReview(undefined)}
       footer={review && <>
         <Button variant="outline" disabled={action.busy} onClick={() => setReview(undefined)}>关闭</Button>
         {review.state === 'ready' && <Button variant="primary" disabled={action.busy || review.version !== m?.version || review.task_version !== m?.task_version} onClick={() => void act('confirm')}>确认规划并转入运行时</Button>}
       </>}>
-      {review && <><MessageContent text={review.draft!} scopeId={review.id} />
-        {review.state === 'ready' && <p className="fc-room-review-note">{review.task_id ? '确认后将停止原工作项，在原任务中重新生成执行计划。' : '确认后将交由总控制定执行计划。'}执行计划和范围仍需审批。</p>}</>}
+      {review && <>
+        {review.draft_author && <p className="fc-room-review-note">当前有效版本：v{review.draft_version ?? 1} · 提交方：{review.draft_author === 'planner' ? '规划 Agent' : '总控'}</p>}
+        <MessageContent text={review.draft!} scopeId={review.id} />
+        {review.draft_history && review.draft_history.length > 1 && <details className="fc-room-draft">
+          <summary>历史草稿版本（共 {review.draft_history.length} 版）</summary>
+          {review.draft_history.slice().reverse().map(rev => <div key={rev.version} className="fc-room-draft-version">
+            <p className="fc-room-review-note">v{rev.version} · {rev.author_name} · {new Date(rev.at).toLocaleTimeString('zh-CN', { hour12: false })}</p>
+            <MessageContent text={rev.content} scopeId={review.id} />
+          </div>)}
+        </details>}
+        {review.state === 'ready' && <p className="fc-room-review-note">{review.task_id ? '确认后将停止原工作项，在原任务中重新生成执行计划。' : '确认后将交由总控制定执行计划。'}执行计划和范围仍需审批。</p>}
+      </>}
     </Modal>
     <Modal open={deleting} closeLabel="关闭" title="删除会议" className="fc-dialog" onClose={() => { if (!action.busy) setDeleting(false) }}
       description="永久删除这场讨论和草稿，已移交的任务及原对话保留。"

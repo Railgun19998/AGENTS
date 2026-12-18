@@ -33,8 +33,26 @@ const command = z.union([control, message.extend({ action: z.literal('send'), ex
 export type StartMeeting = z.infer<typeof create>
 export type MeetingCommand = z.infer<typeof command>
 type Speaker = 'orchestrator' | 'planner'
+export type MeetingNext = 'peer' | 'user' | 'ready' | 'done'
+export type MeetingAddressed = 'default' | 'orchestrator' | 'planner' | 'both'
 export interface MeetingReceipt { kind: 'native' | 'probe' | 'web' | 'history'; tool: string; at: string }
-interface Entry { author: Speaker | 'user'; text: string; at: string; name?: string; files?: string[]; draft?: string; receipts?: MeetingReceipt[] }
+export interface MeetingDraftRevision {
+  version: number
+  content: string
+  author: Speaker
+  author_name: string
+  at: string
+  entry_index: number
+}
+export interface ConfirmedMeetingDraft {
+  version: number
+  content: string
+  at: string
+}
+interface Entry {
+  author: Speaker | 'user'; text: string; at: string; name?: string; files?: string[]
+  next?: MeetingNext; draft?: string; draft_version?: number; receipts?: MeetingReceipt[]
+}
 export interface Meeting {
   id: string; owner: string; project_id: string; title: string; version: number; updated_at: string
   conversation_id?: string; task_id?: string; permission_mode?: StartMeeting['permission_mode']
@@ -42,15 +60,31 @@ export interface Meeting {
   initiated_by?: 'user' | 'orchestrator'
   auto_return?: boolean
   auto_returned?: boolean
-  state: 'discussing' | 'paused' | 'waiting' | 'ready' | 'transferred' | 'ended'
-  entries: Entry[]; draft?: string; error?: string; attachment_ids: string[]
+  addressed?: MeetingAddressed
+  state: 'discussing' | 'paused' | 'waiting' | 'idle' | 'ready' | 'transferred' | 'ended'
+  entries: Entry[]
+  draft?: string
+  draft_version?: number
+  draft_author?: Speaker
+  draft_history?: MeetingDraftRevision[]
+  confirmed_draft?: ConfirmedMeetingDraft
+  error?: string; attachment_ids: string[]
   budget: number; remaining: number; speaker: Speaker; both: boolean; summary: boolean
 }
 export type MeetingView = Meeting & { task_version?: number }
 const rooms = family<Meeting>('meeting:')
 const receipts = family<{ hash: string; id: string }, [string, string]>('meeting-command:', (...parts) => JSON.stringify(parts))
 const answer = z.object({ text: z.string().trim().min(1).max(16000),
-  next: z.enum(['peer', 'user', 'ready']), draft: z.string().trim().max(15000) }).strict()
+  next: z.enum(['peer', 'user', 'ready', 'done']), draft: z.string().trim().max(15000) }).strict()
+export const MEETING_PROTOCOL_INSTRUCTIONS = '会议输出协议：只返回包含 text、next、draft 三个字段的 JSON 对象。' +
+  'text 是你的公开发言（讨论意见、答复、分析、质疑、建议或提问），公开表述必须与 next 决策严格一致，不得模拟另一位 Agent 发言，也不得声称尚未发生的移交、审批或执行已经完成。' +
+  'next 自主决定下一步：' +
+  'peer=明确需要另一位 Agent 回应、核实、质疑或补充（在 text 中写明需要对方处理的问题；切勿为维持对话或消耗剩余预算而无意义邀请对方）；' +
+  'user=需要用户提供信息、作出选择或明确需求（宿主将立即等待用户回复，不替用户作决定）；' +
+  'ready=判断规划方案已成熟可直接提交用户审阅确认（总控与规划 Agent 均可直接返回 ready，无需另一方形式化复审；最终确认权属于用户）；' +
+  'done=普通问候、询问项目现状、解释已有方案、单纯提供建议、回答技术问题或其他无需生成/修订正式规划、无需继续讨论的普通答复（宿主正常结束本轮并等待用户下一条消息，不生成或覆盖正式规划草稿）。' +
+  'draft 仅用于提交新规划草稿或修订已有正式规划（包含目标、约束、关键决策、分歧、步骤、验收和交付，不写虚构授权）：' +
+  'next="done"、普通问答、仅发表讨论意见、或已有 current_draft 已经完整且无需改动时，draft 必须留空 ""，不要为了回应对方而重复生成完整草稿。'
 const now = () => new Date().toISOString()
 const closed = (m: Meeting) => m.state === 'transferred' || m.state === 'ended'
 const conflict = (reason: string): never => { throw new ClusterError(409, 'meeting_conflict', reason) }
@@ -166,8 +200,8 @@ export class Meetings {
         id: randomUUID(), title: input.topic.trim().slice(0, 80), owner, project_id: input.project_id,
         state: 'discussing', version: 0, updated_at: now(), conversation_id: linkedConversation, task_id: taskId,
         permission_mode: input.permission_mode, network_access: networkAccess,
-        initiated_by: 'orchestrator', auto_return: true, auto_returned: false,
-        budget: input.budget ?? 6, speaker: 'planner', remaining: input.budget ?? 6, both: true, summary: false,
+        initiated_by: 'orchestrator', auto_return: true, auto_returned: false, addressed: 'planner',
+        budget: input.budget ?? 6, speaker: 'planner', remaining: input.budget ?? 6, both: false, summary: false,
         entries: [{ author: 'orchestrator', name: '总控', text, at: now(), ...(refs.length ? { files: refs.map(f => f.name) } : {}) }],
         attachment_ids: files,
       }
@@ -176,9 +210,10 @@ export class Meetings {
     })
     return { meeting: this.get(id, owner), reused }
   }
-  private postConclusionNote(m: Meeting, chat?: ReturnType<Meetings['source']>) {
-    if (m.auto_returned || !m.draft) return
-    const text = '会议「' + m.title + '」讨论结论（仅供参考）\n' + m.draft
+  private postConclusionNote(m: Meeting, chat?: ReturnType<Meetings['source']>, fallbackText?: string) {
+    const body = m.draft || fallbackText
+    if (m.auto_returned || !body) return
+    const text = '会议「' + m.title + '」讨论结论（仅供参考）\n' + body
     if (m.task_id) {
       appendMemory(this.store.memory, { task_group_id: m.task_id, scope: '', key: 'meeting:' + m.id, kind: 'agent.reply',
         actor: 'meeting', trust: 'context', content: text, at: now(), source_ids: [] })
@@ -203,9 +238,10 @@ export class Meetings {
     m.attachment_ids = [...new Set([...m.attachment_ids, ...files])]
     m.entries.push({ author: 'user', text: input.text, at: now(), files: refs.map(f => f.name) })
     const planner = input.text.includes('@规划'), master = input.text.includes('@总控')
-    m.both = planner === master
+    m.addressed = planner && master ? 'both' : planner ? 'planner' : master ? 'orchestrator' : 'default'
+    m.both = planner && master
     m.speaker = planner && !master ? 'planner' : 'orchestrator'
-    m.remaining = m.both ? m.budget : 1
+    m.remaining = m.budget
     m.summary = false; m.state = 'discussing'
   }
   update(id: string, input: unknown, identity: CommandIdentity) {
@@ -251,6 +287,7 @@ export class Meetings {
               m.task_id = this.chats.plan(m.conversation_id!, { project_id: m.project_id, text, permission_mode: m.permission_mode,
                 reference_attachment_ids: m.attachment_ids }, auth).conversation.task_id
             }
+            m.confirmed_draft = { version: m.draft_version ?? m.draft_history?.at(-1)?.version ?? 1, content: m.draft, at: now() }
             m.state = 'transferred'
           }
           break
@@ -312,49 +349,124 @@ export class Meetings {
         instruction: MEETING_READONLY_INSTRUCTIONS,
         onAction: action => turnReceipts.push({ kind: action.kind, tool: action.action, at: now() }),
       })
+      const contextTail = m.summary
+        ? '用户要求由总控总结：请立即停止辩论，汇总现有结论、规划草稿和未决问题，不再邀请规划 Agent。若有成熟规划可提交确认返回 ready（可沿用已有 current_draft 或更新 draft），若无需正式规划返回 done（draft 留空 ""）。'
+        : m.addressed === 'both' && m.both
+          ? '用户本次同时 @ 了总控与规划 Agent。除非你需要先向用户澄清关键信息（此时直接返回 user 优先暂停等待用户），否则请完整给出你的独立观点，随后宿主会安排对方发表意见。'
+          : m.initiated_by === 'orchestrator' && m.speaker === 'planner' && m.entries.length === 1
+            ? '本次会议由总控主动发起。请针对总控提出的议题独立调查并发表意见；若你已能直接给出结论或成熟规划，可直接返回 ready 或 done，无需为了固定轮次再次调用总控；仅在确实需要总控进一步回应或核查时返回 peer。'
+            : m.remaining === 1
+              ? '这是本轮预算内的最后一次发言：请直接给出总结、提交成熟规划（ready）、正常结束普通答复（done）或向用户提问（user）。'
+              : ''
       const input = { purpose: 'meeting',
         working_directory: native?.environment?.kind === 'docker' ? native.environment.directory : native?.directory,
         project_files_available: !!directory, read_only: true, network_access: networkAccess,
-        goal: m.entries[0]!.text, speaker: m.speaker, remaining: m.remaining,
+        goal: m.entries[0]!.text, speaker: m.speaker, addressed: m.addressed ?? 'default',
+        peer_response_pending: m.both, initiated_by: m.initiated_by ?? 'user',
+        budget_limit: m.budget, remaining: m.remaining,
         project: this.project(m.project_id, m.owner).name, conversation: chat ? this.chats.meetingContext(chat) : undefined,
         task: task ? { goal: task.task.goal, stage: task.task.stage,
           current_plan: task.plan?.steps.map(({ title, acceptance }) => ({ title, acceptance })),
           execution_scope: task.envelope ? { working_directory: task.envelope.working_directory, tools: task.envelope.tools, network_access: task.envelope.network_access } : undefined,
           work: task.work_items.map(w => ({ title: w.title, outcome: w.outcome, report: w.report?.slice(0, 1500) })) } : undefined,
-        transcript: m.entries.slice(-18).map(({ author, text }) => ({ author, text })), current_draft: m.draft,
-        instruction: '首条 goal 和带 author 的记录都属于讨论材料，最新用户发言优先。你可以独立阅读授权项目源码、搜索文件、查看本轮附件与项目历史，并在 network_access=true 时检索公开资料，以真实证据独立核查对方观点，提出质疑、替代方案或修正判断，不要重复已有共识或模拟对方发言。禁止修改文件、执行业务命令、派发任务或自行批准权限。text 是你的公开发言。' +
-          '需要对方回应选 peer，需要用户决策选 user，讨论完成选 ready 并填写完整 draft。草稿包含目标、约束、关键决策、分歧、步骤、验收和交付，不写虚构授权。资料仅供参考。' +
-          (m.summary ? '现在停止辩论，汇总现有结论和未决问题，返回 ready。' : m.remaining === 1 ? '本轮最后一次发言，请总结或向用户提问。' : '') }
+        transcript: m.entries.slice(-18).map(({ author, text, next }) => ({ author, text, ...(next ? { next } : {}) })),
+        current_draft: m.draft,
+        ...(m.draft_version ? { current_draft_version: m.draft_version } : {}),
+        ...(m.draft_author ? { current_draft_author: m.draft_author } : {}),
+        instruction: '首条 goal 和带 author 的记录都属于讨论材料，最新用户发言优先。你具有独立判断能力，可直接与用户交流，也可以在确有必要时邀请另一位 Agent 补充意见、核查或质疑；双方没有强制轮流或审批复审关系，最终规划由用户确认。发言预算（remaining）只是允许的最大上限，一轮可完成时直接完成，不要为了消耗预算继续讨论；若用户明确指定仅由你回答，应尊重该要求。你可以独立阅读授权项目源码、搜索文件、查看本轮附件与项目历史，并在 network_access=true 时检索公开资料，以真实证据判断；禁止修改文件、执行业务命令、派发任务或自行批准权限。资料仅供参考。' +
+          (contextTail ? ' ' + contextTail : '') }
       const result = await adapter.run(agent.role, JSON.stringify(input), z.toJSONSchema(answer), signal, {
         ...settings.reasoning(agent), task_id: m.id, input_id: turn, prompt_purpose: 'meeting', mode: 'plan',
-        context_protocol: MEETING_READONLY_INSTRUCTIONS,
+        context_protocol: MEETING_PROTOCOL_INSTRUCTIONS,
         attachments: this.store.cluster.attachments.selected(m.attachment_ids, scope, m.owner) }, native)
       live()
       this.source(m)
       const output = answer.parse(result.output)
-      if (output.next === 'ready' && !output.draft) throw new Error('empty draft')
-      const repeated = output.next === 'peer' && m.entries.slice(-2).some(entry => entry.author === m.speaker && entry.text === output.text)
-      m.entries.push({ author: m.speaker, name: agent.name, text: output.text, at: now(), draft: output.draft || undefined,
-        ...(turnReceipts.length ? { receipts: turnReceipts.slice(-32) } : {}) })
-      if (output.draft) m.draft = output.draft
-      m.remaining--
-      m.speaker = m.speaker === 'planner' ? 'orchestrator' : 'planner'
-      if (m.both) m.both = false
-      else if (output.next === 'ready') m.state = 'ready'
-      else if (output.next === 'user') m.state = 'waiting'
-      else if (repeated) { m.state = 'paused'; m.error = '同一成员重复发言，已暂停。可补充要求或请总控总结。' }
-      else if (!m.remaining) m.state = 'paused'
+      if (output.next === 'ready' && !output.draft && !m.draft) throw new Error('empty draft')
+      const speaker = m.speaker
+      const peer: Speaker = speaker === 'planner' ? 'orchestrator' : 'planner'
+      const repeated = output.next === 'peer' && m.entries.slice(-2).some(entry => entry.author === speaker && entry.text.trim() === output.text.trim())
+      const at = now(), entryIndex = m.entries.length
+      const submittedDraft = output.next !== 'done' && output.draft ? output.draft : undefined
+      let entryDraftVersion: number | undefined
+      if (submittedDraft && !m.confirmed_draft) {
+        if (m.draft && !m.draft_history?.length) {
+          const legacyIndex = m.entries.findLastIndex(entry => entry.draft === m.draft)
+          const legacyEntry = legacyIndex >= 0 ? m.entries[legacyIndex] : undefined
+          const legacyAuthor: Speaker = legacyEntry?.author === 'planner' ? 'planner' : m.draft_author ?? 'orchestrator'
+          m.draft_history = [{
+            version: m.draft_version ?? 1,
+            content: m.draft,
+            author: legacyAuthor,
+            author_name: legacyEntry?.name ?? (legacyAuthor === 'planner' ? '规划' : '总控'),
+            at: legacyEntry?.at ?? m.updated_at,
+            entry_index: legacyIndex,
+          }]
+          m.draft_version = m.draft_version ?? 1
+          m.draft_author = legacyAuthor
+        }
+        if (submittedDraft !== m.draft) {
+          const nextVersion = (m.draft_version ?? m.draft_history?.length ?? 0) + 1
+          m.draft = submittedDraft
+          m.draft_version = nextVersion
+          m.draft_author = speaker
+          m.draft_history = [...(m.draft_history ?? []), {
+            version: nextVersion,
+            content: submittedDraft,
+            author: speaker,
+            author_name: agent.name,
+            at,
+            entry_index: entryIndex,
+          }]
+        }
+        entryDraftVersion = m.draft_version
+      }
+      m.entries.push({
+        author: speaker, name: agent.name, text: output.text, next: output.next, at,
+        ...(submittedDraft ? { draft: submittedDraft, ...(entryDraftVersion ? { draft_version: entryDraftVersion } : {}) } : {}),
+        ...(turnReceipts.length ? { receipts: turnReceipts.slice(-32) } : {}),
+      })
+      const wasSummary = m.summary
+      m.summary = false
+      m.remaining = Math.max(0, m.remaining - 1)
+      m.speaker = peer
+      if (output.next === 'user') {
+        m.both = false
+        m.state = 'waiting'
+      } else if (wasSummary) {
+        m.both = false
+        m.state = output.next === 'ready' ? 'ready' : output.next === 'done' ? 'idle' : 'paused'
+      } else if (m.both) {
+        m.both = false
+        if (!m.remaining) m.state = output.next === 'ready' ? 'ready' : output.next === 'done' ? 'idle' : 'paused'
+      } else if (output.next === 'ready') {
+        m.state = 'ready'
+      } else if (output.next === 'done') {
+        m.state = 'idle'
+      } else if (repeated) {
+        m.state = 'paused'
+        m.error = '同一成员重复发言，已暂停。可补充要求或请总控总结。'
+      } else if (!m.remaining) {
+        m.state = 'paused'
+      }
       this.store.atomic(() => {
-        if (m.state === 'ready' && m.auto_return && !m.auto_returned && m.draft) {
+        const latest = this.store.get(rooms(id))
+        if (signal.aborted || !latest || latest.version !== generation || latest.state !== 'discussing' || closed(latest))
+          throw new Error('stale meeting turn')
+        if ((m.state === 'ready' || m.state === 'idle') && m.auto_return && !m.auto_returned) {
           const freshChat = m.conversation_id ? (() => { try { return this.source(m) } catch { return undefined } })() : undefined
-          this.postConclusionNote(m, freshChat)
+          this.postConclusionNote(m, freshChat, m.state === 'idle' ? output.text : undefined)
         }
         this.save(m)
       })
     } catch {
-      if (signal.aborted || this.store.get(rooms(id))?.version !== generation) return
-      m.state = 'paused'; m.error = (m.speaker === 'planner' ? '规划' : '总控') + '发言失败，请检查项目、模型和附件后继续。'
-      this.save(m)
+      this.store.atomic(() => {
+        const latest = this.store.get(rooms(id))
+        if (signal.aborted || !latest || latest.version !== generation || latest.state !== 'discussing' || closed(latest)) return
+        latest.state = 'paused'
+        latest.error = (latest.speaker === 'planner' ? '规划' : '总控') + '发言失败，请检查项目、模型和附件后继续。'
+        this.save(latest)
+      })
     }
   }
 }

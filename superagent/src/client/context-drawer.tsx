@@ -305,22 +305,25 @@ export function HybridContextDrawer({ open, scopeId, scopeTitle, profiles, detai
       {tab === 'members' && <div className="fc-drawer-body" role="tabpanel" aria-label="团队成员列表">
         <p className="fc-drawer-hint">点击成员查看其在本次任务内的 Token 消耗、缓存命中率、上下文窗口与模型信息。</p>
         <ul className="fc-drawer-member-list">
-          {members.map(member => <li key={member.id}>
-            <button type="button" className="fc-drawer-member-btn" aria-label={`查看成员用量：${member.name}`} onClick={() => setSelected(member)}>
-              <span className="fc-member-avatar">
-                <AgentAvatar agentId={member.id} name={member.name} />
-                <span className="fc-member-dot" data-status={member.status} />
-              </span>
-              <span className="fc-drawer-member-info">
-                <span className="fc-member-line"><strong>{member.name}</strong><span role="status">{member.status}</span></span>
-                <small>{roleName(member.role)} · {member.model || RUNTIME_LABELS[member.runtime] || '默认模型'}</small>
-                {member.workItems.length > 0 && <span className="fc-drawer-member-steps">
-                  {member.workItems.map(item => `#${item.index}`).join(' ')}
-                </span>}
-              </span>
-              <ContextWindowRing telemetry={memberUsage.data?.agents?.[member.id]} />
-            </button>
-          </li>)}
+          {members.map(member => {
+            const subtitle = `${roleName(member.role)} · ${member.model || RUNTIME_LABELS[member.runtime] || '默认模型'}`
+            return <li key={member.id}>
+              <button type="button" className="fc-drawer-member-btn" aria-label={`查看成员用量：${member.name}`} onClick={() => setSelected(member)}>
+                <span className="fc-member-avatar">
+                  <AgentAvatar agentId={member.id} name={member.name} />
+                  <span className="fc-member-dot" data-status={member.status} />
+                </span>
+                <span className="fc-drawer-member-info">
+                  <span className="fc-member-line"><strong title={member.name}>{member.name}</strong><span role="status">{member.status}</span></span>
+                  <small title={subtitle}>{subtitle}</small>
+                  {member.workItems.length > 0 && <span className="fc-drawer-member-steps">
+                    {member.workItems.map(item => `#${item.index}`).join(' ')}
+                  </span>}
+                </span>
+                <ContextWindowRing telemetry={memberUsage.data?.agents?.[member.id]} />
+              </button>
+            </li>
+          })}
         </ul>
       </div>}
 

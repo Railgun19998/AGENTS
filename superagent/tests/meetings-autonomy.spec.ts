@@ -1,0 +1,564 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { z } from 'zod'
+import { clusterHost } from './fixtures/cluster.ts'
+import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
+import { ClusterSettings } from '../src/cluster/configuration.ts'
+import { PLANNER_DEFAULT_INSTRUCTIONS } from '../src/cluster/agent-defaults.ts'
+import { MEETING_PROTOCOL_INSTRUCTIONS } from '../src/cluster/meetings.ts'
+import { agentInstructions } from '../src/executor/adapters/agent-instructions.ts'
+import { codexChatSchema } from '../src/executor/adapters/codex-chat-schema.ts'
+import { extendHostEnvelope } from '../src/executor/adapters/host-envelope.ts'
+import { OutputFormat } from '../src/executor/adapters/output-format.ts'
+import { PlanningProbeActionSchema } from '../src/cluster/planning-probe.ts'
+import { PlanningWebActionSchema } from '../src/cluster/planning-web.ts'
+import { HistoryQuerySchema } from '../src/cluster/history.ts'
+import { tokenUsage } from '../src/cluster/token-usage.ts'
+import { Orchestrator } from '../src/cluster/orchestrator.ts'
+import { Store } from '../src/app/store.ts'
+import { Engine } from '../src/core/engine.ts'
+
+let host: ReturnType<typeof clusterHost> | undefined
+const tempDirs: string[] = []
+
+afterEach(async () => {
+  await host?.orchestrator.closeAndDrain()
+  host?.close()
+  host = undefined
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
+const owner = 'local-owner'
+const project_id = 'fixture-project'
+const post = (path: string, body: unknown, key: string = crypto.randomUUID()) =>
+  host!.request('POST', path, body, { 'idempotency-key': key })
+const reply = (output: unknown, thread_id = 'thread-default') => ({ thread_id, turn_id: crypto.randomUUID(), output })
+const get = (id: string) => host!.orchestrator.meetings.get(id, owner)
+
+async function waitState(id: string, state: string) {
+  await vi.waitFor(() => expect(get(id).state).toBe(state))
+  return get(id)
+}
+
+function makeProjectDir(files: Record<string, string>) {
+  const base = resolve('.cache/test-meeting-autonomy')
+  mkdirSync(base, { recursive: true })
+  const dir = mkdtempSync(join(base, 'proj-'))
+  tempDirs.push(dir)
+  for (const [name, content] of Object.entries(files)) writeFileSync(join(dir, name), content, 'utf8')
+  const project = host!.store.cluster.projects.get(project_id)!
+  host!.store.cluster.projects.save({ ...project, working_directory: dir })
+  return dir
+}
+
+describe('meeting autonomous speaking and termination', () => {
+  it('1) no @ + master returns ready => planner call count is 0', async () => {
+    const calls: string[] = []
+    const run = vi.fn<Reasoner['run']>(async (role, input) => {
+      const ctx = JSON.parse(input)
+      calls.push(role)
+      expect(ctx.addressed).toBe('default')
+      expect(ctx.peer_response_pending).toBe(false)
+      return reply({ text: '方案已完整，请确认。', next: 'ready', draft: '完整实施规划 v1' })
+    })
+    host = clusterHost({ run })
+    const { body } = await post('meetings', { project_id, text: '制定发布方案' })
+    const m = await waitState(body.id, 'ready')
+    expect(calls).toEqual(['orchestrator'])
+    expect(calls.filter(c => c === 'planner')).toHaveLength(0)
+    expect(m.draft).toBe('完整实施规划 v1')
+    expect(m.draft_version).toBe(1)
+    expect(m.draft_author).toBe('orchestrator')
+    expect(m.draft_history).toHaveLength(1)
+    expect(m.remaining).toBe(5)
+  })
+
+  it('2) no @ + master returns user => planner call count is 0 and state is waiting', async () => {
+    const calls: string[] = []
+    const run = vi.fn<Reasoner['run']>(async role => {
+      calls.push(role)
+      return reply({ text: '请先明确目标部署环境是本机还是容器？', next: 'user', draft: '' })
+    })
+    host = clusterHost({ run })
+    const { body } = await post('meetings', { project_id, text: '规划部署方案' })
+    const m = await waitState(body.id, 'waiting')
+    expect(calls).toEqual(['orchestrator'])
+    expect(calls.filter(c => c === 'planner')).toHaveLength(0)
+    expect(m.draft).toBeUndefined()
+    expect(m.entries.at(-1)?.next).toBe('user')
+  })
+
+  it('3, 4, 12) no @ + master returns peer => planner is called; planner returns ready => no forced master review and exits early under budget', async () => {
+    const calls: string[] = []
+    const run = vi.fn<Reasoner['run']>(async role => {
+      calls.push(role)
+      if (role === 'orchestrator') return reply({ text: '请规划 Agent 评估两种架构方案的取舍。', next: 'peer', draft: '' })
+      return reply({ text: '已核查约束，推荐方案 B，可直接提交确认。', next: 'ready', draft: '方案 B 完整规划' })
+    })
+    host = clusterHost({ run })
+    const { body } = await post('meetings', { project_id, text: '讨论架构选型', budget: 6 })
+    const m = await waitState(body.id, 'ready')
+    expect(calls).toEqual(['orchestrator', 'planner'])
+    expect(m.remaining).toBe(4)
+    expect(m.draft).toBe('方案 B 完整规划')
+    expect(m.draft_author).toBe('planner')
+  })
+
+  it('5) @总控 can complete with only orchestrator (planner calls = 0)', async () => {
+    const calls: string[] = []
+    const run = vi.fn<Reasoner['run']>(async (role, input) => {
+      calls.push(role)
+      expect(JSON.parse(input).addressed).toBe('orchestrator')
+      return reply({ text: '总控直接给出答复。', next: 'done', draft: '' })
+    })
+    host = clusterHost({ run })
+    const { body } = await post('meetings', { project_id, text: '@总控 只由你说明当前进度' })
+    const m = await waitState(body.id, 'idle')
+    expect(calls).toEqual(['orchestrator'])
+    expect(m.draft).toBeUndefined()
+  })
+
+  it('6) @规划 can complete with only planner (orchestrator calls = 0)', async () => {
+    const calls: string[] = []
+    const run = vi.fn<Reasoner['run']>(async (role, input) => {
+      calls.push(role)
+      expect(JSON.parse(input).addressed).toBe('planner')
+      return reply({ text: '规划 Agent 独立完成方案并提交。', next: 'ready', draft: '规划 Agent 方案 v1' })
+    })
+    host = clusterHost({ run })
+    const { body } = await post('meetings', { project_id, text: '@规划 直接起草里程碑' })
+    const m = await waitState(body.id, 'ready')
+    expect(calls).toEqual(['planner'])
+    expect(m.draft).toBe('规划 Agent 方案 v1')
+  })
+
+  it('7) @总控 @规划 gives both real turns and preserves both opinions; pauses immediately if first speaker returns user', async () => {
+    const calls: string[] = []
+    const run = vi.fn<Reasoner['run']>(async (role, input) => {
+      const ctx = JSON.parse(input)
+      calls.push(role)
+      if (ctx.goal.includes('缺信息')) {
+        return reply({ text: '缺少关键预算约束，请用户先补充。', next: 'user', draft: '' })
+      }
+      if (role === 'orchestrator') return reply({ text: '总控意见：先保兼容性。', next: 'ready', draft: '兼容优先草稿' })
+      return reply({ text: '规划意见：同意并补充灰度验收。', next: 'ready', draft: '兼容优先+灰度验收草稿' })
+    })
+    host = clusterHost({ run })
+
+    // 7a: both respond independently
+    const r1 = await post('meetings', { project_id, text: '@总控 @规划 分别给出升级方案意见' })
+    const m1 = await waitState(r1.body.id, 'ready')
+    expect(calls).toEqual(['orchestrator', 'planner'])
+    expect(m1.entries.map(e => ({ author: e.author, text: e.text }))).toEqual([
+      { author: 'user', text: '@总控 @规划 分别给出升级方案意见' },
+      { author: 'orchestrator', text: '总控意见：先保兼容性。' },
+      { author: 'planner', text: '规划意见：同意并补充灰度验收。' },
+    ])
+    expect(m1.draft_history?.map(v => ({ version: v.version, author: v.author }))).toEqual([
+      { version: 1, author: 'orchestrator' },
+      { version: 2, author: 'planner' },
+    ])
+
+    // 7b: first speaker needs user input -> pauses immediately without calling planner
+    calls.length = 0
+    const r2 = await post('meetings', { project_id, text: '@总控 @规划 缺信息场景' })
+    const m2 = await waitState(r2.body.id, 'waiting')
+    expect(calls).toEqual(['orchestrator'])
+    expect(m2.both).toBe(false)
+  })
+
+  it('8) casual greeting finishes via next=done with no draft, no TaskGroup, and ignores spurious draft text', async () => {
+    const calls: string[] = []
+    const run = vi.fn<Reasoner['run']>(async role => {
+      calls.push(role)
+      return reply({ text: '你好！今天想讨论什么？', next: 'done', draft: '不应被采纳的草稿' })
+    })
+    host = clusterHost({ run })
+    const { body } = await post('meetings', { project_id, text: '你好' })
+    const m = await waitState(body.id, 'idle')
+    expect(calls).toEqual(['orchestrator'])
+    expect(m.draft).toBeUndefined()
+    expect(m.draft_history).toBeUndefined()
+    expect(m.entries.at(-1)?.draft).toBeUndefined()
+    expect(m.entries.at(-1)?.next).toBe('done')
+    expect(host.store.cluster.groups.list()).toHaveLength(0)
+  })
+
+  it('9) asking about existing plan preserves current draft; empty draft on ready reuses current draft; revision preserves history', async () => {
+    let step = 0
+    const calls: string[] = []
+    const run = vi.fn<Reasoner['run']>(async role => {
+      calls.push(role)
+      step++
+      if (step === 1) return reply({ text: '提交初版规划。', next: 'ready', draft: '正式规划 v1' })
+      if (step === 2) return reply({ text: '第二步负责接口回归验证。', next: 'done', draft: '' })
+      if (step === 3) return reply({ text: '确认原规划无需修改，可直接提交。', next: 'ready', draft: '' })
+      return reply({ text: '根据新需求更新为 v2。', next: 'ready', draft: '正式规划 v2（含新约束）' })
+    })
+    host = clusterHost({ run })
+
+    // Turn 1: create v1
+    const { body } = await post('meetings', { project_id, text: '起草发布规划' })
+    let m = await waitState(body.id, 'ready')
+    expect(m.draft).toBe('正式规划 v1')
+    expect(m.draft_version).toBe(1)
+
+    // Turn 2: question about existing plan -> done, draft preserved!
+    await post(`meetings/${m.id}`, { action: 'send', expected_version: m.version, text: '解释一下第二步做什么' })
+    m = await waitState(m.id, 'idle')
+    expect(m.draft).toBe('正式规划 v1')
+    expect(m.draft_version).toBe(1)
+    expect(m.draft_history).toHaveLength(1)
+
+    // Turn 3: ready with empty draft reuses v1 without regenerating!
+    await post(`meetings/${m.id}`, { action: 'send', expected_version: m.version, text: '那就按当前草稿准备确认吧' })
+    m = await waitState(m.id, 'ready')
+    expect(m.draft).toBe('正式规划 v1')
+    expect(m.draft_version).toBe(1)
+    expect(m.draft_history).toHaveLength(1)
+
+    // Turn 4: planner revises to v2 -> both v1 and v2 preserved with authors!
+    await post(`meetings/${m.id}`, { action: 'send', expected_version: m.version, text: '@规划 加上回滚预案' })
+    m = await waitState(m.id, 'ready')
+    expect(m.draft).toBe('正式规划 v2（含新约束）')
+    expect(m.draft_version).toBe(2)
+    expect(m.draft_author).toBe('planner')
+    expect(m.draft_history?.map(r => ({ version: r.version, author: r.author, content: r.content }))).toEqual([
+      { version: 1, author: 'orchestrator', content: '正式规划 v1' },
+      { version: 2, author: 'planner', content: '正式规划 v2（含新约束）' },
+    ])
+    expect(calls).toEqual(['orchestrator', 'orchestrator', 'orchestrator', 'planner'])
+  })
+
+  it('10) master invite_planner allows planner to independently investigate and return conclusion without forcing master back in', async () => {
+    const meetingCalls: string[] = []
+    const run = vi.fn<Reasoner['run']>(async (role, input) => {
+      const ctx = JSON.parse(input)
+      if (ctx.purpose === 'chat') {
+        return reply({ response: { action: 'invite_planner', topic: '独立核查延迟瓶颈', focus: '只读查看指标文件' } })
+      }
+      if (ctx.purpose === 'meeting') {
+        meetingCalls.push(role)
+        const inspected = ctx.inspection_results ?? []
+        if (inspected.length === 0) {
+          return reply({ response: { action: 'project_read', path: 'metrics.txt', start_line: 1, lines: 20 } })
+        }
+        expect(inspected[0].result.content).toContain('p99=35ms')
+        return reply({ response: { text: '已独立核查 metrics.txt，p99=35ms 满足要求。', next: 'ready', draft: '核查结论：当前架构满足性能要求。' } })
+      }
+      throw new Error('unexpected call')
+    })
+    host = clusterHost({ run })
+    makeProjectDir({ 'metrics.txt': 'p99=35ms\n' })
+
+    const { body } = await post('conversations', { project_id, text: '帮我核查一下延迟够不够用', mode: 'chat' })
+    const convId = body.conversation.id
+    await vi.waitFor(() => expect(host!.orchestrator.conversations.page(convId, owner).messages[0]?.invited_meeting_id).toBeTruthy())
+    const meetingId = host.orchestrator.conversations.page(convId, owner).messages[0]!.invited_meeting_id!
+
+    const m = await waitState(meetingId, 'ready')
+    // Only planner was called inside the meeting (probe round + final round); orchestrator was NOT called inside the meeting!
+    expect(meetingCalls.every(r => r === 'planner')).toBe(true)
+    expect(meetingCalls.includes('orchestrator')).toBe(false)
+    expect(m.auto_returned).toBe(true)
+    const note = host.orchestrator.conversations.page(convId, owner).messages.find(msg => msg.meeting_id === meetingId)
+    expect(note?.text).toContain('核查结论：当前架构满足性能要求。')
+
+    // Also verify planner returning next=done on invite_planner auto-returns text conclusion!
+    const inv2 = host.orchestrator.meetings.inviteFromMaster({
+      project_id, conversation_id: convId, topic: '快速确认接口兼容性',
+    }, { actor: owner, idempotency_key: 'inv-done' })
+    const doneCalls: string[] = []
+    run.mockImplementation(async (role, input) => {
+      const ctx = JSON.parse(input)
+      if (ctx.purpose === 'meeting') {
+        doneCalls.push(role)
+        return reply({ response: { text: '接口完全向后兼容，无需调整。', next: 'done', draft: '' } })
+      }
+      throw new Error('unexpected')
+    })
+    const m2 = await waitState(inv2.meeting.id, 'idle')
+    expect(doneCalls).toEqual(['planner'])
+    expect(m2.auto_returned).toBe(true)
+    expect(m2.draft).toBeUndefined()
+    const note2 = host.orchestrator.conversations.page(convId, owner).messages.find(msg => msg.meeting_id === inv2.meeting.id)
+    expect(note2?.text).toContain('接口完全向后兼容，无需调整。')
+  })
+
+  it('11, 15) late response after user interjection cannot overwrite new plan, and confirmed plan cannot be modified', async () => {
+    let releaseOld!: () => void
+    const run = vi.fn<Reasoner['run']>(async (_role, input) => {
+      const ctx = JSON.parse(input)
+      if (ctx.mode === 'plan' && ctx.purpose !== 'meeting') {
+        return reply({ title: '正式计划', steps: [{ id: 's1', role: 'analyst', title: '核验', acceptance: '通过', depends_on: [] }] })
+      }
+      if (ctx.transcript.length === 1) {
+        await new Promise<void>(r => { releaseOld = r })
+        return reply({ text: '迟到的旧回复', next: 'ready', draft: '迟到的旧草稿' })
+      }
+      return reply({ text: '按新要求生成方案 B', next: 'ready', draft: '有效新草稿 B' })
+    })
+    host = clusterHost({ run })
+
+    const { body } = await post('meetings', { project_id, text: '初版需求' })
+    await vi.waitFor(() => expect(releaseOld).toBeTypeOf('function'))
+    await post(`meetings/${body.id}`, { action: 'send', expected_version: body.version, text: '改成方案 B' })
+    releaseOld()
+    const m = await waitState(body.id, 'ready')
+
+    const afterLate = get(m.id)
+    expect(afterLate.draft).toBe('有效新草稿 B')
+    expect(afterLate.entries.some(e => e.text === '迟到的旧回复')).toBe(false)
+    expect(afterLate.draft_history?.some(d => d.content === '迟到的旧草稿')).toBe(false)
+
+    // Confirm transfers into runtime and freezes confirmed_draft
+    const confirmed = await post(`meetings/${afterLate.id}`, { action: 'confirm', expected_version: afterLate.version })
+    expect(confirmed.status).toBe(200)
+    expect(confirmed.body.state).toBe('transferred')
+    expect(confirmed.body.confirmed_draft?.content).toBe('有效新草稿 B')
+    await vi.waitFor(() => expect(host!.store.cluster.groups.get(confirmed.body.task_id)?.stage).toBe('awaiting_plan_approval'))
+    expect(host.store.cluster.groups.get(confirmed.body.task_id)?.grant_id).toBeUndefined()
+
+    // Subsequent mutations rejected
+    const mutateAfterConfirm = await post(`meetings/${afterLate.id}`, { action: 'send', expected_version: confirmed.body.version, text: '再改一下' })
+    expect(mutateAfterConfirm.status).toBe(409)
+  })
+
+  it('13) stops cleanly on budget exhaustion and duplicate peer replies without infinite calls', async () => {
+    let counter = 0
+    const calls: string[] = []
+    const run = vi.fn<Reasoner['run']>(async role => {
+      calls.push(role)
+      return reply({ text: `${role} 观点 #${++counter}`, next: 'peer', draft: '' })
+    })
+    host = clusterHost({ run })
+    const { body } = await post('meetings', { project_id, text: '深度辩论', budget: 4 })
+    const m = await waitState(body.id, 'paused')
+    expect(calls).toEqual(['orchestrator', 'planner', 'orchestrator', 'planner'])
+    expect(m.remaining).toBe(0)
+
+    // Duplicate response detection stops early
+    const dupCalls: string[] = []
+    run.mockImplementation(async role => {
+      dupCalls.push(role)
+      return reply({ text: role === 'orchestrator' ? '总控重复观点' : '规划观点', next: 'peer', draft: '' })
+    })
+    const r2 = await post('meetings', { project_id, text: '重复检测', budget: 6 })
+    const m2 = await waitState(r2.body.id, 'paused')
+    expect(dupCalls).toEqual(['orchestrator', 'planner', 'orchestrator'])
+    expect(m2.error).toContain('重复发言')
+  })
+
+  it('14) summarize calls only orchestrator and never triggers planner', async () => {
+    let phase = 'discuss'
+    const calls: string[] = []
+    const run = vi.fn<Reasoner['run']>(async role => {
+      calls.push(role)
+      if (phase === 'discuss') return reply({ text: '等待用户确认方向', next: 'user', draft: '阶段草稿' })
+      // Even if orchestrator mistakenly returns peer during summarize, planner must NOT be called!
+      return reply({ text: '总控汇总完成', next: 'ready', draft: '汇总后的最终规划' })
+    })
+    host = clusterHost({ run })
+    const { body } = await post('meetings', { project_id, text: '@规划 先提初步问题' })
+    const m1 = await waitState(body.id, 'waiting')
+    expect(calls).toEqual(['planner'])
+
+    calls.length = 0
+    phase = 'summarize'
+    await post(`meetings/${m1.id}`, { action: 'summarize', expected_version: m1.version })
+    const m2 = await waitState(m1.id, 'ready')
+    expect(calls).toEqual(['orchestrator'])
+    expect(m2.summary).toBe(false)
+    expect(m2.draft).toBe('汇总后的最终规划')
+
+    // Even if model returns peer during summarize, host stops in paused without calling planner
+    calls.length = 0
+    run.mockImplementation(async role => {
+      calls.push(role)
+      return reply({ text: '试图踢回对方', next: 'peer', draft: '' })
+    })
+    await post(`meetings/${m2.id}`, { action: 'summarize', expected_version: m2.version })
+    const m3 = await waitState(m2.id, 'paused')
+    expect(calls).toEqual(['orchestrator'])
+    expect(m3.remaining).toBe(0)
+  })
+
+  it('16) preserves independent readonly investigation, receipts, and accurate token accounting', async () => {
+    const sessions: Record<string, { read_only?: boolean; no_subagents?: boolean; permission_mode?: string }> = {}
+    const run = vi.fn<Reasoner['run']>(async (role, input, _schema, _signal, config, session) => {
+      const ctx = JSON.parse(input)
+      sessions[role] = { read_only: session?.read_only, no_subagents: session?.no_subagents, permission_mode: session?.permission_mode }
+      config?.on_token_usage?.({
+        id: `${role}-${Date.now()}-${Math.random()}`,
+        kind: 'request',
+        counts: { input_tokens: 100, output_tokens: 50, total_tokens: 150 },
+      })
+      if ((ctx.inspection_results ?? []).length === 0) {
+        return reply({ response: { action: 'project_read', path: 'README.md', start_line: 1, lines: 10 } })
+      }
+      return reply({ response: { text: '已核查 README.md 并完成规划。', next: 'ready', draft: '核查后规划' } })
+    })
+    host = clusterHost({ run })
+    makeProjectDir({ 'README.md': '# Demo Project\n' })
+
+    const { body } = await post('meetings', { project_id, text: '核查项目并给出规划' })
+    const m = await waitState(body.id, 'ready')
+    expect(Object.keys(sessions)).toEqual(['orchestrator'])
+    expect(sessions.orchestrator).toEqual({ read_only: true, no_subagents: true, permission_mode: 'ask' })
+    expect(m.entries.at(-1)?.receipts?.some(r => r.kind === 'probe' && r.tool === 'project_read')).toBe(true)
+    const usage = tokenUsage(host.store)
+    expect(usage.cumulative.total_tokens).toBe(300) // 2 model rounds (probe + final) for orchestrator only; 0 for planner
+  })
+
+  it('17) after service restart, ready/waiting/idle/ended/transferred meetings never auto-invoke models and discussing meetings pause safely', async () => {
+    const base = resolve('.cache/test-meeting-restart')
+    mkdirSync(base, { recursive: true })
+    const dir = mkdtempSync(join(base, 'restart-'))
+    tempDirs.push(dir)
+    const dbPath = join(dir, 'state.sqlite')
+
+    const makeEngine = (store: Store) => {
+      const unavailable = () => { throw new Error('No runtime should execute in this fixture') }
+      return new Engine({
+        repo: store,
+        policy: () => ({ version: 'local', paused: true, evalTimeoutMs: 1000,
+          gate: () => ({ admissible: false, reason: 'local' }), revalidate: () => false, admitsInferred: () => false }),
+        scope: { scope: () => ({ listened: false, reason: 'local' }) },
+        assessor: { request: unavailable },
+        executor: { start: unavailable, deliver: unavailable, stop: unavailable },
+        outbox: { send: unavailable, status: () => undefined, withdraw: unavailable },
+      })
+    }
+
+    const store1 = new Store(dbPath)
+    let id1 = '', id2 = '', id3 = '', id4 = ''
+    try {
+      const engine1 = makeEngine(store1)
+      let releaseDiscussing!: () => void
+      const run1 = vi.fn<Reasoner['run']>(async (_role, input, _s, signal) => {
+        const ctx = JSON.parse(input)
+        if (ctx.goal === 'ready-room') return reply({ text: 'ok', next: 'ready', draft: '规划稿' })
+        if (ctx.goal === 'waiting-room') return reply({ text: 'ask', next: 'user', draft: '' })
+        if (ctx.goal === 'idle-room') return reply({ text: 'hi', next: 'done', draft: '' })
+        await new Promise<void>(resolve => {
+          releaseDiscussing = resolve
+          signal.addEventListener('abort', () => resolve(), { once: true })
+        })
+        return reply({ text: 'never', next: 'done', draft: '' })
+      })
+      const orch1 = new Orchestrator(store1, engine1, { run: run1 })
+      try {
+        const project = { id: 'restart-project', name: 'Restart Test', owner, created_at: new Date().toISOString() }
+        store1.cluster.projects.add(project)
+        id1 = orch1.meetings.start({ project_id: project.id, text: 'ready-room' }, { actor: owner, idempotency_key: 'r1' }).id
+        id2 = orch1.meetings.start({ project_id: project.id, text: 'waiting-room' }, { actor: owner, idempotency_key: 'r2' }).id
+        id3 = orch1.meetings.start({ project_id: project.id, text: 'idle-room' }, { actor: owner, idempotency_key: 'r3' }).id
+        await vi.waitFor(() => {
+          expect(orch1.meetings.get(id1, owner).state).toBe('ready')
+          expect(orch1.meetings.get(id2, owner).state).toBe('waiting')
+          expect(orch1.meetings.get(id3, owner).state).toBe('idle')
+        })
+        id4 = orch1.meetings.start({ project_id: project.id, text: 'discussing-room' }, { actor: owner, idempotency_key: 'r4' }).id
+        await vi.waitFor(() => expect(releaseDiscussing).toBeTypeOf('function'))
+      } finally {
+        await orch1.closeAndDrain()
+      }
+    } finally {
+      store1.close()
+    }
+
+    // Simulate service restart with fresh Store + Orchestrator
+    const store2 = new Store(dbPath)
+    try {
+      const engine2 = makeEngine(store2)
+      const run2 = vi.fn<Reasoner['run']>(async () => reply({ text: 'should not run', next: 'done', draft: '' }))
+      const orch2 = new Orchestrator(store2, engine2, { run: run2 })
+      try {
+        orch2.recover()
+        await new Promise(r => setTimeout(r, 80))
+
+        expect(run2).not.toHaveBeenCalled()
+        expect(orch2.meetings.get(id1, owner).state).toBe('ready')
+        expect(orch2.meetings.get(id2, owner).state).toBe('waiting')
+        expect(orch2.meetings.get(id3, owner).state).toBe('idle')
+        expect(orch2.meetings.get(id4, owner).state).toBe('paused')
+        expect(orch2.meetings.get(id4, owner).error).toContain('服务重启')
+      } finally {
+        await orch2.closeAndDrain()
+      }
+    } finally {
+      store2.close()
+    }
+  })
+
+  it('protocol & prompt sync: preserves custom AGENTS.md/skills/prompts, upgrades legacy planner default, and validates schema across Codex/AGY/Claude/DSH/API', () => {
+    host = clusterHost({ run: async () => reply({ text: 'ok', next: 'done', draft: '' }) })
+    const settings = new ClusterSettings(host.store)
+
+    // Default planner gets updated autonomous instructions
+    const defaultPlanner = settings.read().agents.find(a => a.id === 'planner')!
+    expect(defaultPlanner.agent_md).toBe(PLANNER_DEFAULT_INSTRUCTIONS)
+
+    // Legacy exact planner default in DB upgrades on read without mutating custom text
+    const raw = host.store.get<any>('cluster-configuration') ?? settings.read()
+    host.store.set('cluster-configuration', {
+      ...raw,
+      agents: raw.agents.map((a: any) => a.id === 'planner'
+        ? { ...a, agent_md: '你是规划 Agent。独立审视方案，指出风险和分歧，向用户或总控提问。维护完整规划草稿，不代替用户决策，不派发或执行任务。' }
+        : a.id === 'orchestrator'
+          ? { ...a, agent_md: '用户自定义总控正文，不可修改', skills: [{ id: 's1', name: '自定义Skill', content: '保留内容' }], prompts: [{ id: 'p1', name: '自定义Prompt', content: '保留提示' }] }
+          : a),
+    })
+    const upgraded = settings.read()
+    expect(upgraded.agents.find(a => a.id === 'planner')!.agent_md).toBe(PLANNER_DEFAULT_INSTRUCTIONS)
+    const customMaster = upgraded.agents.find(a => a.id === 'orchestrator')!
+    expect(customMaster.agent_md).toBe('用户自定义总控正文，不可修改')
+
+    // Meeting instructions for both AGY orchestrator and Codex planner include autonomy rules AND preserve custom text
+    const masterPrompt = agentInstructions('orchestrator', {
+      ...settings.reasoning(customMaster),
+      prompt_purpose: 'meeting',
+    })
+    expect(masterPrompt).toContain('用户自定义总控正文，不可修改')
+    expect(masterPrompt).toContain('Skill: 自定义Skill\n保留内容')
+    expect(masterPrompt).toContain('Prompt: 自定义Prompt\n保留提示')
+    expect(masterPrompt).toContain('不存在强制轮流或审批复审关系')
+    expect(masterPrompt).toContain('done')
+    expect(MEETING_PROTOCOL_INSTRUCTIONS).toContain('done=')
+
+    // Custom planner agent_md is never overwritten
+    const { id: pid, version: pver, ...pfields } = upgraded.agents.find(a => a.id === 'planner')!
+    settings.saveAgent(pid, { ...pfields, agent_md: '用户手写规划规则', expected_version: pver }, { actor: owner, idempotency_key: 'custom-planner' })
+    expect(settings.read().agents.find(a => a.id === 'planner')!.agent_md).toBe('用户手写规划规则')
+
+    // Schema compatibility check: meeting answer wrapped with inspection envelope + codexChatSchema + OutputFormat
+    const meetingAnswerSchema = z.toJSONSchema(z.object({
+      text: z.string().trim().min(1).max(16000),
+      next: z.enum(['peer', 'user', 'ready', 'done']),
+      draft: z.string().trim().max(15000),
+    }).strict())
+    const wrapped = extendHostEnvelope(meetingAnswerSchema, [
+      ...PlanningProbeActionSchema.options.map(option => z.toJSONSchema(option)),
+      z.toJSONSchema(PlanningWebActionSchema),
+      ...HistoryQuerySchema.options.map(option => z.toJSONSchema(option)),
+    ])
+    // Root must specify type: "object" (required by AGY stream-json and Codex)
+    expect(wrapped.schema.type).toBe('object')
+    expect(wrapped.schema.required).toEqual(['response'])
+
+    const codexStrict = codexChatSchema(wrapped.schema)
+    expect(codexStrict.type).toBe('object')
+    expect(codexStrict.properties.response.anyOf).toBeInstanceOf(Array)
+
+    const format = new OutputFormat(wrapped.schema)
+    for (const next of ['peer', 'user', 'ready', 'done'] as const) {
+      // Bare output (e.g., direct AGY/Claude/API answer) normalizes into host envelope
+      const bare = format.read({ text: '测试回复', next, draft: next === 'ready' ? '草稿' : '' })
+      expect(wrapped.finish(bare)).toEqual({ text: '测试回复', next, draft: next === 'ready' ? '草稿' : '' })
+      // Enveloped output (e.g., Codex/DSH/API) validates directly
+      const enveloped = format.read({ response: { text: '测试回复', next, draft: '' } })
+      expect(wrapped.finish(enveloped)).toEqual({ text: '测试回复', next, draft: '' })
+    }
+  })
+})
