@@ -366,7 +366,7 @@ it('never exposes the probe or a native session to self-check calls', async () =
   host = clusterHost({ run }); bind(root)
   const response = await host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: '自检', mode: 'plan' }, { 'idempotency-key': 'self-check' })
   await vi.waitFor(() => expect(host!.store.cluster.groups.get(response.body.task.id)?.stage).toBe('self_checked'))
-  expect(run).toHaveBeenCalledTimes(7)
+  expect(run).toHaveBeenCalledTimes(6)
 })
 it('does not allow planning to mutate the Skill library', async () => {
   host = clusterHost({ run: async () => result({ response: { action: 'install_skill', name: 'untrusted', description: '', content: 'injected', expected_version: 0 } }) })

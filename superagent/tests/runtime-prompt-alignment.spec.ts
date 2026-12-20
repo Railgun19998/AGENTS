@@ -1,14 +1,14 @@
 import { afterEach, expect, it } from 'vitest'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { mkdtempSync, rmSync, writeFileSync, readdirSync, readFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
-import { execFileSync } from 'node:child_process'
+import { agyNative } from '../src/executor/adapters/agy-native.ts'
 import { agentInstructions } from '../src/executor/adapters/agent-instructions.ts'
 import { executionInstructions, nativePrompt, NATIVE_INTERMEDIATE_INSTRUCTIONS, READONLY_EXECUTION_INSTRUCTIONS, CHAT_EXECUTION_INSTRUCTIONS, EXECUTION_INSTRUCTIONS, type NativeSession } from '../src/executor/adapters/native-session.ts'
 import { VISIBLE_OUTPUT_PROTOCOL } from '../src/executor/adapters/visible-output.ts'
 import { Store } from '../src/app/store.ts'
 import { taskSteering } from '../src/cluster/steering.ts'
-import { SINGLE_AGENT_INSTRUCTIONS, agyChatGuard } from '../src/executor/adapters/single-agent.ts'
+import { SINGLE_AGENT_INSTRUCTIONS } from '../src/executor/adapters/single-agent.ts'
 import { MASTER_CHAT_INSTRUCTIONS, MASTER_TASK_MESSAGE_INSTRUCTIONS } from '../src/cluster/master-prompts.ts'
 import { CONSULTATION_READONLY_INSTRUCTIONS, MEETING_READONLY_INSTRUCTIONS } from '../src/cluster/master-readonly.ts'
 import { CONSULTATION_PROTOCOL } from '../src/cluster/consultations.ts'
@@ -59,7 +59,8 @@ it('13) aligns prompts across ordinary chat, meeting, consultation, and formal e
     expect(text).toContain('Skill: 核查技能\n保留来源')
     expect(text).toContain('Prompt: 风格\n简洁准确')
     expect(text).toContain(MEETING_READONLY_INSTRUCTIONS)
-    expect(text).toContain('不得执行任务、委派、代为授权或模拟他人发言')
+    expect(text).toContain('不得派发正式执行任务、委派、代为授权或模拟他人发言')
+    expect(text).toContain('实际测试只能使用本轮 Schema 提供的宿主 meeting_test 动作')
   }
 
   // Consultation prompt preserves custom text and sets readonly non-delegating boundary
@@ -76,104 +77,42 @@ it('13) aligns prompts across ordinary chat, meeting, consultation, and formal e
   expect(executionInstructions({ ...baseSession, no_subagents: false })).toBe(EXECUTION_INSTRUCTIONS)
 })
 
-it('12, 13) enforces readonly and network_access=false boundaries in DSH HarnessTools and Model API AgentsTools', async () => {
-  const dir = tempDir('agents-tools-boundary-')
+it('12, 13) keeps both DSH tool surfaces read-only and gates web access during investigation', async () => {
+  const dir = tempDir('agents-readonly-')
   writeFileSync(join(dir, 'readme.txt'), 'hello readonly', 'utf8')
-
-  for (const factory of [HarnessTools, AgentsTools] as const) {
-    // Online readonly session: read/search + web_fetch allowed; write/edit/pwsh/bash/request_user_input blocked!
-    const onlineTools = await factory.create({
-      directory: dir, purpose: 'master_readonly', permission_mode: 'full', read_only: true, network_access: true, no_subagents: true,
+  for (const factory of [HarnessTools, AgentsTools]) for (const online of [true, false]) {
+    const tools = await factory.create({
+      directory: dir, purpose: 'master_readonly', permission_mode: online ? 'full' : 'ask',
+      read_only: true, network_access: online, no_subagents: true,
       event: () => {}, request: async () => ({ decision: 'decline' }),
     }, new AbortController().signal)
     try {
-      const names = onlineTools.schemas().map(t => t.name)
+      const names = tools.schemas().map(t => t.name)
       expect(names).toContain('read')
-      expect(names).toContain('grep')
-      expect(names).toContain('web_fetch')
-      expect(names).not.toContain('write')
-      expect(names).not.toContain('edit')
-      expect(names).not.toContain('pwsh')
-      expect(names).not.toContain('bash')
-      expect(names).not.toContain('request_user_input')
-      expect(names).not.toContain('ask_user_question')
-    } finally { await onlineTools.close() }
-
-    // Offline readonly session: web_fetch ALSO removed and blocked!
-    const offlineTools = await factory.create({
-      directory: dir, purpose: 'master_readonly', permission_mode: 'ask', read_only: true, network_access: false, no_subagents: true,
-      event: () => {}, request: async () => ({ decision: 'decline' }),
-    }, new AbortController().signal)
-    try {
-      const names = offlineTools.schemas().map(t => t.name)
-      expect(names).toContain('read')
-      expect(names).not.toContain('web_fetch')
-      expect(names).not.toContain('write')
-      expect(names).not.toContain('pwsh')
-      expect(names).not.toContain('bash')
-    } finally { await offlineTools.close() }
+      expect(names.includes('web_fetch')).toBe(online)
+      for (const name of ['write', 'edit', 'pwsh', 'bash']) expect(names).not.toContain(name)
+      expect(JSON.stringify(await tools.execute('read-sample', 'read', { file_path: join(dir, 'readme.txt') }))).toContain('hello readonly')
+    } finally { await tools.close() }
   }
 })
 
-it('12, 13) verifies AGY chat guard hook enforces readonly and blocks web tools when network_access=false', async () => {
-  const dir = tempDir('agents-agy-guard-')
-  const cacheDir = tempDir('agents-agy-cache-')
-  // Stub agy binary script that prints the /hooks table format expected by verifyAgyHooks
-  const stub = join(cacheDir, 'agy-stub.mjs')
-  writeFileSync(stub, `
-    import { readFileSync } from 'node:fs'
-    import { join } from 'node:path'
-    const addIdx = process.argv.indexOf('--add-dir')
-    const hookDir = addIdx >= 0 ? process.argv[addIdx + 1] : ''
-    const hooks = JSON.parse(readFileSync(join(hookDir, '.agents', 'hooks.json'), 'utf8'))
-    for (const [name, cfg] of Object.entries(hooks)) {
-      for (const entry of cfg.PreToolUse ?? []) {
-        for (const hook of entry.hooks ?? []) {
-          console.log([name, 'enabled', 'PreToolUse', entry.matcher, hook.type, hook.command].join('\\t'))
-        }
-      }
-    }
-  `, 'utf8')
-
-  // Test offline master_readonly guard script directly
-  const lease = await agyChatGuard(
-    { directory: dir, purpose: 'master_readonly', read_only: true, network_access: false, no_subagents: true, event: () => {}, request: async () => ({}) },
-    process.execPath, [stub], sampleConfig('planner', 'planner', 'antigravity_cli'), new AbortController().signal, cacheDir, 10000,
-  )
-  try {
-    const guardScript = join(lease.directory, 'guard.cjs')
-    const evalTool = (name: string) => JSON.parse(execFileSync(process.execPath, [guardScript], {
-      input: JSON.stringify({ toolCall: { name } }), encoding: 'utf8',
-    })).decision
-    expect(evalTool('read_file')).toBe('allow')
-    expect(evalTool('grep')).toBe('allow')
-    expect(evalTool('write_file')).toBe('deny')
-    expect(evalTool('run_command')).toBe('deny')
-    expect(evalTool('invoke_subagent')).toBe('deny')
-    expect(evalTool('web_search')).toBe('deny')
-    expect(evalTool('read_url')).toBe('deny')
-  } finally {
-    await lease.close()
-  }
-
-  // Test online master_readonly guard allows web_search/read_url but still denies writes and subagents
-  const onlineLease = await agyChatGuard(
-    { directory: dir, purpose: 'master_readonly', read_only: true, network_access: true, no_subagents: true, event: () => {}, request: async () => ({}) },
-    process.execPath, [stub], sampleConfig('planner', 'planner', 'antigravity_cli'), new AbortController().signal, cacheDir, 10000,
-  )
-  try {
-    const guardScript = join(onlineLease.directory, 'guard.cjs')
-    const evalTool = (name: string) => JSON.parse(execFileSync(process.execPath, [guardScript], {
-      input: JSON.stringify({ toolCall: { name } }), encoding: 'utf8',
-    })).decision
-    expect(evalTool('read_file')).toBe('allow')
-    expect(evalTool('web_search')).toBe('allow')
-    expect(evalTool('read_url')).toBe('allow')
-    expect(evalTool('write_file')).toBe('deny')
-    expect(evalTool('invoke_subagent')).toBe('deny')
-  } finally {
-    await onlineLease.close()
-  }
+it.each([false, true])('12, 13) restricts AGY investigations via native tools only, network_access=%s', async network_access => {
+  const directory = tempDir('agents-agy-project-'), base = tempDir('agents-agy-cache-')
+  const session: NativeSession = { directory, purpose: 'master_readonly', read_only: true, network_access,
+    no_subagents: true, permission_mode: 'ask', event() {}, request: async () => ({ decision: 'decline' }) }
+  const config = sampleConfig('planner'), signal = new AbortController().signal
+  await agyNative('test', {}, signal, config, session, { binary: process.execPath, directory: base,
+    prefix: [resolve('tests/fixtures/native-cli-server.mjs'), 'agy', network_access ? 'investigate-online' : 'investigate-offline'] })
+  const files = readdirSync(base, { recursive: true, encoding: 'utf8' })
+  expect(files.some(name => /hooks\.json|guard\.cjs/.test(name))).toBe(false)
+  const profiles = files.filter(name => name.endsWith('.md'))
+  expect(profiles).toHaveLength(1)
+  const profile = readFileSync(join(base, profiles[0]!), 'utf8').split('---')[1]!
+  expect(profile).toContain('excludeDefaultComponents: true')
+  expect(profile).toContain('commandExecutionPolicy: off')
+  expect(profile).toContain('subagent: false')
+  expect(profile.match(/^tools: .*$/gm)).toEqual([network_access ? 'tools: [read_file, search_web]' : 'tools: [read_file]'])
+  expect(profile).not.toMatch(/write_file|run_command|invoke_subagent|read_url/)
 })
 
 it('14) clarifies mid-turn natural steering replies only for native tool sessions without restoring explicit message protocol', async () => {

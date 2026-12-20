@@ -1,5 +1,6 @@
 /** DSH's own Agent loop, session log, tools and Windows sandbox; never a Codex protocol emulation. */
 import { randomUUID } from 'node:crypto'
+import { useRuntime } from '../../cluster/runtime-pool.ts'
 import { fork } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
@@ -211,36 +212,51 @@ export class DshReasoner implements Reasoner {
     rejectImages(configuration.attachments, 'DSH')
     checkHost(configuration.runtime)
     const source = import.meta.url.endsWith('.ts')
-    const child = fork(fileURLToPath(new URL(source ? './dsh-worker.ts' : './dsh-worker.js', import.meta.url)), [], {
-      execArgv: source ? ['--experimental-transform-types'] : [], ...{ windowsHide: true }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-      env: Object.fromEntries(Object.entries(runtimeEnvironment(configuration.proxy)).filter(([name, value]) => value !== undefined && !/key|password|secret|token|^DSH_/i.test(name))),
+    const key = this.options.apiKey(configuration.runtime)
+    const runId = randomUUID()
+    const lease = useRuntime(configuration, 'dsh', [this.options.sessionsDirectory, key], () => {
+      const child = fork(fileURLToPath(new URL(source ? './dsh-worker.ts' : './dsh-worker.js', import.meta.url)), [], {
+        execArgv: source ? ['--experimental-transform-types'] : [], ...{ windowsHide: true }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+        env: Object.fromEntries(Object.entries(runtimeEnvironment(configuration.proxy)).filter(([name, value]) => value !== undefined && !/key|password|secret|token|^DSH_/i.test(name))),
+      })
+      child.stdout?.resume(); child.stderr?.resume()
+      child.on('error', () => {}) // Keep IPC errors handled even between turns.
+      return { child, healthy: () => child.connected && !child.killed && child.exitCode === null,
+        onIdle(retire: () => void) {
+          child.on('disconnect', retire).on('error', retire)
+          return () => { child.off('disconnect', retire).off('error', retire) }
+        },
+        close: () => stopOwnedProcess(child) }
     })
-    child.stdout?.resume(); child.stderr?.resume()
+    const { child } = lease.resource
+    let ended = false, retain = false
+    let receive!: (message: any) => void, onError!: () => void, onClose!: () => void
     let result: ReasoningResult | undefined, failure: Error | undefined, kill: ReturnType<typeof setTimeout> | undefined
     const steering = new Map<string, { reply(value: SteeringDelivery): void; confirm(value: SteeringAck): void; timer: ReturnType<typeof setTimeout> }>()
     const stop = () => {
       failure ??= new Error('DSH 调用已取消或超时；请核对真实记录，没有自动重放。')
-      if (child.connected) child.send({ type: 'cancel' }, () => {})
+      if (child.connected) child.send({ type: 'cancel', runId }, () => {})
       kill ??= setTimeout(() => { void stopOwnedProcess(child) }, 8000)
     }
     signal.addEventListener('abort', stop, { once: true })
     const timer = setTimeout(stop, this.options.timeout_ms ?? (session ? 30 * 60_000 : 90000))
     try {
       const completed = new Promise<ReasoningResult>((yes, no) => {
-        child.on('message', (message: any) => {
+        receive = (message: any) => {
+          if (ended || lease.managed && message.runId !== runId) return
           try {
             if (message.type === 'event') session?.event(message.event, message.data, message.thread_id)
             else if (message.type === 'request' && session) {
               void session.request(message.method, message.params).then(value => {
-                if (child.connected) child.send({ type: 'request-response', id: message.id, value }, () => {})
-              }, () => { if (child.connected) child.send({ type: 'request-response', id: message.id, error: true }, () => {}) })
+                if (!ended && child.connected) child.send({ type: 'request-response', runId, id: message.id, value }, () => {})
+              }, () => { if (!ended && child.connected) child.send({ type: 'request-response', runId, id: message.id, error: true }, () => {}) })
             }
             else if (message.type === 'usage') configuration.on_token_usage?.(message.usage)
             else if (message.type === 'progress') reportProgress(configuration, message.update)
             else if (message.type === 'visible-message') configuration.visible_output?.emit(message.action, message.source)
             else if (message.type === 'text-session') configuration.text_session?.started(message.id)
             else if (message.type === 'turn') observe?.(message.turn ? { ...message.turn, steer: async (text: string, attachments) => {
-              if (signal.aborted || !child.connected) return { state: 'rejected', code: 'turn_ended', message: '原 DSH 宿主已结束。' }
+              if (ended || signal.aborted || !child.connected) return { state: 'rejected', code: 'turn_ended', message: '原 DSH 宿主已结束。' }
               rejectImages(attachments, 'DSH')
               const id = randomUUID()
               let confirm!: (value: SteeringAck) => void
@@ -250,7 +266,7 @@ export class DshReasoner implements Reasoner {
                   steering.delete(id); resolve({ state: 'unknown', code: 'receipt_lost', message: 'DSH 引导接收结果未知，未自动重发。' })
                 }, 8000)
                 steering.set(id, { timer, confirm, reply: value => resolve(value.state === 'queued' ? { ...value, confirmation } : value) })
-                child.send({ type: 'steer', id, turn: message.turn, text, attachments }, error => {
+                child.send({ type: 'steer', runId, id, turn: message.turn, text, attachments }, error => {
                   if (error) { clearTimeout(timer); steering.delete(id); resolve({ state: 'unknown', code: 'receipt_lost', message: 'DSH 引导未确认送达。' }) }
                 })
               })
@@ -264,23 +280,29 @@ export class DshReasoner implements Reasoner {
                 if (message.type === 'steer-confirmation' || message.result.state !== 'queued') steering.delete(message.id)
               }
             }
-            else if (message.type === 'result') result = message.result
+            else if (message.type === 'result') { result = message.result; if (lease.managed) onClose() }
             else if (message.type === 'error') failure ??= new Error('DSH 官方宿主调用失败；请核对模型、凭据、会话与实际工具记录，没有自动重放。')
           } catch { failure = new Error('DSH 事件无法保存，调用已停止；没有自动重放。'); stop() }
-        })
-        child.once('error', () => { failure = new Error('DSH 项目内宿主无法启动。') })
-        child.once('close', () => failure || !result ? no(failure ?? new Error('DSH 宿主中断，结果未知；没有自动重放。')) : yes(result))
+          if (failure && message.type === 'error') no(failure)
+        }
+        onError = () => no(new Error('DSH 项目内宿主无法启动。'))
+        onClose = () => failure || !result ? no(failure ?? new Error('DSH 宿主中断，结果未知；没有自动重放。')) : yes(result)
+        child.on('message', receive).once('error', onError).once('close', onClose)
       })
-      if (signal.aborted) stop()
-      if (child.connected) child.send({ type: 'run', role, input, schema, configuration: { ...configuration, on_token_usage: undefined, on_runtime_text: undefined, on_progress: undefined,
+      if (signal.aborted) { stop(); onClose() }
+      else if (!child.connected) onClose()
+      else child.send({ type: 'run', runId, keep: lease.managed, role, input, schema, configuration: { ...configuration, on_token_usage: undefined, on_runtime_text: undefined, on_progress: undefined,
         visible_output: configuration.visible_output ? { input_id: configuration.visible_output.input_id } : undefined,
         text_session: configuration.text_session ? { id: configuration.text_session.id, key: configuration.text_session.key } : undefined },
-        key: this.options.apiKey(configuration.runtime), sessionsDirectory: this.options.sessionsDirectory, timeout_ms: this.options.timeout_ms,
+        key, sessionsDirectory: this.options.sessionsDirectory, timeout_ms: this.options.timeout_ms,
         ...session ? { session: { directory: session.directory, read_only: session.read_only, network_access: session.network_access, permission_mode: session.permission_mode, resumed_thread: session.resumed_thread, environment: session.environment, no_subagents: session.no_subagents, purpose: session.purpose, read_paths: session.read_paths, scope_id: session.scope_id } } : {},
-      }, error => { if (error) { failure = new Error('DSH 启动请求未确认送达，没有自动重发。'); stop() } })
-      return await completed
+      }, error => { if (error && !ended) { failure = new Error('DSH 启动请求未确认送达，没有自动重发。'); stop() } })
+      const answer = await completed
+      retain = !failure && !signal.aborted && !steering.size
+      return answer
     } finally {
-      observe?.(undefined)
+      ended = true
+      child.off('message', receive).off('error', onError).off('close', onClose)
       for (const pending of steering.values()) {
         clearTimeout(pending.timer)
         const unknown: SteeringAck = { state: 'unknown', code: 'host_ended', message: '原 DSH 宿主已结束，未自动重发补充输入。' }
@@ -288,7 +310,7 @@ export class DshReasoner implements Reasoner {
       }
       steering.clear()
       clearTimeout(timer); clearTimeout(kill); signal.removeEventListener('abort', stop)
-      await stopOwnedProcess(child)
+      try { observe?.(undefined) } finally { await lease.release(retain ? result?.thread_id : undefined) }
     }
   }
 }

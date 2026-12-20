@@ -1,0 +1,452 @@
+/** Tests for GitHub/mirror hot-update checks, verification, idle guards, and real Windows apply-update.ps1 install & rollback. */
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer, type Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import JSZip from 'jszip'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { Store } from '../src/app/store.ts'
+import { AppUpdater, compareVersions, isAllowedPatchEntry } from '../src/cluster/app-update.ts'
+import { ClusterSettings } from '../src/cluster/configuration.ts'
+
+const sha256 = (data: Buffer | string) => createHash('sha256').update(data).digest('hex')
+const SCRIPT_SOURCE = resolve('scripts/apply-update.ps1')
+
+let tempRoot: string
+let store: Store
+let server: Server | undefined
+
+beforeEach(() => {
+  tempRoot = mkdtempSync(join(tmpdir(), 'agents-update-'))
+  const superagentDir = join(tempRoot, 'superagent')
+  mkdirSync(join(superagentDir, '.local-cluster', 'app'), { recursive: true })
+  mkdirSync(join(superagentDir, '.local-cluster', 'data'), { recursive: true })
+  mkdirSync(join(superagentDir, 'scripts'), { recursive: true })
+  writeFileSync(join(superagentDir, 'package.json'), JSON.stringify({ name: 'dsh-superagent', version: '1.3.1' }))
+  writeFileSync(join(superagentDir, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n')
+  copyFileSync(SCRIPT_SOURCE, join(superagentDir, 'scripts', 'apply-update.ps1'))
+  store = new Store(join(superagentDir, '.local-cluster', 'data', 'orchestrator.sqlite'))
+})
+
+afterEach(async () => {
+  try { store.close() } catch {}
+  if (server) {
+    await new Promise<void>(resolveClose => server!.close(() => resolveClose()))
+    server = undefined
+  }
+  rmSync(tempRoot, { recursive: true, force: true })
+})
+
+async function startMockServer(handler: (url: string, res: import('node:http').ServerResponse) => void): Promise<string> {
+  server = createServer((req, res) => handler(req.url ?? '/', res))
+  await new Promise<void>(resolveListen => server!.listen(0, '127.0.0.1', resolveListen))
+  const port = (server.address() as AddressInfo).port
+  return `http://127.0.0.1:${port}`
+}
+
+async function buildZip(entries: Record<string, string>): Promise<Buffer> {
+  const zip = new JSZip()
+  for (const [name, content] of Object.entries(entries)) zip.file(name, content)
+  return zip.generateAsync({ type: 'nodebuffer' })
+}
+
+describe('app-update helpers', () => {
+  it('compares dotted versions across ver/v prefixes', () => {
+    expect(compareVersions('1.3.1', 'ver1.3.2')).toBe(-1)
+    expect(compareVersions('ver1.10.0', '1.2.9')).toBe(1)
+    expect(compareVersions('v1.3.1', '1.3.1')).toBe(0)
+  })
+
+  it('allows only application-layer files and rejects user data, secrets, runtime, node_modules, and traversal', () => {
+    expect(isAllowedPatchEntry('superagent/.local-cluster/app/local-host.js')).toBe(true)
+    expect(isAllowedPatchEntry('superagent/package.json')).toBe(true)
+    expect(isAllowedPatchEntry('superagent/scripts/apply-update.ps1')).toBe(true)
+    expect(isAllowedPatchEntry('启动AGENTS.cmd')).toBe(true)
+
+    expect(isAllowedPatchEntry('superagent/.local-cluster/data/orchestrator.sqlite')).toBe(false)
+    expect(isAllowedPatchEntry('superagent/.env.local')).toBe(false)
+    expect(isAllowedPatchEntry('.env')).toBe(false)
+    expect(isAllowedPatchEntry('superagent/node_modules/zod/index.js')).toBe(false)
+    expect(isAllowedPatchEntry('runtime/node.exe')).toBe(false)
+    expect(isAllowedPatchEntry('../escape.js')).toBe(false)
+    expect(isAllowedPatchEntry('C:/Windows/win.ini')).toBe(false)
+  })
+})
+
+describe('AppUpdater service', () => {
+  it('detects eligible incremental patch, downloads, verifies sha256, and hands off to the external runner', async () => {
+    const superagentDir = join(tempRoot, 'superagent')
+    const lockHash = sha256(readFileSync(join(superagentDir, 'pnpm-lock.yaml')))
+    const patchBytes = await buildZip({
+      'superagent/.local-cluster/app/local-host.js': 'console.log("v1.3.2")\n',
+      'superagent/package.json': JSON.stringify({ name: 'dsh-superagent', version: '1.3.2' }),
+    })
+    const patchHash = sha256(patchBytes)
+
+    const baseUrl = await startMockServer((url, res) => {
+      if (url === '/update-manifest.json') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          schema: 1,
+          version: '1.3.2',
+          tag: 'ver1.3.2',
+          lockfile_sha256: lockHash,
+          runtime_major: 22,
+          notes: '修复了热更新测试问题',
+          patch: { file: 'AGENTS-ver1.3.2-app-patch.zip', url: `${baseUrl}/AGENTS-ver1.3.2-app-patch.zip`, sha256: patchHash, size: patchBytes.length },
+        }))
+        return
+      }
+      if (url === '/AGENTS-ver1.3.2-app-patch.zip') {
+        res.writeHead(200, { 'content-type': 'application/zip', 'content-length': String(patchBytes.length) })
+        res.end(patchBytes)
+        return
+      }
+      res.writeHead(404).end()
+    })
+
+    let spawned: { runner: string; job: string } | undefined
+    let restartTriggered = false
+    const updater = new AppUpdater(store, new ClusterSettings(store), {
+      superagentDir,
+      projectRoot: tempRoot,
+      port: 4178,
+      nodeVersion: '22.20.0',
+      platform: 'win32',
+      manifestUrl: `${baseUrl}/update-manifest.json`,
+      spawnApply: (runner, job) => { spawned = { runner, job } },
+      onRestartRequired: () => { restartTriggered = true },
+    })
+
+    const checked = await updater.check()
+    expect(checked.check?.has_update).toBe(true)
+    expect(checked.check?.mode).toBe('patch')
+    expect(checked.check?.latest_tag).toBe('ver1.3.2')
+
+    const applied = await updater.apply({ target_version: '1.3.2' })
+    expect(applied.phase).toBe('applying')
+    expect(restartTriggered).toBe(true)
+    expect(spawned).toBeDefined()
+    expect(existsSync(spawned!.runner)).toBe(true)
+    const job = JSON.parse(readFileSync(spawned!.job, 'utf8')) as { patch_sha256: string; target_version: string; patch_zip: string }
+    expect(job.target_version).toBe('1.3.2')
+    expect(job.patch_sha256).toBe(patchHash)
+    expect(sha256(readFileSync(job.patch_zip))).toBe(patchHash)
+  })
+
+  it('requires full package when pnpm-lock.yaml or runtime major version changed', async () => {
+    const superagentDir = join(tempRoot, 'superagent')
+    const baseUrl = await startMockServer((url, res) => {
+      if (url === '/update-manifest.json') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          schema: 1,
+          version: '1.4.0',
+          tag: 'ver1.4.0',
+          lockfile_sha256: 'a'.repeat(64),
+          runtime_major: 22,
+          notes: '新增依赖',
+          patch: { file: 'AGENTS-ver1.4.0-app-patch.zip', url: `${baseUrl}/AGENTS-ver1.4.0-app-patch.zip`, sha256: 'b'.repeat(64), size: 128 },
+        }))
+        return
+      }
+      res.writeHead(404).end()
+    })
+    const updater = new AppUpdater(store, new ClusterSettings(store), {
+      superagentDir,
+      projectRoot: tempRoot,
+      port: 4178,
+      nodeVersion: '22.20.0',
+      platform: 'win32',
+      manifestUrl: `${baseUrl}/update-manifest.json`,
+    })
+    const checked = await updater.check()
+    expect(checked.check?.has_update).toBe(true)
+    expect(checked.check?.mode).toBe('full_required')
+    expect(checked.check?.reason).toContain('pnpm-lock.yaml')
+    await expect(updater.apply({ target_version: '1.4.0' })).rejects.toMatchObject({ status: 409 })
+  })
+
+  it('blocks apply when active work exists and rejects tampered patch checksums', async () => {
+    const superagentDir = join(tempRoot, 'superagent')
+    const lockHash = sha256(readFileSync(join(superagentDir, 'pnpm-lock.yaml')))
+    const patchBytes = await buildZip({ 'superagent/package.json': '{"version":"1.3.2"}' })
+    const baseUrl = await startMockServer((url, res) => {
+      if (url === '/update-manifest.json') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          schema: 1,
+          version: '1.3.2',
+          lockfile_sha256: lockHash,
+          runtime_major: 22,
+          patch: { file: 'AGENTS-ver1.3.2-app-patch.zip', url: `${baseUrl}/AGENTS-ver1.3.2-app-patch.zip`, sha256: 'f'.repeat(64), size: patchBytes.length },
+        }))
+        return
+      }
+      res.writeHead(200).end(patchBytes)
+    })
+
+    const updater = new AppUpdater(store, new ClusterSettings(store), {
+      superagentDir,
+      projectRoot: tempRoot,
+      port: 4178,
+      nodeVersion: '22.20.0',
+      platform: 'win32',
+      manifestUrl: `${baseUrl}/update-manifest.json`,
+      spawnApply: () => {},
+    })
+    await updater.check()
+
+    store.set('master-chat-message:test', { state: 'running' })
+    await expect(updater.apply({ target_version: '1.3.2' })).rejects.toMatchObject({ status: 409, code: 'update_busy' })
+
+    store.delete('master-chat-message:test')
+    await expect(updater.apply({ target_version: '1.3.2' })).rejects.toMatchObject({ status: 503, code: 'update_checksum_mismatch' })
+  })
+
+  it('falls back to GitHub Releases API when update-manifest.json is 404 and supports custom mirror URL', async () => {
+    const superagentDir = join(tempRoot, 'superagent')
+    const lockHash = sha256(readFileSync(join(superagentDir, 'pnpm-lock.yaml')))
+    const baseUrl = await startMockServer((url, res) => {
+      if (url === '/api-latest') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ tag_name: 'ver1.3.1', body: '当前版本', html_url: 'https://github.com/Railgun19998/AGENTS/releases/tag/ver1.3.1', assets: [] }))
+        return
+      }
+      if (url === '/mirror/update-manifest.json') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          schema: 1,
+          version: '1.3.3',
+          tag: 'ver1.3.3',
+          lockfile_sha256: lockHash,
+          runtime_major: 22,
+          patch: { file: 'AGENTS-ver1.3.3-app-patch.zip', url: 'https://github.com/Railgun19998/AGENTS/releases/download/ver1.3.3/AGENTS-ver1.3.3-app-patch.zip', sha256: 'a'.repeat(64), size: 100 },
+        }))
+        return
+      }
+      res.writeHead(404).end()
+    })
+
+    const updater = new AppUpdater(store, new ClusterSettings(store), {
+      superagentDir,
+      projectRoot: tempRoot,
+      port: 4178,
+      nodeVersion: '22.20.0',
+      platform: 'win32',
+      manifestUrl: `${baseUrl}/missing-manifest.json`,
+      latestReleaseUrl: `${baseUrl}/missing-latest`,
+      githubApiUrl: `${baseUrl}/api-latest`,
+    })
+    const fallback = await updater.check()
+    expect(fallback.check?.has_update).toBe(false)
+    expect(fallback.check?.mode).toBe('up_to_date')
+
+    updater.saveConfig({ mirror_url: `${baseUrl}/mirror/`, expected_version: 0 })
+    const mirrored = await updater.check()
+    expect(mirrored.check?.has_update).toBe(true)
+    expect(mirrored.check?.patch?.url).toBe(`${baseUrl}/mirror/AGENTS-ver1.3.3-app-patch.zip`)
+  })
+
+  it('resolves latest release via github.com redirect without hitting rate-limited api.github.com', async () => {
+    const superagentDir = join(tempRoot, 'superagent')
+    const baseUrl = await startMockServer((url, res) => {
+      if (url === '/releases/latest') {
+        res.writeHead(302, { location: 'https://github.com/Railgun19998/AGENTS/releases/tag/ver1.3.1' }).end()
+        return
+      }
+      if (url === '/api-rate-limited') {
+        res.writeHead(403, { 'content-type': 'application/json' }).end(JSON.stringify({ message: 'API rate limit exceeded' }))
+        return
+      }
+      res.writeHead(404).end()
+    })
+
+    const updater = new AppUpdater(store, new ClusterSettings(store), {
+      superagentDir,
+      projectRoot: tempRoot,
+      port: 4178,
+      nodeVersion: '22.20.0',
+      platform: 'win32',
+      manifestUrl: `${baseUrl}/missing-manifest.json`,
+      latestReleaseUrl: `${baseUrl}/releases/latest`,
+      githubApiUrl: `${baseUrl}/api-rate-limited`,
+    })
+    const checked = await updater.check()
+    expect(checked.check?.has_update).toBe(false)
+    expect(checked.check?.latest_tag).toBe('ver1.3.1')
+    expect(checked.error).toBeUndefined()
+  })
+})
+
+describe.skipIf(process.platform !== 'win32')('apply-update.ps1 real execution', () => {
+  it('installs patch cleanly while preserving .env.local and SQLite data, removing stale app chunks', async () => {
+    const superagentDir = join(tempRoot, 'superagent')
+    const appDir = join(superagentDir, '.local-cluster', 'app')
+    const dataDir = join(superagentDir, '.local-cluster', 'data')
+    const updatesDir = join(superagentDir, '.local-cluster', 'updates')
+    const stagingDir = join(updatesDir, 'staging', '1.3.2')
+    mkdirSync(stagingDir, { recursive: true })
+
+    writeFileSync(join(appDir, 'local-host.js'), '// old host 1.3.1\n')
+    writeFileSync(join(appDir, 'visual-old-chunk.js'), '// stale chunk\n')
+    writeFileSync(join(superagentDir, '.env.local'), 'OPENAI_API_KEY=secret-keep-me\n')
+
+    const patchZip = join(stagingDir, 'AGENTS-ver1.3.2-app-patch.zip')
+    const patchBytes = await buildZip({
+      'superagent/.local-cluster/app/local-host.js': '// new host 1.3.2\n',
+      'superagent/.local-cluster/app/visual-new-chunk.js': '// new chunk\n',
+      'superagent/package.json': JSON.stringify({ name: 'dsh-superagent', version: '1.3.2' }),
+    })
+    writeFileSync(patchZip, patchBytes)
+
+    // Reserve a free port by starting a fake new-version server only after fake start script runs.
+    let activeVersion = '1.3.1'
+    const healthServer = createServer((req, res) => {
+      if (req.url === '/orchestrator/api/app-update') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ current_version: activeVersion }))
+        return
+      }
+      res.writeHead(200).end('ok')
+    })
+    // Pick a free port, close it so apply-update sees port released, and have the fake start script launch a tiny node responder!
+    await new Promise<void>(r => healthServer.listen(0, '127.0.0.1', r))
+    const testPort = (healthServer.address() as AddressInfo).port
+    await new Promise<void>(r => healthServer.close(() => r()))
+
+    const responderScript = join(tempRoot, 'fake-host.mjs')
+    const pidFile = join(tempRoot, 'fake-host.pid')
+    writeFileSync(responderScript, `
+      import { createServer } from 'node:http'
+      import { readFileSync, writeFileSync } from 'node:fs'
+      const pkg = JSON.parse(readFileSync(${JSON.stringify(join(superagentDir, 'package.json'))}, 'utf8'))
+      const srv = createServer((req, res) => {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ current_version: pkg.version }))
+      })
+      srv.listen(${testPort}, '127.0.0.1', () => {
+        writeFileSync(${JSON.stringify(pidFile)}, String(process.pid))
+      })
+      setTimeout(() => srv.close(() => process.exit(0)), 15000)
+    `)
+    const fakeStartPs1 = join(tempRoot, 'fake-start.ps1')
+    writeFileSync(fakeStartPs1, `param([switch]$NoBrowser)\nStart-Process -FilePath '${process.execPath}' -ArgumentList '"${responderScript}"' -WindowStyle Hidden\n`)
+
+    const statusFile = join(updatesDir, 'status.json')
+    const backupDir = join(updatesDir, 'backups', '1.3.1-test')
+    const jobFile = join(stagingDir, 'job.json')
+    writeFileSync(jobFile, JSON.stringify({
+      schema: 1,
+      from_version: '1.3.1',
+      target_version: '1.3.2',
+      patch_zip: patchZip,
+      patch_sha256: sha256(patchBytes),
+      project_root: tempRoot,
+      superagent_dir: superagentDir,
+      data_dir: dataDir,
+      port: testPort,
+      host_pid: 0,
+      status_file: statusFile,
+      backup_dir: backupDir,
+      staging_dir: stagingDir,
+      updates_dir: updatesDir,
+      start_script: fakeStartPs1,
+    }))
+
+    try {
+      store.close()
+      execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', SCRIPT_SOURCE, '-JobFile', jobFile], {
+        stdio: 'pipe',
+        timeout: 30000,
+      })
+
+      const status = JSON.parse(readFileSync(statusFile, 'utf8')) as { state: string; target_version: string }
+      expect(status.state).toBe('succeeded')
+      expect(status.target_version).toBe('1.3.2')
+      expect(readFileSync(join(appDir, 'local-host.js'), 'utf8')).toContain('1.3.2')
+      expect(existsSync(join(appDir, 'visual-old-chunk.js'))).toBe(false)
+      expect(existsSync(join(appDir, 'visual-new-chunk.js'))).toBe(true)
+      expect(readFileSync(join(superagentDir, '.env.local'), 'utf8')).toBe('OPENAI_API_KEY=secret-keep-me\n')
+      expect(existsSync(join(backupDir, 'data', 'orchestrator.sqlite'))).toBe(true)
+    } finally {
+      if (existsSync(pidFile)) {
+        const pid = Number(readFileSync(pidFile, 'utf8').trim())
+        if (pid > 0) try { process.kill(pid) } catch {}
+      }
+      activeVersion = '1.3.1'
+    }
+  }, 40000)
+
+  it('automatically rolls back files when the new version fails to start', async () => {
+    const superagentDir = join(tempRoot, 'superagent')
+    const appDir = join(superagentDir, '.local-cluster', 'app')
+    const dataDir = join(superagentDir, '.local-cluster', 'data')
+    const updatesDir = join(superagentDir, '.local-cluster', 'updates')
+    const stagingDir = join(updatesDir, 'staging', '1.3.2')
+    mkdirSync(stagingDir, { recursive: true })
+
+    writeFileSync(join(appDir, 'local-host.js'), '// original 1.3.1\n')
+    const patchZip = join(stagingDir, 'AGENTS-ver1.3.2-app-patch.zip')
+    const patchBytes = await buildZip({
+      'superagent/.local-cluster/app/local-host.js': '// broken 1.3.2\n',
+      'superagent/package.json': JSON.stringify({ name: 'dsh-superagent', version: '1.3.2' }),
+    })
+    writeFileSync(patchZip, patchBytes)
+
+    // First call (new version) fails with exit 1; rollback call (old version) succeeds with exit 0.
+    const markerFile = join(tempRoot, 'start-attempts.txt')
+    const flakyStartPs1 = join(tempRoot, 'flaky-start.ps1')
+    writeFileSync(flakyStartPs1, `param([switch]$NoBrowser)
+if (-not (Test-Path -LiteralPath '${markerFile}')) {
+  Set-Content -LiteralPath '${markerFile}' -Value '1'
+  exit 1
+}
+Set-Content -LiteralPath '${markerFile}' -Value '2'
+exit 0
+`)
+
+    const statusFile = join(updatesDir, 'status.json')
+    const backupDir = join(updatesDir, 'backups', '1.3.1-rollback')
+    const jobFile = join(stagingDir, 'job.json')
+    writeFileSync(jobFile, JSON.stringify({
+      schema: 1,
+      from_version: '1.3.1',
+      target_version: '1.3.2',
+      patch_zip: patchZip,
+      patch_sha256: sha256(patchBytes),
+      project_root: tempRoot,
+      superagent_dir: superagentDir,
+      data_dir: dataDir,
+      port: 49123,
+      host_pid: 0,
+      status_file: statusFile,
+      backup_dir: backupDir,
+      staging_dir: stagingDir,
+      updates_dir: updatesDir,
+      start_script: flakyStartPs1,
+    }))
+
+    let exitCode = 0
+    store.close()
+    try {
+      execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', SCRIPT_SOURCE, '-JobFile', jobFile], {
+        stdio: 'pipe',
+        timeout: 30000,
+      })
+    } catch (error) {
+      exitCode = (error as { status?: number }).status ?? 1
+    }
+
+    expect(exitCode).toBe(1)
+    const status = JSON.parse(readFileSync(statusFile, 'utf8')) as { state: string; error?: string }
+    expect(status.state).toBe('rolled_back')
+    expect(status.error).toContain('rolled back')
+    expect(readFileSync(join(appDir, 'local-host.js'), 'utf8')).toBe('// original 1.3.1\n')
+    expect(JSON.parse(readFileSync(join(superagentDir, 'package.json'), 'utf8')).version).toBe('1.3.1')
+    expect(readFileSync(markerFile, 'utf8').trim()).toBe('2')
+  }, 40000)
+})

@@ -14,7 +14,7 @@ import type { ProgressBroadcast } from '../src/cluster/progress-broadcast.ts'
 import type { T } from '../src/client/text.ts'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
-let root: Root, container: HTMLDivElement, events: ClusterEvent[], tools: ChatToolEvent[], page: ConversationPage
+let root: Root, container: HTMLDivElement, events: ClusterEvent[], entries: Record<string, unknown>[], profiles: Record<string, unknown>[], tools: ChatToolEvent[], page: ConversationPage
 const at = (second: number) => `2026-12-06T13:00:${String(second).padStart(2, '0')}.000Z`
 const longTitle = '检查并发工作项过程播报气泡及交互效果'
 const broadcast = (text: string, kind: 'progress' | 'thinking' = 'progress'): ProgressBroadcast => ({
@@ -47,7 +47,7 @@ async function task() {
 async function refresh() { await act(async () => { document.dispatchEvent(new Event('visibilitychange')); await new Promise(resolve => setTimeout(resolve, 0)) }) }
 
 beforeEach(() => {
-  events = []; tools = []; localStorage.clear()
+  events = []; entries = []; profiles = []; tools = []; localStorage.clear()
   page = { conversation: { id: 'chat', owner: 'fixture', title: '普通对话', next_seq: 2, created_at: at(0), updated_at: at(9) },
     has_older: false, next_revision: 1, messages: [{ id: 'input', seq: 1, conversation_id: 'chat', attachment_ids: [],
       text: '先检查一下', state: 'replied', reply: '正式回复', created_at: at(0), replied_at: at(9) }] }
@@ -57,7 +57,7 @@ beforeEach(() => {
     const url = new URL(path, 'http://fixture.local'), route = url.pathname.replace('/orchestrator/api/', '')
     let body: unknown
     if (route === 'agent-avatars') body = {}
-    else if (route === 'agent-profiles') body = []
+    else if (route === 'agent-profiles') body = profiles
     else if (route === 'harness-settings') body = { version: 1, permission_mode: 'auto' }
     else if (route === 'agent-profiles/orchestrator/models') body = { runtime: 'codex', status: 'unavailable', models: [], detail: 'fixture' }
     else if (route === 'conversations') body = { items: [page.conversation] }
@@ -66,10 +66,14 @@ beforeEach(() => {
       body = { ...page, incremental, messages: incremental ? [] : page.messages,
         tools: { requests: [], events: tools.slice(incremental ? cursor : 0) }, next_tool: tools.length }
     } else if (route === 'task-groups/task') body = { task: { id: 'task', version: 1, stage: 'completed' }, work_items: [] }
+    else if (route === 'task-groups/task/steering') body = { targets: [] }
+    else if (route === 'task-groups/task/messages') body = { items: [] }
     else if (route === 'task-groups/task/activity') {
       const cursor = Number(url.searchParams.get('after_event') ?? 0)
-      body = { events: events.filter(item => item.seq > cursor), entries: [], next_event: Math.max(0, ...events.map(item => item.seq)),
-        next_entry: 0, before_event: 0, before_entry: 0, has_older: false }
+      const entryCursor = Number(url.searchParams.get('after_entry') ?? 0)
+      body = { events: events.filter(item => item.seq > cursor), entries: entries.filter(item => Number(item.seq) > entryCursor),
+        next_event: Math.max(0, ...events.map(item => item.seq)),
+        next_entry: Math.max(0, ...entries.map(item => Number(item.seq))), before_event: 0, before_entry: 0, has_older: false }
     } else if (route === 'projects' || route === 'artifacts' || route.startsWith('attachment-runs/') || route.endsWith('/attachments')) body = []
     else throw new Error('Unexpected fixture endpoint: ' + route)
     return new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } })
@@ -115,11 +119,11 @@ it('renders each collaboration broadcast in chronological order beside formal re
   await task()
   expect(previews().map(item => item.textContent)).toEqual(['第一条', '第二条', '第三条'])
   expect([...log().querySelectorAll<HTMLLIElement>('[data-message-key]')].map(item => item.dataset.messageKey)).toEqual(['event:1', 'event:2', 'event:3', 'event:4'])
-  expect(log().querySelectorAll('.fc-thought-chain')).toHaveLength(1)
+  expect(log().querySelectorAll('.fc-thought-chain')).toHaveLength(2)
   expect(log().querySelector('.fc-thought-chain-body')).toBeTruthy()
   expect(log().querySelectorAll('.fc-progress-label')).toHaveLength(3)
   expect(log().textContent).toContain('过程同步'); expect(log().textContent).toContain('思考摘要')
-  expect(rows()[1]!.classList.contains('is-progress')).toBe(false)
+  expect(rows()[2]!.classList.contains('is-progress')).toBe(false)
   expect(log().querySelector('.fc-message-mask')).toBeTruthy()
 })
 
@@ -134,7 +138,7 @@ it('uses the same numbered short task header for commands, starts, replies and r
     expect(tag.textContent).toBe('#1 ' + Array.from(longTitle).slice(0, 12).join('') + '…')
     expect(tag.title).toBe(longTitle)
   }
-  expect(rows()[4]!.querySelector('.fc-thought-step-meta')?.textContent).toContain('执行员·#1')
+  expect(rows()[4]!.querySelector('header')?.textContent).toContain('执行员·#1')
   expect(rows()[4]!.textContent).toContain('第 3 次')
   expect(log().querySelectorAll('.fc-work-attempt')).toHaveLength(1)
   await click(previews()[0]!)
@@ -257,4 +261,124 @@ it('does not number master task progress and resets highlight when switching con
   await render(<GroupChatMessages id="second" messages={messages} />)
   expect(log().querySelector('.is-work-item-selected')).toBeNull()
   expect(log().querySelector('.fc-work-item-tag')?.textContent).toBe('#1 短任务')
+})
+
+it('keeps worker progress updating in its own ThoughtChain instead of merging into orchestrator thinking', async () => {
+  const stepTitle = '补充自动化测试并校验构建'
+  const messages: ChatMessage[] = [
+    { key: 'imp:1', order: 1, at: at(10), author: '琴纱月', agentId: 'implementer', text: '实现步骤一', kind: '过程同步', source: '',
+      workItem: { id: 'ticket-3', index: 3, title: stepTitle, attempt: 1 }, progress: broadcast('实现步骤一') },
+    { key: 'imp:2', order: 2, at: at(20), author: '琴纱月', agentId: 'implementer', text: '实现步骤二', kind: '过程同步', source: '',
+      workItem: { id: 'ticket-3', index: 3, title: stepTitle, attempt: 1 }, progress: broadcast('实现步骤二') },
+    { key: 'user:1', order: 3, at: at(30), author: '你', recipient: '总控', user: true, text: '那为什么不并发调用？', kind: '用户消息', source: '' },
+    { key: 'orch:1', order: 4, at: at(40), author: '甘织玲奈子', agentId: 'orchestrator', text: '总控思考一', kind: '思考摘要', source: '',
+      progress: broadcast('总控思考一', 'thinking') },
+    { key: 'imp:3', order: 5, at: at(45), author: '琴纱月', agentId: 'implementer', text: '实现步骤三', kind: '过程同步', source: '',
+      workItem: { id: 'ticket-3', index: 3, title: stepTitle, attempt: 1 }, progress: broadcast('实现步骤三') },
+    { key: 'orch:2', order: 6, at: at(46), author: '甘织玲奈子', agentId: 'orchestrator', text: '总控思考二', kind: '思考摘要', source: '',
+      progress: broadcast('总控思考二', 'thinking') },
+    { key: 'orch:reply', order: 7, at: at(50), author: '总控', agentId: 'orchestrator', text: '存在前后依赖关系。', kind: '总控回复', source: '' },
+  ]
+  await render(<GroupChatMessages id="interleaved" messages={messages} active />)
+  const chains = [...log().querySelectorAll<HTMLLIElement>('li.is-thought-chain')]
+  expect(chains).toHaveLength(2)
+  expect(chains[0]!.querySelector('header strong')?.textContent).toBe('琴纱月')
+  expect([...chains[0]!.querySelectorAll('.fc-progress-preview')].map(el => el.textContent)).toEqual(['实现步骤一', '实现步骤二', '实现步骤三'])
+  expect(chains[0]!.querySelector('.fc-thought-chain')?.getAttribute('data-running')).toBe('true')
+  expect(chains[1]!.querySelector('header strong')?.textContent).toBe('甘织玲奈子')
+  expect([...chains[1]!.querySelectorAll('.fc-progress-preview')].map(el => el.textContent)).toEqual(['总控思考一', '总控思考二'])
+  expect(chains[1]!.querySelector('.fc-thought-chain')?.getAttribute('data-running')).toBeNull()
+  expect(log().textContent).not.toContain('名成员')
+
+  // Once the implementer submits a formal reply, its ThoughtChain closes and stops pulsing.
+  const finished: ChatMessage[] = [...messages, {
+    key: 'imp:reply', order: 8, at: at(55), author: '琴纱月', agentId: 'implementer', recipient: '总控', text: '全部通过', kind: '工作项完成', source: '',
+    workItem: { id: 'ticket-3', index: 3, title: stepTitle, attempt: 1 },
+  }]
+  await render(<GroupChatMessages id="interleaved" messages={finished} active />)
+  const settledChains = [...log().querySelectorAll<HTMLLIElement>('li.is-thought-chain')]
+  expect(settledChains[0]!.querySelector('.fc-thought-chain')?.getAttribute('data-running')).toBeNull()
+})
+
+it('separates concurrent work items assigned to the same agent into independent ThoughtChains', async () => {
+  const item1 = { id: 'ticket-1', index: 1, title: 'AGY隔离协议门禁实测', attempt: 1 }
+  const item2 = { id: 'ticket-2', index: 2, title: '宿主归档与生图协议层', attempt: 1 }
+  const messages: ChatMessage[] = [
+    { key: 'start:2', order: 1, at: at(1), author: '琴纱月', agentId: 'implementer', recipient: '总控', text: 'start 2', displayText: '收到', kind: '开始执行', source: '', workItem: item2 },
+    { key: 'start:1', order: 2, at: at(2), author: '琴纱月', agentId: 'implementer', recipient: '总控', text: 'start 1', displayText: '收到', kind: '开始执行', source: '', workItem: item1 },
+    { key: 'p2:1', order: 3, at: at(10), author: '琴纱月', agentId: 'implementer', text: '工作项二步骤一', kind: '过程同步', source: '', workItem: item2, progress: broadcast('工作项二步骤一') },
+    { key: 'p1:1', order: 4, at: at(15), author: '琴纱月', agentId: 'implementer', text: '工作项一步骤一', kind: '过程同步', source: '', workItem: item1, progress: broadcast('工作项一步骤一') },
+    { key: 'p1:2', order: 5, at: at(20), author: '琴纱月', agentId: 'implementer', text: '工作项一步骤二', kind: '过程同步', source: '', workItem: item1, progress: broadcast('工作项一步骤二') },
+  ]
+  await render(<GroupChatMessages id="parallel-same-agent" messages={messages} active />)
+  const chains = [...log().querySelectorAll<HTMLLIElement>('li.is-thought-chain')]
+  expect(chains).toHaveLength(2)
+  expect(chains[0]!.querySelector('header')?.textContent).toContain('#2 宿主归档与生图协议层')
+  expect([...chains[0]!.querySelectorAll('.fc-progress-preview')].map(el => el.textContent)).toEqual(['工作项二步骤一'])
+  expect(chains[0]!.querySelector('.fc-thought-chain')?.getAttribute('data-running')).toBe('true')
+  expect(chains[0]!.querySelector('.fc-thought-step')?.classList.contains('is-running')).toBe(true)
+
+  expect(chains[1]!.querySelector('header')?.textContent).toContain('#1 AGY隔离协议门禁实测')
+  expect([...chains[1]!.querySelectorAll('.fc-progress-preview')].map(el => el.textContent)).toEqual(['工作项一步骤一', '工作项一步骤二'])
+  expect(chains[1]!.querySelector('.fc-thought-chain')?.getAttribute('data-running')).toBe('true')
+
+  // Finishing #1 closes only #1's ThoughtChain; #2 stays running and keeps appending updates.
+  const next: ChatMessage[] = [...messages,
+    { key: 'reply:1', order: 6, at: at(25), author: '琴纱月', agentId: 'implementer', recipient: '总控', text: '门禁完成', kind: '工作项完成', source: '', workItem: item1 },
+    { key: 'p2:2', order: 7, at: at(30), author: '琴纱月', agentId: 'implementer', text: '工作项二步骤二', kind: '过程同步', source: '', workItem: item2, progress: broadcast('工作项二步骤二') },
+  ]
+  await render(<GroupChatMessages id="parallel-same-agent" messages={next} active />)
+  const updated = [...log().querySelectorAll<HTMLLIElement>('li.is-thought-chain')]
+  expect(updated).toHaveLength(2)
+  expect(updated[0]!.querySelector('.fc-thought-chain')?.getAttribute('data-running')).toBe('true')
+  expect([...updated[0]!.querySelectorAll('.fc-progress-preview')].map(el => el.textContent)).toEqual(['工作项二步骤一', '工作项二步骤二'])
+  expect(updated[1]!.querySelector('.fc-thought-chain')?.getAttribute('data-running')).toBeNull()
+})
+
+it('uses the configured orchestrator profile name across plans, commands, receipts, chat replies, and composer recipient', async () => {
+  profiles = [{
+    id: 'orchestrator', version: 1, name: '甘织玲奈子', description: '', role: 'orchestrator',
+    runtime: 'codex_app_server', model: '', enabled: true, agent_md: '', skills: [], prompts: [],
+    chat_dispatch: 'GO WORK! GO WORK!',
+  }]
+  entries = [{
+    seq: 1, task_group_id: 'task', scope: '', key: 'plan:p1', kind: 'plan', actor: 'orchestrator',
+    role: 'orchestrator', trust: 'context', at: at(2), hash: 'h', source_ids: [],
+    content: JSON.stringify({ steps: [{ title: '改造增量引擎并补齐测试', role: 'executor', depends_on: [], acceptance: '测试通过' }] }),
+  }]
+  const qin = { ...worker(1), agent_id: 'executor', agent_name: '琴纱月', step_title: '改造增量引擎并补齐测试' }
+  events = [
+    event(1, 'collaboration.progress', { agent_id: 'orchestrator', agent_name: '甘织玲奈子', role: 'orchestrator', ...broadcast('思考规划', 'thinking') }, 1),
+    event(2, 'collaboration.command', { ...qin, text: '执行详情' }, 3),
+    event(3, 'collaboration.started', { ...qin, text: 'started' }, 4),
+    event(4, 'conversation.replied', { id: 'msg-1', task_id: 'task', actor: 'local-owner', text: '进度如何？', state: 'replied', reply: '正在推进。', created_at: at(5) }, 5),
+  ]
+  await render(<TaskConversation id="task" chatOnly compose approvals={false} />)
+  await vi.waitFor(() => expect(rows().length).toBe(6))
+
+  // ThoughtChain, saved plan, command, started receipt, user question, and master reply all use the custom name.
+  expect(rows()[0]!.querySelector('header strong')?.textContent).toBe('甘织玲奈子')
+  expect(rows()[1]!.querySelector('header strong')?.textContent).toBe('甘织玲奈子')
+  expect(rows()[1]!.textContent).toContain('已保存工作计划，点击查看详情。')
+  expect(rows()[2]!.querySelector('header strong')?.textContent).toBe('甘织玲奈子')
+  expect(rows()[2]!.querySelector('.fc-message-recipient')?.textContent).toBe('→ 琴纱月')
+  expect(rows()[2]!.textContent).toContain('GO WORK! GO WORK! @琴纱月')
+  expect(rows()[3]!.querySelector('header strong')?.textContent).toBe('琴纱月')
+  expect(rows()[3]!.querySelector('.fc-message-recipient')?.textContent).toBe('→ 甘织玲奈子')
+  expect(rows()[4]!.querySelector('.fc-message-recipient')?.textContent).toBe('→ 甘织玲奈子')
+  expect(rows()[5]!.querySelector('header strong')?.textContent).toBe('甘织玲奈子')
+  expect(container.querySelector('.fc-recipient-name')?.textContent).toBe('甘织玲奈子')
+
+  // Ordinary workspace chat also resolves the configured orchestrator name for both recipient and reply author.
+  await render(<WorkspacePage conversationId="chat" onSelect={() => {}} />)
+  await vi.waitFor(() => expect(rows()[1]!.querySelector('header strong')?.textContent).toBe('甘织玲奈子'))
+  expect(rows()[0]!.querySelector('.fc-message-recipient')?.textContent).toBe('→ 甘织玲奈子')
+
+  // User messages targeted at a renamed orchestrator still close the orchestrator ThoughtChain via recipientAgentId.
+  const chainMessages: ChatMessage[] = [
+    { key: 'p:1', order: 1, at: at(1), author: '甘织玲奈子', agentId: 'orchestrator', text: '思考中', kind: '思考摘要', source: '', progress: broadcast('思考中', 'thinking') },
+    { key: 'u:1', order: 2, at: at(2), author: '你', recipient: '甘织玲奈子', recipientAgentId: 'orchestrator', user: true, text: '补充一下', kind: '用户消息', source: '' },
+  ]
+  await render(<GroupChatMessages id="renamed-close" messages={chainMessages} active />)
+  expect(log().querySelector('.fc-thought-chain')?.getAttribute('data-running')).toBeNull()
 })

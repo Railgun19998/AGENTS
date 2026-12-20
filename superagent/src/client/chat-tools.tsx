@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { ChatToolRequest, ChatToolState } from '../cluster/chat-tools.ts'
-import { Button, Input } from './controls.tsx'
+import { Button, Input, Select } from './controls.tsx'
 import { Message, useMutation } from './cluster-actions.tsx'
 
 function Request({ id, request, changed }: { id: string; request: ChatToolRequest; changed: () => Promise<unknown> }) {
@@ -13,12 +13,21 @@ function Request({ id, request, changed }: { id: string; request: ChatToolReques
   return <section className="fc-stage" aria-label="普通对话工具请求"><h3>{questions.length ? '总控需要补充信息' : '工具需要批准'}</h3>
     <p>{String(request.params.reason ?? request.params.tool ?? request.params.command ?? '当前运行时请求执行操作。')}</p>
     <details><summary>查看本次操作</summary><pre>{JSON.stringify(request.params, null, 2)}</pre></details>
-    {questions.map(question => <label key={question.id}>{question.question}
-      {question.options?.length ? <select aria-label={question.question} multiple={question.multi_select} value={question.multi_select ? answers[question.id] ?? [] : answers[question.id]?.[0] ?? ''}
-        onChange={event => setAnswers({ ...answers, [question.id]: [...event.target.selectedOptions].map(option => option.value).filter(Boolean) })}>
-        {!question.multi_select && <option value="">请选择</option>}{question.options.map(option => <option key={option.label} value={option.label}>{option.label}</option>)}</select>
-        : <Input aria-label={question.question} value={answers[question.id]?.[0] ?? ''} onChange={event => setAnswers({ ...answers, [question.id]: [event.target.value] })} />}
-    </label>)}
+    {questions.map(question => <div key={question.id} className="fc-chat-question">
+      {question.options?.length ? question.multi_select ? <fieldset className="fc-editor-fields"><legend>{question.question}</legend>
+        <div className="fc-option-checklist" role="group" aria-label={question.question}>{question.options.map(option => {
+          const current = answers[question.id] ?? []
+          const checked = current.includes(option.label)
+          return <label key={option.label} className="fc-option-check" title={option.description}>
+            <input type="checkbox" checked={checked} onChange={event => setAnswers({ ...answers, [question.id]: event.target.checked ? [...current, option.label] : current.filter(item => item !== option.label) })} />
+            <span>{option.label}</span>
+          </label>
+        })}</div></fieldset>
+        : <label>{question.question}<Select ariaLabel={question.question} value={answers[question.id]?.[0] ?? ''}
+          options={[{ value: '', label: '请选择' }, ...question.options.map(option => ({ value: option.label, label: option.label, title: option.description }))]}
+          onChange={next => setAnswers({ ...answers, [question.id]: next ? [next] : [] })} /></label>
+        : <label>{question.question}<Input aria-label={question.question} value={answers[question.id]?.[0] ?? ''} onChange={event => setAnswers({ ...answers, [question.id]: [event.target.value] })} /></label>}
+    </div>)}
     <div className="fc-actions"><Button variant="primary" disabled={action.busy || questions.some(question => !answers[question.id]?.some(value => value.trim()))} onClick={() => { void respond('approve') }}>{questions.length ? '提交答复' : '允许本次'}</Button>
       <Button disabled={action.busy} onClick={() => { void respond('reject') }}>拒绝</Button></div>
     {action.error && <Message error>{action.error}</Message>}

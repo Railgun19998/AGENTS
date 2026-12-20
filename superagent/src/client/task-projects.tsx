@@ -2,7 +2,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { usePanel } from './provider.tsx'
 import { usePoll } from './api.ts'
-import { Button, Icon, Input, Modal } from './controls.tsx'
+import { Button, Icon, Input, Modal, Select } from './controls.tsx'
 import { Message, useMutation } from './cluster-actions.tsx'
 import type { TaskGroup, PlanStep, HistoryReference, TaskProject as Project, ProjectFolders } from '../cluster/model.ts'
 import type { MemoryEntry } from '../cluster/memory-model.ts'
@@ -107,9 +107,9 @@ export function ProjectPicker({ value, onChange, disabled = false }: { value: st
   const [adding, setAdding] = useState(false)
   useEffect(() => { if (!value && data?.length === 1) onChange(data[0]!.id) }, [data, value, onChange])
   return <div className="fc-project-picker">
-    <label>所属项目<select required aria-label="所属项目" disabled={disabled} value={value} onChange={event => onChange(event.target.value)}>
-      <option value="">请选择项目</option>{data?.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
-    </select></label>
+    <label>所属项目<Select required ariaLabel="所属项目" disabled={disabled} value={value}
+      options={[{ value: '', label: '请选择项目' }, ...(data?.map(project => ({ value: project.id, label: project.name })) ?? [])]}
+      onChange={onChange} /></label>
     <Button type="button" variant="outline" disabled={disabled} onClick={() => setAdding(true)}>新建项目</Button>
     {adding && <CreateProjectDialog close={() => setAdding(false)} changed={reload} created={project => { onChange(project.id); setAdding(false) }} />}
     {error && <Message error>{error.message}</Message>}

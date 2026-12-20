@@ -74,6 +74,8 @@ export class Engine {
     this.repo.atomic(() => this.cluster.recordOutput(ticketId, assignmentId, output))
   }
   taskGroupCancelled(id: string) { this.repo.atomic(() => this.cluster.cancelled(id)) }
+  canVerify(id: string) { return this.cluster.canVerify(id) }
+  dispatchVerification(id: string, input: Versioned, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.verify(id, input, identity)) }
   resumeTaskExecution(id: string, input: Versioned, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.resume(id, input, identity)) }
   pauseTaskExecution(id: string, input: Versioned, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.pause(id, input, identity)) }
 
@@ -304,7 +306,7 @@ export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivere
 /** What people ask of the Engine, through the panel or the main Session. */
 export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
 export type EngineForCluster = Pick<Engine, 'onTaskSettled' | 'createTaskGroup' | 'saveTaskPlan' | 'saveTaskEnvelope' | 'approveTaskStage' | 'stopTaskGroup' | 'deleteTaskGroup' | 'taskGroup' | 'assignTaskProject'
-  | 'submitTaskGoal' | 'requestTaskPlan' | 'beginTaskPlanning' | 'finishTaskPlanning' | 'failTaskPlanning' | 'recordTaskCheck' | 'resumeTaskExecution' | 'pauseTaskExecution' | 'dispatchTaskGroup'>
+  | 'submitTaskGoal' | 'requestTaskPlan' | 'beginTaskPlanning' | 'finishTaskPlanning' | 'failTaskPlanning' | 'recordTaskCheck' | 'dispatchVerification' | 'canVerify' | 'resumeTaskExecution' | 'pauseTaskExecution' | 'dispatchTaskGroup'>
 /** What Settings tells the Engine. */
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */

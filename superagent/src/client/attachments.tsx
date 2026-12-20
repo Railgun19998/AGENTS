@@ -6,6 +6,7 @@ import { Button, Icon, Modal } from './controls.tsx'
 import { ChatToolRecords } from './chat-tools.tsx'
 import type { ChatToolEvent } from '../cluster/chat-tools.ts'
 import type { AttachmentRef } from '../cluster/attachment-model.ts'
+import type { AttachmentRun } from '../cluster/attachment-batches.ts'
 import type { TaskGroupDetail } from '../cluster/model.ts'
 import type { VisualArtifact } from '../cluster/visual-model.ts'
 import { artifactUrl } from './visuals.tsx'
@@ -83,30 +84,50 @@ function SavedAttachment({ file, onReference }: { file: AttachmentRef; onReferen
     {preview && <div className="fc-attachment-preview"><iframe title={file.name} src={url + '/preview'} sandbox="allow-scripts" style={{ width: '100%', height: '50vh', border: 0 }} /></div>}
   </li>
 }
-export function AttachmentProgress({ id }: { id: string }) {
+export function AttachmentProgress({ id, runs: providedRuns, onReload }: { id: string; runs?: AttachmentRun[]; onReload?: () => Promise<unknown> }) {
   const { call } = usePanel(), [error, setError] = useState('')
-  const runs = usePoll(() => call('GET attachment-runs/:id', { id }), [id], rows => rows?.some(run => run.state === 'active') ? 1000 : 15000)
+  const polled = usePoll(
+    () => call('GET attachment-runs/:id', { id }),
+    [id, providedRuns !== undefined],
+    providedRuns !== undefined ? null : rows => rows?.some(run => run.state === 'active') ? 1000 : 15000,
+  )
+  const data = providedRuns ?? polled.data
+  const reload = onReload ?? polled.reload
   async function control(input: string, action: 'pause' | 'resume' | 'skip' | 'retry', batch_id?: string) {
     setError('')
-    try { await call('POST attachment-runs/:id/:input/control', { id, input, body: { action, batch_id }, idempotency_key: crypto.randomUUID() }); await runs.reload() }
+    try { await call('POST attachment-runs/:id/:input/control', { id, input, body: { action, batch_id }, idempotency_key: crypto.randomUUID() }); await reload() }
     catch (error) { setError(error instanceof Error ? error.message : '操作失败。') }
   }
-  const visible = runs.data?.filter(run => run.saved || run.batches.length || run.failures.length) ?? []
+  const visible = data?.filter(run => run.saved || run.batches.length || run.failures.length) ?? []
   if (!visible.length) return null
   const live = visible.find(run => run.state === 'active'), current = live?.batches.filter(batch => batch.state !== 'skipped')
   const position = current?.findIndex(batch => batch.state === 'running') ?? -1
-  return <details className="fc-attachment-progress"><summary>{live ? `附件已保存 ${live.saved} 个 · ${position >= 0 ? `正在处理第 ${position + 1}/${current!.length} 批` : '等待安排读取'}` : `附件处理记录（${visible.length}）`}</summary>{visible.map(run => {
-    const planned = run.batches.filter(batch => batch.state !== 'skipped')
-    const active = planned.findIndex(batch => batch.state === 'running'), done = planned.filter(batch => batch.state === 'completed').length
-    const pending = run.batches.filter(batch => batch.state === 'pending').length
-    return <section key={run.id}><p role="status">已保存 {run.saved} 个 · 已处理 {done}/{planned.length} 批{active >= 0 ? ` · 正在处理第 ${active + 1} 批` : pending ? ` · ${pending} 批待处理` : ''} · {{ active: '处理中', paused: '已暂停', completed: '已完成', cancelled: '已取消' }[run.state]}</p>
-      {run.state === 'active' && <Button onClick={() => { void control(run.input_id, 'pause') }}>暂停后续批次</Button>}
-      {pending > 0 && run.state !== 'active' && <Button onClick={() => { void control(run.input_id, 'resume') }}>继续只读处理</Button>}
-      {pending > 0 && <Button onClick={() => { void control(run.input_id, 'skip') }}>跳过剩余批次</Button>}
-      {run.batches.filter(batch => ['unknown', 'failed'].includes(batch.state)).map(batch => <p key={batch.id}>第 {run.batches.indexOf(batch) + 1} 批：{batch.error ?? '读取失败'} <Button onClick={() => { void control(run.input_id, 'retry', batch.id) }}>仅重试此批读取</Button></p>)}
-      {run.failures.map((file, index) => <p key={file.id + ':' + index}>{file.name}：{file.error}</p>)}
-      {run.result && <p>{run.result}</p>}</section>
-  })}{error && <p role="alert">{error}</p>}</details>
+  const stateLabels = { active: '处理中', paused: '已暂停', completed: '已完成', cancelled: '已取消' } as const
+  return <details className="fc-attachment-progress" open={live ? true : undefined}><summary>{live ? `附件已保存 ${live.saved} 个 · ${position >= 0 ? `正在处理第 ${position + 1}/${current!.length} 批` : '等待安排读取'}` : `附件处理记录（${visible.length}）`}</summary>
+    <div className="fc-attachment-runs">{visible.map(run => {
+      const planned = run.batches.filter(batch => batch.state !== 'skipped')
+      const active = planned.findIndex(batch => batch.state === 'running'), done = planned.filter(batch => batch.state === 'completed').length
+      const pending = run.batches.filter(batch => batch.state === 'pending').length
+      const hasActions = run.state === 'active' || pending > 0
+      const issues = run.batches.filter(batch => ['unknown', 'failed'].includes(batch.state))
+      return <section className="fc-attachment-run" key={run.id}>
+        <header className="fc-attachment-run-head">
+          <p role="status">已保存 {run.saved} 个 · 已处理 {done}/{planned.length} 批{active >= 0 ? ` · 正在处理第 ${active + 1} 批` : pending ? ` · ${pending} 批待处理` : ''}</p>
+          <span className="fc-badge" data-state={run.state === 'active' ? 'running' : run.state === 'completed' ? 'completed' : run.state === 'paused' ? 'awaiting_pause' : undefined}>{stateLabels[run.state]}</span>
+        </header>
+        {hasActions && <div className="fc-actions">
+          {run.state === 'active' && <Button size="sm" variant="outline" onClick={() => { void control(run.input_id, 'pause') }}>暂停后续批次</Button>}
+          {pending > 0 && run.state !== 'active' && <Button size="sm" variant="outline" onClick={() => { void control(run.input_id, 'resume') }}>继续只读处理</Button>}
+          {pending > 0 && <Button size="sm" variant="outline" onClick={() => { void control(run.input_id, 'skip') }}>跳过剩余批次</Button>}
+        </div>}
+        {issues.map(batch => <div className="fc-attachment-run-issue" key={batch.id}>
+          <p>第 {run.batches.indexOf(batch) + 1} 批：{batch.error ?? '读取失败'}</p>
+          <Button size="sm" variant="outline" onClick={() => { void control(run.input_id, 'retry', batch.id) }}>仅重试此批读取</Button>
+        </div>)}
+        {run.failures.map((file, index) => <p className="fc-attachment-run-failure" key={file.id + ':' + index}>{file.name}：{file.error}</p>)}
+        {run.result && <p className="fc-attachment-run-result">{run.result}</p>}
+      </section>
+    })}</div>{error && <p className="fc-attachment-run-failure" role="alert">{error}</p>}</details>
 }
 export function TaskAttachmentList({ id, conversation = false, toolbar = false, toolEvents = [], detail, onReference, openRequest }: { id: string; openRequest?: number; conversation?: boolean; toolbar?: boolean; toolEvents?: ChatToolEvent[]; detail?: TaskGroupDetail; onReference?: (file: AttachmentRef) => void }) {
   const { call } = usePanel(), { data, error } = usePoll(() => conversation ? call('GET conversations/:id/attachments', { id }) : call('GET task-groups/:id/attachments', { id }), [id, conversation])
@@ -136,7 +157,8 @@ export function TaskAttachmentList({ id, conversation = false, toolbar = false, 
         <a href={artifactUrl(file.id, id, 'download')} download={file.name}>下载原文件</a></li>)}</ul>}
       {detail && <DeliveryResults detail={detail} compact />}
     </section>}
-    <ChatToolRecords events={toolEvents} /></>
+    <ChatToolRecords events={toolEvents} />
+    <AttachmentProgress id={id} /></>
   const filePreview = <Modal open={!!preview} onClose={() => setPreview(undefined)} title={preview?.name ?? '文件预览'} closeLabel="关闭" className="fc-dialog">
     {preview && <iframe title={preview.name} src={artifactUrl(preview.id, id)} sandbox="allow-scripts" style={{ width: '100%', height: '65vh', border: 0 }} />}
   </Modal>

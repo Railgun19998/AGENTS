@@ -8,7 +8,7 @@ import { changedSections, isPart, isSkill, lineDiff, partKey, partText, partWith
 import { useAction, usePanel } from './provider.tsx'
 import { errorText, valueLabel, when, type T } from './text.ts'
 import { Hint, LoadState } from './widgets.tsx'
-import { Button, Icon, Input, SegmentedControl } from './controls.tsx'
+import { Button, Icon, Input, SegmentedControl, Select } from './controls.tsx'
 
 type Tab = 'edit' | 'full' | 'history'
 type Origin = { revision: number } | 'defaults' | { reset: string }
@@ -202,13 +202,13 @@ function FullPrompt({ config, view, dirty, revision, onEdit }: {
   const builtIn = (key: string) => view.parts.find(part => part.key === key)
   return <>
     <div className="dt-subhead">
-      <select className="dt-select dt-inline-select" aria-label={t('promptPreviewTarget')} value={target}
-        onChange={event => setTarget(event.target.value as Target)}>
-        <option value="orchestrator">{valueLabel(t, 'promptRole', 'orchestrator')}</option>
-        <option value="worker">{valueLabel(t, 'promptRole', 'worker')}</option>
-        {Object.keys(preview.value.skills).map(name => <option key={name} value={`skill/${name}`}>{sectionLabel(t, view,
-          `skill/${name}`)}</option>)}
-      </select>
+      <Select variant="dt" className="dt-select dt-inline-select" ariaLabel={t('promptPreviewTarget')} value={target}
+        options={[
+          { value: 'orchestrator', label: valueLabel(t, 'promptRole', 'orchestrator') },
+          { value: 'worker', label: valueLabel(t, 'promptRole', 'worker') },
+          ...Object.keys(preview.value.skills).map(name => ({ value: `skill/${name}`, label: sectionLabel(t, view, `skill/${name}`) })),
+        ]}
+        onChange={next => setTarget(next as Target)} />
       <Hint>{t('promptFullState', { count: parts.length, chars: parts.reduce((sum, part) => sum + part.text.length, 0),
         state: dirty ? t('promptPreviewDraft') : t('promptPreviewSaved', { revision }) })}</Hint>
       <SegmentedControl className="dt-segmented dt-compare" label={t('promptCompare')} value={shown} options={[...dirty

@@ -70,15 +70,18 @@ it.each(['missing', 'foreign'] as const)('rejects %s execution settings for a pr
   expect(detail.task.planning?.state).toBe('failed'); expect(detail.plan).toBeUndefined(); expect(detail.grant).toBeUndefined()
 })
 it('shows the master custom roles and binds a plan to the chosen Agent instead of the first member of that role', async () => {
-  let chosen = ''
+  let chosen = '', disabled = ''
   host = clusterHost({ run: async (_role, input) => {
     const context = JSON.parse(input)
-    expect(context.available_agents).toContainEqual(expect.objectContaining({ id: chosen, role: '材料核查', description: '核对论文中的实验条件' }))
+    expect(context.available_agents).not.toContainEqual(expect.objectContaining({ id: disabled }))
+    expect(context.available_agents).toContainEqual({ id: chosen, name: '论文核查', role: '材料核查', description: '核对论文中的实验条件', runtime: 'codex_app_server', model: 'custom-model', skills: [{ name: '来源' }] })
     return result({ title: '专业核查', steps: [{ ...plan.steps[0], role: '材料核查', agent_id: chosen }] })
   } })
-  for (const name of ['通用核查', '论文核查']) {
-    const created = await host.request('POST', 'agent-profiles', { name, description: '核对论文中的实验条件', role: '材料核查', runtime: 'codex_app_server', model: '', enabled: true, agent_md: '', skills: [], prompts: [] }, headers(name))
-    chosen = created.body.id
+  for (const name of ['停用', '通用核查', '论文核查']) {
+    const created = await host.request('POST', 'agent-profiles', { name, description: '核对论文中的实验条件', role: '材料核查', runtime: 'codex_app_server', model: 'custom-model', enabled: name !== '停用', agent_md: '私有规范', skills: [{ id: 'source', name: '来源', content: '私有正文' }], prompts: [] }, headers(name))
+    expect(created.status).toBe(200)
+    if (name === '停用') disabled = created.body.id
+    else chosen = created.body.id
   }
   const id = await create(), detail = await settled(id)
   expect(detail.plan?.steps[0]).toMatchObject({ role: '材料核查', agent_id: chosen })
@@ -136,7 +139,7 @@ it('continues through all six child probes, rejects wrong identities and persist
   expect(detail.task.stage).toBe('self_checked')
   const live = await host.request('GET', `task-groups/${id}?view=live`)
   expect(live.body.participants.map((item: { state: string }) => item.state)).toEqual(detail.task.planning?.checks?.map(item => item.status))
-  expect(detail.task.planning?.checks).toHaveLength(6)
+  expect(detail.task.planning?.checks).toHaveLength(5)
   expect(detail.task.planning?.checks?.filter(check => check.status === 'unreachable').map(check => check.role)).toEqual(['executor', 'verifier'])
   expect(detail.task.planning?.checks?.every(check => check.duration_ms !== undefined && check.checked_at)).toBe(true)
   expect(detail.approvals).toEqual([]); expect(detail.work_items).toEqual([])
@@ -145,7 +148,7 @@ it('continues through all six child probes, rejects wrong identities and persist
 it('shows every child as unchecked when the master cannot be reached', async () => {
   host = clusterHost({ run: async () => { throw new Error('offline') } }); const id = await create('自检')
   const detail = await settled(id)
-  expect(detail.task.planning?.checks?.map(check => check.status)).toEqual(Array(6).fill('unchecked'))
+  expect(detail.task.planning?.checks?.map(check => check.status)).toEqual(Array(5).fill('unchecked'))
   expect((await host.request('GET', `task-groups/${id}?view=live`)).body.participants).toEqual([])
   expect(detail.task.planning?.state).toBe('failed')
 })

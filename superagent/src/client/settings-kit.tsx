@@ -4,7 +4,7 @@ import { cloneElement, createContext, useContext, useEffect, useId, useLayoutEff
 import type { ApiResponse } from '../app/api.ts'
 import type { FieldSpec, Localized } from '../sources/kind.ts'
 import { usePoll, type HistoryView, type Settings, type SettingsView, type SourceView } from './api.ts'
-import { Button, DisclosureRow, Icon, InfoTip, Input, SegmentedControl, Switch } from './controls.tsx'
+import { Button, DisclosureRow, Icon, InfoTip, Input, SegmentedControl, Select, Switch } from './controls.tsx'
 import { useDraft } from './draft.tsx'
 import { useAction, usePanel, usePanelData } from './provider.tsx'
 import { settingsRoute } from './route.ts'
@@ -196,17 +196,14 @@ function RowsField({ field, value, saved, onChange, labels, refreshLabels }: {
       return <span key={column.key} className={labels[id] ? 'dt-row-label' : 'dt-row-label dt-mono'} title={id}>{labels[id] ?? id}</span>
     }
     if (column === key && choose) {
-      return <select key={column.key} className="dt-select" aria-label={choose} required value={id}
-        onChange={event => change(event.target.value)}>
-        <option value="" disabled>{choose}</option>
-        {choices(id).map(([option, name]) => <option key={option} value={option}>{name}</option>)}
-      </select>
+      return <Select key={column.key} variant="dt" className="dt-select" ariaLabel={choose} required value={id}
+        options={[{ value: '', label: choose, disabled: true }, ...choices(id).map(([option, name]) => ({ value: option, label: name }))]}
+        onChange={change} />
     }
     if (column.type === 'select') {
-      return <select key={column.key} className="dt-select" aria-label={localized(t, column.label)} value={row[column.key] ?? ''}
-        onChange={event => change(event.target.value)}>
-        {column.options.map(option => <option key={option.value} value={option.value}>{localized(t, option.label)}</option>)}
-      </select>
+      return <Select key={column.key} variant="dt" className="dt-select" ariaLabel={localized(t, column.label)} value={row[column.key] ?? ''}
+        options={column.options.map(option => ({ value: option.value, label: localized(t, option.label) }))}
+        onChange={change} />
     }
     return <Input key={column.key} className={column.optional ? undefined : 'dt-mono'} aria-label={localized(t, column.label)}
       placeholder={localized(t, column.label)}
@@ -256,11 +253,13 @@ export function SourceField({ field, value, saved, fact, onChange, labels, refre
     </Field>
     case 'text': return <Field label={label} hint={hint} note={localized(t, fact)}>
       {field.choose && Object.keys(labels).length
-        ? <select className="dt-select" value={String(value ?? '')} onChange={event => onChange(event.target.value)}>
-          <option value="">{localized(t, field.choose)}</option>
-          {value && !labels[String(value)] ? <option value={String(value)}>{String(value)}</option> : null}
-          {Object.entries(labels).sort(byName).map(([option, name]) => <option key={option} value={option}>{name}</option>)}
-        </select>
+        ? <Select variant="dt" className="dt-select" value={String(value ?? '')}
+          options={[
+            { value: '', label: localized(t, field.choose) },
+            ...(value && !labels[String(value)] ? [{ value: String(value), label: String(value) }] : []),
+            ...Object.entries(labels).sort(byName).map(([option, name]) => ({ value: option, label: name })),
+          ]}
+          onChange={onChange} />
         : <Input value={String(value ?? '')} readOnly={field.readonly} pattern={field.pattern} spellCheck={false}
           onChange={event => onChange(event.target.value)} />}
     </Field>

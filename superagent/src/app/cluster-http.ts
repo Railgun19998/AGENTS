@@ -34,14 +34,19 @@ import type { HistoryQuery, HistoryResult } from '../cluster/history.ts'
 import type { NativeDispatcher } from '../executor/dispatcher.ts'
 import type { AgentModels, SaveAgentModel, RuntimeCatalog } from '../cluster/configuration-model.ts'
 import { taskSteering, type SteeringInput, type SteeringReceipt, type SteeringTarget } from '../cluster/steering.ts'
-import type { Meetings, MeetingView, MeetingCommand, StartMeeting } from '../cluster/meetings.ts'
+import type { Meetings, MeetingView, MeetingCommand, StartMeeting, MeetingQueuedMessage } from '../cluster/meetings.ts'
 import type { Conversation, ConversationMessage, ConversationPage, StartConversation, ChatInput, ConversationTaskInput } from '../cluster/conversations.ts'
 import type { ChatToolAnswer } from '../cluster/chat-tools.ts'
 import { AgentAvatars } from '../cluster/avatars.ts'
 import { MAX_AVATAR_BYTES, type AvatarCatalog, type AvatarRef, type AvatarUpload, type AvatarVersion } from '../cluster/avatar-model.ts'
+import { emptyAppUpdateStatus, type AppUpdater, type AppUpdateStatus, type SaveAppUpdateConfig } from '../cluster/app-update.ts'
 
 interface Mutation { idempotency_key: string }
 export interface ClusterApi {
+  'GET app-update': { response: AppUpdateStatus }
+  'PUT app-update/config': Mutation & { body: SaveAppUpdateConfig; response: AppUpdateStatus }
+  'POST app-update/check': Mutation & { body: Record<string, never>; response: AppUpdateStatus }
+  'POST app-update/apply': Mutation & { body: { target_version: string }; response: AppUpdateStatus }
   'GET qq-bot': { response: QQStatus }
   'PUT qq-bot': Mutation & { body: QQSaveConfig; response: QQStatus }
   'POST qq-bot/binding-code': Mutation & { body: Record<string, never>; response: { code: string; expires_at: string } }
@@ -61,6 +66,8 @@ export interface ClusterApi {
   'GET meetings/:id': { response: MeetingView }
   'POST meetings': Mutation & { body: StartMeeting; response: MeetingView }
   'POST meetings/:id': Mutation & { body: MeetingCommand; response: MeetingView | null }
+  'POST meetings/:id/messages/:messageId/steer': Mutation & { body: { target_id: string }; response: MeetingQueuedMessage }
+  'POST meetings/:id/messages/:messageId/withdraw': Mutation & { body: Record<string, never>; response: MeetingQueuedMessage }
   'GET conversations': { response: { items: Conversation[] } }
   'POST conversations': Mutation & { body: StartConversation; response: ConversationPage }
   'GET conversations/:id': { query?: { before_seq?: number; after_revision?: number; after_tool?: number }; response: ConversationPage }
@@ -155,11 +162,12 @@ export interface ManagementInput {
 }
 export type ManagementRoutes = Record<string, (input: ManagementInput) => unknown>
 export const LOCAL_OWNER = 'local-owner'
-export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrator = new Orchestrator(store, engine), secretsFile?: string, native?: NativeDispatcher, qq?: QQBridge): ManagementRoutes {
+export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrator = new Orchestrator(store, engine), secretsFile?: string, native?: NativeDispatcher, qq?: QQBridge, updater?: AppUpdater): ManagementRoutes {
   const settings = new ClusterSettings(store, secretsFile)
   const avatars = new AgentAvatars(store, { agents: () => settings.read().agents })
   const projects = new TaskProjects(store)
   const qqService = () => { if (!qq) throw new ClusterError(503, 'qq_host_required', 'QQ 集成需要支持它的本机宿主。'); return qq }
+  const updateService = () => { if (!updater) throw new ClusterError(503, 'update_host_required', '应用内热更新需要本机独立宿主。'); return updater }
   // This identity is assigned by the loopback host, never taken from a JSON body or a model message.
   // The future authenticated LAN gateway must supply its verified owner at its own boundary.
   const identity = (headers: IncomingHttpHeaders) => {
@@ -168,6 +176,10 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
     return { actor: LOCAL_OWNER, idempotency_key: key }
   }
   return {
+    'GET app-update': () => updater?.status() ?? emptyAppUpdateStatus(store),
+    'PUT app-update/config': async ({ body, headers }) => { identity(headers); return updateService().saveConfig(await body()) },
+    'POST app-update/check': async ({ headers }) => { identity(headers); return updateService().check() },
+    'POST app-update/apply': async ({ body, headers }) => { identity(headers); return updateService().apply(await body()) },
     'GET qq-bot': () => qq?.status() ?? emptyQQStatus(store, secretsFile),
     'PUT qq-bot': async ({ body, headers }) => { identity(headers); return qqService().save(await body()) },
     'POST qq-bot/binding-code': ({ headers }) => { identity(headers); return qqService().bindingCode() },
@@ -194,6 +206,10 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
       orchestrator.wake()
       return result
     },
+    'POST meetings/:id/messages/:messageId/steer': async ({ params, body, headers }) =>
+      orchestrator.meetings.steer(params.id!, params.messageId!, await body(), identity(headers)),
+    'POST meetings/:id/messages/:messageId/withdraw': ({ params }) =>
+      orchestrator.meetings.withdraw(params.id!, params.messageId!, LOCAL_OWNER),
     'GET conversations': () => ({ items: orchestrator.conversations.list(LOCAL_OWNER) }),
     'POST conversations': async ({ body, headers }) => {
       const result = orchestrator.conversations.start(await body() as StartConversation, identity(headers)); orchestrator.wake(); return result

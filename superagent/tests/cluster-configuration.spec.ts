@@ -66,21 +66,25 @@ it('persists the master dispatch mask across reopen and legacy edits without cha
     expect((await host.request('PUT', `agent-profiles/${id}`, { ...master, expected_version: version + 2, chat_dispatch }, headers(crypto.randomUUID()))).status).toBe(400)
 })
 it('upgrades stored reporter defaults while preserving custom instructions, model, attachments and profile version', async () => {
-  await host.request('PUT', 'agent-profiles/reporter', { ...fields, expected_version: 0, role: 'reporter', name: '汇报',
-    description: '根据真实记录汇报进展', agent_md: '你是汇报 agent，仅根据可追溯记录解释进度、成果与阻塞。' }, headers('old-reporter'))
+  const stored = new ClusterSettings(host.store).read()
+  stored.agents.push({ ...fields, runtime: 'codex_app_server', id: 'reporter', version: 1, role: 'reporter', name: '汇报',
+    description: '根据真实记录汇报进展', agent_md: '你是汇报 agent，仅根据可追溯记录解释进度、成果与阻塞。' })
+  host.store.set('cluster-configuration', stored)
   const upgraded = new ClusterSettings(host.store).agents().find(agent => agent.id === 'reporter')!
-  expect(upgraded).toMatchObject({ name: '汇报制作', description: ROLE_DESCRIPTIONS.reporter, version: 1, model: fields.model, skills: fields.skills, prompts: fields.prompts })
-  expect(upgraded.agent_md).toContain('演讲稿')
+  expect(upgraded).toMatchObject({ name: '汇报', description: ROLE_DESCRIPTIONS.reporter, version: 1, model: fields.model, skills: fields.skills, prompts: fields.prompts })
+  expect(upgraded.agent_md).toBe(defaultAgentMd(upgraded))
+  expect(host.store.get('cluster-configuration')).toEqual(stored)
   await host.request('PUT', 'agent-profiles/reporter', { ...fields, expected_version: 1, role: 'reporter', name: '讲演材料',
     description: '面向课题组', agent_md: '每页保留来源' }, headers('custom-reporter'))
   expect(new ClusterSettings(host.store).agents().find(agent => agent.id === 'reporter')).toMatchObject({ name: '讲演材料', description: '面向课题组', agent_md: '每页保留来源', version: 2 })
 })
 
-it('persists a custom role and generates missing agent.md from the chosen runtime and effective model across reopen', async () => {
+it('persists a custom role and generates missing agent.md independent of runtime and model across reopen', async () => {
   const created = await host.request('POST', 'agent-profiles', { ...fields, role: '材料文献核查', runtime: 'provider_api', model: '', agent_md: '' }, headers('custom-role'))
   expect(created.status).toBe(200)
   expect(created.body).toMatchObject({ role: '材料文献核查', model: '' })
-  for (const text of ['材料文献核查', '核对文献来源', 'deepseek-flash', 'AGENTS 本地', '自定义角色']) expect(created.body.agent_md).toContain(text)
+  expect(created.body.agent_md).toContain('材料文献核查')
+  expect(created.body.agent_md).not.toMatch(/核对文献来源|deepseek-flash|AGENTS 本地/)
   const reopened = new Store(String(host.store.db.prepare('PRAGMA database_list').get()!.file))
   try { expect(new ClusterSettings(reopened).agents().find(agent => agent.id === created.body.id)).toEqual(created.body) } finally { reopened.close() }
   const edited = await host.request('PUT', `agent-profiles/${created.body.id}`, { ...fields, expected_version: 1, role: '材料文献核查', runtime: 'provider_api', model: 'other-model', agent_md: '手写规则' }, headers('manual-md'))
@@ -92,7 +96,7 @@ it.each(['', '  ', 'bad\nrole', 'x'.repeat(121)])('rejects invalid custom role %
 it('upgrades exact shipped descriptions and instructions without changing custom text or versions', async () => {
   await host.request('PUT', 'agent-profiles/analyst', { ...fields, expected_version: 0, role: 'analyst', description: '分析数据与计算结果', agent_md: '你是分析 agent，负责数据计算与分析，保留零值与缺失值。' }, headers('old-analyst'))
   const settings = new ClusterSettings(host.store), analyst = settings.agents().find(agent => agent.id === 'analyst')!
-  expect(analyst.description).toBe(ROLE_DESCRIPTIONS.analyst); expect(analyst.agent_md).toContain('实测零值'); expect(analyst.version).toBe(1)
+  expect(analyst.description).toBe(ROLE_DESCRIPTIONS.analyst); expect(analyst.agent_md).toBe(defaultAgentMd(analyst)); expect(analyst.version).toBe(1)
   await host.request('PUT', 'agent-profiles/analyst', { ...fields, expected_version: 1, role: 'analyst', description: '仅核查我的数据', agent_md: '手写内容' }, headers('custom-analyst'))
   expect(settings.agents().find(agent => agent.id === 'analyst')).toMatchObject({ description: '仅核查我的数据', agent_md: '手写内容', version: 2 })
 })
@@ -190,14 +194,14 @@ it('creates, edits and deletes independent agents without resurrecting defaults 
   expect((await host.request('DELETE', 'agent-profiles/orchestrator', { expected_version: 0 }, headers('delete-master'))).status).toBe(400)
   const check = await host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: '自检' }, headers('self-check'))
   await vi.waitFor(() => expect(host.store.cluster.groups.get(check.body.task.id)?.stage).toBe('self_checked'))
-  expect(host.store.cluster.groups.get(check.body.task.id)?.planning?.checks).toHaveLength(7)
+  expect(host.store.cluster.groups.get(check.body.task.id)?.planning?.checks).toHaveLength(6)
   expect((await host.request('DELETE', 'agent-profiles/researcher', { expected_version: 0 }, headers('delete-default'))).status).toBe(200)
   expect((await host.request('DELETE', `agent-profiles/${created.body.id}`, { expected_version: 1 }, headers('delete-stale'))).status).toBe(409)
   const deleted = await host.request('DELETE', `agent-profiles/${created.body.id}`, { expected_version: 2 }, headers('delete-custom'))
   expect(deleted.status).toBe(200)
   expect(await host.request('DELETE', `agent-profiles/${created.body.id}`, { expected_version: 2 }, headers('delete-custom'))).toEqual(deleted)
   expect((await host.request('GET', 'agent-profiles')).body).toHaveLength(6)
-  expect(host.store.cluster.groups.get(check.body.task.id)?.planning?.checks).toHaveLength(7)
+  expect(host.store.cluster.groups.get(check.body.task.id)?.planning?.checks).toHaveLength(6)
 })
 it('passes persisted model, instructions, skills and prompts into actual planning calls and skips disabled children', async () => {
   host.close()
@@ -205,13 +209,13 @@ it('passes persisted model, instructions, skills and prompts into actual plannin
     ? { title: '可达性自检', reply: '准备检查' } : { role, reply: 'ready' } }))
   host = clusterHost({ run })
   await host.request('PUT', 'agent-profiles/researcher', { ...fields, expected_version: 0 }, headers('configure'))
-  await host.request('PUT', 'agent-profiles/reporter', { ...fields, role: 'reporter', enabled: false, expected_version: 0 }, headers('disable'))
+  await host.request('PUT', 'agent-profiles/executor', { ...fields, role: 'executor', enabled: false, expected_version: 0 }, headers('disable'))
   const task = await host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: '自检' }, headers('configured-check'))
   await vi.waitFor(() => expect(host.store.cluster.groups.get(task.body.task.id)?.stage).toBe('self_checked'))
-  expect(run.mock.calls.some(call => call[0] === 'reporter')).toBe(false)
+  expect(run.mock.calls.some(call => call[0] === 'executor')).toBe(false)
   const calls = run.mock.calls as unknown as unknown[][]
   expect(calls.find(call => call[0] === 'researcher')?.[4]).toMatchObject({ agent: { model: 'child-model', agent_md: '保留证据', skills: fields.skills, prompts: fields.prompts } })
-  expect(host.store.cluster.groups.get(task.body.task.id)?.planning?.checks?.find(check => check.role === 'reporter')).toMatchObject({ status: 'unchecked', detail: '已停用，不调用' })
+  expect(host.store.cluster.groups.get(task.body.task.id)?.planning?.checks?.find(check => check.role === 'executor')).toMatchObject({ status: 'unchecked', detail: '已停用，不调用' })
 })
 it('checks a real compatible API with an environment key without returning secrets, and invalidates a check after editing', async () => {
   vi.stubEnv('CLUSTER_TEST_API_KEY', 'private-test-value')
@@ -248,4 +252,40 @@ it('persists workflow permission defaults and snapshots explicit overrides witho
   expect((await host.request('POST', 'task-groups', body, headers('permissions-create'))).body.task.permission_mode).toBe('auto')
   expect((await host.request('POST', 'task-groups', { ...body, permission_mode: 'ask' }, headers('permissions-override'))).body.task.permission_mode).toBe('ask')
   expect((await host.request('POST', 'task-groups', { ...body, permission_mode: 'ignore-all-rules' }, headers('permissions-invalid'))).status).toBe(400)
+})
+
+it('seeds exactly the five approved worker cards and professional templates', () => {
+  const profiles = new ClusterSettings(host.store).read().agents
+  expect(profiles.map(x => x.id)).toEqual(['orchestrator', 'planner', 'researcher', 'analyst', 'executor', 'document_builder', 'verifier'])
+  expect(profiles.slice(2).map(x => [x.role, x.name, x.description, x.agent_md])).toEqual([
+    ["researcher","调研","负责检索资料、查阅项目源码/文档与核对来源，输出带出处的事实、现状与信息缺口；不负责修改代码或拍板方案。","你是调研角色，负责查明事实、核对原始来源并识别信息缺口。\n优先查阅原始代码、官方文档、原始文献与一手记录，标明出处、适用条件与时效。\n严格区分已核实事实、推断结论、各方分歧与待查缺口，不编造引用或未查证内容。"],
+    ["analyst","分析","负责数据分析、根因排查、方案对比与风险评估，输出有依据的结论与取舍建议；不负责直接实施工程改动。","你是分析角色，负责分析问题、排查根因、比较方案与定量/定性评估。\n区分已知事实、推导结论与待验证假设，检查关键前提与反例，说明影响结论的主要不确定性与适用边界。\n涉及数据或计算时核对口径、单位与缺失值，给出可复核的依据；比较方案时使用一致标准并给出明确建议及理由。\n证据不足时明确指出需要补充的信息，不将推测表述为事实。"],
+    ["executor","执行","负责按明确目标编写与修改代码、配置或脚本并完成必要自测，产出可运行的工程改动；重大方案取舍先交回总控确认。","你是执行角色，负责将已明确的目标落实为准确、可维护的工程实现或技术操作。\n动手前先核对现状、依赖与影响范围，聚焦任务目标做最小必要改动，避免波及无关文件与数据。\n完成改动后执行与变更直接相关的检查或自测；如实区分已完成项、实际验证结果与未验证/受阻事项。\n若在只读协作中被邀请参与代码审查或实现评估，仅给出技术判断与改动建议，不修改文件。"],
+    ["document_builder","内容制作","负责面向目标受众制作可编辑文档、报告、PPT、讲稿与配套说明材料；基于已核实素材编排结构与排版，不编造缺失数据。","你是内容制作角色，负责根据目标受众、场景和篇幅组织信息，制作结构清晰、可直接使用的文档、报告、PPT、讲解词或说明材料。\n基于已核实的事实与素材写作，保留关键数据与来源出处；对缺失或待确认内容明确标注，不自行补造。\n注重信息层次、图表表达、排版规范与可读性；生成实际文件时检查版式、分页与内容一致性。"],
+    ["verifier","验证","负责对确定版本的成果进行独立验收与反例排查，核对需求、代码、数据与文件证据，输出通过项、缺陷与未验证边界；不制作或修改被验收成果。","你是独立验证角色，负责站在客观审视立场检查成果是否真正满足目标与验收标准，主动寻找反例、遗漏与边界缺陷。\n核对原始需求、真实文件、计算逻辑、测试结果或运行表现，不将执行者的自述直接当作通过证据。\n明确区分通过项、缺陷项（附复现路径或具体依据）与未验证边界，记录检查环境与核对版本；不修改被验收成果本身。"]
+  ])
+})
+
+it('upgrades only exact legacy worker templates without mutating SQLite', () => {
+  const settings = new ClusterSettings(host.store), stored = settings.read()
+  const legacy = [
+    "# 材料研究 Agent",
+    "## 职责",
+    "你是实现 agent，负责在批准范围内实现代码与执行操作。先检查现状与依赖，按任务目标进行必要改动，保留无关文件与用户数据。运行与改动相关的检查，提交实际变更、验证证据、产物路径及未完成事项。",
+    "核对文献来源",
+    "## 接入与模型",
+    "接入：Codex App Server\n模型：child-model",
+    "通过 Codex App Server 工作。正式执行时仅使用宿主批准的原生工具、目录和网络范围；遵守只读范围与权限回执。",
+    "以实际模型返回和已提供工具为准，不根据模型名称声称具备联网、文件访问或其他未提供的能力。",
+    "## 工作与交付",
+    "先核对输入、约束与验收标准；保留原始数据与来源，不编造缺失内容。提交实际完成内容、检查证据、产物路径和未完成事项；未运行的检查标为未验证。",
+    "用户交流统一由总控负责。子 Agent 将结果、阻塞与需要澄清的问题交回总控，由总控整理后向用户说明和提问；子 Agent 不直接回复用户或发送对外消息。"
+  ].join('\n\n')
+  const original = { ...fields, runtime: 'codex_app_server' as const, id: 'old', version: 19, role: 'executor', agent_md: legacy }
+  const manual = { ...original, id: 'manual', description: '核对文献来源  ', agent_md: legacy + '\r\n 手写规则  ' }
+  stored.agents.push(original, manual)
+  host.store.set('cluster-configuration', stored)
+  expect(settings.agents().find(x => x.id === original.id)).toEqual({ ...original, agent_md: defaultAgentMd(original) })
+  expect(settings.agents().find(x => x.id === manual.id)).toEqual(manual)
+  expect(host.store.get('cluster-configuration')).toEqual(stored)
 })

@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { act, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { expect, it } from 'vitest'
-import { Modal, SegmentedTabs } from '../src/client/controls.tsx'
+import { Modal, SegmentedTabs, Select } from '../src/client/controls.tsx'
 
 declare global { var IS_REACT_ACT_ENVIRONMENT: boolean }
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -95,4 +95,38 @@ it('moves the tab selection with arrow keys and wraps at the ends', async () => 
   expect(seen).toEqual(['c', 'a'])
   expect(container.querySelector('[aria-selected="true"]')?.textContent).toBe('a')
   act(() => { root.unmount() })
+})
+
+it('opens a custom portaled Select menu, picks options by click or keyboard, and closes on Escape without closing a Modal', async () => {
+  let opens = 0, modalClosed = false
+  function Harness() {
+    const [value, setValue] = useState('light')
+    return <Modal open onClose={() => { modalClosed = true }} title="Settings" closeLabel="Close">
+      <label>外观<Select ariaLabel="外观主题" value={value} onOpen={() => { opens++ }} onChange={setValue}
+        options={[{ value: 'system', label: '跟随系统' }, { value: 'light', label: '浅色' }, { value: 'dark', label: '深色' }]} /></label>
+    </Modal>
+  }
+  const container = document.createElement('div'); document.body.append(container)
+  const root = createRoot(container)
+  await act(async () => { root.render(<Harness />) })
+  const trigger = document.querySelector<HTMLButtonElement>('.dt-select-trigger')!
+  expect(trigger.textContent).toBe('浅色')
+  expect(trigger.getAttribute('aria-expanded')).toBe('false')
+  await act(async () => { trigger.click() })
+  expect(opens).toBe(1)
+  expect(trigger.getAttribute('aria-expanded')).toBe('true')
+  const menu = document.querySelector<HTMLDivElement>('[role="listbox"]')!
+  expect(menu).toBeTruthy()
+  expect([...menu.querySelectorAll('[role="option"]')].map(item => item.textContent)).toEqual(['跟随系统', '浅色', '深色'])
+  expect(menu.querySelector('[role="option"][aria-selected="true"]')?.textContent).toBe('浅色')
+  await act(async () => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })) })
+  expect(document.querySelector('[role="listbox"]')).toBeNull()
+  expect(modalClosed).toBe(false)
+  await act(async () => { trigger.click() })
+  const dark = [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')].find(item => item.textContent === '深色')!
+  await act(async () => { dark.click() })
+  expect(document.querySelector('[role="listbox"]')).toBeNull()
+  expect(trigger.textContent).toBe('深色')
+  expect(document.querySelector<HTMLSelectElement>('select[aria-label="外观主题"]')!.value).toBe('dark')
+  act(() => { root.unmount() }); container.remove()
 })

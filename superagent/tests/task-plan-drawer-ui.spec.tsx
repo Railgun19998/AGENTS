@@ -1,0 +1,188 @@
+// @vitest-environment jsdom
+/** Verifies the task work plan viewer inside the right-side context drawer and its full-plan modal. */
+import { act } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { PanelProvider } from '../src/client/provider.tsx'
+import { buildDrawerPlanSteps, HybridContextDrawer } from '../src/client/context-drawer.tsx'
+import type { T } from '../src/client/text.ts'
+import type { AgentProfile } from '../src/cluster/configuration-model.ts'
+import type { TaskGroupDetail } from '../src/cluster/model.ts'
+import { clusterHost } from './fixtures/cluster.ts'
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+let host: ReturnType<typeof clusterHost>, root: Root, container: HTMLDivElement
+const flush = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) }) }
+
+beforeEach(() => {
+  localStorage.clear()
+  host = clusterHost()
+  container = document.createElement('div')
+  document.body.append(container)
+  root = createRoot(container)
+  vi.stubGlobal('fetch', async (path: string, init: RequestInit = {}) => {
+    const response = await host.request(init.method ?? 'GET', path, init.body, Object.fromEntries(new Headers(init.headers).entries()))
+    return new Response(JSON.stringify(response.body), { status: response.status, headers: { 'content-type': 'application/json' } })
+  })
+})
+afterEach(() => { act(() => root.unmount()); container.remove(); host.close(); vi.unstubAllGlobals() })
+
+const profiles: AgentProfile[] = [
+  { id: 'orchestrator', name: '甘织玲奈子', role: 'orchestrator', description: '', runtime: 'antigravity_cli', model: 'gemini-4-neon-high', agent_md: '', skills: [], prompts: [], enabled: true, version: 1 },
+  { id: 'executor-1', name: '琴纱月', role: 'executor', description: '', runtime: 'codex_app_server', model: 'gpt-6.3-astra', agent_md: '', skills: [], prompts: [], enabled: true, version: 2 },
+  { id: 'verifier-1', name: '验收员', role: 'verifier', description: '', runtime: 'codex_app_server', model: 'gpt-6.3-astra', agent_md: '', skills: [], prompts: [], enabled: true, version: 1 },
+]
+
+function sampleDetail(): TaskGroupDetail {
+  const created = host.engine.createTaskGroup({ title: '协议层修复与实测', goal: '修复归档协议并完成门禁实测' }, { actor: 'local-owner', idempotency_key: crypto.randomUUID() })
+  return {
+    ...created,
+    task: { ...created.task, stage: 'running', version: 4, plan_id: 'plan-1', envelope_id: 'env-1' },
+    plan: {
+      id: 'plan-1',
+      task_group_id: created.task.id,
+      revision: 2,
+      hash: 'sha256:plan-hash-demo',
+      created_at: '2026-12-20T14:04:00.000Z',
+      steps: [
+        {
+          id: 'step-gate',
+          role: 'executor',
+          agent_id: 'executor-1',
+          title: 'AGY隔离协议门禁实测',
+          acceptance: '确认取消后进程树与临时目录均无残留，并输出复现报告。',
+          depends_on: [],
+          output_files: ['reports/gate.md'],
+          write_paths: ['reports/'],
+        },
+        {
+          id: 'step-archive',
+          role: 'verifier',
+          agent_id: 'verifier-1',
+          title: '宿主归档与生图协议层验收',
+          acceptance: '核验 prepareVisuals 返回块包含有效 artifact_id 且全部单测通过。',
+          depends_on: ['step-gate'],
+          input_files: [{ path: 'reports/gate.md', from_step: 'step-gate' }],
+        },
+      ],
+    },
+    envelope: {
+      id: 'env-1',
+      task_group_id: created.task.id,
+      plan_hash: 'sha256:plan-hash-demo',
+      hash: 'sha256:env-hash-demo',
+      created_at: '2026-12-20T14:04:10.000Z',
+      runtime: 'agent_profiles',
+      working_directory: 'C:\\Project\\AGENTS',
+      tools: ['native'],
+      external_data: '仅限当前任务',
+      max_workers: 2,
+      network_access: true,
+    },
+    participants: [
+      { agent_id: 'executor-1', agent_name: '琴纱月', role: 'executor', ticket_id: 'ticket-1', index: 1, title: 'AGY隔离协议门禁实测', state: 'completed' },
+      { agent_id: 'verifier-1', agent_name: '验收员', role: 'verifier', ticket_id: 'ticket-2', index: 2, title: '宿主归档与生图协议层验收', state: 'running' },
+    ],
+    work_items: [
+      { id: 'ticket-1', title: 'AGY隔离协议门禁实测', role: 'executor', agent_id: 'executor-1', agent_name: '琴纱月', attempts: 1, outcome: 'completed', report: '门禁实测已完成，无残留进程。' },
+      { id: 'ticket-2', title: '宿主归档与生图协议层验收', role: 'verifier', agent_id: 'verifier-1', agent_name: '验收员', attempts: 1 },
+    ],
+  }
+}
+
+it('renders the task work plan below members in the context drawer and opens full plan details on click', async () => {
+  const detail = sampleDetail()
+  const projected = buildDrawerPlanSteps(detail, profiles)
+  expect(projected).toMatchObject([
+    { id: 'step-gate', index: 1, assignee: '琴纱月', status: '已完成', tone: 'done', dependsOnLabels: [] },
+    { id: 'step-archive', index: 2, assignee: '验收员', status: '执行中', tone: 'active', dependsOnLabels: ['#1'] },
+  ])
+
+  await act(async () => root.render(
+    <PanelProvider t={((key: string) => key) as T} loadState={false}>
+      <HybridContextDrawer open scopeId={detail.task.id} scopeTitle={detail.task.title} profiles={profiles} detail={detail} />
+    </PanelProvider>
+  ))
+  await flush()
+
+  const planSection = container.querySelector<HTMLElement>('[aria-label="任务工作计划"]')!
+  expect(planSection).toBeTruthy()
+  expect(planSection.textContent).toContain('工作计划')
+  expect(planSection.textContent).toContain('v2')
+  expect(planSection.textContent).toContain('1 / 2 已完成')
+  expect(planSection.textContent).toContain('独立验收')
+
+  const step2Btn = planSection.querySelector<HTMLButtonElement>('[aria-label="查看工作计划步骤 #2：宿主归档与生图协议层验收"]')!
+  expect(step2Btn).toBeTruthy()
+  expect(step2Btn.textContent).toContain('执行中')
+  expect(step2Btn.textContent).toContain('依赖 #1')
+
+  await act(async () => step2Btn.click())
+  await flush()
+
+  const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
+  expect(dialog).toBeTruthy()
+  expect(dialog.textContent).toContain('任务工作计划 · v2')
+  expect(dialog.textContent).toContain('核验 prepareVisuals 返回块包含有效 artifact_id 且全部单测通过。')
+  expect(dialog.textContent).toContain('reports/gate.md')
+  expect(dialog.textContent).toContain('sha256:plan-hash-demo')
+  expect(dialog.textContent).toContain('门禁实测已完成，无残留进程。')
+  expect(dialog.querySelector('[data-plan-step="step-archive"]')?.getAttribute('data-focused')).toBe('true')
+})
+
+it('shows planning placeholder while orchestrator is drafting a plan and hides work plan in ordinary conversations', async () => {
+  const created = host.engine.createTaskGroup({ title: '规划中任务', goal: '先制定计划' }, { actor: 'local-owner', idempotency_key: crypto.randomUUID() })
+  const drafting: TaskGroupDetail = {
+    ...created,
+    task: { ...created.task, stage: 'planning', planning: { id: 'p-1', kind: 'plan', state: 'running', feedback: '' } },
+  }
+
+  await act(async () => root.render(
+    <PanelProvider t={((key: string) => key) as T} loadState={false}>
+      <HybridContextDrawer open scopeId={drafting.task.id} scopeTitle={drafting.task.title} profiles={profiles} detail={drafting} />
+    </PanelProvider>
+  ))
+  await flush()
+  expect(container.querySelector('[aria-label="任务工作计划"]')?.textContent).toContain('总控正在制定任务工作计划…')
+
+  await act(async () => root.render(
+    <PanelProvider t={((key: string) => key) as T} loadState={false}>
+      <HybridContextDrawer open scopeId="chat-1" scopeTitle="普通对话" profiles={profiles} conversation />
+    </PanelProvider>
+  ))
+  await flush()
+  expect(container.querySelector('[aria-label="任务工作计划"]')).toBeNull()
+})
+
+it('does not bleed completed participants from earlier plan revisions into the current plan steps', () => {
+  const detail = sampleDetail()
+  // Simulate v1 having 5 completed tickets retained in detail.participants while v2 has 2 new work items:
+  // step #1 is currently running, step #2 has not been dispatched yet.
+  detail.participants = [
+    { agent_id: 'executor-1', agent_name: '琴纱月', role: 'executor', ticket_id: 'v1-ticket-1', index: 1, title: '旧工作项1', state: 'completed' },
+    { agent_id: 'executor-1', agent_name: '琴纱月', role: 'executor', ticket_id: 'v1-ticket-2', index: 2, title: '旧工作项2', state: 'completed' },
+    { agent_id: 'executor-1', agent_name: '琴纱月', role: 'executor', ticket_id: 'v1-ticket-3', index: 3, title: '旧工作项3', state: 'completed' },
+    { agent_id: 'executor-1', agent_name: '琴纱月', role: 'executor', ticket_id: 'v2-ticket-1', index: 1, title: 'AGY隔离协议门禁实测', state: 'running' },
+  ]
+  detail.work_items = [
+    { id: 'v2-ticket-1', title: 'AGY隔离协议门禁实测', role: 'executor', agent_id: 'executor-1', agent_name: '琴纱月', attempts: 1 },
+    { id: 'v2-ticket-2', title: '宿主归档与生图协议层验收', role: 'verifier', agent_id: 'verifier-1', agent_name: '验收员', attempts: 0 },
+  ]
+
+  expect(buildDrawerPlanSteps(detail, profiles)).toMatchObject([
+    { id: 'step-gate', index: 1, status: '执行中', tone: 'active' },
+    { id: 'step-archive', index: 2, status: '待执行', tone: 'idle' },
+  ])
+
+  // Before v2 is approved, work_items is empty and v1 participants must not mark v2 steps as completed.
+  const awaitingApproval: TaskGroupDetail = {
+    ...detail,
+    task: { ...detail.task, stage: 'awaiting_plan_approval' },
+    work_items: [],
+  }
+  expect(buildDrawerPlanSteps(awaitingApproval, profiles)).toMatchObject([
+    { id: 'step-gate', index: 1, status: '待确认', tone: 'waiting' },
+    { id: 'step-archive', index: 2, status: '待确认', tone: 'waiting' },
+  ])
+})
+

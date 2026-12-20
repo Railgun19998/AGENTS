@@ -2,7 +2,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { EnvironmentCatalog, ProjectEnvironment, TaskProject } from '../cluster/model.ts'
 import { usePanel } from './provider.tsx'
-import { Button, Icon, Modal } from './controls.tsx'
+import { Button, Icon, Modal, Select } from './controls.tsx'
 import { Message, useMutation } from './cluster-actions.tsx'
 
 export function projectEnvironmentLabel(environment?: ProjectEnvironment): string {
@@ -35,13 +35,17 @@ function ProjectEnvironmentForm({ project, changed, inModal = false, onClose }: 
       <Button variant="outline" size={inModal ? 'sm' : 'md'} disabled={loading} onClick={() => { void refresh() }}>{loading ? '正在读取…' : '刷新环境列表'}</Button>
     </div>
     {!inModal && <p>项目文件夹：{project.working_directory ?? '尚未设置'}</p>}
-    <label>环境类型<select value={kind} disabled={action.busy} onChange={event => { const next = event.target.value as ProjectEnvironment['kind']; setKind(next); setValue(next === 'local' ? JSON.stringify({ kind: 'local' }) : ''); setSaved(false) }}>
-      <option value="local">本机默认环境</option><option value="conda">Conda 环境</option><option value="docker">Docker 容器</option></select></label>
-    {kind !== 'local' && <><label>{kind === 'conda' ? 'Conda 环境' : 'Docker 容器'}<select value={current} disabled={loading || action.busy} onChange={event => { setValue(event.target.value); setSaved(false) }}>
-      <option value="">请选择{kind === 'conda' ? '环境' : '容器'}</option>
-      {current && !options?.some(option => JSON.stringify(option.value) === current) && <option value={current}>{projectEnvironmentLabel(selected)}（已保存，请刷新确认可用性）</option>}
-      {options?.map(option => <option key={JSON.stringify(option.value)} value={JSON.stringify(option.value)}>{option.label}</option>)}
-    </select></label><p role="status">{loading ? '正在读取可用环境…' : kind === 'conda' ? catalog?.conda.detail : catalog?.docker.detail}</p></>}
+    <label>环境类型<Select value={kind} disabled={action.busy}
+      options={[{ value: 'local', label: '本机默认环境' }, { value: 'conda', label: 'Conda 环境' }, { value: 'docker', label: 'Docker 容器' }]}
+      onChange={next => { const env = next as ProjectEnvironment['kind']; setKind(env); setValue(env === 'local' ? JSON.stringify({ kind: 'local' }) : ''); setSaved(false) }} /></label>
+    {kind !== 'local' && <><label>{kind === 'conda' ? 'Conda 环境' : 'Docker 容器'}<Select value={current} disabled={loading || action.busy}
+      options={[
+        { value: '', label: `请选择${kind === 'conda' ? '环境' : '容器'}` },
+        ...(current && !options?.some(option => JSON.stringify(option.value) === current)
+          ? [{ value: current, label: `${projectEnvironmentLabel(selected)}（已保存，请刷新确认可用性）` }] : []),
+        ...(options?.map(option => ({ value: JSON.stringify(option.value), label: option.label })) ?? []),
+      ]}
+      onChange={next => { setValue(next); setSaved(false) }} /></label><p role="status">{loading ? '正在读取可用环境…' : kind === 'conda' ? catalog?.conda.detail : catalog?.docker.detail}</p></>}
     {kind === 'docker' && <p>选择已有 Linux 容器，并将此项目文件夹绑定到容器。Codex、Claude、agy 需要已在容器内安装和登录；API / DSH 的模型连接由本机管理，代码命令在容器执行。</p>}
     <p>新任务准备执行时使用此设置。已确认的任务继续使用原环境；环境不可用时停止并报告原因。</p>
     {(error || action.error) && <Message error>{error || action.error}</Message>}{saved && <Message>项目执行环境已保存。</Message>}

@@ -1,0 +1,136 @@
+// @vitest-environment jsdom
+import { act } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import type { AppUpdateStatus } from '../src/cluster/app-update.ts'
+import { zh } from '../src/client/locales.ts'
+import { PanelProvider } from '../src/client/provider.tsx'
+import { ProjectWorkbench } from '../src/client/project-workbench.tsx'
+import type { T } from '../src/client/text.ts'
+import { AppUpdateSettings } from '../src/client/update-settings.tsx'
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+const t = ((key: keyof typeof zh) => zh[key] ?? key) as T
+
+let root: Root
+let container: HTMLDivElement
+
+function jsonResponse(data: unknown, status = 200) {
+  return new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } })
+}
+
+beforeEach(() => {
+  localStorage.clear()
+  vi.stubGlobal('matchMedia', vi.fn(() => Object.assign(new EventTarget(), { matches: false })))
+  container = document.createElement('div')
+  document.body.append(container)
+  root = createRoot(container)
+})
+
+afterEach(() => {
+  act(() => root.unmount())
+  container.remove()
+  localStorage.clear()
+  vi.unstubAllGlobals()
+})
+
+it('renders update check, patch hot-update action, and mirror config in Settings', async () => {
+  let state: AppUpdateStatus = {
+    supported: true,
+    repo: 'Railgun19998/AGENTS',
+    current_version: '1.3.1',
+    runtime_major: 22,
+    lockfile_sha256: 'a'.repeat(64),
+    config: { mirror_url: '', version: 0 },
+    phase: 'idle',
+  }
+
+  const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
+    const method = init?.method ?? 'GET'
+    if (input.endsWith('/app-update') && method === 'GET') return jsonResponse(state)
+    if (input.endsWith('/app-update/check') && method === 'POST') {
+      state = {
+        ...state,
+        check: {
+          checked_at: '2026-12-20T08:00:00.000Z',
+          source: 'GitHub (Railgun19998/AGENTS)',
+          latest_version: '1.3.2',
+          latest_tag: 'ver1.3.2',
+          has_update: true,
+          mode: 'patch',
+          notes: '支持增量热更新',
+          release_url: 'https://github.com/Railgun19998/AGENTS/releases/tag/ver1.3.2',
+          patch: { file: 'AGENTS-ver1.3.2-app-patch.zip', url: 'https://github.com/Railgun19998/AGENTS/releases/download/ver1.3.2/AGENTS-ver1.3.2-app-patch.zip', sha256: 'b'.repeat(64), size: 3_500_000 },
+        },
+      }
+      return jsonResponse(state)
+    }
+    if (input.endsWith('/app-update/apply') && method === 'POST') {
+      state = { ...state, phase: 'applying' }
+      return jsonResponse(state)
+    }
+    return jsonResponse({})
+  })
+  vi.stubGlobal('fetch', fetchMock)
+
+  await act(async () => {
+    root.render(<PanelProvider t={t} loadState={false}><AppUpdateSettings /></PanelProvider>)
+  })
+  expect(container.textContent).toContain('ver1.3.1')
+
+  const checkBtn = [...container.querySelectorAll('button')].find(btn => btn.textContent?.includes('检查更新'))!
+  await act(async () => { checkBtn.click() })
+  expect(container.textContent).toContain('发现新版本 ver1.3.2')
+  expect(container.textContent).toContain('支持增量热更新')
+
+  const applyBtn = [...container.querySelectorAll('button')].find(btn => btn.textContent?.includes('下载并热更新至 ver1.3.2'))!
+  await act(async () => { applyBtn.click() })
+  expect(container.textContent).toContain('正在停止旧服务、应用补丁并重启至 ver1.3.2')
+})
+
+it('shows the clickable update badge beside the local status pill in the sidebar brand header', async () => {
+  const fetchMock = vi.fn(async (input: string) => {
+    if (input.endsWith('/app-update')) {
+      return jsonResponse({
+        supported: true,
+        repo: 'Railgun19998/AGENTS',
+        current_version: '1.3.1',
+        runtime_major: 22,
+        lockfile_sha256: 'a'.repeat(64),
+        config: { mirror_url: '', version: 0 },
+        phase: 'idle',
+        check: {
+          checked_at: '2026-12-20T08:00:00.000Z',
+          source: 'GitHub (Railgun19998/AGENTS)',
+          latest_version: '1.3.2',
+          latest_tag: 'ver1.3.2',
+          has_update: true,
+          mode: 'patch',
+          notes: '新版本说明',
+          release_url: 'https://github.com/Railgun19998/AGENTS/releases/tag/ver1.3.2',
+        },
+      } satisfies AppUpdateStatus)
+    }
+    if (input.endsWith('/projects')) return jsonResponse([])
+    if (input.endsWith('/conversations')) return jsonResponse({ items: [] })
+    if (input.endsWith('/agent-profiles')) return jsonResponse([])
+    if (input.endsWith('/agent-avatars')) return jsonResponse({ items: {} })
+    if (input.includes('/models')) return jsonResponse({ models: [], default_model: '', status: 'available', detail: '' })
+    if (input.endsWith('/harness-settings')) return jsonResponse({ version: 1, proxy: { mode: 'environment', url: '', no_proxy: '' }, lan_port: 4179 })
+    if (input.endsWith('/qq-bot')) return jsonResponse({ config: { enabled: false, app_id: '', sandbox: false, version: 0 }, secret_configured: false, connection: 'disabled', capabilities: { authentication: 'unknown', c2c: 'unknown', markdown: 'unknown', keyboard: 'unknown', proactive: 'unknown', reference: 'unknown', image_receive: 'unknown', image_send: 'unknown', file_receive: 'unknown', file_send: 'unknown' }, deliveries: [], records: [] })
+    return jsonResponse([])
+  })
+  vi.stubGlobal('fetch', fetchMock)
+
+  await act(async () => {
+    root.render(<PanelProvider t={t} loadState={false}><ProjectWorkbench /></PanelProvider>)
+  })
+
+  const badge = container.querySelector('.fc-sider-brand .fc-update-badge') as HTMLButtonElement | null
+  expect(badge).not.toBeNull()
+  expect(badge?.textContent).toBe('有更新')
+  expect(badge?.getAttribute('title')).toContain('ver1.3.2')
+
+  await act(async () => { badge!.click() })
+  expect(container.querySelector('#app-update-settings')).not.toBeNull()
+})

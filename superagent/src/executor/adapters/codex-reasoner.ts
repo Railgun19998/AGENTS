@@ -1,13 +1,14 @@
 /** Text-only App Server sessions for planning and role reachability, not an execution adapter. */
 import { spawnEnvironment } from './environment-process.ts'
 import { mkdirSync } from 'node:fs'
-import { createInterface } from 'node:readline'
+import { useRuntime } from '../../cluster/runtime-pool.ts'
+import { ResidentCli } from './resident-cli.ts'
 import { resolve } from 'node:path'
 import type { AgentRole } from '../../cluster/model.ts'
 import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
 import { runtimeEnvironment } from '../../cluster/network.ts'
 import { runtimeEntry } from '../../cluster/runtime-entry.ts'
-import { executionInstructions, inlineDelivery, nativePrompt, stopOwnedProcess, type AttachmentDelivery, type NativeSession } from './native-session.ts'
+import { executionInstructions, inlineDelivery, nativePrompt, type AttachmentDelivery, type NativeSession } from './native-session.ts'
 import { agentInstructions, HOST_ACTION_TEXT_INSTRUCTIONS } from './agent-instructions.ts'
 import { attachmentImages, attachmentText, imageUrl, AttachmentError } from '../../cluster/attachments.ts'
 import { codexTokens } from '../../cluster/token-usage.ts'
@@ -98,11 +99,14 @@ export class CodexReasoner implements Reasoner {
     mkdirSync(hostDirectory, { recursive: true })
     const binary = environment?.kind === 'docker' ? 'codex' : runtimeEntry('codex_app_server', configuration?.runtime.path || this.options.binary).path
     if (!binary) throw new Error('找不到 Codex 可执行文件，请安装或设置 CLUSTER_CODEX_BINARY。')
-    const child = spawnEnvironment(binary, [...(this.options.prefix ?? []), 'app-server', '--stdio', ...session ? [] : ['-c', 'features.hooks=false', '-c', 'notify=[]']],
-      { cwd: hostDirectory, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: runtimeEnvironment(configuration?.proxy) }, environment)
-    const exited = new Promise<void>(resolve => child.once('close', () => resolve()))
-    const lines = createInterface({ input: child.stdout })
-    let sequence = 0, threadId = '', turnId = '', terminal = false, bytes = 0
+    const lease = useRuntime(configuration, 'codex', [binary, this.options.prefix, hostDirectory], () => {
+      const child = spawnEnvironment(binary, [...(this.options.prefix ?? []), 'app-server', '--stdio', ...session ? [] : ['-c', 'features.hooks=false', '-c', 'notify=[]']],
+        { cwd: hostDirectory, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: runtimeEnvironment(configuration?.proxy) }, environment)
+      return Object.assign(new ResidentCli(child), { started: undefined as any })
+    })
+    const conn = lease.resource, { child, lines } = conn
+    let retain = false
+    let threadId = '', turnId = '', terminal = false, bytes = 0
     let collectingUsage = false
     const pendingUsage = new Map<string, any>()
     const messages = new Map<string, string>()
@@ -148,16 +152,16 @@ export class CodexReasoner implements Reasoner {
     const send = (value: unknown) => { child.stdin.write(`${JSON.stringify(value)}\n`, error => { if (error) failure('Codex 连接已断开。') }) }
     const rpc = (method: string, params: unknown): Promise<any> => new Promise((yes, no) => {
       if (terminal) { no(new Error('Codex 会话已结束。')); return }
-      const id = ++sequence
+      const id = ++conn.sequence
       pending.set(id, { resolve: yes, reject: no }); send({ id, method, params })
     })
-    lines.on('line', line => {
+    conn.listen(lines, 'line', line => {
       bytes += Buffer.byteLength(line)
       if (bytes > 32 * 1024 * 1024) { failure('Codex 协议输出超过限制。'); return }
       let message: any
       try { message = JSON.parse(line) } catch { failure('Codex 返回了无效的协议数据。'); return }
       if (message.id !== undefined && message.method) {
-        if (session && message.params?.threadId === threadId && (!turnId || !message.params.turnId || message.params.turnId === turnId) && !terminal) {
+        if (session && (!lease.warm || !!turnId) && message.params?.threadId === threadId && (!turnId || !message.params.turnId || message.params.turnId === turnId) && !terminal) {
           nativeRequests++; clearTimeout(idleTimeout)
           void session.request(message.method, { ...message.params, native_request_id: String(message.id) }).then(result => {
             if (result !== undefined && !terminal && !signal.aborted) send({ id: message.id, result })
@@ -173,7 +177,10 @@ export class CodexReasoner implements Reasoner {
         if (!item) return
         pending.delete(message.id)
         if (message.error) item.reject(new RpcRejection(`Codex 协议请求失败（${Number.isInteger(message.error.code) ? message.error.code : 'unknown'}）${errorReason(message.error.data?.codexErrorInfo, message.error.message) ? `：${errorReason(message.error.data?.codexErrorInfo, message.error.message)}` : ''}。`))
-        else item.resolve(message.result)
+        else {
+          if (collectingUsage && !turnId && message.result?.turn?.id) turnId = message.result.turn.id
+          item.resolve(message.result)
+        }
         return
       }
       const params = message.params
@@ -186,6 +193,8 @@ export class CodexReasoner implements Reasoner {
         }
       }
       if (params?.threadId !== threadId || !threadId) return
+      // Never let a previous turn finish the new one before turn/start is acknowledged.
+      if (lease.warm && !turnId && (params.turnId || params.turn?.id) && message.method !== 'error') return
       if (turnId && (params.turnId ?? params.turn?.id) && (params.turnId ?? params.turn?.id) !== turnId) return
       touch()
       if (message.method === 'error') {
@@ -235,14 +244,16 @@ export class CodexReasoner implements Reasoner {
     const timeout = setTimeout(() => failure(withCause(`Codex 调用超时：已达到 ${Math.ceil(totalMs / 1000)} 秒总时限；未自动重试。`)), totalMs)
     const startupTimeout = setTimeout(() => failure(`Codex 启动超时：${Math.ceil(startupMs / 1000)} 秒内未能启动模型轮次，请检查入口、账号和连接。`), startupMs)
     signal.addEventListener('abort', onAbort, { once: true })
-    child.on('error', () => failure('Codex 子进程无法启动，请检查可执行文件与运行权限。'))
-    child.on('exit', () => { if (!terminal) failure('Codex 子进程提前退出。') })
-    child.stdin.on('error', () => failure('Codex 输入连接已断开。'))
+    conn.listen(child, 'error', () => failure('Codex 子进程无法启动，请检查可执行文件与运行权限。'))
+    conn.listen(child, 'exit', () => { if (!terminal) failure('Codex 子进程提前退出。') })
+    conn.listen(child.stdin, 'error', () => failure('Codex 输入连接已断开。'))
     child.stderr.resume() // Host configuration, account details and raw diagnostics never enter the UI or logs.
     try {
-      await rpc('initialize', { clientInfo: { name: 'windows_cluster_planner', version: '0.2.0' }, capabilities: { experimentalApi: !!session?.permission_mode } })
-      send({ method: 'initialized', params: {} })
-      const settings = await rpc('config/read', { includeLayers: false, cwd: directory })
+      if (!lease.warm) {
+        await rpc('initialize', { clientInfo: { name: 'windows_cluster_planner', version: '0.2.0' }, capabilities: { experimentalApi: !!session?.permission_mode } })
+        send({ method: 'initialized', params: {} })
+      }
+      const settings = lease.warm ? {} : await rpc('config/read', { includeLayers: false, cwd: directory })
       const mcp = Object.fromEntries(Object.keys(settings.config?.mcp_servers ?? {}).map(name => [name, { enabled: false }]))
       const plugins = Object.fromEntries(Object.keys(settings.config?.plugins ?? {}).map(name => [name, { enabled: false }]))
       const agent = configuration?.agent
@@ -265,7 +276,7 @@ export class CodexReasoner implements Reasoner {
         ? [executionInstructions(session), `本次身份为 ${role}。`, instructions, session.no_subagents ? SINGLE_AGENT_INSTRUCTIONS : '', configuration?.context_protocol].filter(Boolean).join('\n\n')
         : `${HOST_ACTION_TEXT_INSTRUCTIONS}\n${instructions}\n${configuration?.mode === 'agent' && configuration?.prompt_purpose !== 'chat' ? '本次使用普通 Agent 模式，直接回复用户，不生成正式计划或要求阶段确认。' : ''}\n本次身份为 ${role}。只输出指定 JSON。\n${configuration?.context_protocol ?? ''}`
       const delivery = nativePrompt(configuration, resumed, staticInstructions, schema, { role, purpose: configuration?.prompt_purpose, mode: configuration?.mode, sandbox, policy, reviewer })
-      const started = await rpc(resumed ? 'thread/resume' : 'thread/start', { cwd: directory, sandbox, approvalPolicy: policy, approvalsReviewer: reviewer, ephemeral: !session && !configuration?.text_session,
+      const started = conn.started ?? await rpc(resumed ? 'thread/resume' : 'thread/start', { cwd: directory, sandbox, approvalPolicy: policy, approvalsReviewer: reviewer, ephemeral: !session && !configuration?.text_session,
         ...resumed ? { threadId: resumed } : {},
         ...(model ? { model } : {}),
         ...session ? { developerInstructions: staticInstructions,
@@ -280,6 +291,8 @@ export class CodexReasoner implements Reasoner {
       if (!session) configuration?.text_session?.started(threadId)
       if (started.approvalPolicy !== policy || started.sandbox?.type !== nativePolicy.type || (!session && started.sandbox.networkAccess !== false)) throw new Error('Codex 未接受只读规划策略或批准的执行策略，已阻止调用。')
       if (session?.permission_mode === 'auto' && started.approvalsReviewer !== 'auto_review') throw new Error('Codex 未接受自动风险审查，未改用完全访问或自动批准。请检查版本与托管权限设置。')
+      conn.started = { thread: { id: threadId }, model: started.model, sandbox: started.sandbox,
+        approvalPolicy: started.approvalPolicy, approvalsReviewer: started.approvalsReviewer }
       session?.event('session.permissions', { mode: session.permission_mode ?? 'ask', sandbox, reviewer })
       session?.event('session.started', { thread_id: threadId })
       if (images.length) {
@@ -318,14 +331,15 @@ export class CodexReasoner implements Reasoner {
       } })
       const output = await finished
       delivery.confirm(threadId)
+      retain = !nativeRequests && !pending.size && !signal.aborted
       return { output, thread_id: threadId, turn_id: turnId }
     } finally {
-      observe?.(undefined)
-      clearTimeout(timeout); clearTimeout(startupTimeout); clearTimeout(idleTimeout); signal.removeEventListener('abort', onAbort); lines.close()
-      child.stdin.end(); await stopOwnedProcess(child)
+      terminal = true
+      clearTimeout(timeout); clearTimeout(startupTimeout); clearTimeout(idleTimeout); signal.removeEventListener('abort', onAbort)
+      conn.detach()
       for (const item of pending.values()) item.reject(new Error('Codex 会话已关闭。'))
       pending.clear()
-      await exited
+      try { observe?.(undefined) } finally { await lease.release(retain ? threadId : undefined) }
     }
   }
 }

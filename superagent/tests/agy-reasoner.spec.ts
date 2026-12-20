@@ -1,6 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { mkdtempSync, readdirSync, existsSync, rmSync, readFileSync } from 'node:fs'
-import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { AgyReasoner } from '../src/executor/adapters/agy-reasoner.ts'
@@ -44,16 +43,43 @@ it('restores the saved strict text conversation and keeps its guarded workspace'
   })).resolves.toMatchObject({ thread_id: 'agy-native' })
   expect(started).toHaveBeenCalledWith('agy-native')
   expect(existsSync(join(directory, 'agy-stable'))).toBe(true)
-  expect(existsSync(join(rulesDirectory(directory), '.agents', 'hooks.json'))).toBe(true)
+  expect(existsSync(join(rulesDirectory(directory), '.agents', 'hooks.json'))).toBe(false)
 })
-it('accepts the real init inventory only after verifying strict mode and a native tool-denial hook', async () => {
+it.each(['meeting', 'permission_review', 'format_correction', 'attachment_read'] as const)('uses only the native finish allowlist for meeting %s', async prompt_purpose => {
+  const { reasoner } = fixture('meeting-text')
+  const result = await reasoner.run('researcher', 'ping', {}, new AbortController().signal, {
+    runtime: { version: 0, path: '', model: '', api_key_env: '' }, prompt_purpose,
+    agent: { id: 'researcher', version: 0, role: 'researcher', name: '研究', description: '', runtime: 'antigravity_cli',
+      model: '', enabled: true, agent_md: '', skills: [], prompts: [] },
+  })
+  expect(result.thread_id).toBe('agy-native')
+})
+it('passes the tool-free meeting image profile to the ACP subcommand without a hook', async () => {
+  const { reasoner } = fixture('meeting-image')
+  const result = await reasoner.run('researcher', 'image', {}, new AbortController().signal, {
+    runtime: { version: 0, path: '', model: '', api_key_env: '' }, prompt_purpose: 'meeting',
+    agent: { id: 'researcher', version: 0, role: 'researcher', name: '研究', description: '', runtime: 'antigravity_cli',
+      model: '', enabled: true, agent_md: '', skills: [], prompts: [] },
+    attachments: [{ id: 'one', name: 'one.png', kind: 'image', media_type: 'image/png', bytes: 5, sha256: 'test', created_at: '', data: 'aW1hZ2U=' }],
+  })
+  expect(result.output).toEqual({ reply: 'ready' })
+})
+it('rejects a fallback agent before submitting a meeting text prompt', async () => {
+  const { reasoner, directory } = fixture('meeting-fallback')
+  await expect(reasoner.run('researcher', 'private', {}, new AbortController().signal, {
+    runtime: { version: 0, path: '', model: '', api_key_env: '' }, prompt_purpose: 'meeting',
+    agent: { id: 'researcher', version: 0, role: 'researcher', name: '研究', description: '', runtime: 'antigravity_cli',
+      model: '', enabled: true, agent_md: '', skills: [], prompts: [] },
+  })).rejects.toThrow('未接受严格文本策略')
+  expect(existsSync(join(directory, workspaces(directory)[0]!, 'received.txt'))).toBe(false)
+})
+it('pins the finish-only profile without creating host hooks', async () => {
   const { directory, reasoner } = fixture('success')
   expect(await reasoner.run('researcher', 'ping', {}, new AbortController().signal)).toEqual({ output: { role: 'researcher', reply: 'ready' }, thread_id: 'agy-native', turn_id: 'agy-native:1' })
-  const workspace = rulesDirectory(directory), guard = join(workspace, '.agents/deny-tools.cjs')
-  expect(JSON.parse(execFileSync(process.execPath, [guard], { encoding: 'utf8' }))).toMatchObject({ decision: 'deny' })
-  expect(JSON.parse(execFileSync(process.execPath, [guard], { encoding: 'utf8', input: JSON.stringify({ toolCall: { name: 'run_command' } }) }))).toMatchObject({ decision: 'deny' })
-  expect(JSON.parse(execFileSync(process.execPath, [guard], { encoding: 'utf8', input: JSON.stringify({ toolCall: { name: 'finish' } }) }))).toMatchObject({ decision: 'allow' })
-  expect(readFileSync(join(workspace, '.agents/hooks.json'), 'utf8')).toContain('"matcher":"*"')
+  const workspace = rulesDirectory(directory)
+  expect(readFileSync(join(workspace, '.agents/agents/cluster-text.md'), 'utf8')).toContain('excludeDefaultComponents: true\ntools: [finish]')
+  expect(existsSync(join(workspace, '.agents/hooks.json'))).toBe(false)
+  expect(existsSync(join(workspace, '.agents/deny-tools.cjs'))).toBe(false)
 })
 it.each(['selected-model', 'inherited-model'])('passes %s to the actual text CLI argv', async scenario => {
   const result = await fixture(scenario).reasoner.run('researcher', 'ping', {}, new AbortController().signal, {
@@ -72,38 +98,6 @@ it('omits native plan mode for ordinary replies and passes the saved proxy to th
 })
 it('withholds the user goal if the official CLI does not confirm strict permission mode', async () => {
   const { directory, reasoner } = fixture('unsafe')
-  await expect(reasoner.run('researcher', 'private-goal', {}, new AbortController().signal)).rejects.toThrow('未发送用户目标')
-  expect(existsSync(join(directory, workspaces(directory)[0]!, 'received.txt'))).toBe(false)
-})
-it.each([['check-network', '网络连接异常', 2], ['check-auth', '认证或资格检查失败', 1], ['check-changed', '钩子内容不一致', 1]] as const)(
-  'limits and sanitizes policy diagnostics for %s', async (scenario, label, count) => {
-    const { directory, reasoner } = fixture(scenario, 8000)
-    const result = reasoner.run('researcher', 'private-goal', {}, new AbortController().signal)
-    await expect(result).rejects.toThrow(label)
-    await expect(result).rejects.toThrow('/hooks#1')
-    await expect(result).rejects.not.toThrow(/private-marker|private-goal|private.invalid/)
-    const cwd = join(directory, workspaces(directory)[0]!)
-    expect(readFileSync(join(cwd, 'checks.txt'), 'utf8')).toBe('x'.repeat(count))
-    expect(existsSync(join(cwd, 'received.txt'))).toBe(false)
-  })
-it('retries only transient preflight, then submits once', async () => {
-  const { directory, reasoner } = fixture('check-recovered', 8000)
-  const result = await reasoner.run('researcher', 'private-goal', {}, new AbortController().signal)
-  expect(result.output).toMatchObject({ reply: 'ready' })
-  expect(readFileSync(join(directory, workspaces(directory)[0]!, 'checks.txt'), 'utf8')).toBe('xx')
-})
-it('aborts a waiting check without submitting or retrying', async () => {
-  const { directory, reasoner } = fixture('check-hang', 8000)
-  const abort = new AbortController(), result = reasoner.run('researcher', 'private-goal', {}, abort.signal)
-  await vi.waitFor(() => expect(workspaces(directory).some(w => existsSync(join(directory, w, 'checks.txt')))).toBe(true))
-  abort.abort()
-  await expect(result).rejects.toThrow()
-  const cwd = join(directory, workspaces(directory)[0]!)
-  expect(readFileSync(join(cwd, 'checks.txt'), 'utf8')).toBe('x')
-  expect(existsSync(join(cwd, 'received.txt'))).toBe(false)
-})
-it.each(['missing-hook', 'old'])('does not send the user goal when the %s policy preflight fails', async scenario => {
-  const { directory, reasoner } = fixture(scenario)
   await expect(reasoner.run('researcher', 'private-goal', {}, new AbortController().signal)).rejects.toThrow('未发送用户目标')
   expect(existsSync(join(directory, workspaces(directory)[0]!, 'received.txt'))).toBe(false)
 })

@@ -25,7 +25,14 @@ export function ProjectWorkbench() {
   const { call } = usePanel(), { data: projects, error, reload } = usePoll(() => call('GET projects'), [])
   const [selection, setSelection] = useState<{ projectId?: string; page: string; conversationId?: string; meetingId?: string }>({ page: 'chat' })
   const conversations = usePoll(() => call('GET conversations'), [], 15000)
-  const [menu, setMenu] = useState(false), [creating, setCreating] = useState(false), [projectsOpen, setProjectsOpen] = useState(true)
+  const appUpdate = usePoll(() => call('GET app-update'), [], 60000)
+  const updateCheck = appUpdate.data?.check
+  const updateAvailable = !!updateCheck?.has_update
+  const openUpdateSettings = () => {
+    go('settings')
+    requestAnimationFrame(() => document.getElementById('app-update-settings')?.scrollIntoView({ behavior: 'smooth', block: 'start' }))
+  }
+  const [menu, setMenu] = useState(false), [creating, setCreating] = useState(false), [projectsOpen, setProjectsOpen] = useState(true), [recentsOpen, setRecentsOpen] = useState(true)
   const action = useMutation(reload)
   const [deleting, setDeleting] = useState<TaskProject>()
   const current = projects?.find(project => project.id === selection.projectId)
@@ -64,7 +71,7 @@ export function ProjectWorkbench() {
   }
   return <><style>{SHELL}{STYLES}{MEETING_STYLE}</style><div className="fc-shell">
     <a className="fc-skip" href="#fc-content">跳至主要内容</a>
-    <header className="fc-titlebar"><button type="button" className="fc-menu-button" aria-label="切换导航" aria-expanded={menu} aria-controls="fc-utility-navigation fc-navigation" onClick={() => setMenu(!menu)}><Icon name="filter" /></button><span className="fc-app-mark"><Icon name="session" size={16} /></span><strong>AGENTS</strong><span className="fc-local-state"><span />仅本机</span><ThemeControl hidden /></header>
+    <header className="fc-titlebar"><button type="button" className="fc-menu-button" aria-label="切换导航" aria-expanded={menu} aria-controls="fc-utility-navigation fc-navigation" onClick={() => setMenu(!menu)}><Icon name="filter" /></button><span className="fc-app-mark"><Icon name="session" size={16} /></span><strong>AGENTS</strong><span className="fc-local-state"><span />仅本机</span>{updateAvailable && <button type="button" className="fc-update-badge" title={`发现新版本 ${updateCheck.latest_tag}，点击前往更新`} aria-label={`发现新版本 ${updateCheck.latest_tag}，点击前往更新`} onClick={openUpdateSettings}><span />有更新</button>}<ThemeControl hidden /></header>
     <div className={`fc-sider${menu ? ' is-open' : ''}`}>
       <div className="fc-sider-brand">
         <div className="fc-sider-brand-main">
@@ -74,6 +81,7 @@ export function ProjectWorkbench() {
             <div className="fc-sider-brand-sub">多 Agent 协作工作台</div>
           </div>
         </div>
+        {updateAvailable && <button type="button" className="fc-update-badge" title={`发现新版本 ${updateCheck.latest_tag}，点击前往更新`} aria-label={`发现新版本 ${updateCheck.latest_tag}，点击前往更新`} onClick={openUpdateSettings}><span />有更新</button>}
       </div>
       <nav id="fc-utility-navigation" className={`fc-utility-rail${menu ? ' is-open' : ''}`} aria-label="功能导航">
         <div className="fc-utility-grid">
@@ -101,10 +109,12 @@ export function ProjectWorkbench() {
               aria-current={projectId === project.id && page === item.id ? 'page' : undefined} onClick={() => go(item.id, project.id)}><Icon name={item.icon} size={14} /><span>{item.label}</span></button>)}</div>
           </details>)}
           </div></section>
-          <section className="fc-nav-recents" aria-labelledby="fc-recents-title"><h2 id="fc-recents-title" className="fc-nav-caption">最近对话</h2>
-            {conversations.error && <Message error>{conversations.error.message}</Message>}
-            {chatGroups()}
-            {conversations.data && !items.length && <p className="fc-nav-empty">未归属项目的聊天保存在这里。</p>}
+          <section className="fc-nav-recents" aria-labelledby="fc-recents-title"><div className="fc-nav-caption"><h2 id="fc-recents-title">最近对话</h2><button type="button" className="fc-nav-section-toggle" aria-label={recentsOpen ? '折叠最近对话' : '展开最近对话'} title={recentsOpen ? '折叠对话' : '展开对话'} aria-expanded={recentsOpen} aria-controls="fc-recents-list" onClick={() => setRecentsOpen(!recentsOpen)}><Icon name={recentsOpen ? 'chevron-down' : 'chevron-right'} size={14} /></button></div>
+            <div id="fc-recents-list" className="fc-nav-recents-children" hidden={!recentsOpen}>
+              {conversations.error && <Message error>{conversations.error.message}</Message>}
+              {chatGroups()}
+              {conversations.data && !items.length && <p className="fc-nav-empty">未归属项目的聊天保存在这里。</p>}
+            </div>
           </section>
         </div>
         <div className="fc-nav-bottom"><Icon name="shield" size={14} /><div><strong>我怎么可能成为你的AGENT？<span className="fc-nav-quip-line">不行不行！</span><span className="fc-nav-quip-line">（不是不可能？！）</span></strong></div></div>
@@ -112,7 +122,7 @@ export function ProjectWorkbench() {
     </div>
     {menu && <button className="fc-nav-scrim" aria-label="关闭导航" onClick={() => setMenu(false)} />}
     <main id="fc-content" tabIndex={-1} className="fc-content">
-      {current && !['chat', 'settings', 'agents', 'deleted', 'runtimes', 'meetings'].includes(page) && <div className="fc-section-heading fc-project-heading"><h1>{current.name}</h1><div className="fc-actions"><Button variant="outline" icon={<Icon name="history" />} onClick={() => go('runtimes')}>历史对话</Button><Button variant="outline" onClick={() => go('workspace')}>新任务</Button></div></div>}
+      {current && !['chat', 'settings', 'agents', 'deleted', 'runtimes', 'meetings'].includes(page) && <div className="fc-section-heading fc-project-heading"><h1>{current.name}</h1></div>}
       <MeetingNavigation.Provider value={{
         room: (projectId, meetingId, conversationId) => { setMenu(false); setSelection({ projectId, page: 'meetings', meetingId, conversationId }) },
         runtime: (projectId, conversationId) => { setSelection({ projectId, page: 'runtimes', conversationId }); void conversations.reload() }
@@ -126,7 +136,7 @@ export function ProjectWorkbench() {
     </main>
     {removal.dialog}
     {creating && <CreateProjectDialog close={() => setCreating(false)} changed={reload} created={project => { setCreating(false); go('workspace', project.id) }} />}
-    <Modal open={!!deleting} title={`删除项目“${deleting?.name ?? ''}”`} closeLabel="关闭" onClose={() => { if (!action.busy) setDeleting(undefined) }}
+    <Modal open={!!deleting} className="fc-dialog" title={`删除项目“${deleting?.name ?? ''}”`} closeLabel="关闭" onClose={() => { if (!action.busy) setDeleting(undefined) }}
       description="项目将从工作空间列表移除。任务和记忆保留，可在“已删除项目”查看；新建同名项目不会混用旧历史。"
       footer={<><Button variant="outline" disabled={action.busy} onClick={() => setDeleting(undefined)}>取消</Button><Button variant="primary" disabled={action.busy} onClick={() => {
         if (deleting) void action.mutate('DELETE projects/:id', { id: deleting.id, body: { expected_version: deleting.version ?? 1 } }).then(result => {
@@ -138,26 +148,69 @@ export function ProjectWorkbench() {
   </div></>
 }
 
+function formatDeletedTime(iso?: string) {
+  if (!iso) return ''
+  const date = new Date(iso)
+  return Number.isNaN(date.getTime()) ? iso : date.toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
+}
+
 function DeletedProjects() {
   const { call } = usePanel(), { data, error, reload } = usePoll(() => call('GET projects', { query: { include_deleted: '1' } }), [])
   const [selected, setSelected] = useState<string>()
   const [purging, setPurging] = useState<TaskProject>(), [confirmation, setConfirmation] = useState(''), action = useMutation(reload)
-  if (selected) return <><Button variant="outline" onClick={() => setSelected(undefined)}>返回已删除项目</Button><ClusterPage projectId={selected} canCreate={false} /></>
+  if (selected) return <div className="fc-workspace fc-deleted-detail">
+    <div className="fc-deleted-back"><Button variant="outline" icon={<Icon name="chevron-left" size={14} />} onClick={() => setSelected(undefined)}>返回已删除项目</Button></div>
+    <ClusterPage projectId={selected} canCreate={false} />
+  </div>
   const projects = data?.filter(project => project.deleted_at)
-  return <section className="fc-card"><h2>已删除项目</h2><p>项目任务和记忆继续保留，点击项目查看记录。</p>
-    {error && <Message error>{error.message}</Message>}{projects?.map(project => <div className="fc-deleted-project-row" key={project.id}>
-      <Button variant="outline" onClick={() => setSelected(project.id)}>{project.name} · 查看记录</Button>
-      <Button variant="outline" aria-label={`彻底删除项目 ${project.name}`} disabled={action.busy} icon={<Icon name="trash" />} onClick={() => { setPurging(project); setConfirmation('') }}>彻底删除</Button>
-    </div>)}
-    {projects?.length === 0 && <p>暂无已删除项目。</p>}
-    <Modal open={!!purging} title={`彻底删除项目“${purging?.name ?? ''}”`} closeLabel="关闭" onClose={() => { if (!action.busy) setPurging(undefined) }}
+  return <div className="fc-workspace fc-deleted-projects">
+    <header className="fc-page-heading">
+      <div>
+        <p className="fc-eyebrow">ARCHIVED PROJECTS</p>
+        <h2>已删除项目</h2>
+        <p>项目任务和记忆继续保留，点击查看历史记录，或按需彻底清除。</p>
+      </div>
+      {!!projects?.length && <span className="fc-count">{projects.length} 个归档</span>}
+    </header>
+    {error && <Message error>{error.message}</Message>}
+    {!data && !error && <Message>正在读取已删除项目…</Message>}
+    {!!projects?.length && <ul className="fc-deleted-project-list">{projects.map(project => {
+      const deletedAt = formatDeletedTime(project.deleted_at)
+      const envTag = project.environment?.kind === 'conda' ? 'Conda' : project.environment?.kind === 'docker' ? 'Docker' : undefined
+      return <li className="fc-deleted-project-row" key={project.id}>
+        <span className="fc-deleted-project-icon" aria-hidden="true"><Icon name="folder" size={20} /></span>
+        <div className="fc-deleted-project-info">
+          <div className="fc-deleted-project-title">
+            <strong>{project.name}</strong>
+            <span className="fc-badge">已归档</span>
+            {envTag && <span className="fc-badge">{envTag}</span>}
+          </div>
+          <div className="fc-deleted-project-meta">
+            {deletedAt && <span><Icon name="clock" size={12} />删除于 {deletedAt}</span>}
+            {project.working_directory && <span className="fc-deleted-project-dir" title={project.working_directory}><Icon name="folder" size={12} />{project.working_directory}</span>}
+          </div>
+        </div>
+        <div className="fc-deleted-project-actions">
+          <Button variant="outline" icon={<Icon name="history" size={14} />} onClick={() => setSelected(project.id)}><span className="fc-sr-only">{project.name} · </span>查看记录</Button>
+          <Button variant="outline" className="fc-btn-danger-outline" aria-label={`彻底删除项目 ${project.name}`} disabled={action.busy} icon={<Icon name="trash" size={14} />} onClick={() => { setPurging(project); setConfirmation('') }}>彻底删除</Button>
+        </div>
+      </li>
+    })}</ul>}
+    {projects?.length === 0 && <section className="fc-empty">
+      <span className="fc-empty-icon"><Icon name="history" size={26} /></span>
+      <h3>暂无已删除项目。</h3>
+      <p>从侧边栏移除的项目会归档在这里，任务和记忆不会被立即清除。</p>
+    </section>}
+    <Modal open={!!purging} className="fc-dialog" title={`彻底删除项目“${purging?.name ?? ''}”`} closeLabel="关闭" onClose={() => { if (!action.busy) setPurging(undefined) }}
       description="项目及其任务、对话、计划、记忆和归档记录将永久删除，无法恢复。不会删除工作目录中的文件。"
       footer={<><Button variant="outline" disabled={action.busy} onClick={() => setPurging(undefined)}>取消</Button><Button variant="primary" disabled={action.busy || !purging || confirmation !== purging.name} onClick={() => {
         if (purging) void action.mutate('DELETE projects/:id/permanent', { id: purging.id, body: { expected_version: purging.version ?? 1, confirm_name: confirmation } })
           .then(result => { if (result) { setPurging(undefined); setConfirmation('') } })
       }}>{action.busy ? '正在删除…' : '确认彻底删除'}</Button></>}>
-      <label>输入项目名称以确认<Input autoFocus value={confirmation} maxLength={160} onChange={event => setConfirmation(event.target.value)} /></label>
-      {action.error && <Message error>{action.error}</Message>}
+      <div className="fc-form">
+        <label>输入项目名称以确认<Input autoFocus value={confirmation} maxLength={160} placeholder={purging?.name ?? ''} onChange={event => setConfirmation(event.target.value)} /></label>
+        {action.error && <Message error>{action.error}</Message>}
+      </div>
     </Modal>
-  </section>
+  </div>
 }

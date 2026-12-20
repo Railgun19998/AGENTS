@@ -42,6 +42,7 @@ export function emptyQQStatus(store: Store, secretsFile?: string): QQStatus {
     secret_configured: !!(secretsFile && new RuntimeSecrets(secretsFile).read('QQ_BOT_APP_SECRET')), connection: 'unavailable',
     capabilities: { authentication: 'unknown', c2c: 'unknown', markdown: 'unknown', keyboard: 'unknown', proactive: 'unknown', reference: 'unknown', image_receive: 'unknown', image_send: 'unknown', file_receive: 'unknown', file_send: 'unknown' }, deliveries: [], records: [] }
 }
+/** Routes QQ messages to conversations and queues replies with their archived attachments. */
 export class QQBridge {
   readonly delivery: QQDeliveryQueue
   readonly approvals: QQApprovals
@@ -531,7 +532,7 @@ export class QQBridge {
           const artifact = block.artifact_id ?? (block.source.startsWith('artifact:') ? block.source.slice(9) : undefined)
           if (artifact) {
             const file = readArtifact(this.store, artifact, row.target.id, this.owner)
-            return [{ artifact_id: artifact, kind: file.media_type.startsWith('image/') ? 'image' : 'file', name: file.name }]
+            return [{ artifact_id: artifact, kind: file.media_type.startsWith('image/') ? 'image' : 'file', name: file.name, bytes: file.bytes }]
           }
           return block.type === 'image' && /^https:\/\//.test(block.source) ? [{ kind: 'image', url: block.source }] : []
         })

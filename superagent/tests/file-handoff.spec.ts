@@ -224,3 +224,51 @@ it('releases a cancelled source’s claims before another task can use the same 
   expect(current(h, first.task.id).delivery!.artifacts).toEqual([])
   expect(current(h, second.task.id).task.stage).toBe('completed'); expect(calls).toBe(2)
 })
+it('completes a production step when an unrelated external file changes and records a non-blocking event', async () => {
+  const h = host({ run: async (_role, _input, _schema, _signal, _configuration, session) => {
+    writeFileSync(join(session!.directory, 'required.txt'), 'done')
+    writeFileSync(join(session!.directory, 'external-fix.ts'), 'export const otherFix = true\n')
+    return summary('required.txt')
+  } })
+  const detail = h.prepare([step('source', 'required.txt')])
+  h.effects.start(); await h.effects.idle()
+  const final = current(h, detail.task.id)
+  expect(final.task.stage, final.task.blocker).toBe('completed')
+  expect(final.delivery!.artifacts.map(file => file.path)).toEqual(['required.txt'])
+  const notice = final.events.find(event => event.type === 'file.undeclared_observed')
+  expect(notice).toBeTruthy()
+  expect(notice!.data.paths).toContain('external-fix.ts')
+  expect(String(notice!.data.reason)).toContain('external-fix.ts')
+})
+it('tolerates unrelated external changes during independent verification while still rejecting reviewed byte changes', async () => {
+  const build = step('build', 'shared.txt')
+  const verify: PlanStep = { id: 'verify', role: 'verifier', title: 'verify', acceptance: '核对交付文件', depends_on: ['build'], input_files: [{ path: 'shared.txt', from_step: 'build' }], write_paths: [], output_files: [] }
+  for (const mutateReviewed of [false, true]) {
+    const h = host({ run: async (role, input, _schema, _signal, _configuration, session) => {
+      const context = JSON.parse(input)
+      if (role !== 'verifier') {
+        writeFileSync(join(session!.directory, 'shared.txt'), 'verified-content')
+        return summary('shared.txt')
+      }
+      if (mutateReviewed) writeFileSync(join(session!.directory, 'shared.txt'), 'tampered-content')
+      else writeFileSync(join(session!.directory, 'external-fix.ts'), 'export const unrelated = 1\n')
+      return response({ state: 'ready', summary: '已核对', delivery: { files: [], checks: context.delivery_candidates.map((file: any) => ({ artifact_id: file.id, sha256: file.sha256, status: 'passed', method: '读取原路径', evidence: '检查完成' })) } })
+    } })
+    const detail = h.prepare([build, verify])
+    h.effects.start(); await h.effects.idle()
+    const final = current(h, detail.task.id)
+    if (!mutateReviewed) {
+      expect(final.task.stage, final.task.blocker).toBe('completed')
+      expect(final.delivery!.checks).toHaveLength(1)
+      expect(final.delivery!.checks[0]!.status).toBe('passed')
+      const notice = final.events.find(event => event.type === 'file.undeclared_observed')
+      expect(notice).toBeTruthy()
+      expect(notice!.data.paths).toContain('external-fix.ts')
+      expect(String(notice!.data.reason)).toContain('external-fix.ts')
+    } else {
+      expect(final.task.stage).toBe('waiting_input')
+      expect(final.task.blocker).toContain('已变化')
+      expect(final.delivery!.checks).toEqual([])
+    }
+  }
+})

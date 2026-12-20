@@ -1,15 +1,7 @@
 import { createInterface } from 'node:readline'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
 const runtime = process.argv[2], scenario = process.argv[3], args = process.argv.slice(4)
 if (runtime === 'agy') {
-  if (args.includes('--print')) {
-    if (scenario === 'guard-missing') process.exit(0)
-    const directory = args[args.indexOf('--add-dir') + 1]
-    const config = JSON.parse(readFileSync(join(directory, '.agents/hooks.json'), 'utf8'))
-    process.stdout.write('agents-single-chat\tenabled\tPreToolUse\t*\tcommand\t' + config['agents-single-chat'].PreToolUse[0].hooks[0].command + '\n')
-    process.exit(0)
-  }
+  if (args.includes('--print') || args.includes('--version')) process.exit(57)
   const { serveAgy } = await import('./agy-acp-server.mjs')
   serveAgy(scenario, args)
 } else {

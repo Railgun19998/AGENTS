@@ -46,6 +46,63 @@ function adapter(status: 'passed' | 'failed' | 'pending' | 'not_applicable' = 'p
     return response({ state: 'ready', summary: '独立检查已结束', delivery: { files: [], checks } })
   } }
 }
+it('registers an ordinary verifier reply without sending upstream candidates', async () => {
+  const h = await run({ run: async (_, input) => {
+    expect(JSON.parse(input).delivery_candidates).toEqual([])
+    return response({ state: 'ready', summary: '你好' })
+  } }, [{ id: 'hello', role: 'executor', title: 'hello', acceptance: 'hello', depends_on: [] },
+    { id: 'reply', role: 'verifier', title: 'reply', acceptance: 'reply', depends_on: [] }])
+  expect(h.final.delivery!.artifacts).toHaveLength(2)
+  expect(h.final.delivery!.manifest!.verification).toBe('not_requested')
+})
+
+it.each(['passed', 'automatic', 'pending', 'failed', 'revoked'] as const)('limits read-only supplemental review: %s', async status => {
+  let count = 0
+  const h = await run({ run: async (...args) => {
+    if (args[0] === 'verifier') {
+      if (!count++) return response({ state: 'ready', summary: '缺少检查记录' })
+      expect(args[5]!.read_only).toBe(true)
+      expect(JSON.parse(args[1]).file_writes).toEqual([])
+    }
+    return adapter(status === 'revoked' || status === 'automatic' ? 'passed' : status).run(...args)
+  } })
+  expect(h.final.task.stage).toBe('verifying')
+  expect(h.engine.canVerify(h.id)).toBe(true)
+  if (status === 'revoked') h.store.cluster.grants.revoke(h.final.grant!.id, new Date().toISOString())
+  const dispatch = () => h.engine.dispatchVerification(h.id, { expected_version: h.engine.taskGroup(h.id, 'local-owner').task.version }, deliveryIdentity())
+  if (status !== 'revoked') {
+    if (status === 'passed' || status === 'automatic') {
+      const master: Reasoner = { run: async (_, input) => {
+        const context = JSON.parse(input)
+        if (context.stage === 'verifying') {
+          expect(context.available_controls).toContain('dispatch_verification')
+          return response({ reply: '申请补验', ...(status === 'automatic' ? { questions: [] } : { forward: null }), control: 'dispatch_verification' })
+        }
+        return response({ reply: '完成', questions: [] })
+      } }
+      const orchestrator = new Orchestrator(h.store, h.engine, master, master, h.effects)
+      clean.push(() => orchestrator.close())
+      if (status === 'automatic') {
+        const ticketId = h.final.work_items.find(item => item.role === 'verifier')!.id
+        h.effects.enqueue('communication', 'missing-checks', { ticketId, assignmentId: h.store.tickets.get(ticketId)!.assignments.at(-1)!.id })
+      } else orchestrator.message(h.id, { text: '请补验' }, deliveryIdentity())
+    } else dispatch()
+    await h.effects.idle()
+    const detail = h.engine.taskGroup(h.id, 'local-owner')
+    expect(count, detail.task.blocker).toBe(2)
+    const passed = status === 'passed' || status === 'automatic'
+    expect(detail.task.stage).toBe(passed ? 'completed' : 'verifying')
+    expect(!!detail.grant!.revoked_at).toBe(passed)
+  }
+  expect(h.engine.canVerify(h.id)).toBe(false)
+  expect(dispatch).toThrow()
+})
+
+it('blocks a supplemental review on existing failures', async () => {
+  const h = await run(adapter('failed'))
+  expect(h.engine.canVerify(h.id)).toBe(false)
+})
+
 async function run(worker = adapter(), steps?: PlanStep[]) {
   const h = deliveryHost(worker); clean.push(() => h.close())
   const detail = h.prepare(steps); h.effects.start(); await h.effects.idle()
@@ -260,7 +317,7 @@ it.each([false, true])('isolates a new plan from abandoned files and reports, in
     return response({ state: 'ready', summary: '本轮文档通过', delivery: { files: [], checks: context.delivery_candidates.map((item: any) => ({
       artifact_id: item.id, sha256: item.sha256, status: 'passed', method: '读取本轮文档', evidence: '内容与本轮要求一致',
     })) } })
-  } }, [productionOnly[0]!, { id: 'report', role: 'reporter', title: '扩充报告', acceptance: '旧计划报告', depends_on: ['build'] },
+  } }, [productionOnly[0]!, { id: 'report', role: 'document_builder', title: '扩充报告', acceptance: '旧计划报告', depends_on: ['build'] },
     { id: 'verify', role: 'verifier', title: '旧计划验收', acceptance: '核对旧成果', depends_on: ['report'] }])
   expect(h.final.task.stage).toBe('verifying'); expect(h.final.delivery!.artifacts).toHaveLength(3)
   const checks = h.final.delivery!.checks
@@ -364,6 +421,29 @@ it('blocks self-acceptance even if the same member changes roles between plans',
   expect(final.task.stage).toBe('waiting_input'); expect(final.delivery!.checks).toHaveLength(2)
   expect(final.delivery!.manifest).toBeUndefined()
 })
+it.each(['pending', 'not_applicable', 'failed'] as const)('handles mixed passed and %s reviews', async status => {
+  const worker = adapter()
+  const h = await run({ run: (...args) => {
+    if (args[0] === 'verifier' && JSON.parse(args[1]).work_item.id === 'second') return adapter(status).run(...args)
+    return worker.run(...args)
+  } }, [
+    { id: 'build', role: 'executor', title: '制作', acceptance: '文件', depends_on: [] },
+    { id: 'first', role: 'verifier', title: '检查内容', acceptance: '逐项核对', depends_on: ['build'] },
+    { id: 'second', role: 'verifier', title: '检查排版', acceptance: '逐项核对', depends_on: ['first'] },
+  ])
+  expect(h.final.task.stage).toBe('verifying')
+  expect(h.final.delivery!.manifest).toBeUndefined()
+  expect(h.engine.canVerify(h.id)).toBe(status !== 'failed')
+  if (status === 'failed') {
+    expect(h.final.task.blocker).toContain('返工')
+    return
+  }
+  h.engine.dispatchVerification(h.id, { expected_version: h.final.task.version }, deliveryIdentity())
+  await h.effects.idle()
+  expect(h.engine.taskGroup(h.id, 'local-owner').task.stage).toBe('completed')
+  expect(h.engine.canVerify(h.id)).toBe(false)
+})
+
 it('keeps a failed independent reviewer from being masked by a later passed reviewer', async () => {
   const worker = adapter(), h = deliveryHost({ run: async (...args) => {
     if (args[0] === 'verifier' && JSON.parse(args[1]).work_item.id === 'first') return adapter('failed').run(...args)

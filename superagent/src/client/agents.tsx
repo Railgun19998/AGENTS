@@ -11,7 +11,6 @@ import { taskTitle, taskStatus, type AgentRole, type ClusterEvent, type TaskMess
 import type { SteeringReceipt } from '../cluster/steering.ts'
 import type { ClusterApi } from '../app/cluster-http.ts'
 import STYLES from './fluent.css?raw'
-import { AttachmentProgress } from './attachments.tsx'
 import type { ChatToolEvent } from '../cluster/chat-tools.ts'
 import { ChatApprovals } from './task-approvals.tsx'
 import { MessageContent } from './message-content.tsx'
@@ -39,6 +38,12 @@ const EVENTS: Record<string, string> = { 'planning.queued': '已收到指令', '
   'execution.blocked': '执行启动检查受阻', 'orchestrator.notice_failed': '总控故障说明暂不可用',
   'approval.approved': '已确认阶段', 'approval.rejected': '已退回修改', 'task.cancelling': '正在终止任务', 'task.cancelled': '已终止任务并撤销授权' }
 const DELIVERY = { pending: '正在发送引导', queued: '排队中', delivered: '运行时已接收', rejected: '未送达', unknown: '接收结果未知' }
+export function orchestratorName(profiles?: readonly AgentProfile[]): string {
+  return profiles?.find(profile => profile.id === 'orchestrator')?.name.trim() || roleName('orchestrator')
+}
+function profileName(profiles: readonly AgentProfile[], agentId?: string): string | undefined {
+  return agentId ? profiles.find(profile => profile.id === agentId)?.name.trim() || undefined : undefined
+}
 export function assistantChatMessage(message: AssistantMessage): ChatMessage {
   const agentId = message.agent_id ?? 'orchestrator'
   return { key: 'assistant:' + message.id, sourceKey: 'assistant:' + message.id, order: 1000000000 + message.seq, at: message.created_at,
@@ -47,11 +52,11 @@ export function assistantChatMessage(message: AssistantMessage): ChatMessage {
     status: message.state === 'interrupted' ? '答复生成已中断，已产生正文保留' : undefined }
 }
 const MESSAGE_STATE = { queued: '总控已接收 · 排队中', running: '总控正在处理', replied: '总控已回复', failed: '总控回复失败', unknown: '处理结果未知', cancelled: '已停止处理', steering: '正在引导', steered: '已转为引导', withdrawn: '已删除排队消息' }
-const CONTROL_STATE = { replan: '已提交本任务计划调整，新计划需确认', resume: '已通过原授权校验并提交恢复',
+const CONTROL_STATE = { dispatch_verification: '已申请只读补验', replan: '已提交本任务计划调整，新计划需确认', resume: '已通过原授权校验并提交恢复',
   approve_plan_and_execution: '已确认计划与执行范围并提交执行',
   pause: '已暂停任务，保留原计划与授权', stop: '已提交终止任务', approve_plan: '已确认当前计划', approve_execution: '已确认当前执行范围',
   reject_plan: '已退回当前计划', reject_execution: '已退回当前执行范围', approve_delivery: '已确认交付并完成任务', reject_delivery: '已退回交付，等待修改要求' }
-function original(entry: MemoryEntry, content = entry.content): ChatMessage | undefined {
+function original(entry: MemoryEntry, profiles: readonly AgentProfile[], content = entry.content): ChatMessage | undefined {
   if (entry.scope || !(entry.kind.startsWith('user.') || entry.kind === 'plan' || entry.kind === 'agent.reply' && entry.role === 'orchestrator')) return
   let text = content
   if (entry.kind === 'plan') {
@@ -63,13 +68,14 @@ function original(entry: MemoryEntry, content = entry.content): ChatMessage | un
     } catch { /* Unreadable plan data stays behind the explicit raw-text disclosure. */ }
   }
   const user = entry.kind.startsWith('user.')
-  return { key: 'memory:' + entry.seq, sourceKey: entry.key, order: entry.seq, at: entry.at, author: user ? '你' : entry.role ? roleName(entry.role) : '系统', text,
-    agentId: user ? undefined : entry.agent_id ?? (entry.role === 'orchestrator' || entry.kind === 'plan' ? 'orchestrator' : undefined),
+  const agentId = user ? undefined : entry.agent_id ?? (entry.role === 'orchestrator' || entry.kind === 'plan' ? 'orchestrator' : undefined)
+  const author = user ? '你' : profileName(profiles, agentId) ?? (entry.role ? roleName(entry.role) : '系统')
+  return { key: 'memory:' + entry.seq, sourceKey: entry.key, order: entry.seq, at: entry.at, author, text, agentId,
     ...(entry.kind === 'plan' ? { displayText: '已保存工作计划，点击查看详情。', originalText: content } : {}),
     kind: entry.kind === 'plan' ? '工作计划' : user ? '用户消息' : '角色消息', user, blocks: entry.blocks, fileChangesRef: entry.file_changes_ref, source: '原文 #' + entry.seq }
 }
 /** Reassemble ordered plan memory parts for display without changing the saved originals. */
-function originalMessages(entries: MemoryEntry[]): ChatMessage[] {
+function originalMessages(entries: MemoryEntry[], profiles: readonly AgentProfile[]): ChatMessage[] {
   const messages: ChatMessage[] = [], plans = new Map<string, { entry: MemoryEntry; offset: number }[]>()
   const planVisuals = entries.filter(entry => !entry.scope && entry.kind === 'agent.reply' && entry.key.startsWith('plan-visual:'))
   const merged = new Set<number>()
@@ -80,7 +86,7 @@ function originalMessages(entries: MemoryEntry[]): ChatMessage[] {
       const parts = plans.get(part[1]!) ?? []
       parts.push({ entry, offset: Number(part[2]) }); plans.set(part[1]!, parts)
     } else {
-      const message = original(entry)
+      const message = original(entry, profiles)
       if (message) messages.push(message)
     }
   }
@@ -93,7 +99,7 @@ function originalMessages(entries: MemoryEntry[]): ChatMessage[] {
     }
     // A page may start with a trailing part; wait until its earlier history is loaded.
     if (!contiguous) continue
-    const message = original(parts[0]!.entry, content)!
+    const message = original(parts[0]!.entry, profiles, content)!
     message.source = parts.map(part => '原文 #' + part.entry.seq).join('、')
     const first = parts[0]!.entry
     const visual = planVisuals.find(entry => !merged.has(entry.seq) && entry.thread_id && entry.turn_id
@@ -108,7 +114,7 @@ function originalMessages(entries: MemoryEntry[]): ChatMessage[] {
     messages.push(message)
   }
   for (const entry of planVisuals) if (!merged.has(entry.seq)) {
-    const message = original(entry)
+    const message = original(entry, profiles)
     if (message) messages.push({ ...message, displayText: '已保存工作计划，点击查看详情。' })
   }
   return messages
@@ -121,24 +127,29 @@ function chatWorkItem(step: ClusterEvent['data']): ChatMessage['workItem'] {
 function eventMessages(event: ClusterEvent, profiles: AgentProfile[], projectId?: string): ChatMessage[] {
   const data = event.data, base = { order: event.seq, at: event.at, source: '事件 #' + event.seq + ' · 任务版本 ' + event.version }
   const workItem = chatWorkItem(data)
+  const master = profiles.find(profile => profile.id === 'orchestrator')
+  const masterName = orchestratorName(profiles)
   if (event.type === 'collaboration.progress') {
     if (typeof data.text !== 'string' || !['progress', 'thinking', 'native_message'].includes(String(data.kind))) return []
+    const agentId = typeof data.agent_id === 'string' ? data.agent_id : undefined
     return [{ ...base, key: 'event:' + event.seq, text: data.text,
-      author: typeof data.agent_name === 'string' ? data.agent_name : typeof data.role === 'string' ? roleName(data.role) : 'Agent',
-      agentId: typeof data.agent_id === 'string' ? data.agent_id : undefined, workItem,
+      author: typeof data.agent_name === 'string' && data.agent_name.trim() ? data.agent_name : profileName(profiles, agentId) ?? (typeof data.role === 'string' ? roleName(data.role) : 'Agent'),
+      agentId, workItem,
       kind: data.kind === 'native_message' ? '原生消息' : data.kind === 'thinking' ? '思考摘要' : '过程同步', progress: data as unknown as ProgressBroadcast }]
   }
   if (event.type === 'delivery.completed' || event.type === 'delivery.rejected') return [{ ...base, key: 'delivery:' + event.seq,
     author: '任务流程', kind: '交付回执', text: event.type === 'delivery.completed' ? data.automatic ? '任务已完成，交付成果已保留。' : '你已确认交付，任务已完成。' : '你已退回交付，可补充修改要求并交给总控安排返工。' }]
   if (event.type === 'self_check.result' && data.status !== 'unchecked') return [{ ...base, key: 'self-check:' + String(data.agent_id),
-    author: '总控', agentId: 'orchestrator', text: `${String(data.agent_name ?? data.role)}：${data.status === 'reachable' ? '可达' : '不可达'}。${String(data.detail ?? '')}`,
+    author: masterName, agentId: 'orchestrator', text: `${String(data.agent_name ?? data.role)}：${data.status === 'reachable' ? '可达' : '不可达'}。${String(data.detail ?? '')}`,
     kind: '可达性回执', failure: data.status === 'unreachable' }]
   if (event.type.startsWith('conversation.')) {
     const message = data as unknown as TaskMessage
-    const sent: ChatMessage = { ...base, key: 'message:' + message.id, at: message.created_at, author: '你', recipient: ['steered', 'unknown'].includes(message.state) && message.steering ? message.steering.target.label : '总控',
+    const steered = ['steered', 'unknown'].includes(message.state) && message.steering ? message.steering : undefined
+    const sent: ChatMessage = { ...base, key: 'message:' + message.id, at: message.created_at, author: '你', recipient: steered ? steered.target.label : masterName,
+      recipientAgentId: steered ? steered.target.agent_id : 'orchestrator',
       text: message.text, user: true, kind: message.qq ? '来自 QQ' : '用户消息', pending: ['queued', 'steering', 'withdrawn'].includes(message.state), busy: message.state === 'running',
       status: (message.steering && message.state === 'steered' ? steeringLabel(message.steering) : MESSAGE_STATE[message.state]) + (message.error ? '：' + message.error : '') }
-    return [sent, ...(message.reply ? [{ ...base, key: 'message-reply:' + message.id, author: '总控', agentId: 'orchestrator', text: message.reply, blocks: message.blocks, kind: '总控回复', busy: !message.control && message.forwarded?.state === 'pending',
+    return [sent, ...(message.reply ? [{ ...base, key: 'message-reply:' + message.id, author: masterName, agentId: 'orchestrator', text: message.reply, blocks: message.blocks, kind: '总控回复', busy: !message.control && message.forwarded?.state === 'pending',
       ...(message.invited_meeting_id && projectId ? { invitedMeeting: { projectId, id: message.invited_meeting_id, topic: message.invited_meeting_topic } } : {}),
       status: qqDeliveryLabel(message.qq?.delivery) ?? (message.control ? CONTROL_STATE[message.control.action]
         : message.forwarded ? '转交给' + message.forwarded.target.label + '：' + DELIVERY[message.forwarded.state] : undefined) }] : [])]
@@ -148,7 +159,7 @@ function eventMessages(event: ClusterEvent, profiles: AgentProfile[], projectId?
     if (!receipt.id || !receipt.target) return []
     if (receipt.key.startsWith('queue-steer:')) return []
     const forwarded = receipt.key.startsWith('conversation-forward:')
-    return [{ ...base, key: 'steering:' + receipt.id, author: forwarded ? '总控' : '你', agentId: forwarded ? 'orchestrator' : undefined, recipient: receipt.target.label,
+    return [{ ...base, key: 'steering:' + receipt.id, author: forwarded ? masterName : '你', agentId: forwarded ? 'orchestrator' : undefined, recipient: receipt.target.label, recipientAgentId: receipt.target.agent_id,
       text: receipt.text, displayText: forwarded ? '请按补充要求继续处理。' : undefined, kind: forwarded ? '转交要求' : '直接消息', user: !forwarded,
       status: steeringLabel(receipt), busy: receipt.state === 'pending' || receipt.state === 'queued', detail: receipt.message, source: base.source + ' · 执行尝试 ' + (receipt.target.assignment_id ?? '') }]
   }
@@ -157,11 +168,12 @@ function eventMessages(event: ClusterEvent, profiles: AgentProfile[], projectId?
     const command = event.type === 'collaboration.command'
     const started = event.type === 'collaboration.started', question = event.type === 'collaboration.question'
     const saved = data.chat_replies as ChatReplies | undefined
+    const workerAgentId = typeof data.agent_id === 'string' ? data.agent_id : undefined
     const replies = profiles.find(profile => profile.id === data.agent_id)?.chat_replies ?? saved ?? DEFAULT_CHAT_REPLIES
-    const agent = typeof data.agent_name === 'string' ? data.agent_name : typeof data.role === 'string' ? roleName(data.role) : '子 Agent'
-    const displayText = command ? `${profiles.find(profile => profile.id === 'orchestrator')?.chat_dispatch ?? DEFAULT_CHAT_DISPATCH} @${agent}` : started ? '收到' : question ? '有问题需要总控确认。'
-      : data.state === 'ready' ? replies.success : ['blocked', 'failed'].includes(String(data.state)) ? replies.failure : '已向总控提交回复。'
-    return [{ ...base, key: 'event:' + event.seq, workItem, author: command ? '总控' : agent, agentId: command ? 'orchestrator' : typeof data.agent_id === 'string' ? data.agent_id : undefined, recipient: command ? agent : '总控', text: data.text, blocks: Array.isArray(data.blocks) ? data.blocks as VisualBlock[] : undefined, displayText, receipt: started || data.host_receipt === true,
+    const agent = typeof data.agent_name === 'string' && data.agent_name.trim() ? data.agent_name : profileName(profiles, workerAgentId) ?? (typeof data.role === 'string' ? roleName(data.role) : '子 Agent')
+    const displayText = command ? `${master?.chat_dispatch ?? DEFAULT_CHAT_DISPATCH} @${agent}` : started ? '收到' : question ? `有问题需要${masterName}确认。`
+      : data.state === 'ready' ? replies.success : ['blocked', 'failed'].includes(String(data.state)) ? replies.failure : `已向${masterName}提交回复。`
+    return [{ ...base, key: 'event:' + event.seq, workItem, author: command ? masterName : agent, agentId: command ? 'orchestrator' : workerAgentId, recipient: command ? agent : masterName, recipientAgentId: command ? workerAgentId : 'orchestrator', text: data.text, blocks: Array.isArray(data.blocks) ? data.blocks as VisualBlock[] : undefined, displayText, receipt: started || data.host_receipt === true,
       kind: command ? '任务指令' : started ? '开始执行' : question ? '工作项提问'
         : data.state === 'ready' ? '工作项完成' : data.state === 'blocked' ? '工作项受阻' : data.state === 'failed' ? '工作项失败' : '工作项回复',
       source: base.source + ' · 工作项 ' + String(data.ticket_id) + ' · 执行尝试 ' + String(data.assignment_id) + (data.thread_id ? ' · 会话 ' + String(data.thread_id) : '') }]
@@ -177,7 +189,7 @@ function eventMessages(event: ClusterEvent, profiles: AgentProfile[], projectId?
     : event.type === 'planning.failed' && typeof data.reason === 'string'
     ? '本次总控调用失败：' + data.reason + failureDetails + '\n可以继续询问故障原因；点击“重试原任务”才会重新处理原目标。'
     : EVENTS[event.type] + (data.stage ? ' · ' + String(data.stage) : '')
-  return [{ ...base, key: 'event:' + event.seq, author: event.type.startsWith('planning.') || event.type === 'plan.revised' ? '总控' : '系统',
+  return [{ ...base, key: 'event:' + event.seq, author: event.type.startsWith('planning.') || event.type === 'plan.revised' ? masterName : '系统',
     agentId: event.type.startsWith('planning.') || event.type === 'plan.revised' ? 'orchestrator' : undefined,
     text, kind: '状态记录', failure: ['planning.failed', 'execution.blocked', 'orchestrator.notice_failed'].includes(event.type) }]
 }
@@ -239,13 +251,13 @@ function useConversation(id: string) {
   }
   return { ...poll, older, loading, failure }
 }
-type TaskConversationProps = { id: string; chatOnly?: boolean; compose?: boolean; approvals?: boolean; title?: string; intro?: ChatMessage[]; toolEvents?: ChatToolEvent[]
+type TaskConversationProps = { id: string; chatOnly?: boolean; compose?: boolean; approvals?: boolean; title?: string; headerActions?: ReactNode; intro?: ChatMessage[]; toolEvents?: ChatToolEvent[]
   originalHistory?: { has_older: boolean; loading: boolean; load(beforeMerge?: () => void): Promise<void> } }
 const EMPTY_INTRO: ChatMessage[] = []
 export function TaskConversation(props: TaskConversationProps) {
   return <TaskLiveProvider id={props.id}><TaskConversationContent {...props} /></TaskLiveProvider>
 }
-function TaskConversationContent({ id, chatOnly = false, compose = false, approvals = true, title, intro = EMPTY_INTRO, toolEvents, originalHistory }: TaskConversationProps) {
+function TaskConversationContent({ id, chatOnly = false, compose = false, approvals = true, title, headerActions, intro = EMPTY_INTRO, toolEvents, originalHistory }: TaskConversationProps) {
   const outbox = useMessageOutbox()
   const [drawerOpen, setDrawerOpen] = useState(() => typeof window !== 'undefined' && window.innerWidth >= 1180)
   const { data, error, reload, older, loading, failure } = useConversation(id)
@@ -321,17 +333,18 @@ function TaskConversationContent({ id, chatOnly = false, compose = false, approv
       const indexed = /^chat-(user|reply):([^:]+)(?::\d+)?$/.exec(entry.key)
       return !indexed || !originals.has((indexed[1] === 'user' ? 'chat:' : 'reply:') + indexed[2])
     })
-    for (const message of originalMessages(entries)) messages.set(message.key, message)
+    for (const message of originalMessages(entries, profiles.data ?? [])) messages.set(message.key, message)
     const assignments = new Map<string, ClusterEvent['data']>()
     for (const event of data?.events ?? []) {
       if (event.type === 'assistant.message') {
         // Older worker replies identify their assignment by the root input, even when replying to guidance.
         const reply = event.data as unknown as AssistantMessage
+        const replyAgentId = reply.agent_id ?? 'orchestrator'
         const saved = assignments.get(reply.parent_input_id)
-        const run = saved && saved.agent_id === reply.agent_id ? saved : undefined
+        const run = saved && saved.agent_id === replyAgentId ? saved : undefined
         const name = reply.agent_name || (typeof run?.agent_name === 'string' && run.agent_name)
-          || detail?.envelope?.bindings?.find(binding => binding.configuration.agent.id === reply.agent_id)?.configuration.agent.name
-          || profiles.data?.find(profile => profile.id === reply.agent_id)?.name
+          || detail?.envelope?.bindings?.find(binding => binding.configuration.agent.id === replyAgentId)?.configuration.agent.name
+          || profiles.data?.find(profile => profile.id === replyAgentId)?.name
         const message = assistantChatMessage({ ...reply, agent_name: name })
         message.workItem = chatWorkItem(reply.step_index === undefined && run ? run : event.data)
         messages.set(message.key, message)
@@ -361,8 +374,7 @@ function TaskConversationContent({ id, chatOnly = false, compose = false, approv
     return outbox.merge([...combined.values()], id).filter(message => !message.pending)
   }, [data, profiles.data, detail?.envelope?.bindings, intro, chatOnly, outbox.entries, task?.version])
   return <section className={'fc-conversation' + (compose || chatOnly ? ' is-chat' : '')} aria-label={chatOnly ? 'Agent 对话' : '协作消息'}>
-    <div className={'fc-section-heading' + (title ? ' fc-conversation-heading' : '')}>{title ? <h2>{title}</h2> : <h3>协作群聊</h3>}<div className="fc-actions"><Button variant="ghost" size="sm" className="fc-drawer-toggle" aria-label="概览面板" aria-expanded={drawerOpen} icon={<Icon name="team" size={14} />} onClick={() => setDrawerOpen(!drawerOpen)}>概览</Button></div></div>
-    <AttachmentProgress id={id} />
+    <div className={'fc-section-heading' + (title ? ' fc-conversation-heading' : '')}>{title ? <h2>{title}</h2> : <h3>协作群聊</h3>}<div className="fc-actions">{headerActions}<Button variant="ghost" size="sm" className="fc-drawer-toggle" aria-label="概览面板" aria-expanded={drawerOpen} icon={<Icon name="team" size={14} />} onClick={() => setDrawerOpen(!drawerOpen)}>概览</Button></div></div>
     <div className="fc-chat-stage">
       <div className="fc-chat-stage-main">
         {approvals && <ChatApprovals key={'approvals:' + id} id={id} changed={reload} />}
@@ -383,7 +395,7 @@ function TaskConversationContent({ id, chatOnly = false, compose = false, approv
         {(planning || communication) && <div className="fc-task-progress" role="status" aria-live="polite"><MessageStatus text={progressText} active={!!communication || planning?.state === 'running'} /></div>}
         {data && !ordered.length && <p>暂无可展示的消息。新的回复会显示在这里。</p>}
         </div>
-        {compose && <GuidanceComposer key={'composer:' + id} id={id} outbox={outbox} beforeSend={() => { follow.current = true }} changed={async () => { await refresh() }} />}
+        {compose && <GuidanceComposer key={'composer:' + id} id={id} outbox={outbox} masterName={orchestratorName(profiles.data)} beforeSend={() => { follow.current = true }} changed={async () => { await refresh() }} />}
       </div>
       <HybridContextDrawer open={drawerOpen} scopeId={id} scopeTitle={title || (task?.title ? taskTitle(task) : undefined)} profiles={profiles.data} detail={detail} masterStatus={communication ? '汇报中' : undefined} toolEvents={toolEvents} tabRequest={drawerTabRequest} />
     </div>
@@ -426,11 +438,20 @@ function ThoughtChainCard({ items, running, activeWorkItem, onToggleWorkItem, on
   }, [items.length, collapsed])
   const lead = items[0]!, last = items.at(-1)!
   const authors = [...new Set(items.map(item => item.author))]
-  return <li className="is-progress is-thought-chain" data-chain-key={lead.key}>
+  const workItem = lead.workItem
+  return <li className={['is-progress is-thought-chain',
+    activeWorkItem && workItem ? workItem.id === activeWorkItem ? 'is-work-item-selected' : 'is-work-item-muted' : ''].filter(Boolean).join(' ')}
+    data-chain-key={lead.key} data-work-item={workItem?.id}
+    data-work-color={workItem ? (workItem.index - 1) % 6 : undefined}>
     <AgentAvatar agentId={lead.agentId} name={lead.author} className="fc-chat-avatar" />
     <article>
       <header>
         <strong>{authors.length === 1 ? lead.author : `${lead.author} 等 ${authors.length} 名成员`}</strong>
+        {workItem && <><span className="fc-work-separator" aria-hidden="true">·</span><button type="button" className="fc-work-item-tag" title={workItem.title}
+          aria-label={`高亮工作项 #${workItem.index} ${workItem.title}`} aria-pressed={activeWorkItem === workItem.id}
+          onClick={() => onToggleWorkItem(workItem.id)}>
+          <i aria-hidden="true" />#{workItem.index} {Array.from(workItem.title).slice(0, 12).join('')}{Array.from(workItem.title).length > 12 ? '…' : ''}</button>
+          {workItem.attempt > 1 && <span className="fc-work-attempt">第 {workItem.attempt} 次</span>}</>}
         <time dateTime={last.at}>{new Date(last.at).toLocaleString('zh-CN', { hour12: false })}</time>
       </header>
       <div className="fc-thought-chain" data-collapsed={collapsed || undefined} data-running={running || undefined}>
@@ -449,17 +470,11 @@ function ThoughtChainCard({ items, running, activeWorkItem, onToggleWorkItem, on
             const stepRunning = running && index === items.length - 1
             return <li key={item.key} data-message-key={item.key} data-work-item={item.workItem?.id}
               data-work-color={item.workItem ? (item.workItem.index - 1) % 6 : undefined}
-              className={['fc-thought-step', stepRunning ? 'is-running' : 'is-done',
-                activeWorkItem && item.workItem ? item.workItem.id === activeWorkItem ? 'is-work-item-selected' : 'is-work-item-muted' : ''].filter(Boolean).join(' ')}>
+              className={['fc-thought-step', stepRunning ? 'is-running' : 'is-done'].join(' ')}>
               <span className="fc-thought-node" aria-hidden="true">{stepRunning ? <span className="fc-thought-ring" /> : <Icon name="check" size={11} />}</span>
               <div className="fc-thought-step-main">
                 <div className="fc-thought-step-meta">
-                  {(authors.length > 1 || item.workItem) && <strong>{item.author}</strong>}
-                  {item.workItem && <><span className="fc-work-separator" aria-hidden="true">·</span><button type="button" className="fc-work-item-tag" title={item.workItem.title}
-                    aria-label={`高亮工作项 #${item.workItem.index} ${item.workItem.title}`} aria-pressed={activeWorkItem === item.workItem.id}
-                    onClick={() => onToggleWorkItem(item.workItem!.id)}>
-                    <i aria-hidden="true" />#{item.workItem.index} {Array.from(item.workItem.title).slice(0, 12).join('')}{Array.from(item.workItem.title).length > 12 ? '…' : ''}</button>
-                    {item.workItem.attempt > 1 && <span className="fc-work-attempt">第 {item.workItem.attempt} 次</span>}</>}
+                  {authors.length > 1 && <strong>{item.author}</strong>}
                   <span className="fc-progress-label">{item.kind}</span>
                   <time dateTime={item.at}>{new Date(item.at).toLocaleTimeString('zh-CN', { hour12: false })}</time>
                 </div>
@@ -482,18 +497,49 @@ export function GroupChatMessages({ id, messages, active = false, onResend, rese
   const toggleWorkItem = (workItemId: string) => setHighlighted(activeWorkItem === workItemId ? undefined : workItemId)
   const segments = useMemo(() => {
     const ordered = [...messages].sort((a, b) => a.at.localeCompare(b.at) || a.order - b.order)
-    const groups: ({ kind: 'message'; message: ChatMessage } | { kind: 'chain'; key: string; items: ChatMessage[] })[] = []
+    type ChainSegment = { kind: 'chain'; key: string; items: ChatMessage[]; closed: boolean }
+    const groups: ({ kind: 'message'; message: ChatMessage } | ChainSegment)[] = []
+    const chainKey = (owner: string, workItem?: ChatMessage['workItem']) =>
+      workItem ? `${owner}::${workItem.id}::${workItem.attempt}` : owner
+    const openChains = new Map<string, ChainSegment>()
+    const closeChain = (key: string) => {
+      const chain = openChains.get(key)
+      if (chain) { chain.closed = true; openChains.delete(key) }
+    }
+    const closeAll = () => {
+      for (const chain of openChains.values()) chain.closed = true
+      openChains.clear()
+    }
     for (const message of ordered) {
       if (message.progress && message.progress.kind !== 'native_message') {
-        const previous = groups.at(-1)
-        if (previous?.kind === 'chain') previous.items.push(message)
-        else groups.push({ kind: 'chain', key: 'chain:' + message.key, items: [message] })
-      } else groups.push({ kind: 'message', message })
+        const key = chainKey(message.agentId ?? message.author, message.workItem)
+        const existing = openChains.get(key)
+        if (existing) existing.items.push(message)
+        else {
+          const chain: ChainSegment = { kind: 'chain', key: 'chain:' + message.key, items: [message], closed: false }
+          groups.push(chain)
+          openChains.set(key, chain)
+        }
+      } else {
+        if (message.user) {
+          if (!message.recipient || message.recipientAgentId === 'orchestrator' || message.recipient === '总控') closeChain('orchestrator')
+        } else if (message.agentId) {
+          closeChain(chainKey(message.agentId, message.workItem))
+          if (message.agentId === 'orchestrator' && message.workItem) closeChain('orchestrator')
+        } else if (message.author === '总控' || message.kind === '回复失败') {
+          closeChain('orchestrator')
+        } else if (message.kind === '状态记录' || message.kind === '交付回执') {
+          closeAll()
+        } else {
+          closeChain(chainKey(message.author, message.workItem))
+        }
+        groups.push({ kind: 'message', message })
+      }
     }
     return groups
   }, [messages])
-  return <><ol className="fc-chat-log" aria-live="polite" aria-relevant="additions text">{segments.map((segment, index) => segment.kind === 'chain'
-    ? <ThoughtChainCard key={segment.key} items={segment.items} running={active && index === segments.length - 1}
+  return <><ol className="fc-chat-log" aria-live="polite" aria-relevant="additions text">{segments.map(segment => segment.kind === 'chain'
+    ? <ThoughtChainCard key={segment.key} items={segment.items} running={active && !segment.closed}
       activeWorkItem={activeWorkItem} onToggleWorkItem={toggleWorkItem} onSelect={setSelected} />
     : (() => {
       const message = segment.message

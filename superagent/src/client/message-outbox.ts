@@ -13,7 +13,8 @@ export function mergeOutgoingMessages(saved: ChatMessage[], outgoing: ChatMessag
     const optimistic = aliases.get(message.key) ?? (message.sourceKey ? aliases.get(message.sourceKey) : undefined)
     if (!optimistic) return message
     matched.add(optimistic.key)
-    return { ...message, key: optimistic.key, pending: false, status: message.status ?? optimistic.status }
+    // Keep the React key, but never revive a queued/sending status after the server cleared it.
+    return { ...message, key: optimistic.key, pending: false }
   })
   for (const message of local.values()) if (!matched.has(message.key)) result.push(message)
   return result.sort((a, b) => a.at.localeCompare(b.at) || a.order - b.order)
@@ -24,10 +25,10 @@ export function useMessageOutbox() {
   const update = (work: (entries: Entry[]) => Entry[]) => { current.current = work(current.current); setEntries(current.current) }
   return {
     entries,
-    begin(scope: string, key: string, text: string, recipient: string, attachments: number, retry: () => void) {
+    begin(scope: string, key: string, text: string, recipient: string, attachments: number, retry: () => void, recipientAgentId?: string) {
       const old = current.current.find(entry => entry.message.key === 'outgoing:' + key)
       const message: ChatMessage = { key: 'outgoing:' + key, order: Number.MAX_SAFE_INTEGER, at: old?.message.at ?? new Date().toISOString(),
-        author: '你', recipient, text, user: true, kind: '用户消息', source: '本次发送', status: '发送中', busy: true,
+        author: '你', recipient, recipientAgentId, text, user: true, kind: '用户消息', source: '本次发送', status: '发送中', busy: true,
         submission: { keys: [], state: 'sending', attachments }, retry }
       update(rows => [...rows.filter(entry => entry.message.key !== message.key), { scope, message }])
     },

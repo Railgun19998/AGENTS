@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { usePoll, type Call } from './api.ts'
 import { usePanel } from './provider.tsx'
-import { Button, Icon, Input } from './controls.tsx'
+import { Button, Icon, Input, Select } from './controls.tsx'
 import { Message, useMutation } from './cluster-actions.tsx'
 import { ROLES, RUNTIME_PROFILES, isApiRuntime, isLocalRuntime, type RuntimeProfile } from '../cluster/model.ts'
 import { ROLE_NAMES, ROLE_DESCRIPTIONS, DEFAULT_CHAT_REPLIES, DEFAULT_CHAT_DISPATCH, roleName, type AgentProfile, type AgentFields, type ProfileText } from '../cluster/configuration-model.ts'
@@ -135,12 +135,15 @@ export function AgentReasoningEffort({ model, defaultEffort, value, onChange, di
   const name = (id: string) => compact ? EFFORT_NAMES[id] ?? id : effortName(id)
   const defaultLabel = efforts.length ? compact ? inherited ? name(inherited) : '默认' : `默认${inherited ? ` · ${name(inherited)}` : ''}`
     : compact ? model?.reasoning_status === 'unsupported' ? '固定' : '未读取' : model?.reasoning_status === 'unsupported' ? '当前模型不支持调节' : model ? '尚未查询到可选强度' : '思考强度未读取'
+  const options = [
+    { value: '', label: defaultLabel },
+    ...(value && !efforts.some(item => item.id === value) ? [{ value, label: `${name(value)} · 当前配置不可用`, disabled: true }] : []),
+    ...efforts.map(item => ({ value: item.id, label: name(item.id), title: item.label })),
+  ]
   return <label className={`fc-effort-control${compact ? ' is-compact' : ''}`} title={compact ? '选择思考强度' : model?.reasoning_detail}>
-    {compact ? <span aria-hidden="true">{value ? name(value) : defaultLabel}</span> : label}<select aria-label={label} value={value} disabled={disabled || !efforts.length && !value} onChange={event => onChange(event.target.value)}>
-    <option value="">{defaultLabel}</option>
-    {value && !efforts.some(item => item.id === value) && <option disabled value={value}>{name(value)} · 当前配置不可用</option>}
-    {efforts.map(item => <option key={item.id} value={item.id} title={item.label}>{name(item.id)}</option>)}
-  </select></label>
+    {!compact && label}<Select variant={compact ? 'compact' : 'default'} ariaLabel={label} value={value}
+      displayValue={compact ? (value ? name(value) : defaultLabel) : undefined}
+      disabled={disabled || !efforts.length && !value} options={options} onChange={onChange} /></label>
 }
 type CatalogEntry = { data?: RuntimeCatalog; pending?: Promise<RuntimeCatalog> }
 // Scope successful snapshots and concurrent reads to this panel, without persisting account metadata.
@@ -193,14 +196,14 @@ export function AgentRuntimeModel({ runtime, model, onChange, reasoningEffort = 
   // A different runtime/model must never render the preceding request's catalog.
   const state = result.entry === entry ? result : { entry, data: entry.data, loading: true }, data = state.data
   const missing = !!model && !data?.models.some(item => item.id === model)
-  return <div><label>模型<select aria-label="Agent 模型" value={model}
-    onPointerDown={() => { if (!data?.models.length) void load(true) }}
-    onKeyDown={event => { if (!data?.models.length && ['ArrowDown', 'ArrowUp', 'Enter', ' ', 'F4'].includes(event.key)) void load(true) }}
-    onChange={event => { onChange(event.target.value); if (runtime !== 'antigravity_cli') void load(true) }}>
-    <option value="">继承默认 · {data?.default_model || (data?.status === 'available' ? '接入未提供默认模型' : '运行时默认值未读取')}</option>
-    {missing && <option value={model}>{model} · {data ? '未在当前目录中' : '保留当前配置'}</option>}
-    {data?.models.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
-  </select></label>
+  const modelOptions = [
+    { value: '', label: `继承默认 · ${data?.default_model || (data?.status === 'available' ? '接入未提供默认模型' : '运行时默认值未读取')}` },
+    ...(missing ? [{ value: model, label: `${model} · ${data ? '未在当前目录中' : '保留当前配置'}` }] : []),
+    ...(data?.models.map(item => ({ value: item.id, label: item.label })) ?? []),
+  ]
+  return <div><label>模型<Select ariaLabel="Agent 模型" value={model} options={modelOptions}
+    onOpen={() => { if (!data?.models.length) void load(true) }}
+    onChange={next => { onChange(next); if (runtime !== 'antigravity_cli') void load(true) }} /></label>
     <AgentReasoningEffort model={data?.models.find(item => item.id === (model || data.default_model))} defaultEffort={data?.default_reasoning_effort}
       value={reasoningEffort} onChange={onReasoningEffortChange} disabled={data?.status !== 'available' || !!state.error} />
     <small role="status">{state.loading ? data ? '正在更新模型列表…' : '正在加载模型列表…' : state.error || data?.detail}</small>
@@ -210,19 +213,25 @@ export function AgentRuntimeModel({ runtime, model, onChange, reasoningEffort = 
 function AgentEditor({ profile, changed, close }: { profile?: AgentProfile; changed: () => Promise<unknown>; close: (createdId?: string) => void }) {
   const [fields, setFields] = useState<AgentFields>(profile ?? { name: '', description: ROLE_DESCRIPTIONS.researcher!, role: 'researcher', runtime: 'codex_app_server', model: '', enabled: true, agent_md: '', skills: [], prompts: [] })
   const { call } = usePanel(), runtimes = usePoll(() => call('GET runtime-profiles'), [])
-  const [automaticMd, setAutomaticMd] = useState(!profile?.agent_md.trim())
-  const agentMd = automaticMd ? defaultAgentMd(fields, runtimes.data?.find(runtime => runtime.id === fields.runtime)?.configuration?.model) : fields.agent_md
+  const [automaticMd, setAutomaticMd] = useState(() => !profile?.agent_md.trim() || profile.agent_md === defaultAgentMd(profile))
+  const template = defaultAgentMd(fields)
+  const agentMd = automaticMd ? template : fields.agent_md
+  const presets = ROLES.filter(role => role !== 'orchestrator')
+  const [custom, setCustom] = useState(() => !Object.hasOwn(ROLE_NAMES, fields.role))
+  const reserved = custom && Object.hasOwn(ROLE_NAMES, fields.role.trim())
+  const [automaticDescription, setAutomaticDescription] = useState(() => !fields.description ||
+    Object.hasOwn(ROLE_DESCRIPTIONS, fields.role) && fields.description === ROLE_DESCRIPTIONS[fields.role])
   const [version, setVersion] = useState(profile?.version ?? 0), [notice, setNotice] = useState(''), [deleting, setDeleting] = useState(false)
   const action = useMutation(changed), master = profile?.id === 'orchestrator', core = master || profile?.id === 'planner'
   const update = <K extends keyof AgentFields>(key: K, value: AgentFields[K]) => { setFields(current => ({ ...current, [key]: value })); setNotice('') }
-  function updateRole(value: string) {
-    const role = ROLES.find(role => role !== 'orchestrator' && ROLE_NAMES[role] === value) ?? value
-    setFields(current => ({ ...current, role, description: !current.description || Object.hasOwn(ROLE_DESCRIPTIONS, current.role) && current.description === ROLE_DESCRIPTIONS[current.role]
+  function updateRole(role: string) {
+    setFields(current => ({ ...current, role, description: automaticDescription
       ? (Object.hasOwn(ROLE_DESCRIPTIONS, role) ? ROLE_DESCRIPTIONS[role]! : '') : current.description }))
     setNotice('')
   }
   async function save(event: FormEvent) {
     event.preventDefault(); setNotice('')
+    if (reserved || !fields.role.trim()) return
     const { id: _id, version: _version, ...body } = { ...fields, agent_md: agentMd } as AgentProfile
     const result = profile ? await action.mutate('PUT agent-profiles/:id', { id: profile.id, body: { ...body, expected_version: version } })
       : await action.mutate('POST agent-profiles', { body })
@@ -230,10 +239,23 @@ function AgentEditor({ profile, changed, close }: { profile?: AgentProfile; chan
   }
   return <form className="fc-form" onSubmit={event => { void save(event) }}>
     <AgentAvatarEditor id={profile?.id} name={fields.name} />
-    <fieldset className="fc-editor-fields" disabled={action.busy}><div className="fc-form-grid"><label>Agent 名称<Input required maxLength={120} value={fields.name} onChange={event => update('name', event.target.value)} /></label>
-      <label>角色<Input required maxLength={120} autoComplete="off" value={profile?.id === 'planner' ? '规划' : roleName(fields.role)} disabled={core} onChange={event => updateRole(event.target.value)} placeholder="输入角色名称" /></label></div>
-    <label>职责描述<textarea rows={3} maxLength={1000} value={fields.description} onChange={event => update('description', event.target.value)} placeholder="说明擅长处理的任务、所需输入和交付成果，供总控选择成员" /></label>
-    <div className="fc-form-grid"><label>运行时<select value={fields.runtime} onChange={event => { update('runtime', event.target.value as AgentFields['runtime']); update('model', ''); update('reasoning_effort', '') }}>{(runtimes.data ?? RUNTIME_PROFILES).map(runtime => <option key={runtime.id} value={runtime.id}>{runtime.label}</option>)}</select></label>
+    <fieldset className="fc-editor-fields" disabled={action.busy}><div className="fc-form-grid"><label>成员名称<Input required maxLength={120} value={fields.name} onChange={event => update('name', event.target.value)} /></label>
+      <label>所属角色{core ? <Input disabled value={master ? '总控' : '规划'} /> :
+        <Select value={custom ? '' : fields.role} disabled={action.busy}
+          options={[
+            ...presets.map(role => ({ value: role, label: roleName(role) })),
+            ...(profile?.role === 'reporter' ? [{ value: 'reporter', label: `${roleName('reporter')}（旧版）` }] : []),
+            { value: '', label: '自定义角色' },
+          ]}
+          onChange={next => { setCustom(!next); updateRole(next) }} />}</label></div>
+    {!core && custom && <label>自定义角色名<Input required maxLength={120} value={fields.role} onChange={event => updateRole(event.target.value)} placeholder="例如 数据处理" /></label>}
+    {reserved && <Message>该标识由系统角色保留，请选择预设或换一个角色名。</Message>}
+    {fields.role === 'verifier' && <p className="fc-field-note">独立验收角色，受宿主只读核查与验收门禁约束</p>}
+    <label>职责描述<textarea rows={3} maxLength={1000} value={fields.description} onChange={event => { setAutomaticDescription(false); update('description', event.target.value) }} /></label>
+    {!core && <p className="fc-field-note">仅给总控选人参考，不会发给子 Agent；请简短说明擅长任务与边界</p>}
+    <div className="fc-form-grid"><label>运行时<Select value={fields.runtime} disabled={action.busy}
+      options={(runtimes.data ?? RUNTIME_PROFILES).map(runtime => ({ value: runtime.id, label: runtime.label }))}
+      onChange={next => { update('runtime', next as AgentFields['runtime']); update('model', ''); update('reasoning_effort', '') }} /></label>
       <AgentRuntimeModel runtime={fields.runtime} model={fields.model} onChange={value => { update('model', value); update('reasoning_effort', '') }}
         reasoningEffort={fields.reasoning_effort} onReasoningEffortChange={value => update('reasoning_effort', value)} /></div>
     {!isApiRuntime(fields.runtime) && !['codex_app_server', 'antigravity_cli', 'dsh'].includes(fields.runtime) && <Message>所选运行时的文本会话适配尚未接入。配置可以保存，自检会如实显示不可达。</Message>}
@@ -253,23 +275,25 @@ function AgentEditor({ profile, changed, close }: { profile?: AgentProfile; chan
         onChange={event => update('chat_replies', { ...(fields.chat_replies ?? DEFAULT_CHAT_REPLIES), failure: event.target.value })} /></label>
     </fieldset>}
     <label>AGENTS.md<textarea className="fc-code-input" rows={8} maxLength={32000} value={agentMd} onChange={event => { setAutomaticMd(false); update('agent_md', event.target.value) }} /></label>
-    <Button variant="outline" onClick={() => { setAutomaticMd(true); setNotice('已按当前角色、接入和模型填入默认 AGENTS.md。') }}>填入默认 AGENTS.md</Button>
-    <p className="fc-field-note">用于角色职责、工作流程与长期约束，支持 Markdown。默认内容随角色、接入和模型自动填写，手动编辑后保留你的内容。这里的 AGENTS.md、Skill 和 Prompt 保存在本应用中，用于新会话；已确认的执行配置保留原样。</p>
+    {!core && <p className="fc-field-note">发给该子 Agent 自己执行时使用，不会发给总控</p>}
+    <div className="fc-section-heading"><small>{agentMd === template ? '使用角色默认模板' : '已自定义内容'}</small>
+      <Button type="button" variant="outline" onClick={() => { setAutomaticMd(true); setNotice('已恢复当前角色的默认 AGENTS.md。') }}>恢复角色默认模板</Button></div>
+    <p className="fc-field-note">手动编辑后，切换角色或模型会保留你的内容。AGENTS.md、Skill 和 Prompt 用于新会话，已确认的执行配置保留原样。</p>
     <AgentSkillSelection ids={fields.skill_ids ?? []} setIds={value => update('skill_ids', value)} disabled={action.busy} />
     <TextEntries kind="Prompt" entries={fields.prompts} setEntries={value => update('prompts', value)} disabled={action.busy} />
     </fieldset>
     {notice && <Message>{notice}</Message>}{action.error && <Message error>{action.error}</Message>}
-    <div className="fc-actions"><Button type="submit" variant="primary" disabled={action.busy || !fields.name.trim() || !fields.role.trim()}>{action.busy ? '正在保存…' : profile ? '保存 Agent 配置' : '创建子 Agent'}</Button><Button variant="outline" disabled={action.busy} onClick={() => close()}>{profile ? '收起' : '取消新建'}</Button>{profile && !core && <Button variant="outline" disabled={action.busy} icon={<Icon name="trash" />} onClick={() => setDeleting(true)}>删除子 Agent</Button>}</div>
+    <div className="fc-actions"><Button type="submit" variant="primary" disabled={action.busy || reserved || !fields.name.trim() || !fields.role.trim()}>{action.busy ? '正在保存…' : profile ? '保存 Agent 配置' : '创建子 Agent'}</Button><Button variant="outline" disabled={action.busy} onClick={() => close()}>{profile ? '收起' : '取消新建'}</Button>{profile && !core && <Button variant="outline" disabled={action.busy} icon={<Icon name="trash" />} onClick={() => setDeleting(true)}>删除子 Agent</Button>}</div>
     {deleting && profile && <div className="fc-delete-confirm" role="alert"><p>删除“{profile.name}”？此操作移除该 Agent 的配置，历史任务与自检记录会保留。</p><div className="fc-actions"><Button variant="outline" disabled={action.busy} onClick={() => setDeleting(false)}>保留 Agent</Button><Button variant="primary" disabled={action.busy} onClick={() => { void action.mutate('DELETE agent-profiles/:id', { id: profile.id, body: { expected_version: version } }).then(result => { if (result) close() }) }}>确认删除</Button></div></div>}
   </form>
 }
 export function AgentProfilesSection() {
   const { call } = usePanel(), { data, error, reload } = usePoll(() => call('GET agent-profiles'), [])
   const [expanded, setExpanded] = useState<string>(), [creating, setCreating] = useState(false)
-  return <section className="fc-roles" aria-label="Agent 团队配置"><div className="fc-section-heading"><div><h3>按任务需要组建团队</h3><p>{data ? `${data.filter(agent => agent.role !== 'orchestrator' && agent.id !== 'planner').length} 个子 Agent · 点击卡片修改配置` : '正在读取 Agent…'}</p></div><Button variant="outline" icon={<Icon name="plus" />} onClick={() => { setExpanded(undefined); setCreating(!creating) }}>新建子 Agent</Button></div>
+  return <section className="fc-roles" aria-label="Agent 团队配置"><div className="fc-section-heading"><div><h3>按任务需要组建团队</h3><p>{data ? `${data.filter(agent => agent.role !== 'orchestrator' && agent.id !== 'planner').length} 个子 Agent · 同一角色可添加多名成员` : '正在读取 Agent…'}</p></div><Button variant="outline" icon={<Icon name="plus" />} onClick={() => { setExpanded(undefined); setCreating(!creating) }}>新建子 Agent</Button></div>
     {error && <Message error>{error.message}</Message>}
     <div className="fc-role-grid">{data?.map(agent => <div className={`fc-agent-card${expanded === agent.id ? ' is-selected' : ''}`} key={agent.id}>
-      <button type="button" className="fc-profile-toggle" aria-expanded={expanded === agent.id} aria-controls={`agent-${agent.id}`} onClick={() => { setCreating(false); setExpanded(expanded === agent.id ? undefined : agent.id) }}><AgentAvatar agentId={agent.id} name={agent.name} size="card" /><strong>{agent.name}</strong><p>{agent.description || roleName(agent.role)}</p><small>{agent.id === 'planner' ? '规划' : roleName(agent.role)} · Skill：{(agent.skill_ids?.length ?? 0) + agent.skills.length} 个已启用</small><span className="fc-profile-link">{agent.enabled ? '配置 Agent' : '已停用'}<Icon name={expanded === agent.id ? 'chevron-up' : 'chevron-down'} /></span></button>
+      <button type="button" className="fc-profile-toggle" aria-expanded={expanded === agent.id} aria-controls={`agent-${agent.id}`} onClick={() => { setCreating(false); setExpanded(expanded === agent.id ? undefined : agent.id) }}><AgentAvatar agentId={agent.id} name={agent.name} size="card" /><strong>{agent.name}</strong><p>{agent.description || '暂无职责描述'}</p><small><b>{agent.id === 'planner' ? '规划' : roleName(agent.role)}</b> · Skill：{(agent.skill_ids?.length ?? 0) + agent.skills.length} 个已启用</small><span className="fc-profile-link">{agent.enabled ? '配置 Agent' : '已停用'}<Icon name={expanded === agent.id ? 'chevron-up' : 'chevron-down'} /></span></button>
     </div>)}</div>
     {creating && <section className="fc-card fc-agent-editor"><h3>新建子 Agent</h3><AgentEditor changed={reload} close={id => { setCreating(false); if (id) setExpanded(id) }} /></section>}
     {data?.filter(agent => agent.id === expanded).map(agent => <section className="fc-card fc-agent-editor" id={`agent-${agent.id}`} aria-label={`${agent.name}配置`} key={agent.id}><h3>{agent.name} · 配置</h3><AgentEditor profile={agent} changed={reload} close={() => setExpanded(undefined)} /></section>)}

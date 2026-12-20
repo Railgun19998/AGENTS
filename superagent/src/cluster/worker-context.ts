@@ -49,7 +49,7 @@ export function workerContextReasoner(store: Store, ticketId: string, assignment
       if (!configuration || isApiRuntime(configuration.agent.runtime)) return adapter.run(role, input, schema, signal, configuration, session, observe)
       const value = JSON.parse(input), sources = new Map<string, Source>(), delivery = new TaskDelivery(store, () => new Date().toISOString())
       const ticket = store.tickets.get(ticketId)!, group = store.cluster.groups.get(ticket.cluster!.taskGroupId)!
-      const plan = store.cluster.plans.get(group.plan_id!)!, step = plan.steps.find(item => item.id === ticket.cluster!.stepId)!
+      const plan = store.cluster.plans.get(group.plan_id!)!, step = ticket.cluster!.supplement?.step ?? plan.steps.find(item => item.id === ticket.cluster!.stepId)!
       const identity = { owner: group.owner, plan: plan.hash, grant: group.grant_id, envelope: group.envelope_id }
       function authorize() {
         signal.throwIfAborted(); live()

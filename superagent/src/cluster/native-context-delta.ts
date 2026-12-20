@@ -1,14 +1,18 @@
 /** Invocation-local projections; only fingerprints are persisted after a successful same-thread call. */
 import { digest } from './engine.ts'
-export const NATIVE_CONTEXT_DELTA_PROTOCOL = 'native_context_delta v1：省略字段沿用同线程已确认值；先清除 cleared_fields 的 JSON Pointer，再应用本次字段。removed_file_ids 删除文件索引。results 按各路径 offset 替换/追加本次数组，length 为完整结果长度，truncate_to 删除旧尾部；空增量不是撤销。reset_results 开始新的 input_id 结果账本。dependencies 与 delivery_candidates 每轮为完整身份/版本索引，report_continued、report_text_continued 或 report_projection_continued 仅沿用同一身份的已确认正文；worker_bodies.removed 撤回旧正文，不能按数组位置复用。权限、当前输入和允许控制始终以本轮宿主提供值为准。'
+export const NATIVE_CONTEXT_DELTA_PROTOCOL = 'native_context_delta v1：省略字段沿用同线程已确认值；先清除 cleared_fields 的 JSON Pointer，再应用本次字段。removed_file_ids 删除文件索引。results 按各路径 offset 替换/追加本次数组，length 为完整结果长度，truncate_to 删除旧尾部；空增量不是撤销。reset_results 开始新的 input_id 结果账本。transcript 按条目 index 增量下发，未列出的前序发言沿用同线程已确认记录，空数组表示无新增发言；omitted_before 表示全量同步窗口前省略的更早条目，truncated_range 表示该区间因超长未内联。dependencies 与 delivery_candidates 每轮为完整身份/版本索引，report_continued、report_text_continued 或 report_projection_continued 仅沿用同一身份的已确认正文；worker_bodies.removed 撤回旧正文，不能按数组位置复用。权限、当前输入和允许控制始终以本轮宿主提供值为准。'
 export interface ContextDelivery {
   version: 1; fields: Record<string, string>; files: Record<string, string>
   input_id?: string; results: Record<string, string[]>; worker_bodies?: Record<string, string>; worker_collections?: string[]
+  transcript?: { last_index: number; last_hash: string }
 }
+const TRANSCRIPT_INITIAL_WINDOW = 18
+const TRANSCRIPT_MAX_DELTA_ITEMS = 64
+const TRANSCRIPT_MAX_DELTA_CHARS = 120_000
 const instructions = ['instruction', 'reporting_instruction', 'title_instruction', 'delivery_instruction', 'execution_instruction',
   'history_reference_instruction', 'stopped_task_instruction', 'control_instructions']
 const blocks = ['work_items', 'work_item', 'plan_projection', 'delivery', 'project_memory', 'current_plan', 'execution_scope', 'skill_capability',
-  'project_probe_capability', 'planning_web_capability', 'working_directory']
+  'project_probe_capability', 'planning_web_capability', 'working_directory', 'current_draft', 'task', 'conversation']
 const results = ['history_results', 'skill_results', 'project_probe_results', 'planning_web_results', 'inspection_results', 'worker_original_results', 'native_file_context/results']
 const get = (value: Record<string, any>, path: string) => path.split('/').reduce((object, key) => object?.[key], value)
 function set(value: Record<string, any>, path: string, item: unknown) {
@@ -17,11 +21,14 @@ function set(value: Record<string, any>, path: string, item: unknown) {
 }
 const empty = (value: unknown) => value === null || value === '' || Array.isArray(value) && value.length === 0
   || !!value && typeof value === 'object' && Object.keys(value).length === 0
+const validTranscript = (list: unknown[]): list is ({ index: number; text?: unknown } & Record<string, any>)[] =>
+  list.every((row, i) => !!row && typeof row === 'object' && Number.isSafeInteger((row as any).index) && (row as any).index >= 0
+    && (i === 0 || (row as any).index > (list[i - 1] as any).index))
 export function prepareContextDelta(value: Record<string, any>, previous: ContextDelivery | undefined, input_id?: string): ContextDelivery {
   const current: ContextDelivery = { version: 1, fields: {}, files: {}, input_id, results: {} }
   const delta: Record<string, any> = { version: 1 }, cleared: string[] = []
   const paths = [...blocks, ...instructions.filter(name => typeof value[name] === 'string'), 'native_file_context/instruction']
-  if (value.purpose === 'task_message' || value.mode === 'plan') paths.push('goal')
+  if (value.purpose === 'task_message' || value.purpose === 'meeting' || value.mode === 'plan') paths.push('goal')
   for (const path of new Set([...paths, ...Object.keys(previous?.fields ?? {})])) {
     const item = get(value, path), pointer = '/' + path
     if (item === undefined) { if (previous?.fields[path]) cleared.push(pointer); continue }
@@ -67,6 +74,73 @@ export function prepareContextDelta(value: Record<string, any>, previous: Contex
     set(value, path, list.slice(offset))
     delta.results ??= {}
     delta.results['/' + path] = { offset, length: hashes.length, ...(hashes.length < before.length ? { truncate_to: hashes.length } : {}) }
+  }
+  if (value.purpose === 'meeting' && Array.isArray(value.transcript)) {
+    const list = value.transcript
+    const priorTranscript = previous?.transcript
+    if (list.length === 0) {
+      if (priorTranscript) cleared.push('/transcript')
+    } else if (!validTranscript(list)) {
+      const startPos = Math.max(0, list.length - TRANSCRIPT_INITIAL_WINDOW)
+      const sent = list.slice(startPos)
+      value.transcript = sent
+      const resync = !!priorTranscript
+      if (startPos > 0 || resync) delta.transcript = {
+        ...(resync ? { resync: true } : {}),
+        ...(startPos > 0 ? { omitted_before: { count: startPos, start_index: 0, end_index: startPos - 1 } } : {}),
+      }
+    } else {
+      const boundaryEntry = priorTranscript && Number.isSafeInteger(priorTranscript.last_index) && priorTranscript.last_index >= 0
+        && typeof priorTranscript.last_hash === 'string'
+        ? list.find(row => row.index === priorTranscript.last_index)
+        : undefined
+      const boundaryValid = !!boundaryEntry && digest(boundaryEntry) === priorTranscript!.last_hash
+      if (!boundaryValid) {
+        const startPos = Math.max(0, list.length - TRANSCRIPT_INITIAL_WINDOW)
+        const sent = list.slice(startPos)
+        value.transcript = sent
+        const last = sent.at(-1)!
+        current.transcript = { last_index: last.index, last_hash: digest(last) }
+        const resync = !!priorTranscript
+        if (startPos > 0 || resync) delta.transcript = {
+          ...(resync ? { resync: true } : {}),
+          ...(startPos > 0 ? { omitted_before: { count: startPos, start_index: list[0]!.index, end_index: list[startPos - 1]!.index }, first_index: sent[0]!.index } : {}),
+          last_index: last.index,
+        }
+      } else {
+        const added = list.filter(row => row.index > priorTranscript!.last_index)
+        if (added.length === 0) {
+          value.transcript = []
+          current.transcript = { last_index: priorTranscript!.last_index, last_hash: priorTranscript!.last_hash }
+          delta.transcript = { continued: true, previous_last_index: priorTranscript!.last_index, last_index: priorTranscript!.last_index, count: 0 }
+        } else {
+          let sent = added.length > TRANSCRIPT_MAX_DELTA_ITEMS ? added.slice(-TRANSCRIPT_MAX_DELTA_ITEMS) : added
+          let totalChars = 0, keepFrom = sent.length
+          for (let i = sent.length - 1; i >= 0; i--) {
+            const size = JSON.stringify(sent[i]).length
+            if (keepFrom < sent.length && totalChars + size > TRANSCRIPT_MAX_DELTA_CHARS) break
+            totalChars += size
+            keepFrom = i
+          }
+          if (keepFrom > 0) sent = sent.slice(keepFrom)
+          const truncated = sent.length < added.length
+          const firstSent = sent[0]!, lastSent = sent.at(-1)!
+          value.transcript = sent
+          current.transcript = { last_index: lastSent.index, last_hash: digest(lastSent) }
+          delta.transcript = {
+            continued: true,
+            previous_last_index: priorTranscript!.last_index,
+            first_index: firstSent.index,
+            last_index: lastSent.index,
+            count: sent.length,
+            ...(truncated ? { truncated_range: [added[0]!.index, added[added.length - sent.length - 1]!.index] } : {}),
+          }
+        }
+      }
+      if (typeof value.goal === 'string' && value.transcript.some((row: { index?: number; text?: unknown }) => row.index === 0 && row.text === value.goal)) {
+        delete value.goal
+      }
+    }
   }
   if (cleared.length) delta.cleared_fields = [...new Set(cleared)]
   if (Object.keys(delta).length > 1) value.native_context_delta = delta

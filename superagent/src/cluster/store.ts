@@ -21,7 +21,7 @@ export function migrateCluster(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS cluster_command (actor TEXT NOT NULL, key TEXT NOT NULL, hash TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(actor, key));
   `)
 }
-export function clusterRepository(db: DatabaseSync): ClusterRepository {
+export function clusterRepository(db: DatabaseSync, release?: (scope: string) => void): ClusterRepository {
   const get = <T>(table: string, id: string): T | undefined => {
     const row = db.prepare(`SELECT value FROM ${table} WHERE id=?`).get(id)
     return row ? JSON.parse(String(row.value)) as T : undefined
@@ -50,6 +50,7 @@ export function clusterRepository(db: DatabaseSync): ClusterRepository {
     save: project => { db.prepare('UPDATE kv SET value=? WHERE key=?').run(JSON.stringify(project), 'cluster-project:' + project.id) } },
     groups: { get: id => get<TaskGroup>('cluster_task_group', id), save: group => {
       db.prepare('INSERT INTO cluster_task_group VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(group.id, JSON.stringify(group))
+      if (group.deleted_at || ['completed', 'cancelled'].includes(group.stage)) release?.(group.id)
     }, list: () => db.prepare('SELECT value FROM cluster_task_group ORDER BY rowid DESC').all().map(row => JSON.parse(String(row.value)) as TaskGroup) },
     plans: { get: id => get<PlanRevision>('cluster_plan', id), add: plan => {
       db.prepare('INSERT INTO cluster_plan VALUES (?,?,?)').run(plan.id, plan.task_group_id, JSON.stringify(plan))

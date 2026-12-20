@@ -1,5 +1,6 @@
 /** Local native execution: existing Engine/Assignment/Effects remain the authority. */
 import { randomUUID } from 'node:crypto'
+import { independentVerification } from '../cluster/model.ts'
 import { realpathSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, posix } from 'node:path'
 import { z } from 'zod'
@@ -26,6 +27,7 @@ import { verifyEnvironment } from '../cluster/project-environment.ts'
 import { meteredReasoner } from '../cluster/token-usage.ts'
 import { VISUAL_PROTOCOL, VisualBlocksSchema, type VisualBlock } from '../cluster/visual-model.ts'
 import { prepareVisuals } from '../cluster/visuals.ts'
+import { AgyNativeImageCapture } from './adapters/agy-native-images.ts'
 import { TaskDelivery } from '../cluster/delivery.ts'
 import { DeliveryOutputSchema } from '../cluster/delivery-model.ts'
 import { observeFileChanges, observeDeliveryFiles } from '../cluster/file-changes.ts'
@@ -125,7 +127,7 @@ export class NativeDispatcher {
   private fileClaims(ticketId: string): FileClaim[] {
     const ticket = this.store.tickets.get(ticketId), group = ticket?.cluster && this.store.cluster.groups.get(ticket.cluster.taskGroupId)
     if (!ticket?.cluster || !group?.envelope_id) return []
-    const envelope = this.store.cluster.envelopes.get(group.envelope_id)!, step = this.store.cluster.plans.get(group.plan_id!)!.steps.find(step => step.id === ticket.cluster!.stepId)!
+    const envelope = this.store.cluster.envelopes.get(group.envelope_id)!, step = ticket.cluster.supplement?.step ?? this.store.cluster.plans.get(group.plan_id!)!.steps.find(step => step.id === ticket.cluster!.stepId)!
     const claims = writePaths(step, envelope.tools.includes('native-read-only')).map(path => ({ path: projectFileScope(envelope.working_directory, path), write: true }))
     for (const file of new TaskDelivery(this.store, () => new Date().toISOString()).inputs(group.id, step)) if (file.path)
       claims.push({ path: projectFileScope(envelope.working_directory, file.path), write: false })
@@ -167,7 +169,7 @@ export class NativeDispatcher {
     }
   }
   private binding(ticket: Ticket, envelope: ExecutionEnvelope) {
-    const binding = envelope.bindings?.find(binding => binding.step_id === ticket.cluster?.stepId)
+    const binding = ticket.cluster?.supplement?.binding ?? envelope.bindings?.find(binding => binding.step_id === ticket.cluster?.stepId)
     if (!binding || binding.configuration.agent.role !== ticket.cluster?.role) throw new ClusterError(409, 'binding_missing', '执行包缺少已确认的 Agent 配置快照，请重新准备执行范围。')
     return binding.configuration
   }
@@ -180,6 +182,7 @@ export class NativeDispatcher {
   private stepContext(ticket: Ticket, assignmentId: string) {
     const group = this.store.cluster.groups.get(ticket.cluster!.taskGroupId)!
     const plan = this.store.cluster.plans.get(group.plan_id!)!
+    if (ticket.cluster?.supplement) return { step_index: plan.steps.length + 1, step_title: ticket.title, attempt: ticket.assignments.findIndex(a => a.id === assignmentId) + 1 }
     const index = plan.steps.findIndex(step => step.id === ticket.cluster!.stepId)
     return { step_index: index + 1, step_title: plan.steps[index]!.title,
       attempt: ticket.assignments.findIndex(assignment => assignment.id === assignmentId) + 1 }
@@ -241,6 +244,7 @@ export class NativeDispatcher {
     const ticket = this.current(ticketId, assignmentId)
     if (!ticket) throw new Error('执行授权已失效。')
     const group = this.store.cluster.groups.get(ticket.cluster!.taskGroupId)!, envelope = this.store.cluster.envelopes.get(group.envelope_id!)!
+    if (ticket.cluster?.supplement && method !== 'item/tool/requestUserInput') return method === 'item/permissions/requestApproval' ? { permissions: {}, scope: 'turn' } : { decision: 'decline' }
     const mode = envelope.permission_mode
     // Legacy grants retain their original boundary; a new policy cannot retroactively expand them.
     if (!mode && method === 'item/permissions/requestApproval') return { permissions: {}, scope: 'turn' }
@@ -360,8 +364,8 @@ export class NativeDispatcher {
       this.writes.acquire(assignmentId, this.fileClaims(ticketId))
       this.fileWaits.delete(assignmentId)
       this.store.cluster.events.add({ task_group_id: group.id, at: new Date().toISOString(), version: group.version, type: 'file.write_acquired', data: { ticket_id: ticketId, assignment_id: assignmentId } })
-      const plan = this.store.cluster.plans.get(group.plan_id!)!, step = plan.steps.find(step => step.id === ticket.cluster!.stepId)!
-      const readOnly = envelope.tools.includes('native-read-only')
+      const plan = this.store.cluster.plans.get(group.plan_id!)!, step = ticket.cluster.supplement?.step ?? plan.steps.find(step => step.id === ticket.cluster!.stepId)!
+      const readOnly = !!ticket.cluster.supplement || envelope.tools.includes('native-read-only')
       // Container mount writability is an environment property; each verifier's native session is additionally read-only.
       await verifyEnvironment(envelope.environment, envelope.working_directory, envelope.tools.includes('native-read-only'), envelope.network_access ?? false, abort.signal)
       abort.signal.throwIfAborted()
@@ -371,7 +375,7 @@ export class NativeDispatcher {
       abort.signal.throwIfAborted()
       if (!this.current(ticketId, assignmentId)) return
       const writing = writePaths(step, readOnly)
-      if (step.role === 'verifier' && writing.some(path => delivery.candidates(group.id).some(file => file.path && pathsOverlap(projectFileScope(envelope.working_directory, path), projectFileScope(envelope.working_directory, file.path)))))
+      if (independentVerification(step) && writing.some(path => delivery.candidates(group.id).some(file => file.path && pathsOverlap(projectFileScope(envelope.working_directory, path), projectFileScope(envelope.working_directory, file.path)))))
         throw new ClusterError(409, 'verifier_changed_artifacts', '验证步骤的写入声明与被验收成果重叠，请仅声明独立报告路径。')
       for (const target of this.store.cluster.groups.list()) {
         const scope = target.envelope_id && this.store.cluster.envelopes.get(target.envelope_id)
@@ -387,25 +391,27 @@ export class NativeDispatcher {
       const memory = new TaskMemory(this.store).context(group.id, group.owner, ticket.id)
       if (!memory.complete) throw new Error('工作项记忆需要先整理，未使用截断上下文执行。')
       const directory = envelope.environment?.kind === 'docker' && !isApiRuntime(configuration.agent.runtime) && configuration.agent.runtime !== 'dsh' ? envelope.environment.directory : envelope.working_directory
-      const instruction = `${assignment.resumeThreadId ? '本次为用户明确要求恢复原生会话。先核对已有文件与原生历史，不要重复已完成的外部操作。' : ''}完成本工作项并实际验证；结果与问题交给总控，最终返回 state 和 summary，需可视化时另加 blocks。summary 列出本工作项实际创建或修改的文件路径、变更类型及用途，说明已完成事项、实际检查结果和未完成或未验证事项；文件清单包括代码、配置、文档等实际改动，不限于最终交付文件，无文件变更或无遗留事项时明确说明，不编造路径和完成状态。ready 仅表示此工作项结束，不代表正式交付已完成。制作角色必须在 delivery.files 列出最终文件的项目内相对路径与 name，delivery.checks 返回空数组；纯文本成果将保存 summary 快照。验证角色不得制作或修改被验收成果；按批准范围运行校验命令和测试，仅在计划明确允许时生成独立验收报告，任务要求不新建文件时直接在回报中给出结论；delivery.files 返回空数组，逐项独立检查 delivery_candidates 的确定版本，在 delivery.checks 原样填写 artifact_id、sha256，以及 status、method、evidence。只有实际检查通过才能填写 passed；证据须包含检查方法、实际结果与未验证边界。报告类成果可核查 report_text，文件成果使用获准工具读取 path 并核对摘要。缺陷填 failed，未完成填 pending，不适用填 not_applicable；后两者不会自动通过。`
+      const instruction = `${assignment.resumeThreadId ? '本次为用户明确要求恢复原生会话。先核对已有文件与原生历史，不要重复已完成的外部操作。' : ''}完成本工作项并实际验证；结果与问题交给总控，最终返回 state 和 summary，需可视化时另加 blocks。summary 列出本工作项实际创建或修改的文件路径、变更类型及用途，说明已完成事项、实际检查结果和未完成或未验证事项；文件清单包括代码、配置、文档等实际改动，不限于最终交付文件，无文件变更或无遗留事项时明确说明，不编造路径和完成状态。ready 仅表示此工作项结束，不代表正式交付已完成。本步骤为${independentVerification(step) ? '独立验收' : '普通工作项（即使成员是 verifier，也按制作角色登记回执）'}。制作角色必须在 delivery.files 列出最终文件的项目内相对路径与 name，delivery.checks 返回空数组；纯文本成果将保存 summary 快照。独立验收步骤不得制作或修改被验收成果；按批准范围运行校验命令和测试，仅在计划明确允许时生成独立验收报告，任务要求不新建文件时直接在回报中给出结论；delivery.files 返回空数组，逐项独立检查 delivery_candidates 的确定版本，在 delivery.checks 原样填写 artifact_id、sha256，以及 status、method、evidence。只有实际检查通过才能填写 passed；证据须包含检查方法、实际结果与未验证边界。报告类成果可核查 report_text，文件成果使用获准工具读取 path 并核对摘要。缺陷填 failed，未完成填 pending，不适用填 not_applicable；后两者不会自动通过。`
       const deliveryCandidates = delivery.inputs(group.id, step).map(artifact => ({ ...artifact,
         ...(!artifact.path && /^(?:text\/|application\/json$)/.test(artifact.media_type)
           ? { report_text: Buffer.from(delivery.file(group.id, artifact.id, group.owner).data, 'base64').toString('utf8') }
           : !artifact.path ? { snapshot_source: `已冻结的内联文件“${artifact.name}”，原始编码在制作步骤的 dependencies.report.blocks 中；无能力检查时标记 pending。` } : {}) }))
       const input = JSON.stringify({ goal: group.goal, work_item: step,
-        plan_projection: { id: plan.id, revision: plan.revision, hash: plan.hash, steps: plan.steps.filter(item => item.id === step.id || step.depends_on.includes(item.id)) },
+        plan_projection: { id: plan.id, revision: plan.revision, hash: plan.hash, steps: [...(ticket.cluster.supplement ? [step] : []), ...plan.steps].filter(item => item.id === step.id || step.depends_on.includes(item.id)) },
         worker_authorization: { task_id: group.id, ticket_id: ticketId, assignment_id: assignmentId, plan_hash: plan.hash, envelope_hash: envelope.hash, grant_id: group.grant_id, valid: true },
-        approved_scope: { directory, tools: envelope.tools,
-        permission_mode: envelope.permission_mode ?? 'ask',
+        approved_scope: { directory, tools: ticket.cluster.supplement ? ['native-read-only'] : envelope.tools,
+        permission_mode: ticket.cluster.supplement ? 'ask' : envelope.permission_mode ?? 'ask',
         ...(envelope.environment?.kind === 'docker' ? { command_directory: envelope.environment.directory } : {}),
         environment: envelope.environment ?? { kind: 'local' },
         network_access: envelope.network_access ?? false, external_data: envelope.external_data }, dependencies, memory,
-        file_handoff: handoff, file_writes: writing, delivery_candidates: deliveryCandidates, instruction: instruction + ' 文件交接以 file_handoff 的路径、revision 和摘要为准；在原路径继续编辑，结束前在 delivery.files 提交 output_files 声明的文件。文件工具使用 path，容器命令使用 command_path。只写 file_writes 范围；发现其他改动应报告并补登记。验证角色不修改被验收文件，独立报告仅在计划批准的路径生成。' })
+        file_handoff: handoff, file_writes: writing, delivery_candidates: deliveryCandidates, instruction: instruction + ' 文件交接以 file_handoff 的路径、revision 和摘要为准；在原路径继续编辑，结束前在 delivery.files 提交 output_files 声明的文件。文件工具使用 path，容器命令使用 command_path。只写 file_writes 范围；发现其他改动应报告并补登记。独立验收步骤不修改被验收文件，独立报告仅在计划批准的路径生成。' })
+      const agyImages = !readOnly && configuration.agent.runtime === 'antigravity_cli' && (envelope.network_access ?? false)
+        ? new AgyNativeImageCapture() : undefined
       const session: NativeSession = { scope_id: group.id + ':' + assignmentId, directory: envelope.working_directory, read_only: readOnly,
-        permission_mode: envelope.permission_mode,
+        permission_mode: ticket.cluster.supplement ? 'ask' : envelope.permission_mode,
         environment: envelope.environment,
         resumed_thread: assignment.resumeThreadId,
-        network_access: envelope.network_access ?? false, event: (type, data) => { files?.event(type, data); this.event(ticketId, assignmentId, type, data) },
+        network_access: envelope.network_access ?? false, event: (type, data, thread) => { files?.event(type, data); this.event(ticketId, assignmentId, type, data); agyImages?.event(type, data, thread) },
         request: async (method, params) => {
           const answer = await this.request(ticketId, assignmentId, method, params)
           if ((answer as { decision?: string } | undefined)?.decision === 'accept') files?.event('tool.approval', { method, ...params })
@@ -432,6 +438,7 @@ export class NativeDispatcher {
       const changes = files.finish()
       if (!this.current(ticketId, assignmentId) || abort.signal.aborted || this.closed) return
       const output = OUTPUT.parse(result.output)
+      let undeclared: NonNullable<typeof changes>['files'] = []
       if (output.state === 'ready') {
         const submitted = output.delivery?.files.map(file => projectFileScope(envelope.working_directory, projectHostPath(envelope.working_directory, file.path, envelope.environment))) ?? []
         const missing = (step.output_files ?? []).filter(path => !submitted.includes(projectFileScope(envelope.working_directory, path)))
@@ -441,24 +448,36 @@ export class NativeDispatcher {
           if (file.assignment_id === assignmentId || !file.path || projectFileScope(envelope.working_directory, file.path) !== projectFileScope(envelope.working_directory, path)) return false
           try { return fingerprint(projectFileScope(envelope.working_directory, path)).sha256 === file.sha256 } catch { return false }
         })
-        const undeclared = (changes?.files ?? []).filter(file => !this.writes.ownedByOther(assignmentId, projectFileScope(envelope.working_directory, file.path)) && !otherOutput(file.path) && !writing.some(path => pathsOverlap(projectFileScope(envelope.working_directory, path), projectFileScope(envelope.working_directory, file.path))))
+        undeclared = (changes?.files ?? []).filter(file => !this.writes.ownedByOther(assignmentId, projectFileScope(envelope.working_directory, file.path)) && !otherOutput(file.path) && !writing.some(path => pathsOverlap(projectFileScope(envelope.working_directory, path), projectFileScope(envelope.working_directory, file.path))))
         // Legacy plans had no declarations. Preserve authorized independent reports, while capture still rejects changed reviewed bytes.
-        if (step.role === 'verifier' && step.write_paths === undefined) undeclared.length = 0
-        if (missing.length || undeclared.length) throw new ClusterError(409, 'handoff_incomplete', `文件交接需要补登记：${missing.length ? '未提交声明的输出 ' + missing.join('、') : ''}${undeclared.length ? '；观察到未声明修改 ' + undeclared.map(file => file.path).join('、') : ''}。`)
+        if (independentVerification(step) && step.write_paths === undefined) undeclared.length = 0
+        if (missing.length) throw new ClusterError(409, 'handoff_incomplete', `文件交接需要补登记：未提交声明的输出 ${missing.join('、')}。`)
       }
       this.store.atomic(() => {
         const display = envelope.environment?.kind === 'docker' ? output.blocks?.map(block =>
           (block.type === 'file' || block.type === 'image') && !/^(?:data:|artifact:|https?:)/i.test(block.source)
             ? { ...block, source: projectHostPath(envelope.working_directory, block.source, envelope.environment) } : block) : output.blocks
-        const blocks = prepareVisuals(this.store, { id: group.id, owner: group.owner, directory: envelope.working_directory }, display, output.summary)
+        const visualScope = { id: group.id, owner: group.owner, directory: envelope.working_directory }
+        const prepared = agyImages
+          ? agyImages.prepareBlocks(this.store, visualScope, display, output.summary)
+          : { blocks: prepareVisuals(this.store, visualScope, display, output.summary), text: output.summary }
+        const blocks = prepared.blocks
+        const summary = prepared.text
         const fresh = this.current(ticketId, assignmentId)!
-        if (output.state === 'ready') this.engine.recordTaskOutput(ticketId, assignmentId, { summary: String(this.visible(output.summary)), delivery: output.delivery, blocks })
+        if (output.state === 'ready') this.engine.recordTaskOutput(ticketId, assignmentId, { summary: String(this.visible(summary)), delivery: output.delivery, blocks })
         Object.assign(fresh.assignments.at(-1)!.native!, { state: output.state === 'ready' ? 'completed' : 'failed', thread_id: result.thread_id, turn_id: result.turn_id })
         this.store.tickets.save(fresh)
-        this.collaboration(ticketId, assignmentId, 'reply', output.summary, output.state, false, blocks)
+        this.collaboration(ticketId, assignmentId, 'reply', summary, output.state, false, blocks)
         this.engine.turnEnded(ticketId, assignmentId)
-        this.engine.report(ticketId, { state: output.state, summary: String(this.visible(output.summary)), ...(blocks ? { blocks } : {}) })
-        if (output.state !== 'ready') this.blockGroup(group.id, output.summary)
+        this.engine.report(ticketId, { state: output.state, summary: String(this.visible(summary)), ...(blocks ? { blocks } : {}) })
+        if (output.state !== 'ready') this.blockGroup(group.id, summary)
+        if (output.state === 'ready' && undeclared.length > 0) {
+          const latest = this.store.cluster.groups.get(group.id)!
+          const paths = undeclared.map(file => file.path)
+          this.store.cluster.events.add({ task_group_id: latest.id, at: new Date().toISOString(), version: latest.version,
+            type: 'file.undeclared_observed', data: { ticket_id: ticketId, assignment_id: assignmentId, paths,
+              reason: '观察到工作区存在声明范围外的文件变化（可能来自并行运行的外部工具或其他修复），未阻断当前交接：' + paths.join('、') } })
+        }
       })
       this.fileReview.sync()
       if (output.state === 'ready') this.engine.dispatchTaskGroup(group.id)

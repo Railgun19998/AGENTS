@@ -44,10 +44,16 @@ export class TaskSteering {
   confirmed(receipt: SteeringReceipt): Promise<SteeringReceipt> { return this.confirming.get(receipt.id) ?? Promise.resolve(this.recover(receipt)) }
   constructor(private readonly store: Store) {}
   private owned(id: string, actor: string) {
-    const task = this.store.cluster.groups.get(id) ?? this.store.get<Conversation>('master-chat:' + id)
+    const task = this.store.cluster.groups.get(id)
+      ?? this.store.get<Conversation>('master-chat:' + id)
+      ?? this.store.get<{ owner: string; task_id?: string; conversation_id?: string }>('meeting:' + id)
     if (!task) throw new ClusterError(404, 'task_missing', '任务不存在。')
     if (task.owner !== actor) throw new ClusterError(403, 'not_owner', '只有任务所有者可以发送引导。')
     return task
+  }
+  private attachmentScope(id: string): string {
+    const meeting = this.store.get<{ task_id?: string; conversation_id?: string }>('meeting:' + id)
+    return meeting ? (meeting.task_id ?? meeting.conversation_id ?? id) : id
   }
   async run(taskId: string, recipient: Omit<SteeringTarget, 'id' | 'available' | 'reason'>, validate: () => void,
     adapter: Reasoner, args: Parameters<Reasoner['run']>): ReturnType<Reasoner['run']> {
@@ -111,6 +117,10 @@ export class TaskSteering {
       const receipt = this.store.get<SteeringReceipt>(key)!
       receipts.set(receipt.id, receipt)
     }
+    for (const key of this.store.keys('meeting-guidance:' + taskId + ':')) {
+      const receipt = this.store.get<SteeringReceipt>(key)!
+      receipts.set(receipt.id, receipt)
+    }
     return { targets, receipts: [...receipts.values()].map(receipt => this.recover(receipt)) }
   }
   private record(receipt: SteeringReceipt): SteeringReceipt {
@@ -120,12 +130,16 @@ export class TaskSteering {
       if (task) this.store.cluster.events.add({ task_group_id: receipt.task_id, at: new Date().toISOString(),
         version: task.version, type: `steering.${receipt.state}`, data: { ...receipt } })
       else if (this.store.get('master-chat:' + receipt.task_id)) this.store.set('master-chat-guidance:' + receipt.task_id + ':' + receipt.id, receipt)
+      else if (this.store.get('meeting:' + receipt.task_id)) this.store.set('meeting-guidance:' + receipt.task_id + ':' + receipt.id, receipt)
       else return receipt
       if (receipt.key.startsWith('queue-steer:')) {
         const messageId = receipt.key.slice('queue-steer:'.length).split(':')[0]!
         const key = 'master-chat-message:' + receipt.task_id + ':' + messageId
         const chatMessage = this.store.get<ConversationMessage>(key)
         if (chatMessage?.state === 'steered' && chatMessage.steering?.id === receipt.id) saveConversationMessage(this.store, { ...chatMessage, steering: receipt })
+        const meetingQueuedKey = 'meeting-queued:' + receipt.task_id + ':' + messageId
+        const meetingMessage = this.store.get<{ state: string; steering?: SteeringReceipt }>(meetingQueuedKey)
+        if (meetingMessage?.state === 'steered' && meetingMessage.steering?.id === receipt.id) this.store.set(meetingQueuedKey, { ...meetingMessage, steering: receipt })
         const row = this.store.db.prepare(`SELECT value FROM cluster_event WHERE group_id=? AND json_extract(value,'$.type') LIKE 'conversation.%'
           AND json_extract(value,'$.data.id')=? ORDER BY seq DESC LIMIT 1`).get(receipt.task_id, messageId)
         const message = row ? JSON.parse(String(row.value)).data : undefined
@@ -164,7 +178,8 @@ export class TaskSteering {
       AND json_extract(value,'$.data.actor')=? AND json_extract(value,'$.type') LIKE 'steering.%' ORDER BY seq DESC LIMIT 1`)
       .get(taskId, identity.idempotency_key, identity.actor)
     const saved = row ? JSON.parse(String(row.value)).data as SteeringReceipt
-      : this.store.keys('master-chat-guidance:' + taskId + ':').map(key => this.store.get<SteeringReceipt>(key)!).find(receipt => receipt.key === identity.idempotency_key && receipt.actor === identity.actor)
+      : [...this.store.keys('master-chat-guidance:' + taskId + ':'), ...this.store.keys('meeting-guidance:' + taskId + ':')]
+        .map(key => this.store.get<SteeringReceipt>(key)!).find(receipt => receipt.key === identity.idempotency_key && receipt.actor === identity.actor)
     if (saved) {
       const receipt = saved
       if (receipt.hash !== hash) throw new ClusterError(409, 'idempotency_conflict', '此幂等键已用于另一条引导。')
@@ -197,7 +212,7 @@ export class TaskSteering {
       if (!refusal && !entry.turn) refusal = { code: 'steering_unavailable', message: entry.target.reason }
     }
     if (refusal) return this.record({ ...receipt, ...refusal, state: 'rejected' })
-    this.store.atomic(() => this.store.cluster.attachments.bind(body.attachment_ids ?? [], taskId, identity.actor))
+    this.store.atomic(() => this.store.cluster.attachments.bind(body.attachment_ids ?? [], this.attachmentScope(taskId), identity.actor))
     receipt.input_id = identity.idempotency_key.startsWith('queue-steer:') ? identity.idempotency_key.slice('queue-steer:'.length).split(':')[0]! : receipt.id
     receipt.parent_input_id = entry!.output.context.input_id
     entry!.output.register(receipt.input_id)
@@ -213,7 +228,7 @@ export class TaskSteering {
     const native = receipt.target.capabilities?.intermediate === 'native'
     const text = !native && receipt.input_id ? `${receipt.text}\n[AGENTS input_id=${receipt.input_id}; parent_input_id=${receipt.parent_input_id}]\n独立短答请用emit_user_message明确关联本条input_id；答完本条后继续未完成的原任务。` : receipt.text
     try {
-      const files = receipt.attachment_ids?.length ? this.store.cluster.attachments.selected(receipt.attachment_ids, receipt.task_id, receipt.actor) : undefined
+      const files = receipt.attachment_ids?.length ? this.store.cluster.attachments.selected(receipt.attachment_ids, this.attachmentScope(receipt.task_id), receipt.actor) : undefined
       result = await turn.steer(text, files, { input_id: receipt.input_id, original: receipt.text })
     }
     catch { result = { state: 'unknown', code: 'receipt_lost', message: '未收到运行时确认，结果未知；没有自动重发。' } }

@@ -8,6 +8,8 @@ Independent verification follows the user-approved plan. The master may omit a v
 
 Delivery candidates belong to the current plan; historical versions require explicit `reuse_artifact_ids` and fresh acceptance. Verification problems are explained by the master in chat, with replies through the existing composer. Files and check history remain in the file menu. See [plan isolation and chat feedback](docs/acceptance-delivery-plan-isolation-2026-12-04.md).
 
+Built-in worker roles are consolidated into five orthogonal presets (`researcher` 调研, `analyst` 分析, `executor` 执行, `document_builder` 内容制作 absorbing the former `reporter`, and `verifier` 验证) with strict three-layer prompt isolation: `职责描述` and Skill names go only to the master for member routing, `AGENTS.md` contains only worker-side professional guidelines, and host scene protocols are injected dynamically. Legacy `reporter` members and custom edits in SQLite remain preserved and usable.
+
 > 本目录是 **AGENTS** 的实现目录。项目整体说明、本地启动和模型接入见[根目录 README](../README.md)及[模型与运行时接入指南](../docs/model-integration.md)。下文保留原 DSH 插件说明与历史开发记录；涉及本机安装、账户及验收的描述仅代表当时记录。
 
 > **Research prototype for reference only, not an official DeepSeek product.** This code grew out of our team's day-to-day development work, with much of the engineering done by coding agents. Treat it as research code, not production-ready software. It may still contain bugs, and its coding style and engineering practices may be inconsistent. Review and adapt it before using it in your own environment.
@@ -68,7 +70,28 @@ Ordinary Chat is always available without a project; its conversations retain th
 
 In Agents → 模型 API, paste the API Key into the password field and save. The local host stores it in the project's `.env.local` as `DEEPSEEK_API_KEY` and reads it immediately for connection checks. Leaving the field empty keeps the saved key. The file is ignored by Git; keys are never returned to the panel or stored in SQLite command receipts. Existing environment-variable configurations remain supported as a fallback.
 
-The Windows cluster's `reporter` role creates presentation decks, speech scripts and supporting report materials within the approved tool scope. The master handles user conversation, relays worker questions through a tool-free session and explains execution results. Internal worker reports remain available in task records. Formal artifact delivery and Office rendering acceptance remain pending. See [the current Windows cluster record](docs/windows-cluster.md).
+The Windows cluster's `document_builder` (`内容制作`) role incorporates the former `reporter` scope, creating editable documents, reports, presentation decks, speech scripts and supporting materials within the approved tool scope. The master handles user conversation, relays worker questions through a tool-free session and explains execution results. Internal worker reports remain available in task records. See [the current Windows cluster record](docs/windows-cluster.md) for historical implementation records.
+
+### Child Agent Roles & Configuration
+
+New configurations seed `orchestrator` (`总控`), meeting-only `planner` (`规划`), and **5 built-in child Agent roles** (multiple members can be created under the same role):
+
+- `researcher` (`调研`): retrieves sources, inspects project code/docs, and verifies citations with facts and gaps; does not modify code or decide plans.
+- `analyst` (`分析`): runs data analysis, root-cause investigation, option comparison, and risk assessment with verifiable rationale; does not directly implement code changes.
+- `executor` (`执行`): implements code, config, or script changes and runs relevant checks against clear goals; escalates major design trade-offs to the master.
+- `document_builder` (`内容制作`): creates editable documents, reports, presentation decks, speech scripts, and supporting materials from verified sources without fabricating missing data.
+- `verifier` (`验证`): performs independent acceptance checks and counterexample inspection on fixed artifact versions; reports passes, defects, and unverified boundaries without creating or modifying verified artifacts.
+
+**Legacy compatibility**: the former `reporter` (`汇报制作`) role is merged into `document_builder` (`内容制作`) and omitted from new presets. Existing `reporter` members stored in legacy SQLite databases are preserved without automatic deletion or write-back; they display with role label `汇报制作` (`汇报制作（旧版）` in the editor selector), remain usable, and can be switched to another role, disabled (`启用此 Agent`), or deleted (`删除子 Agent`). On read, only exact legacy default descriptions and templates (`workerAgentMd`) upgrade transparently to the new text while preserving any user-edited content and profile version verbatim.
+
+**Adding & configuring child Agents (`Agents → Agent 配置` → `新建子 Agent`)**:
+
+- **Role vs. member separation**: each member has its own **成员名称** and **所属角色** (dropdown with the 5 built-in presets or **自定义角色** with a **自定义角色名** input; system-reserved role identifiers are rejected). Multiple members with distinct specializations can share the same role (**同一角色可添加多名成员**) and are dispatched by unique `agent_id`.
+- **Prompt layer separation**:
+  - `职责描述` (*仅给总控选人参考，不会发给子 Agent*): sent only to the master in `available_agents` (alongside `id`, `role`, `name`, `runtime`, `model`, and enabled Skill names `{ name }`) for routing; never injected into child Agent instructions.
+  - `AGENTS.md` (*发给该子 Agent 自己执行时使用，不会发给总控*): contains only the role's professional instructions (without legacy `## 接入与模型`, `RUNTIME_INSTRUCTIONS`, `## 工作与交付`, or `COMMUNICATION_INSTRUCTIONS`); host scene rules (`COMMUNICATION_INSTRUCTIONS` and approved execution scope on formal work items, or `CONSULTATION_READONLY_INSTRUCTIONS` on read-only consultations) are appended dynamically.
+- **Default template status & restore**: the editor indicates **使用角色默认模板** vs **已自定义内容**, offers an explicit **恢复角色默认模板** action, and preserves manually edited `职责描述` or `AGENTS.md` when switching roles or models.
+- **`verifier` independent verification gate**: `verifier` is the sole role enforcing host-level independent verification constraints (editor note: *独立验收角色，受宿主只读核查与验收门禁约束*). Independent verification steps (`independentVerification()`) cannot produce or modify artifacts under verification (`delivery.files` must be empty and `write_paths` cannot overlap verified artifacts), and artifact creators cannot self-verify. Custom roles can participate in read-only consultations and formal execution, and cannot weaken or bypass the `verifier` gate.
 
 ## License
 

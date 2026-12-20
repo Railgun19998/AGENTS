@@ -13,6 +13,19 @@ const session = (extra: Partial<NativeSession> = {}): NativeSession => ({ direct
 const run = (scenario: string, scope = session(), signal = new AbortController().signal) =>
   adapter(scenario).run('analyst', 'Inspect the synthetic fixture.', {}, signal, undefined, scope)
 
+it.each(['online', 'offline', 'fallback', 'drift'])('enforces scoped investigation tools and detects default fallback: %s', async scenario => {
+  const sent = vi.fn()
+  const result = agyNative('synthetic', {}, new AbortController().signal, undefined, session({
+    no_subagents: true, purpose: 'master_readonly', read_only: true, network_access: scenario !== 'offline',
+    ...(scenario === 'online' ? { resumed_thread: 'native-cli' } : {}),
+  }), { binary: process.execPath, prefix: [resolve('tests/fixtures/native-cli-server.mjs'), 'agy', 'investigate-' + scenario],
+    timeout_ms: 7000 }, turn => { if (turn) sent() })
+  if (scenario === 'fallback' || scenario === 'drift') {
+    await expect(result).rejects.toThrow(scenario === 'fallback' ? '未加载指定的 Agent' : '超出当前授权范围')
+    expect(sent).toHaveBeenCalledTimes(scenario === 'fallback' ? 0 : 1)
+  } else await expect(result).resolves.toMatchObject({ output: '{"state":"ready"}' })
+})
+
 it.each(['natural-guided', 'natural-boundary', 'natural-only', 'natural-lost'])('keeps an AGY steer reply separate from completion: %s', async scenario => {
   const on_progress = vi.fn()
   let delivery!: ReturnType<LiveTurn['steer']>

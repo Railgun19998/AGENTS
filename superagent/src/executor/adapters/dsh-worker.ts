@@ -10,34 +10,41 @@ export function createDshWorkerProgress(send: (value: { type: 'progress'; update
   return createProgressBroadcast(update => send({ type: 'progress', update }), { secrets: [key] })
 }
 
-const abort = new AbortController()
-let started = false
-let turn: LiveTurn | undefined
-const send = (value: unknown) => { if (process.connected) process.send?.(value, () => {}) }
-const requests = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>()
-abort.signal.addEventListener('abort', () => { for (const pending of requests.values()) pending.reject(new Error('权限请求已取消')); requests.clear() })
+let active: AbortController | undefined
 if (process.send) process.on('message', async (message: any) => {
-  if (message.type === 'steer') {
-    if (!turn || abort.signal.aborted || turn.thread_id !== message.turn?.thread_id || turn.turn_id !== message.turn?.turn_id) {
-      send({ type: 'steer-result', id: message.id, result: { state: 'rejected', code: 'turn_ended', message: '原 DSH 活动调用已结束。' } }); return
+  if (message.type !== 'run' || active || !message.runId) return
+  const abort = active = new AbortController()
+  const runId = message.runId
+  const send = (value: object) => {
+    if (process.connected && active === abort) process.send?.({ ...value, runId }, () => {})
+  }
+  let turn: LiveTurn | undefined
+  const requests = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>()
+  abort.signal.addEventListener('abort', () => { for (const pending of requests.values()) pending.reject(new Error('权限请求已取消')); requests.clear() })
+  const receive = async (message: any) => {
+    if (message.runId !== runId) return
+    if (message.type === 'steer') {
+      if (!turn || abort.signal.aborted || turn.thread_id !== message.turn?.thread_id || turn.turn_id !== message.turn?.turn_id) {
+        send({ type: 'steer-result', id: message.id, result: { state: 'rejected', code: 'turn_ended', message: '原 DSH 活动调用已结束。' } }); return
+      }
+      try {
+        const { confirmation, ...result } = await turn.steer(message.text, message.attachments)
+        send({ type: 'steer-result', id: message.id, result })
+        if (confirmation) void confirmation.then(result => send({ type: 'steer-confirmation', id: message.id, result }), () =>
+          send({ type: 'steer-confirmation', id: message.id, result: { state: 'unknown', code: 'receipt_lost', message: 'DSH 未确认接收。' } }))
+      } catch { send({ type: 'steer-result', id: message.id, result: { state: 'rejected', code: 'input_rejected', message: 'DSH 未接收本条补充输入。' } }) }
+      return
     }
-    try {
-      const { confirmation, ...result } = await turn.steer(message.text, message.attachments)
-      send({ type: 'steer-result', id: message.id, result })
-      if (confirmation) void confirmation.then(result => send({ type: 'steer-confirmation', id: message.id, result }), () =>
-        send({ type: 'steer-confirmation', id: message.id, result: { state: 'unknown', code: 'receipt_lost', message: 'DSH 未确认接收。' } }))
-    } catch { send({ type: 'steer-result', id: message.id, result: { state: 'rejected', code: 'input_rejected', message: 'DSH 未接收本条补充输入。' } }) }
-    return
+    if (message.type === 'request-response') {
+      const pending = requests.get(message.id); requests.delete(message.id)
+      if (message.error) pending?.reject(new Error('权限答复失败'))
+      else pending?.resolve(message.value)
+      return
+    }
+    if (message.type === 'cancel') { abort.abort(); return }
   }
-  if (message.type === 'request-response') {
-    const pending = requests.get(message.id); requests.delete(message.id)
-    if (message.error) pending?.reject(new Error('权限答复失败'))
-    else pending?.resolve(message.value)
-    return
-  }
-  if (message.type === 'cancel') { abort.abort(); return }
-  if (message.type !== 'run' || started) return
-  started = true
+  process.on('message', receive)
+  let final: object = { type: 'error' }
   const progress = createDshWorkerProgress(send, message.key)
   let releaseProxy: (() => Promise<void>) | undefined
   try {
@@ -61,8 +68,17 @@ if (process.send) process.on('message', async (message: any) => {
           send({ type: 'turn', turn: live ? { thread_id: live.thread_id, turn_id: live.turn_id, delivery: live.delivery } : undefined })
         })
     progress.close()
-    send({ type: 'result', result })
-  } catch { send({ type: 'error' }) }
-  finally { progress.close(); await releaseProxy?.(); if (process.connected) process.disconnect() }
+    if (!requests.size && !abort.signal.aborted) final = { type: 'result', result }
+  } catch { /* Only a fixed error category crosses IPC. */ }
+  finally {
+    progress.close()
+    process.off('message', receive)
+    abort.abort()
+    try { await releaseProxy?.() } catch { final = { type: 'error' } }
+    send(final)
+    active = undefined
+    if (!message.keep && process.connected) process.disconnect()
+  }
 })
-if (process.send) process.once('disconnect', () => abort.abort())
+if (process.send) process.once('disconnect', () => active?.abort())
+

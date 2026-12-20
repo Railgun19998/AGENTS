@@ -1,5 +1,6 @@
 /** Host-owned path versions, provenance and acceptance gates. Ready never proves acceptance. */
 import { createHash, randomUUID } from 'node:crypto'
+import { independentVerification } from './model.ts'
 import { extname } from 'node:path'
 import type { Repositories } from '../core/ports.ts'
 import type { Ticket } from '../core/model.ts'
@@ -55,10 +56,10 @@ export class TaskDelivery {
     const assignment = ticket.assignments.at(-1)!
     if (assignment.id !== assignmentId || (legacy ? ticket.ended?.outcome !== 'completed' : !!ticket.ended) || group.plan_id === undefined) throw new ClusterError(409, 'delivery_source_expired', '成果来源工作项已失效。')
     const envelope = this.repo.cluster!.envelopes.get(group.envelope_id!)!
-    const agent = envelope.bindings?.find(item => item.step_id === cluster.stepId)?.configuration.agent
+    const agent = cluster.supplement?.binding.configuration.agent ?? envelope.bindings?.find(item => item.step_id === cluster.stepId)?.configuration.agent
     if (!agent) throw new ClusterError(409, 'delivery_binding_missing', '缺少成果来源的 Agent 配置。')
     const state = this.state(group.id), structured = output.delivery === undefined ? undefined : DeliveryOutputSchema.parse(output.delivery)
-    if (cluster.role === 'verifier') {
+    if (independentVerification(cluster.supplement?.step ?? this.repo.cluster!.plans.get(group.plan_id)?.steps.find(step => step.id === cluster.stepId))) {
       if (structured?.files.length) throw new ClusterError(400, 'verifier_changed_artifacts', '验证角色应提交验收记录，不能同时制作交付成果。')
       const candidates = this.candidates(group.id)
       for (const check of structured?.checks ?? []) {
@@ -102,7 +103,7 @@ export class TaskDelivery {
   importLegacy(group: TaskGroup): void {
     for (const id of group.ticket_ids) {
       const ticket = this.repo.tickets.get(id), assignment = ticket?.assignments.at(-1)
-      if (ticket?.ended?.outcome === 'completed' && ticket.cluster?.role !== 'verifier' && assignment?.report
+      if (ticket?.ended?.outcome === 'completed' && !ticket.cluster?.supplement && !independentVerification(this.repo.cluster!.plans.get(group.plan_id!)?.steps.find(step => step.id === ticket.cluster?.stepId)) && assignment?.report
         && !this.state(group.id).artifacts.some(item => item.assignment_id === assignment.id)) {
         try { this.repo.atomic(() => this.capture(ticket, assignment.id, { summary: assignment.report!.summary, blocks: assignment.report!.blocks }, true)) }
         catch {
@@ -196,7 +197,7 @@ export class TaskDelivery {
       const file = this.candidates(taskId).findLast(file => file.plan_hash === plan.hash && sourceStep(file) === input.from_step && file.path?.toLowerCase() === expected)
       if (!file) throw new ClusterError(409, 'handoff_not_ready', `上游尚未登记输入文件“${input.path}”。`)
       return file
-    }) : this.candidates(taskId).filter(file => step.role === 'verifier' || upstream.has(sourceStep(file) ?? ''))
+    }) : this.candidates(taskId).filter(file => independentVerification(step) || upstream.has(sourceStep(file) ?? ''))
     const selected = [...new Map([...files, ...state.artifacts.filter(file => step.reuse_artifact_ids?.includes(file.id))].map(file => [file.id, file])).values()]
     if (selected.length > 100) throw new ClusterError(409, 'budget_exhausted', '交接文件过多，请在计划中明确本步骤需要的输入文件。')
     return selected
@@ -259,6 +260,16 @@ export class TaskDelivery {
       throw failure
     }
   }
+  needsVerification(group: TaskGroup) {
+    const files = this.candidates(group.id), checks = this.selectedChecks(group, files)
+    for (const file of files) {
+      const source = this.repo.tickets.get(file.ticket_id)
+      if (source?.ended?.outcome !== 'completed' || source.assignments.at(-1)?.id !== file.assignment_id
+        || checks.some(c => c.artifact_id === file.id && c.sha256 === file.sha256 && c.status === 'failed')) return false
+      if (file.path) this.assertUnchanged(group, file)
+    }
+    return checks.some(c => c.status !== 'passed') || files.some(file => !checks.some(c => c.artifact_id === file.id))
+  }
   private validChecks(group: TaskGroup) {
     const plan = this.repo.cluster!.plans.get(group.plan_id!)!
     const state = this.state(group.id)
@@ -266,21 +277,31 @@ export class TaskDelivery {
       && this.repo.tickets.get(check.ticket_id)?.ended?.outcome === 'completed'
       && this.repo.tickets.get(check.ticket_id)?.assignments.at(-1)?.id === check.assignment_id)
   }
+  private selectedChecks(group: TaskGroup, artifacts: DeliveryArtifact[]) {
+    const checks = this.validChecks(group)
+    return artifacts.flatMap(artifact => {
+      const byReviewer = new Map<string, (typeof checks)[number]>()
+      for (const check of checks) {
+        if (check.artifact_id !== artifact.id || check.sha256 !== artifact.sha256) continue
+        if (byReviewer.get(check.ticket_id)?.status !== 'failed') byReviewer.set(check.ticket_id, check)
+      }
+      const records = [...byReviewer.values()]
+      return records.some(check => check.status === 'passed' && this.repo.tickets.get(check.ticket_id)?.cluster?.supplement)
+        ? records.filter(check => check.status === 'passed' || check.status === 'failed') : records
+    })
+  }
   prepare(group: TaskGroup): string | undefined {
-    const state = this.state(group.id), artifacts = this.candidates(group.id), checks = this.validChecks(group)
+    const state = this.state(group.id), artifacts = this.candidates(group.id)
     const plan = this.repo.cluster!.plans.get(group.plan_id!)!
-    const independent = plan.steps.some(step => step.role === 'verifier')
+    const independent = plan.steps.some(independentVerification) || group.ticket_ids.some(id => this.repo.tickets.get(id)?.cluster?.supplement)
     if (!artifacts.length) return '尚未登记交付成果，请由总控安排成果整理。'
     if (artifacts.some(artifact => {
       const source = this.repo.tickets.get(artifact.ticket_id)
       return source?.ended?.outcome !== 'completed' || source.assignments.at(-1)?.id !== artifact.assignment_id
     })) return '成果来源工作项尚未确认完成，请总控核查来源并重新整理成果。'
-    const selected = artifacts.flatMap(artifact => {
-      const byReviewer = new Map<string, (typeof checks)[number]>()
-      for (const check of checks) if (check.artifact_id === artifact.id && check.sha256 === artifact.sha256) byReviewer.set(check.ticket_id, check)
-      return [...byReviewer.values()]
-    })
-    if (independent && artifacts.some(artifact => !selected.some(check => check.artifact_id === artifact.id))) return '成果已登记，仍有成果缺少独立验收记录；请交给总控补充验收。'
+    const selected = this.selectedChecks(group, artifacts)
+    if (selected.some(check => check.status === 'failed')) return '独立验收尚未全部通过，已发现缺陷，请由总控安排返工后重新验收。'
+    if (independent && artifacts.some(artifact => !selected.some(check => check.artifact_id === artifact.id))) return '成果已登记，仍有成果缺少独立验收记录；总控可在授权和次数允许时申请只读补验，否则请重新规划。'
     if (selected.some(check => check.status !== 'passed')) return '独立验收尚未全部通过，请查看问题并交给总控安排返工或补充验证。'
     for (const artifact of artifacts) if (artifact.path) this.assertUnchanged(group, artifact)
     const manifest = { id: randomUUID(), plan_hash: plan.hash, verification: independent ? 'passed' as const : 'not_requested' as const,
@@ -296,7 +317,7 @@ export class TaskDelivery {
     const state = this.state(group.id), manifest = state.manifest
     if (!manifest || manifest.hash !== targetHash || manifest.plan_hash !== this.repo.cluster!.plans.get(group.plan_id!)?.hash)
       throw new ClusterError(409, 'delivery_not_ready', '交付清单不存在或已变化，请重新审阅。')
-    if (manifest.verification === 'not_requested' && this.repo.cluster!.plans.get(group.plan_id!)!.steps.some(step => step.role === 'verifier'))
+    if (manifest.verification === 'not_requested' && (this.repo.cluster!.plans.get(group.plan_id!)!.steps.some(independentVerification) || group.ticket_ids.some(id => this.repo.tickets.get(id)?.cluster?.supplement)))
       throw new ClusterError(409, 'delivery_not_ready', '已确认计划安排了独立验收，不能跳过。')
     const candidates = this.candidates(group.id)
     if (JSON.stringify(candidates.map(item => item.id)) !== JSON.stringify(manifest.artifact_ids)

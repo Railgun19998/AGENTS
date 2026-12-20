@@ -1,9 +1,11 @@
 /** The master is the stable default; direct worker messages require an explicit, immutable recipient. */
 import { MeetingNavigation, invitesPlanner } from './meetings.tsx'
-import { useContext, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
+import { useContext, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { createPortal } from 'react-dom'
 import { usePanel } from './provider.tsx'
 import { ApiError, usePoll } from './api.ts'
 import { Button, Icon } from './controls.tsx'
+import { AgentAvatar } from './agent-avatar.tsx'
 import { Message, StopTaskButton } from './cluster-actions.tsx'
 import type { SteeringInput, SteeringTarget } from '../cluster/steering.ts'
 import type { RequestPlan, TaskMessage, TaskMessageInput } from '../cluster/model.ts'
@@ -15,12 +17,197 @@ import type { MessageOutbox } from './message-outbox.ts'
 import { taskPollDelay, useTaskLive } from './task-live.tsx'
 
 type Pending = { key: string } & ({ kind: 'plan'; body: RequestPlan } | { kind: 'master'; body: TaskMessageInput } | { kind: 'direct'; body: SteeringInput })
-export function QueuedMessage({ id, message, targets, changed, conversation = false }: { id: string; message: Pick<TaskMessage, 'id' | 'text' | 'state' | 'attachment_ids' | 'error'> & { delivery_hint?: 'next_turn' }; targets: SteeringTarget[]; changed: () => Promise<unknown>; conversation?: boolean }) {
+type RecipientOption = {
+  id: string; agentId: string; name: string; meta: string; title: string
+  available: boolean; ended?: boolean; target?: SteeringTarget
+}
+function splitTargetLabel(label: string): { name: string; detail: string } {
+  const index = label.indexOf(' · ')
+  return index < 0 ? { name: label, detail: '' } : { name: label.slice(0, index), detail: label.slice(index + 3) }
+}
+function RecipientMenu({ value, workers, onChange, disabled, label, menuLabel, prefix, compact = false, masterName = '总控' }: {
+  value?: SteeringTarget; workers: SteeringTarget[]; onChange: (next?: SteeringTarget) => void
+  disabled: boolean; label: string; menuLabel: string; prefix?: string; compact?: boolean; masterName?: string
+}) {
+  const [open, setOpen] = useState(false)
+  const root = useRef<HTMLDivElement>(null), trigger = useRef<HTMLButtonElement>(null), menu = useRef<HTMLDivElement>(null)
+  const currentId = value?.id ?? 'master'
+  const live = value ? workers.find(item => item.id === value.id) : undefined
+  const ended = !!value && (!live || !live.available)
+  const master: RecipientOption = { id: 'master', agentId: 'orchestrator', name: masterName, meta: '统筹协调与任务分配', title: `${masterName} · 统筹协调与任务分配`, available: true }
+  const workerOptions: RecipientOption[] = []
+  if (value && !live) {
+    const { name } = splitTargetLabel(value.label)
+    workerOptions.push({ id: value.id, agentId: value.agent_id, name, meta: '轮次已结束', title: value.label + ' · 轮次已结束', available: false, ended: true, target: value })
+  }
+  for (const item of workers) {
+    const { name, detail } = splitTargetLabel(item.label)
+    const meta = item.available ? (detail || '运行中 · 可直接引导') : ([detail, item.reason].filter(Boolean).join(' · ') || '当前不可引导')
+    workerOptions.push({
+      id: item.id, agentId: item.agent_id, name, meta,
+      title: item.available ? item.label : item.label + ' · ' + item.reason,
+      available: item.available, ended: !item.available, target: item,
+    })
+  }
+  const activeOption = workerOptions.find(item => item.id === currentId) ?? master
+  useEffect(() => { if (disabled) setOpen(false) }, [disabled])
+  useLayoutEffect(() => {
+    const anchor = trigger.current, panel = menu.current
+    if (!open || !anchor || !panel) return
+    const margin = 12, gap = 8
+    const a = anchor.getBoundingClientRect(), b = panel.getBoundingClientRect()
+    const above = a.top - gap - b.height >= margin
+    panel.style.left = `${Math.max(margin, Math.min(a.left, window.innerWidth - margin - b.width))}px`
+    panel.style.top = `${above ? a.top - gap - b.height : Math.min(a.bottom + gap, Math.max(margin, window.innerHeight - margin - b.height))}px`
+    panel.dataset.placement = above ? 'top' : 'bottom'
+    panel.style.visibility = 'visible'
+    const selected = panel.querySelector<HTMLButtonElement>('[role="menuitemradio"][aria-checked="true"]:not(:disabled)')
+    ;(selected ?? panel.querySelector<HTMLButtonElement>('[role="menuitemradio"]:not(:disabled)'))?.focus()
+  }, [open, workerOptions.length])
+  useEffect(() => {
+    if (!open) return
+    const outside = (event: PointerEvent) => {
+      const node = event.target as Node | null
+      if (!root.current?.contains(node) && !menu.current?.contains(node)) setOpen(false)
+    }
+    const onResize = () => setOpen(false)
+    const onScroll = (event: Event) => {
+      if (menu.current?.contains(event.target as Node)) return
+      setOpen(false)
+    }
+    document.addEventListener('pointerdown', outside)
+    window.addEventListener('resize', onResize)
+    window.addEventListener('scroll', onScroll, true)
+    return () => {
+      document.removeEventListener('pointerdown', outside)
+      window.removeEventListener('resize', onResize)
+      window.removeEventListener('scroll', onScroll, true)
+    }
+  }, [open])
+  function close(restoreFocus = true) { setOpen(false); if (restoreFocus) trigger.current?.focus() }
+  function handleKeyDown(event: ReactKeyboardEvent) {
+    if (event.key === 'Escape' && open) { event.preventDefault(); event.stopPropagation(); close(); return }
+    if (event.key === 'Tab' && open) { close(false); return }
+    if (!disabled && ['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+      event.preventDefault()
+      if (!open) { setOpen(true); return }
+      const items = [...(menu.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]:not(:disabled)') ?? [])]
+      if (!items.length) return
+      const index = items.indexOf(document.activeElement as HTMLButtonElement)
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+        : index < 0 ? (event.key === 'ArrowDown' ? 0 : items.length - 1) : index + (event.key === 'ArrowDown' ? 1 : -1)
+      items[(next + items.length) % items.length]?.focus()
+    }
+  }
+  function renderOption(option: RecipientOption) {
+    const selected = option.id === currentId
+    const itemDisabled = !option.available && !selected
+    return <button key={option.id} type="button" role="menuitemradio" className="fc-recipient-option"
+      aria-checked={selected} data-value={option.id} data-ended={option.ended || undefined}
+      disabled={itemDisabled} tabIndex={-1} title={option.title}
+      onClick={() => {
+        if (option.id === 'master') onChange(undefined)
+        else if (option.available && option.target) onChange(option.target)
+        close()
+      }}>
+      <span className="fc-recipient-option-avatar-wrap">
+        <AgentAvatar agentId={option.agentId} name={option.name} className="fc-recipient-option-avatar" />
+        {option.id !== 'master' && <span className="fc-recipient-status-dot" data-state={option.available ? 'live' : 'ended'} aria-hidden="true" />}
+      </span>
+      <span className="fc-recipient-option-body">
+        <span className="fc-recipient-option-name">{option.name}</span>
+        <small className="fc-recipient-option-meta">{option.meta}</small>
+      </span>
+      <span className="fc-recipient-option-check" aria-hidden="true">{selected && <Icon name="check" size={14} />}</span>
+    </button>
+  }
+  return <div ref={root} className={compact ? 'fc-recipient-context is-compact' : 'fc-recipient-context'} onKeyDown={handleKeyDown}>
+    <button ref={trigger} type="button" className={compact ? 'fc-context-chip fc-recipient-trigger is-compact' : 'fc-context-chip fc-recipient-trigger'}
+      aria-label={label} aria-haspopup="menu" aria-expanded={open} value={currentId}
+      data-selected={!!value || undefined} data-ended={ended || undefined}
+      title={prefix ? `${prefix}：${activeOption.title}` : activeOption.title}
+      disabled={disabled} onClick={() => setOpen(current => !current)}>
+      {prefix && <span className="fc-recipient-prefix">{prefix}</span>}
+      <AgentAvatar agentId={activeOption.agentId} name={activeOption.name} className="fc-recipient-avatar" />
+      <span className="fc-recipient-name">{activeOption.name}</span>
+      <span className="fc-recipient-chevron" aria-hidden="true"><Icon name="chevron-down" size={12} /></span>
+    </button>
+    {open && createPortal(<div ref={menu} className="fc-popover fc-recipient-menu" role="menu" aria-label={menuLabel}
+      style={{ visibility: 'hidden' }}>
+      <div className="fc-recipient-menu-header">{menuLabel}</div>
+      <div className="fc-recipient-menu-list">
+        {renderOption(master)}
+        {!!workerOptions.length && <div className="fc-recipient-menu-divider" role="separator" />}
+        {workerOptions.map(renderOption)}
+      </div>
+    </div>, document.body)}
+  </div>
+}
+export function FollowupMenu({ value, onChange, disabled }: { value: 'auto' | 'queue'; onChange: (value: 'auto' | 'queue') => void; disabled: boolean }) {
+  const [open, setOpen] = useState(false)
+  const root = useRef<HTMLDivElement>(null), trigger = useRef<HTMLButtonElement>(null), menu = useRef<HTMLDivElement>(null)
+  useEffect(() => { if (disabled) setOpen(false) }, [disabled])
+  useLayoutEffect(() => {
+    if (!open || !root.current || !menu.current) return
+    const left = root.current.getBoundingClientRect().left, width = menu.current.getBoundingClientRect().width
+    menu.current.style.left = `${Math.max(12 - left, Math.min(0, window.innerWidth - 12 - left - width))}px`
+    menu.current.querySelector<HTMLButtonElement>('[aria-checked="true"]')?.focus()
+  }, [open])
+  useEffect(() => {
+    if (!open) return
+    const outside = (event: PointerEvent) => { if (!root.current?.contains(event.target as Node)) setOpen(false) }
+    const reposition = () => setOpen(false)
+    document.addEventListener('pointerdown', outside); window.addEventListener('resize', reposition)
+    return () => { document.removeEventListener('pointerdown', outside); window.removeEventListener('resize', reposition) }
+  }, [open])
+  function close() { setOpen(false); trigger.current?.focus() }
+  return <div ref={root} className="fc-followup-context" onKeyDown={event => {
+    if (event.key === 'Escape' && open) { event.preventDefault(); event.stopPropagation(); close() }
+    if (event.key === 'Tab' && open) close()
+    if (!disabled && ['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+      event.preventDefault()
+      if (!open) { setOpen(true); return }
+      const items = [...menu.current!.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')]
+      const index = items.indexOf(document.activeElement as HTMLButtonElement)
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : index + (event.key === 'ArrowDown' ? 1 : -1)
+      items[(next + items.length) % items.length]?.focus()
+    }
+  }}>
+    <button ref={trigger} type="button" className="fc-context-chip fc-followup-control" title="跟进方式" aria-label="跟进消息处理方式" aria-haspopup="menu" aria-expanded={open}
+      disabled={disabled} onClick={() => setOpen(!open)}><Icon name={value === 'auto' ? 'steer' : 'queue'} /><span>{value === 'auto' ? '自动引导' : '排队'}</span><Icon name="chevron-down" size={12} /></button>
+    {open && <div ref={menu} className="fc-project-menu fc-followup-menu" role="menu" aria-label="选择跟进方式">{(['auto', 'queue'] as const).map(mode =>
+      <button key={mode} type="button" role="menuitemradio" aria-checked={mode === value} tabIndex={-1} onClick={() => { onChange(mode); close() }}>
+        <Icon name={mode === 'auto' ? 'steer' : 'queue'} /><span>{mode === 'auto' ? '自动引导' : '排队'}</span>{mode === value && <Icon name="check" />}
+      </button>)}</div>}
+  </div>
+}
+export function QueuedMessage({ id, message, targets, changed, conversation = false, meeting = false, masterName = '总控' }: {
+  id: string
+  message: Pick<TaskMessage, 'id' | 'text' | 'attachment_ids' | 'error'> & { state: string; delivery_hint?: 'next_turn'; addressed?: 'default' | 'orchestrator' | 'planner' | 'both' }
+  targets: SteeringTarget[]; changed: () => Promise<unknown>; conversation?: boolean; meeting?: boolean; masterName?: string
+}) {
   const { call } = usePanel()
   const [target, setTarget] = useState<SteeringTarget>(), [busy, setBusy] = useState(false), [failure, setFailure] = useState('')
   const pending = useRef<{ key: string; target_id: string }>(), locked = useRef(false)
-  const recipient = target ? targets.find(item => item.id === target.id) : targets.find(item => item.agent_id === 'orchestrator')
-  const reason = recipient?.available ? '' : recipient?.reason || (target ? '该轮次已结束。' : '总控当前没有可引导的活动轮次。')
+  const meetingRecipient = meeting
+    ? message.addressed === 'planner'
+      ? targets.find(item => item.agent_id === 'planner')
+      : message.addressed === 'orchestrator'
+        ? targets.find(item => item.agent_id === 'orchestrator')
+        : targets.find(item => item.available) ?? targets[0]
+    : undefined
+  const recipient = meeting
+    ? meetingRecipient
+    : target ? targets.find(item => item.id === target.id) : targets.find(item => item.agent_id === 'orchestrator')
+  const reason = recipient?.available ? '' : recipient?.reason || (meeting
+    ? (message.addressed === 'planner' ? '规划 Agent 当前没有可引导的活动轮次，将在本轮结束后发言。'
+      : message.addressed === 'orchestrator' ? '总控当前没有可引导的活动轮次，将在本轮结束后发言。'
+        : '当前发言者没有可引导的活动轮次。')
+    : (target ? '该轮次已结束。' : '总控当前没有可引导的活动轮次。'))
+  const meetingTargetLabel = message.addressed === 'planner' ? '规划'
+    : message.addressed === 'orchestrator' ? '总控'
+      : message.addressed === 'both' ? '总控 + 规划'
+        : recipient?.agent_id === 'planner' ? '规划' : '总控'
   async function act(kind: 'steer' | 'withdraw') {
     if (locked.current) return
     locked.current = true; setBusy(true); setFailure('')
@@ -30,13 +217,19 @@ export function QueuedMessage({ id, message, targets, changed, conversation = fa
           if (!recipient?.available) return
           pending.current = { key: crypto.randomUUID(), target_id: recipient.id }
         }
-        const result = await call(conversation ? 'POST conversations/:id/messages/:messageId/steer' : 'POST task-groups/:id/messages/:messageId/steer', {
+        const route = meeting ? 'POST meetings/:id/messages/:messageId/steer'
+          : conversation ? 'POST conversations/:id/messages/:messageId/steer'
+            : 'POST task-groups/:id/messages/:messageId/steer'
+        const result = await call(route, {
           id, messageId: message.id, body: { target_id: pending.current.target_id }, idempotency_key: pending.current.key,
         })
         pending.current = undefined
         if (result.steering?.state === 'rejected') setFailure(result.steering.message)
       } else {
-        await call(conversation ? 'POST conversations/:id/messages/:messageId/withdraw' : 'POST task-groups/:id/messages/:messageId/withdraw', { id, messageId: message.id, body: {}, idempotency_key: crypto.randomUUID() })
+        const route = meeting ? 'POST meetings/:id/messages/:messageId/withdraw'
+          : conversation ? 'POST conversations/:id/messages/:messageId/withdraw'
+            : 'POST task-groups/:id/messages/:messageId/withdraw'
+        await call(route, { id, messageId: message.id, body: {}, idempotency_key: crypto.randomUUID() })
       }
       await changed()
     } catch (error) {
@@ -51,15 +244,15 @@ export function QueuedMessage({ id, message, targets, changed, conversation = fa
         title={reason || (recipient?.delivery === 'next_turn' ? '当前原生轮次结束后，发送到同一会话' : recipient?.delivery === 'next_step' ? '由原执行循环在下一步骤接收' : '将这条消息发送给所选 Agent 的当前轮次')} onClick={() => { void act('steer') }}>{pending.current ? '查询回执' : busy || message.state === 'steering' ? '引导中…' : '引导'}</Button>
       <Button size="sm" icon={<Icon name="trash" />} aria-label="删除排队消息" title="删除排队消息" disabled={busy || !!pending.current || message.state !== 'queued'} onClick={() => { void act('withdraw') }} />
     </div></div>
-    <label className="fc-queued-recipient"><Icon name="user" /><span className="fc-sr-only">引导接收方</span><select aria-label="引导接收方" value={target?.id ?? 'master'} disabled={busy || !!pending.current || message.state !== 'queued'} onChange={event => { setTarget(targets.find(item => item.id === event.target.value)); setFailure('') }}>
-      <option value="master">总控</option>
-      {target && !targets.some(item => item.id === target.id) && <option value={target.id} title={target.label + ' · 轮次已结束'}>{target.label.split(' · ')[0]}</option>}
-      {targets.filter(item => item.agent_id !== 'orchestrator').map(item => <option key={item.id} value={item.id} disabled={!item.available} title={item.available ? item.label : item.label + ' · ' + item.reason}>{item.label.split(' · ')[0]}</option>)}
-    </select>{!!message.attachment_ids?.length && <span>{message.attachment_ids.length} 个附件</span>}<MessageStatus text={message.state === 'steering' ? '正在发送引导' : '排队中'} active={message.state === 'steering'} className="" /></label>
+    <div className="fc-queued-recipient">{meeting
+      ? <span className="fc-room-queued-target">目标：{meetingTargetLabel}</span>
+      : <RecipientMenu compact label="引导接收方" menuLabel="引导目标" value={target} masterName={masterName}
+        workers={targets.filter(item => item.agent_id !== 'orchestrator')} disabled={busy || !!pending.current || message.state !== 'queued'}
+        onChange={next => { setTarget(next); setFailure('') }} />}{!!message.attachment_ids?.length && <span>{message.attachment_ids.length} 个附件</span>}<MessageStatus text={message.state === 'steering' ? '正在发送引导' : '排队中'} active={message.state === 'steering'} className="" /></div>
     {(failure || message.error) && <Message error>{failure || message.error}</Message>}
   </li>
 }
-export function GuidanceComposer({ id, changed, outbox, beforeSend }: { id: string; changed?: () => Promise<unknown>; outbox: MessageOutbox; beforeSend?: () => void }) {
+export function GuidanceComposer({ id, changed, outbox, beforeSend, masterName = '总控' }: { id: string; changed?: () => Promise<unknown>; outbox: MessageOutbox; beforeSend?: () => void; masterName?: string }) {
   const { call } = usePanel()
   const detail = useTaskLive(id)
   const { data, error, reload } = usePoll(() => call('GET task-groups/:id/steering', { id }), [id], () => taskPollDelay(detail.data))
@@ -110,8 +303,8 @@ export function GuidanceComposer({ id, changed, outbox, beforeSend }: { id: stri
     const draft = text, sentText = send.kind === 'plan' ? send.body.feedback || '重试原任务' : send.body.text
     const clearDraft = !resend || text.trim() === sentText
     if (clearDraft) setText(''); beforeSend?.()
-    outbox.begin(id, send.key, sentText, target?.label.split(' · ')[0] ?? '总控', send.body.attachment_ids?.length ?? 0,
-      () => retrySend.current?.(send, retry))
+    outbox.begin(id, send.key, sentText, target?.label.split(' · ')[0] ?? masterName, send.body.attachment_ids?.length ?? 0,
+      () => retrySend.current?.(send, retry), target?.agent_id ?? 'orchestrator')
     try {
       if (send.kind === 'direct') {
         const receipt = await call('POST task-groups/:id/steering', { id, body: send.body, idempotency_key: send.key })
@@ -135,7 +328,7 @@ export function GuidanceComposer({ id, changed, outbox, beforeSend }: { id: stri
     } finally { locked.current = false; setBusy(false) }
   }
   return <div className="fc-command-input fc-task-composer">
-    {!!queue.data?.items.length && <ol className="fc-message-queue" aria-label="待发送消息" aria-live="polite">{queue.data.items.map(message => <QueuedMessage key={message.id} id={id} message={message} targets={data?.targets ?? []}
+    {!!queue.data?.items.length && <ol className="fc-message-queue" aria-label="待发送消息" aria-live="polite">{queue.data.items.map(message => <QueuedMessage key={message.id} id={id} message={message} targets={data?.targets ?? []} masterName={masterName}
       changed={async () => { await Promise.all([queue.reload(), reload(), detail.reload(), changed?.()]) }} />)}</ol>}
     {queue.error && <Message error>{queue.error.message}</Message>}
     <form className="fc-composer fc-chat-composer" aria-label="任务消息" onDragOver={attachments.onDragOver} onDrop={attachments.onDrop} onSubmit={event => { void submit(event) }}>
@@ -144,12 +337,8 @@ export function GuidanceComposer({ id, changed, outbox, beforeSend }: { id: stri
         if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.preventDefault(); event.currentTarget.form?.requestSubmit() }
       }} />
     {attachments.picker}
-    <div className="fc-composer-tools">{attachments.addButton}<label className="fc-recipient">发送给<select aria-label="消息接收方" value={target?.id ?? 'master'} disabled={busy || !!pending.current} onChange={event => {
-      setTarget(workers.find(item => item.id === event.target.value)); setFailure(''); setStatus('')
-    }}><option value="master">总控</option>
-      {target && !workers.some(item => item.id === target.id) && <option value={target.id} title={target.label + ' · 轮次已结束'}>{target.label.split(' · ')[0]}</option>}
-      {workers.map(item => <option key={item.id} value={item.id} disabled={!item.available} title={item.available ? item.label : item.label + ' · ' + item.reason}>{item.label.split(' · ')[0]}</option>)}
-    </select></label><WorkflowPermissionBadge mode={task?.permission_mode} /><div className="fc-composer-actions">
+    <div className="fc-composer-tools">{attachments.addButton}<RecipientMenu prefix="发送给" label="消息接收方" menuLabel="发送目标" value={target} workers={workers} masterName={masterName}
+      disabled={busy || !!pending.current} onChange={next => { setTarget(next); setFailure(''); setStatus('') }} /><WorkflowPermissionBadge mode={task?.permission_mode} /><div className="fc-composer-actions">
       {!target && canRetry && <Button variant="outline" disabled={busy || !!pending.current || attachments.hasFiles} onClick={() => { void submit({ preventDefault() {} } as FormEvent, true) }}>重试原任务</Button>}
       <Button className="fc-composer-send" type="submit" variant="primary" title={target ? '发送给子 Agent' : '发送给总控'} icon={<Icon name="arrow-up" size={18} />}
         disabled={busy || attachments.blocked || !pending.current && (!available || !text.trim() && !attachments.hasFiles)}><span className="fc-sr-only">{busy ? '发送中…' : pending.current ? pending.current.kind === 'direct' ? '查询投递结果' : '重试发送' : '发送'}</span></Button>

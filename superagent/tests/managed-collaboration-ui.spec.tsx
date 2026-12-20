@@ -88,7 +88,7 @@ it('15) shows deduplicated consulted members with real usage, collapsed work rec
 
     // Right-hand drawer has Master + ONE deduplicated researcher (not two!)
     const memberBtns = [...container.querySelectorAll<HTMLButtonElement>('.fc-drawer-member-btn')]
-    expect(memberBtns.map(b => b.getAttribute('aria-label'))).toEqual(['查看成员用量：总控', '查看成员用量：研究'])
+    expect(memberBtns.map(b => b.getAttribute('aria-label'))).toEqual(['查看成员用量：总控', '查看成员用量：调研'])
 
     // Agent work records are rendered and DEFAULT COLLAPSED
     const details = container.querySelector<HTMLDetailsElement>('details.fc-consultation-records')!
@@ -97,7 +97,7 @@ it('15) shows deduplicated consulted members with real usage, collapsed work rec
     expect(details.textContent).toContain('临时协作记录（2 次')
 
     // Clicking researcher opens telemetry modal with real aggregated token usage (2 * 150 = 300)
-    await click('查看成员用量：研究')
+    await click('查看成员用量：调研')
     await vi.waitFor(() => {
       expect(document.body.textContent).toContain('300')
     })

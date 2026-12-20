@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { Store } from '../src/app/store.ts'
 import { appendMemory } from '../src/cluster/memory-store.ts'
 import { persistentReasoner } from '../src/cluster/runtime-session.ts'
+import { digest } from '../src/cluster/engine.ts'
 import type { ReasoningConfiguration } from '../src/cluster/configuration-model.ts'
 import type { Reasoner, LiveTurn, SteeringAck } from '../src/executor/adapters/codex-reasoner.ts'
 import type { NativeSession } from '../src/executor/adapters/native-session.ts'
@@ -35,6 +36,27 @@ function fixture() {
   const input = () => JSON.parse(raw.mock.calls.at(-1)![1])
   return { store, path, raw, invoke, input }
 }
+it.each(['meeting', 'chat'] as const)('starts a fresh AGY profile once for legacy %s without losing host history', async purpose => {
+  const h = fixture(), cfg = { ...config(), prompt_purpose: purpose }
+  const session: NativeSession = { directory: tmpdir(), read_only: purpose === 'meeting', network_access: true,
+    no_subagents: true, permission_mode: 'ask', ...(purpose === 'meeting' ? { purpose: 'master_readonly' as const } : {}),
+    event() {}, request: async () => ({ decision: 'decline' }) }
+  const previous = digest({ role: 'orchestrator', runtime: cfg.agent.runtime, path: '', agent: cfg.agent.id,
+    model: 'chosen', directory: session.directory, environment: undefined, read_only: session.read_only, network_access: true,
+    no_subagents: true, permission_mode: 'ask', purpose: session.purpose, read_paths: undefined, text: false, worker_authorization: undefined })
+  const key = 'cluster-runtime-session:task:master:' + previous
+  h.store.set(key, { thread_id: 'old-default', completed: true })
+  const value = { purpose, conversation: [{ role: 'user', text: 'retained context' }] }
+  const first = await h.invoke(value, cfg, session)
+  expect(h.raw.mock.calls[0]![5]?.resumed_thread).toBeUndefined()
+  expect(h.input().conversation).toEqual(value.conversation)
+  expect(h.store.get(key)).toEqual({ thread_id: 'old-default', completed: true })
+  const second = await h.invoke(value, cfg, session)
+  expect(h.raw.mock.calls[1]![5]?.resumed_thread).toBe(first.thread_id)
+  expect(second.thread_id).toBe(first.thread_id)
+  if (purpose === 'meeting') expect(h.input().conversation).toBeUndefined()
+  else expect(h.input().conversation).toEqual([])
+})
 
 const source = { id: 'source', name: 'source.txt', kind: 'text' as const, media_type: 'text/plain', bytes: 1,
   sha256: 'source-hash', created_at: '', data: 'eA==', text: 'x' }

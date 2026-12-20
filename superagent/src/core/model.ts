@@ -280,7 +280,7 @@ export interface Attention { id: string; question: string; triggerId?: string }
 /** Ticket aggregate: an authorized work item with its assignments, channels, thread bindings, and inputs. */
 export interface Ticket {
   /** Metadata only: stage authority is held independently in the cluster repository. */
-  cluster?: { taskGroupId: string; stepId: string; role: import('../cluster/model.ts').AgentRole; planHash: string }
+  cluster?: { taskGroupId: string; stepId: string; role: import('../cluster/model.ts').AgentRole; planHash: string; supplement?: { step: import('../cluster/model.ts').PlanStep; binding: import('../cluster/model.ts').ExecutionBinding } }
   id: string
   title: string
   decisionId: string

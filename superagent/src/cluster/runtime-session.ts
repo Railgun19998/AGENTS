@@ -1,9 +1,11 @@
 /** Reuse native history within one task/work item. The current invocation still owns its permissions. */
+import { bindRuntime, finishRuntime, runtimePool } from './runtime-pool.ts'
 import type { Store } from '../app/store.ts'
 import type { AgentProfile } from './configuration-model.ts'
 import { randomUUID } from 'node:crypto'
 import type { Reasoner } from '../executor/adapters/codex-reasoner.ts'
 import { digest } from './engine.ts'
+import { agyTools } from '../executor/adapters/agy-tool-policy.ts'
 import { isApiRuntime, type RuntimeId } from './model.ts'
 import type { MemoryEntry, MemorySummary } from './memory-model.ts'
 import { attachmentDeliveryKey, inlineDelivery, pendingAttachments, trackNativePrompt, trackNativeRuleScope, type AttachmentDelivery, type NativePromptDelivery, type NativePromptSummary } from '../executor/adapters/native-session.ts'
@@ -117,14 +119,24 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
       }
       configuration = { ...configuration, agent: { ...agent, agent_md: rules.agent_md, skills: rules.skills, skill_ids: rules.skill_ids } }
     }
-    if (!configuration || isApiRuntime(configuration.agent.runtime))
-      return reasoner.run(role, input, schema, signal, configuration, session, observe)
+    if (!configuration) return reasoner.run(role, input, schema, signal, configuration, session, observe)
+    if (isApiRuntime(configuration.agent.runtime)) {
+      runtimePool(store)?.invalidate(scope)
+      const config = { ...configuration }
+      bindRuntime(store, config, scope, 'http')
+      return reasoner.run(role, input, schema, signal, config, session, observe)
+    }
     let value: Record<string, unknown> | undefined
     try {
       const parsed = JSON.parse(input)
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) value = parsed
     } catch { /* Unstructured user text is never treated as a host instruction template. */ }
+    // AGY session/load can restore the old agent despite --agent. Never inherit a
+    // pre-allowlist session or its context receipts. Other runtimes and workers keep their keys.
+    const agyProfile = configuration.agent.runtime === 'antigravity_cli' && (!session || session.no_subagents)
+      ? { version: 1, tools: session ? agyTools(session) : ['finish'] } : undefined
     const binding = digest({ role, runtime: configuration.agent.runtime, path: configuration.runtime.path, agent: configuration.agent.id,
+      ...(agyProfile ? { agyProfile } : {}),
       model: configuration.agent.model || configuration.runtime.model, directory: session?.directory, environment: session?.environment,
       read_only: session?.read_only, network_access: session?.network_access, no_subagents: session?.no_subagents, permission_mode: session?.permission_mode,
       purpose: session?.purpose, read_paths: session?.read_paths, text: !session, worker_authorization: value?.worker_authorization })
@@ -142,6 +154,7 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
       if (store.get(generationKey) !== generation || JSON.stringify(store.get(key)) !== expectedState) return
       store.set(key, next)
       expectedState = JSON.stringify(next)
+      return true
     })
     const context = configuration.attachment_context
     // A new logical input must not keep billing archived images, PDF pages or document bodies.
@@ -162,7 +175,7 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
     let contextDelivery: ContextDelivery | undefined
     if (value) {
       memoryDelivery = prepareMemory(store, scope.split(':')[0]!, value, previousMemory, configuration.agent.runtime, continued ? resumedThread : undefined)
-      if (continued && !session?.resumed_thread && value.conversation) value.conversation = []
+      if (continued && !session?.resumed_thread && value.conversation && value.purpose !== 'meeting') value.conversation = []
       contextDelivery = prepareContextDelta(value, continued && !restoreWorker && saved?.context_scene === contextScene ? saved.context_delivery : undefined, configuration.input_id)
       input = JSON.stringify(value)
     }
@@ -194,44 +207,50 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
       for (const receipt of receipts) if (receipt.thread === thread)
         for (const item of receipt.items) delivered.set(attachmentDeliveryKey(item), item)
     }
-    const result = await reasoner.run(role, input, schema, signal, config, native, turn => observe?.(turn && {
-      ...turn, steer: async (text, files) => {
-        if (files?.length) attachmentHistory = true
-        const receipt = await (files?.length ? turn.steer(text, files) : turn.steer(text))
-        const accept = (ack: import('../executor/adapters/codex-reasoner.ts').SteeringDelivery) => {
-          if (ack.state !== 'delivered' || signal.aborted) return
-          // Accept only representations of the exact files supplied to this live turn.
-          const offered = new Set(inlineDelivery(files).map(attachmentDeliveryKey))
-          const items = (ack.delivered_attachments ?? []).filter(item => offered.has(attachmentDeliveryKey(item)))
-          receipts.push({ thread: turn.thread_id, items })
-          if (completedThread === turn.thread_id) {
-            mergeReceipts(completedThread)
-            const current = store.get<NonNullable<typeof saved>>(key)
-            if (current?.thread_id === completedThread && current.completed)
-              saveIfCurrent({ ...current, delivered_attachments: [...delivered.values()] })
+    if (!scope.endsWith(':attachment-reader') && !['format_correction', 'project_memory', 'self_check', 'memory', 'permission_review', 'attachment_read'].includes(config.prompt_purpose ?? ''))
+      bindRuntime(store, config, scope, digest([binding, staticContext]), resumedThread)
+    let reusable = false
+    try {
+      const result = await reasoner.run(role, input, schema, signal, config, native, turn => observe?.(turn && {
+        ...turn, steer: async (text, files) => {
+          if (files?.length) attachmentHistory = true
+          const receipt = await (files?.length ? turn.steer(text, files) : turn.steer(text))
+          const accept = (ack: import('../executor/adapters/codex-reasoner.ts').SteeringDelivery) => {
+            if (ack.state !== 'delivered' || signal.aborted) return
+            // Accept only representations of the exact files supplied to this live turn.
+            const offered = new Set(inlineDelivery(files).map(attachmentDeliveryKey))
+            const items = (ack.delivered_attachments ?? []).filter(item => offered.has(attachmentDeliveryKey(item)))
+            receipts.push({ thread: turn.thread_id, items })
+            if (completedThread === turn.thread_id) {
+              mergeReceipts(completedThread)
+              const current = store.get<NonNullable<typeof saved>>(key)
+              if (current?.thread_id === completedThread && current.completed)
+                saveIfCurrent({ ...current, delivered_attachments: [...delivered.values()] })
+            }
           }
-        }
-        if (receipt.state === 'delivered') accept(receipt)
-        // Observe without awaiting or changing the original promise's rejection semantics.
-        if (receipt.confirmation) void receipt.confirmation.then(accept, () => {}).catch(() => {})
-        return receipt
-      },
-    }))
-    if (signal.aborted) return result
-    if (!result.thread_id?.trim() || (started || resumedThread) && result.thread_id !== (started || resumedThread))
-      throw new Error('原生会话编号不匹配。')
-    if (request && attachments?.length) requests.add(request)
-    const files = (value?.native_file_context as { files?: { id: string; sha256: string; path?: string }[] } | undefined)?.files
-    const pathRefs: AttachmentDelivery[] = Array.isArray(files) ? files.filter(file => file.path && file.id && file.sha256)
-      .map(file => ({ id: file.id, sha256: file.sha256, representation: 'path_index' })) : []
-    for (const item of [...inlineDelivery(attachments), ...pathRefs]) delivered.set(attachmentDeliveryKey(item), item)
-    completedThread = result.thread_id
-    mergeReceipts(completedThread)
-    saveIfCurrent({ thread_id: result.thread_id, completed: true, memory_delivery: memoryDelivery, context_delivery: contextDelivery, context_scene: contextScene,
-      delivered_attachments: [...delivered.values()],
-      attachment_policy: 1, attachment_history: attachmentHistory, input_turn: context?.turn, input_batch: context?.batch, attachment_requests: [...requests],
-      prompt: promptDelivery.delivered?.thread_id === result.thread_id ? promptDelivery.delivered : undefined,
-      static_context: staticContext, worker_context: workerContext })
-    return result
+          if (receipt.state === 'delivered') accept(receipt)
+          // Observe without awaiting or changing the original promise's rejection semantics.
+          if (receipt.confirmation) void receipt.confirmation.then(accept, () => {}).catch(() => {})
+          return receipt
+        },
+      }))
+      if (signal.aborted) return result
+      if (!result.thread_id?.trim() || (started || resumedThread) && result.thread_id !== (started || resumedThread))
+        throw new Error('原生会话编号不匹配。')
+      if (request && attachments?.length) requests.add(request)
+      const files = (value?.native_file_context as { files?: { id: string; sha256: string; path?: string }[] } | undefined)?.files
+      const pathRefs: AttachmentDelivery[] = Array.isArray(files) ? files.filter(file => file.path && file.id && file.sha256)
+        .map(file => ({ id: file.id, sha256: file.sha256, representation: 'path_index' })) : []
+      for (const item of [...inlineDelivery(attachments), ...pathRefs]) delivered.set(attachmentDeliveryKey(item), item)
+      completedThread = result.thread_id
+      mergeReceipts(completedThread)
+      const committed = saveIfCurrent({ thread_id: result.thread_id, completed: true, memory_delivery: memoryDelivery, context_delivery: contextDelivery, context_scene: contextScene,
+        delivered_attachments: [...delivered.values()],
+        attachment_policy: 1, attachment_history: attachmentHistory, input_turn: context?.turn, input_batch: context?.batch, attachment_requests: [...requests],
+        prompt: promptDelivery.delivered?.thread_id === result.thread_id ? promptDelivery.delivered : undefined,
+        static_context: staticContext, worker_context: workerContext })
+      reusable = !!committed && result.native_output !== false && !attachmentHistory && !pathRefs.length
+      return result
+    } finally { await finishRuntime(config, reusable && !signal.aborted) }
   } }
 }

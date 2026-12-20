@@ -2,7 +2,7 @@
  * Context-free UI primitives styled with `--dsw-alias-*` tokens.
  * Mirrors DSH ui-primitives markup and keyboard behavior without coupling to its internal package API.
  */
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type InputHTMLAttributes, type KeyboardEvent,
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type InputHTMLAttributes, type KeyboardEvent,
   type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 
@@ -128,6 +128,176 @@ export function SegmentedControl<V extends string>({ options, value, onChange, l
       title={option.title} disabled={disabled} className="dt-segment"
         onClick={() => { if (option.value !== value) onChange(option.value) }}>{option.label}</button>)}
   </div>
+}
+
+export interface SelectOption {
+  value: string
+  label: string
+  title?: string
+  disabled?: boolean
+}
+
+/** Accessible custom dropdown styled for both light and dark themes, portaled to avoid clipping. */
+export function Select({ options, value, onChange, ariaLabel, disabled = false, required = false, className, menuClassName, title, placeholder,
+  displayValue, variant = 'default', onOpen }: {
+  options: readonly SelectOption[]
+  value: string
+  onChange: (value: string) => void
+  ariaLabel?: string
+  disabled?: boolean
+  required?: boolean
+  className?: string
+  menuClassName?: string
+  title?: string
+  placeholder?: string
+  displayValue?: ReactNode
+  variant?: 'default' | 'compact' | 'inline' | 'dt'
+  onOpen?: () => void
+}) {
+  const [open, setOpen] = useState(false)
+  const rootRef = useRef<HTMLSpanElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
+  const menuId = useId()
+  const srId = useId()
+  const selected = options.find(option => option.value === value)
+  const shown = displayValue ?? selected?.label ?? placeholder ?? options[0]?.label ?? ''
+  const isPlaceholder = !selected && !!placeholder && displayValue === undefined
+
+  useEffect(() => { if (disabled) setOpen(false) }, [disabled])
+
+  const close = useCallback((restoreFocus = false) => {
+    setOpen(false)
+    if (restoreFocus) triggerRef.current?.focus()
+  }, [])
+
+  const positionMenu = useCallback(() => {
+    const trigger = triggerRef.current, menu = menuRef.current
+    if (!open || !trigger || !menu) return
+    const margin = 8, gap = 6
+    const rect = trigger.getBoundingClientRect()
+    const minWidth = Math.min(Math.max(rect.width, variant === 'inline' ? 76 : variant === 'compact' ? 148 : 132), window.innerWidth - margin * 2)
+    menu.style.minWidth = `${minWidth}px`
+    menu.style.maxWidth = `${Math.min(360, window.innerWidth - margin * 2)}px`
+    menu.style.maxHeight = ''
+    const measured = menu.getBoundingClientRect()
+    const spaceBelow = window.innerHeight - rect.bottom - gap - margin
+    const spaceAbove = rect.top - gap - margin
+    const desired = Math.min(measured.height || 180, 280)
+    const openAbove = spaceBelow < desired && spaceAbove > spaceBelow
+    const maxHeight = Math.max(112, Math.min(280, openAbove ? spaceAbove : spaceBelow))
+    menu.style.maxHeight = `${maxHeight}px`
+    const finalHeight = Math.min(measured.height || desired, maxHeight)
+    const top = openAbove
+      ? Math.max(margin, rect.top - gap - finalHeight)
+      : Math.min(window.innerHeight - margin - finalHeight, rect.bottom + gap)
+    const menuWidth = Math.max(measured.width, minWidth)
+    const left = Math.max(margin, Math.min(rect.left, window.innerWidth - margin - menuWidth))
+    menu.style.top = `${top}px`
+    menu.style.left = `${left}px`
+    menu.style.visibility = 'visible'
+    menu.dataset.placement = openAbove ? 'top' : 'bottom'
+  }, [open, variant])
+
+  useLayoutEffect(() => {
+    if (!open) return
+    positionMenu()
+    const active = menuRef.current?.querySelector<HTMLButtonElement>('[role="option"][aria-selected="true"]:not(:disabled)')
+      ?? menuRef.current?.querySelector<HTMLButtonElement>('[role="option"]:not(:disabled)')
+    active?.focus()
+    active?.scrollIntoView?.({ block: 'nearest' })
+  }, [open, positionMenu, options.length])
+
+  useEffect(() => {
+    if (!open) return
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node
+      if (!rootRef.current?.contains(target) && !menuRef.current?.contains(target)) close(false)
+    }
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        close(true)
+      }
+    }
+    const onScroll = (event: Event) => {
+      if (menuRef.current && event.target instanceof Node && menuRef.current.contains(event.target)) return
+      close(false)
+    }
+    const onResize = () => positionMenu()
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown, true)
+    window.addEventListener('scroll', onScroll, true)
+    window.addEventListener('resize', onResize)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown, true)
+      window.removeEventListener('scroll', onScroll, true)
+      window.removeEventListener('resize', onResize)
+    }
+  }, [open, close, positionMenu])
+
+  function toggle() {
+    if (disabled) return
+    if (!open) onOpen?.()
+    setOpen(current => !current)
+  }
+
+  function handleTriggerKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
+    if (disabled) return
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'F4') {
+      event.preventDefault()
+      if (!open) { onOpen?.(); setOpen(true) }
+    } else if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault()
+      toggle()
+    }
+  }
+
+  function handleMenuKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.key === 'Tab') { close(false); return }
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
+    const items = [...(menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="option"]:not(:disabled)') ?? [])]
+    if (!items.length) return
+    event.preventDefault()
+    const index = items.indexOf(document.activeElement as HTMLButtonElement)
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+      : index < 0 ? (event.key === 'ArrowDown' ? 0 : items.length - 1) : index + (event.key === 'ArrowDown' ? 1 : -1)
+    items[(next + items.length) % items.length]?.focus()
+  }
+
+  return <span ref={rootRef} className={cx('dt-select-root', `dt-select-${variant}`, open && 'is-open', disabled && 'is-disabled', className)}>
+    {ariaLabel && <span id={srId} className="dt-sr-only">{ariaLabel}</span>}
+    <select className="dt-select-native" tabIndex={-1} aria-hidden="true" aria-label={ariaLabel} value={value} disabled={disabled} required={required}
+      onPointerDown={() => onOpen?.()}
+      onKeyDown={event => { if (['ArrowDown', 'ArrowUp', 'Enter', ' ', 'F4'].includes(event.key)) onOpen?.() }}
+      onFocus={() => triggerRef.current?.focus()}
+      onClick={event => { event.preventDefault(); triggerRef.current?.focus(); toggle() }}
+      onChange={event => onChange(event.target.value)}>
+      {options.map(option => <option key={option.value} value={option.value} disabled={option.disabled} title={option.title}>{option.label}</option>)}
+    </select>
+    <button ref={triggerRef} type="button" className="dt-select-trigger" role="combobox" aria-haspopup="listbox" aria-expanded={open}
+      aria-controls={open ? menuId : undefined} aria-labelledby={ariaLabel ? srId : undefined} disabled={disabled} title={title ?? selected?.title}
+      onPointerDown={() => { if (!disabled) onOpen?.() }}
+      onClick={event => { event.preventDefault(); toggle() }}
+      onKeyDown={handleTriggerKeyDown}>
+      <span className={cx('dt-select-value', isPlaceholder && 'is-placeholder')}>{shown}</span>
+      <span className="dt-select-arrow" aria-hidden="true"><Icon name="chevron-down" size={variant === 'inline' ? 12 : 14} /></span>
+    </button>
+    {open && createPortal(<div ref={menuRef} id={menuId} role="listbox" aria-label={ariaLabel} className={cx('dt-select-menu fc-popover', menuClassName)}
+      style={{ visibility: 'hidden' }} onKeyDown={handleMenuKeyDown}>
+      {options.map(option => {
+        const active = option.value === value
+        return <button key={option.value} type="button" role="option" aria-selected={active} disabled={option.disabled} title={option.title}
+          className={cx('dt-select-option', active && 'is-selected')} tabIndex={-1}
+          onClick={() => { if (option.value !== value) onChange(option.value); close(true) }}>
+          <span className="dt-select-option-label">{option.label}</span>
+          {active && <span className="dt-select-option-check" aria-hidden="true"><Icon name="check" size={14} /></span>}
+        </button>
+      })}
+    </div>, document.body)}
+  </span>
 }
 
 export function Input({ icon, className, ...rest }: { icon?: ReactNode; className?: string } & InputHTMLAttributes<HTMLInputElement>) {

@@ -84,6 +84,15 @@ function imageType(data: Buffer): string | undefined {
   if (data.subarray(0, 4).toString() === 'RIFF' && data.subarray(8, 12).toString() === 'WEBP') return 'image/webp'
   if (/^\s*(?:<\?xml[^>]*>\s*)?<svg[\s>]/i.test(data.toString('utf8'))) return 'image/svg+xml'
 }
+export function saveImageArtifact(store: Store, scope: VisualScope, data: Buffer, name: string): VisualArtifact {
+  const owner = store.cluster.groups.get(scope.id)?.owner ?? store.get<{ owner: string }>('master-chat:' + scope.id)?.owner
+  if (!owner || owner !== scope.owner) throw new ClusterError(404, 'artifact_missing', '图片归档范围无效')
+  if (!data.length || data.length > MAX_BYTES) throw new Error('图片为空或超过 8 MiB')
+  const declared = types[extname(name).toLowerCase()]
+  if (!declared || !['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(declared)
+    || basename(name).length > 200 || imageType(data) !== declared) throw new Error('图片内容与格式不符')
+  return save(store, scope, data, name, declared)
+}
 /** Invalid resources get a visible per-block failure while the model's text remains available. */
 export function prepareVisuals(store: Store, scope: VisualScope, input: unknown, text = ''): VisualBlock[] | undefined {
   const parsed: VisualBlock[] = VisualBlocksSchema.parse(input) ?? []
@@ -108,7 +117,7 @@ export function prepareVisuals(store: Store, scope: VisualScope, input: unknown,
       if (block.source.startsWith('artifact:')) {
         const artifact = readArtifact(store, block.source.slice(9), scope.id, scope.owner)
         if (block.type === 'image' && !artifact.media_type.startsWith('image/')) throw new Error('所引用成果不是图片。')
-        return block
+        return { ...block, artifact_id: artifact.id }
       }
       if (block.type === 'image' && /^https:\/\//.test(block.source)) {
         const url = new URL(block.source)

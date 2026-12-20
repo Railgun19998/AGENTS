@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { createServer, type Server, type RequestListener } from 'node:http'
+import { enableRuntimePool, bindRuntime } from '../src/cluster/runtime-pool.ts'
 import { ProviderReasoner, providerModels } from '../src/executor/adapters/provider-reasoner.ts'
 import type { ReasoningConfiguration } from '../src/cluster/configuration-model.ts'
 import type { LiveTurn } from '../src/executor/adapters/codex-reasoner.ts'
@@ -10,6 +11,30 @@ afterEach(async () => { server?.closeAllConnections(); if (server) await new Pro
 const proxy = { mode: 'direct' as const, url: '', no_proxy: '' }
 const schema = { type: 'object', properties: { reply: { type: 'string' } }, required: ['reply'] }
 const completion = (output: unknown) => ({ id: 'supplier-completion-id', choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify(output) } }] })
+it('keeps an HTTP connection across calls and separates a changed credential', async () => {
+  const sockets: unknown[] = [], owner = {}, pool = enableRuntimePool(owner)
+  const url = await endpoint(async (req, res) => {
+    sockets.push(req.socket)
+    for await (const _ of req) { /* drain */ }
+    res.end(JSON.stringify(completion({ reply: 'ok' })))
+  })
+  const settings = configuration(url)
+  bindRuntime(owner, settings, 'chat', 'http')
+  let key = 'one'
+  const adapter = new ProviderReasoner({ apiKey: () => key })
+  const run = async () => {
+    await adapter.run('orchestrator', 'hello', schema, new AbortController().signal, settings)
+    await new Promise(resolve => setTimeout(resolve, 15))
+  }
+  try {
+    await run(); await run()
+    key = 'two'; await run()
+    expect(sockets).toHaveLength(3)
+    expect(sockets[0]).toBe(sockets[1])
+    expect(sockets[1]).not.toBe(sockets[2])
+  } finally { await pool.close() }
+})
+
 it('continues a strict JSON intermediate action inside the same API history instead of restarting the business call', async () => {
   const requests: any[] = [], emit = vi.fn(), action = { action: 'emit_user_message', id: 'hello', reply_to_input_id: 'root', text: '你好。', completes_input: false }
   const url = await endpoint(async (req, res) => {
@@ -107,7 +132,7 @@ it('prefers native effort metadata and excludes invalid levels or unadvertised d
   expect(result.models.map(model => model.reasoning_status)).toEqual(['unsupported', 'unknown', 'supported'])
   for (const model of result.models) expect(model.default_reasoning_effort).toBeUndefined()
 })
-it('passes a custom role and its actual duty description into the model instructions', async () => {
+it('keeps custom routing descriptions out of model instructions', async () => {
   let instructions = ''
   const url = await endpoint(async (req, res) => {
     const chunks = []; for await (const chunk of req) chunks.push(chunk)
@@ -117,7 +142,8 @@ it('passes a custom role and its actual duty description into the model instruct
   const config = configuration(url)
   Object.assign(config.agent, { role: '材料核查', description: '核对实验温度与数据来源', agent_md: '保留原始记录' })
   await new ProviderReasoner({ apiKey: () => 'fixture' }).run('材料核查', '核查', schema, new AbortController().signal, config)
-  for (const text of ['材料核查', '核对实验温度与数据来源', '保留原始记录', '用户交流统一由总控负责']) expect(instructions).toContain(text)
+  for (const text of ['保留原始记录', '用户沟通与决策确认由总控负责']) expect(instructions).toContain(text)
+  expect(instructions).not.toContain('核对实验温度与数据来源')
 })
 it('uses the chosen endpoint, key and arbitrary Agent model with instructions, JSON mode and no native tools', async () => {
   let request: any, authorization: string | undefined, path: string | undefined

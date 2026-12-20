@@ -4,6 +4,7 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Engine } from '../core/engine.ts'
 import { ClusterError } from '../cluster/model.ts'
+import { enableRuntimePool } from '../cluster/runtime-pool.ts'
 import { Store } from './store.ts'
 import { clusterRoutes } from './cluster-http.ts'
 import { managementHandler } from './http.ts'
@@ -15,11 +16,15 @@ import { HealthBoard } from '../infra/health.ts'
 import { NativeDispatcher } from '../executor/dispatcher.ts'
 import { LocalAssets } from './local-assets.ts'
 import { QQBridge } from '../cluster/qq-bridge.ts'
+import { ClusterSettings } from '../cluster/configuration.ts'
+import { AppUpdater } from '../cluster/app-update.ts'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const port = Number(process.env.CLUSTER_LOCAL_PORT ?? 4178)
 if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('CLUSTER_LOCAL_PORT must be an integer between 1024 and 65535')
 const store = new Store(resolve(process.env.CLUSTER_LOCAL_DATA_DIR ?? resolve(root, 'data'), 'orchestrator.sqlite'))
+const runtimes = enableRuntimePool(store)
+const drain = async () => { await effects.drain(); await runtimes.close(); store.close() }
 const effects = new Effects(store, new HealthBoard())
 const native = new NativeDispatcher(store, effects, undefined, resolve(root, '..', '.env.local'))
 const unavailable = () => { throw new ClusterError(503, 'runtime_unverified', 'Local runtime adapters have not been accepted; no external action was dispatched.') }
@@ -28,9 +33,18 @@ const engine = new Engine({ repo: store, policy: () => ({ version: 'local-develo
   scope: { scope: () => ({ listened: false, reason: 'localUsesExplicitCommands' }) }, assessor: { request: unavailable },
   executor: native.port, clusterExecution: native.policy, outbox: { send: unavailable, status: () => undefined, withdraw: () => {} } })
 native.attach(engine)
-const orchestrator = new Orchestrator(store, engine, new CodexReasoner({ directory: resolve(root, 'planning') }), new AgyReasoner({ directory: resolve(root, 'planning') }), effects, resolve(root, '..', '.env.local'))
-const qq = new QQBridge(store, engine, orchestrator, effects, resolve(root, '..', '.env.local'), native)
-const handle = managementHandler(clusterRoutes(store, engine, orchestrator, resolve(root, '..', '.env.local'), native, qq), port)
+const superagentDir = resolve(root, '..')
+const secretsFile = resolve(superagentDir, '.env.local')
+const orchestrator = new Orchestrator(store, engine, new CodexReasoner({ directory: resolve(root, 'planning') }), new AgyReasoner({ directory: resolve(root, 'planning') }), effects, secretsFile)
+const qq = new QQBridge(store, engine, orchestrator, effects, secretsFile, native)
+let stopHost = () => {}
+const updater = new AppUpdater(store, new ClusterSettings(store, secretsFile), {
+  superagentDir,
+  projectRoot: resolve(superagentDir, '..'),
+  port,
+  onRestartRequired: () => { setTimeout(() => stopHost(), 350) },
+})
+const handle = managementHandler(clusterRoutes(store, engine, orchestrator, secretsFile, native, qq, updater), port)
 store.cluster.attachments.recoverUploads(); native.recover(); effects.start()
 const tick = setInterval(() => effects.kick(), 1000)
 orchestrator.recover()
@@ -48,10 +62,24 @@ const server = createServer((req, res) => {
   if (path === '/' || path === '/index.html') { res.writeHead(200, { ...headers, 'content-type': 'text/html; charset=utf-8' }); res.end(html) }
   else if (!assets.serve(path, req, res, headers)) { res.writeHead(404); res.end() }
 })
+let updateStartupTimer: ReturnType<typeof setTimeout> | undefined
+let updateIntervalTimer: ReturnType<typeof setInterval> | undefined
+const clearUpdateTimers = () => {
+  if (updateStartupTimer) { clearTimeout(updateStartupTimer); updateStartupTimer = undefined }
+  if (updateIntervalTimer) { clearInterval(updateIntervalTimer); updateIntervalTimer = undefined }
+}
 server.on('error', error => {
-  console.error(error.message); clearInterval(tick); qq.close(); native.close(); orchestrator.close()
-  void effects.drain().then(() => store.close()); process.exitCode = 1
+  console.error(error.message); clearInterval(tick); clearUpdateTimers(); qq.close(); native.close(); orchestrator.close()
+  void drain(); process.exitCode = 1
 })
-server.listen(port, '127.0.0.1', () => { qq.start(); console.log(`Agent Cluster: http://127.0.0.1:${port}\nNative execution requires approved Agent snapshots and project scope; local access only.`) })
-const stop = () => { clearInterval(tick); qq.close(); native.close(); orchestrator.close(); server.close(() => { void effects.drain().then(() => store.close()) }) }
+server.listen(port, '127.0.0.1', () => {
+  qq.start()
+  updateStartupTimer = setTimeout(() => { void updater.check(true).catch(() => {}) }, 5000)
+  updateStartupTimer.unref()
+  updateIntervalTimer = setInterval(() => { void updater.check(true).catch(() => {}) }, 6 * 60 * 60 * 1000)
+  updateIntervalTimer.unref()
+  console.log(`Agent Cluster: http://127.0.0.1:${port}\nNative execution requires approved Agent snapshots and project scope; local access only.`)
+})
+const stop = () => { clearInterval(tick); clearUpdateTimers(); qq.close(); native.close(); orchestrator.close(); server.close(() => { void drain() }) }
+stopHost = stop
 process.once('SIGINT', stop); process.once('SIGTERM', stop)

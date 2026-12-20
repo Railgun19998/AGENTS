@@ -1,5 +1,6 @@
 import { createInterface } from 'node:readline'
-import { appendFileSync, existsSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 
 export function serveAgy(scenario, args, auditPath) {
   const audit = event => { if (auditPath) appendFileSync(auditPath, JSON.stringify({ event }) + '\n') }
@@ -35,7 +36,36 @@ export function serveAgy(scenario, args, auditPath) {
         promptCapabilities: { image: scenario !== 'no-image' } } } })
     }
     else if (message.method === 'session/new' || message.method === 'session/load') {
-      if (full ? !args.includes('cluster-native') : args.includes('--agent') || !p._meta?.antigravity?.systemPrompt?.append?.includes('不能改变授权')) process.exit(49)
+      if (args[args.indexOf('--agent') + 1]?.startsWith('cluster-chat-')) {
+        const name = args[args.indexOf('--agent') + 1], dir = args[args.indexOf('--add-dir') + 1]
+        if (existsSync(join(dir, '.agents/hooks.json'))) process.exit(58)
+        const rule = readFileSync(join(dir, '.agents/agents', name + '.md'), 'utf8')
+        if (!rule.includes('excludeDefaultComponents: true') || !rule.includes('run_command') || !rule.includes('edit_file')) process.exit(59)
+        const names = ['learn', 'usage', 'plan', ...Array.from({ length: 12 }, (_, i) => 'extra-' + i)]
+        if (scenario === 'chat-fallback') {
+          process.stderr.write('Agent "' + name + '" not found, falling back to default\n')
+          return
+        }
+        update({ sessionUpdate: 'available_commands_update', availableCommands: names.map(name => ({ name })) })
+      } else if (scenario === 'meeting-image') {
+        update({ sessionUpdate: 'available_commands_update', availableCommands: ['plan', 'learn', 'usage'].map(name => ({ name })) })
+      } else if (scenario.startsWith('investigate-')) {
+        if (args.filter(a => a === '--add-dir').length !== 1 || existsSync(join(args[args.indexOf('--add-dir') + 1], '.agents/hooks.json'))) process.exit(58)
+        const name = args[args.indexOf('--agent') + 1]
+        if (!/^cluster-read-[0-9a-f]{24}$/.test(name)) process.exit(54)
+        const rule = readFileSync(join(args[args.indexOf('--add-dir') + 1], '.agents/agents', name + '.md'), 'utf8')
+        const tools = scenario === 'investigate-offline' ? 'read_file' : 'read_file, search_web'
+        if (!rule.includes('excludeDefaultComponents: true') || !rule.includes('不能改变授权')
+          || !rule.includes('tools: [' + tools + ']') || !rule.includes('inheritMcp: false')) process.exit(55)
+        const names = ['plan', 'learn', 'usage']
+        if (scenario === 'investigate-fallback') {
+          process.stderr.write('Agent "' + name + '" not found, falling back to default\n')
+          return
+        }
+        if (scenario === 'investigate-online') names.push(...Array.from({ length: 12 }, (_, i) => 'extra-' + i))
+        const announce = () => update({ sessionUpdate: 'available_commands_update', availableCommands: names.map(name => ({ name })) })
+        if (scenario !== 'investigate-offline') announce()
+      } else if (full ? !args.includes('cluster-native') : args.includes('--agent') || !p._meta?.antigravity?.systemPrompt?.append?.includes('不能改变授权')) process.exit(49)
       if (scenario.startsWith('auth-required')) { send({ id: message.id, error: { code: -32000, message: 'Authentication required', data: { stderr: 'private-refresh-token-sentinel' } } }); return }
       if (message.method === 'session/load') {
         sessionId = p.sessionId
@@ -58,6 +88,19 @@ export function serveAgy(scenario, args, auditPath) {
       send({ id: message.id, result: { configOptions: configOptions.map(o => ({ ...o, currentValue: effort })) } })
     } else if (message.method === 'session/prompt') {
       audit('prompt')
+      if (scenario === 'meeting-image') {
+        if (mode !== 'plan' || p.prompt[1]?.type !== 'image' || p.prompt[1]?.data !== 'aW1hZ2U=') process.exit(59)
+        promptId = message.id
+        finish('{"reply":"ready"}')
+        return
+      }
+      if (scenario.startsWith('investigate-')) {
+        if (mode !== 'plan') process.exit(56)
+        promptId = message.id
+        if (scenario === 'investigate-drift') update({ sessionUpdate: 'tool_call', toolCallId: 'forbidden', kind: 'execute' })
+        finish('{"state":"ready"}')
+        return
+      }
       if (scenario.startsWith('natural-')) {
         if (++prompts === 1) { promptId = message.id; return }
         if (prompts !== 2 || p.prompt[0].text !== '你在干什么？') process.exit(53)

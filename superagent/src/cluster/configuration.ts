@@ -4,13 +4,14 @@ import { execFile } from 'node:child_process'
 import { dirname, isAbsolute, join } from 'node:path'
 import { promisify } from 'node:util'
 import { z } from 'zod'
+import { runtimePool } from './runtime-pool.ts'
 import { record, family } from '../kv.ts'
 import type { Store } from '../app/store.ts'
 import { digest } from './engine.ts'
 import { ClusterError, ROLES, RUNTIME_PROFILES, isApiRuntime, isLocalRuntime, type RuntimeId, type RuntimeProfile, type CommandIdentity } from './model.ts'
 import { ROLE_DESCRIPTIONS, ROLE_NAMES, type AgentProfile, type ClusterConfiguration, type RuntimeConfiguration,
   type ConnectionCheck, type ReasoningConfiguration, type HarnessSettings } from './configuration-model.ts'
-import { CodexReasoner, ROLE_INSTRUCTIONS } from '../executor/adapters/codex-reasoner.ts'
+import { CodexReasoner } from '../executor/adapters/codex-reasoner.ts'
 import { AgyReasoner } from '../executor/adapters/agy-reasoner.ts'
 import { ProviderReasoner, providerModels } from '../executor/adapters/provider-reasoner.ts'
 import { DEFAULT_PROXY, runtimeEnvironment } from './network.ts'
@@ -23,7 +24,7 @@ import type { AgentModels, RuntimeModels, RuntimeCatalog } from './configuration
 import { runtimeModels } from './runtime-models.ts'
 import { AgentRoleSchema, RuntimeIdSchema } from './schema.ts'
 import { PermissionModeSchema } from './workflow-permissions.ts'
-import { defaultAgentMd, masterAgentMd, LEGACY_DESCRIPTIONS, LEGACY_INSTRUCTIONS, PLANNER_DEFAULT_INSTRUCTIONS } from './agent-defaults.ts'
+import { defaultAgentMd, masterAgentMd, LEGACY_DESCRIPTIONS, workerAgentMd, PLANNER_DEFAULT_INSTRUCTIONS } from './agent-defaults.ts'
 import { DshReasoner } from '../executor/adapters/dsh-reasoner.ts'
 import { runtimeUsage, type UsageSource } from './runtime-usage.ts'
 import type { ProviderUsage } from './usage-model.ts'
@@ -82,8 +83,10 @@ export class ClusterSettings {
     this.secrets = new RuntimeSecrets(secretsFile ?? join(dirname(String(store.db.prepare('PRAGMA database_list').get()!.file)), '.env.local'))
   }
   read(): ClusterConfiguration {
-    const settings: ClusterConfiguration = this.store.get(key) ?? { runtimes: {}, agents: ROLES.map(role => ({ id: role, version: 0, role, name: ROLE_NAMES[role]!,
-      description: ROLE_DESCRIPTIONS[role]!, runtime: 'codex_app_server', model: '', enabled: true, agent_md: ROLE_INSTRUCTIONS[role]!, skills: [], prompts: [] })) }
+    const settings: ClusterConfiguration = this.store.get(key) ?? { runtimes: {}, agents: ROLES.map(role => {
+      const fields = { role, name: ROLE_NAMES[role]!, description: ROLE_DESCRIPTIONS[role]!, runtime: 'codex_app_server' as const, model: '' }
+      return { ...fields, id: role, version: 0, enabled: true, agent_md: defaultAgentMd(fields), skills: [], prompts: [] }
+    }) }
     // A meeting participant is never a candidate for a work item, even with a custom role of the same name.
     if (!settings.agents.some(agent => agent.id === 'planner')) {
       const master = settings.agents.find(agent => agent.id === 'orchestrator')!
@@ -93,10 +96,9 @@ export class ClusterSettings {
         agent_md: PLANNER_DEFAULT_INSTRUCTIONS })
     }
     return { ...settings, agents: settings.agents.map(agent => ({ ...agent,
-      name: agent.role === 'reporter' && agent.name === '汇报' ? ROLE_NAMES.reporter! : agent.name,
       description: Object.hasOwn(LEGACY_DESCRIPTIONS, agent.role) && LEGACY_DESCRIPTIONS[agent.role]!.includes(agent.description) ? ROLE_DESCRIPTIONS[agent.role]! : agent.description,
       agent_md: agent.role === 'orchestrator' ? masterAgentMd(agent, settings.runtimes[agent.runtime]?.model)
-        : Object.hasOwn(LEGACY_INSTRUCTIONS, agent.role) && LEGACY_INSTRUCTIONS[agent.role]!.includes(agent.agent_md) ? ROLE_INSTRUCTIONS[agent.role]! : agent.agent_md })) }
+        : workerAgentMd(agent, settings.runtimes[agent.runtime]?.model) })) }
   }
   agents(): AgentProfile[] { return this.read().agents.filter(agent => agent.id !== 'planner') }
   private agent(id: string): AgentProfile {
@@ -365,6 +367,7 @@ export class ClusterSettings {
       const settings = this.read(), result = apply(settings)
       this.store.set(key, settings)
       this.store.set(receipts(identity.actor, identity.idempotency_key), { hash, result })
+      this.store.afterCommit(() => runtimePool(this.store)?.invalidate())
       return result
     })
   }

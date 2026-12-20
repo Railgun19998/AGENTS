@@ -68,7 +68,7 @@ it('supports mention-only discussion, returning a non-authorizing note and delet
   expect((await post('meetings/' + m.id, { action: 'delete', expected_version: m.version + 1 })).status).toBe(200)
   expect(host.orchestrator.meetings.list(project_id, owner)).toHaveLength(0)
 })
-it('interrupts a pending call, rejects late output and enforces a bounded discussion', async () => {
+it('interrupts a pending call on pause, rejects late output and enforces a bounded discussion', async () => {
   let release!: () => void
   const run = vi.fn<Reasoner['run']>(async (_role, input) => {
     if (JSON.parse(input).transcript.length === 1) { await new Promise<void>(r => { release = r }); return reply(ready) }
@@ -77,7 +77,9 @@ it('interrupts a pending call, rejects late output and enforces a bounded discus
   host = clusterHost({ run })
   const { body } = await post('meetings', { project_id, text: '讨论', budget: 2 })
   await vi.waitFor(() => expect(release).toBeTypeOf('function'))
-  await post('meetings/' + body.id, { action: 'send', expected_version: body.version, text: '补充条件' })
+  const paused = await post('meetings/' + body.id, { action: 'pause', expected_version: body.version })
+  expect(paused.status).toBe(200)
+  await post('meetings/' + body.id, { action: 'send', expected_version: paused.body.version, text: '补充条件' })
   release()
   const m = await wait(body.id, 'paused')
   expect(m.entries.map(e => e.text)).toEqual(['讨论', '补充条件', '补充观点', '补充观点'])

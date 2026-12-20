@@ -2,7 +2,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { usePoll } from './api.ts'
 import { usePanel } from './provider.tsx'
-import { Button, Icon, Input, Modal } from './controls.tsx'
+import { Button, Icon, Input, Modal, Select } from './controls.tsx'
 import { Message, useMutation } from './cluster-actions.tsx'
 import { roleName } from '../cluster/configuration-model.ts'
 import { taskTitle, type ExecutionScope, type NativeRequest, type TaskGroupDetail } from '../cluster/model.ts'
@@ -27,10 +27,14 @@ export function EnvelopeEditor({ detail, changed, onBusyChange }: { detail: Task
     <h3>准备执行范围</h3>
     <p>项目执行环境：{projectEnvironmentLabel(project?.environment)}</p>
     <Message>确认后，各工作项使用已保存的 Agent 配置和运行时原生工具。缺少入口或能力时会显示具体原因。</Message>
-    <div className="fc-form-grid"><label>执行入口<select value={runtime} onChange={event => setRuntime(event.target.value as ExecutionScope['runtime'])}><option value="agent_profiles">按各 Agent 的运行时配置</option>{profiles.data?.map(profile => <option key={profile.id} value={profile.id}>{profile.label}</option>)}</select></label>
+    <div className="fc-form-grid"><label>执行入口<Select value={runtime}
+      options={[{ value: 'agent_profiles', label: '按各 Agent 的运行时配置' }, ...(profiles.data?.map(profile => ({ value: profile.id, label: profile.label })) ?? [])]}
+      onChange={next => setRuntime(next as ExecutionScope['runtime'])} /></label>
       <label>后台并发上限<Input type="number" min={1} max={8} required value={workers} onChange={event => setWorkers(Number(event.target.value))} /></label></div>
     <label>工作目录<Input required value={directory} placeholder="C:\Projects\your-project" onChange={event => setDirectory(event.target.value)} /></label>
-    <label>允许的工具<select value={tools} onChange={event => setTools(event.target.value)}><option value="native">运行时原生工具（含已配置的 MCP 与插件）</option><option value="native-read-only">运行时原生工具 · 只读模式</option></select></label>
+    <label>允许的工具<Select value={tools}
+      options={[{ value: 'native', label: '运行时原生工具（含已配置的 MCP 与插件）' }, { value: 'native-read-only', label: '运行时原生工具 · 只读模式' }]}
+      onChange={setTools} /></label>
     <label><input type="checkbox" checked={network} onChange={event => setNetwork(event.target.checked)} />允许工具联网并使用已配置的 MCP / 插件</label>
     <small>禁网工具按运行时限制。Claude 在本机 / Conda 下支持项目内文件读取、搜索及按授权编辑，命令和联网集成不启用；Codex 保留原生沙箱内的文件与命令工具。</small>
     <label>对外数据范围<textarea required rows={3} value={external} maxLength={2000} onChange={event => setExternal(event.target.value)} /></label>

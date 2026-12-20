@@ -50,6 +50,20 @@ beforeEach(() => {
   })
 })
 afterEach(() => { act(() => root.unmount()); container.remove(); host.close(); vi.unstubAllGlobals() })
+it('clears optimistic queue status on failed and successful replies without resending', async () => {
+  host.close()
+  const run = vi.fn().mockRejectedValueOnce(new Error('AGY 未加载指定的 Agent，已停止调用，本轮内容尚未发送。'))
+    .mockResolvedValueOnce({ thread_id: 'fresh', turn_id: 'next', output: { title: '测试', reply: '第二轮已处理' } })
+  host = clusterHost({ run })
+  await render(); await type('第一次'); await click('发送指令')
+  await vi.waitFor(async () => { await refresh(); expect(document.body.textContent).toContain('AGY 未加载指定的 Agent') })
+  expect(document.body.textContent).not.toContain('排队中')
+  expect(run).toHaveBeenCalledTimes(1)
+  await type('第二次'); await click('发送指令')
+  await vi.waitFor(async () => { await refresh(); expect(document.body.textContent).toContain('第二轮已处理') })
+  expect(document.body.textContent).not.toContain('排队中')
+  expect(run).toHaveBeenCalledTimes(2)
+})
 it('shows each linked-chat source message once, retaining distinct identical texts and QQ delivery status', async () => {
   host.close()
   host = clusterHost({ run: async () => ({ thread_id: 'linked-chat', turn_id: crypto.randomUUID(), output: { title: '旧聊天', reply: '相同答复' } }) })
@@ -263,7 +277,7 @@ it('opens the newly created chat with its history controls even when the shared 
   projectChats()
   await render(); await click('测试项目 · 任务中心'); await click('新任务')
   expect(document.querySelector('.fc-command-hero')).toBeTruthy()
-  expect(button('历史对话')).toBeTruthy()
+  expect(button('历史对话')).toBeUndefined()
   const original = globalThis.fetch
   let release!: () => Promise<void>
   vi.stubGlobal('fetch', (path: string, init?: RequestInit) => path === '/orchestrator/api/conversations' && init?.method === 'GET'

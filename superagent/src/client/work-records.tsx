@@ -4,10 +4,10 @@ import { roleName, type AgentProfile } from '../cluster/configuration-model.ts'
 import type { ClusterEvent, TaskGroupDetail } from '../cluster/model.ts'
 import { usePoll } from './api.ts'
 import { usePanel } from './provider.tsx'
-import { Button } from './controls.tsx'
+import { Button, Select } from './controls.tsx'
 
 const EVENT_NAMES: Record<string, string> = { 'task.created': '已创建任务', 'task.project_assigned': '已关联项目',
-  'file.write_waiting': '文件写入冲突，已排队', 'file.write_acquired': '已取得文件使用责任',
+  'file.write_waiting': '文件写入冲突，已排队', 'file.write_acquired': '已取得文件使用责任', 'file.undeclared_observed': '观察到声明范围外的文件变化（未阻断）',
   'delivery.recorded': '已登记成果或验收证据', 'delivery.completed': '用户已确认交付并完成任务', 'delivery.rejected': '用户已退回交付',
   'plan.revised': '已保存计划版本', 'execution.prepared': '已保存执行范围', 'execution.scheduled': '已安排执行',
   'execution.blocked': '执行等待处理', 'execution.finished': '工作项执行已结束', 'execution.resuming': '正在恢复执行',
@@ -76,7 +76,7 @@ function EventRow({ event, owner }: { event: ClusterEvent; owner?: Member }) {
   return <li data-event-seq={event.seq}><span aria-hidden="true" /><div>
     <strong>{EVENT_NAMES[event.type] ?? event.type}{stage ? ` · ${STAGES[stage] ?? stage}` : ''}</strong>
     <p>{owner && `${owner.name} · `}{date(event.at)} · 任务版本 {event.version} · #{event.seq}</p>
-    {event.type === 'file.write_waiting' && <p>{String(event.data.reason)}</p>}
+    {(event.type === 'file.write_waiting' || event.type === 'file.undeclared_observed') && <p>{String(event.data.reason)}</p>}
     {(event.type.startsWith('native.') || event.type.startsWith('steering.')) && <details>
       <summary>{event.type.startsWith('steering.') ? '查看引导原文、接收方和结果' : '查看原生执行记录'}</summary>
       <pre className="fc-preserve">{JSON.stringify(event.data, null, 2)}</pre>
@@ -125,9 +125,9 @@ export function WorkRecords({ detail, agents = [], notice }: { detail: TaskGroup
   }
   return <section className="fc-card fc-work-records" aria-label="工作记录">
     <div className="fc-section-heading"><h3>工作记录</h3><label className="fc-record-view">查看方式
-      <select aria-label="工作记录展示方式" value={view} onChange={event => setView(event.target.value)}>
-        <option value="agent">按 Agent 分类</option><option value="time">按时间查看</option>
-      </select>
+      <Select ariaLabel="工作记录展示方式" value={view}
+        options={[{ value: 'agent', label: '按 Agent 分类' }, { value: 'time', label: '按时间查看' }]}
+        onChange={setView} />
     </label></div>
     {notice}
     {!rows.length ? <p>暂无工作记录。</p> : view === 'time'

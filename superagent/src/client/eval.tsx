@@ -4,7 +4,7 @@ import { ADMISSION_DEFAULTS, ADMISSION_OPTIONS, type Admission, type AdmissionCe
 import type { AdmissionRowView } from '../sources/kind.ts'
 import { LIMITS } from '../limits.ts'
 import { DECISION_FILTERS, DECISION_KINDS, usePoll, type DecisionFilter, type Settings, type SourceView } from './api.ts'
-import { Button, DisclosureRow, Icon, InfoTip, Input, Pill, SegmentedControl, Switch } from './controls.tsx'
+import { Button, DisclosureRow, Icon, InfoTip, Input, Pill, SegmentedControl, Select, Switch } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
 import { useAction, usePanel } from './provider.tsx'
 import { DecisionLine } from './rows.tsx'
@@ -108,10 +108,9 @@ function AdmissionTable({ rows, labels, table, explicit, onChange }: {
     const value = table[row.id]?.[cell] ?? ADMISSION_DEFAULTS[cell]
     // Reserve a fixed-width slot for the warning icon so selecting a value never shifts column widths.
     return <td key={cell}><span className="dt-admission-cell">
-      <select className="dt-select" aria-label={`${name(row)} · ${t(`admissionCell.${cell}`)}`} value={value} onChange={event => set(row.id,
-        cell, event.target.value as Admission)}>
-        {ADMISSION_OPTIONS[cell].map(option => <option key={option} value={option}>{t(`admissionValue.${option}`)}</option>)}
-      </select>
+      <Select variant="dt" className="dt-select" ariaLabel={`${name(row)} · ${t(`admissionCell.${cell}`)}`} value={value}
+        options={ADMISSION_OPTIONS[cell].map(option => ({ value: option, label: t(`admissionValue.${option}`) }))}
+        onChange={next => set(row.id, cell, next as Admission)} />
       <span className="dt-admission-slot">{cell === 'unlistedAddressed' && value === 'explicit' && <InfoTip
         text={t('admissionAnyoneWarning')} icon="alert" warn />}</span>
     </span></td>

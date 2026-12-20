@@ -291,6 +291,10 @@ const ticketOf = (id: string) =>
 const SourceSave = z.object({ enabled: z.boolean(), config: z.unknown() })
 
 const ROUTES: { [K in keyof Api]: Route<K> } = {
+  'GET app-update': { answer: () => ({ supported: true, repo: 'Railgun19998/AGENTS', current_version: '1.3.1', runtime_major: 22, lockfile_sha256: null, config: { mirror_url: '', version: 0 }, phase: 'idle' }) },
+  'PUT app-update/config': { body: true, answer: () => refuse(500, 'Use the app-update fixture') },
+  'POST app-update/check': { body: true, answer: () => refuse(500, 'Use the app-update fixture') },
+  'POST app-update/apply': { body: true, answer: () => refuse(500, 'Use the app-update fixture') },
   'GET qq-bot': { answer: () => ({ config: { enabled: false, app_id: '', sandbox: false, version: 0 }, secret_configured: false, connection: 'disabled',
     capabilities: { authentication: 'unknown', c2c: 'unknown', markdown: 'unknown', keyboard: 'unknown', proactive: 'unknown', reference: 'unknown', image_receive: 'unknown', image_send: 'unknown', file_receive: 'unknown', file_send: 'unknown' }, deliveries: [], records: [] }) },
   'PUT qq-bot': { body: true, answer: () => refuse(500, 'Use the QQ integration fixture') },
@@ -311,6 +315,8 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET meetings/:id': { answer: () => refuse(404, 'Meeting missing') },
   'POST meetings': { body: true, answer: () => refuse(400, 'Use the cluster integration fixture') },
   'POST meetings/:id': { body: true, answer: () => refuse(404, 'Meeting missing') },
+  'POST meetings/:id/messages/:messageId/steer': { body: true, answer: () => refuse(409, 'No queued message') },
+  'POST meetings/:id/messages/:messageId/withdraw': { body: true, answer: () => refuse(409, 'No queued message') },
   'GET conversations': { answer: () => ({ items: [] }) },
   'GET attachment-runs/:id': { answer: () => [] },
   'POST attachment-runs/:id/:input/control': { body: true, answer: () => refuse(404, 'Attachment run missing') },

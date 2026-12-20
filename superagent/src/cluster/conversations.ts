@@ -1,5 +1,6 @@
 /** Persistent master chats are independent of the task state machine. */
 import { randomUUID } from 'node:crypto'
+import { runtimePool } from './runtime-pool.ts'
 import { z } from 'zod'
 import type { Store } from '../app/store.ts'
 import type { Effects } from '../app/effects.ts'
@@ -19,6 +20,7 @@ import type { ProjectMemory } from './project-memory.ts'
 import { SkillActionSchema, SKILL_PROTOCOL } from './skills.ts'
 import { CHAT_VISUAL_PROTOCOL, type VisualBlock } from './visual-model.ts'
 import { prepareVisuals, purgeVisuals } from './visuals.ts'
+import { AgyNativeImageCapture } from '../executor/adapters/agy-native-images.ts'
 import { ChatTools, type ChatToolAnswer, type ChatToolState } from './chat-tools.ts'
 import { MASTER_CHAT_INSTRUCTIONS, HISTORY_PROTOCOL, RESULT_REPORTING_INSTRUCTIONS } from './master-prompts.ts'
 import { hasProjectHistory, persistentReasoner, pinChatRules } from './runtime-session.ts'
@@ -110,6 +112,7 @@ function purgeChatRecords(store: Store, owned: Conversation[], owner: string, wh
     store.delete('cluster-memory-candidate:' + chat.id)
     store.delete('master-chat-memory-index:' + chat.id)
     purgeFileChanges(store, chat.id)
+    store.afterCommit(() => runtimePool(store)?.invalidate(chat.id))
     store.delete('master-chat-tools:' + chat.id)
     store.delete('cluster-chat-rules:' + chat.id + ':master')
     for (const key of store.keys('cluster-runtime-session:' + chat.id + ':')) store.delete(key)
@@ -218,6 +221,7 @@ export class Conversations {
       memory.forgetSources(chat.project_id, identity.actor, ids)
       if (this.saved(id)) purgeChatRecords(this.store, [chat], identity.actor, false)
       for (const scope of ids) {
+        this.store.afterCommit(() => runtimePool(this.store)?.invalidate(scope))
         for (const prefix of ['cluster-runtime-session:', 'cluster-runtime-generation:'])
           for (const key of this.store.keys(prefix + scope + ':')) this.store.delete(key)
       }
@@ -551,10 +555,18 @@ export class Conversations {
       const projectEnabled = !!chat.project_id && !project?.deleted_at
       const enabled = hasProjectHistory(this.store, chat)
       const team = (!chat.project_id || projectEnabled) && !message.qq ? settings.agents().filter(agent => agent.enabled && agent.id !== 'orchestrator')
-        .map(({ id, role, name, description, runtime, model }) => ({ id, role, name, description, runtime, model: model || settings.runtime(runtime).model })) : []
+        .map(agent => ({ id: agent.id, role: agent.role, name: agent.name, description: agent.description,
+          runtime: agent.runtime, model: agent.model || settings.runtime(agent.runtime).model,
+          skills: settings.resolveAgentSkills(agent).skills.map(skill => ({ name: skill.name })) })) : []
       const consultEnabled = !!this.consultations && team.length > 0
       const plannerAgent = settings.read().agents.find(agent => agent.id === 'planner')
       const plannerAvailable = !!this.meetings && !message.qq && !!plannerAgent?.enabled && (!chat.project_id || projectEnabled)
+      const agyImages = master.runtime === 'antigravity_cli' && networkAccess && !native.read_only
+        ? new AgyNativeImageCapture() : undefined
+      const chatNative = agyImages ? { ...native, event: (type: string, data: Record<string, unknown>, thread?: string) => {
+        native.event(type, data, thread)
+        agyImages.event(type, data, thread)
+      } } : native
       const schema = markHostEnvelope({ type: 'object', additionalProperties: false, properties: { response: { anyOf: [
         z.toJSONSchema(ChatOutputSchema),
         ...(team.length ? [z.toJSONSchema(TeamRequest)] : []),
@@ -594,12 +606,12 @@ export class Conversations {
         ...(team.length || plannerAvailable ? { collaboration_capabilities: capabilities } : {}),
         ...(existingConsultations.length || consultationNotices.length ? { consultation_results: [...existingConsultations, ...consultationNotices] } : {}),
         ...(masterNotes ? { master_parallel_notes: masterNotes } : {}),
-        ...(team.length ? { available_agents: team, delegation: '普通对话中由你自主判断处理方式（禁止通过关键词机械触发，严格尊重用户明确指定成员、独立完成、禁止委派或暂不执行的要求）：1) 简单或独立任务直接用自身工具完成；2) 需要已启用子 Agent 协助只读分析、文献检索、代码审阅或交叉核查时，返回 action=consult_agents（支持并行，mode="continue" 可边等边继续自己的工作，随后用 action=wait_consultations 回收结果；无需开启规划模式或正式计划）；3) 需要与规划 Agent 讨论路线或设计取舍且规划 Agent 可用时，返回 action=invite_planner 在会议室发起讨论；4) 需要多角色写入文件、依赖编排或正式交付时，返回 action=request_team 与 reason 起草待审批正式计划。禁止调用运行时原生子 Agent 工具。' } : {}),
+        ...(team.length ? { available_agents: team, delegation: '按 available_agents 中的成员职责与专长选人。并行协作后用 action=wait_consultations 回收结果，request_team 须附 reason。禁止调用运行时原生子 Agent 工具。' } : {}),
         instruction: MASTER_CHAT_INSTRUCTIONS, reporting_instruction: RESULT_REPORTING_INSTRUCTIONS,
         }), schema, signal, { ...reasoning(), on_progress: progress.push, input_id: message.id, output_finalized_by_host: true, mode: 'agent', prompt_purpose: 'chat',
           context_protocol: [CURRENT_MEMORY_PROTOCOL, enabled ? HISTORY_PROTOCOL : '', SKILL_PROTOCOL, CHAT_VISUAL_PROTOCOL,
             consultEnabled ? CONSULTATION_PROTOCOL : '', plannerAvailable ? INVITE_PLANNER_PROTOCOL : ''].filter(Boolean).join('\n'),
-          attachments: inputs }, native])
+          attachments: inputs }, chatNative])
         if (signal.aborted || this.store.get(key)?.state !== 'running') return
         if (result.output && typeof result.output === 'object' && 'response' in result.output) result = { ...result, output: result.output.response }
         if (consultEnabled) {
@@ -679,8 +691,11 @@ export class Conversations {
       this.store.atomic(() => {
         const files = finishFiles?.()
         if (files) message.file_changes_ref = bindFileChanges(this.store, id, chat.owner, 'chat:' + message.id, files)
-        message.blocks = prepareVisuals(this.store, { id, owner: chat.owner,
-          ...native.environment?.kind === 'docker' ? {} : { directory: native.directory } }, output.blocks, output.reply)
+        const visualScope = { id, owner: chat.owner, ...native.environment?.kind === 'docker' ? {} : { directory: native.directory } }
+        const prepared = agyImages
+          ? agyImages.prepareBlocks(this.store, visualScope, output.blocks, output.reply)
+          : { blocks: prepareVisuals(this.store, visualScope, output.blocks, output.reply), text: output.reply }
+        message.blocks = prepared.blocks
         message.reply_origin = outputOrigin(master.runtime, result)
         const current = this.get(id, chat.owner)
         // A later input takes precedence over the decision made for this turn.
@@ -688,7 +703,7 @@ export class Conversations {
           && current.project_id === chat.project_id && (!current.project_id || !this.store.cluster.projects.get(current.project_id)?.deleted_at)
         const promote = requestTeam && requestTeam.success && currentTurnValid
         if (promote && !current.project_id) message.team_requested = true
-        let replyText = output.reply
+        let replyText = prepared.text
         if (requestTeam && requestTeam.success) {
           replyText += message.team_requested ? '\n请选择所属项目，再发起协作。' : promote ? '\n已提交协作需求，执行计划和范围仍需确认。' : '\n对话或项目已变化，未发起协作。'
         } else if (invitePlanner && invitePlanner.success) {

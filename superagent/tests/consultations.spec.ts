@@ -380,3 +380,34 @@ it('prevents slot deadlock when 7 concurrent conversations all wait on consultat
     }
   }, { timeout: 5000 })
 })
+
+it('routes read-only consultations by custom member id and hides disabled profiles and private rules', async () => {
+  let chosen = '', disabled = ''
+  const run = vi.fn<Reasoner['run']>(async (role, input, _schema, _signal, config) => {
+    if (role !== 'orchestrator') {
+      expect(config?.agent.id).toBe(chosen)
+      expect(config?.prompt_purpose).toBe('consultation')
+      return reply({ state: 'completed', reply: '已核查', evidence: [], read_scope: [] })
+    }
+    const context = JSON.parse(input)
+    if (context.consultation_results?.length) {
+      expect(context.consultation_results[0].state).toBe('completed')
+      return reply({ response: { title: '结果', reply: '已核查' } })
+    }
+    expect(context.available_agents).toContainEqual({ id: chosen, name: '清洗', role: '数据处理', description: '检查缺失值',
+      runtime: 'codex_app_server', model: 'custom-model', skills: [{ name: '统计' }] })
+    expect(context.available_agents).not.toContainEqual(expect.objectContaining({ id: disabled }))
+    return reply({ response: { action: 'consult_agents', mode: 'wait', requests: [{ agent_id: chosen, question: '检查' }] } })
+  })
+  host = clusterHost({ run })
+  for (const name of ['停用', '清洗']) {
+    const { body } = await post('agent-profiles', { name, role: '数据处理', description: '检查缺失值', runtime: 'codex_app_server',
+      model: 'custom-model', enabled: name === '清洗', agent_md: '私有规则', skills: [{ id: 'stats', name: '统计', content: '私有正文' }], prompts: [] })
+    if (name === '清洗') chosen = body.id
+    else disabled = body.id
+  }
+  expect(disabled).toBeTruthy()
+  const chat = await post('conversations', { project_id, text: '检查', mode: 'chat' })
+  await vi.waitFor(() => expect(host.orchestrator.conversations.page(chat.body.conversation.id, owner).messages[0]?.reply).toBe('已核查'))
+  expect(run.mock.calls.map(call => call[0])).toEqual(['orchestrator', '数据处理', 'orchestrator'])
+})

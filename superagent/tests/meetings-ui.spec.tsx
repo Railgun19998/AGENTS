@@ -3,9 +3,13 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 import { ProjectWorkbench } from '../src/client/project-workbench.tsx'
+import { buildMeetingMembers } from '../src/client/meetings.tsx'
 import { PanelProvider } from '../src/client/provider.tsx'
 import type { T } from '../src/client/text.ts'
+import type { MeetingView } from '../src/cluster/meetings.ts'
+import { meteredReasoner } from '../src/cluster/token-usage.ts'
 import { clusterHost } from './fixtures/cluster.ts'
+import { resolve } from 'node:path'
 
 vi.mock('../src/cluster/runtime-models.ts', () => ({ runtimeModels: vi.fn(async () => ({ models: [], default_model: 'fixture' })) }))
 vi.mock('../src/cluster/runtime-usage.ts', () => ({ runtimeUsage: vi.fn().mockRejectedValue(new Error('fixture')) }))
@@ -57,7 +61,24 @@ it('opens a meeting from the project composer and navigates from review to the l
     await click('确认规划并转入运行时')
     await tick()
     expect(container.querySelector('[aria-current="page"][aria-label="测试项目 · 运行时"]')).toBeTruthy()
-    expect(container.querySelector('[aria-label="查看会议记录"]')).toBeTruthy()
+    const recordsTrigger = container.querySelector<HTMLButtonElement>('.fc-conversation-heading [aria-label="查看会议记录"]')!
+    expect(recordsTrigger).toBeTruthy()
+    expect(recordsTrigger.tagName).toBe('BUTTON')
+    expect(recordsTrigger.getAttribute('aria-expanded')).toBe('false')
+    expect(recordsTrigger.querySelector('.fc-room-records-count')?.textContent).toBe('1')
+    expect(container.querySelector('.fc-conversation-heading .fc-room-rediscuss-btn')?.textContent).toContain('重新讨论')
+    await click('查看会议记录')
+    expect(recordsTrigger.getAttribute('aria-expanded')).toBe('true')
+    const menuItems = [...container.querySelectorAll<HTMLButtonElement>('.fc-room-records-menu [role="menuitem"]')]
+    expect(menuItems).toHaveLength(1)
+    expect(menuItems[0]!.textContent).toContain('已转执行')
+    await act(async () => menuItems[0]!.click())
+    await tick()
+    expect(container.querySelector('[aria-current="page"][aria-label="测试项目 · 会议室"]')).toBeTruthy()
+    await click('查看执行')
+    expect(container.querySelector('[aria-current="page"][aria-label="测试项目 · 运行时"]')).toBeTruthy()
+    await click('重新讨论')
+    expect(container.querySelector('.fc-room-heading .fc-chat-title')?.textContent).toBe('重新讨论当前任务')
     expect(host.store.cluster.groups.list()).toHaveLength(1)
   } finally {
     act(() => root.unmount()); container.remove()
@@ -106,10 +127,14 @@ it('shows accurate meeting states for done, user, and ready without fake speakin
     await tick()
     await click('测试项目工作空间')
     await click('测试项目 · 会议室')
+    expect(container.textContent).not.toContain('允许联网')
+    expect(container.querySelector('.fc-composer-tools')).toBeNull()
+    expect(container.querySelector('.fc-composer-context .fc-composer-context-end .fc-composer-send')).toBeTruthy()
 
     // 1. Casual greeting -> idle ("已回复"), planner NOT called
     await sendRoom('你好')
     await waitBadge('已回复')
+    expect(container.querySelector('.fc-composer-context .fc-composer-context-end .fc-composer-send')).toBeTruthy()
     expect(calls).toEqual(['orchestrator'])
     expect(container.textContent).not.toContain('正在发言')
     expect(container.textContent).not.toContain('查看并确认规划')
@@ -137,6 +162,276 @@ it('shows accurate meeting states for done, user, and ready without fake speakin
     await click('查看并确认规划')
     expect(document.body.textContent).toContain('历史草稿版本（共 2 版）')
     expect(document.body.textContent).toContain('方案 v2')
+  } finally {
+    act(() => root.unmount()); container.remove()
+    await host.orchestrator.closeAndDrain(); host.close(); vi.unstubAllGlobals()
+  }
+})
+
+it('shows a live test approval inline and resumes the meeting after rejection', async () => {
+  const host = clusterHost({ run: async (role, input) => ({
+    thread_id: role, turn_id: crypto.randomUUID(), output: { response:
+      JSON.parse(input).inspection_results?.length ? { text: '已取消验证', next: 'done', draft: '' } :
+        { action: 'meeting_test', command: 'node --version', description: '检查本地版本' } },
+  }) })
+  const project = host.store.cluster.projects.get('fixture-project')!
+  host.store.cluster.projects.save({ ...project, working_directory: resolve('tests') })
+  const container = document.createElement('div')
+  document.body.append(container)
+  const root = createRoot(container)
+  Object.defineProperty(document, 'hidden', { value: false, configurable: true })
+  vi.stubGlobal('fetch', async (path: string, init: RequestInit = {}) => {
+    const result = await host.request(init.method ?? 'GET', path, init.body, Object.fromEntries(new Headers(init.headers).entries()))
+    return new Response(JSON.stringify(result.body), { status: result.status, headers: { 'content-type': 'application/json' } })
+  })
+  try {
+    await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}><ProjectWorkbench /></PanelProvider>))
+    await tick()
+    await click('测试项目工作空间')
+    await click('测试项目 · 会议室')
+    const field = container.querySelector<HTMLTextAreaElement>('[aria-label="会议发言"]')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, '@规划 验证本地版本')
+      field.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await click('发送会议消息')
+    await vi.waitFor(async () => {
+      await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+      await tick()
+      expect(container.querySelector('.fc-room-check')?.textContent).toContain('批准本次测试')
+    })
+    expect(container.querySelector('.fc-room-check pre')?.textContent).toBe('node --version')
+    expect(container.textContent).not.toContain('正在发言')
+    await click('拒绝测试')
+    await vi.waitFor(async () => {
+      await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+      await tick()
+      expect(container.textContent).toContain('已取消验证')
+    })
+    expect(container.querySelector('.fc-room-check')).toBeNull()
+  } finally {
+    act(() => root.unmount()); container.remove()
+    await host.orchestrator.closeAndDrain(); host.close(); vi.unstubAllGlobals()
+  }
+})
+
+it('shows meeting room member list, toggle, live status, and per-meeting telemetry without leaking unrelated usage', async () => {
+  const baseMeeting = (overrides: Partial<MeetingView>): MeetingView => ({
+    id: 'm-1', owner: 'local-owner', project_id: 'fixture-project', title: '架构讨论', version: 1,
+    updated_at: new Date().toISOString(), state: 'discussing', entries: [], attachment_ids: [],
+    budget: 6, remaining: 5, speaker: 'orchestrator', both: false, summary: false, ...overrides,
+  })
+  expect(buildMeetingMembers(undefined, undefined).map(m => [m.id, m.status])).toEqual([['orchestrator', '待命'], ['planner', '待命']])
+  expect(buildMeetingMembers(undefined, baseMeeting({ both: true })).map(m => [m.id, m.status])).toEqual([['orchestrator', '发言中'], ['planner', '排队中']])
+  expect(buildMeetingMembers(undefined, baseMeeting({ speaker: 'planner', check: { id: 'c1', description: 'test', command: 'npm test', directory: '.', shell: 'pwsh', state: 'pending' } })).map(m => [m.id, m.status]))
+    .toEqual([['orchestrator', '待命'], ['planner', '等待审批']])
+  expect(buildMeetingMembers(undefined, baseMeeting({ state: 'waiting', entries: [{ author: 'planner', name: '规划', text: '需要确认', at: new Date().toISOString() }] })).map(m => [m.id, m.status]))
+    .toEqual([['orchestrator', '待命'], ['planner', '等待回复']])
+  expect(buildMeetingMembers(undefined, baseMeeting({ state: 'paused', speaker: 'planner', error: '规划发言失败，请检查后继续。' })).map(m => [m.id, m.status]))
+    .toEqual([['orchestrator', '待命'], ['planner', '发言失败']])
+
+  const host = clusterHost({
+    run: async (role, _input, _schema, _signal, config) => {
+      if (role === 'orchestrator') {
+        config?.on_token_usage?.({
+          id: 'orch-turn', kind: 'request',
+          counts: { input_tokens: 1200, output_tokens: 300, total_tokens: 1500 },
+          context_window: 100000, last_context_tokens: 10000,
+        })
+        return { thread_id: role, turn_id: crypto.randomUUID(), output: { text: '总控意见', next: 'peer', draft: '' } }
+      }
+      config?.on_token_usage?.({
+        id: 'planner-turn', kind: 'request',
+        counts: { input_tokens: 2000, output_tokens: 500, total_tokens: 2500, cached_input_tokens: 1500 },
+        context_window: 100000, last_context_tokens: 20000,
+      })
+      return { thread_id: role, turn_id: crypto.randomUUID(), output: { text: '规划方案', next: 'ready', draft: '分工调整方案' } }
+    },
+  })
+  // Record unrelated usage in another task to ensure new/active meetings never leak it.
+  await meteredReasoner(host.store, {
+    run: async (_r, _i, _s, _sig, configuration) => {
+      configuration?.on_token_usage?.({ id: 'other-call', kind: 'request', counts: { input_tokens: 90000, output_tokens: 9000, total_tokens: 99000 } })
+      return { output: {}, thread_id: 'other-th', turn_id: 'other-t' }
+    },
+  }).run('orchestrator', '{}', {}, new AbortController().signal, {
+    task_id: 'unrelated-task',
+    runtime: { path: '', model: 'other-model', api_key_env: '', version: 1 },
+    agent: { id: 'orchestrator', name: '总控', role: 'orchestrator', description: '', runtime: 'codex_app_server', model: 'other-model', agent_md: '', skills: [], prompts: [], enabled: true, version: 1 },
+  })
+
+  const container = document.createElement('div')
+  document.body.append(container)
+  const root = createRoot(container)
+  Object.defineProperty(document, 'hidden', { value: false, configurable: true })
+  Object.defineProperty(window, 'innerWidth', { value: 1400, configurable: true })
+  vi.stubGlobal('fetch', async (path: string, init: RequestInit = {}) => {
+    const result = await host.request(init.method ?? 'GET', path, init.body, Object.fromEntries(new Headers(init.headers).entries()))
+    return new Response(JSON.stringify(result.body), { status: result.status, headers: { 'content-type': 'application/json' } })
+  })
+  try {
+    await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}><ProjectWorkbench /></PanelProvider>))
+    await tick()
+    await click('测试项目工作空间')
+    await click('测试项目 · 会议室')
+
+    // Drawer is open by default on desktop and shows Orchestrator + Planner.
+    await vi.waitFor(() => {
+      const btns = [...container.querySelectorAll<HTMLButtonElement>('.fc-drawer-member-btn')]
+      expect(btns.map(b => b.getAttribute('aria-label'))).toEqual(['查看成员用量：总控', '查看成员用量：规划'])
+    })
+    const plannerBtnNew = container.querySelector<HTMLButtonElement>('[aria-label="查看成员用量：规划"]')!
+    expect(plannerBtnNew.textContent).toContain('规划')
+    expect(plannerBtnNew.textContent).not.toContain('planner')
+    expect(plannerBtnNew.textContent).toContain('待命')
+
+    // Clicking a member before creating a meeting must NOT leak global/unrelated usage.
+    await click('查看成员用量：总控')
+    const newDialog = document.querySelector<HTMLElement>('[role="dialog"]')!
+    expect(newDialog.textContent).toContain('总控 · 本次会议用量与模型')
+    expect(newDialog.textContent).toContain('待开始')
+    expect(newDialog.textContent).not.toContain('99,000')
+    await click('关闭')
+
+    // Toggle collapses and re-expands the member drawer.
+    await click('成员列表')
+    expect(container.querySelector('.fc-context-drawer')).toBeNull()
+    await click('成员列表')
+    expect(container.querySelector('.fc-context-drawer')).toBeTruthy()
+
+    // Send a meeting message invoking both agents and verify live status + telemetry.
+    const field = container.querySelector<HTMLTextAreaElement>('[aria-label="会议发言"]')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, '@总控 @规划 调整子 agent 职责')
+      field.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await click('发送会议消息')
+    await vi.waitFor(async () => {
+      await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+      await tick()
+      expect(container.querySelector('.fc-room-heading .fc-room-state')?.textContent).toBe('待确认')
+    })
+
+    const plannerBtn = container.querySelector<HTMLButtonElement>('[aria-label="查看成员用量：规划"]')!
+    expect(plannerBtn.textContent).toContain('待确认')
+    await vi.waitFor(() => {
+      expect(plannerBtn.querySelector('.fc-member-context-ring')?.textContent).toBe('20%')
+    })
+    await click('查看成员用量：规划')
+    await vi.waitFor(() => {
+      const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
+      expect(dialog.textContent).toContain('规划 · 本次会议用量与模型')
+      expect(dialog.textContent).toContain('2,500')
+      expect(dialog.textContent).toContain('75.0%')
+      expect(dialog.textContent).toContain('100,000')
+      expect(dialog.textContent).toContain('20,000')
+      expect(dialog.textContent).not.toContain('99,000')
+    })
+  } finally {
+    act(() => root.unmount()); container.remove()
+    await host.orchestrator.closeAndDrain(); host.close(); vi.unstubAllGlobals()
+  }
+})
+
+it('supports followup mode switch, queued messages, manual steer, receipt display, and intermediate replies in the meeting room', async () => {
+  let release!: () => void
+  let steeredInputId: string | undefined
+  const host = clusterHost({
+    supportsSteering: true,
+    capabilities: { steer: 'next_step', intermediate: 'explicit', attribution: 'explicit', streaming: false },
+    run: async (role, input, _schema, signal, config, _session, observe) => {
+      const parsed = JSON.parse(input)
+      const thread = config?.text_session?.id ?? `th-${role}`
+      if (parsed.visible_message_results?.length) {
+        return { thread_id: thread, turn_id: `${thread}:final`, output: { response: { text: '完整方案已更新', next: 'ready', draft: '含补充要求的最终方案' } } }
+      }
+      observe?.({
+        thread_id: thread,
+        turn_id: `${thread}:1`,
+        delivery: 'next_step',
+        steer: async text => {
+          steeredInputId = /\[AGENTS input_id=([^;\]]+)/.exec(text)?.[1]
+          return { state: 'delivered', code: 'runtime_accepted', message: '已接收' }
+        },
+      })
+      await new Promise<void>(r => {
+        release = r
+        signal.addEventListener('abort', () => r(), { once: true })
+      })
+      observe?.(undefined)
+      return {
+        thread_id: thread,
+        turn_id: `${thread}:mid`,
+        output: {
+          response: {
+            action: 'emit_user_message',
+            id: 'mid-1',
+            reply_to_input_id: steeredInputId!,
+            text: '收到插话，马上把兼容性要求纳入方案。',
+            completes_input: true,
+          },
+        },
+      }
+    },
+  })
+  const container = document.createElement('div')
+  document.body.append(container)
+  const root = createRoot(container)
+  Object.defineProperty(document, 'hidden', { value: false, configurable: true })
+  vi.stubGlobal('fetch', async (path: string, init: RequestInit = {}) => {
+    const result = await host.request(init.method ?? 'GET', path, init.body, Object.fromEntries(new Headers(init.headers).entries()))
+    return new Response(JSON.stringify(result.body), { status: result.status, headers: { 'content-type': 'application/json' } })
+  })
+  try {
+    await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}><ProjectWorkbench /></PanelProvider>))
+    await tick()
+    await click('测试项目工作空间')
+    await click('测试项目 · 会议室')
+    const field = container.querySelector<HTMLTextAreaElement>('[aria-label="会议发言"]')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, '讨论迁移方案')
+      field.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await click('发送会议消息')
+    await vi.waitFor(async () => {
+      await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+      await tick()
+      expect(container.querySelector('[aria-label="跟进消息处理方式"]')).toBeTruthy()
+    })
+
+    // Switch followup mode to queue and send a message
+    await click('跟进消息处理方式')
+    await click('排队')
+    const activeField = container.querySelector<HTMLTextAreaElement>('[aria-label="会议发言"]')!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(activeField, '补充兼容性约束')
+      activeField.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await click('发送会议消息')
+    await vi.waitFor(async () => {
+      await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+      await tick()
+      expect(container.querySelector('.fc-message-queue')?.textContent).toContain('补充兼容性约束')
+    })
+
+    // Manually steer the queued message into the live turn
+    await click('引导')
+    await vi.waitFor(async () => {
+      await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+      await tick()
+      expect(container.querySelector('.fc-message-queue')).toBeNull()
+      expect(container.querySelector('.fc-room-log')?.textContent).toContain('运行时已接收')
+    })
+
+    release()
+    await vi.waitFor(async () => {
+      await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+      await tick()
+      expect(container.querySelector('.fc-room-heading .fc-room-state')?.textContent).toBe('待确认')
+      expect(container.querySelector('.fc-room-log')?.textContent).toContain('中间答复')
+      expect(container.querySelector('.fc-room-log')?.textContent).toContain('收到插话，马上把兼容性要求纳入方案。')
+      expect(container.querySelector('.fc-room-log')?.textContent).toContain('完整方案已更新')
+    })
   } finally {
     act(() => root.unmount()); container.remove()
     await host.orchestrator.closeAndDrain(); host.close(); vi.unstubAllGlobals()

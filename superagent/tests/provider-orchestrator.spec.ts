@@ -88,8 +88,8 @@ it('self-checks mixed runtimes with each Agent model and a separate API request 
   const detail = await submit('自检')
   expect(detail.task.stage).toBe('self_checked'); expect(detail.task.planning?.checks?.every(check => check.status === 'reachable')).toBe(true)
   expect(requests.map(request => request.body.model)).toEqual(['master-model', 'research-model', 'runtime-default'])
-  expect(cli.mock.calls.map(call => call[0])).toEqual(['executor', 'document_builder', 'verifier', 'reporter'])
-  expect(new Set(detail.task.planning?.checks?.map(check => check.thread_id)).size).toBe(6)
+  expect(cli.mock.calls.map(call => call[0])).toEqual(['executor', 'document_builder', 'verifier'])
+  expect(new Set(detail.task.planning?.checks?.map(check => check.thread_id)).size).toBe(5)
 })
 it('uses an added local endpoint for the master and worker self-check without a cloud key or CLI fallback', async () => {
   const local = settings.createLocalRuntime({ label: '本地推理', path: settings.runtime('provider_api').path, model: 'local-default' }, identity('local-endpoint'))

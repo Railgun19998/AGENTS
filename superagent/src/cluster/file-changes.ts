@@ -340,7 +340,9 @@ export function observeFileChanges(store: Store, id: string, owner: string, sess
     event(type, data) {
       if (finished) return
       sawLifecycle = true
-      if (isMutationEvent(type, data)) sawMutation = true
+      const mutating = isMutationEvent(type, data)
+      if (!mutating) return
+      sawMutation = true
       const item = data.item as { changes?: { path?: string }[] } | undefined
       const content = (data.message as { content?: { type?: string; input?: { file_path?: string; path?: string; TargetFile?: string; AbsolutePath?: string; target_path?: string; destination?: string } }[] } | undefined)?.content
       const args = (data.arguments ?? data.rawInput) as { file_path?: string; path?: string; TargetFile?: string; AbsolutePath?: string; target_path?: string; destination?: string } | undefined
@@ -388,6 +390,7 @@ export function observeFileChanges(store: Store, id: string, owner: string, sess
       const changed: FileChange[] = []
       for (const path of new Set([...before.files.keys(), ...after.files.keys(), ...hints])) {
         const oldMeta = before.files.get(path), newMeta = after.files.get(path)
+        if (!oldMeta && !newMeta) continue
         if (before.unknown.has(path) || after.unknown.has(path) || limited && (!oldMeta || !newMeta) && !hints.has(path)) continue
         const metaSame = !!oldMeta && !!newMeta && oldMeta.mtimeNs === newMeta.mtimeNs && oldMeta.ctimeNs === newMeta.ctimeNs && oldMeta.size === newMeta.size
         if (metaSame && !hints.has(path) && !Object.hasOwn(value.files, path)) continue

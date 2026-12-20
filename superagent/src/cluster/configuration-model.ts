@@ -1,16 +1,17 @@
 /** Editable local runtime and agent profiles, stored in the existing SQLite KV repository. */
 import type { AgentRole, RuntimeId } from './model.ts'
 
-export const ROLE_NAMES: Record<AgentRole, string> = { orchestrator: '总控', researcher: '研究', executor: '实现', analyst: '分析',
-  document_builder: '文档制作', verifier: '验证', reporter: '汇报制作' }
+export const ROLE_NAMES: Record<AgentRole, string> = { orchestrator: '总控', researcher: '调研', executor: '执行', analyst: '分析',
+  document_builder: '内容制作', verifier: '验证', reporter: '汇报制作' }
+const CONTENT_DESCRIPTION = '负责面向目标受众制作可编辑文档、报告、PPT、讲稿与配套说明材料；基于已核实素材编排结构与排版，不编造缺失数据。'
 export const ROLE_DESCRIPTIONS: Record<AgentRole, string> = {
   orchestrator: '理解用户目标与约束，按各 Agent 的职责选择具体成员，拆解任务、安排依赖和验收标准；统一转达问题、汇报进度与交付结果。',
-  researcher: '围绕指定问题检索文献与原始资料，核对来源、时效和适用条件；整理带引用的事实、证据与分歧，供分析和制作角色使用。',
-  executor: '根据已确认方案实现代码、修复问题或执行操作；遵守工作目录与工具范围，运行必要检查，提交实际改动、结果和未完成事项。',
-  analyst: '检查数据质量、单位与实验条件，执行计算、统计或建模分析；区分实测值、缺失值与推断，交付可复核的方法、结果和局限。',
-  document_builder: '将已核实的资料整理为可编辑文档，处理结构、表格、引用与排版；生成真实文件并检查预览，提交文件路径和待确认内容。',
-  verifier: '对确定版本的成果进行独立验收，核对需求、数据来源、计算、文件和测试证据；报告通过项、缺陷、复现步骤与未验证边界。',
-  reporter: '面向指定听众、时长和汇报目标制作可编辑 PPT、逐页讲解词、演讲稿与配套材料；核对图表与来源，检查实际文件并交回总控安排验收。',
+  researcher: '负责检索资料、查阅项目源码/文档与核对来源，输出带出处的事实、现状与信息缺口；不负责修改代码或拍板方案。',
+  executor: '负责按明确目标编写与修改代码、配置或脚本并完成必要自测，产出可运行的工程改动；重大方案取舍先交回总控确认。',
+  analyst: '负责数据分析、根因排查、方案对比与风险评估，输出有依据的结论与取舍建议；不负责直接实施工程改动。',
+  document_builder: CONTENT_DESCRIPTION,
+  verifier: '负责对确定版本的成果进行独立验收与反例排查，核对需求、代码、数据与文件证据，输出通过项、缺陷与未验证边界；不制作或修改被验收成果。',
+  reporter: CONTENT_DESCRIPTION,
 }
 export const roleName = (role: AgentRole): string => Object.hasOwn(ROLE_NAMES, role) ? ROLE_NAMES[role]! : role
 export interface ProfileText { id: string; name: string; content: string }

@@ -40,11 +40,17 @@ it('lets the owner choose Conda then Docker, displays unavailable saved selectio
   await act(async () => document.querySelector<HTMLElement>('[aria-label="测试项目工作空间"]')!.click()); await flush()
   await vi.waitFor(() => expect(document.querySelector<HTMLButtonElement>('[aria-label="执行环境"]')?.disabled).toBe(false))
   const envButton = document.querySelector<HTMLButtonElement>('[aria-label="执行环境"]')!
-  expect(envButton.closest('.fc-composer-context-end')).toBeTruthy()
-  expect(envButton.nextElementSibling?.classList.contains('fc-mode-switch')).toBe(true)
   const addButton = document.querySelector<HTMLButtonElement>('[aria-label="添加附件"]')!
   expect(addButton.closest('.fc-composer-context')).toBeTruthy()
-  expect(addButton.nextElementSibling?.classList.contains('fc-project-context')).toBe(true)
+  const projectControl = addButton.nextElementSibling!
+  expect(projectControl.classList.contains('fc-project-context')).toBe(true)
+  expect(projectControl.nextElementSibling).toBe(envButton)
+  expect(envButton.nextElementSibling?.classList.contains('fc-mode-switch')).toBe(true)
+  const endGroup = document.querySelector('.fc-composer-context .fc-composer-context-end')!
+  expect(endGroup.firstElementChild?.classList.contains('fc-permission-context')).toBe(true)
+  expect(endGroup.firstElementChild?.nextElementSibling?.classList.contains('fc-model-picker')).toBe(true)
+  expect(endGroup.querySelector('.fc-composer-send')).toBeTruthy()
+  expect(document.querySelector('.fc-composer-tools')).toBeNull()
   await click('执行环境'); await select('环境类型', 'conda')
   await vi.waitFor(() => expect(document.body.textContent).toContain('fixture-conda'))
   await select('Conda 环境', JSON.stringify(conda)); await click('保存执行环境')

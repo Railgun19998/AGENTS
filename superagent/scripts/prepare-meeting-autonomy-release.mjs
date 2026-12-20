@@ -5,7 +5,9 @@ import { execFileSync } from 'node:child_process'
 import { join, resolve } from 'node:path'
 import { releaseTree, sealReleaseCandidate, verifyReleaseCandidate } from './release-candidate.mjs'
 
-const base = resolve('.cache/input-output-upgrade/meeting-autonomy-1218')
+const phase = process.argv[3] ?? 'meeting-autonomy-1218'
+assert.ok(['meeting-autonomy-1218', 'agy-permissions-1219', 'agy-resume-1219', 'meeting-members-1220'].includes(phase))
+const base = resolve('.cache/input-output-upgrade', phase)
 const app = resolve('.local-cluster/app'), candidate = join(base, 'app')
 const inputs = () => ({ ...releaseTree('src'), config: readFileSync('tsdown.local.config.ts', 'utf8') })
 const snapshot = join(base, 'sources.json')
@@ -26,6 +28,14 @@ if (process.argv[2] === 'check') {
   }
   const ui = readFileSync(join(candidate, 'local-ui.js'), 'utf8')
   const backend = readFileSync(join(candidate, 'local-host.js'), 'utf8')
+  if (phase === 'agy-permissions-1219' || phase === 'agy-resume-1219' || phase === 'meeting-members-1220') {
+    for (const name of ['fc-room-check', 'decide_test']) assert.ok(ui.includes(name), name)
+    for (const name of ['meeting_test', 'cluster-read-', 'cluster-chat-', 'AGY 权限配置未确认']) assert.ok(backend.includes(name), name)
+    for (const name of ['cluster-text-guard', 'agents-single-chat', 'agents.agy.preflight']) assert.ok(!backend.includes(name), name)
+  }
+  if (phase === 'meeting-members-1220') {
+    for (const name of ['fc-drawer-header', 'fc-drawer-member-btn', '成员列表', '查看成员用量：']) assert.ok(ui.includes(name), name)
+  }
   for (const name of ['fc-room-entry', 'fc-conversation-delete', 'fc-invited-meeting-card', 'fc-consultation-records', 'participants', 'POST meetings', '历史草稿版本', '正在等待你的回复或决定'])
     assert.ok(ui.includes(name), name)
   for (const name of ['cluster_event_participants', 'forgetSources', 'DELETE conversations/:id', 'request_team', 'consult_agents', 'wait_consultations', 'invite_planner', 'meeting_conflict', 'MEETING_PROTOCOL_INSTRUCTIONS', 'draft_history', 'confirmed_draft'])

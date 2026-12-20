@@ -16,7 +16,36 @@ vi.mock('node:child_process', async original => {
     state.child = child; state.sent = []; return child
   }) }
 })
+import { bindRuntime, enableRuntimePool, finishRuntime } from '../src/cluster/runtime-pool.ts'
 import { DshReasoner } from '../src/executor/adapters/dsh-reasoner.ts'
+it('retains a worker but rejects stale IPC, steering and previous-turn callbacks', async () => {
+  const owner = {}, pool = enableRuntimePool(owner)
+  const adapter = new DshReasoner({ apiKey: () => 'fixture', timeout_ms: 2000 })
+  const run = async (id?: string) => {
+    const usage = vi.fn(), settings = { ...config, on_token_usage: usage }
+    bindRuntime(owner, settings, 'scope', 'binding', id)
+    let live: LiveTurn | undefined
+    const active = adapter.run('analyst', 'question', {}, new AbortController().signal, settings, undefined, current => { if (current) live = current })
+    const child = state.child, request = state.sent.at(-1)
+    child.emit('message', { type: 'turn', runId: request.runId, turn: { thread_id: 'thread', turn_id: 'first' } })
+    child.emit('message', { type: 'usage', runId: 'stale', usage: {} })
+    child.emit('message', { type: 'usage', runId: request.runId, usage: {} })
+    child.emit('message', { type: 'result', runId: request.runId, result: { thread_id: 'thread', turn_id: 'one', output: {} } })
+    await active
+    await finishRuntime(settings, true)
+    expect(usage).toHaveBeenCalledOnce()
+    expect(child.listenerCount('message')).toBe(0)
+    expect((await live!.steer('after')).state).toBe('rejected')
+    return { child, request }
+  }
+  const a = await run(), b = await run('thread')
+  expect(a.child).toBe(b.child)
+  expect(a.request.runId).not.toEqual(b.request.runId)
+  expect(b.request.keep).toBe(true)
+  b.child.exitCode = 0
+  await pool.close()
+})
+
 it('forwards explicit native thread provenance across worker IPC', async () => {
   const event = vi.fn(), adapter = new DshReasoner({ apiKey: () => 'fixture', timeout_ms: 3000 })
   const running = adapter.run('analyst', '{}', {}, new AbortController().signal, config,

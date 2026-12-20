@@ -334,7 +334,7 @@ it.each([...ROLES, '材料工程师'].flatMap(role => (['provider_api', 'local_a
   let round = 0
   configuration.runtime.path = await endpoint(body => {
     expect(body.model).toBe('selected'); expect(body.messages[0].content).toContain(role)
-    expect(body.messages[0].content).toContain('role-specific instructions')
+    expect(body.messages[0].content.includes('role-specific instructions')).toBe(role === 'orchestrator')
     expect(body.tools.map((tool: any) => tool.function.name)).toEqual(expect.arrayContaining(['read', 'write', 'edit', 'glob', 'grep', 'web_fetch', 'request_user_input']))
     expect(body.tools.map((tool: any) => tool.function.name)).not.toContain('ask_user_question')
     return round++ ? completion(1) : completion(0, ['write', { file_path: 'role.txt', content: role }])

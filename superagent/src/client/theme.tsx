@@ -1,8 +1,14 @@
 /** Shared theme preference, including live system and other-tab changes. */
 import { useLayoutEffect, useState } from 'react'
+import { Select } from './controls.tsx'
 
 export type ThemePreference = 'light' | 'dark' | 'system'
 export const THEME_KEY = 'agent-cluster.theme'
+const THEME_OPTIONS = [
+  { value: 'system', label: '跟随系统' },
+  { value: 'light', label: '浅色' },
+  { value: 'dark', label: '深色' },
+] as const
 const valid = (value: unknown): ThemePreference => value === 'light' || value === 'dark' ? value : 'system'
 function saved(): ThemePreference { try { return valid(localStorage.getItem(THEME_KEY)) } catch { return 'system' } }
 export function ThemeControl({ hidden = false }: { hidden?: boolean }) {
@@ -20,9 +26,9 @@ export function ThemeControl({ hidden = false }: { hidden?: boolean }) {
     return () => { media?.removeEventListener('change', apply); window.removeEventListener('storage', stored); window.removeEventListener('cluster-theme-change', changed) }
   }, [preference])
   if (hidden) return null
-  return <label className="fc-theme-control">外观<select aria-label="外观主题" value={preference} onChange={event => {
-    const value = valid(event.target.value)
+  return <label className="fc-theme-control">外观<Select ariaLabel="外观主题" value={preference} options={THEME_OPTIONS} onChange={next => {
+    const value = valid(next)
     setPreference(value)
     try { localStorage.setItem(THEME_KEY, value); window.dispatchEvent(new Event('cluster-theme-change')) } catch { /* The current window still works when storage is unavailable. */ }
-  }}><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></label>
+  }} /></label>
 }

@@ -6,6 +6,7 @@ export interface ChatMessage { key: string; order: number; at: string; author: s
   sourceKey?: string; submission?: { keys: string[]; state: 'sending' | 'accepted' | 'failed'; attachments: number }; retry?: () => void
   resendId?: string
   agentId?: string
+  recipientAgentId?: string
   progress?: ProgressBroadcast
   consultations?: Consultation[]
   invitedMeeting?: { projectId: string; id: string; topic?: string }

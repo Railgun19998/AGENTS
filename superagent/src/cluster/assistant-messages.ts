@@ -45,6 +45,11 @@ function saveMessage(store: Store, message: AssistantMessage) {
     const memoryIndex = 'master-chat-memory-index:' + message.scope
     if (store.get<number>(memoryIndex) === previous) store.set(memoryIndex, revision)
   }
+  const meetingKey = 'meeting-queued:' + message.scope + ':' + message.input_id
+  const meetingMessage = store.get<{ assistant_message_ids?: string[] }>(meetingKey)
+  if (meetingMessage && message.kind === 'intermediate') {
+    store.set(meetingKey, { ...meetingMessage, assistant_message_ids: [...new Set([...(meetingMessage.assistant_message_ids ?? []), message.id])] })
+  }
   const task = store.cluster.groups.get(message.scope)
   if (task && message.kind === 'intermediate') store.cluster.events.add({ task_group_id: task.id, at: new Date().toISOString(), version: task.version,
     type: 'assistant.message', data: { ...message } })

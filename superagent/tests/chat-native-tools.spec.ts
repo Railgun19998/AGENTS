@@ -2,12 +2,11 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { execFile } from 'node:child_process'
 import { clusterHost } from './fixtures/cluster.ts'
 import { NativeCli } from '../src/executor/adapters/cli-native.ts'
 import { CodexReasoner, type Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import type { NativeSession } from '../src/executor/adapters/native-session.ts'
-import { agyChatGuard, delegationTool } from '../src/executor/adapters/single-agent.ts'
+import { delegationTool } from '../src/executor/adapters/single-agent.ts'
 import { z } from 'zod'
 import { ChatOutputSchema } from '../src/cluster/schema.ts'
 
@@ -96,26 +95,15 @@ it('returns the actual user answer to Claude native AskUserQuestion', async () =
     .resolves.toMatchObject({ output: { response: { reply: '收到用户选择。' } } })
   expect(request).toHaveBeenCalledWith('item/tool/requestUserInput', expect.objectContaining({ questions: [expect.objectContaining({ id: '0', question: 'Which fixture?' })] }))
 })
-it('sends image bytes over AGY ACP after verifying the single-agent hook', async () => {
+it('sends image bytes over AGY ACP with a native chat tool allowlist', async () => {
   const configuration = { runtime: { version: 0, path: '', model: '', api_key_env: '' },
     agent: { id: 'analyst', version: 0, name: '分析', description: '', role: 'analyst', runtime: 'antigravity_cli' as const, model: '', enabled: true, agent_md: '', skills: [], prompts: [] },
     attachments: [{ id: 'one', name: 'one.png', kind: 'image' as const, media_type: 'image/png', bytes: 5, sha256: 'hash', created_at: '', data: 'aW1hZ2U=' }] }
   await expect(cli('antigravity_cli', 'image').run('analyst', 'Read image.', {}, new AbortController().signal, configuration, session())).resolves.toMatchObject({ output: { state: 'ready' } })
   await expect(cli('antigravity_cli', 'no-image').run('analyst', 'Read image.', {}, new AbortController().signal, configuration, session())).rejects.toThrow('未声明支持图片')
-  await expect(cli('antigravity_cli', 'guard-missing').run('analyst', 'Must not be sent.', {}, new AbortController().signal, configuration, session())).rejects.toThrow('未发送用户目标')
+  await expect(cli('antigravity_cli', 'chat-fallback').run('analyst', 'Must not be sent.', {}, new AbortController().signal, configuration, session())).rejects.toThrow('未加载指定的 Agent')
 })
-it('enforces AGY hook denials before execution while allowing native file and command tools', async () => {
-  const lease = await agyChatGuard(session(), process.execPath, [resolve('tests/fixtures/native-cli-server.mjs'), 'agy', 'single-agent'], undefined, new AbortController().signal)
-  const path = lease.directory
-  try {
-  const invoke = async (name: string) => {
-    const child = execFile(process.execPath, [join(path, 'guard.cjs')], { windowsHide: true }, () => {})
-    let output = ''; child.stdout!.on('data', value => output += value)
-    const done = new Promise<void>((yes, no) => { child.once('close', () => yes()); child.once('error', no) })
-    child.stdin!.end(JSON.stringify({ toolCall: { name, args: {} } })); await done; return JSON.parse(output).decision
-  }
-  for (const name of ['invoke_subagent', 'spawn_agent', 'Agent', 'Task', 'teamwork']) expect(await invoke(name)).toBe('deny')
-  for (const name of ['view_file', 'write_to_file', 'run_command', 'search_web', 'task_boundary']) expect(await invoke(name)).toBe('allow')
-  expect(delegationTool('invoke_subagent')).toBe(true)
-  } finally { await lease.close() }
+it('keeps the delegation backstop independent of native tool selection', () => {
+  for (const name of ['invoke_subagent', 'spawn_agent', 'Agent', 'Task', 'teamwork']) expect(delegationTool(name)).toBe(true)
+  for (const name of ['read_file', 'edit_file', 'run_command', 'search_web']) expect(delegationTool(name)).toBe(false)
 })

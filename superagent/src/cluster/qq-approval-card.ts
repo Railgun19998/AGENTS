@@ -1,5 +1,6 @@
 /** Deterministic approval presentation. Frozen domain objects remain authoritative. */
 import type { TaskGroupDetail, ExecutionScope } from './model.ts'
+import { independentVerification } from './model.ts'
 import { roleName } from './configuration-model.ts'
 import { permissionLabel } from './workflow-permissions.ts'
 
@@ -26,7 +27,7 @@ export function stageApprovalCard(detail: TaskGroupDetail, stage: 'plan' | 'exec
     const intro = combined
       ? `计划共 ${plan.steps.length} 步。本次将同时确认计划、执行范围与执行者配置，批准后直接开始执行。`
       : `计划共 ${plan.steps.length} 步。确认计划后仍需单独确认执行范围。`
-    blocks.push(`${intro}\n${plan.steps.some(step => step.role === 'verifier') ? '本轮已安排独立验收。' : '本轮未安排独立验收。'}`)
+    blocks.push(`${intro}\n${plan.steps.some(step => independentVerification(step)) ? '本轮已安排独立验收。' : '本轮未安排独立验收。'}`)
     const index = (id: string) => { const step = plan.steps.findIndex(step => step.id === id); return step < 0 ? id : `第 ${step + 1} 步` }
     for (const [i, step] of plan.steps.entries()) {
       const binding = envelope?.bindings?.find(binding => binding.step_id === step.id)?.configuration.agent
@@ -47,7 +48,7 @@ export function stageApprovalCard(detail: TaskGroupDetail, stage: 'plan' | 'exec
   const brief = (text: string) => Array.from(text).slice(0, 70).join('') + (length(text) > 70 ? '…' : '')
   const summary = stage === 'plan' && plan ? [
     `${combined ? '计划与执行范围概览' : '计划概览'} · 共 ${plan.steps.length} 步`,
-    plan.steps.some(step => step.role === 'verifier') ? '本轮已安排独立验收。' : '本轮未安排独立验收。',
+    plan.steps.some(step => independentVerification(step)) ? '本轮已安排独立验收。' : '本轮未安排独立验收。',
     ...plan.steps.slice(0, 5).map((step, index) => `${index + 1}. ${brief(step.title)}`),
     ...(plan.steps.length > 5 ? [`其余 ${plan.steps.length - 5} 步见详情。`] : []),
     combined ? '本次将同时确认计划、执行范围与执行者配置；请查看完整验收标准、参考要求、执行范围及执行者配置后决定。'

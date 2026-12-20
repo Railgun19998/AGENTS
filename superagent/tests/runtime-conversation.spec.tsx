@@ -406,7 +406,7 @@ it.each([false, true])('keeps a split plan behind one detail entry and preserves
   expect(log.textContent).not.toContain('internal-plan'); expect(log.textContent).not.toContain('核查步骤')
   await act(async () => log.querySelector<HTMLButtonElement>('.fc-message-mask')!.click())
   const preview = document.querySelector('.fc-message-preview')!
-  expect(preview.textContent).toContain('研究：核查步骤 0'); expect(preview.textContent).toContain('研究：核查步骤 3')
+  expect(preview.textContent).toContain('调研：核查步骤 0'); expect(preview.textContent).toContain('调研：核查步骤 3')
   expect(preview.textContent).toContain('依赖：step-2'); expect(preview.textContent).not.toContain('sha256:internal-plan')
   expect(document.querySelector<HTMLDetailsElement>('.fc-message-raw')!.open).toBe(false)
   expect(document.querySelector('.fc-message-original')!.textContent).toBe(raw)
@@ -582,7 +582,7 @@ it('keeps long-task guidance editable without turning messages into new planning
   await render()
   const guidance = input()
   expect(guidance).toBeTruthy(); expect(guidance.disabled).toBe(false)
-  expect(document.querySelector<HTMLSelectElement>('[aria-label="消息接收方"]')!.value).toBe('master')
+  expect(document.querySelector<HTMLButtonElement>('[aria-label="消息接收方"]')!.value).toBe('master')
   expect(document.querySelector('.fc-composer-stop')).toBeTruthy()
   expect(sends).toHaveLength(0)
   expect(host.store.cluster.groups.get(id)).toMatchObject({ stage: 'running', grant_id: 'existing-grant' })
@@ -690,7 +690,7 @@ it.each([false, true])('shows directed master/worker exchanges in sequence in th
   await flush()
   const log = document.querySelector('.fc-chat-log')!, text = log.textContent!
   expect(text).toContain('协作任务'); expect(text).not.toContain('另一任务的回复'); expect(text).not.toContain('内部工具和推理内容')
-  const messages = [...log.querySelectorAll('li')].filter(item => item.textContent?.includes('工作项 work-one'))
+  const messages = [...log.querySelectorAll('li')].filter(item => item.classList.contains('is-exchange'))
   expect(messages).toHaveLength(3)
   expect(messages.map(item => item.querySelector('header strong')?.textContent)).toEqual(['总控', '第二位核查员', '第二位核查员'])
   expect(messages.map(item => item.querySelector('header')?.textContent)).toEqual([
@@ -703,6 +703,8 @@ it.each([false, true])('shows directed master/worker exchanges in sequence in th
   for (const [index, raw] of ['请核查 Strength=0 和 null，验收时保留单位 MPa。', '请总控确认实验条件。', '核查完成，Strength=0 是实测值，null 是未测试。'].entries()) {
     const bubble = messages[index]!.querySelector<HTMLButtonElement>('.fc-message-mask')!
     bubble.focus(); await act(async () => bubble.click())
+    expect(document.querySelector('[role="dialog"]')!.textContent).toContain('工作项 work-one')
+    if (index === 2) expect(document.querySelector('[role="dialog"]')!.textContent).toContain('会话 worker-session')
     expect(document.querySelector('[role="dialog"] .fc-message-original')!.textContent).toBe(raw)
     expect(document.querySelector('[role="dialog"]')!.textContent).toContain('第二位核查员')
     await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
@@ -710,9 +712,9 @@ it.each([false, true])('shows directed master/worker exchanges in sequence in th
   }
   expect(messages.every(item => !item.classList.contains('is-status'))).toBe(true)
   expect(messages.every(item => getComputedStyle(item.querySelector('header span')!).display !== 'none')).toBe(true)
-  expect(messages[2]!.textContent).toContain('工作项完成'); expect(messages[2]!.textContent).toContain('会话 worker-session')
+  expect(messages[2]!.textContent).toContain('工作项完成')
   await act(async () => document.dispatchEvent(new Event('visibilitychange'))); await flush()
-  expect([...document.querySelectorAll('.fc-chat-log li')].filter(item => item.textContent?.includes('工作项 work-one'))).toHaveLength(3)
+  expect([...document.querySelectorAll('.fc-chat-log li')].filter(item => item.classList.contains('is-exchange'))).toHaveLength(3)
 })
 
 it('opens at the newest page, prepends history and drains more than one page of live updates without duplicates', async () => {
@@ -799,7 +801,7 @@ it('collapses internal command protocols and shows a receipt beside its user mes
   const receipt = { id: 'one-message', task_id: id, created_at: at, text: '你在干活吗？', actor: 'local-owner', key: 'one', hash: 'hash', state: 'queued' }
   host.store.cluster.events.add({ task_group_id: id, at, version: task.version, type: 'conversation.queued', data: receipt })
   await render()
-  const command = [...document.querySelectorAll('.fc-chat-log li')].find(item => item.textContent?.includes('internal-work'))!
+  const command = [...document.querySelectorAll('.fc-chat-log li')].find(item => item.classList.contains('is-exchange'))!
   expect(command.querySelector('.fc-message-body')!.textContent).toBe('请开始处理分配的任务。 @实现')
   expect(command.textContent).not.toContain('state 和 summary')
   await act(async () => command.querySelector<HTMLButtonElement>('.fc-message-mask')!.click())
@@ -826,7 +828,7 @@ it('shows a descriptive title and live execution state separately while keeping 
   await type('你在干活吗？'); await act(async () => send().click()); await flush()
   expect(sends[0]!.path).toContain(`/task-groups/${id}/messages`)
   expect(sends.some(item => item.path.endsWith('/plan-requests') || item.path.endsWith('/steering'))).toBe(false)
-  expect(document.querySelector<HTMLSelectElement>('[aria-label="消息接收方"]')!.value).toBe('master')
+  expect(document.querySelector<HTMLButtonElement>('[aria-label="消息接收方"]')!.value).toBe('master')
   expect(host.store.cluster.groups.get(id)!.stage).toBe('running')
 })
 

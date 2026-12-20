@@ -10,6 +10,7 @@ import { SettingsSchema, type Settings, type SettingsOrigin, type SettingsSave }
 import { OLDEST_SCHEMA, SCHEMA_VERSION, migrateTo11, tooOld } from './migration.ts'
 import { Versions } from './versions.ts'
 import { storeReads } from './store-read.ts'
+import { runtimePool } from '../cluster/runtime-pool.ts'
 import { clusterRepository, migrateCluster } from '../cluster/store.ts'
 import { memoryRepository, migrateMemory } from '../cluster/memory-store.ts'
 
@@ -64,7 +65,7 @@ export class Store implements Repositories {
     if (process.platform === 'win32' && path !== ':memory:') prepareWindowsState(path)
     else mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
     this.db = new DatabaseSync(path)
-    this.cluster = clusterRepository(this.db)
+    this.cluster = clusterRepository(this.db, scope => this.afterCommit(() => runtimePool(this)?.invalidate(scope)))
     this.memory = memoryRepository(this.db)
     this.read = storeReads(this.db)
     try {

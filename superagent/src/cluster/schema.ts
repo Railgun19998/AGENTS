@@ -1,5 +1,6 @@
 /** Validate untrusted HTTP/model input before it can become a plan or an authorization scope. */
 import { z } from 'zod'
+import { independentVerification } from './model.ts'
 import { RUNTIME_IDS } from './model.ts'
 import { projectDirectory } from './paths.ts'
 import { AttachmentIds } from './attachments.ts'
@@ -56,7 +57,7 @@ export const PlanSchema = z.object({ expected_version: version, steps: z.array(z
     for (const path of step.write_paths ?? []) {
       try { if (path !== '.') normalizeFilePath(path) } catch { ctx.addIssue({ code: 'custom', message: '写入声明必须使用项目内安全相对路径', path: ['steps', index, 'write_paths'] }) }
     }
-    if (step.role === 'verifier' && step.write_paths?.some(write => write === '.' || step.input_files?.some(file => file.path === write || file.path.startsWith(write + '/'))))
+    if (independentVerification(step) && step.write_paths?.some(write => write === '.' || step.input_files?.some(file => file.path === write || file.path.startsWith(write + '/'))))
       ctx.addIssue({ code: 'custom', message: '独立验证角色不能声明写入被验收成果', path: ['steps', index, 'write_paths'] })
     for (const file of step.input_files ?? []) {
       const reachable = (id: string, seen = new Set<string>()): boolean => {

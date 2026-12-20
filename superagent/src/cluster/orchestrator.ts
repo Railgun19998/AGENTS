@@ -50,7 +50,7 @@ const CHAT_OUTPUT = z.toJSONSchema(ChatOutputSchema)
 const MESSAGE_INPUT = z.object({ text: z.string().trim().min(1).max(16000), attachment_ids: AttachmentIds.optional(), reference_attachment_ids: AttachmentIds.optional() }).strict()
 const MESSAGE_OUTPUT = z.object({ reply: z.string().trim().min(1).max(16000), blocks: VisualBlocksSchema, forward: z.object({
   target_id: z.string().min(1), text: z.string().trim().min(1).max(16000),
-}).strict().nullable(), control: z.enum(['replan', 'resume', 'pause', 'stop', 'approve_plan', 'approve_plan_and_execution', 'approve_execution', 'reject_plan', 'reject_execution', 'approve_delivery', 'reject_delivery']).nullable().optional(),
+}).strict().nullable(), control: z.enum(['dispatch_verification', 'replan', 'resume', 'pause', 'stop', 'approve_plan', 'approve_plan_and_execution', 'approve_execution', 'reject_plan', 'reject_execution', 'approve_delivery', 'reject_delivery']).nullable().optional(),
   invite_planner: z.object({ topic: z.string().trim().min(1).max(16000), focus: z.string().trim().max(4000).optional(), budget: z.number().int().min(2).max(12).optional() }).strict().nullable().optional() }).strict()
 const PING_OUTPUT = { type: 'object', additionalProperties: false, properties: { role: { type: 'string' }, reply: { type: 'string', enum: ['ready'] } }, required: ['role', 'reply'] }
 export const CHILD_ROLES = ROLES.filter(role => role !== 'orchestrator')
@@ -126,7 +126,8 @@ export class Orchestrator {
     this.conversations.bind({ consultations: this.consultations, meetings: this.meetings })
     this.memoryEffects.handle('meeting', async ({ id, generation }) => {
       await this.withActive(id, signal => this.meetings.run(id, generation, this.settings(), (runtime, hasSession) => this.reasonerFor(runtime, !!hasSession), signal, this.projectMemory))
-    }, { limit: () => this.closed ? 0 : MAX_ACTIVE_CALLS, quiet: true, ordered: true, scope: ({ id }) => id, ready: ({ id }) => this.available(id) })
+    }, { limit: () => this.closed ? 0 : MAX_ACTIVE_CALLS, quiet: true, ordered: true, scope: ({ id }) => id,
+      ready: ({ id }) => this.available(id) && !this.meetings.isSteering(id) })
     this.memoryEffects.handle('consultation', async ({ conversationId, messageId, consultationId }) => {
       if (this.closed) return
       const abort = new AbortController()
@@ -515,6 +516,7 @@ export class Orchestrator {
       }
       if (['planning', 'awaiting_plan_approval', 'preparing_execution', 'awaiting_execution_approval', 'waiting_input', 'replied', 'running', 'verifying', 'awaiting_delivery_approval'].includes(stage)) controls.push('stop')
       // QQ approvals require a current explicit action token; conversational agreement cannot authorize them.
+      if (stage === 'verifying' && this.engine.canVerify(taskId)) controls.push('dispatch_verification')
       if (message.qq) for (let i = controls.length - 1; i >= 0; i--) if (/^(approve|reject)_/.test(controls[i]!)) controls.splice(i, 1)
       const project = task.project_id ? this.store.cluster.projects.get(task.project_id) : undefined
       const plannerAgent = settings.read().agents.find(agent => agent.id === 'planner')
@@ -588,7 +590,8 @@ export class Orchestrator {
           // Bind the decision to the exact version the master inspected; Engine rechecks scope and authorization.
           const identity = { actor: message.actor, idempotency_key: 'conversation-control:' + message.id }
           const request = { expected_version: detail.task.version }
-          const changed = output.control === 'replan'
+          const changed = output.control === 'dispatch_verification' ? this.engine.dispatchVerification(taskId, request, identity)
+            : output.control === 'replan'
             ? this.engine.requestTaskPlan(taskId, { ...request, feedback: message.text, attachment_ids: message.attachment_ids,
                 ...(task.planning?.kind === 'diagnostic' ? { intent: 'retry' as const } : {}) }, identity)
             : output.control === 'resume' ? this.engine.resumeTaskExecution(taskId, request, identity)
@@ -839,13 +842,15 @@ export class Orchestrator {
       const pending = current()!, detail = this.engine.taskGroup(group.id, group.owner)
       const questions = z.array(z.object({ id: z.string().min(1), question: z.string().min(1) }).passthrough()).max(32)
         .parse(pending.request?.params.questions ?? [])
-      const schema = z.object({ reply: z.string().trim().min(1).max(8000), blocks: VisualBlocksSchema,
+      const controls = !questions.length && pending.group.stage === 'verifying' && this.engine.canVerify(group.id) ? ['dispatch_verification' as const] : []
+      const schema = z.object({ control: controls.length ? z.literal('dispatch_verification').nullish() : z.null().optional(), reply: z.string().trim().min(1).max(8000), blocks: VisualBlocksSchema,
         questions: z.array(z.object({ id: z.string(), question: z.string().trim().min(1).max(4000) }).strict()).max(32) }).strict()
       const settings = this.settings(), master = settings.agents().find(agent => agent.id === 'orchestrator')!
       const result = await taskSteering(this.store).run(group.id, { agent_id: master.id, label: `${master.name} · 回复`, runtime: master.runtime }, () => {
         if (this.closed || signal.aborted || !current()) throw new Error('总控回复轮次已结束或执行授权已撤销。')
       }, this.taskReasoner(group.id, master.runtime), ['orchestrator', JSON.stringify({
         purpose: 'master_communication', goal: group.goal, stage: pending.group.stage, work_items: detail.work_items,
+        available_controls: controls, control_instructions: masterControlInstructions(controls),
         source_work_item: ticket!.title, questions, delivery: detail.delivery, blocker: pending.group.blocker,
         delivery_instruction: MASTER_DELIVERY_STATUS_INSTRUCTIONS,
         reporting_instruction: RESULT_REPORTING_INSTRUCTIONS,
@@ -858,6 +863,11 @@ export class Orchestrator {
       this.store.atomic(() => {
         const latest = current()
         if (!latest) return
+        if (output.control === 'dispatch_verification') {
+          const changed = this.engine.dispatchVerification(group.id, { expected_version: detail.task.version },
+            { actor: group.owner, idempotency_key: 'verify:' + detail.plan!.hash })
+          latest.group = changed.task
+        }
         if (!payload.requestId && latest.group.stage === 'completed') {
           // Preserve the generated original, then let the manifest-bound receipt explain the new state.
           this.memory.record(group.id, { scope: MASTER_MEMORY_SCOPE, key: 'communication-output:' + key, kind: 'model.output',

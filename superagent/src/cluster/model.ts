@@ -1,5 +1,5 @@
 /** Cluster contracts shared by the Engine, SQLite repository, HTTP API and panel. */
-export const ROLES = ['orchestrator', 'researcher', 'executor', 'analyst', 'document_builder', 'verifier', 'reporter'] as const
+export const ROLES = ['orchestrator', 'researcher', 'analyst', 'executor', 'document_builder', 'verifier'] as const
 export type BuiltinAgentRole = typeof ROLES[number]
 export type AgentRole = string
 export const RUNTIME_IDS = ['dsh', 'codex_app_server', 'antigravity_cli', 'claude_cli', 'provider_api', 'local_api'] as const
@@ -19,6 +19,10 @@ export interface EnvironmentCatalog {
 export interface TaskProject { id: string; name: string; owner: string; created_at: string; version?: number; deleted_at?: string; working_directory?: string; environment?: ProjectEnvironment }
 export interface ProjectFolders { path: string; parent?: string; selectable: boolean; directories: { name: string; path: string }[] }
 export interface HistoryReference { text: string; source_task_id: string; source_ids: number[] }
+
+export function independentVerification(step?: PlanStep): boolean {
+  return step?.role === 'verifier' && ((step.depends_on?.length ?? 0) > 0 || (step.reuse_artifact_ids?.length ?? 0) > 0)
+}
 
 export interface PlanStep {
   id: string
@@ -142,7 +146,7 @@ export interface TaskMessage {
   steering_key?: string; steering_target_id?: string
   invited_meeting_id?: string
   invited_meeting_topic?: string
-  control?: { action: 'replan' | 'resume' | 'pause' | 'stop' | 'approve_plan' | 'approve_plan_and_execution' | 'approve_execution' | 'reject_plan' | 'reject_execution' | 'approve_delivery' | 'reject_delivery'; version: number; planning_id?: string }
+  control?: { action: 'dispatch_verification' | 'replan' | 'resume' | 'pause' | 'stop' | 'approve_plan' | 'approve_plan_and_execution' | 'approve_execution' | 'reject_plan' | 'reject_execution' | 'approve_delivery' | 'reject_delivery'; version: number; planning_id?: string }
 }
 export interface SavePlan extends Versioned { steps: PlanStep[]; execution?: ExecutionScope }
 export interface SaveEnvelope extends Versioned, ExecutionScope {}

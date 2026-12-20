@@ -1,3 +1,4 @@
+import { CONSULTATION_READONLY_INSTRUCTIONS } from '../src/cluster/master-readonly.ts'
 import { expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { agentInstructions } from '../src/executor/adapters/agent-instructions.ts'
@@ -44,11 +45,23 @@ it('does not guess that a stale or edited profile is a shipped default', () => {
   expect(masterAgentMd({ ...config.agent, model: 'another-model' })).toBe(legacy)
 })
 
-it.each(['researcher', 'executor', 'analyst', 'document_builder', 'verifier', 'reporter', '材料核查'])('keeps the full %s worker assembly unchanged', role => {
+it.each(['researcher', 'executor', 'analyst', 'document_builder', 'verifier', 'reporter', '材料核查'])('isolates %s professional rules from routing and scenario protocols', role => {
   const config = configuration()
   Object.assign(config.agent, { role, agent_md: '手写专业规则', description: '核对试验条件', skills: [{ id: 's', name: '资料', content: '实测值' }] })
-  const before = [config.agent.agent_md, 'Skill: 资料\n实测值', roleInstructions(role, config.agent.description), COMMUNICATION_INSTRUCTIONS].join('\n\n')
-  expect(agentInstructions(role, config)).toBe(before)
+  config.agent.prompts = [{ id: 'p', name: '顺序', content: '最后' }]
+  const standard = roleInstructions(role)
+  for (const agent_md of ['手写专业规则', standard, '']) {
+    config.agent.agent_md = agent_md
+    for (const consultation of [false, true]) {
+      if (consultation) config.prompt_purpose = 'consultation'
+      else delete config.prompt_purpose
+      const text = agentInstructions(role, config)
+      expect(text).toBe([agent_md || standard, 'Skill: 资料\n实测值', 'Prompt: 顺序\n最后',
+        consultation ? CONSULTATION_READONLY_INSTRUCTIONS : COMMUNICATION_INSTRUCTIONS].join('\n\n'))
+      expect(text).not.toMatch(/核对试验条件|native-test-model|接入与模型|工作与交付|Codex App Server|RUNTIME_INSTRUCTIONS/)
+      if (consultation) expect(text).not.toContain(COMMUNICATION_INSTRUCTIONS)
+    }
+  }
 })
 
 it.each(['memory', 'project_memory', 'format_correction'] as const)('isolates %s instructions from persona, skills and planning', prompt_purpose => {

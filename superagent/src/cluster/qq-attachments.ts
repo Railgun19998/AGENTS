@@ -65,6 +65,7 @@ function extension(data: Buffer): string {
   if (data.subarray(0, 4).toString() === 'RIFF' && data.subarray(8, 12).toString() === 'WEBP') return '.webp'
   throw new Error('QQ 图片格式暂只支持 PNG、JPEG、WebP 和 GIF。')
 }
+/** Validates QQ attachments and prepares conversation-bound snapshots for delivery. */
 export class QQAttachments {
   constructor(private readonly store: Store, private readonly owner: string, private readonly download: QQImageDownload = downloadQQImage) {}
   private previous(key: string): ModelAttachment | undefined {
@@ -106,7 +107,10 @@ export class QQAttachments {
       return { ...original, data: await qqBytes(await this.store.cluster.attachments.content(original.id, this.owner)) }
     }
     const previous = this.previous(key)
-    if (previous) return previous
+    if (previous) {
+      this.store.cluster.attachments.bind([previous.id], target.id, this.owner)
+      return previous
+    }
     const artifact = ref.artifact_id ? readArtifact(this.store, ref.artifact_id, target.id, this.owner) : undefined
     if (artifact && artifact.bytes > MAX_ATTACHMENT_BYTES) throw new Error('当前 QQ 附件发送通道最多 8 MiB，请在网页下载原件。')
     const data = artifact
@@ -118,7 +122,10 @@ export class QQAttachments {
       if (!ref.artifact_id) throw new Error('文件发送需要当前对话中已登记的成果。')
       return { ...artifact!, id: 'artifact:' + artifact!.id, kind: 'text', created_at: '', data: data.toString('base64'), text: undefined }
     }
-    const saved = await this.store.cluster.attachments.save({ name: 'QQ-result' + extension(data), data: data.toString('base64') }, this.owner, key)
+    const ext = extension(data)
+    if (artifact && artifact.media_type !== (ext === '.jpg' ? 'image/jpeg' : 'image/' + ext.slice(1))) throw new Error('QQ 图片内容与归档格式不一致。')
+    const saved = await this.store.cluster.attachments.save({ name: 'QQ-result' + ext, data: data.toString('base64') }, this.owner, key)
+    this.store.cluster.attachments.bind([saved.id], target.id, this.owner)
     return this.store.cluster.attachments.read(saved.id, this.owner)
   }
 }

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { usePanel } from './provider.tsx'
 import type { AgentModels } from '../cluster/configuration-model.ts'
 import { useMutation } from './cluster-actions.tsx'
+import { Select } from './controls.tsx'
 import { AgentReasoningEffort } from './cluster-profiles.tsx'
 
 export function AgentModelPicker({ disabled, onBusyChange }: { disabled: boolean; onBusyChange: (busy: boolean) => void }) {
@@ -30,16 +31,21 @@ export function AgentModelPicker({ disabled, onBusyChange }: { disabled: boolean
   useEffect(() => { onBusyChange(action.busy); return () => onBusyChange(false) }, [action.busy, onBusyChange])
   const label = (id: string) => data?.models.find(model => model.id === id)?.label || id
   const unavailable = !data || !!error || data.status !== 'available' || !data.models.length
+  const options = [
+    { value: '', label: !data && !error ? '加载中…' : label(data?.default_model ?? '') || '默认模型' },
+    ...(data?.configured_model && !data.models.some(model => model.id === data.configured_model)
+      ? [{ value: data.configured_model, label: `${label(data.current_model)} · 当前配置`, disabled: true }] : []),
+    ...(data?.models.map(model => ({ value: model.id, label: model.label })) ?? []),
+  ]
   return <div className="fc-model-picker">
     <label className="fc-model-control" title="选择模型">
-      <span aria-hidden="true">{!data && !error ? '加载中…' : label(data?.current_model ?? data?.default_model ?? '') || '选择模型'}</span>
-      <select aria-label="当前 Agent 模型" value={data?.configured_model ?? ''} disabled={disabled || action.busy || unavailable || loading && !data} onChange={event => {
-        if (data) void action.mutate('PUT agent-profiles/:id/model', { id: data.agent_id, body: { expected_version: data.version, model: event.target.value } })
-      }}>
-        <option value="">{!data && !error ? '加载中…' : label(data?.default_model ?? '') || '默认模型'}</option>
-        {data?.configured_model && !data.models.some(model => model.id === data.configured_model) && <option disabled value={data.configured_model}>{label(data.current_model)} · 当前配置</option>}
-        {data?.models.map(model => <option key={model.id} value={model.id}>{model.label}</option>)}
-      </select>
+      <Select variant="compact" ariaLabel="当前 Agent 模型" value={data?.configured_model ?? ''}
+        displayValue={!data && !error ? '加载中…' : label(data?.current_model ?? data?.default_model ?? '') || '选择模型'}
+        disabled={disabled || action.busy || unavailable || loading && !data}
+        options={options}
+        onChange={model => {
+          if (data) void action.mutate('PUT agent-profiles/:id/model', { id: data.agent_id, body: { expected_version: data.version, model } })
+        }} />
     </label>
     <AgentReasoningEffort compact label="当前 Agent 思考强度" model={data?.models.find(model => model.id === data.current_model)} defaultEffort={data?.default_reasoning_effort}
       value={data?.configured_reasoning_effort ?? ''} disabled={disabled || action.busy || unavailable} onChange={value => {

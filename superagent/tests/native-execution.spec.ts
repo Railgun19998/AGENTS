@@ -153,7 +153,8 @@ it.each([
   h.dispatcher.respond(detail.task.id, request.id, { expected_version: waiting.task.version, decision }, identity())
   await h.effects.idle()
   const completed = h.engine.taskGroup(detail.task.id, 'owner')
-  expect(completed.task.stage).toBe(decision === 'approve' ? role === 'analyst' ? 'completed' : 'verifying' : 'waiting_input')
+  expect(completed.task.stage).toBe(decision === 'approve' ? 'completed' : 'waiting_input')
+  if (decision === 'approve') expect(completed.delivery!.manifest!.verification).toBe('not_requested')
   expect(completed.grant!.scope.permission_mode).toBe('ask')
   expect(completed.work_items[0]!.outcome).toBe(decision === 'approve' ? 'completed' : undefined)
   expect(h.store.tickets.get(completed.work_items[0]!.id)!.assignments.at(-1)!.report!.state).toBe(decision === 'approve' ? 'ready' : 'blocked')
@@ -328,8 +329,10 @@ it('dispatches an approved offline Claude work item without expanding its networ
   h.settings.saveRuntime('claude_cli', { expected_version: 0, path: process.execPath, model: 'haiku', api_key_env: '' }, identity())
   const detail = h.approve(h.create(['verifier'])); h.effects.start(); await h.effects.idle()
   expect(run).toHaveBeenCalledTimes(1)
-  expect(h.engine.taskGroup(detail.task.id, 'owner').task.stage).toBe('verifying')
-  expect(h.engine.taskGroup(detail.task.id, 'owner').envelope!.network_access).toBe(false)
+  const completed = h.engine.taskGroup(detail.task.id, 'owner')
+  expect(completed.task.stage).toBe('completed')
+  expect(completed.delivery!.artifacts).toHaveLength(1)
+  expect(completed.envelope!.network_access).toBe(false)
 })
 it('executes the explicitly selected custom-role Agent and retains its approved instructions after profile deletion', async () => {
   const run = vi.fn<Reasoner['run']>(async (role, _input, _schema, _signal, config) => {
@@ -341,6 +344,7 @@ it('executes the explicitly selected custom-role Agent and retains its approved 
   h.settings.saveAgent(undefined, { ...fields, name: '第一位核查员', role: '材料文献核查', agent_md: '' }, identity())
   const chosen = h.settings.saveAgent(undefined, { ...fields, name: '第二位核查员', role: '材料文献核查', reasoning_effort: 'high', agent_md: '' }, identity())
   expect(() => h.create(['材料文献核查'])).toThrow('多个同角色')
+  expect(() => h.create(['verifier'], 'native', chosen.id)).toThrow(/匹配|角色/)
   const detail = h.create(['材料文献核查'], 'native', chosen.id)
   expect(detail.envelope!.bindings![0]!.configuration.agent.id).toBe(chosen.id)
   h.settings.deleteAgent(chosen.id, { expected_version: chosen.version }, identity())
@@ -400,7 +404,7 @@ it('gives all seven roles native tools, uses immutable profiles, runs the DAG an
   expect(final.task.stage).toBe('verifying')
   expect(final.work_items.every(item => item.attempts === 1 && item.outcome === 'completed')).toBe(true)
   expect(readFileSync(join(h.directory, 'analyst.txt'), 'utf8')).toBe('analyst')
-  expect(readFileSync(join(h.directory, 'reporter.txt'), 'utf8')).toBe('reporter')
+  expect(readFileSync(join(h.directory, 'document_builder.txt'), 'utf8')).toBe('document_builder')
   expect(JSON.stringify(final.events)).not.toContain('secret-test-value')
   const exchanges = h.store.cluster.events.list(0, detail.task.id).filter(event => event.type.startsWith('collaboration.'))
   expect(exchanges.filter(event => event.type === 'collaboration.command')).toHaveLength(ROLES.length)
@@ -462,7 +466,7 @@ it('honors an explicit read-only scope for the report-materials role', async () 
     expect(session!.read_only).toBe(true)
     return { thread_id: 'read-only', turn_id: 'turn', output: { state: 'blocked', summary: '制作演讲稿需要可写范围' } }
   } })
-  const detail = h.approve(h.create(['reporter'], 'native-read-only')); h.effects.start(); await h.effects.idle()
+  const detail = h.approve(h.create(['document_builder'], 'native-read-only')); h.effects.start(); await h.effects.idle()
   expect(h.engine.taskGroup(detail.task.id, 'owner').task.stage).toBe('waiting_input')
 })
 it('has the master relay a worker question and explain results, with owner replies bound to the original request', async () => {
@@ -485,7 +489,7 @@ it('has the master relay a worker question and explain results, with owner repli
     return { thread_id: 'master-question', turn_id: 'r', output: { reply: '演讲稿已生成于 speech.md，未独立验收。', questions: [] } }
   }) } satisfies Reasoner
   const orchestrator = new Orchestrator(h.store, h.engine, master, master, h.effects); clean.push(() => orchestrator.close())
-  const detail = h.approve(h.create(['reporter'])); h.effects.start()
+  const detail = h.approve(h.create(['document_builder'])); h.effects.start()
   await vi.waitFor(() => expect(master.run).toHaveBeenCalledTimes(1))
   const initial = h.engine.taskGroup(detail.task.id, 'owner'), pending = initial.native_requests![0]!
   expect(() => h.dispatcher.respond(detail.task.id, pending.id, { expected_version: initial.task.version, decision: 'approve', answers: { audience: ['冒充用户'] } }, identity())).toThrow('总控整理')
@@ -516,7 +520,7 @@ it('keeps a worker question internal when the master changes its request identit
   const master: Reasoner = { run: async () => ({ thread_id: 'master', turn_id: 'turn',
     output: { reply: '无效转达', questions: [{ id: 'foreign', question: '错误问题' }] } }) }
   const orchestrator = new Orchestrator(h.store, h.engine, master, master, h.effects); clean.push(() => orchestrator.close())
-  const detail = h.approve(h.create(['reporter'])); h.effects.start()
+  const detail = h.approve(h.create(['document_builder'])); h.effects.start()
   await vi.waitFor(() => expect(h.engine.taskGroup(detail.task.id, 'owner').native_requests![0]?.communication?.state).toBe('failed'))
   const current = h.engine.taskGroup(detail.task.id, 'owner'), request = current.native_requests![0]!
   expect(request.communication?.questions).toBeUndefined()
@@ -524,9 +528,13 @@ it('keeps a worker question internal when the master changes its request identit
 })
 it('discards a late master reply when the task is cancelled', async () => {
   let release!: () => void
-  const h = host({ run: async () => ({ thread_id: 'worker', turn_id: 'turn', output: { state: 'ready', summary: '内部结果' } }) })
+  // Keep the task cancellable while the master is preparing its reply.
+  const h = host({ run: async (_role, _input, _schema, _signal, _config, session) => {
+    await session!.request('item/tool/requestUserInput', { questions: [{ id: 'scope', question: '确认范围' }] })
+    return { thread_id: 'worker', turn_id: 'turn', output: { state: 'ready', summary: '内部结果' } }
+  } })
   const master: Reasoner = { run: async () => { await new Promise<void>(resolve => { release = resolve });
-    return { thread_id: 'master', turn_id: 'turn', output: { reply: '迟到的总控说明', questions: [] } } } }
+    return { thread_id: 'master', turn_id: 'turn', output: { reply: '迟到的总控说明', questions: [{ id: 'scope', question: '确认范围' }] } } } }
   const orchestrator = new Orchestrator(h.store, h.engine, master, master, h.effects); clean.push(() => orchestrator.close())
   const detail = h.approve(h.create(['verifier'])); h.effects.start()
   await vi.waitFor(() => expect(release).toBeDefined())

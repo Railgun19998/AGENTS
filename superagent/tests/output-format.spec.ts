@@ -101,3 +101,59 @@ it.each(['', '   \n\t  ', undefined, null])('fails immediately on empty response
   await expect(formattedRun(schema, new AbortController().signal, 1000, undefined, undefined, async () => receipt(empty), correct)).rejects.toThrow(OutputFormatError)
   expect(correct).not.toHaveBeenCalled()
 })
+it('recovers unescaped interior double quotes in JSON string values without model repair', async () => {
+  const meetingSchema = z.toJSONSchema(z.object({
+    text: z.string().trim().min(1),
+    next: z.enum(['peer', 'user', 'ready', 'done']),
+    draft: z.string().trim(),
+  }).strict())
+  const padding = '分析段落：'.repeat(420)
+  const expectedText = `${padding}其中引用了 mode: "continue" 作为恢复策略，请确认。`
+  const broken = `{"text": "${padding}其中引用了 mode: "continue" 作为恢复策略，请确认。", "next": "user", "draft": ""}`
+  const correct = vi.fn()
+  const result = await formattedRun(meetingSchema, new AbortController().signal, 1000, undefined, undefined, async () => receipt(broken), correct)
+  expect(result).toEqual(receipt({ text: expectedText, next: 'user', draft: '' }))
+  expect(correct).not.toHaveBeenCalled()
+
+  const fenced = '```json\n' + broken + '\n```'
+  expect(new OutputFormat(meetingSchema).read(fenced)).toEqual({ text: expectedText, next: 'user', draft: '' })
+
+  const format = new OutputFormat(meetingSchema)
+  // Quotes followed by comma, colon, braces, nested JSON snippets, fake keys, duplicate keys, and existing escapes
+  expect(format.read('{"text": "支持 "continue", "pause" 两种模式", "next": "user", "draft": ""}')).toEqual({
+    text: '支持 "continue", "pause" 两种模式', next: 'user', draft: '',
+  })
+  expect(format.read('{"text": "配置示例：{"mode": "continue"}，请参考", "next": "user", "draft": ""}')).toEqual({
+    text: '配置示例：{"mode": "continue"}，请参考', next: 'user', draft: '',
+  })
+  expect(format.read('{"text": "示例 "foo", "fake": "bar" 写法", "next": "user", "draft": ""}')).toEqual({
+    text: '示例 "foo", "fake": "bar" 写法', next: 'user', draft: '',
+  })
+  expect(format.read('{"text": "示例 "a", "next": "peer" 说明", "next": "user", "draft": ""}')).toEqual({
+    text: '示例 "a", "next": "peer" 说明', next: 'user', draft: '',
+  })
+  expect(format.read('{"text": "保留 \\"已转义\\"、路径 C:\\\\ 与 mode: "continue"", "next": "done", "draft": ""}')).toEqual({
+    text: '保留 "已转义"、路径 C:\\ 与 mode: "continue"', next: 'done', draft: '',
+  })
+  // Array elements with unescaped quotes
+  const arrayFormat = new OutputFormat(z.toJSONSchema(z.object({ items: z.array(z.string()) }).strict()))
+  expect(arrayFormat.read('{"items": ["状态 "ok"", "第二项"]}')).toEqual({ items: ['状态 "ok"', '第二项'] })
+})
+it('still rejects prose-wrapped, schema-invalid, or truncated JSON with bounded work', async () => {
+  const meetingSchema = z.toJSONSchema(z.object({
+    text: z.string().trim().min(1),
+    next: z.enum(['peer', 'user', 'ready', 'done']),
+    draft: z.string().trim(),
+  }).strict())
+  const format = new OutputFormat(meetingSchema)
+  expect(() => format.read('已完成：{"text": "mode: "continue"", "next": "user", "draft": ""}')).toThrow('不是合法 JSON')
+  expect(() => format.read('{"text": "mode: "continue"", "next": "invalid", "draft": ""}')).toThrow('不是合法 JSON')
+  const truncated = '{"text": "' + '"a", '.repeat(80)
+  const started = performance.now()
+  expect(() => format.read(truncated)).toThrow('不是合法 JSON')
+  expect(performance.now() - started).toBeLessThan(200)
+
+  const correct = vi.fn(async () => { throw new Error('AGY 调用超时：已达到 10 秒总时限；未自动重试。') })
+  await expect(formattedRun(meetingSchema, new AbortController().signal, 1000, undefined, undefined, async () => receipt('{broken'), correct))
+    .rejects.toThrow(/输出不是合法 JSON.*AGY 调用超时/)
+})

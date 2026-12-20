@@ -12,9 +12,170 @@ type Schema = Record<string, any>
 export class OutputFormatError extends Error {
   constructor(readonly detail: string, readonly value: unknown, readonly repairable = true) { super(`原生结构化输出校验失败：${detail}`) }
 }
-const parse = (text: string): unknown => {
+const JSON_NUMBER = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y
+const skipWs = (text: string, pos: number): number => {
+  while (pos < text.length) {
+    const ch = text[pos]
+    if (ch !== ' ' && ch !== '\t' && ch !== '\r' && ch !== '\n') break
+    pos++
+  }
+  return pos
+}
+const parseStrictString = (text: string, pos: number): { value: string; next: number } | undefined => {
+  if (text[pos] !== '"') return undefined
+  for (let i = pos + 1; i < text.length; i++) {
+    const ch = text[i]!
+    if (ch === '\\') {
+      const esc = text[i + 1]
+      if (esc === undefined) return undefined
+      if (esc === 'u') {
+        if (!/^[0-9a-fA-F]{4}$/.test(text.slice(i + 2, i + 6))) return undefined
+        i += 5
+      } else if ('"\\/bfnrt'.includes(esc)) i += 1
+      else return undefined
+      continue
+    }
+    if (ch.charCodeAt(0) < 0x20) return undefined
+    if (ch === '"') {
+      try { return { value: JSON.parse(text.slice(pos, i + 1)), next: i + 1 } } catch { return undefined }
+    }
+  }
+  return undefined
+}
+const parsePrimitive = (text: string, pos: number): { value: unknown; next: number } | undefined => {
+  if (text.startsWith('true', pos)) return { value: true, next: pos + 4 }
+  if (text.startsWith('false', pos)) return { value: false, next: pos + 5 }
+  if (text.startsWith('null', pos)) return { value: null, next: pos + 4 }
+  JSON_NUMBER.lastIndex = pos
+  const match = JSON_NUMBER.exec(text)
+  if (!match) return undefined
+  const value = Number(match[0])
+  return Number.isFinite(value) ? { value, next: pos + match[0].length } : undefined
+}
+function* stringCandidates(text: string, start: number, follow: string): Generator<{ value: string; next: number }> {
+  let raw = '', seg = start + 1
+  for (let i = start + 1; i < text.length; i++) {
+    const ch = text[i]!
+    if (ch === '\\') {
+      const esc = text[i + 1]
+      if (esc === undefined) return
+      if (esc === 'u') {
+        if (!/^[0-9a-fA-F]{4}$/.test(text.slice(i + 2, i + 6))) return
+        i += 5
+      } else if ('"\\/bfnrt'.includes(esc)) i += 1
+      else return
+      continue
+    }
+    if (ch.charCodeAt(0) < 0x20) return
+    if (ch === '"') {
+      const next = skipWs(text, i + 1)
+      const after = text[next]
+      const canClose = follow === '' ? next === text.length : after !== undefined && follow.includes(after)
+      if (canClose) {
+        let parsed: string
+        try { parsed = JSON.parse('"' + raw + text.slice(seg, i) + '"') } catch { return }
+        yield { value: parsed, next }
+      }
+      raw += text.slice(seg, i) + '\\"'
+      seg = i + 1
+    }
+  }
+}
+/** Recover unescaped interior double quotes in JSON string values without extracting JSON from surrounding prose. */
+const repairJsonQuotes = (text: string, accept?: (value: unknown) => boolean): unknown => {
+  const start = skipWs(text, 0)
+  const first = text[start]
+  if (first !== '{' && first !== '[') return undefined
+  const budget = { branches: 64 }
+  const parseObject = <R>(pos: number, depth: number, cont: (value: Record<string, unknown>, next: number) => R | undefined): R | undefined => {
+    if (depth > 64) return undefined
+    const obj: Record<string, unknown> = {}
+    const head = skipWs(text, pos + 1)
+    if (text[head] === '}') return cont(obj, skipWs(text, head + 1))
+    const entry = (at: number): R | undefined => {
+      const key = parseStrictString(text, at)
+      if (!key || Object.hasOwn(obj, key.value)) return undefined
+      const colon = skipWs(text, key.next)
+      if (text[colon] !== ':') return undefined
+      return parseValue(skipWs(text, colon + 1), ',}', depth + 1, (value, afterValue) => {
+        Object.defineProperty(obj, key.value, { value, enumerable: true, writable: true, configurable: true })
+        const sep = text[afterValue]
+        const res = sep === ',' ? entry(skipWs(text, afterValue + 1))
+          : sep === '}' ? cont(obj, skipWs(text, afterValue + 1)) : undefined
+        if (res !== undefined) return res
+        delete obj[key.value]
+        return undefined
+      })
+    }
+    return entry(head)
+  }
+  const parseArray = <R>(pos: number, depth: number, cont: (value: unknown[], next: number) => R | undefined): R | undefined => {
+    if (depth > 64) return undefined
+    const items: unknown[] = []
+    const head = skipWs(text, pos + 1)
+    if (text[head] === ']') return cont(items, skipWs(text, head + 1))
+    const step = (at: number): R | undefined => {
+      const startLen = items.length
+      let cur = at
+      while (true) {
+        const ch = text[cur]
+        if (ch === '"' || ch === '{' || ch === '[') {
+          return parseValue(cur, ',]', depth + 1, (value, afterValue) => {
+            items.push(value)
+            const sep = text[afterValue]
+            const res = sep === ',' ? step(skipWs(text, afterValue + 1))
+              : sep === ']' ? cont(items, skipWs(text, afterValue + 1)) : undefined
+            if (res !== undefined) return res
+            items.length = startLen
+            return undefined
+          })
+        }
+        const prim = parsePrimitive(text, cur)
+        if (!prim) { items.length = startLen; return undefined }
+        items.push(prim.value)
+        const after = skipWs(text, prim.next)
+        if (text[after] === ',') { cur = skipWs(text, after + 1); continue }
+        if (text[after] === ']') {
+          const res = cont(items, skipWs(text, after + 1))
+          if (res !== undefined) return res
+        }
+        items.length = startLen
+        return undefined
+      }
+    }
+    return step(head)
+  }
+  const parseValue = <R>(pos: number, follow: string, depth: number, cont: (value: unknown, next: number) => R | undefined): R | undefined => {
+    const ch = text[pos]
+    if (ch === '{') return parseObject(pos, depth, cont)
+    if (ch === '[') return parseArray(pos, depth, cont)
+    if (ch === '"') {
+      let attempts = 0
+      for (const candidate of stringCandidates(text, pos, follow)) {
+        if (attempts++ > 0 && --budget.branches < 0) return undefined
+        const res = cont(candidate.value, candidate.next)
+        if (res !== undefined) return res
+      }
+      return undefined
+    }
+    const prim = parsePrimitive(text, pos)
+    return prim ? cont(prim.value, skipWs(text, prim.next)) : undefined
+  }
+  const found = parseValue(start, '', 0, (value, next) => {
+    if (next !== text.length) return undefined
+    if (accept && !accept(value)) return undefined
+    return { value }
+  })
+  return found?.value
+}
+const parse = (text: string, accept?: (value: unknown) => boolean): unknown => {
   const fenced = /^\s*```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i.exec(text)
-  return JSON.parse(fenced ? fenced[1]! : text)
+  const body = fenced ? fenced[1]! : text
+  try { return JSON.parse(body) } catch (error) {
+    const repaired = repairJsonQuotes(body, accept)
+    if (repaired !== undefined) return repaired
+    throw error
+  }
 }
 const withoutDefaults = (schema: Schema): Schema => {
   if (!schema || typeof schema !== 'object') return schema
@@ -47,6 +208,9 @@ export class OutputFormat {
     return validator
   }
   private accepts(schema: Schema, value: unknown): boolean { return this.validator(schema).safeParse(value).success }
+  private acceptsNormalized(schema: Schema, value: unknown, depth = 0): boolean {
+    try { return this.accepts(schema, this.normalize(schema, value, depth)) } catch { return false }
+  }
   private normalize(schema: Schema, value: unknown, depth = 0): unknown {
     if (depth > 64) throw new OutputFormatError('报告嵌套超过限制。', undefined)
     if (this.accepts(schema, value)) return value
@@ -56,7 +220,10 @@ export class OutputFormat {
       && schema.required?.length === 1 && schema.required[0] === 'response'
       && value && typeof value === 'object' && !('response' in value) && this.accepts(schema.properties.response, value)) return { response: value }
     if (typeof value === 'string' && (schema.type === 'object' || schema.properties || schema.type === 'array' || schema.items)) {
-      try { const decoded = parse(value); if (typeof decoded === 'object' && decoded !== null) value = decoded } catch { /* Leave ambiguous text for validation. */ }
+      try {
+        const decoded = parse(value, candidate => this.acceptsNormalized(schema, candidate, depth + 1))
+        if (typeof decoded === 'object' && decoded !== null) value = decoded
+      } catch { /* Leave ambiguous text for validation. */ }
     }
     const variants: Schema[] | undefined = schema.anyOf ?? schema.oneOf
     if (variants) {
@@ -85,7 +252,7 @@ export class OutputFormat {
     if (typeof value === 'string') {
       const text = value
       if (!text.trim()) throw new OutputFormatError('返回内容为空。', raw, false)
-      try { value = parse(text) } catch { throw new OutputFormatError('输出不是合法 JSON。', raw) }
+      try { value = parse(text, candidate => this.acceptsNormalized(this.schema, candidate)) } catch { throw new OutputFormatError('输出不是合法 JSON。', raw) }
     }
     value = this.normalize(this.schema, value)
     const result = this.validator(this.schema).safeParse(value)
@@ -145,7 +312,7 @@ export async function formattedRun(schema: Schema, signal: AbortSignal, timeoutM
         try { raw = (await correct(format.feedback(new OutputFormatError(error.detail, baseline)), combined, repairConfiguration)).output }
         catch (cause) {
           const reason = cause instanceof Error && /^(Codex|AGY|原生|DSH|模型 API)/.test(cause.message) ? cause.message : '纠正调用未成功结束。'
-          throw new OutputFormatError(`最终报告未通过校验，格式纠正未完成：${reason} 未重放已执行工具。`, undefined)
+          throw new OutputFormatError(`最终报告未通过校验（${error.detail.slice(0, 300)}），格式纠正未完成：${reason} 未重放已执行工具。`, undefined)
         }
       }
     }

@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { fetch } from 'undici'
 import { isLocalRuntime, type AgentRole } from '../../cluster/model.ts'
 import type { ProxySettings, ReasoningConfiguration, RuntimeConfiguration, RuntimeModels } from '../../cluster/configuration-model.ts'
+import { httpPool } from '../../cluster/runtime-pool.ts'
 import { DEFAULT_PROXY, networkDispatcher } from '../../cluster/network.ts'
 import { type Reasoner, type ReasoningResult } from './codex-reasoner.ts'
 import { agentInstructions, HOST_ACTION_TEXT_INSTRUCTIONS } from './agent-instructions.ts'
@@ -87,12 +88,13 @@ function completionStream(emit: (text: string, id?: string) => void) {
 }
 
 async function request(runtime: RuntimeConfiguration, proxy: ProxySettings | undefined, key: string | undefined,
-  path: string, signal: AbortSignal, body?: unknown, thinking?: (text: string, id?: string) => void): Promise<any> {
+  path: string, signal: AbortSignal, body?: unknown, thinking?: (text: string, id?: string) => void,
+  transport?: ReturnType<typeof networkDispatcher>): Promise<any> {
   const url = new URL(`${runtime.path.replace(/\/+$/, '')}/${path}`)
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash)
     throw new ProviderError('模型 API 基础地址无效，请检查接入配置。')
   if (runtime.api_key_env && !key && !runtime.api_key_optional) throw new ProviderError('模型 API 缺少密钥，请先保存 API Key。')
-  const dispatcher = networkDispatcher(proxy ?? DEFAULT_PROXY)
+  const dispatcher = transport ?? networkDispatcher(proxy ?? DEFAULT_PROXY)
   try {
     const response = await fetch(url, { method: body === undefined ? 'GET' : 'POST', redirect: 'error', signal, dispatcher,
       headers: { ...key ? { Authorization: `Bearer ${key}` } : {}, ...body === undefined ? {} : { 'Content-Type': 'application/json' } },
@@ -156,7 +158,7 @@ async function request(runtime: RuntimeConfiguration, proxy: ProxySettings | und
       if (typeof message.content === 'string') { text.push(message.content); result.outputContent = text.finish() }
     }
     return result
-  } finally { await dispatcher.close() }
+  } finally { if (!transport) await dispatcher.close() }
 }
 
 export async function providerModels(runtime: RuntimeConfiguration, proxy: ProxySettings, key: string | undefined): Promise<RuntimeModels> {
@@ -202,6 +204,11 @@ export class ProviderReasoner implements Reasoner {
     const key = this.options.apiKey(runtime), safe = (value: unknown): any => redactValue(value, { secrets: [key], maxLength: Infinity, maxArrayItems: Infinity })
     const progress = createProgressBroadcast(update => reportProgress(configuration, update), { secrets: [key] })
     const guidance = new GuidanceInbox()
+    const proxy = agent && isLocalRuntime(agent.runtime) ? { ...DEFAULT_PROXY, mode: 'direct' as const } : configuration?.proxy
+    const pool = httpPool(configuration)
+    const create = () => networkDispatcher(proxy ?? DEFAULT_PROXY)
+    const shared = pool?.enabled ? pool.transport([runtime.path, agent?.runtime, runtime.version, proxy, key], create) : undefined
+    const transport = shared?.value ?? create()
     try {
       let format: OutputFormat
       try { format = new OutputFormat(schema) }
@@ -224,12 +231,11 @@ export class ProviderReasoner implements Reasoner {
           messages.push({ role: 'user', content: images.length ? [{ type: 'text', text }, ...images.map(file => ({ type: 'image_url', image_url: { url: imageUrl(file) } }))] : text })
         }
         if (JSON.stringify(messages).length > 2 * 1024 * 1024 + imageChars) throw new ProviderError('模型 API 工具上下文超过限制，未自动重试。')
-        const proxy = agent && isLocalRuntime(agent.runtime) ? { ...DEFAULT_PROXY, mode: 'direct' as const } : configuration?.proxy
         const response = await request(runtime, proxy, key, 'chat/completions', combined, {
           model, messages, ...agent?.reasoning_effort ? { reasoning_effort: agent.reasoning_effort } : {},
           ...definitions && !correcting ? { tools: definitions.map(tool => ({ type: 'function', function: tool })), tool_choice: 'auto' } : {},
           ...session ? {} : { response_format: { type: 'json_object' } }, stream: true, stream_options: { include_usage: true }, max_tokens: 16384,
-        }, (text, id) => progress.push({ kind: 'thinking', text, thread_id: thread, message_id: id }))
+        }, (text, id) => progress.push({ kind: 'thinking', text, thread_id: thread, message_id: id }), transport)
         progress.flush()
         configuration?.on_token_usage?.({ id: `${thread}:${round}`, kind: 'request', counts: apiTokens(response?.usage) })
         combined.throwIfAborted()
@@ -316,6 +322,10 @@ export class ProviderReasoner implements Reasoner {
       if (signal.aborted) throw new Error('总控请求已取消。')
       if (error instanceof ProviderError) throw error
       throw new ProviderError('模型 API 调用失败或未返回有效 JSON，请检查模型、网络或超时；未自动重试。')
-    } finally { progress.close(); observe?.(undefined); guidance.close(); await tools?.close() }
+    } finally {
+      if (shared) shared.release()
+      else await transport.close()
+      progress.close(); observe?.(undefined); guidance.close(); await tools?.close()
+    }
   }
 }

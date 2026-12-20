@@ -263,3 +263,45 @@ it('handles files larger than 8 MiB without false partial flag or reading unchan
   expect(secondSummary.files).toEqual([{ path: 'created-large.bin', kind: 'added', bytes: nineMiB.length }])
   expect(fileChanges(h!.store, id, 'local-owner').partial).toBe(false)
 })
+it('ignores missing paths referenced by read-only and mutating tool events during a mutating turn', () => {
+  const { root, id, observe } = setup()
+  writeFileSync(join(root, 'README.md'), 'old\n')
+  const changes = observe()
+  changes.event('native.tool', { kind: 'read', title: 'read_file', rawInput: { file_path: 'missing-readonly.txt' } })
+  changes.event('tool.call', { name: 'write_file', arguments: { file_path: 'missing-mutating.txt' } })
+  changes.event('native.tool', { kind: 'edit', rawInput: { file_path: 'README.md' } })
+  writeFileSync(join(root, 'README.md'), 'new\n')
+  const summary = changes.finish()!
+  expect(summary.files.map(file => file.path)).toEqual(['README.md'])
+  expect(fileChanges(h!.store, id, 'local-owner').files.map(file => file.path)).toEqual(['README.md'])
+})
+it('does not report referenced directory paths as added files during a mutating turn', () => {
+  const { root, id, observe } = setup()
+  mkdirSync(join(root, 'src', 'nested'), { recursive: true })
+  writeFileSync(join(root, 'README.md'), 'old\n')
+  const changes = observe()
+  changes.event('native.tool', { kind: 'search', title: 'list_dir', rawInput: { path: 'src' } })
+  changes.event('tool.call', { name: 'shell', arguments: { path: 'src/nested' } })
+  changes.event('native.tool', { kind: 'edit', rawInput: { file_path: 'README.md' } })
+  writeFileSync(join(root, 'README.md'), 'updated\n')
+  const summary = changes.finish()!
+  expect(summary.files.map(file => file.path)).toEqual(['README.md'])
+  expect(summary.files[0]).toMatchObject({ path: 'README.md', kind: 'modified' })
+  expect(fileChanges(h!.store, id, 'local-owner').files.map(file => file.path)).toEqual(['README.md'])
+})
+it('does not let read-only tool calls exhaust MAX_TRACKED and still captures .cache writes via hints', () => {
+  const { root, id, observe } = setup()
+  mkdirSync(join(root, '.cache'), { recursive: true })
+  const changes = observe()
+  for (let i = 0; i < 300; i++) {
+    changes.event('native.tool', { kind: 'read', title: 'read_file', rawInput: { file_path: `probe-${i}.txt` } })
+  }
+  changes.event('native.tool', { kind: 'edit', rawInput: { file_path: '.cache/generated.txt' } })
+  writeFileSync(join(root, '.cache', 'generated.txt'), 'ok\n')
+  const summary = changes.finish()!
+  expect(summary.partial).toBe(false)
+  expect(summary.files).toMatchObject([{ path: '.cache/generated.txt', kind: 'added', added: 1, removed: 0 }])
+  const stored = fileChanges(h!.store, id, 'local-owner')
+  expect(stored.partial).toBe(false)
+  expect(stored.files.map(file => file.path)).toEqual(['.cache/generated.txt'])
+})

@@ -43,7 +43,7 @@ const acp = String.raw`
 const fs=require('node:fs'),p=require('node:path'),rl=require('node:readline');
 const args=process.argv.slice(1),send=m=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',...m})+'\n');
 if(args.includes('--version')){process.stdout.write('agy 1.5.20\n');process.exit(0)}
-if(args.includes('/hooks')){const d=args[args.indexOf('--add-dir')+1],h=JSON.parse(fs.readFileSync(p.join(d,'.agents/hooks.json'),'utf8'));process.stdout.write('cluster-text-guard\tenabled\tPreToolUse\t*\tcommand\t'+h['cluster-text-guard'].PreToolUse[0].hooks[0].command+'\n');process.exit(0)}
+if(args.includes('/hooks'))process.exit(65)
 const name=args[args.indexOf('--agent')+1],dirs=args.flatMap((v,i)=>v==='--add-dir'?[args[i+1]]:[]).concat(process.cwd());
 const file=dirs.map(d=>p.join(d,'.agents/agents',name+'.md')).find(f=>fs.existsSync(f));
 let agent=file?fs.readFileSync(file,'utf8'):'';let thread='slim-native',mode='',held;
@@ -52,6 +52,8 @@ rl.createInterface({input:process.stdin}).on('line',line=>{
  if(m.id==='approval'&&held){send({id:held,result:{stopReason:'end_turn'}});return}
  if(m.method==='initialize')result={protocolVersion:1,agentCapabilities:{_meta:{antigravity:{systemPrompt:{append:true}}},loadSession:true,promptCapabilities:{image:true}}};
  if(m.method==='session/new'||m.method==='session/load'){agent=v._meta?.antigravity?.systemPrompt?.append??agent;thread=v.sessionId||thread;result={sessionId:thread,modes:{availableModes:['default','auto','plan'].map(id=>({id}))}}}
+ if((m.method==='session/new'||m.method==='session/load')&&name==='cluster-text')
+   send({method:'session/update',params:{sessionId:thread,update:{sessionUpdate:'available_commands_update',availableCommands:['plan','learn','usage'].map(name=>({name}))}}})
  if(m.method==='session/set_mode')mode=v.modeId;
  if(m.method==='session/prompt'){
    if(v.prompt[0].text.includes('REQUEST_PERMISSION')){held=m.id;send({id:'approval',method:'session/request_permission',params:{sessionId:thread,toolCall:{toolCallId:'denied-tool',title:'Write outside approved scope',kind:'edit',rawInput:{path:'outside.txt'}},options:[{optionId:'allow',kind:'allow_once'},{optionId:'deny',kind:'reject_once'}]}});return}

@@ -2,7 +2,7 @@
 import { useState, type FormEvent } from 'react'
 import { usePoll } from './api.ts'
 import { usePanel } from './provider.tsx'
-import { Button, Input } from './controls.tsx'
+import { Button, Input, Select } from './controls.tsx'
 import { Message, useMutation } from './cluster-actions.tsx'
 import { ThemeControl } from './theme.tsx'
 import type { HarnessSettings, ProxySettings } from '../cluster/configuration-model.ts'
@@ -10,6 +10,7 @@ import STYLES from './fluent.css?raw'
 import { PermissionSelect } from './workflow-permissions.tsx'
 import { PERMISSION_MODES, permissionMode } from '../cluster/workflow-permissions.ts'
 import { QQSettings } from './qq-settings.tsx'
+import { AppUpdateSettings } from './update-settings.tsx'
 
 function NetworkSettings({ initial, changed }: { initial: HarnessSettings; changed: () => Promise<unknown> }) {
   const [saved, setSaved] = useState(initial), [proxy, setProxy] = useState(initial.proxy), [port, setPort] = useState(String(initial.lan_port))
@@ -28,9 +29,9 @@ function NetworkSettings({ initial, changed }: { initial: HarnessSettings; chang
     </section>
     <section className="fc-card"><h3>网络代理</h3><p>用于此 Harness 的后台模型 API 请求和新启动的运行时。运行中的会话保留启动时配置。</p>
       <fieldset className="fc-editor-fields" disabled={action.busy}>
-        <label>代理方式<select aria-label="代理方式" value={proxy.mode} onChange={event => update({ mode: event.target.value as ProxySettings['mode'] })}>
-          <option value="environment">继承后台环境</option><option value="direct">直连</option><option value="manual">手动代理</option>
-        </select></label>
+        <label>代理方式<Select ariaLabel="代理方式" value={proxy.mode} disabled={action.busy}
+          options={[{ value: 'environment', label: '继承后台环境' }, { value: 'direct', label: '直连' }, { value: 'manual', label: '手动代理' }]}
+          onChange={mode => update({ mode: mode as ProxySettings['mode'] })} /></label>
         {proxy.mode === 'manual' && <><label>代理地址<Input type="url" required maxLength={2048} value={proxy.url} onChange={event => update({ url: event.target.value })} placeholder="http://127.0.0.1:7890" /></label>
           <label>不经过代理的地址<Input maxLength={2000} value={proxy.no_proxy} onChange={event => update({ no_proxy: event.target.value })} placeholder="localhost,127.0.0.1,::1" /></label>
           <p className="fc-field-note">支持 HTTP(S) 代理地址；HTTPS 目标通过代理隧道连接。绕过地址以逗号分隔，可填 *。</p></>}
@@ -46,8 +47,9 @@ function NetworkSettings({ initial, changed }: { initial: HarnessSettings; chang
 }
 export function HarnessSettingsPage() {
   const { call } = usePanel(), { data, error, reload } = usePoll(() => call('GET harness-settings'), [])
-  return <><style>{STYLES}</style><div className="fc-workspace"><header className="fc-page-heading"><div><p className="fc-eyebrow">SETTINGS</p><h2>设置</h2><p>管理工作流操作权限、外观、网络代理与局域网通信端口。</p></div></header>
+  return <><style>{STYLES}</style><div className="fc-workspace"><header className="fc-page-heading"><div><p className="fc-eyebrow">SETTINGS</p><h2>设置</h2><p>管理应用更新、工作流操作权限、外观、网络代理与局域网通信端口。</p></div></header>
     <section className="fc-card"><h3>外观</h3><p>选择当前浏览器的主题，自动保存并同步同源标签页。</p><ThemeControl /></section>
+    <AppUpdateSettings />
     {error && <Message error>{error.message}</Message>}{!data && !error && <Message>正在读取设置…</Message>}
     {data && <NetworkSettings initial={data} changed={reload} />}
     <QQSettings />

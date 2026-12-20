@@ -5,7 +5,7 @@ import { family } from '../kv.ts'
 import { QQApiError, type QQPort } from './qq-bot.ts'
 import type { QQBinding, QQDelivery, QQCapability } from './qq-model.ts'
 import { ClusterError } from './model.ts'
-import { MAX_TASK_ATTACHMENT_BYTES, type ModelAttachment } from './attachment-model.ts'
+import { MAX_ATTACHMENT_BYTES, MAX_TASK_ATTACHMENT_BYTES, type ModelAttachment } from './attachment-model.ts'
 import type { QQImageRef } from './qq-attachments.ts'
 
 export const qqDeliveries = family<QQDelivery>('qq-delivery:')
@@ -19,6 +19,7 @@ export function qqParts(text: string, verbatim = false): QQDelivery['parts'] {
   for (let start = 0; start < chars.length; start += 1800) parts.push({ text: chars.slice(start, start + 1800).join(''), state: 'pending', attempts: 0 })
   return parts.length ? parts : [{ text: '〔无文字内容，请在网页查看〕', state: 'pending', attempts: 0 }]
 }
+/** Sends queued QQ reply parts and reuses attachment snapshots on retry. */
 export class QQDeliveryQueue {
   private keyboardRejected = false
   private markdownRejected = false
@@ -89,6 +90,7 @@ export class QQDeliveryQueue {
           if (!port.uploadImage || !port.sendImage || part.image.kind === 'file' && !port.uploadFile) throw new Error('当前 QQ 连接没有附件发送接口。')
           if (!part.image.file_info || (part.image.expires_at ?? 0) <= Date.now()) {
             const snapshot = await this.image(row, part.image, index)
+            if (snapshot.bytes > MAX_ATTACHMENT_BYTES) throw new Error('QQ 单个附件超过 8 MiB。')
             if (part.image.kind !== 'file') part.image.attachment_id = snapshot.id
             part.image.bytes = snapshot.bytes
             if (row.parts.reduce((sum, part) => sum + (part.image?.bytes ?? 0), 0) > MAX_TASK_ATTACHMENT_BYTES) throw new Error('本次答复附件合计超过 24 MiB。')
@@ -107,9 +109,9 @@ export class QQDeliveryQueue {
       const budgetKey = 'qq-passive:' + row.app_id + ':' + row.user + ':' + row.reply_to
       const used = this.store.get<number>(budgetKey) ?? 0
       // Conservative defaults; authoritative platform errors remain visible rather than claiming unlimited quota.
-      const passive = !!row.reply_to && !!row.received_at && Date.now() - Date.parse(row.received_at) < 240000 && used < 5
-      if (part.active === undefined || part.seq === undefined) {
-        part.active = !passive
+      const inWindow = !!row.reply_to && !!row.received_at && Date.now() - Date.parse(row.received_at) < 240000
+      if (part.active === undefined || part.seq === undefined || (!part.active && !inWindow)) {
+        part.active = !inWindow || used >= 5
         if (part.active && (!binding || binding.proactive === false)) { part.state = 'failed'; part.error = '当前账号未允许主动消息，被动回复窗口或次数已用尽。'; this.save(row); return }
         const sequenceKey = part.active ? 'qq-active-sequence:' + row.app_id + ':' + row.user : budgetKey
         part.seq = (this.store.get<number>(sequenceKey) ?? 0) + 1

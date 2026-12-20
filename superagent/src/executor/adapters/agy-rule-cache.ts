@@ -38,7 +38,7 @@ export async function ruleDirectoryOperation(request: RuleRequest): Promise<{ di
     if (!Number.isInteger(pid) || pid <= 0) return true
     try { process.kill(pid, 0); return true } catch (error) { return (error as NodeJS.ErrnoException).code !== 'ESRCH' }
   }
-  const locked = async <T>(key: string, action: () => T): Promise<T> => {
+  const locked = async <T>(key: string, action: () => T | Promise<T>): Promise<T> => {
     const lock = path.join(root, '.lock-' + key), token = crypto.randomUUID(), text = JSON.stringify({ owner: owner.owner, pid: process.pid, token })
     for (let attempt = 0; ; attempt++) {
       try { fs.writeFileSync(lock, text, { flag: 'wx', mode: 0o600 }); break }
@@ -57,7 +57,7 @@ export async function ruleDirectoryOperation(request: RuleRequest): Promise<{ di
         await new Promise(done => setTimeout(done, 20))
       }
     }
-    try { return action() }
+    try { return await action() }
     finally { if (fs.existsSync(lock) && fs.readFileSync(lock, 'utf8') === text) fs.unlinkSync(lock) }
   }
   const verify = (directory: string, expected?: Record<string, string>) => {
@@ -88,14 +88,24 @@ export async function ruleDirectoryOperation(request: RuleRequest): Promise<{ di
     for (const name of Object.keys(files)) if (!name || name.includes('\\') || name.split('/').some(part => !part || part === '.' || part === '..') || path.isAbsolute(name) || name === '.rules.json') throw new Error('AGY 规则文件路径无效。')
     const hashes = Object.fromEntries(Object.entries(files).map(([name, text]) => [name, hash(text)])), identity = hash(request.identity ?? {})
     const key = hash({ identity, files: hashes }), directory = path.join(root, 'v1-' + key), token = crypto.randomUUID()
-    return locked(key, () => {
+    return locked(key, async () => {
       if (!fs.existsSync(directory)) {
         const temporary = path.join(root, '.pending-' + crypto.randomUUID()); fs.mkdirSync(temporary)
         const pending = JSON.stringify({ owner: owner.owner, pid: process.pid, token }); fs.writeFileSync(path.join(temporary, '.pending.json'), pending)
         try {
           for (const [name, text] of Object.entries(files)) { const file = path.join(temporary, name); inside(file); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text, { flag: 'wx', mode: 0o600 }) }
           fs.writeFileSync(path.join(temporary, '.rules.json'), JSON.stringify({ version: 1, owner: owner.owner, identity, key, files: hashes, created_at: new Date().toISOString() }))
-          fs.unlinkSync(path.join(temporary, '.pending.json')); fs.renameSync(temporary, directory)
+          fs.unlinkSync(path.join(temporary, '.pending.json'))
+          // Windows can briefly deny directory renames. Retain the lock across waits.
+          for (let attempt = 0; ; attempt++) {
+            real(temporary)
+            if (fs.existsSync(directory)) throw new Error('AGY 规则发布目标已存在，未覆盖。')
+            try { fs.renameSync(temporary, directory); break }
+            catch (error) {
+              if (process.platform !== 'win32' || attempt >= 4 || !['EPERM', 'EBUSY'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error
+              await new Promise(done => setTimeout(done, 25 * 2 ** attempt))
+            }
+          }
         } catch (error) {
           // This exact freshly-created path is ours, and never a symlink.
           if (fs.existsSync(temporary)) { inside(temporary); real(temporary); fs.rmSync(temporary, { recursive: true }) }
@@ -121,8 +131,15 @@ export async function ruleDirectoryOperation(request: RuleRequest): Promise<{ di
   }
   const removed: string[] = [], versions = fs.readdirSync(root).filter(name => /^v1-[a-f0-9]{64}$/.test(name))
   const keep = request.keep ?? 8
+  // A lease directory changes on acquisition and release, even when immutable rules are reused.
+  const lastUse = new Map<string, number>()
+  if (versions.length > keep) for (const name of versions) {
+    try { lastUse.set(name, fs.lstatSync(path.join(root, '.leases', name.slice(3))).mtimeMs) }
+    catch { lastUse.set(name, 0) }
+  }
+  versions.sort((a, b) => (lastUse.get(a) ?? 0) - (lastUse.get(b) ?? 0))
   // Bounded work per sweep; unknown/corrupt trees are deliberately retained for inspection.
-  for (const name of versions.sort().slice(0, Math.min(64, Math.max(0, versions.length - keep)))) {
+  for (const name of versions.slice(0, Math.min(64, Math.max(0, versions.length - keep)))) {
     const key = name.slice(3)
     await locked(key, () => {
       const directory = path.join(root, name)

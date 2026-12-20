@@ -2,7 +2,7 @@
 import { useState, type FormEvent } from 'react'
 import { usePoll } from './api.ts'
 import { usePanel } from './provider.tsx'
-import { Button, Modal } from './controls.tsx'
+import { Button, Modal, Select } from './controls.tsx'
 import { Message, useMutation } from './cluster-actions.tsx'
 import type { TaskGroupDetail } from '../cluster/model.ts'
 import type { MemoryEntry } from '../cluster/memory-model.ts'
@@ -35,8 +35,9 @@ export function MemoryPanel({ detail }: { detail: TaskGroupDetail }) {
       <Button variant="outline" size="sm" disabled={['cancelled', 'cancelling'].includes(detail.task.stage) || closed && !!scope || action.busy || !data?.entries.length} onClick={() => {
         void action.mutate('POST task-groups/:id/memory/compact', { id: detail.task.id, body })
       }}>让总控整理记忆</Button></div>
-    <label>查看范围<select aria-label="记忆范围" value={scope} onChange={event => { setScope(event.target.value); setAfter(0); setSelected([]) }}>
-      <option value="">整个任务</option>{detail.work_items.map(item => <option key={item.id} value={item.id}>{item.title}</option>)}</select></label>
+    <label>查看范围<Select ariaLabel="记忆范围" value={scope}
+      options={[{ value: '', label: '整个任务' }, ...detail.work_items.map(item => ({ value: item.id, label: item.title }))]}
+      onChange={next => { setScope(next); setAfter(0); setSelected([]) }} /></label>
     {error && <Message error>{error.message}</Message>}{action.error && <Message error>{action.error}</Message>}{readError && <Message error>{readError}</Message>}
     {!data && !error && <p>正在读取记忆…</p>}
     {latest.length ? latest.map(summary => <details className="fc-memory-summary" key={summary.id} open={summary.scope !== '@master'}><summary><strong>{summary.scope === '@master' ? '总控摘要' : summary.scope ? '工作项摘要' : '共享摘要'} · v{summary.revision}</strong></summary>
@@ -64,8 +65,12 @@ export function MemoryPanel({ detail }: { detail: TaskGroupDetail }) {
       <p>保存到当前查看范围，供后续调用参考。修改计划请使用“反馈调整”。</p><label>记忆补充<textarea rows={3} maxLength={16000} value={note} onChange={event => setNote(event.target.value)} /></label>
       <Button variant="outline" type="submit" disabled={!note.trim() || action.busy}>保存记忆资料</Button></form></details>}
     {!closed && detail.work_items.length > 1 && <details><summary>角色资料交接</summary><div className="fc-form"><p>在原始资料中选择条目，再交给依赖该工作的接收方，由总控提取要点。</p>
-      <label>来源工作项<select aria-label="来源工作项" value={source} onChange={event => setSource(event.target.value)}><option value="">请选择</option>{detail.work_items.map(item => <option key={item.id} value={item.id}>{item.title}</option>)}</select></label>
-      <label>接收工作项<select aria-label="接收工作项" value={target} onChange={event => setTarget(event.target.value)}><option value="">请选择</option>{detail.work_items.filter(item => item.id !== source).map(item => <option key={item.id} value={item.id}>{item.title}</option>)}</select></label>
+      <label>来源工作项<Select ariaLabel="来源工作项" value={source}
+        options={[{ value: '', label: '请选择' }, ...detail.work_items.map(item => ({ value: item.id, label: item.title }))]}
+        onChange={setSource} /></label>
+      <label>接收工作项<Select ariaLabel="接收工作项" value={target}
+        options={[{ value: '', label: '请选择' }, ...detail.work_items.filter(item => item.id !== source).map(item => ({ value: item.id, label: item.title }))]}
+        onChange={setTarget} /></label>
       <p>已选择 {selected.length} 条原文</p><Button variant="outline" disabled={action.busy || !source || !target || !selected.length} onClick={() => {
         void action.mutate('POST task-groups/:id/memory/handoffs', { id: detail.task.id,
           body: { expected_version: detail.task.version, source_ticket_id: source, target_ticket_id: target, source_ids: selected } })

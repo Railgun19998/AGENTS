@@ -10,7 +10,7 @@ import { MEETING_PROTOCOL_INSTRUCTIONS } from '../src/cluster/meetings.ts'
 import { agentInstructions } from '../src/executor/adapters/agent-instructions.ts'
 import { codexChatSchema } from '../src/executor/adapters/codex-chat-schema.ts'
 import { extendHostEnvelope } from '../src/executor/adapters/host-envelope.ts'
-import { OutputFormat } from '../src/executor/adapters/output-format.ts'
+import { OutputFormat, OutputFormatError } from '../src/executor/adapters/output-format.ts'
 import { PlanningProbeActionSchema } from '../src/cluster/planning-probe.ts'
 import { PlanningWebActionSchema } from '../src/cluster/planning-web.ts'
 import { HistoryQuerySchema } from '../src/cluster/history.ts'
@@ -18,6 +18,7 @@ import { tokenUsage } from '../src/cluster/token-usage.ts'
 import { Orchestrator } from '../src/cluster/orchestrator.ts'
 import { Store } from '../src/app/store.ts'
 import { Engine } from '../src/core/engine.ts'
+import { AgyProfileError } from '../src/executor/adapters/agy-tool-policy.ts'
 
 let host: ReturnType<typeof clusterHost> | undefined
 const tempDirs: string[] = []
@@ -53,6 +54,162 @@ function makeProjectDir(files: Record<string, string>) {
 }
 
 describe('meeting autonomous speaking and termination', () => {
+  it('shows only safe AGY startup status and explains a blocked profile', async () => {
+    let release!: () => void
+    const done = new Promise<void>(resolve => { release = resolve })
+    host = clusterHost({ run: async (_role, _input, _schema, _signal, config) => {
+      config?.on_progress?.({ kind: 'progress', text: 'AGY 正在启动会话，private-diagnostic' })
+      await done
+      throw new AgyProfileError('private-diagnostic', '只读配置异常')
+    } })
+    const { body } = await post('meetings', { project_id, text: '检查' })
+    try {
+      await vi.waitFor(() => expect(get(body.id).progress).toBe('正在启动 AGY 会话'))
+      expect(JSON.stringify(get(body.id))).not.toContain('private-diagnostic')
+    } finally { release() }
+    const paused = await waitState(body.id, 'paused')
+    expect(paused.error).toContain('只读配置异常')
+    expect(paused.progress).toBeUndefined()
+    expect(JSON.stringify(paused)).not.toContain('private-diagnostic')
+  })
+
+  it('surfaces specific redacted failure reasons in the meeting room without leaking internal errors', async () => {
+    let mode: 'format' | 'runtime' | 'empty_draft' | 'opaque' = 'format'
+    host = clusterHost({ run: async () => {
+      if (mode === 'format') throw new OutputFormatError('输出不是合法 JSON。 本轮已达到 3 次提交上限，未重放已执行工具或原任务。', undefined)
+      if (mode === 'runtime') throw new Error('AGY 调用失败：Authorization: Bearer sk-secret-token-123456')
+      if (mode === 'empty_draft') return reply({ text: '已准备好', next: 'ready', draft: '' })
+      throw new Error('internal-db-stack-trace')
+    } })
+
+    const r1 = await post('meetings', { project_id, text: '触发格式错误' })
+    const m1 = await waitState(r1.body.id, 'paused')
+    expect(m1.error).toContain('总控发言失败：原生结构化输出校验失败：输出不是合法 JSON。')
+
+    mode = 'runtime'
+    const r2 = await post('meetings', { project_id, text: '触发运行时错误' })
+    const m2 = await waitState(r2.body.id, 'paused')
+    expect(m2.error).toContain('总控发言失败：AGY 调用失败')
+    expect(m2.error).not.toContain('sk-secret-token-123456')
+
+    mode = 'empty_draft'
+    const r3 = await post('meetings', { project_id, text: '@规划 触发空草稿' })
+    const m3 = await waitState(r3.body.id, 'paused')
+    expect(m3.error).toContain('规划发言失败：返回 ready 但未提供规划草稿。')
+
+    mode = 'opaque'
+    const r4 = await post('meetings', { project_id, text: '触发内部未知错误' })
+    const m4 = await waitState(r4.body.id, 'paused')
+    expect(m4.error).toBe('总控发言失败，请检查项目、模型和附件后继续。')
+    expect(m4.error).not.toContain('internal-db-stack-trace')
+  })
+
+  it.each(['auto', 'full'] as const)('checks a loopback service in %s mode without a formal task', async mode => {
+    let reviewed = 0, received: any
+    host = clusterHost({ run: async (role, input, _schema, _signal, config) => {
+      if (config?.prompt_purpose === 'permission_review') {
+        reviewed++
+        return reply({ risk: 'low', decision: 'approve', reason: '仅访问样例服务' })
+      }
+      const context = JSON.parse(input)
+      if (!context.inspection_results?.length) return reply({ response: {
+        action: 'meeting_test', description: '验证本地服务', command: 'node service.cjs',
+      } }, role)
+      received = context.inspection_results[0].result
+      return reply({ text: '已验证服务', next: 'done', draft: '' }, role)
+    } })
+    makeProjectDir({ 'service.cjs': `
+      const server = require('node:http').createServer((req, res) => res.end('service-ok'))
+      server.listen(0, '127.0.0.1', async () => {
+        try { console.log(await (await fetch('http://127.0.0.1:'+server.address().port)).text()) }
+        finally { server.close() }
+      })
+    ` })
+    const { body } = await post('meetings', { project_id, text: '@规划 验证本地服务', permission_mode: mode })
+    await vi.waitFor(() => expect(get(body.id).state).toBe('idle'), { timeout: 15000 })
+    expect(received).toMatchObject({ exit_code: 0, status: 'completed', stdout: { text: expect.stringContaining('service-ok') } })
+    expect(reviewed).toBe(mode === 'auto' ? 1 : 0)
+    expect(host.store.cluster.groups.list()).toHaveLength(0)
+  }, 20000)
+
+  it('binds one command to its meeting and speaker, executes only after approval and returns real output', async () => {
+    const results: any[] = []
+    host = clusterHost({ run: async (role, input, schema, _signal, _config, session) => {
+      const context = JSON.parse(input)
+      results.push({ role, context, schema: JSON.stringify(schema), readonly: session?.read_only })
+      if (!context.inspection_results?.length) return reply({ response: {
+        action: 'meeting_test', description: '验证入口', command: 'node test.cjs',
+      } }, role)
+      return reply({ response: { text: '核对结果', next: 'done', draft: '' } }, role)
+    } })
+    makeProjectDir({ 'test.cjs': "console.log('fixture-result')" })
+    const { body } = await post('meetings', { project_id, text: '@总控 @规划 测试入口', permission_mode: 'ask' })
+    const id = body.id
+    const pending = async (speaker: string) => {
+      await vi.waitFor(() => {
+        expect(get(id).speaker).toBe(speaker)
+        expect(get(id).check?.state).toBe('pending')
+      }, { timeout: 10000 })
+      return { action: 'decide_test', expected_version: get(id).version, request_id: get(id).check!.id, decision: 'approve' }
+    }
+    const decision = await pending('orchestrator')
+    expect(results).toHaveLength(1)
+    expect(results[0].schema).toContain('meeting_test')
+    expect(results[0].context.planning_web_capability).toBeTruthy()
+    expect(results[0].readonly).toBe(true)
+    const path = 'meetings/' + id
+    expect((await post(path, { ...decision, request_id: crypto.randomUUID() })).status).toBe(409)
+    expect((await post(path, decision, 'decision')).status).toBe(200)
+    expect((await post(path, decision, 'decision')).status).toBe(200)
+    expect((await post(path, decision)).status).toBe(409)
+    const second = await pending('planner')
+    expect(results[1].context.inspection_results[0].result).toMatchObject({
+      status: 'completed', exit_code: 0, stdout: { text: expect.stringContaining('fixture-result') },
+    })
+    expect((await post(path, { ...second, decision: 'reject' })).status).toBe(200)
+    const meeting = await waitState(id, 'idle')
+    expect(results[3].context.inspection_results[0].result.status).toBe('rejected')
+    expect(meeting.entries[1]?.receipts?.[0]?.tool).toContain('退出码 0')
+    expect(meeting.entries[2]?.receipts?.[0]?.tool).toContain('拒绝')
+    expect(meeting.check).toBeUndefined()
+    expect(JSON.stringify(meeting)).not.toContain('fixture-result')
+    expect(host.store.cluster.groups.list()).toHaveLength(0)
+  }, 30000)
+
+  it('keeps offline rooms offline and omits the shell capability', async () => {
+    let request: any
+    host = clusterHost({ run: async (_role, input, schema) => {
+      request = { context: JSON.parse(input), schema: JSON.stringify(schema) }
+      return reply({ text: '离线核查', next: 'done', draft: '' })
+    } })
+    makeProjectDir({})
+    const { body } = await post('meetings', { project_id, text: '核查', network_access: false, permission_mode: 'full' })
+    await waitState(body.id, 'idle')
+    expect(request.context.planning_web_capability).toBeUndefined()
+    expect(request.context.meeting_test.available).toBe(false)
+    expect(request.schema).not.toContain('meeting_test')
+  })
+
+  it('routes uncertain automatic reviews to the user and expires them on pause', async () => {
+    const reviews: string[] = []
+    host = clusterHost({ run: async (_role, input, _schema, _signal, config, session) => {
+      if (config?.prompt_purpose === 'permission_review' && !session) {
+        reviews.push(JSON.parse(input).params.command)
+        return reply({ risk: 'high', decision: 'approve', reason: '需用户核对' })
+      }
+      return reply({ response: { action: 'meeting_test', command: 'node test.cjs', description: '检查' } })
+    } })
+    makeProjectDir({})
+    const { body } = await post('meetings', { project_id, text: '测试', permission_mode: 'auto' })
+    const id = body.id
+    await vi.waitFor(() => expect(get(id).check?.state).toBe('pending'))
+    expect(reviews).toEqual(['node test.cjs'])
+    const { version, check } = get(id)
+    await post('meetings/' + id, { action: 'pause', expected_version: version })
+    expect(get(id).check).toBeUndefined()
+    expect((await post('meetings/' + id, { action: 'decide_test', request_id: check!.id, expected_version: get(id).version, decision: 'approve' })).status).toBe(409)
+    expect(get(id).state).toBe('paused')
+  })
   it('1) no @ + master returns ready => planner call count is 0', async () => {
     const calls: string[] = []
     const run = vi.fn<Reasoner['run']>(async (role, input) => {
@@ -303,7 +460,9 @@ describe('meeting autonomous speaking and termination', () => {
 
     const { body } = await post('meetings', { project_id, text: '初版需求' })
     await vi.waitFor(() => expect(releaseOld).toBeTypeOf('function'))
-    await post(`meetings/${body.id}`, { action: 'send', expected_version: body.version, text: '改成方案 B' })
+    const paused = await post(`meetings/${body.id}`, { action: 'pause', expected_version: body.version })
+    expect(paused.status).toBe(200)
+    await post(`meetings/${body.id}`, { action: 'send', expected_version: paused.body.version, text: '改成方案 B' })
     releaseOld()
     const m = await waitState(body.id, 'ready')
 

@@ -189,7 +189,7 @@ it('keeps an in-flight task and its reply when its project is deleted', async ()
 it('self-checks without creating a formal plan even if the composer was in plan mode', async () => {
   const created = await host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: '自检', mode: 'plan' }, headers())
   const detail = await settled(created.body.task.id)
-  expect(detail.task.stage).toBe('self_checked'); expect(detail.task.planning?.checks).toHaveLength(6)
+  expect(detail.task.stage).toBe('self_checked'); expect(detail.task.planning?.checks).toHaveLength(5)
   expect(detail.plan).toBeUndefined(); expect(detail.approvals).toEqual([])
 })
 it('discards a cancelled ordinary reply that arrives after the provider ignores abort', async () => {

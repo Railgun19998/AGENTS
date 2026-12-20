@@ -1,7 +1,8 @@
 /** ACP keeps AGY permission requests interactive; headless stream-json soft-denies them. */
 import { channel } from 'node:diagnostics_channel'
-import { createInterface } from 'node:readline'
-import { randomUUID } from 'node:crypto'
+import { useRuntime } from '../../cluster/runtime-pool.ts'
+import { ResidentCli } from './resident-cli.ts'
+import { createHash, randomUUID } from 'node:crypto'
 import { dirname, resolve } from 'node:path'
 import { runtimeEnvironment } from '../../cluster/network.ts'
 import { runtimeEntry } from '../../cluster/runtime-entry.ts'
@@ -9,10 +10,11 @@ import { agyTokens } from '../../cluster/token-usage.ts'
 import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
 import type { ReasoningResult, SteeringAck } from './codex-reasoner.ts'
 import { spawnEnvironment } from './environment-process.ts'
-import { NATIVE_SAFETY_INSTRUCTIONS, inlineDelivery, nativePrompt, nativeRuleIdentity, stopOwnedProcess, type NativeSession } from './native-session.ts'
+import { NATIVE_SAFETY_INSTRUCTIONS, inlineDelivery, nativePrompt, nativeRuleIdentity, type NativeSession } from './native-session.ts'
 import { acquireAgyRules, type RuleLease } from './agy-rule-cache.ts'
+import { AgyProfileError, agyProfile, agyTools } from './agy-tool-policy.ts'
 import { attachmentImages, attachmentText, AttachmentError } from '../../cluster/attachments.ts'
-import { agyChatGuard, delegationTool } from './single-agent.ts'
+import { delegationTool } from './single-agent.ts'
 import { outputParser } from './visible-output.ts'
 import { OutputFormat } from './output-format.ts'
 import { nativeMessageText, reportAssistantText, reportProgress } from '../../cluster/progress-broadcast.ts'
@@ -23,8 +25,18 @@ class RetryableStartup extends Error {
   constructor(message: string, readonly thread: string) { super(message) }
 }
 
-/** Pin rules at Agent level without overwriting project/global agents or changing tool policy. */
+/** Single-agent sessions use explicit tools. Formal workers retain their native policy. */
 async function pinnedAgent(instructions: string, session: NativeSession, base: string | undefined, signal: AbortSignal, configuration?: ReasoningConfiguration) {
+  if (session.no_subagents) {
+    const tools = agyTools(session)
+    const cwd = session.environment?.kind === 'docker' ? session.environment.directory : session.directory
+    const prefix = session.purpose === 'master_readonly' ? 'cluster-read-' : 'cluster-chat-'
+    // Keep the agent name stable for session/load. The immutable lease still hashes the whole body.
+    const name = prefix + createHash('sha256').update(JSON.stringify([cwd, tools, nativeRuleIdentity(configuration, session)])).digest('hex').slice(0, 24)
+    const content = agyProfile(name, tools, instructions + '\n文件工具使用绝对路径。工作目录为 ' + JSON.stringify(cwd) + '。')
+    const lease = await acquireAgyRules(base, nativeRuleIdentity(configuration, session), { [`.agents/agents/${name}.md`]: content }, signal, session)
+    return { ...lease, profile: name }
+  }
   const content = `---\nname: cluster-native\ndescription: Host-scoped native session\nmainAgent: true\nsubagent: false\n---\n${instructions}\n`
   return acquireAgyRules(base, nativeRuleIdentity(configuration, session), { '.agents/agents/cluster-native.md': content }, signal, session)
 }
@@ -56,7 +68,8 @@ function guidedOutput(text: string, schema: Record<string, unknown>, accepted: n
 export async function agyNative(input: string, schema: Record<string, unknown>, signal: AbortSignal,
   configuration: ReasoningConfiguration | undefined, session: NativeSession,
   options: { binary?: string; prefix?: string[]; timeout_ms?: number; startup_timeout_ms?: number; idle_timeout_ms?: number;
-    heartbeat_ms?: number; steering_timeout_ms?: number; tool_free?: boolean; instructions?: string; directory?: string; on_guard_violation?: () => void }, observe?: Parameters<import('./codex-reasoner.ts').Reasoner['run']>[6]): Promise<ReasoningResult> {
+    heartbeat_ms?: number; steering_timeout_ms?: number; tool_free?: boolean; text_profile_dir?: string;
+    text_guard?: { lease: RuleLease; transfer(): void }; instructions?: string; directory?: string; on_guard_violation?: () => void }, observe?: Parameters<import('./codex-reasoner.ts').Reasoner['run']>[6]): Promise<ReasoningResult> {
   const deadline = performance.now() + (options.timeout_ms ?? 30 * 60000)
   for (let attempt = 1; ; attempt++) {
     signal.throwIfAborted()
@@ -78,35 +91,54 @@ async function attemptNative(input: string, schema: Record<string, unknown>, sig
   const mode = session.permission_mode ?? 'ask', full = mode === 'full'
   const nativeMode = session.read_only && !full ? 'plan' : mode === 'ask' ? 'default' : 'auto'
   const binary = session.environment?.kind === 'docker' ? 'agy' : options.binary || runtimeEntry('antigravity_cli', configuration?.runtime.path).path
-  const guard = session.no_subagents && !options.tool_free ? await agyChatGuard(session, binary, options.prefix ?? [], configuration, signal, options.directory, Math.max(0, deadline - performance.now())) : undefined
+  const investigation = session.purpose === 'master_readonly'
+  if (investigation && (!session.read_only || !session.no_subagents || full || options.tool_free))
+    throw new AgyProfileError('AGY 只读调查权限配置冲突。', '只读调查权限配置冲突')
   const instructions = options.tool_free || options.instructions?.startsWith(NATIVE_SAFETY_INSTRUCTIONS)
     ? options.instructions ?? NATIVE_SAFETY_INSTRUCTIONS : [NATIVE_SAFETY_INSTRUCTIONS, options.instructions].filter(Boolean).join('\n\n')
-  let pinned: RuleLease | undefined
+  let transferred = false
+  let pinned: (RuleLease & { profile?: string }) | undefined
   try {
     pinned = options.tool_free ? undefined : await pinnedAgent(instructions, session, options.directory, signal, configuration)
     signal.throwIfAborted()
     const remaining = Math.floor(deadline - performance.now())
-    if (remaining <= 0) throw new Error('原生 AGY 预检后已达总时限，未发送本轮内容。')
+    if (remaining <= 0) throw new Error('原生 AGY 准备会话时已达总时限，未发送本轮内容。')
     return await runPinned(input, schema, signal, configuration, session, { ...options, timeout_ms: remaining }, observe,
-      instructions, pinned, guard?.directory, mode, full, nativeMode, binary, attempt, () => { guard?.invalidate(); options.on_guard_violation?.() })
-  } finally { try { await pinned?.close() } finally { await guard?.close() } }
+      instructions, pinned, mode, full, nativeMode, binary, attempt, () => { transferred = true })
+  } finally { if (!transferred) await pinned?.close() }
 }
 /** The outer lease guard covers setup failures before a native process has been created. */
 async function runPinned(input: string, schema: Record<string, unknown>, signal: AbortSignal, configuration: ReasoningConfiguration | undefined,
   session: NativeSession, options: Parameters<typeof agyNative>[5], observe: Parameters<typeof agyNative>[6], instructions: string,
-  pinned: RuleLease | undefined, guard: string | undefined, mode: string, full: boolean, nativeMode: string, binary: string, attempt: number, invalidateGuard: () => void) {
+  pinned: (RuleLease & { profile?: string }) | undefined, mode: string, full: boolean, nativeMode: string, binary: string, attempt: number, transfer: () => void) {
+  const investigation = session.purpose === 'master_readonly'
   const delivery = nativePrompt(configuration, session.resumed_thread, instructions, schema, {
     purpose: configuration?.prompt_purpose, mode: configuration?.mode, visible: !!configuration?.visible_output,
     permission: mode, read_only: session.read_only, network: session.network_access, no_subagents: session.no_subagents, purpose_scope: session.purpose,
   })
   const inputDirs = [...new Set((session.read_paths ?? []).map(path => dirname(path)))].flatMap(path => ['--add-dir', path])
   const started = performance.now()
-  const child = spawnEnvironment(binary, [...options.prefix ?? [], 'acp', ...pinned ? ['--add-dir', pinned.directory, ...full ? ['--agent', 'cluster-native'] : []] : [],
-    ...guard ? ['--add-dir', guard] : [], ...inputDirs, ...full ? ['--dangerously-skip-permissions'] : ['--sandbox']],
-    { cwd: session.directory, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: runtimeEnvironment(configuration?.proxy) }, session.environment)
-  const closed = new Promise<void>(resolve => child.once('close', () => resolve()))
-  const lines = createInterface({ input: child.stdout })
-  let sequence = 0, bytes = 0, thread = session.resumed_thread ?? '', prompting = false, terminal = false, answer = '', messageId = ''
+  const agent = pinned?.profile ?? (full ? 'cluster-native' : undefined)
+  const selectedProfile = pinned?.profile ?? (options.text_profile_dir ? 'cluster-text' : undefined)
+  const lease = useRuntime(options.tool_free && !options.text_guard ? undefined : configuration, 'agy-acp',
+    [binary, options.prefix, pinned?.key, pinned?.directory, options.text_guard?.lease.key, options.text_profile_dir, agent, inputDirs, nativeMode, instructions], () => {
+      const child = spawnEnvironment(binary, [...options.prefix ?? [], 'acp', ...pinned ? ['--add-dir', pinned.directory, ...agent ? ['--agent', agent] : []] : [],
+        ...options.text_profile_dir ? ['--add-dir', options.text_profile_dir, '--agent', 'cluster-text'] : [],
+        ...inputDirs, ...full ? ['--dangerously-skip-permissions'] : ['--sandbox']],
+        { cwd: session.directory, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: runtimeEnvironment(configuration?.proxy) }, session.environment)
+      const transport = Object.assign(new ResidentCli(child, pinned ?? options.text_guard?.lease), { init: undefined as any, contextWindow: undefined as number | undefined })
+      transfer(); options.text_guard?.transfer()
+      return transport
+  })
+  const conn = lease.resource, { child, lines } = conn
+  let retain = false
+  let bytes = 0, thread = session.resumed_thread ?? '', prompting = false, terminal = false, answer = '', messageId = ''
+  const investigationKinds = new Set(session.network_access ? ['read', 'think', 'search'] : ['read', 'think'])
+  const policyFailure = () => {
+    options.on_guard_violation?.()
+    if (prompting) return new Error('AGY 返回了超出当前授权范围的工具调用，已停止处理，未自动重试。')
+    return new AgyProfileError('AGY 未加载指定的 Agent，已停止调用，本轮内容尚未发送。', '运行时未加载指定的 Agent')
+  }
   const outputSource: { thread_id?: string; message_id?: string } = {}
   let visible = outputParser(configuration, outputSource)
   let failure: Error | undefined, denied = false, denialSummary = '', configOptions: any[] = []
@@ -126,12 +158,18 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
   const idleMs = options.idle_timeout_ms ?? 180000
   let idle: NodeJS.Timeout | undefined, heartbeat: NodeJS.Timeout | undefined, lastActivity = started, approvals = 0
   // Keep only a bounded prefix in memory. Only fixed categories can cross the diagnostic boundary.
-  let stderr = '', stderrTruncated = false
-  child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+  let stderr = '', stderrTruncated = false, configFailure = false, tail = ''
+  const configDisconnect = /loadCodeAssist[^\r\n]{0,100}(?:\b(?:EOF|ECONNRESET|ETIMEDOUT)\b|bad record mac|TLS handshake timeout|connection reset)/i
+  child.stderr.setEncoding('utf8')
+  conn.listen(child.stderr, 'data', (chunk: string) => {
     stderrTruncated ||= stderr.length + chunk.length > 4096
     stderr += chunk.slice(0, 4096 - stderr.length)
+    const window = tail + chunk
+    if (!prompting && configDisconnect.test(window)) configFailure = true
+    tail = window.slice(-256)
+    if (selectedProfile && window.includes('Agent "' + selectedProfile + '" not found, falling back to default')) fail(policyFailure())
   })
-  const configDisconnected = () => /loadCodeAssist[^\r\n]{0,100}(?:\b(?:EOF|ECONNRESET|ETIMEDOUT)\b|bad record mac|TLS handshake timeout|connection reset)/i.test(stderr)
+  const configDisconnected = () => configFailure
   const diagnostic = () => configDisconnected() || /ECONN|ENOTFOUND|ETIMEDOUT|network|proxy|bad record mac|TLS handshake timeout|connection reset/i.test(stderr) ? 'network'
     : /auth|unauthorized|login/i.test(stderr) ? 'authentication' : /quota|rate limit/i.test(stderr) ? 'quota' : 'other'
   const upstreamNetworkError = (text: string) => {
@@ -151,7 +189,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
   }
   const rpc = (method: string, params: unknown, receiptMs?: number): Promise<any> => new Promise((resolve, reject) => {
     if (terminal) { reject(failure ?? new Error('原生 AGY 会话已结束。')); return }
-    const id = ++sequence
+    const id = ++conn.sequence
     const timer = receiptMs === undefined ? undefined : setTimeout(() => {
       if (pending.delete(id)) reject(new Error('AGY 引导确认超时。'))
     }, receiptMs)
@@ -170,7 +208,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
       else session.event(type, data)
     } catch { fail('原生 AGY 事件保存失败，已停止调用。') }
   }
-  lines.on('line', line => {
+  conn.listen(lines, 'line', line => {
     if (terminal) return
     bytes += Buffer.byteLength(line)
     if (bytes > 32 * 1024 * 1024) { fail('原生 AGY 协议输出超过限制。'); return }
@@ -183,7 +221,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
         fail('原生 AGY 请求了未接入的客户端能力，未自动批准。'); return
       }
       if (options.tool_free) {
-        invalidateGuard()
+        options.on_guard_violation?.()
         send({ id: message.id, result: { outcome: { outcome: 'cancelled' } } })
         fail('AGY 无工具推理请求了业务工具，已终止。'); return
       }
@@ -210,15 +248,18 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
       }
       if (!once) { respond(false, '运行时未提供单次允许选项，不能替换为永久授权；未发起人工审批。'); return }
       if (session.no_subagents && delegationTool(String(tool.name ?? tool.title ?? ''))) {
-        invalidateGuard()
+        options.on_guard_violation?.()
         respond(false, '当前会话禁止子 Agent 委派；未发起人工审批。'); return
+      }
+      if (investigation && !investigationKinds.has(tool.kind)) {
+        respond(false, '本次只读调查未开放此工具，未发起人工审批。'); return
       }
       if (session.read_only && !full && !['read', 'search', 'think', ...session.purpose === 'master_readonly' && session.network_access ? ['fetch'] : []].includes(tool.kind)) {
         respond(false, '已批准的执行范围为原生工具只读，此工具需要执行或修改能力；未发起人工审批。'); return
       }
       approvals++; clearTimeout(idle)
       void Promise.resolve().then(() => session.request(tool.kind === 'edit' ? 'item/fileChange/requestApproval' : 'item/commandExecution/requestApproval',
-        { tool: tool.title ?? tool.kind, kind: tool.kind, arguments: tool.rawInput ?? {}, locations: tool.locations ?? [],
+        { tool: (investigation ? tool.name : undefined) ?? tool.title ?? tool.kind, kind: tool.kind, arguments: tool.rawInput ?? {}, locations: tool.locations ?? [],
           cwd: session.directory, native_request_id: String(message.id) })).then((value: any) => respond(value?.decision === 'accept'),
         () => fail('原生 AGY 权限答复已失效，未执行待批准操作。')).finally(() => { approvals--; activity() })
       return
@@ -231,6 +272,15 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
         acceptingGuidance = false; primaryEnded = true; clearTimeout(idle); clearInterval(heartbeat)
       }
       if (message.error) {
+        if (!prompting && stage === 'session/set_model' && message.error.code === -32602) {
+          const disconnected = configFailure || typeof message.error.message === 'string' && configDisconnect.test(message.error.message)
+          record('session.diagnostic', { category: disconnected ? 'startup_incomplete' : 'protocol_error',
+            requested_mode: mode, os_sandbox: full ? 'not_requested' : 'requested_unverified', prompt_sent: false })
+          request.reject(disconnected
+            ? new RetryableStartup(`AGY 获取模型配置时连接中断（-32602，第 ${attempt} 次），未发送本轮内容。请检查网络或代理。`, thread)
+            : new AgyRpcRejection('原生 AGY 协议请求失败（-32602），设置模型时被拒绝，未发送本轮内容。请检查模型和连接，未自动重试。'))
+          return
+        }
         if (full) { request.reject(new AgyRpcRejection(`原生 AGY 协议请求失败（${Number.isInteger(message.error.code) ? message.error.code : 'unknown'}）。`)); return }
         const authentication = message.error.code === -32000 && message.error.message === 'Authentication required'
         record('session.diagnostic', { category: authentication ? 'authentication_required' : 'protocol_error',
@@ -242,13 +292,14 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
       return
     }
     if (message.method !== 'session/update') return
+    // Slash commands describe UI shortcuts, not the agent's tool permissions.
     if (!thread) return // New-session metadata may precede its acknowledgement.
     if (message.params?.sessionId !== thread) { fail('原生会话编号不匹配。'); return }
     const update = message.params.update
     if (update?.sessionUpdate === 'config_option_update') {
       configOptions = update.configOptions ?? []
       if (prompting && configOptions.some(item => item.id === 'mode' && item.currentValue !== nativeMode)) {
-        invalidateGuard()
+        options.on_guard_violation?.()
         fail('原生 AGY 改变了已批准的权限模式，已停止调用。'); return
       }
     }
@@ -259,11 +310,11 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
     }
     if (!prompting) return // Loading a session replays history; it is not this turn's answer.
     if (options.tool_free && ['tool_call', 'tool_call_update'].includes(update?.sessionUpdate)) {
-      invalidateGuard()
+      options.on_guard_violation?.()
       fail('AGY 无工具推理返回了业务工具调用，已终止。'); return
     }
     if (update?.sessionUpdate === 'current_mode_update' && update.currentModeId !== nativeMode) {
-      invalidateGuard()
+      options.on_guard_violation?.()
       fail('原生 AGY 改变了已批准的权限模式，已停止调用。'); return
     }
     if (['agent_thought_chunk', 'agent_message_chunk'].includes(update?.sessionUpdate) && update.content?.type === 'text') {
@@ -303,6 +354,8 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
         || update.status && tools.get(update.toolCallId)?.status !== update.status || update.content?.length || update.rawOutput != null)) activity()
       const merged = typeof update.toolCallId === 'string' && update.toolCallId
         ? { ...tools.get(update.toolCallId), ...update } : update
+      if ((investigation && merged.kind && !investigationKinds.has(merged.kind))
+        || (session.no_subagents && delegationTool(String(merged.name ?? '')))) { fail(policyFailure()); return }
       if (typeof update.toolCallId === 'string' && update.toolCallId) tools.set(update.toolCallId, merged)
       record('native.tool', merged)
     }
@@ -338,58 +391,66 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
       + '，共 ' + Math.round(performance.now() - started) + 'ms（' + history.join('，') + '）。', thread))
   }, limit)
   const timeout = setTimeout(() => fail('原生 AGY 调用超时，已达总时限，未自动重试。'), total)
-  child.on('error', () => fail('原生 AGY 无法启动，请检查路径与登录。'))
-  child.on('close', () => { if (!terminal) fail('原生 AGY 子进程提前退出，未自动重试。') })
-  child.stdin.on('error', () => fail('原生 AGY 输入连接断开。'))
+  conn.listen(child, 'error', () => fail('原生 AGY 无法启动，请检查路径与登录。'))
+  conn.listen(child, 'close', () => { if (!terminal) fail('原生 AGY 子进程提前退出，未自动重试。') })
+  conn.listen(child.stdin, 'error', () => fail('原生 AGY 输入连接断开。'))
   if (signal.aborted) onAbort()
   try {
-    const init = await setupRpc('initialize', { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'agents-native', version: '1' } })
+    const init = conn.init ?? await setupRpc('initialize', { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'agents-native', version: '1' } })
     if (init?.protocolVersion !== 1) throw new Error('原生 AGY 不支持所需 ACP 协议，未发送工作项目标。')
     const images = attachmentImages(configuration?.attachments)
     if (images.length && init.agentCapabilities?.promptCapabilities?.image !== true)
       throw new AttachmentError('AGY 当前 ACP 接口未声明支持图片，未发送图片或将其视为已识图。')
-    if (session.resumed_thread && !init.agentCapabilities?.loadSession) throw new Error('原生 AGY 不支持恢复原会话，未创建替代会话。')
-    const append = !!pinned && !full
+    if (!lease.warm && session.resumed_thread && !init.agentCapabilities?.loadSession) throw new Error('原生 AGY 不支持恢复原会话，未创建替代会话。')
+    const append = !!pinned && !agent
     if (append && init.agentCapabilities?._meta?.antigravity?.systemPrompt?.append !== true)
       throw new Error('原生 AGY 未声明 systemPrompt.append，无法确认宿主规则，未发送工作项目标。')
-    const setup = await setupRpc(session.resumed_thread ? 'session/load' : 'session/new', { cwd: session.environment?.kind === 'docker'
-      ? session.environment.directory : session.directory, mcpServers: [],
-      ...append ? { _meta: { antigravity: { systemPrompt: { append: instructions } } } } : {},
-      ...session.resumed_thread ? { sessionId: session.resumed_thread } : {} })
-    if (session.resumed_thread && setup?.sessionId && setup.sessionId !== thread) throw new Error('原生会话编号不匹配。')
-    if (!session.resumed_thread) thread = setup?.sessionId
-    if (typeof thread !== 'string' || !thread) throw new Error('原生 AGY 未返回有效会话编号。')
-    record('session.started', { thread_id: thread })
-    if (failure) throw failure
-    configOptions = setup?.configOptions ?? configOptions
-    const modes = setup?.modes?.availableModes
-    if (!Array.isArray(modes) || !modes.some(item => item?.id === nativeMode)) {
-      if (full) throw new Error('原生 AGY 未提供所选工作流权限模式，未降级或扩大权限。')
-      // A partial ACP startup can still provide a session and a reduced mode list without a model catalog.
-      const models = setup?.models?.availableModels
-      const hasCatalog = Array.isArray(models) && models.length > 0 || Array.isArray(configOptions)
-        && configOptions.some(item => item?.id === 'model' && Array.isArray(item.options) && item.options.length > 0)
-      const incomplete = !Array.isArray(modes) || !modes.length || !hasCatalog || configDisconnected()
-      record('session.diagnostic', { category: incomplete ? 'startup_incomplete' : 'mode_unavailable',
-        requested_mode: mode, native_mode: nativeMode, os_sandbox: 'requested_unverified', prompt_sent: false })
+    if (lease.warm) {
+      contextWindow = conn.contextWindow
+      record('session.started', { thread_id: thread })
+      record('session.permissions', { mode, native_mode: nativeMode })
+    } else {
+      const setup = await setupRpc(session.resumed_thread ? 'session/load' : 'session/new', { cwd: session.environment?.kind === 'docker'
+        ? session.environment.directory : session.directory, mcpServers: [],
+        ...append ? { _meta: { antigravity: { systemPrompt: { append: instructions } } } } : {},
+        ...session.resumed_thread ? { sessionId: session.resumed_thread } : {} })
+      if (session.resumed_thread && setup?.sessionId && setup.sessionId !== thread) throw new Error('原生会话编号不匹配。')
+      if (!session.resumed_thread) thread = setup?.sessionId
+      if (typeof thread !== 'string' || !thread) throw new Error('原生 AGY 未返回有效会话编号。')
+      record('session.started', { thread_id: thread })
       if (failure) throw failure
-      if (incomplete) throw new RetryableStartup(`原生 AGY 启动配置不完整（第 ${attempt} 次），无法确认权限模式 ${nativeMode}，未发送本轮内容。请检查网络、代理或登录状态。`, thread)
-      throw new Error(`原生 AGY 本次会话未提供所选工作流权限模式 ${nativeMode}，未发送本轮内容，未降级或扩大权限。`)
-    }
-    await setupRpc('session/set_mode', { sessionId: thread, modeId: nativeMode })
-    record('session.permissions', { mode, native_mode: nativeMode })
-    const model = configuration?.agent.model || configuration?.runtime.model
-    if (model) await setupRpc('session/set_model', { sessionId: thread, modelId: model })
-    const activeModel = model || setup?.models?.currentModelId
-    const matchedModel = Array.isArray(setup?.models?.availableModels)
-      ? setup.models.availableModels.find((item: any) => item?.modelId === activeModel || item?.id === activeModel) : undefined
-    const modelWindow = matchedModel?.contextWindow ?? matchedModel?.context_window ?? matchedModel?.maxInputTokens
-    if (!contextWindow && typeof modelWindow === 'number' && Number.isSafeInteger(modelWindow) && modelWindow > 0) contextWindow = modelWindow
-    const effort = configuration?.agent.reasoning_effort
-    if (effort) {
-      if (!configOptions.some(item => item.id === 'thought_level')) throw new Error('原生 AGY 未提供所选思考强度能力。')
-      const changed = await setupRpc('session/set_config_option', { sessionId: thread, configId: 'thought_level', value: effort })
-      if (!changed?.configOptions?.some((item: any) => item.id === 'thought_level' && item.currentValue === effort)) throw new Error('原生 AGY 未确认所选思考强度。')
+      configOptions = setup?.configOptions ?? configOptions
+      const modes = setup?.modes?.availableModes
+      if (!Array.isArray(modes) || !modes.some(item => item?.id === nativeMode)) {
+        if (full) throw new Error('原生 AGY 未提供所选工作流权限模式，未降级或扩大权限。')
+        // A partial ACP startup can still provide a session and a reduced mode list without a model catalog.
+        const models = setup?.models?.availableModels
+        const hasCatalog = Array.isArray(models) && models.length > 0 || Array.isArray(configOptions)
+          && configOptions.some(item => item?.id === 'model' && Array.isArray(item.options) && item.options.length > 0)
+        const incomplete = !Array.isArray(modes) || !modes.length || !hasCatalog || configDisconnected()
+        record('session.diagnostic', { category: incomplete ? 'startup_incomplete' : 'mode_unavailable',
+          requested_mode: mode, native_mode: nativeMode, os_sandbox: 'requested_unverified', prompt_sent: false })
+        if (failure) throw failure
+        if (incomplete) throw new RetryableStartup(`原生 AGY 启动配置不完整（第 ${attempt} 次），无法确认权限模式 ${nativeMode}，未发送本轮内容。请检查网络、代理或登录状态。`, thread)
+        throw new Error(`原生 AGY 本次会话未提供所选工作流权限模式 ${nativeMode}，未发送本轮内容，未降级或扩大权限。`)
+      }
+      await setupRpc('session/set_mode', { sessionId: thread, modeId: nativeMode })
+      record('session.permissions', { mode, native_mode: nativeMode })
+      const model = configuration?.agent.model || configuration?.runtime.model
+      if (model) await setupRpc('session/set_model', { sessionId: thread, modelId: model })
+      const activeModel = model || setup?.models?.currentModelId
+      const matchedModel = Array.isArray(setup?.models?.availableModels)
+        ? setup.models.availableModels.find((item: any) => item?.modelId === activeModel || item?.id === activeModel) : undefined
+      const modelWindow = matchedModel?.contextWindow ?? matchedModel?.context_window ?? matchedModel?.maxInputTokens
+      if (!contextWindow && typeof modelWindow === 'number' && Number.isSafeInteger(modelWindow) && modelWindow > 0) contextWindow = modelWindow
+      const effort = configuration?.agent.reasoning_effort
+      if (effort) {
+        if (!configOptions.some(item => item.id === 'thought_level')) throw new Error('原生 AGY 未提供所选思考强度能力。')
+        const changed = await setupRpc('session/set_config_option', { sessionId: thread, configId: 'thought_level', value: effort })
+        if (!changed?.configOptions?.some((item: any) => item.id === 'thought_level' && item.currentValue === effort)) throw new Error('原生 AGY 未确认所选思考强度。')
+      }
+      conn.init = { protocolVersion: init.protocolVersion, agentCapabilities: { promptCapabilities: { image: init.agentCapabilities?.promptCapabilities?.image },
+        _meta: { antigravity: { systemPrompt: { append: init.agentCapabilities?._meta?.antigravity?.systemPrompt?.append } } } } }
     }
     if (failure) throw failure
     clearTimeout(startup); clearTimeout(slow); prompting = true
@@ -400,7 +461,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
       ...images.map(file => ({ type: 'image', mimeType: file.media_type, data: file.data }))]
     // AGY ACP accepts session/prompt during a running turn as steering, not a second turn.
     // https://antigravity.google/docs/ide/extensions/acp/#work-with-the-agent
-    primaryPromptId = sequence + 1; acceptingGuidance = true
+    primaryPromptId = conn.sequence + 1; acceptingGuidance = true
     const running = rpc('session/prompt', { sessionId: thread, prompt })
     // The dispatcher gates follow-up inputs on session.turn. Publish before waiting for the primary response.
     void running.catch(() => {}) // An observer can throw before we reach await running below.
@@ -441,6 +502,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
     const result = await running
     acceptingGuidance = false
     if (failure) throw failure
+    if (result?.sessionId !== undefined && result.sessionId !== thread) throw new Error('原生会话编号不匹配。')
     if (result?.stopReason !== 'end_turn') throw new Error('原生 AGY 本轮未成功结束，未自动重试。')
     await Promise.all([...guiding])
     if (failure) throw failure
@@ -482,6 +544,8 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
     if (failure) throw failure
     terminal = true
     delivery.confirm(thread)
+    conn.contextWindow = contextWindow
+    retain = !denied && !approvals && !pending.size && guidanceCount === acceptedGuidance && !signal.aborted
     return { output, thread_id: thread, turn_id: turnId, ...(denied ? { native_output: false as const } : {}) }
   } catch (error) {
     if (stderr) record('session.diagnostic', { category: 'stderr', hint: diagnostic(), truncated: stderrTruncated, prompt_sent: prompting })
@@ -491,19 +555,9 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
     for (const request of pending.values()) request.reject(new Error('原生 AGY 会话已结束。'))
     pending.clear()
     terminal = true; clearTimeout(timeout); clearTimeout(startup); clearTimeout(slow); signal.removeEventListener('abort', onAbort)
-    lines.close()
+    conn.detach()
     try { observe?.(undefined) } finally {
-      // Do not retry startup if termination of this child cannot be confirmed.
-      let timer: NodeJS.Timeout | undefined
-      try {
-        await Promise.race([stopOwnedProcess(child).then(() => closed), new Promise<never>((_, reject) => {
-          timer = setTimeout(() => {
-            try { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL') } catch { /* Exit remains unconfirmed. */ }
-            child.stdin.destroy(); child.stdout.destroy(); child.stderr.destroy()
-            reject(new Error('原生 AGY 进程清理超时，无法确认退出，未自动重试。'))
-          }, 5000)
-        })])
-      } finally { clearTimeout(timer) }
+      await lease.release(retain ? thread : undefined)
     }
   }
 }

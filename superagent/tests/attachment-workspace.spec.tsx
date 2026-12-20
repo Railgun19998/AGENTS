@@ -6,6 +6,7 @@ import { WorkspacePage } from '../src/client/workspace.tsx'
 import { PanelProvider } from '../src/client/provider.tsx'
 import type { T } from '../src/client/text.ts'
 import { clusterHost } from './fixtures/cluster.ts'
+import { saveAttachmentRun } from '../src/cluster/attachment-batches.ts'
 vi.mock('../src/cluster/runtime-models.ts', () => ({ runtimeModels: vi.fn(async () => ({ models: [{ id: 'test', label: 'test' }], default_model: 'test' })) }))
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 let host: ReturnType<typeof clusterHost>, root: Root, container: HTMLDivElement
@@ -98,4 +99,32 @@ it('uploads files through the composer file picker attachment button', async () 
   await vi.waitFor(() => expect(document.body.textContent).toContain('原件已保存'))
   expect(document.body.textContent).toContain('picker.txt')
   expect(button('发送').disabled).toBe(false)
+})
+it('renders attachment processing records inside the Files drawer tab instead of above the chat transcript', async () => {
+  await setup()
+  const textarea = document.querySelector<HTMLTextAreaElement>('textarea')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea, '查看附件处理记录')
+    textarea.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await act(async () => button('发送').click()); await flush()
+  await vi.waitFor(() => expect(host.orchestrator.conversations.list('local-owner')).toHaveLength(1))
+  const chat = host.orchestrator.conversations.list('local-owner')[0]!
+  saveAttachmentRun(host.store, {
+    id: 'run-1', input_id: 'input-1', scope: chat.id, owner: 'local-owner', saved: 0,
+    budget: { bytes: 1024, images: 4, chars: 10000 }, goal: '检查附件', state: 'paused',
+    batches: [{ id: 'batch-1', files: [], state: 'unknown', attempts: 1, error: '本批调用已发出，但未确认读取结果；不会自动重跑。' }],
+    failures: [], updated_at: new Date().toISOString(),
+  })
+  const drawerToggle = document.querySelector<HTMLButtonElement>('[aria-label="概览面板"]')!
+  if (drawerToggle.getAttribute('aria-expanded') !== 'true') { await act(async () => drawerToggle.click()); await flush() }
+  await act(async () => document.dispatchEvent(new Event('visibilitychange'))); await flush()
+  expect(document.querySelector('.fc-command-workspace > .fc-attachment-progress')).toBeNull()
+  const filesTab = () => [...document.querySelectorAll<HTMLButtonElement>('.fc-drawer-tabs [role="tab"]')].find(item => item.textContent?.startsWith('文件'))!
+  await vi.waitFor(() => expect(filesTab().textContent).toBe('文件 (1)'))
+  await act(async () => filesTab().click()); await flush()
+  const panel = document.querySelector('.fc-context-drawer')!
+  expect(panel.querySelector('.fc-attachment-progress')).toBeTruthy()
+  expect(panel.textContent).toContain('附件处理记录（1）')
+  expect(panel.textContent).toContain('仅重试此批读取')
 })

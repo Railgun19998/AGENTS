@@ -45,7 +45,7 @@ export class ClusterCommands {
       native_requests: task.ticket_ids.flatMap(ticketId => this.repo.tickets.get(ticketId)?.assignments.flatMap(attempt => attempt.native?.requests ?? []) ?? []),
       work_items: task.ticket_ids.flatMap(ticketId => {
         const ticket = this.repo.tickets.get(ticketId)
-        const agent = task.envelope_id && r.envelopes.get(task.envelope_id)?.bindings?.find(binding => binding.step_id === ticket?.cluster?.stepId)?.configuration.agent
+        const agent = ticket?.cluster?.supplement?.binding.configuration.agent || task.envelope_id && r.envelopes.get(task.envelope_id)?.bindings?.find(binding => binding.step_id === ticket?.cluster?.stepId)?.configuration.agent
         return ticket?.cluster ? [{ id: ticket.id, title: ticket.title, role: ticket.cluster.role, attempts: ticket.assignments.length,
           ...(agent ? { agent_id: agent.id, agent_name: agent.name } : {}),
           report: ticket.assignments.at(-1)?.report?.summary, blocks: ticket.assignments.at(-1)?.report?.blocks, runtime: ticket.assignments.at(-1)?.native?.runtime,
@@ -333,17 +333,52 @@ export class ClusterCommands {
       return id
     })
   }
-  private createTickets(group: TaskGroup): void {
+  private supplement(group: TaskGroup): NonNullable<Ticket['cluster']>['supplement'] {
+    if (!this.execution || group.stage !== 'verifying' || group.paused || group.mode === 'agent'
+      || !group.plan_id || !group.envelope_id || !group.grant_id) return
+    const plan = this.records.plans.get(group.plan_id), envelope = this.records.envelopes.get(group.envelope_id)
+    const grant = this.records.grants.get(group.grant_id)
+    if (!plan || !envelope || !grant || grant.revoked_at || grant.task_group_id !== group.id || envelope.task_group_id !== group.id
+      || grant.plan_hash !== plan.hash || envelope.hash !== grant.envelope_hash || envelope.plan_hash !== plan.hash
+      || this.repo.tickets.list().some(t => t.cluster?.taskGroupId === group.id && t.cluster.planHash === plan.hash && t.cluster.supplement)
+      || !this.delivery.needsVerification(group)) return
+    const step: import('./model.ts').PlanStep = { id: randomUUID(), role: 'verifier', title: '独立补验',
+      acceptance: '只读核对全部候选成果的确定版本，逐项提交 checks，禁止修改文件。', depends_on: plan.steps.map(s => s.id), write_paths: [] }
+    const reviewers = envelope.bindings?.filter(b => b.configuration.agent.role === 'verifier') ?? []
+    if (new Set(reviewers.map(b => b.configuration.agent.id)).size > 1) return
+    const binding = reviewers.length ? { ...reviewers[0]!, step_id: step.id } : this.execution.prepare({ ...plan, steps: [step] }, grant.scope)[0]
+    if (!binding || binding.configuration.agent.role !== 'verifier' || this.delivery.candidates(group.id).some(a => a.agent_id === binding.configuration.agent.id)) return
+    step.agent_id = binding.configuration.agent.id
+    return { step, binding }
+  }
+  canVerify(id: string): boolean {
+    try { return !!this.supplement(this.records.groups.get(id)!) } catch { return false }
+  }
+  verify(id: string, input: Versioned, identity: CommandIdentity): TaskGroupDetail {
+    const request = VersionSchema.parse(input)
+    return this.command(identity, 'verify:' + id, request, () => {
+      const group = this.require(id, identity.actor)
+      this.check(group, request.expected_version, ['verifying'])
+      const supplement = this.supplement(group)
+      if (!supplement) throw new ClusterError(409, 'verification_unavailable', '当前无法补验，请核查授权、成果、缺陷和补验次数。')
+      this.createTickets(group, supplement)
+      group.stage = 'running'; group.version++; delete group.blocker
+      this.event(group, 'verification.dispatched', { step_id: supplement.step.id })
+      this.dispatch(id)
+      return id
+    })
+  }
+  private createTickets(group: TaskGroup, supplement?: NonNullable<Ticket['cluster']>['supplement']): void {
     const plan = this.records.plans.get(group.plan_id!)!
     const thread = this.repo.threads.get(`local:${group.id}`)!
-    for (const step of plan.steps) {
+    for (const step of supplement ? [supplement.step] : plan.steps) {
       const id = randomUUID(), decisionId = randomUUID(), at = this.now()
       const mandate: Ticket['mandate'] = { strength: 'explicit', policyVersion: `local:${plan.hash}`,
         basis: { via: 'addressed', addressed: 'direct', source: 'local', sender: group.owner },
         actor: { source: 'local', id: group.owner }, scope: `${group.goal}\n${step.title}\n验收：${step.acceptance}` }
       const ticket: Ticket = { id, title: step.title, decisionId, mandate, channels: [], assignments: [], inputs: [], undelivered: [],
         createdAt: at, updatedAt: at, origin: { triggerId: group.trigger_id, triggerIds: [group.trigger_id] },
-        cluster: { taskGroupId: group.id, stepId: step.id, role: step.role, planHash: plan.hash } }
+        cluster: { taskGroupId: group.id, stepId: step.id, role: step.role, planHash: plan.hash, supplement } }
       this.repo.tickets.save(ticket)
       for (const [index, reference] of (step.references ?? []).entries()) {
         const sources = referenceEntries(this.repo, group, reference)
@@ -418,7 +453,7 @@ export class ClusterCommands {
     const tickets = group.ticket_ids.map(ticketId => this.repo.tickets.get(ticketId)!)
     const stalled = tickets.find(ticket => !ticket.ended && ['blocked', 'failed'].includes(ticket.assignments.at(-1)?.report?.state ?? ''))
     if (stalled) {
-      group.stage = 'waiting_input'; group.blocker = stalled.assignments.at(-1)!.report!.summary
+      group.stage = stalled.cluster?.supplement ? 'verifying' : 'waiting_input'; group.blocker = stalled.assignments.at(-1)!.report!.summary
       this.records.groups.save(group); return
     }
     try { for (const ticket of tickets.filter(ticket => !ticket.ended)) this.assertExecution(ticket) }
@@ -451,7 +486,7 @@ export class ClusterCommands {
     const plan = this.records.plans.get(group.plan_id!)!
     this.records.groups.save(group)
     for (const ticket of tickets) {
-      const step = plan.steps.find(step => step.id === ticket.cluster?.stepId)!
+      const step = ticket.cluster?.supplement?.step ?? plan.steps.find(step => step.id === ticket.cluster?.stepId)!
       if (!ticket.ended && !ticket.assignments.length && step.depends_on.every(dependency =>
         tickets.find(item => item.cluster?.stepId === dependency)?.ended?.outcome === 'completed')) this.launchTicket?.(ticket.id)
     }
