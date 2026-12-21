@@ -4,13 +4,13 @@
 
 你可以先和总控讨论需求，再让不同成员分头调研、修改文件和检查结果。每位成员都能使用自己的模型、工作规范和 Skill。你可以在执行前审阅分工与权限，在执行中补充要求，最后按文件版本查看成果和验收记录。
 
-[下载 Windows x64 版](https://github.com/Railgun19998/AGENTS/releases/download/ver1.4.1/AGENTS-ver1.4.1-windows-x64.zip) · [ver1.4.1 更新说明](https://github.com/Railgun19998/AGENTS/releases/tag/ver1.4.1) · [应用更新](#应用更新) · [从源码运行](#从源码运行) · [配置团队](#配置团队) · [常见问题](#常见问题)
+[下载 Windows x64 版](https://github.com/Railgun19998/AGENTS/releases/download/ver1.4.2/AGENTS-ver1.4.2-windows-x64.zip) · [ver1.4.2 更新说明](https://github.com/Railgun19998/AGENTS/releases/tag/ver1.4.2) · [应用更新](#应用更新) · [从源码运行](#从源码运行) · [配置团队](#配置团队) · [常见问题](#常见问题)
 
 ## 快速开始
 
 ### 1. 启动工作台
 
-完整解压 `AGENTS-ver1.4.1-windows-x64.zip` 到可写目录，双击 `启动AGENTS.cmd`。浏览器会打开 <http://127.0.0.1:4178>。
+完整解压 `AGENTS-ver1.4.2-windows-x64.zip` 到可写目录，双击 `启动AGENTS.cmd`。浏览器会打开 <http://127.0.0.1:4178>。
 
 Windows 预编译包已包含运行环境，无需另装 Node.js 或 pnpm。模型服务需要自行配置。使用外部 CLI 时，还需要安装对应工具并登录。
 

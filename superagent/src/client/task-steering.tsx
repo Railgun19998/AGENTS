@@ -1,6 +1,6 @@
 /** The master is the stable default; direct worker messages require an explicit, immutable recipient. */
-import { MeetingNavigation, invitesPlanner } from './meetings.tsx'
-import { useContext, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { applyMeetingMention, findMeetingMention, invitesPlanner, MeetingNavigation } from './meetings.tsx'
+import { useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { usePanel } from './provider.tsx'
 import { ApiError, usePoll } from './api.ts'
@@ -252,32 +252,173 @@ export function QueuedMessage({ id, message, targets, changed, conversation = fa
     {(failure || message.error) && <Message error>{failure || message.error}</Message>}
   </li>
 }
+interface TaskMentionCandidate {
+  id: string
+  agentId: string
+  handle: string
+  name: string
+  meta: string
+  status: string
+  available: boolean
+  target?: SteeringTarget
+  keywords: string[]
+}
+
+function buildTaskMentions(masterName: string, workers: SteeringTarget[]): TaskMentionCandidate[] {
+  const master: TaskMentionCandidate = {
+    id: 'master',
+    agentId: 'orchestrator',
+    handle: masterName,
+    name: masterName,
+    meta: masterName !== '总控' ? '总控 · 统筹协调与任务分配' : '统筹协调与任务分配',
+    status: '默认',
+    available: true,
+    keywords: [masterName, '总控', 'orchestrator', 'master', 'zk'],
+  }
+  const nameCounts = new Map<string, number>()
+  for (const item of workers) {
+    const { name } = splitTargetLabel(item.label)
+    nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1)
+  }
+  const workerItems: TaskMentionCandidate[] = workers.map(item => {
+    const { name, detail } = splitTargetLabel(item.label)
+    const handle = (nameCounts.get(name) ?? 0) > 1 && item.step_index ? `${name}#${item.step_index}` : name
+    const meta = item.available ? (detail || '运行中 · 可直接引导') : ([detail, item.reason].filter(Boolean).join(' · ') || '当前不可引导')
+    return {
+      id: item.id,
+      agentId: item.agent_id,
+      handle,
+      name,
+      meta,
+      status: item.available ? '运行中' : '已结束',
+      available: item.available,
+      target: item,
+      keywords: [handle, name, detail, item.agent_id, item.step_title ?? ''].filter(Boolean),
+    }
+  })
+  return [master, ...workerItems]
+}
+
+function escapeMentionToken(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function containsMention(text: string, token: string): boolean {
+  return new RegExp(`(?:^|[^A-Za-z0-9_])${escapeMentionToken(token)}(?=$|[\\s，、,。！？!?:：])`).test(text)
+}
+
+function removeMention(text: string, token: string): string {
+  return text.replace(new RegExp(`(^|[^A-Za-z0-9_])${escapeMentionToken(token)}[ \\t]?`), '$1').trimStart()
+}
+
+function stepEnabledMention(items: readonly TaskMentionCandidate[], current: number, delta: 1 | -1): number {
+  const total = items.length
+  if (!total) return -1
+  for (let step = 1; step <= total; step++) {
+    const next = (current + delta * step + total * 2) % total
+    if (items[next]?.available) return next
+  }
+  return -1
+}
+
 export function GuidanceComposer({ id, changed, outbox, beforeSend, masterName = '总控' }: { id: string; changed?: () => Promise<unknown>; outbox: MessageOutbox; beforeSend?: () => void; masterName?: string }) {
   const { call } = usePanel()
   const detail = useTaskLive(id)
   const { data, error, reload } = usePoll(() => call('GET task-groups/:id/steering', { id }), [id], () => taskPollDelay(detail.data))
   const queue = usePoll(() => call('GET task-groups/:id/messages', { id }), [id], () => taskPollDelay(detail.data))
-  const [text, setText] = useState(''), [target, setTarget] = useState<SteeringTarget>()
+  const [text, setText] = useState(''), [pinned, setPinned] = useState<{ target: SteeringTarget; token: string }>()
+  const [cursor, setCursor] = useState(0), [dismissedStart, setDismissedStart] = useState<number | null>(null), [mentionIndex, setMentionIndex] = useState(0)
   const [busy, setBusy] = useState(false), [failure, setFailure] = useState(''), [status, setStatus] = useState('')
   const nav = useContext(MeetingNavigation)
   const meetingAttempt = useRef<{ signature: string; key: string }>()
-  const pending = useRef<Pending>(), locked = useRef(false), input = useRef<HTMLTextAreaElement>(null)
+  const pending = useRef<Pending>(), locked = useRef(false)
+  const composerRef = useRef<HTMLFormElement>(null), input = useRef<HTMLTextAreaElement>(null)
+  const mentionListId = useId()
   const retrySend = useRef<(send: Pending, retry: boolean) => void>()
   const attachments = useAttachmentDraft(busy || !!pending.current)
+  const workers = useMemo(() => data?.targets.filter(item => item.agent_id !== 'orchestrator') ?? [], [data?.targets])
+  const allMentions = useMemo(() => buildTaskMentions(masterName, workers), [masterName, workers])
+  const matchedWorker = useMemo(() => {
+    if (pinned && (busy || !!pending.current || containsMention(text, pinned.token))) return pinned
+    const found = allMentions.find(item => item.target && containsMention(text, `@${item.handle}`))
+    return found?.target ? { target: found.target, token: `@${found.handle}` } : undefined
+  }, [pinned, busy, text, allMentions])
+  const target = matchedWorker?.target
   const current = data?.targets.find(item => item.id === target?.id)
-  const workers = data?.targets.filter(item => item.agent_id !== 'orchestrator') ?? []
+  const mention = useMemo(() => findMeetingMention(text, cursor), [text, cursor])
+  const mentionCandidates = useMemo(() => {
+    if (!mention) return []
+    const needle = mention.query.trim().toLowerCase()
+    return needle ? allMentions.filter(item => item.keywords.some(keyword => keyword.toLowerCase().includes(needle))) : allMentions
+  }, [allMentions, mention])
+  const mentionOpen = !busy && !pending.current && !!mention && dismissedStart !== mention.start && mentionCandidates.length > 0
+  const activeMentionIndex = useMemo(() => {
+    if (!mentionOpen) return -1
+    if (mentionCandidates[mentionIndex]?.available) return mentionIndex
+    return mentionCandidates.findIndex(item => item.available)
+  }, [mentionOpen, mentionCandidates, mentionIndex])
+  useEffect(() => { if (!busy && !pending.current && pinned && !containsMention(text, pinned.token)) setPinned(undefined) }, [busy, pinned, text])
+  useEffect(() => { if (!mention) setDismissedStart(null) }, [mention])
+  useEffect(() => { setMentionIndex(0) }, [mention?.start, mention?.query])
+  useEffect(() => {
+    if (!mentionOpen || !mention) return
+    const outside = (event: PointerEvent) => {
+      if (!composerRef.current?.contains(event.target as Node)) setDismissedStart(mention.start)
+    }
+    document.addEventListener('pointerdown', outside)
+    return () => document.removeEventListener('pointerdown', outside)
+  }, [mentionOpen, mention])
+  function selectMention(candidate: TaskMentionCandidate) {
+    if (!mention || !candidate.available) return
+    const applied = applyMeetingMention(text, mention, candidate.handle)
+    let nextText = applied.text, nextCursor = applied.cursor
+    if (!candidate.target && matchedWorker && containsMention(nextText, matchedWorker.token)) {
+      const stripped = removeMention(nextText, matchedWorker.token)
+      nextCursor = Math.max(0, nextCursor - (nextText.length - stripped.length))
+      nextText = stripped
+    }
+    setText(nextText)
+    setCursor(nextCursor)
+    setDismissedStart(null)
+    setMentionIndex(0)
+    setFailure('')
+    setStatus('')
+    setPinned(candidate.target ? { target: candidate.target, token: `@${candidate.handle}` } : undefined)
+    requestAnimationFrame(() => {
+      const el = input.current
+      if (!el) return
+      el.focus()
+      el.setSelectionRange(nextCursor, nextCursor)
+    })
+  }
+  function switchToMaster() {
+    if (pending.current) return
+    if (matchedWorker) {
+      const nextText = removeMention(text, matchedWorker.token)
+      setText(nextText)
+      setCursor(nextText.length)
+    }
+    setPinned(undefined)
+    setFailure('')
+    setStatus('')
+    requestAnimationFrame(() => input.current?.focus())
+  }
   const task = detail.data?.task, processing = task?.stage === 'planning' && ['queued', 'running'].includes(task.planning?.state ?? '')
   const restarting = task?.stage === 'cancelled'
   const diagnostic = !restarting && (task?.planning?.state === 'failed' || task?.planning?.kind === 'diagnostic')
   const canRetry = task && !processing && diagnostic
   const continueChat = task?.mode === 'agent' && task.planning?.kind === 'chat' && task.stage === 'replied' && !diagnostic
   const available = task && task.stage !== 'cancelling' && (!target || !restarting && current?.available)
+  const effectiveText = matchedWorker
+    ? removeMention(text, matchedWorker.token).trim()
+    : removeMention(removeMention(text, `@${masterName}`), '@总控').trim()
+  const hasContent = !!effectiveText || attachments.hasFiles
   useLayoutEffect(() => { if (!busy && !pending.current) input.current?.focus({ preventScroll: true }) }, [busy])
   retrySend.current = (send, retry) => { void submit({ preventDefault() {} } as FormEvent, retry, send) }
   async function submit(event: FormEvent, retry = false, resend?: Pending) {
     event.preventDefault()
     if (!locked.current && resend) pending.current = resend
-    if (locked.current || attachments.blocked || !pending.current && (!available || !retry && !text.trim() && !attachments.hasFiles)) return
+    if (locked.current || attachments.blocked || !pending.current && (!available || !retry && !hasContent)) return
     if (!pending.current && !target && !retry && task?.project_id && task.mode === 'plan' && nav && invitesPlanner(text)) {
       locked.current = true; setBusy(true); setFailure('')
       try {
@@ -293,7 +434,8 @@ export function GuidanceComposer({ id, changed, outbox, beforeSend, masterName =
     if (!pending.current) {
       const attachment_ids = attachments.ids.length ? attachments.ids : undefined
       const key = crypto.randomUUID()
-      pending.current = target ? { kind: 'direct', key, body: { target_id: target.id, text: text || '请结合附件继续当前任务。', attachment_ids } }
+      const directText = effectiveText ? text.trim() : `${matchedWorker!.token} 请结合附件继续当前任务。`
+      pending.current = target ? { kind: 'direct', key, body: { target_id: target.id, text: directText, attachment_ids } }
         : restarting && task?.mode === 'agent' || continueChat || retry && canRetry ? { kind: 'plan', key, body: { expected_version: task!.version, feedback: retry ? '' : text.trim() || '请阅读附件。',
           ...(retry ? { intent: 'retry' as const } : {}), attachment_ids } }
           : { kind: 'master', key, body: { text: text.trim() || '请阅读附件。', attachment_ids } }
@@ -302,13 +444,14 @@ export function GuidanceComposer({ id, changed, outbox, beforeSend, masterName =
     locked.current = true; setBusy(true); setFailure(''); setStatus('')
     const draft = text, sentText = send.kind === 'plan' ? send.body.feedback || '重试原任务' : send.body.text
     const clearDraft = !resend || text.trim() === sentText
-    if (clearDraft) setText(''); beforeSend?.()
+    if (clearDraft) { setText(''); setCursor(0); setDismissedStart(null) }
+    beforeSend?.()
     outbox.begin(id, send.key, sentText, target?.label.split(' · ')[0] ?? masterName, send.body.attachment_ids?.length ?? 0,
       () => retrySend.current?.(send, retry), target?.agent_id ?? 'orchestrator')
     try {
       if (send.kind === 'direct') {
         const receipt = await call('POST task-groups/:id/steering', { id, body: send.body, idempotency_key: send.key })
-        if (receipt.state === 'rejected') { pending.current = undefined; if (clearDraft) setText(draft); outbox.fail(send.key, receipt.message); setFailure(receipt.message); return }
+        if (receipt.state === 'rejected') { pending.current = undefined; if (clearDraft) { setText(draft); setCursor(draft.length) } outbox.fail(send.key, receipt.message); setFailure(receipt.message); return }
         outbox.accept(send.key, id, ['steering:' + receipt.id], steeringLabel(receipt), ['queued', 'pending'].includes(receipt.state))
         setStatus(steeringLabel(receipt) + (receipt.state === 'unknown' ? '，未自动重发。' : '。'))
       } else if (send.kind === 'master') {
@@ -319,11 +462,13 @@ export function GuidanceComposer({ id, changed, outbox, beforeSend, masterName =
         outbox.accept(send.key, id, result.task.planning ? ['feedback:' + result.task.planning.id + ':0'] : [])
       }
       pending.current = undefined
+      if (clearDraft) setPinned(undefined)
       if (JSON.stringify(attachments.ids) === JSON.stringify(send.body.attachment_ids ?? [])) attachments.clear()
       void Promise.all([reload(), detail.reload(), queue.reload(), changed?.()]).catch(() => {})
     } catch (error) {
       if (error instanceof ApiError && error.status > 0 && error.status < 500) pending.current = undefined
-      if (clearDraft) setText(draft); outbox.fail(send.key)
+      if (clearDraft) { setText(draft); setCursor(draft.length) }
+      outbox.fail(send.key)
       setFailure(pending.current ? '未确认投递结果，请查询原消息；不会更换接收方或重复执行。' : error instanceof Error ? error.message : '发送失败。')
     } finally { locked.current = false; setBusy(false) }
   }
@@ -331,20 +476,65 @@ export function GuidanceComposer({ id, changed, outbox, beforeSend, masterName =
     {!!queue.data?.items.length && <ol className="fc-message-queue" aria-label="待发送消息" aria-live="polite">{queue.data.items.map(message => <QueuedMessage key={message.id} id={id} message={message} targets={data?.targets ?? []} masterName={masterName}
       changed={async () => { await Promise.all([queue.reload(), reload(), detail.reload(), changed?.()]) }} />)}</ol>}
     {queue.error && <Message error>{queue.error.message}</Message>}
-    <form className="fc-composer fc-chat-composer" aria-label="任务消息" onDragOver={attachments.onDragOver} onDrop={attachments.onDrop} onSubmit={event => { void submit(event) }}>
+    <form ref={composerRef} className="fc-composer fc-chat-composer" aria-label="任务消息" onDragOver={attachments.onDragOver} onDrop={attachments.onDrop} onSubmit={event => { void submit(event) }}>
+    {mentionOpen && <div id={mentionListId} className="fc-mention-menu" role="listbox" aria-label="可 @ 的接收方">
+      <div className="fc-mention-head">
+        <span>选择接收方</span>
+        <span>↑↓ 选择 · Enter 确认</span>
+      </div>
+      <div className="fc-mention-list">
+        {mentionCandidates.map((item, idx) => {
+          const active = idx === activeMentionIndex
+          return <button key={item.id} id={`${mentionListId}-${item.id}`} type="button" role="option"
+            aria-selected={active} data-value={item.id} data-active={active || undefined}
+            className="fc-mention-item" disabled={!item.available}
+            onMouseDown={event => event.preventDefault()}
+            onMouseEnter={() => { if (item.available) setMentionIndex(idx) }}
+            onClick={() => selectMention(item)}>
+            <span className="fc-mention-avatar-wrap">
+              <AgentAvatar agentId={item.agentId} name={item.name} className="fc-mention-avatar" />
+              {item.id !== 'master' && <span className="fc-recipient-status-dot" data-state={item.available ? 'live' : 'ended'} aria-hidden="true" />}
+            </span>
+            <span className="fc-mention-body">
+              <span className="fc-mention-line">
+                <strong>@{item.handle}</strong>
+                <span className="fc-mention-status">{item.status}</span>
+              </span>
+              <small>{item.meta}</small>
+            </span>
+          </button>
+        })}
+      </div>
+    </div>}
     <textarea ref={input} aria-label={target ? '给子 Agent 的消息' : '给总控的消息'} onPaste={attachments.onPaste} rows={2} maxLength={16000}
-      value={text} disabled={busy || !!pending.current} onChange={event => setText(event.target.value)} placeholder={target ? '给' + target.label + '补充要求…' : '给总控发送消息…'} onKeyDown={event => {
+      aria-controls={mentionOpen ? mentionListId : undefined}
+      aria-activedescendant={mentionOpen && activeMentionIndex >= 0 && mentionCandidates[activeMentionIndex] ? `${mentionListId}-${mentionCandidates[activeMentionIndex]!.id}` : undefined}
+      value={text} disabled={busy || !!pending.current}
+      onChange={event => { setText(event.target.value); setCursor(event.target.selectionStart ?? event.target.value.length) }}
+      onClick={event => setCursor(event.currentTarget.selectionStart ?? event.currentTarget.value.length)}
+      onKeyUp={event => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) setCursor(event.currentTarget.selectionStart ?? event.currentTarget.value.length) }}
+      placeholder={target ? `给${splitTargetLabel(target.label).name}补充要求…` : `给${masterName}发送消息，或 @指定接收方…`} onKeyDown={event => {
+        if (mentionOpen && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+          if (event.key === 'ArrowDown') { event.preventDefault(); setMentionIndex(stepEnabledMention(mentionCandidates, activeMentionIndex, 1)); return }
+          if (event.key === 'ArrowUp') { event.preventDefault(); setMentionIndex(stepEnabledMention(mentionCandidates, activeMentionIndex, -1)); return }
+          if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setDismissedStart(mention!.start); return }
+          if ((event.key === 'Enter' && !event.shiftKey) || event.key === 'Tab') {
+            event.preventDefault()
+            const picked = activeMentionIndex >= 0 ? mentionCandidates[activeMentionIndex] : undefined
+            if (picked?.available) selectMention(picked)
+            return
+          }
+        }
         if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.preventDefault(); event.currentTarget.form?.requestSubmit() }
       }} />
     {attachments.picker}
-    <div className="fc-composer-tools">{attachments.addButton}<RecipientMenu prefix="发送给" label="消息接收方" menuLabel="发送目标" value={target} workers={workers} masterName={masterName}
-      disabled={busy || !!pending.current} onChange={next => { setTarget(next); setFailure(''); setStatus('') }} /><WorkflowPermissionBadge mode={task?.permission_mode} /><div className="fc-composer-actions">
+    <div className="fc-composer-tools">{attachments.addButton}<WorkflowPermissionBadge mode={task?.permission_mode} /><div className="fc-composer-actions">
       {!target && canRetry && <Button variant="outline" disabled={busy || !!pending.current || attachments.hasFiles} onClick={() => { void submit({ preventDefault() {} } as FormEvent, true) }}>重试原任务</Button>}
       <Button className="fc-composer-send" type="submit" variant="primary" title={target ? '发送给子 Agent' : '发送给总控'} icon={<Icon name="arrow-up" size={18} />}
-        disabled={busy || attachments.blocked || !pending.current && (!available || !text.trim() && !attachments.hasFiles)}><span className="fc-sr-only">{busy ? '发送中…' : pending.current ? pending.current.kind === 'direct' ? '查询投递结果' : '重试发送' : '发送'}</span></Button>
+        disabled={busy || attachments.blocked || !pending.current && (!available || !hasContent)}><span className="fc-sr-only">{busy ? '发送中…' : pending.current ? pending.current.kind === 'direct' ? '查询投递结果' : '重试发送' : '发送'}</span></Button>
       <StopTaskButton id={id} changed={async () => { await detail.reload(); await changed?.() }} compact />
     </div></div>
-    {target && !current?.available && <p className="fc-composer-status" role="status">{current?.reason || '该工作轮次已结束，草稿已保留。'}<Button variant="ghost" disabled={!!pending.current} onClick={() => setTarget(undefined)}>联系总控</Button></p>}
+    {target && !current?.available && <p className="fc-composer-status" role="status">{current?.reason || '该工作轮次已结束，草稿已保留。'}<Button variant="ghost" disabled={!!pending.current} onClick={switchToMaster}>联系{masterName}</Button></p>}
     {status && <small className="fc-message-status" role="status">{status}</small>}
     {(error || detail.error || failure) && <Message error>{failure || error?.message || detail.error?.message}</Message>}
   </form></div>

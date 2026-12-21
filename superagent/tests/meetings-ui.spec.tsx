@@ -3,7 +3,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 import { ProjectWorkbench } from '../src/client/project-workbench.tsx'
-import { buildMeetingMembers } from '../src/client/meetings.tsx'
+import { applyMeetingMention, buildMeetingMembers, filterMeetingMentions, findMeetingMention } from '../src/client/meetings.tsx'
 import { PanelProvider } from '../src/client/provider.tsx'
 import type { T } from '../src/client/text.ts'
 import type { MeetingView } from '../src/cluster/meetings.ts'
@@ -432,6 +432,171 @@ it('supports followup mode switch, queued messages, manual steer, receipt displa
       expect(container.querySelector('.fc-room-log')?.textContent).toContain('收到插话，马上把兼容性要求纳入方案。')
       expect(container.querySelector('.fc-room-log')?.textContent).toContain('完整方案已更新')
     })
+  } finally {
+    act(() => root.unmount()); container.remove()
+    await host.orchestrator.closeAndDrain(); host.close(); vi.unstubAllGlobals()
+  }
+})
+
+it('suggests mentionable meeting room members when typing @ and supports keyboard and click selection', async () => {
+  const members = buildMeetingMembers(undefined, undefined)
+  expect(findMeetingMention('@', 1)).toEqual({ start: 0, end: 1, query: '' })
+  expect(findMeetingMention('请问@规', 4)).toEqual({ start: 2, end: 4, query: '规' })
+  expect(findMeetingMention('@总控 @', 5)).toEqual({ start: 4, end: 5, query: '' })
+  expect(findMeetingMention('@总控 请看', 6)).toBeNull()
+  expect(findMeetingMention('test@example.com', 12)).toBeNull()
+  expect(filterMeetingMentions(members, '').map(item => item.handle)).toEqual(['总控', '规划'])
+  expect(filterMeetingMentions(members, '规').map(item => item.handle)).toEqual(['规划'])
+  expect(filterMeetingMentions(members, 'plan').map(item => item.handle)).toEqual(['规划'])
+  expect(filterMeetingMentions(members, '不存在')).toEqual([])
+  expect(applyMeetingMention('请@规看看', { start: 1, end: 3, query: '规' }, '规划')).toEqual({ text: '请@规划 看看', cursor: 5 })
+  expect(applyMeetingMention('@规 看看', { start: 0, end: 2, query: '规' }, '规划')).toEqual({ text: '@规划 看看', cursor: 4 })
+
+  const calls: string[] = []
+  const host = clusterHost({
+    run: async role => {
+      calls.push(role)
+      return { thread_id: role, turn_id: crypto.randomUUID(), output: { text: '收到', next: 'done', draft: '' } }
+    },
+  })
+  const container = document.createElement('div')
+  document.body.append(container)
+  const root = createRoot(container)
+  Object.defineProperty(document, 'hidden', { value: false, configurable: true })
+  vi.stubGlobal('fetch', async (path: string, init: RequestInit = {}) => {
+    const result = await host.request(init.method ?? 'GET', path, init.body, Object.fromEntries(new Headers(init.headers).entries()))
+    return new Response(JSON.stringify(result.body), { status: result.status, headers: { 'content-type': 'application/json' } })
+  })
+  const setFieldValue = async (field: HTMLTextAreaElement, value: string, cursor = value.length) => {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, value)
+      field.setSelectionRange(cursor, cursor)
+      field.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+  }
+  const pressKey = async (field: HTMLTextAreaElement, key: string) => {
+    await act(async () => {
+      field.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))
+    })
+  }
+  try {
+    await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}><ProjectWorkbench /></PanelProvider>))
+    await tick()
+    await click('测试项目工作空间')
+    await click('测试项目 · 会议室')
+
+    const field = container.querySelector<HTMLTextAreaElement>('[aria-label="会议发言"]')!
+    expect(container.querySelector('[role="listbox"][aria-label="可 @ 的会议成员"]')).toBeNull()
+
+    // Typing @ opens the mention menu with both orchestrator and planner.
+    await setFieldValue(field, '@')
+    const menu = container.querySelector('[role="listbox"][aria-label="可 @ 的会议成员"]')!
+    expect(menu).toBeTruthy()
+    const options = [...menu.querySelectorAll<HTMLButtonElement>('[role="option"]')]
+    expect(options.map(option => option.querySelector('strong')?.textContent)).toEqual(['@总控', '@规划'])
+    expect(options[0]!.getAttribute('aria-selected')).toBe('true')
+
+    // ArrowDown + Enter selects @规划 without submitting the meeting message.
+    await pressKey(field, 'ArrowDown')
+    expect(container.querySelectorAll<HTMLButtonElement>('[role="option"]')[1]!.getAttribute('aria-selected')).toBe('true')
+    await pressKey(field, 'Enter')
+    expect(field.value).toBe('@规划 ')
+    expect(container.querySelector('[role="listbox"][aria-label="可 @ 的会议成员"]')).toBeNull()
+    expect(calls).toEqual([])
+
+    // Typing a second @ filters and supports clicking an option.
+    await setFieldValue(field, '@规划 @总')
+    const filtered = [...container.querySelectorAll<HTMLButtonElement>('[role="listbox"][aria-label="可 @ 的会议成员"] [role="option"]')]
+    expect(filtered).toHaveLength(1)
+    expect(filtered[0]!.querySelector('strong')?.textContent).toBe('@总控')
+    await act(async () => filtered[0]!.click())
+    expect(field.value).toBe('@规划 @总控 ')
+    expect(container.querySelector('[role="listbox"][aria-label="可 @ 的会议成员"]')).toBeNull()
+
+    // Escape dismisses the menu cleanly without clearing the input.
+    await setFieldValue(field, '@规划 @总控 @')
+    expect(container.querySelector('[role="listbox"][aria-label="可 @ 的会议成员"]')).toBeTruthy()
+    await pressKey(field, 'Escape')
+    expect(container.querySelector('[role="listbox"][aria-label="可 @ 的会议成员"]')).toBeNull()
+    expect(field.value).toBe('@规划 @总控 @')
+  } finally {
+    act(() => root.unmount()); container.remove()
+    await host.orchestrator.closeAndDrain(); host.close(); vi.unstubAllGlobals()
+  }
+})
+
+it('uses configured custom agent names in meeting @ mention suggestions and routes them to the right speaker', async () => {
+  const calls: string[] = []
+  const host = clusterHost({
+    run: async role => {
+      calls.push(role)
+      return { thread_id: role, turn_id: crypto.randomUUID(), output: { text: `回复来自${role}`, next: 'done', draft: '' } }
+    },
+  })
+  const profilesRes = await host.request('GET', 'agent-profiles')
+  const agents = profilesRes.body as unknown as Array<Record<string, any>>
+  const master = agents.find(a => a.id === 'orchestrator')!
+  const planner = agents.find(a => a.id === 'planner')!
+  const rename = async (agent: Record<string, any>, name: string, key: string) => {
+    const res = await host.request('PUT', `agent-profiles/${agent.id}`, {
+      name, description: agent.description, role: agent.role, runtime: agent.runtime,
+      model: agent.model, enabled: agent.enabled, agent_md: agent.agent_md, skills: agent.skills,
+      prompts: agent.prompts, expected_version: agent.version,
+    }, { 'idempotency-key': key })
+    expect(res.status).toBe(200)
+  }
+  await rename(master, '甘织玲奈子', 'rename-master')
+  await rename(planner, '王家真唯', 'rename-planner')
+
+  const container = document.createElement('div')
+  document.body.append(container)
+  const root = createRoot(container)
+  Object.defineProperty(document, 'hidden', { value: false, configurable: true })
+  vi.stubGlobal('fetch', async (path: string, init: RequestInit = {}) => {
+    const result = await host.request(init.method ?? 'GET', path, init.body, Object.fromEntries(new Headers(init.headers).entries()))
+    return new Response(JSON.stringify(result.body), { status: result.status, headers: { 'content-type': 'application/json' } })
+  })
+  const setFieldValue = async (field: HTMLTextAreaElement, value: string, cursor = value.length) => {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, value)
+      field.setSelectionRange(cursor, cursor)
+      field.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+  }
+  try {
+    await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}><ProjectWorkbench /></PanelProvider>))
+    await tick()
+    await click('测试项目工作空间')
+    await click('测试项目 · 会议室')
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain('@甘织玲奈子 / @王家真唯')
+    })
+
+    const field = container.querySelector<HTMLTextAreaElement>('[aria-label="会议发言"]')!
+    await setFieldValue(field, '@')
+    const options = [...container.querySelectorAll<HTMLButtonElement>('[role="listbox"][aria-label="可 @ 的会议成员"] [role="option"]')]
+    expect(options.map(option => option.querySelector('strong')?.textContent)).toEqual(['@甘织玲奈子', '@王家真唯'])
+    expect(options[0]!.querySelector('small')?.textContent).toBe('总控 · 评估可行性')
+    expect(options[1]!.querySelector('small')?.textContent).toBe('规划 · 梳理需求与取舍')
+
+    // Filtering by role keyword still matches the custom-named member.
+    await setFieldValue(field, '@规划')
+    const byRole = [...container.querySelectorAll<HTMLButtonElement>('[role="listbox"][aria-label="可 @ 的会议成员"] [role="option"]')]
+    expect(byRole).toHaveLength(1)
+    expect(byRole[0]!.querySelector('strong')?.textContent).toBe('@王家真唯')
+    await act(async () => byRole[0]!.click())
+    expect(field.value).toBe('@王家真唯 ')
+
+    // Sending @王家真唯 routes directly to the planner on the backend.
+    await setFieldValue(field, '@王家真唯 请梳理需求')
+    await click('发送会议消息')
+    await vi.waitFor(async () => {
+      await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+      await tick()
+      expect(container.querySelector('.fc-room-heading .fc-room-state')?.textContent).toBe('已回复')
+    })
+    expect(calls).toEqual(['planner'])
   } finally {
     act(() => root.unmount()); container.remove()
     await host.orchestrator.closeAndDrain(); host.close(); vi.unstubAllGlobals()

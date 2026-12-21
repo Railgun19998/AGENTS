@@ -247,6 +247,9 @@
   flex-direction: column;
   gap: 8px;
 }
+.fc-rooms .fc-sender-shell {
+  position: relative;
+}
 .fc-room-controls {
   display: flex;
   flex-wrap: wrap;

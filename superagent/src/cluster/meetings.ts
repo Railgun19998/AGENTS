@@ -10,6 +10,7 @@ import { family } from '../kv.ts'
 import { digest } from './engine.ts'
 import { ClusterError, isApiRuntime, type CommandIdentity, type RuntimeId } from './model.ts'
 import type { ClusterSettings } from './configuration.ts'
+import type { ClusterConfiguration } from './configuration-model.ts'
 import type { Conversations } from './conversations.ts'
 import { AttachmentError, AttachmentIds } from './attachments.ts'
 import { attachmentReasoner } from './attachment-context.ts'
@@ -327,8 +328,25 @@ export class Meetings {
     if (chat.project_id && chat.project_id !== m.project_id || chat.task_id !== m.task_id) conflict('原对话归属或任务已变化，请重新发起讨论。')
     return chat
   }
+  private speakerNames(): { orchestrator?: string; planner?: string } {
+    const agents = this.store.get<ClusterConfiguration>('cluster-configuration')?.agents
+    return {
+      orchestrator: agents?.find(a => a.id === 'orchestrator')?.name.trim() || undefined,
+      planner: agents?.find(a => a.id === 'planner')?.name.trim() || undefined,
+    }
+  }
   private parseAddressed(text: string): MeetingAddressed {
-    const planner = text.includes('@规划'), master = text.includes('@总控')
+    const names = this.speakerNames()
+    const plannerTokens = new Set([
+      ...(names.planner ? [names.planner] : []),
+      ...(names.orchestrator === '规划' ? [] : ['规划']),
+    ])
+    const masterTokens = new Set([
+      ...(names.orchestrator ? [names.orchestrator] : []),
+      ...(names.planner === '总控' ? [] : ['总控']),
+    ])
+    const has = (tokens: Set<string>) => [...tokens].some(token => text.includes(`@${token}`))
+    const planner = has(plannerTokens), master = has(masterTokens)
     return planner && master ? 'both' : planner ? 'planner' : master ? 'orchestrator' : 'default'
   }
   private send(m: Meeting, input: z.infer<typeof message>) {

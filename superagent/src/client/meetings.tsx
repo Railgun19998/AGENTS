@@ -1,4 +1,4 @@
-import { createContext, Fragment, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createContext, Fragment, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { Meeting, MeetingCommand, MeetingView } from '../cluster/meetings.ts'
 import type { AssistantMessage } from '../cluster/assistant-messages.ts'
 import type { AgentProfile } from '../cluster/configuration-model.ts'
@@ -24,9 +24,65 @@ const states: Record<Meeting['state'], string> = {
   discussing: '讨论中', paused: '已暂停', waiting: '等待回复', idle: '已回复', ready: '待确认', transferred: '已转执行', ended: '已结束',
 }
 const MEETING_SPEAKERS = [
-  { id: 'orchestrator', name: '总控', role: 'orchestrator' },
-  { id: 'planner', name: '规划', role: 'planner' },
+  { id: 'orchestrator', name: '总控', role: 'orchestrator', description: '评估可行性', aliases: ['orchestrator', 'master', 'zk'] },
+  { id: 'planner', name: '规划', role: 'planner', description: '梳理需求与取舍', aliases: ['planner', '规划 agent', 'gh'] },
 ] as const
+
+export interface MeetingMentionMatch {
+  start: number
+  end: number
+  query: string
+}
+
+export interface MeetingMentionCandidate {
+  id: 'orchestrator' | 'planner'
+  handle: string
+  name: string
+  roleLabel: string
+  description: string
+  status: string
+  keywords: string[]
+}
+
+export function findMeetingMention(text: string, cursor: number): MeetingMentionMatch | null {
+  const end = Math.max(0, Math.min(cursor, text.length))
+  const before = text.slice(0, end)
+  const start = before.lastIndexOf('@')
+  if (start < 0) return null
+  if (start > 0 && /[A-Za-z0-9_]/.test(before[start - 1]!)) return null
+  const query = before.slice(start + 1)
+  if (/\s/.test(query)) return null
+  return { start, end, query }
+}
+
+export function filterMeetingMentions(members: DrawerMember[], query: string): MeetingMentionCandidate[] {
+  const needle = query.trim().toLowerCase()
+  const all: MeetingMentionCandidate[] = MEETING_SPEAKERS.map(spec => {
+    const member = members.find(item => item.id === spec.id)
+    const name = member?.name.trim() || spec.name
+    return {
+      id: spec.id,
+      handle: name,
+      name,
+      roleLabel: spec.name,
+      description: spec.description,
+      status: member?.status ?? '待命',
+      keywords: [name, spec.name, ...spec.aliases],
+    }
+  })
+  return needle ? all.filter(item => item.keywords.some(keyword => keyword.toLowerCase().includes(needle))) : all
+}
+
+export function applyMeetingMention(text: string, match: MeetingMentionMatch, handle: string): { text: string; cursor: number } {
+  const before = text.slice(0, match.start)
+  const after = text.slice(match.end)
+  const mention = `@${handle}`
+  const suffix = after.startsWith(' ') ? '' : ' '
+  return {
+    text: before + mention + suffix + after,
+    cursor: before.length + mention.length + 1,
+  }
+}
 
 function meetingMemberStatus(id: 'orchestrator' | 'planner', m?: MeetingView): string {
   if (!m) return '待命'
@@ -225,11 +281,44 @@ function Room({ project, id, source, open, toggle, membersOpen, toggleMembers, p
   const page = usePoll(async () => id ? call('GET meetings/:id', { id }) : undefined, [id], id ? value => value?.state === 'discussing' ? 1300 : 12000 : null)
   const m = page.data, done = m?.state === 'ended' || m?.state === 'transferred', running = m?.state === 'discussing'
   const members = useMemo(() => buildMeetingMembers(profiles, m), [profiles, m])
+  const masterName = members.find(item => item.id === 'orchestrator')?.name.trim() || '总控'
+  const plannerName = members.find(item => item.id === 'planner')?.name.trim() || '规划'
   const [text, setText] = useState(''), [budget, setBudget] = useState(6), [delivery, setDelivery] = useState<'auto' | 'queue'>('auto')
+  const [cursor, setCursor] = useState(0), [dismissedStart, setDismissedStart] = useState<number | null>(null), [mentionIndex, setMentionIndex] = useState(0)
   const [review, setReview] = useState<Meeting & { task_version?: number }>(), [deleting, setDeleting] = useState(false)
   const action = useMutation(async () => { await Promise.all([page.reload(), reload()]) })
   const files = useAttachmentDraft(action.busy), permissions = usePermissionDraft()
   const scroll = useRef<HTMLDivElement>(null), follow = useRef(true)
+  const composerRef = useRef<HTMLDivElement>(null), inputRef = useRef<HTMLTextAreaElement>(null)
+  const mentionListId = useId()
+  const mention = useMemo(() => findMeetingMention(text, cursor), [text, cursor])
+  const mentionCandidates = useMemo(() => mention ? filterMeetingMentions(members, mention.query) : [], [members, mention])
+  const mentionOpen = !action.busy && !!mention && dismissedStart !== mention.start && mentionCandidates.length > 0
+  const activeMentionIndex = mentionOpen ? Math.min(mentionIndex, mentionCandidates.length - 1) : 0
+  useEffect(() => { if (!mention) setDismissedStart(null) }, [mention])
+  useEffect(() => { setMentionIndex(0) }, [mention?.start, mention?.query])
+  useEffect(() => {
+    if (!mentionOpen || !mention) return
+    const outside = (event: PointerEvent) => {
+      if (!composerRef.current?.contains(event.target as Node)) setDismissedStart(mention.start)
+    }
+    document.addEventListener('pointerdown', outside)
+    return () => document.removeEventListener('pointerdown', outside)
+  }, [mentionOpen, mention])
+  function selectMention(candidate: MeetingMentionCandidate) {
+    if (!mention) return
+    const next = applyMeetingMention(text, mention, candidate.handle)
+    setText(next.text)
+    setCursor(next.cursor)
+    setDismissedStart(null)
+    setMentionIndex(0)
+    requestAnimationFrame(() => {
+      const el = inputRef.current
+      if (!el) return
+      el.focus()
+      el.setSelectionRange(next.cursor, next.cursor)
+    })
+  }
   const pendingQueue = useMemo(() => (m?.queued_messages ?? []).filter(item => ['queued', 'steering'].includes(item.state)), [m?.queued_messages])
   const steeredMessages = useMemo(() => (m?.queued_messages ?? []).filter(item => ['steered', 'unknown'].includes(item.state)), [m?.queued_messages])
   const activeAssistant = m?.active_assistant_messages ?? []
@@ -245,7 +334,7 @@ function Room({ project, id, source, open, toggle, membersOpen, toggleMembers, p
     } else {
       follow.current = true
       const result = await action.mutate('POST meetings/:id', { id: m.id, body: { ...input, action: 'send', expected_version: m.version, ...(running ? { delivery } : {}) } })
-      if (result) { setText(''); files.clear() }
+      if (result) { setText(''); setCursor(0); setDismissedStart(null); files.clear() }
     }
   }
   async function decideTest(decision: 'approve' | 'reject') {
@@ -280,7 +369,7 @@ function Room({ project, id, source, open, toggle, membersOpen, toggleMembers, p
         <span className="fc-command-mark" aria-hidden="true"><Icon name="team" size={26} /></span>
         <div className="fc-room-empty-body">
           <h2>一起讨论项目方案</h2>
-          <p>总控与规划 Agent 各自独立判断并按需协作：默认由总控先回应，需要时再邀请规划 Agent，或输入 @总控 / @规划 / @总控 @规划 指定发言。</p>
+          <p>总控与规划 Agent 各自独立判断并按需协作：默认由总控先回应，需要时再邀请规划 Agent，或输入 @{masterName} / @{plannerName} / @{masterName} @{plannerName} 指定发言。</p>
           <p>可检索公开资料，也可按审批设置在沙箱中验证项目功能。</p>
           {source && <p className="fc-room-source-note">将带入原对话和任务进度。讨论期间，已有执行仍按原状态进行。</p>}
           <div className="fc-room-participants" aria-label="会议参与角色">
@@ -353,11 +442,56 @@ function Room({ project, id, source, open, toggle, membersOpen, toggleMembers, p
         </div>}
         {!done && m && !!pendingQueue.length && <ol className="fc-message-queue" aria-label="待发送消息" aria-live="polite">{pendingQueue.map(item =>
           <QueuedMessage key={item.id} id={m.id} message={item} targets={m.guidance?.targets ?? []} meeting changed={async () => { await Promise.all([page.reload(), reload()]) }} />)}</ol>}
-        {!done && <div className="fc-sender-shell">
+        {!done && <div ref={composerRef} className="fc-sender-shell">
+          {mentionOpen && <div id={mentionListId} className="fc-mention-menu fc-room-mention-menu" role="listbox" aria-label="可 @ 的会议成员">
+            <div className="fc-mention-head">
+              <span>提及成员</span>
+              <span>↑↓ 选择 · Enter 确认</span>
+            </div>
+            <div className="fc-mention-list">
+              {mentionCandidates.map((item, idx) => {
+                const active = idx === activeMentionIndex
+                const subtitle = item.handle !== item.roleLabel ? `${item.roleLabel} · ${item.description}` : item.description
+                return <button key={item.id} id={`${mentionListId}-${item.id}`} type="button" role="option"
+                  aria-selected={active} className="fc-mention-item" data-active={active || undefined}
+                  onMouseDown={e => e.preventDefault()}
+                  onMouseEnter={() => setMentionIndex(idx)}
+                  onClick={() => selectMention(item)}>
+                  <AgentAvatar agentId={item.id} name={item.name} className="fc-mention-avatar" />
+                  <span className="fc-mention-body">
+                    <span className="fc-mention-line">
+                      <strong>@{item.handle}</strong>
+                      <span className="fc-mention-status">{item.status}</span>
+                    </span>
+                    <small>{subtitle}</small>
+                  </span>
+                </button>
+              })}
+            </div>
+          </div>}
           <form className="fc-composer fc-chat-composer" onSubmit={e => { e.preventDefault(); void send() }} onDragOver={files.onDragOver} onDrop={files.onDrop}>
-            <textarea rows={2} aria-label="会议发言" disabled={action.busy} value={text} onChange={e => setText(e.target.value)} onPaste={files.onPaste}
+            <textarea ref={inputRef} rows={2} aria-label="会议发言" disabled={action.busy} value={text}
+              aria-controls={mentionOpen ? mentionListId : undefined}
+              aria-activedescendant={mentionOpen && mentionCandidates[activeMentionIndex] ? `${mentionListId}-${mentionCandidates[activeMentionIndex]!.id}` : undefined}
+              onChange={e => { setText(e.target.value); setCursor(e.target.selectionStart ?? e.target.value.length) }}
+              onClick={e => setCursor(e.currentTarget.selectionStart ?? e.currentTarget.value.length)}
+              onKeyUp={e => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) setCursor(e.currentTarget.selectionStart ?? e.currentTarget.value.length) }}
+              onPaste={files.onPaste}
               placeholder={running ? '插话引导讨论，或 @你想交流的对象' : '@你想交流的对象'} maxLength={16000}
-              onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void send() } }} />
+              onKeyDown={e => {
+                if (mentionOpen && !e.nativeEvent.isComposing) {
+                  if (e.key === 'ArrowDown') { e.preventDefault(); setMentionIndex(i => (i + 1) % mentionCandidates.length); return }
+                  if (e.key === 'ArrowUp') { e.preventDefault(); setMentionIndex(i => (i - 1 + mentionCandidates.length) % mentionCandidates.length); return }
+                  if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setDismissedStart(mention!.start); return }
+                  if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
+                    e.preventDefault()
+                    const picked = mentionCandidates[activeMentionIndex]
+                    if (picked) selectMention(picked)
+                    return
+                  }
+                }
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void send() }
+              }} />
             {files.picker}
           </form>
           <div className="fc-composer-context">

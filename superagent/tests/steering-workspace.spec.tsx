@@ -21,9 +21,26 @@ afterEach(async () => { if (root) act(() => root.unmount()); container?.remove()
 async function flush() { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) }) }
 const button = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('button')].find(item => item.getAttribute('aria-label') === label || item.textContent?.trim() === label)!
 async function click(label: string) { expect(button(label)).toBeTruthy(); await act(async () => button(label).click()); await flush() }
-async function type(label: string, text: string) {
+async function type(label: string, text: string, cursor = text.length) {
   const input = document.querySelector<HTMLTextAreaElement>(`textarea[aria-label="${label}"]`)!
-  await act(async () => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, text); input.dispatchEvent(new Event('input', { bubbles: true })) })
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, text)
+    input.setSelectionRange(cursor, cursor)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+}
+async function choose(id: string) {
+  const input = document.querySelector<HTMLTextAreaElement>('form[aria-label="任务消息"] textarea')!
+  const prefix = input.value ? input.value + (/\s$/.test(input.value) ? '' : ' ') : ''
+  const next = prefix + '@'
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, next)
+    input.setSelectionRange(next.length, next.length)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const option = [...document.querySelectorAll<HTMLButtonElement>('[role="listbox"][aria-label="可 @ 的接收方"] [role="option"]')].find(item => item.dataset.value === id)!
+  expect(option).toBeTruthy()
+  await act(async () => option.click())
 }
 async function render(withSidebar = false) {
   container = document.createElement('div'); document.body.append(container); root = createRoot(container)
@@ -40,13 +57,6 @@ async function render(withSidebar = false) {
 }
 async function ready(id: string, count = 1) {
   await vi.waitFor(() => expect(taskSteering(h.store).view(id, 'local-owner').targets.filter(item => item.available)).toHaveLength(count))
-}
-async function choose(id: string) {
-  const trigger = document.querySelector<HTMLButtonElement>('[aria-label="消息接收方"]')!
-  await act(async () => trigger.click())
-  const option = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')].find(item => item.dataset.value === id)!
-  expect(option).toBeTruthy()
-  await act(async () => option.click())
 }
 
 it('stops the owned process directly from the composer while a draft remains editable', async () => {
@@ -69,9 +79,11 @@ it('stops the owned process directly from the composer while a draft remains edi
 
 it('steers a held Codex turn on one connection and creates an independent chat from New Chat', async () => {
   h = steeringHost(); const d = h.start(); await ready(d.task.id); await render(true)
-  expect(document.querySelector<HTMLButtonElement>('[aria-label="消息接收方"]')!.value).toBe('master')
+  expect(document.querySelector('[aria-label="消息接收方"]')).toBeNull()
+  expect(document.querySelector<HTMLTextAreaElement>('[aria-label="给总控的消息"]')).toBeTruthy()
   await choose(taskSteering(h.store).view(d.task.id, 'local-owner').targets[0]!.id)
-  await type('给子 Agent 的消息', '继续当前任务，但最后加一张对比表')
+  const workerField = document.querySelector<HTMLTextAreaElement>('[aria-label="给子 Agent 的消息"]')!
+  await type('给子 Agent 的消息', workerField.value + '继续当前任务，但最后加一张对比表')
   await act(async () => { button('发送').click(); document.querySelector<HTMLFormElement>('.fc-composer')!.requestSubmit() })
   await vi.waitFor(() => expect(document.querySelector('.fc-chat-log .is-user .fc-message-status')?.textContent).toContain('运行时已接收'), { timeout: 3000 })
   await h.effects.idle('launch')
@@ -88,7 +100,7 @@ it('steers a held Codex turn on one connection and creates an independent chat f
   expect(h.orchestrator.conversations.list('local-owner').find(chat => chat.id !== d.task.id)?.task_id).toBeUndefined()
 })
 
-it('keeps the master selected for concurrent Agents and sends directly only after an explicit selection', async () => {
+it('keeps the master selected for concurrent Agents and sends directly only after an explicit @ mention', async () => {
   const steers: string[] = [], finish: (() => void)[] = []
   const run = vi.fn<Reasoner['run']>(async (role, _input, _schema, signal, config, _session, observe) => {
     config!.visible_output!.emit({ action: 'emit_user_message', id: 'update', reply_to_input_id: config!.input_id!,
@@ -106,14 +118,14 @@ it('keeps the master selected for concurrent Agents and sends directly only afte
   }
   await type('给总控的消息', '增加对比表')
   expect(button('发送').disabled).toBe(false)
-  const recipient = document.querySelector<HTMLButtonElement>('[aria-label="消息接收方"]')!
-  expect(recipient.value).toBe('master')
+  expect(document.querySelector('[aria-label="消息接收方"]')).toBeNull()
   const analyst = taskSteering(h.store).view(d.task.id, 'local-owner').targets.find(item => item.agent_id === 'analyst')!
   await choose(analyst.id)
-  expect(recipient.value).toBe(analyst.id)
-  expect(recipient.dataset.selected).toBe('true')
+  const workerField = document.querySelector<HTMLTextAreaElement>('[aria-label="给子 Agent 的消息"]')!
+  expect(workerField.value).toContain('@分析')
   await click('发送')
-  expect(steers).toEqual([expect.stringContaining('analyst:增加对比表')]); expect(run).toHaveBeenCalledTimes(2)
+  expect(steers).toEqual([expect.stringContaining('analyst:增加对比表 @分析')])
+  expect(run).toHaveBeenCalledTimes(2)
   expect(requests.filter(item => item.path.endsWith('/steering') && item.body)).toHaveLength(1)
   for (const done of finish) done()
   await h.effects.idle('launch')
@@ -123,7 +135,8 @@ it('keeps the master selected for concurrent Agents and sends directly only afte
 it('queries the same immutable send after an HTTP receipt is lost, even when the original turn has finished', async () => {
   h = steeringHost(); const d = h.start(); await ready(d.task.id); await render()
   await choose(taskSteering(h.store).view(d.task.id, 'local-owner').targets[0]!.id)
-  await type('给子 Agent 的消息', '原补充要求'); loseReceipt = true
+  const workerField = document.querySelector<HTMLTextAreaElement>('[aria-label="给子 Agent 的消息"]')!
+  await type('给子 Agent 的消息', workerField.value + '原补充要求'); loseReceipt = true
   await click('发送')
   await vi.waitFor(() => expect(document.body.textContent).toContain('未确认投递结果'))
   await h.effects.idle('launch'); await click('查询投递结果')
@@ -146,21 +159,22 @@ it('keeps an ended recipient fixed and preserves the draft when the user chooses
   h = steeringHost('unused', { supportsSteering: true, run }); const d = h.start(['executor', 'analyst'])
   await ready(d.task.id); await render()
   const original = taskSteering(h.store).view(d.task.id, 'local-owner').targets[0]!.id
-  await choose(original); await type('给子 Agent 的消息', '保留这条草稿')
+  await choose(original)
+  const workerField = document.querySelector<HTMLTextAreaElement>('[aria-label="给子 Agent 的消息"]')!
+  await type('给子 Agent 的消息', workerField.value + '保留这条草稿')
   finish[0]!()
   await vi.waitFor(() => expect(taskSteering(h.store).view(d.task.id, 'local-owner').targets.some(target => target.agent_id === 'analyst')).toBe(true))
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 1100)) })
-  expect(document.querySelector<HTMLButtonElement>('[aria-label="消息接收方"]')!.value).toBe(original)
-  expect(document.querySelector<HTMLButtonElement>('[aria-label="消息接收方"]')!.dataset.ended).toBe('true')
+  expect(document.querySelector('[aria-label="给子 Agent 的消息"]')).toBeTruthy()
   expect(button('发送').disabled).toBe(true)
   await click('联系总控')
   expect(document.querySelector<HTMLTextAreaElement>('[aria-label="给总控的消息"]')!.value).toBe('保留这条草稿')
-  expect(document.querySelector<HTMLButtonElement>('[aria-label="消息接收方"]')!.value).toBe('master')
+  expect(button('发送').disabled).toBe(false)
   expect(requests.some(item => item.path.endsWith('/steering') && item.body)).toBe(false)
   finish[1]!(); await h.effects.idle('launch')
 })
 
-it('renders a custom accessible recipient popover with keyboard navigation and outside dismissal', async () => {
+it('suggests task recipients via @ with keyboard navigation and outside dismissal', async () => {
   const finish: (() => void)[] = []
   const run: Reasoner['run'] = async (role, _input, _schema, signal, _config, _session, observe) => {
     observe?.({ thread_id: `thread-${role}`, turn_id: `turn-${role}`, steer: async () => ({ state: 'delivered', code: 'runtime_accepted', message: '已送达' }) })
@@ -170,30 +184,32 @@ it('renders a custom accessible recipient popover with keyboard navigation and o
   }
   h = steeringHost('unused', { supportsSteering: true, run }); const d = h.start(['executor', 'analyst'], true)
   await ready(d.task.id, 2); await render()
-  const trigger = document.querySelector<HTMLButtonElement>('[aria-label="消息接收方"]')!
-  expect(trigger.tagName).toBe('BUTTON')
-  expect(trigger.getAttribute('aria-haspopup')).toBe('menu')
-  expect(trigger.getAttribute('aria-expanded')).toBe('false')
-  await act(async () => trigger.click())
-  expect(trigger.getAttribute('aria-expanded')).toBe('true')
-  const menu = document.querySelector<HTMLElement>('[role="menu"][aria-label="发送目标"]')!
+  expect(document.querySelector('[aria-label="消息接收方"]')).toBeNull()
+  const field = document.querySelector<HTMLTextAreaElement>('[aria-label="给总控的消息"]')!
+  await type('给总控的消息', '@')
+  const menu = document.querySelector<HTMLElement>('[role="listbox"][aria-label="可 @ 的接收方"]')!
   expect(menu).toBeTruthy()
-  const items = [...menu.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')]
+  const items = [...menu.querySelectorAll<HTMLButtonElement>('[role="option"]')]
   expect(items).toHaveLength(3)
   expect(items[0]!.dataset.value).toBe('master')
-  expect(items[0]!.getAttribute('aria-checked')).toBe('true')
-  expect(document.activeElement).toBe(items[0])
-  await act(async () => { menu.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })) })
-  expect(document.activeElement).toBe(items[1])
-  await act(async () => { menu.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true })) })
-  expect(document.activeElement).toBe(items[2])
-  await act(async () => { menu.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })) })
-  expect(document.querySelector('[role="menu"][aria-label="发送目标"]')).toBeNull()
-  expect(document.activeElement).toBe(trigger)
-  await act(async () => trigger.click())
-  expect(document.querySelector('[role="menu"][aria-label="发送目标"]')).toBeTruthy()
+  expect(items[0]!.getAttribute('aria-selected')).toBe('true')
+  await act(async () => { field.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })) })
+  expect(menu.querySelectorAll<HTMLButtonElement>('[role="option"]')[1]!.getAttribute('aria-selected')).toBe('true')
+  await act(async () => { field.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })) })
+  expect(menu.querySelectorAll<HTMLButtonElement>('[role="option"]')[2]!.getAttribute('aria-selected')).toBe('true')
+  await act(async () => { field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })) })
+  expect(document.querySelector('[role="listbox"][aria-label="可 @ 的接收方"]')).toBeNull()
+  await type('给总控的消息', '')
+  await type('给总控的消息', '@')
+  expect(document.querySelector('[role="listbox"][aria-label="可 @ 的接收方"]')).toBeTruthy()
   await act(async () => { document.dispatchEvent(new Event('pointerdown', { bubbles: true })) })
-  expect(document.querySelector('[role="menu"][aria-label="发送目标"]')).toBeNull()
+  expect(document.querySelector('[role="listbox"][aria-label="可 @ 的接收方"]')).toBeNull()
+  // Bare @mention without message body keeps send disabled until content is typed.
+  await type('给总控的消息', '')
+  await type('给总控的消息', '@分')
+  await act(async () => { field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })) })
+  expect(document.querySelector<HTMLTextAreaElement>('[aria-label="给子 Agent 的消息"]')!.value).toBe('@分析 ')
+  expect(button('发送').disabled).toBe(true)
   for (const done of finish) done()
   await h.effects.idle('launch')
 })
