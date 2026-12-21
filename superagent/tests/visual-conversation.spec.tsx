@@ -102,3 +102,20 @@ it('shows failed resources and Mermaid errors without losing the accompanying re
   expect(container.textContent).toContain('说明仍保留'); expect(container.textContent).toContain('图片无法显示')
   expect(container.textContent).toContain('图表无法渲染'); expect(container.textContent).toContain('路径超出范围'); expect(container.querySelector('img,script')).toBeNull()
 })
+it('folds long image captions into collapsible details while keeping short captions visible', async () => {
+  const shortAlt = '参考立绘重绘的 Q 版头像'
+  const longPrompt = 'Draw a cute chibi anime avatar of the blonde girl from the second reference image, strictly adopting ONLY the art style, chibi proportions, minimalist bean-eye face, lighting, and dark charcoal gray background.'
+  await act(async () => root.render(wrap(<MessageContent scopeId="scope" text="" blocks={[
+    { type: 'image', source: 'https://example.com/short.png', alt: shortAlt },
+    { type: 'image', source: 'https://example.com/long.png', alt: longPrompt },
+  ]} />))); await flush()
+  const figures = container.querySelectorAll('figure')
+  expect(figures).toHaveLength(2)
+  expect(figures[0]?.querySelector('figcaption')?.textContent).toBe(shortAlt)
+  expect(figures[0]?.querySelector('details')).toBeNull()
+  expect(figures[1]?.querySelector('figcaption')).toBeNull()
+  const details = figures[1]?.querySelector('details')
+  expect(details?.open).toBe(false)
+  expect(details?.querySelector('summary')?.textContent).toBe('查看绘图提示词')
+  expect(details?.querySelector('.dt-visual-caption-text')?.textContent).toBe(longPrompt)
+})

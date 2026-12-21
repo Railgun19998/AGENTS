@@ -10,43 +10,61 @@ export function projectEnvironmentLabel(environment?: ProjectEnvironment): strin
     : `Docker · ${environment.container_id.slice(0, 12)} · ${environment.directory}`
 }
 
-function ProjectEnvironmentForm({ project, changed, inModal = false, onClose }: { project: TaskProject; changed: () => Promise<unknown>; inModal?: boolean; onClose?: () => void }) {
-  const { call } = usePanel(), action = useMutation(changed)
-  const [kind, setKind] = useState<ProjectEnvironment['kind']>(project.environment?.kind ?? 'local')
-  const [value, setValue] = useState(JSON.stringify(project.environment ?? { kind: 'local' }))
-  const [catalog, setCatalog] = useState<EnvironmentCatalog>(), [loading, setLoading] = useState(false), [error, setError] = useState(''), [saved, setSaved] = useState(false)
+/** Editable draft of a project's execution environment, with the catalog of available Conda environments and Docker containers. */
+export function useEnvironmentDraft(project?: TaskProject) {
+  const { call } = usePanel()
+  const initial = JSON.stringify(project?.environment ?? { kind: 'local' })
+  const [kind, setKind] = useState<ProjectEnvironment['kind']>(project?.environment?.kind ?? 'local')
+  const [value, setValue] = useState(initial)
+  const [catalog, setCatalog] = useState<EnvironmentCatalog>(), [loading, setLoading] = useState(false), [error, setError] = useState('')
   const sequence = useRef(0)
-  useEffect(() => { setKind(project.environment?.kind ?? 'local'); setValue(JSON.stringify(project.environment ?? { kind: 'local' })) }, [project.id, project.version])
+  useEffect(() => { setKind(project?.environment?.kind ?? 'local'); setValue(JSON.stringify(project?.environment ?? { kind: 'local' })) }, [project?.id, project?.version])
   async function refresh() {
+    if (!project) return
     const request = ++sequence.current; setLoading(true); setError('')
     try { const result = await call('GET projects/:id/environments', { id: project.id }); if (request === sequence.current) setCatalog(result) }
     catch (failure) { if (request === sequence.current) setError(failure instanceof Error ? failure.message : String(failure)) }
     finally { if (request === sequence.current) setLoading(false) }
   }
-  useEffect(() => { void refresh(); return () => { sequence.current++ } }, [project.id])
-  const options = kind === 'conda' ? catalog?.conda.environments : kind === 'docker' ? catalog?.docker.containers : undefined
+  useEffect(() => { setCatalog(undefined); setError(''); setLoading(false); void refresh(); return () => { sequence.current++ } }, [project?.id])
   const selected = value ? JSON.parse(value) as ProjectEnvironment : undefined
   const current = selected?.kind === kind ? value : ''
-  return <form className="fc-form" onSubmit={event => { event.preventDefault(); if (!current) return
-    setSaved(false); void action.mutate('PUT projects/:id/environment', { id: project.id, body: { expected_version: project.version ?? 1, environment: JSON.parse(current) } }).then(result => { if (result) setSaved(true) })
-  }}>
-    <div className="fc-section-heading">
-      {inModal ? <p className="fc-env-dir">项目文件夹：{project.working_directory ?? '尚未设置'}</p> : <h2>项目执行环境</h2>}
-      <Button variant="outline" size={inModal ? 'sm' : 'md'} disabled={loading} onClick={() => { void refresh() }}>{loading ? '正在读取…' : '刷新环境列表'}</Button>
-    </div>
-    {!inModal && <p>项目文件夹：{project.working_directory ?? '尚未设置'}</p>}
-    <label>环境类型<Select value={kind} disabled={action.busy}
+  return { kind, setKind, value, setValue, selected, current, changed: !!current && current !== initial, catalog, loading, error, refresh }
+}
+export type EnvironmentDraft = ReturnType<typeof useEnvironmentDraft>
+
+export function EnvironmentFields({ draft, disabled = false, onEdit }: { draft: EnvironmentDraft; disabled?: boolean; onEdit?: () => void }) {
+  const { kind, current, selected, catalog, loading } = draft
+  const options = kind === 'conda' ? catalog?.conda.environments : kind === 'docker' ? catalog?.docker.containers : undefined
+  return <>
+    <label>环境类型<Select value={kind} disabled={disabled}
       options={[{ value: 'local', label: '本机默认环境' }, { value: 'conda', label: 'Conda 环境' }, { value: 'docker', label: 'Docker 容器' }]}
-      onChange={next => { const env = next as ProjectEnvironment['kind']; setKind(env); setValue(env === 'local' ? JSON.stringify({ kind: 'local' }) : ''); setSaved(false) }} /></label>
-    {kind !== 'local' && <><label>{kind === 'conda' ? 'Conda 环境' : 'Docker 容器'}<Select value={current} disabled={loading || action.busy}
+      onChange={next => { const env = next as ProjectEnvironment['kind']; draft.setKind(env); draft.setValue(env === 'local' ? JSON.stringify({ kind: 'local' }) : ''); onEdit?.() }} /></label>
+    {kind !== 'local' && <><label>{kind === 'conda' ? 'Conda 环境' : 'Docker 容器'}<Select value={current} disabled={loading || disabled}
       options={[
         { value: '', label: `请选择${kind === 'conda' ? '环境' : '容器'}` },
         ...(current && !options?.some(option => JSON.stringify(option.value) === current)
           ? [{ value: current, label: `${projectEnvironmentLabel(selected)}（已保存，请刷新确认可用性）` }] : []),
         ...(options?.map(option => ({ value: JSON.stringify(option.value), label: option.label })) ?? []),
       ]}
-      onChange={next => { setValue(next); setSaved(false) }} /></label><p role="status">{loading ? '正在读取可用环境…' : kind === 'conda' ? catalog?.conda.detail : catalog?.docker.detail}</p></>}
+      onChange={next => { draft.setValue(next); onEdit?.() }} /></label><p role="status">{loading ? '正在读取可用环境…' : kind === 'conda' ? catalog?.conda.detail : catalog?.docker.detail}</p></>}
     {kind === 'docker' && <p>选择已有 Linux 容器，并将此项目文件夹绑定到容器。Codex、Claude、agy 需要已在容器内安装和登录；API / DSH 的模型连接由本机管理，代码命令在容器执行。</p>}
+  </>
+}
+
+function ProjectEnvironmentForm({ project, changed, inModal = false, onClose }: { project: TaskProject; changed: () => Promise<unknown>; inModal?: boolean; onClose?: () => void }) {
+  const action = useMutation(changed), draft = useEnvironmentDraft(project)
+  const [saved, setSaved] = useState(false)
+  const { current, loading, error } = draft
+  return <form className="fc-form" onSubmit={event => { event.preventDefault(); if (!current) return
+    setSaved(false); void action.mutate('PUT projects/:id/environment', { id: project.id, body: { expected_version: project.version ?? 1, environment: JSON.parse(current) } }).then(result => { if (result) setSaved(true) })
+  }}>
+    <div className="fc-section-heading">
+      {inModal ? <p className="fc-env-dir">项目文件夹：{project.working_directory ?? '尚未设置'}</p> : <h2>项目执行环境</h2>}
+      <Button variant="outline" size={inModal ? 'sm' : 'md'} disabled={loading} onClick={() => { void draft.refresh() }}>{loading ? '正在读取…' : '刷新环境列表'}</Button>
+    </div>
+    {!inModal && <p>项目文件夹：{project.working_directory ?? '尚未设置'}</p>}
+    <EnvironmentFields draft={draft} disabled={action.busy} onEdit={() => setSaved(false)} />
     <p>新任务准备执行时使用此设置。已确认的任务继续使用原环境；环境不可用时停止并报告原因。</p>
     {(error || action.error) && <Message error>{error || action.error}</Message>}{saved && <Message>项目执行环境已保存。</Message>}
     <div className="fc-actions">

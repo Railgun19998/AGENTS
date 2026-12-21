@@ -10,6 +10,7 @@ import { steeringLabel } from './steering-status.ts'
 import STYLES from './fluent.css?raw'
 import { ProjectMenu } from './task-projects.tsx'
 import { ProjectEnvironmentControl } from './project-environment.tsx'
+import { PlanningSetupDialog } from './planning-setup.tsx'
 import { AgentModelPicker } from './agent-model-picker.tsx'
 import { useAttachmentDraft } from './attachments.tsx'
 import { PermissionSelect, usePermissionDraft } from './workflow-permissions.tsx'
@@ -165,8 +166,10 @@ function ChatComposer({ id, projectId, latest, created, changed = async () => {}
   const { call } = usePanel(), projects = usePoll(() => call('GET projects'), [])
   const [project, setProject] = useState(projectId ?? ''), [text, setText] = useState(''), [planning, setPlanning] = useState(false), [modelBusy, setModelBusy] = useState(false)
   const nav = useContext(MeetingNavigation), meeting = planning || invitesPlanner(text)
+  const [setupOpen, setSetupOpen] = useState(false)
   const [delivery, setDelivery] = useState<'auto' | 'queue'>('auto')
   const currentProject = projects.data?.find(item => item.id === project)
+  const showProjectControls = !id || !!projectId || !!project || meeting || !!latest?.team_requested || !!latest?.planner_requested
   const form = useRef<HTMLFormElement>(null), locked = useRef(false), retrySend = useRef<(send: ChatSubmission) => void>(), attempt = useRef<ChatSubmission>()
   const action = useMutation(async () => {}), attachments = useAttachmentDraft(action.busy), permissions = usePermissionDraft()
   retrySend.current = send => { void submit({ preventDefault() {} } as FormEvent, send) }
@@ -184,7 +187,7 @@ function ChatComposer({ id, projectId, latest, created, changed = async () => {}
       const room = await action.mutate('POST meetings', { body: { text: input.text, project_id: send.project,
         conversation_id: id, permission_mode: input.permission_mode, attachment_ids: input.attachment_ids,
         reference_attachment_ids: input.reference_attachment_ids } }, undefined, key)
-      if (room) { attempt.current = undefined; attachments.clear(); setReferences?.([]); setText(''); setPlanning(false); nav?.room(room.project_id, room.id) }
+      if (room) { attempt.current = undefined; attachments.clear(); setReferences?.([]); setText(''); setPlanning(false); if (id && !projectId) setProject(''); nav?.room(room.project_id, room.id) }
       return
     }
     locked.current = true; if (clearDraft) setText('')
@@ -244,9 +247,21 @@ function ChatComposer({ id, projectId, latest, created, changed = async () => {}
     {!!references.length && <ul className="fc-attachments" aria-label="本条引用附件">{references.map(file => <li key={file.id}><span>引用：{file.name}</span>
       <Button aria-label={`取消引用 ${file.name}`} disabled={action.busy} onClick={() => setReferences?.(references.filter(item => item.id !== file.id))}>移除</Button></li>)}</ul>}
   </form><div className="fc-composer-context">{attachments.addButton}
-    <ProjectMenu value={project} onChange={value => { setProject(value); if (!value) setPlanning(false) }} disabled={!!id && !!projectId || action.busy} projects={projects.data} projectsError={projects.error} reloadProjects={projects.reload} />
-    <ProjectEnvironmentControl project={currentProject} changed={projects.reload} disabled={action.busy} />
-    <label className="fc-context-chip fc-mode-switch"><input type="checkbox" checked={planning} disabled={action.busy || busy} onChange={event => setPlanning(event.target.checked)} />规划模式</label>
+    {showProjectControls && <>
+      <ProjectMenu value={project} onChange={value => { setProject(value); if (!value) setPlanning(false) }} disabled={!!id && !!projectId || action.busy} projects={projects.data} projectsError={projects.error} reloadProjects={projects.reload} />
+      <ProjectEnvironmentControl project={currentProject} changed={projects.reload} disabled={action.busy} />
+    </>}
+    <label className="fc-context-chip fc-mode-switch"><input type="checkbox" checked={planning} aria-haspopup={project ? undefined : 'dialog'} disabled={action.busy || busy}
+      onChange={event => {
+        if (!event.target.checked) {
+          setPlanning(false)
+          if (id && !projectId && !latest?.team_requested && !latest?.planner_requested) setProject('')
+        } else if (project) setPlanning(true)
+        else setSetupOpen(true)
+      }} />规划模式</label>
+    <PlanningSetupDialog open={setupOpen} onClose={() => setSetupOpen(false)} initialProject={project} projectLocked={!!id && !!projectId}
+      projects={projects.data} projectsError={projects.error} reloadProjects={projects.reload}
+      onConfirm={value => { setProject(value); setPlanning(true); setSetupOpen(false) }} />
     {busy && !meeting && <FollowupMenu value={delivery} onChange={setDelivery} disabled={action.busy} />}
     <div className="fc-composer-context-end">
       <PermissionSelect value={permissions.value} onChange={permissions.onChange} disabled={action.busy || permissions.blocked} />

@@ -740,7 +740,7 @@ it('keeps ordinary chat outside existing projects and filters its recent convers
 })
 it('searches and switches the composer project without losing its draft, and submits to that project', async () => {
   host.store.cluster.projects.add({ id: 'second', name: '项目乙', owner: 'local-owner', created_at: new Date().toISOString() })
-  await act(async () => root.render(<PanelProvider t={t} loadState={false}><WorkspacePage /></PanelProvider>)); await flush()
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><WorkspacePage projectId="fixture-project" /></PanelProvider>)); await flush()
   const field = document.querySelector<HTMLTextAreaElement>('[aria-label="给总控的指令"]')!
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, '项目内的普通指令')
@@ -779,7 +779,7 @@ it('clears the composer project explicitly and sends outside projects while pres
   expect(host.store.cluster.groups.list()).toEqual([])
 })
 it('creates a project from the composer menu and keeps the instruction draft', async () => {
-  await act(async () => root.render(<PanelProvider t={t} loadState={false}><WorkspacePage /></PanelProvider>)); await flush()
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><WorkspacePage projectId="fixture-project" /></PanelProvider>)); await flush()
   const field = document.querySelector<HTMLTextAreaElement>('[aria-label="给总控的指令"]')!
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, '新项目的目标')
@@ -791,8 +791,10 @@ it('creates a project from the composer menu and keeps the instruction draft', a
   expect(document.querySelector('.fc-project-context > button')!.textContent).toBe('输入框项目')
   expect(host.store.cluster.groups.list()).toEqual([])
 })
-it('closes the project menu with Escape or an outside click and keeps planning available', async () => {
+it('shows full project controls on new chat, hides them in started ordinary chat until planning setup, and closes the project menu with Escape or an outside click', async () => {
   await act(async () => root.render(<PanelProvider t={t} loadState={false}><WorkspacePage /></PanelProvider>)); await flush()
+  expect(document.querySelector('[aria-label="所属项目"]')).toBeTruthy()
+  expect(document.querySelector<HTMLButtonElement>('[aria-label="执行环境"]')?.disabled).toBe(true)
   const trigger = document.querySelector<HTMLButtonElement>('.fc-project-context > button')!
   await act(async () => trigger.click()); await flush()
   await act(async () => document.querySelector<HTMLInputElement>('[aria-label="搜索项目"]')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
@@ -800,9 +802,35 @@ it('closes the project menu with Escape or an outside click and keeps planning a
   await act(async () => trigger.click()); await flush()
   await act(async () => document.body.dispatchEvent(new Event('pointerdown', { bubbles: true })))
   expect(document.querySelector('.fc-project-menu')).toBeNull()
-  await act(async () => document.querySelector<HTMLInputElement>('.fc-mode-switch input')!.click())
+  await act(async () => {
+    const field = document.querySelector<HTMLTextAreaElement>('[aria-label="给总控的指令"]')!
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, '开始普通对话')
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await click('发送')
+  await vi.waitFor(() => expect(contents()).toContain('你好，已收到你的消息。'))
+  expect(document.querySelector('[aria-label="所属项目"]')).toBeNull()
+  expect(document.querySelector('[aria-label="执行环境"]')).toBeNull()
+  await act(async () => document.querySelector<HTMLInputElement>('.fc-mode-switch input')!.click()); await flush()
+  expect(document.querySelector('.fc-plan-setup-dialog')?.textContent).toContain('项目归属')
+  expect(document.querySelector('.fc-plan-setup-dialog')?.textContent).toContain('执行环境')
+  expect(button('开启规划模式').disabled).toBe(true)
+  await click('取消')
+  expect(document.querySelector('.fc-plan-setup-dialog')).toBeNull()
+  expect(document.querySelector<HTMLInputElement>('.fc-mode-switch input')!.checked).toBe(false)
+  expect(document.querySelector('[aria-label="所属项目"]')).toBeNull()
+  await act(async () => document.querySelector<HTMLInputElement>('.fc-mode-switch input')!.click()); await flush()
+  await act(async () => { const control = document.querySelector<HTMLSelectElement>('select[aria-label="规划所属项目"]')!; control.value = 'fixture-project'; control.dispatchEvent(new Event('change', { bubbles: true })) }); await flush()
+  await vi.waitFor(() => expect(button('开启规划模式').disabled).toBe(false))
+  await click('开启规划模式')
+  expect(document.querySelector('.fc-plan-setup-dialog')).toBeNull()
+  expect(document.querySelector<HTMLInputElement>('.fc-mode-switch input')!.checked).toBe(true)
+  expect(document.querySelector('.fc-project-context > button')!.textContent).toBe('测试项目')
   expect(button('发送').disabled).toBe(true)
-  expect(document.querySelector<HTMLButtonElement>('[title="选择所属项目后可设置执行环境"]')?.disabled).toBe(true)
+  await act(async () => document.querySelector<HTMLInputElement>('.fc-mode-switch input')!.click()); await flush()
+  expect(document.querySelector<HTMLInputElement>('.fc-mode-switch input')!.checked).toBe(false)
+  expect(document.querySelector('[aria-label="所属项目"]')).toBeNull()
+  expect(document.querySelector('[aria-label="执行环境"]')).toBeNull()
 })
 
 it('creates and deletes a project from navigation, supports cancelling, and keeps task records in deleted projects', async () => {
@@ -898,8 +926,9 @@ it('defaults the composer to ordinary replies and retains the explicit planning 
   expect(host.store.cluster.groups.list()).toEqual([])
   await act(async () => { root.render(<PanelProvider t={t} loadState={false}><WorkspacePage key="new-chat" /></PanelProvider>) }); await flush()
   expect(button('规划一个新任务')).toBeUndefined()
-  await act(async () => document.querySelector<HTMLInputElement>('.fc-mode-switch input')!.click())
-  expect(document.querySelector<HTMLInputElement>('.fc-mode-switch input')!.checked).toBe(true)
+  await act(async () => document.querySelector<HTMLInputElement>('.fc-mode-switch input')!.click()); await flush()
+  expect(document.querySelector<HTMLInputElement>('.fc-mode-switch input')!.checked).toBe(false)
+  expect(document.querySelector('.fc-plan-setup-dialog')).toBeTruthy()
 })
 it('never discovers models on mount, timers or visibility changes, and retains cached choices on remount', async () => {
   const show = async () => { await act(async () => root.render(<PanelProvider t={t} loadState={false}><AgentModelPicker disabled={false} onBusyChange={() => {}} /></PanelProvider>)); await flush() }
@@ -948,7 +977,7 @@ it('shows the CLI model, saves only allowed choices and restores the selection o
   await vi.waitFor(() => expect(select().value).toBe('cli-other'))
   expect(effort().value).toBe('ultra')
   expect(select().selectedOptions[0]!.textContent).toBe('CLI Other')
-  expect(document.querySelector('.fc-composer-actions')!.textContent).not.toContain('普通 Agent')
+  expect(select().closest('.fc-composer-context-end')!.textContent).not.toContain('普通 Agent')
 })
 it('disables unavailable model choices, shows a retry and preserves legacy Skill data when saving the Agent', async () => {
   vi.mocked(runtimeModels).mockRejectedValue(new Error('offline'))

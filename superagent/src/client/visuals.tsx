@@ -78,11 +78,18 @@ function Chart({ block }: { block: ChartBlock }) {
       <tbody>{block.labels.map((label, at) => <tr key={at}><th>{label}</th>{block.series.map((series, index) => <td key={index}>{series.values[at] === null ? '缺失' : series.values[at]}</td>)}</tr>)}</tbody></table></div></details>
   </figure>
 }
+const LONG_IMAGE_CAPTION_CHARS = 80
 export function VisualBlockView({ block, scopeId }: { block: Exclude<VisualBlock, { type: 'markdown' }>; scopeId: string }) {
   if (block.error) return <p role="status" className="dt-visual-error">可视化内容不可用：{block.error}</p>
   const resourceId = block.artifact_id ?? ('source' in block && block.source.startsWith('artifact:') ? block.source.slice(9) : undefined)
-  if (block.type === 'image') return <figure><VisualImage source={resourceId ? 'artifact:' + resourceId : block.source} alt={block.alt} scopeId={scopeId} />{block.alt && <figcaption>{block.alt}</figcaption>}
-    {resourceId && <a href={artifactUrl(resourceId, scopeId, 'download')}>下载图片</a>}</figure>
+  if (block.type === 'image') {
+    const caption = block.alt?.trim() ?? ''
+    const longCaption = caption.length > LONG_IMAGE_CAPTION_CHARS || caption.includes('\n')
+    return <figure><VisualImage source={resourceId ? 'artifact:' + resourceId : block.source} alt={block.alt} scopeId={scopeId} />
+      {caption && !longCaption && <figcaption>{caption}</figcaption>}
+      {resourceId && <a href={artifactUrl(resourceId, scopeId, 'download')}>下载图片</a>}
+      {longCaption && <details className="dt-visual-caption-details"><summary>查看绘图提示词</summary><p className="dt-visual-caption-text">{caption}</p></details>}</figure>
+  }
   if (block.type === 'mermaid') return <Diagram code={block.code} />
   if (block.type === 'math') return <MathText code={block.code} display={block.display} />
   if (block.type === 'chart') return <Chart block={block} />

@@ -657,9 +657,10 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  flex: 0 0 32px;
-  width: 32px;
-  min-height: 32px;
+  flex: 0 0 30px;
+  width: 30px;
+  height: 30px;
+  min-height: 30px;
   padding: 0;
   gap: 0;
   border: 0;
@@ -674,10 +675,10 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  flex: 0 0 32px;
-  width: 32px;
-  height: 32px;
-  min-height: 32px;
+  flex: 0 0 30px;
+  width: 30px;
+  height: 30px;
+  min-height: 30px;
   padding: 0;
   gap: 0;
   border: 1px solid var(--fc-stroke);
@@ -712,6 +713,7 @@
   justify-content: center;
   gap: 6px;
   min-width: 0;
+  height: 30px;
   min-height: 30px;
   padding: 3px 12px;
   border: 1px solid var(--fc-stroke);
@@ -757,11 +759,12 @@
 }
 .fc-composer-context-end .fc-permission-context { flex-shrink: 0; }
 .fc-composer-context-end .fc-permission-menu { left: auto; right: 0; }
-.fc-composer-context-end .fc-model-picker { flex: 0 1 auto; min-width: 0; }
-.fc-composer-context .fc-model-control, .fc-composer-context .fc-model-picker .fc-effort-control.is-compact { min-height: 24px; padding-top: 1px; padding-bottom: 1px; }
-.fc-composer-context .fc-model-control { flex: 0 1 auto; min-width: 0; }
+.fc-composer-context-end .fc-model-picker { flex: 0 1 auto; min-width: 0; height: 30px; min-height: 30px; padding: 0; gap: 0; }
+.fc-composer-context .fc-model-control, .fc-composer-context .fc-model-picker .fc-effort-control.is-compact { height: 100%; min-height: 0; padding: 0; }
+.fc-composer-context .fc-model-control { flex: 0 1 auto; min-width: 0; border-radius: 999px 0 0 999px; }
 .fc-composer-context .fc-model-control > span { max-width: min(176px, 26vw); }
-.fc-composer-context .fc-model-picker .fc-effort-control.is-compact { flex-shrink: 0; }
+.fc-composer-context .fc-model-picker .fc-effort-control.is-compact { flex-shrink: 0; border-radius: 0 999px 999px 0; }
+.fc-workspace .fc-composer-context .fc-model-picker .dt-select-compact .dt-select-trigger { height: 28px; min-height: 0; padding: 0 8px; line-height: 20px; }
 .fc-composer-context .fc-mode-switch {
   position: relative;
   flex-shrink: 0;
@@ -770,6 +773,16 @@
 }
 .fc-env-dir { margin: 0 !important; font-size: 13px; color: var(--fc-muted); overflow-wrap: anywhere; }
 .fc-dialog.fc-env-dialog .dt-modal-body { padding-top: 12px; }
+.fc-dialog.fc-plan-setup-dialog { width: min(480px, 100%); }
+.fc-plan-setup { display: grid; gap: 18px; }
+.fc-plan-setup-section { display: grid; gap: 10px; min-width: 0; }
+.fc-plan-setup-section h3 { margin: 0; font-size: 13px; font-weight: 600; color: var(--fc-text); }
+.fc-plan-setup-section .fc-section-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0; }
+.fc-plan-setup-section + .fc-plan-setup-section { padding-top: 16px; border-top: 1px solid var(--fc-stroke); }
+.fc-plan-setup-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.fc-plan-setup-row > :first-child { flex: 1 1 auto; min-width: 0; }
+.fc-plan-setup-section p { margin: 0; }
+.fc-plan-setup-note, .fc-plan-setup .fc-env-dir { color: var(--fc-muted); font-size: 12.5px; overflow-wrap: anywhere; }
 .fc-composer-context .fc-mode-switch::before {
   content: '✦';
   font-size: 12px;
