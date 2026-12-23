@@ -111,7 +111,8 @@ it('persists visual replies in independent chats, keeps them in follow-up contex
   await vi.waitFor(() => expect(h.orchestrator.conversations.page(id, 'local-owner').messages[1]?.state).toBe('replied'))
   const call = (run.mock.calls as unknown as Parameters<import('../src/executor/adapters/codex-reasoner.ts').Reasoner['run']>[])[1]!
   expect(call[5]?.resumed_thread).toBe('visual-chat')
-  expect(JSON.parse(call[1]).conversation).toEqual([])
+  expect(JSON.parse(call[1])).not.toHaveProperty('conversation')
+  expect(call[1]).not.toContain('chart_type')
   expect(call[4]?.context_protocol).toContain(CHAT_VISUAL_PROTOCOL)
   expect(call[4]?.context_protocol).not.toContain(VISUAL_PROTOCOL)
   // Losing the native binding must restore the visual history without duplicating it on confirmed continuations.

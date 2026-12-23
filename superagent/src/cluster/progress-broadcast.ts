@@ -41,10 +41,11 @@ export function nativeMessageText(text: string): boolean {
 }
 
 export function reportAssistantText(configuration: ReasoningConfiguration | undefined, guided: boolean,
-  text: string, thread_id: string, message_id?: string) {
-  if (!configuration?.visible_output && !nativeMessageText(text)) return
-  reportProgress(configuration, { kind: guided && !configuration?.visible_output ? 'native_message' : 'progress',
-    text, state: 'completed', thread_id, message_id })
+  text: string, thread_id: string, message_id?: string): 'native_message' | 'progress' | undefined {
+  if (!text || (!configuration?.visible_output && !nativeMessageText(text))) return undefined
+  const kind = guided && !configuration?.visible_output ? 'native_message' : 'progress'
+  reportProgress(configuration, { kind, text, state: 'completed', thread_id, message_id })
+  return kind
 }
 
 /** Keep an unfinished token/JSON span/PEM block until redaction can see the whole value. */

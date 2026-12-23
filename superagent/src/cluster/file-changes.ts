@@ -240,9 +240,10 @@ function difference(kind: 'added' | 'modified' | 'deleted', path: string, before
 }
 
 /** Observe only the selected project; never initialize Git or read credential trees or aliases. */
-export function observeFileChanges(store: Store, id: string, owner: string, session: Pick<NativeSession, 'directory' | 'environment'>): { event(type: string, data: Record<string, unknown>): void; finish(): FileChangeSummary | undefined } {
+export function observeFileChanges(store: Store, id: string, owner: string, session: Pick<NativeSession, 'directory' | 'environment'>,
+  ignore_paths: ReadonlySet<string> = new Set(), verify = false): { event(type: string, data: Record<string, unknown>): void; finish(): FileChangeSummary | undefined } {
   const noop = { event() {}, finish(): undefined { return undefined } }
-  if (session.environment?.kind === 'docker') return noop
+  if (!verify && session.environment?.kind === 'docker') return noop
   let root: string
   try {
     root = realpathSync(session.directory)
@@ -252,6 +253,11 @@ export function observeFileChanges(store: Store, id: string, owner: string, sess
   let completed: FileChangeSummary | undefined
   const hints = new Set<string>(), beforeVersions = new Map<string, Version>()
   const database = resolve(store.path)
+  // Consult the live set on both scans and on tool hints, including newly started peers.
+  const scratch = (path: string) => {
+    for (const dir of ignore_paths) if (inside(resolve(root, dir), resolve(root, path))) return true
+    return false
+  }
   const internal = (path: string) => [database, database + '-wal', database + '-shm'].some(file => relative(file, resolve(root, path)) === '')
   const gitignored = loadGitignore(root)
   const safePath = (relPath: string): string | undefined => {
@@ -315,9 +321,10 @@ export function observeFileChanges(store: Store, id: string, owner: string, sess
       let entries
       try { if (!inside(root, realpathSync(directory))) return; entries = readdirSync(directory, { withFileTypes: true }) } catch { limited = true; return }
       for (const entry of entries) {
-        if (++count > MAX_FILES) { limited = true; return }
         if (entry.isSymbolicLink() || ignored.test(entry.name)) continue
         const full = resolve(directory, entry.name)
+        if (scratch(full)) continue
+        if (!verify && ++count > MAX_FILES) { limited = true; return }
         const path = relative(root, full).replaceAll('\\', '/')
         if (internal(path)) continue
         if (entry.isDirectory()) {
@@ -353,7 +360,7 @@ export function observeFileChanges(store: Store, id: string, owner: string, sess
       for (const value of paths) {
         if (typeof value !== 'string' || !inside(root, resolve(root, value))) continue
         const path = relative(root, resolve(root, value)).replaceAll('\\', '/')
-        if (!path || path.split('/').some(part => ignored.test(part)) || hints.has(path)) continue
+        if (!path || scratch(path) || path.split('/').some(part => ignored.test(part)) || hints.has(path)) continue
         if (hints.size >= MAX_TRACKED) { limited = true; break }
         hints.add(path)
         // Capture pre-execution version on demand so edited/deleted files still produce exact diffs.
@@ -373,7 +380,7 @@ export function observeFileChanges(store: Store, id: string, owner: string, sess
       if (finished) return completed
       finished = true
       if (ownerOf(store, id) !== owner) return
-      if (sawLifecycle && !sawMutation) {
+      if (!verify && sawLifecycle && !sawMutation) {
         completed = { scope_id: id, files: [], partial: false, updated_at: new Date().toISOString() }
         return completed
       }
@@ -389,14 +396,15 @@ export function observeFileChanges(store: Store, id: string, owner: string, sess
         : { owner, directory: root, base: {}, last: {}, files: {}, partial: false, updated_at: '' }
       const changed: FileChange[] = []
       for (const path of new Set([...before.files.keys(), ...after.files.keys(), ...hints])) {
+        if (scratch(path)) continue
         const oldMeta = before.files.get(path), newMeta = after.files.get(path)
         if (!oldMeta && !newMeta) continue
         if (before.unknown.has(path) || after.unknown.has(path) || limited && (!oldMeta || !newMeta) && !hints.has(path)) continue
         const metaSame = !!oldMeta && !!newMeta && oldMeta.mtimeNs === newMeta.mtimeNs && oldMeta.ctimeNs === newMeta.ctimeNs && oldMeta.size === newMeta.size
-        if (metaSame && !hints.has(path) && !Object.hasOwn(value.files, path)) continue
+        if (metaSame && (verify || !hints.has(path) && !Object.hasOwn(value.files, path))) continue
         const current = newMeta ? readVersion(path) : undefined
-        if (newMeta && !current) continue
-        const oldVersion = beforeVersions.get(path) ?? (value.last && Object.hasOwn(value.last, path) ? value.last[path] : undefined)
+        if (newMeta && !current) { limited = true; continue }
+        const oldVersion = verify ? undefined : beforeVersions.get(path) ?? (value.last && Object.hasOwn(value.last, path) ? value.last[path] : undefined)
         if (oldMeta && newMeta && oldVersion && oldVersion.hash === current?.hash) continue
         if (metaSame && !oldVersion) continue
         const kind = !oldMeta ? 'added' : !newMeta ? 'deleted' : 'modified'

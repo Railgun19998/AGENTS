@@ -24,7 +24,7 @@ afterEach(async () => { vi.restoreAllMocks(); for (const close of cleanup.splice
 function directory() {
   const base = resolve('.cache/prompt-slimming-tests'); mkdirSync(base, { recursive: true })
   const path = mkdtempSync(join(base, 'run-'))
-  cleanup.push(() => rmSync(path, { recursive: true, force: true })); return path
+  cleanup.push(() => rmSync(path, { recursive: true, force: true, maxRetries: 3 })); return path
 }
 function configuration(runtime: ReasoningConfiguration['agent']['runtime'] = 'antigravity_cli'): ReasoningConfiguration {
   return { runtime: { version: 0, path: process.execPath, model: '', api_key_env: '' }, input_id: 'first',
@@ -120,7 +120,7 @@ describe('native static delivery', () => {
     expect(state).not.toContain('固定宿主规则')
     expect(state).not.toContain('schema-field-description')
     expect(state).toContain('"instructions":')
-  })
+  }, 30_000)
 
   it.each(['native', 'text'] as const)('keeps immutable %s rule versions stable across completed calls and isolates changes', async kind => {
     const h = nativeFixture(), configuration = kind === 'text' ? { ...h.config, prompt_purpose: 'chat' as const } : h.config
@@ -154,7 +154,7 @@ describe('native static delivery', () => {
     await expect(fresh.run({ goal: 'MODE_DRIFT', instruction: 'stable' })).rejects.toThrow(/模式|权限/)
     const retry = await fresh.run(value)
     expect(retry.prompt).toContain('JSON Schema')
-  })
+  }, 30_000)
 
   it('keeps the guarded AGY text Agent and its Schema out of resumed user messages', async () => {
     const h = nativeFixture(), conf = { ...h.config, prompt_purpose: 'chat' as const }

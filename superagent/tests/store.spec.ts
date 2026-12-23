@@ -24,6 +24,34 @@ it('refuses databases newer than this build and rolls back failed atomic work', 
   store.set('schema', SCHEMA_VERSION + 1); store.close()
   expect(() => new Store(path)).toThrow('Unsupported')
 })
+it('indexes escaped message prefixes on reopen without changing LIKE matches or binary key order', () => {
+  const path = join(directory, 'orchestrator.sqlite')
+  const original = new Store(path)
+  const prefix = 'master-chat-message:Old_%\\[*?]:'
+  const keys = [prefix + 'a', prefix + 'Z', prefix.toLowerCase() + 'Z', prefix.replace('_', 'x') + '1',
+    prefix.replace('%', 'other') + '2', prefix.slice(0, -1) + '2:3']
+  try {
+    original.db.exec('DROP INDEX IF EXISTS kv_prefix_like')
+    keys.forEach((key, i) => original.set(key, { seq: i, revision: i }))
+  } finally { original.close() }
+
+  const store = new Store(path)
+  try {
+    expect(store.keys(prefix)).toEqual([keys[1], keys[0], keys[2]])
+    const pattern = 'master-chat-message:Old\\_\\%\\\\[*?]:%'
+    for (const [field, condition, cursor, expected] of [
+      ["value ->> '$.seq'", '<', 2, [0, 1]],
+      ["COALESCE(value ->> '$.revision',0)", '>', 1, [2]],
+    ] as const) {
+      const sql = "SELECT value FROM kv WHERE key LIKE ? ESCAPE '\\' AND " + field + condition + '? ORDER BY ' + field + ' LIMIT 51'
+      const plan = store.db.prepare('EXPLAIN QUERY PLAN ' + sql).all(pattern, cursor)
+      expect(plan.some(row => String(row.detail).includes('SEARCH kv USING INDEX kv_prefix_like'))).toBe(true)
+      const rows = store.db.prepare(sql).all(pattern, cursor)
+      expect(rows.map(row => JSON.parse(String(row.value)).seq)).toEqual(expected)
+    }
+  } finally { store.close() }
+})
+
 it('finds triggers by thread', () => {
   const store = new Store(join(directory, 'orchestrator.sqlite'))
   store.triggers.save({ id: 'a', source: 'feishu', threads: [{ source: 'feishu', id: 'oc_1:om_%_x' }], actor: { source: 'feishu', id: 'u' }, human: true, at: '2', text: 'later', meta: {} })

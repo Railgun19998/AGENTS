@@ -41,7 +41,8 @@ export class Engine {
     this.repo = options.repo
     this.cluster = new ClusterCommands(this.repo, () => options.now?.() ?? new Date().toISOString(), id => this.tickets.stop(id), options.clusterExecution,
       id => this.tickets.launchLocal(id), id => this.tickets.retry(id), id => this.tickets.pause(id),
-      id => { for (const listener of this.taskSettled) listener(id) })
+      id => { for (const listener of this.taskSettled) listener(id) },
+      (...args) => this.tickets.reopenLocal(...args))
     const executor = options.executor
     options = { ...options, authorizeExecution: ticket => { this.cluster.assertExecution(ticket); this.options.authorizeExecution?.(ticket) },
       executor: { start: (ticket, assignment) => { this.cluster.assertExecution(ticket); executor.start(ticket, assignment) },
@@ -70,6 +71,12 @@ export class Engine {
   recordTaskCheck(id: string, jobId: string, check: Reachability) { return this.repo.atomic(() => this.cluster.recordCheck(id, jobId, check)) }
   authorizeTicketExecution(ticket: Ticket) { this.cluster.assertExecution(ticket) }
   dispatchTaskGroup(id: string) { this.repo.atomic(() => this.cluster.dispatch(id)) }
+  reworkSteps(id: string, targets: import('../cluster/engine.ts').ReworkTarget[], identity: CommandIdentity) {
+    return this.repo.atomic(() => this.cluster.reworkSteps(id, targets, identity))
+  }
+  autoResumeStalled(id: string, ticketIds: string[], reason: string, identity: CommandIdentity) {
+    return this.cluster.autoResumeStalled(id, ticketIds, reason, identity)
+  }
   recordTaskOutput(ticketId: string, assignmentId: string, output: { summary: string; delivery?: unknown; blocks?: import('../cluster/visual-model.ts').VisualBlock[] }) {
     this.repo.atomic(() => this.cluster.recordOutput(ticketId, assignmentId, output))
   }
@@ -306,6 +313,7 @@ export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivere
 /** What people ask of the Engine, through the panel or the main Session. */
 export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
 export type EngineForCluster = Pick<Engine, 'onTaskSettled' | 'createTaskGroup' | 'saveTaskPlan' | 'saveTaskEnvelope' | 'approveTaskStage' | 'stopTaskGroup' | 'deleteTaskGroup' | 'taskGroup' | 'assignTaskProject'
+  | 'reworkSteps' | 'autoResumeStalled'
   | 'submitTaskGoal' | 'requestTaskPlan' | 'beginTaskPlanning' | 'finishTaskPlanning' | 'failTaskPlanning' | 'recordTaskCheck' | 'dispatchVerification' | 'canVerify' | 'resumeTaskExecution' | 'pauseTaskExecution' | 'dispatchTaskGroup'>
 /** What Settings tells the Engine. */
 export type EngineForSettings = Pick<Engine, 'policyChanged'>

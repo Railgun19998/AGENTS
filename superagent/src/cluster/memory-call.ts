@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { MEMORY_OUTPUT_LIMIT } from './memory-model.ts'
 
 // Only host-defined messages may reach a receipt. Never persist provider diagnostics.
+/** Signals a failed memory model call. */
 export class MemoryFailure extends Error {}
 function transient(error: unknown): '网络连接中断' | '响应超时' | undefined {
   for (let i = 0; i < 3 && error instanceof Error; i++, error = error.cause) {

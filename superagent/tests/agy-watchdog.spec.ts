@@ -12,7 +12,7 @@ vi.mock('../src/executor/adapters/agy-rule-cache.ts', () => ({
 }))
 afterEach(() => { vi.useRealTimers(); vi.clearAllMocks() })
 
-async function fixture(stallFirst = false, request = vi.fn(), noClose = false, disconnected = false, defaultTimeouts = false) {
+async function fixture(stallFirst = false, request = vi.fn(), noClose = false, disconnected = false, defaultTimeouts = false, managed = false) {
   vi.useFakeTimers()
   const progress = vi.fn(), event = vi.fn(), prompts: any[] = [], stop = vi.fn()
   const controller = new AbortController()
@@ -41,7 +41,7 @@ async function fixture(stallFirst = false, request = vi.fn(), noClose = false, d
   })
   const config = { agent: { id: 'analyst', runtime: 'antigravity_cli' }, runtime: {}, on_progress: progress } as unknown as ReasoningConfiguration
   const running = agyNative('synthetic task', {}, controller.signal, config, {
-    directory: process.cwd(), read_only: false, network_access: false, event, request,
+    directory: process.cwd(), read_only: false, network_access: false, event, request, submission: managed ? vi.fn() : undefined,
   }, { binary: 'synthetic', ...defaultTimeouts ? {} : {
     startup_timeout_ms: 50, idle_timeout_ms: 100, heartbeat_ms: 25, timeout_ms: 2000, steering_timeout_ms: 60,
   } },
@@ -64,6 +64,14 @@ it('recovers a disconnected config load even with cached models and keeps raw di
   expect(JSON.stringify([h.progress.mock.calls, h.event.mock.calls])).not.toContain('private.invalid')
   expect(h.stop).toHaveBeenCalledTimes(2)
 })
+it('expires default AGY generation after 360 seconds without progress', async () => {
+  const h = await fixture(false, vi.fn(), false, false, true)
+  h.update('progress')
+  await vi.advanceTimersByTimeAsync(359_999)
+  expect(h.stop).not.toHaveBeenCalled()
+  await vi.advanceTimersByTimeAsync(1)
+  expect(await h.outcome).toContain('生成空闲超时，360000ms')
+})
 it('expires silent generation despite local heartbeats, metadata and stderr, reaping without replay', async () => {
   const h = await fixture()
   await vi.advanceTimersByTimeAsync(70)
@@ -77,6 +85,13 @@ it('expires silent generation despite local heartbeats, metadata and stderr, rea
   expect(JSON.stringify([h.progress.mock.calls, h.event.mock.calls, await h.outcome])).not.toContain('private')
   expect(h.prompts).toHaveLength(1); expect(h.stop).toHaveBeenCalledOnce()
   expect(vi.getTimerCount()).toBe(0)
+})
+it('leaves managed startup timeout backoff to the host after closing the child', async () => {
+  const h = await fixture(true, vi.fn(), false, false, false, true)
+  expect(await h.outcome).toContain('启动超时')
+  expect(h.stop).toHaveBeenCalledOnce()
+  expect(spawnEnvironment).toHaveBeenCalledOnce()
+  expect(h.prompts).toEqual([])
 })
 it('retries only startup and lets long generation complete on real progress', async () => {
   const h = await fixture(true)

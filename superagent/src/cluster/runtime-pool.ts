@@ -66,6 +66,7 @@ export function useRuntime<T extends Resident>(config: HostConfiguration | undef
   } }
 }
 
+/** Leases and retires reusable native runtime transports. */
 export class RuntimePool {
   private readonly idle = new Map<string, Entry>()
   private readonly active = new Map<string, Entry>()

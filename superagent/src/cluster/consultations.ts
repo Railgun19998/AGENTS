@@ -116,6 +116,7 @@ export function purgeConsultations(store: Store, conversationId: string): void {
   store.db.prepare("DELETE FROM effect WHERE kind='consultation' AND json_extract(value,'$.conversationId')=?").run(conversationId)
 }
 
+/** Coordinates scoped read-only requests to other agents. */
 export class Consultations {
   constructor(private readonly store: Store, private readonly effects: Effects, private readonly tools: ChatTools,
     private readonly interrupt: (consultationId: string) => void) {}

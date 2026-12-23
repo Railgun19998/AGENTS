@@ -1,4 +1,4 @@
-/** ACP transport with the same preflight and native deny hook as restricted master turns. */
+/** ACP transport with the same preflight and restricted Agent profile as restricted master turns. */
 import { createInterface } from 'node:readline'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -7,12 +7,9 @@ const rules = args[args.indexOf('--add-dir') + 1]
 if (args.includes('--version')) { process.stdout.write('1.5.20'); process.exit(0) }
 const settings = JSON.parse(args[args.indexOf('--settings') + 1])
 if (settings.toolPermission !== 'strict' || args[args.indexOf('--agent') + 1] !== 'cluster-text'
+  || !['read_file(*)', 'write_file(*)', 'command(*)', 'unsandboxed(*)', 'mcp(*)', 'read_url(*)', 'execute_url(*)'].every(rule => settings.permissions?.deny?.includes(rule))
   || args.includes('--dangerously-skip-permissions')) process.exit(2)
-if (args.includes('--print')) {
-  const hooks = JSON.parse(readFileSync(join(rules, '.agents/hooks.json'), 'utf8'))
-  if (scenario !== 'missing-hook') process.stdout.write('cluster-text-guard\tenabled\tPreToolUse\t*\tcommand\t' + hooks['cluster-text-guard'].PreToolUse[0].hooks[0].command + '\n')
-  process.exit(0)
-}
+if (scenario === 'missing-profile') process.stderr.write('Agent "cluster-text" not found, falling back to default\n')
 if (!args.includes('acp') || !args.includes('--sandbox') || args.includes('--json-schema')) process.exit(3)
 const send = value => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\n')
 const sessionId = 'vision-session', configOptions = [{ id: 'thought_level', currentValue: 'high' }]

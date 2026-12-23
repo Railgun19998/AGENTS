@@ -27,9 +27,9 @@ export async function readonlyInvestigation(store: Store, group: Pick<TaskGroup,
   const directory = resolve(project?.working_directory ?? '.local-cluster/planning')
   if (!project?.working_directory) mkdirSync(directory, { recursive: true })
   if (realpathSync(directory).toLowerCase() !== directory.toLowerCase()) throw new Error('查看目录经过链接或 junction，未授予原生读取范围。')
-  await verifyEnvironment(project?.environment ?? { kind: 'local' }, directory, false, true, signal)
-  live()
   const networkAccess = options.network_access ?? true
+  await verifyEnvironment(project?.environment ?? { kind: 'local' }, directory, true, networkAccess, signal)
+  live()
   return { directory, environment: project?.environment, purpose: 'master_readonly', permission_mode: 'ask',
     read_only: true, network_access: networkAccess, no_subagents: true, ...(options.scope_id ? { scope_id: options.scope_id } : {}),
     event: (type, data, thread) => { live(); event(type, data, thread) },

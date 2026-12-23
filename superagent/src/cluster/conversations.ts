@@ -26,6 +26,7 @@ import { MASTER_CHAT_INSTRUCTIONS, HISTORY_PROTOCOL, RESULT_REPORTING_INSTRUCTIO
 import { hasProjectHistory, persistentReasoner, pinChatRules } from './runtime-session.ts'
 import { markHostEnvelope } from '../executor/adapters/host-envelope.ts'
 import { attachmentReasoner } from './attachment-context.ts'
+import { MessageSteeringCoordinator, checkReplay, shouldSteer, validateMessageKey, withdrawQueued } from './message-steering-coordinator.ts'
 import { taskSteering, type SteeringReceipt, type SteeringTarget } from './steering.ts'
 import { bindFileChanges, purgeFileChanges, type FileChangeSummary } from './file-changes.ts'
 import { saveConversationMessage } from './conversation-store.ts'
@@ -48,6 +49,8 @@ export interface ConversationMessage {
   planner_requested?: { topic: string; focus?: string }
   network_access?: boolean
   meeting_id?: string
+  conclusion_version?: number
+  superseded_by?: number
   reply_origin?: ReturnType<typeof outputOrigin>
   qq?: import('./qq-model.ts').QQSource
   assistant_message_ids?: string[]
@@ -136,13 +139,13 @@ function purgeChatRecords(store: Store, owned: Conversation[], owner: string, wh
   }
 }
 
+/** Persists conversation turns and coordinates their delivery. */
 export class Conversations {
   readonly tools: ChatTools
   private consultations?: Consultations
   private meetings?: Meetings
-  private readonly steering = new Map<string, { id: string; promise: Promise<ConversationMessage> }>()
-  private readonly confirming = new Map<string, string>()
-  isSteering(id: string) { return [...this.steering.values()].some(entry => entry.id === id) || [...this.confirming.values()].includes(id) }
+  private readonly coordinator = new MessageSteeringCoordinator<ConversationMessage>()
+  isSteering(id: string) { return this.coordinator.busy(id) }
   constructor(private readonly store: Store, private readonly effects: Effects, private readonly engine: EngineForCluster, private readonly defaultPermission?: () => PermissionMode | undefined) { this.tools = new ChatTools(store) }
   bind(deps: { consultations?: Consultations; meetings?: Meetings }) {
     this.consultations = deps.consultations ?? this.consultations
@@ -267,63 +270,24 @@ export class Conversations {
     this.get(id, actor)
     const key = messages(id, messageId), message = this.store.get(key)
     if (!message) throw new ClusterError(404, 'message_missing', '消息不存在。')
-    if (message.state === 'withdrawn') return message
-    if (message.state !== 'queued') throw new ClusterError(409, 'message_claimed', '消息已开始处理，无法删除。')
-    const withdrawn = { ...message, state: 'withdrawn' as const }
+    const withdrawn = withdrawQueued(message)
+    if (withdrawn === message) return message
     this.store.atomic(() => { this.saveMessage(withdrawn); this.effects.cancel('conversation_message', messageId) })
     return withdrawn
   }
   async steer(id: string, messageId: string, input: unknown, identity: CommandIdentity): Promise<ConversationMessage> {
     this.get(id, identity.actor)
-    const body = z.object({ target_id: z.string().min(1).max(200) }).strict().parse(input)
-    if (!identity.idempotency_key || identity.idempotency_key.length > 200) throw new ClusterError(400, 'idempotency_key_required', '请提供有效请求编号。')
     const key = messages(id, messageId), message = this.store.get(key)
     if (!message) throw new ClusterError(404, 'message_missing', '消息不存在。')
-    if (message.steering_key === identity.idempotency_key) {
-      if (message.steering_target_id !== body.target_id) throw new ClusterError(409, 'idempotency_conflict', '此请求编号已用于另一接收方。')
-      return this.steering.get(messageId)?.promise ?? message
-    }
-    if (message.state !== 'queued') throw new ClusterError(409, 'message_claimed', '消息已开始处理，无法转为引导。')
-    this.saveMessage({ ...message, state: 'steering', steering_key: identity.idempotency_key, steering_target_id: body.target_id })
-    const deliver = async () => {
-      try {
-        const attachment_ids = [...new Set([...(message.reference_attachment_ids ?? []), ...message.attachment_ids])]
-        let receipt = await taskSteering(this.store).send(id, { ...body, text: message.text, ...(attachment_ids.length ? { attachment_ids } : {}) },
-          { actor: identity.actor, idempotency_key: 'queue-steer:' + messageId + ':' + digest(identity.idempotency_key) })
-        receipt = taskSteering(this.store).view(id, identity.actor).receipts.find(item => item.id === receipt.id) ?? receipt
-        const current = this.store.get(key)!
-        if (current.state !== 'steering') return current
-        const result: ConversationMessage = { ...current, state: receipt.state === 'rejected' ? 'queued' : 'steered', steering: receipt,
-          error: receipt.state === 'rejected' ? receipt.message : undefined }
-        this.store.atomic(() => {
-          this.saveMessage(result)
-          if (result.state === 'queued') this.effects.enqueue('conversation_message', messageId, { conversationId: id, messageId })
-          else if (receipt.state !== 'queued') this.effects.cancel('conversation_message', messageId)
-        })
-        if (receipt.state === 'queued') {
-          this.confirming.set(messageId, id)
-          void taskSteering(this.store).confirmed(receipt).then(final => {
-            const fresh = this.store.get(key)
-            if (!fresh || fresh.state !== 'steered' || fresh.steering?.id !== final.id) return
-            this.store.atomic(() => {
-              this.saveMessage({ ...fresh, steering: final, state: final.state === 'rejected' ? 'queued' : 'steered',
-                error: final.state === 'rejected' ? final.message : undefined })
-              if (final.state === 'rejected') this.effects.enqueue('conversation_message', messageId, { conversationId: id, messageId })
-              else this.effects.cancel('conversation_message', messageId)
-            })
-          }).finally(() => { this.confirming.delete(messageId); this.effects.kick() })
-        }
-        return result
-      } catch {
-        const current = this.store.get(key)!
-        if (current.state !== 'steering') return current
-        const result: ConversationMessage = { ...current, state: 'unknown', error: '引导接收结果未知，未自动重发。' }
-        this.saveMessage(result); this.effects.cancel('conversation_message', messageId)
-        return result
-      }
-    }
-    const promise = deliver(); this.steering.set(messageId, { id, promise })
-    try { return await promise } finally { this.steering.delete(messageId); this.effects.kick() }
+    return this.coordinator.steer(id, message, input, identity, taskSteering(this.store), {
+      read: () => this.store.get(key)!,
+      save: result => this.store.atomic(() => {
+        this.saveMessage(result)
+        if (result.state === 'queued') this.effects.enqueue('conversation_message', messageId, { conversationId: id, messageId })
+        else if (result.state !== 'steering' && result.steering?.state !== 'queued') this.effects.cancel('conversation_message', messageId)
+      }),
+      kick: () => this.effects.kick(),
+    })
   }
   answerTool(id: string, request: string, input: ChatToolAnswer, identity: CommandIdentity): ConversationPage {
     this.get(id, identity.actor)
@@ -333,11 +297,10 @@ export class Conversations {
     return this.page(id, identity.actor)
   }
   private command(identity: CommandIdentity, input: unknown, work: () => string): string {
-    if (!identity.actor || !identity.idempotency_key || identity.idempotency_key.length > 200)
-      throw new ClusterError(400, 'idempotency_key_required', '请提供有效的请求编号。')
+    validateMessageKey(identity)
     const key = commands(identity.actor, identity.idempotency_key), hash = digest(input), previous = this.store.get(key)
     if (previous) {
-      if (previous.hash !== hash) throw new ClusterError(409, 'idempotency_conflict', '此请求编号已用于其他消息。')
+      checkReplay(previous.hash, hash)
       return previous.id
     }
     const id = work(); this.store.set(key, { hash, id }); return id
@@ -397,7 +360,7 @@ export class Conversations {
     this.store.set(chats(chat.id), chat); this.saveMessage(message)
     this.effects.enqueue('conversation_message', message.id, { conversationId: chat.id, messageId: message.id })
     const earlierQueued = this.rows(chat.id).some(row => row.seq < message.seq && ['queued', 'steering'].includes(row.state))
-    if (target && message.delivery !== 'queue' && (message.delivery === 'steer' || target.delivery !== 'next_turn' && !earlierQueued)) {
+    if (target && shouldSteer(message.delivery, target, earlierQueued)) {
       message.steered_into = this.rows(chat.id).find(row => row.state === 'running')?.id
       this.saveMessage(message)
       this.store.afterCommit(() => { void this.steer(chat.id, message.id, { target_id: target.id },
@@ -424,7 +387,7 @@ export class Conversations {
         actor: chat.owner, trust: 'context', content: JSON.stringify({ conversation_id: id, messages: context }), at: new Date().toISOString(), source_ids: [] })
       const planningInputs: string[] = []
       if (chat.history_task_id) {
-        for (const entry of this.store.memory.entries.list(chat.history_task_id, undefined, 0, Number.MAX_SAFE_INTEGER).filter(entry => !entry.scope && !entry.key.startsWith('chat-') && (entry.kind.startsWith('user.') || entry.kind === 'agent.reply')))
+        for (const entry of this.store.memory.entries.list(chat.history_task_id, undefined, 0, Number.MAX_SAFE_INTEGER).filter(entry => !entry.scope && !entry.superseded_by && !entry.key.startsWith('chat-') && (entry.kind.startsWith('user.') || entry.kind === 'agent.reply')))
           appendMemory(this.store.memory, { ...entry, task_group_id: taskId, key: 'source-chat:' + entry.seq, source_ids: [] })
         // Legacy task records keep their original attachment bindings.
         for (const file of this.store.cluster.attachments.list(chat.id, chat.owner)) {
@@ -449,19 +412,23 @@ export class Conversations {
   meetingContext(chat: Conversation) {
     return this.context(chat).slice(-16).map(({ role, text }) => ({ role, text: text.slice(0, 3000) }))
   }
-  addMeetingNote(chat: Conversation, meetingId: string, text: string) {
+  addMeetingNote(chat: Conversation, meetingId: string, text: string, version: number) {
+    for (const row of this.rows(chat.id)) {
+      if (row.meeting_id === meetingId && !row.superseded_by)
+        this.saveMessage({ ...row, superseded_by: version })
+    }
     const at = new Date().toISOString()
-    this.saveMessage({ id: randomUUID(), seq: ++chat.next_seq, conversation_id: chat.id, meeting_id: meetingId, text,
+    this.saveMessage({ id: randomUUID(), seq: ++chat.next_seq, conversation_id: chat.id, meeting_id: meetingId, conclusion_version: version, text,
       attachment_ids: [], state: 'replied', created_at: at, replied_at: at })
     chat.updated_at = at
     this.store.set(chats(chat.id), chat)
   }
   private context(chat: Conversation, before = Number.MAX_SAFE_INTEGER) {
-    const legacy = chat.history_task_id ? this.store.memory.entries.list(chat.history_task_id, undefined, 0, Number.MAX_SAFE_INTEGER).filter(entry => !entry.scope && !entry.key.startsWith('chat-') && (entry.kind.startsWith('user.') || entry.kind === 'agent.reply'))
+    const legacy = chat.history_task_id ? this.store.memory.entries.list(chat.history_task_id, undefined, 0, Number.MAX_SAFE_INTEGER).filter(entry => !entry.scope && !entry.superseded_by && !entry.key.startsWith('chat-') && (entry.kind.startsWith('user.') || entry.kind === 'agent.reply'))
       .map(entry => ({ role: entry.kind.startsWith('user.') ? 'user' : 'assistant', text: entry.content })) : []
-    return [...legacy, ...this.rows(chat.id).filter(message => message.seq < before && !['withdrawn', 'unknown', 'steering'].includes(message.state)
+    return [...legacy, ...this.rows(chat.id).filter(message => !message.superseded_by && message.seq < before && !['withdrawn', 'unknown', 'steering'].includes(message.state)
       && (message.state !== 'steered' || message.steering?.state === 'delivered')).flatMap(message => [
-      { role: message.meeting_id ? 'assistant' : 'user', text: message.text },
+      { role: message.meeting_id ? 'assistant' : 'user', text: message.text, ...(message.meeting_id ? { meeting_id: message.meeting_id, conclusion_version: message.conclusion_version ?? 1 } : {}) },
       ...(message.assistant_message_ids ?? []).flatMap(id => {
         const output = this.store.get<import('./assistant-messages.ts').AssistantMessage>(`assistant-message:${chat.id}:${id}`)
         return output?.state === 'completed' ? [{ role: 'assistant', text: output.text }] : []
@@ -493,9 +460,11 @@ export class Conversations {
     this.tools.recover()
     for (const key of this.store.keys(messages)) {
       const message = this.store.get(key)!
-      if (message.state === 'steering' || message.state === 'steered' && ['pending', 'queued'].includes(message.steering?.state ?? '')) {
-        message.state = 'unknown'; message.error = '上次引导中断，接收结果未知，未自动重发。'
-        this.saveMessage(message); this.effects.cancel('conversation_message', message.id)
+      const recovered = this.coordinator.recover(message)
+      if (recovered !== message) {
+        this.saveMessage(recovered)
+        if (recovered.state === 'queued') this.effects.enqueue('conversation_message', message.id, { conversationId: message.conversation_id, messageId: message.id })
+        else this.effects.cancel('conversation_message', message.id)
       } else if (message.state === 'running') {
         delete message.waiting_consultations
         message.state = 'failed'; message.failed_at = new Date().toISOString(); message.error = '上次回复因服务退出而中断，原消息保留；可发送新消息继续。'
@@ -506,7 +475,8 @@ export class Conversations {
   stop(id: string, identity: CommandIdentity) {
     this.store.atomic(() => this.command(identity, { stop: id }, () => {
       this.get(id, identity.actor)
-      for (const message of this.rows(id)) if (['queued', 'running', 'steering'].includes(message.state)) {
+      for (const message of this.rows(id)) if (['queued', 'running', 'steering'].includes(message.state)
+        || message.state === 'steered' && message.steering?.state === 'queued') {
         delete message.waiting_consultations
         message.state = 'cancelled'; this.saveMessage(message); this.effects.cancel('conversation_message', message.id)
       }
@@ -732,7 +702,7 @@ export class Conversations {
           const belongsToTurn = row.steered_into === message.id || row.steering?.parent_input_id === message.id || outputInput?.parent_input_id === message.id
           if (!belongsToTurn) continue
           const receiptState = row.steering?.state
-          if (outputInput?.state === 'cancelled') continue
+          if (outputInput?.state === 'cancelled' || receiptState === 'queued' || receiptState === 'pending') continue
           if (outputInput?.state === 'unknown' || receiptState === 'unknown') {
             this.saveMessage({ ...row, state: 'unknown', error: row.steering?.message || '引导接收结果未知，无法确认是否已产生副作用，未自动重发。' })
             this.effects.cancel('conversation_message', row.id)

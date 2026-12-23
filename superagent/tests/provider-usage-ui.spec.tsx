@@ -86,7 +86,16 @@ it('divides the ring by providers and opens all windows, credits and balances wi
   expect(panel.textContent).toContain('剩余 8%'); expect(panel.textContent).toContain('剩余 86%')
   expect(panel.textContent).toContain('0 credits'); expect(panel.textContent).toContain('¥0.00')
   expect(panel.textContent).toContain('暂时无法查询'); expect(panel.textContent).toContain('请检查登录')
-  expect(panel.querySelectorAll('progress')).toHaveLength(2)
+  const tokens = panel.querySelector<HTMLButtonElement>('.fc-usage-switch button:first-child')!
+  const quota = panel.querySelector<HTMLButtonElement>('.fc-usage-switch button:last-child')!
+  const footer = panel.querySelector('footer')!
+  expect(footer.hidden).toBe(true)
+  await act(async () => quota.click())
+  expect(footer.hidden).toBe(false)
+  expect(quota.getAttribute('aria-pressed')).toBe('true')
+  expect(panel.querySelectorAll('div:not([hidden]) > section.fc-usage-provider progress')).toHaveLength(2)
+  await act(async () => tokens.click())
+  expect(footer.hidden).toBe(true)
 })
 it('closes on Escape with focus restoration, and on outside pointer input', async () => {
   await render(); await act(async () => trigger().click())

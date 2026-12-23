@@ -131,6 +131,15 @@ it('shows the clickable update badge beside the local status pill in the sidebar
   expect(badge?.textContent).toBe('有更新')
   expect(badge?.getAttribute('title')).toContain('ver1.3.2')
 
-  await act(async () => { badge!.click() })
+  const scroll = vi.fn()
+  const original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView')
+  Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: scroll })
+  try {
+    await act(async () => { badge!.click() })
+    await vi.waitFor(() => expect(scroll.mock.contexts).toContain(container.querySelector('#app-update-settings')))
+  } finally {
+    if (original) Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', original)
+    else Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView')
+  }
   expect(container.querySelector('#app-update-settings')).not.toBeNull()
 })

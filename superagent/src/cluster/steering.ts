@@ -4,6 +4,7 @@ import { z } from 'zod'
 import type { Store } from '../app/store.ts'
 import type { Reasoner, LiveTurn } from '../executor/adapters/codex-reasoner.ts'
 import { ClusterError, type CommandIdentity, type RuntimeId } from './model.ts'
+import { checkReplay, validateMessageKey } from './message-steering-coordinator.ts'
 import { digest } from './engine.ts'
 import { AttachmentIds } from './attachments.ts'
 import type { Conversation, ConversationMessage } from './conversations.ts'
@@ -36,6 +37,7 @@ export function taskSteering(store: Store): TaskSteering {
   if (!registry) { registry = new TaskSteering(store); registries.set(store, registry) }
   return registry
 }
+/** Routes guidance to active turns and tracks delivery confirmations. */
 export class TaskSteering {
   private readonly host = randomUUID()
   private readonly active = new Map<string, { taskId: string; target: SteeringTarget; validate(): void; turn?: LiveTurn; output: ReturnType<typeof createVisibleRun> }>()
@@ -150,10 +152,6 @@ export class TaskSteering {
             turn_id: receipt.target.turn_id, native_history: nativeHistory(receipt.target.runtime, 'steering', receipt.target.thread_id),
             at: new Date().toISOString(), source_ids: [] })
         }
-        if (message?.state === 'steered' && message.steering?.id === receipt.id) {
-          this.store.cluster.events.add({ task_group_id: receipt.task_id, at: new Date().toISOString(), version: task!.version,
-            type: 'conversation.steered', data: { ...message, steering: receipt } })
-        }
       }
       if (task && receipt.key.startsWith('conversation-forward:')) {
         const messageId = receipt.key.slice('conversation-forward:'.length)
@@ -172,7 +170,7 @@ export class TaskSteering {
   }
   async send(taskId: string, input: unknown, identity: CommandIdentity): Promise<SteeringReceipt> {
     const task = this.owned(taskId, identity.actor), body = INPUT.parse(input)
-    if (!identity.idempotency_key || identity.idempotency_key.length > 200) throw new ClusterError(400, 'idempotency_key_required', '请提供有效幂等键。')
+    validateMessageKey(identity)
     const hash = digest({ taskId, ...body })
     const row = this.store.db.prepare(`SELECT value FROM cluster_event WHERE group_id=? AND json_extract(value,'$.data.key')=?
       AND json_extract(value,'$.data.actor')=? AND json_extract(value,'$.type') LIKE 'steering.%' ORDER BY seq DESC LIMIT 1`)
@@ -182,7 +180,7 @@ export class TaskSteering {
         .map(key => this.store.get<SteeringReceipt>(key)!).find(receipt => receipt.key === identity.idempotency_key && receipt.actor === identity.actor)
     if (saved) {
       const receipt = saved
-      if (receipt.hash !== hash) throw new ClusterError(409, 'idempotency_conflict', '此幂等键已用于另一条引导。')
+      checkReplay(receipt.hash, hash)
       return this.sending.get(receipt.id) ?? this.recover(receipt)
     }
     const entry = this.active.get(body.target_id)

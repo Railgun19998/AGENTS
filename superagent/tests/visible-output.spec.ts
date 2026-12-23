@@ -98,7 +98,7 @@ it('distinguishes queued, connection-written, accepted and unknown steering stat
   expect(steeringLabel({ state: 'queued', code: 'next_step_queued' })).toBe('排队中')
   expect(steeringLabel({ state: 'queued', code: 'native_prompt_sent' })).toBe('引导已发送，等待运行时确认')
   expect(steeringLabel({ state: 'delivered' })).toBe('运行时已接收')
-  expect(steeringLabel({ state: 'unknown' })).toBe('接收结果未知')
+  expect(steeringLabel({ state: 'unknown' })).toBe('接收结果未知，未自动重发')
 })
 it('shows a generated greeting before final completion and keeps repeated guidance inputs distinct', async () => {
   let release!: () => void

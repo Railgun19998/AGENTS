@@ -230,7 +230,9 @@ export interface Assignment {
    * into a step before, the worker read.
    */
   idleAt?: string
-  /** Set only by an explicit owner recovery command; never inferred from a failed effect. */
+  /** Bound by the host before enqueueing the new assignment. */
+  reworkFeedback?: string
+  deferred?: boolean
   resumeThreadId?: string
   native?: { runtime: import('../cluster/model.ts').RuntimeId; configuration_hash: string; state: 'starting' | 'running' | 'completed' | 'failed' | 'interrupted' | 'stopped';
     thread_id?: string; turn_id?: string; error?: string; requests?: import('../cluster/model.ts').NativeRequest[] }

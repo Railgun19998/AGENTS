@@ -89,6 +89,8 @@ export class Store implements Repositories {
             CREATE TABLE IF NOT EXISTS effect (kind TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, seq INTEGER NOT NULL,
               generation INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', due INTEGER NOT NULL,
               since TEXT NOT NULL, PRIMARY KEY (kind, key));
+            -- Default LIKE uses ASCII case folding. Keep the binary primary key for exact lookups.
+            CREATE INDEX IF NOT EXISTS kv_prefix_like ON kv(key COLLATE NOCASE);
             CREATE INDEX IF NOT EXISTS trigger_at ON trigger(at);
             CREATE INDEX IF NOT EXISTS trigger_thread_at ON trigger_thread(thread, at);
             CREATE INDEX IF NOT EXISTS decision_thread ON decision(thread);
@@ -189,7 +191,7 @@ export class Store implements Repositories {
   keys(family: string | { prefix: string }): string[] {
     const prefix = typeof family === 'string' ? family : family.prefix
     const pattern = `${prefix.replace(/[\\%_]/g, match => `\\${match}`)}%`
-    return this.db.prepare("SELECT key FROM kv WHERE key LIKE ? ESCAPE '\\'").all(pattern).map(row => String(row.key))
+    return this.db.prepare("SELECT key FROM kv WHERE key LIKE ? ESCAPE '\\' ORDER BY key").all(pattern).map(row => String(row.key))
   }
 
   /** Versioned settings snapshots; the current settings are the snapshot of the latest revision. */

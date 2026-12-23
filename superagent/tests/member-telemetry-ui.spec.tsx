@@ -129,3 +129,90 @@ it('displays AGY cache hit rate and distinguishes session context occupancy from
   expect(dialog.textContent).toContain('运行时未上报')
   expect(dialog.textContent).not.toContain('700.0K')
 })
+
+it('separates token usage and context window per work item when multiple plan steps invoke the same sub-agent', async () => {
+  const detail = host.engine.createTaskGroup({ title: '多计划成员核对', goal: '分开查看同成员多个计划' }, { actor: 'local-owner', idempotency_key: crypto.randomUUID() })
+  const taskId = detail.task.id
+  // Seed a legacy ticket whose historical usage record only carries input_id = assignment.id (no ticket_id).
+  host.store.tickets.save({
+    id: 'ticket-legacy', title: '旧计划步骤', source: 'local', createdAt: new Date().toISOString(),
+    inputs: [], undelivered: [],
+    assignments: [{ id: 'assign-legacy-1', state: 'ended', startedAt: new Date().toISOString(), endedAt: new Date().toISOString() }],
+  } as never)
+
+  const makeCfg = (ticket_id: string | undefined, input_id: string): ReasoningConfiguration => ({
+    task_id: taskId,
+    ticket_id,
+    input_id,
+    runtime: { path: '', model: 'gpt-5.4', api_key_env: '', version: 1 },
+    agent: {
+      id: 'executor-1', name: '琴纱月', role: 'executor', description: '', runtime: 'codex_app_server',
+      model: 'gpt-5.4', reasoning_effort: 'medium', agent_md: '', skills: [], prompts: [], enabled: true, version: 5,
+    },
+  })
+
+  const reasoner = meteredReasoner(host.store, {
+    run: async (_role, input, _schema, _signal, configuration) => {
+      const payload = JSON.parse(input) as { inputTokens: number; outputTokens: number; cached: number; ctx: number; thread: string }
+      configuration?.on_token_usage?.({
+        id: payload.thread,
+        kind: 'request',
+        counts: { input_tokens: payload.inputTokens, output_tokens: payload.outputTokens, total_tokens: payload.inputTokens + payload.outputTokens, cached_input_tokens: payload.cached },
+        context_window: 258400,
+        last_context_tokens: payload.ctx,
+      })
+      return { output: {}, thread_id: payload.thread, turn_id: payload.thread + ':turn' }
+    },
+  })
+
+  await reasoner.run('executor', JSON.stringify({ inputTokens: 100000, outputTokens: 2000, cached: 80000, ctx: 40000, thread: 'th-1' }), {}, new AbortController().signal, makeCfg(undefined, 'assign-legacy-1'))
+  await reasoner.run('executor', JSON.stringify({ inputTokens: 300000, outputTokens: 5000, cached: 270000, ctx: 120000, thread: 'th-3' }), {}, new AbortController().signal, makeCfg('ticket-3', 'assign-3'))
+
+  expect(tokenUsage(host.store, new Date(), { task_id: taskId, agent_id: 'executor-1', ticket_id: 'ticket-legacy' }).cumulative.total_tokens).toBe(102000)
+  expect(tokenUsage(host.store, new Date(), { task_id: taskId, agent_id: 'executor-1', ticket_id: 'ticket-3' }).cumulative.total_tokens).toBe(305000)
+
+  const profiles = [makeCfg('ticket-3', 'assign-3').agent]
+  detail.participants = [
+    { agent_id: 'executor-1', agent_name: '琴纱月', ticket_id: 'ticket-legacy', title: '修复旧计划', index: 1, role: 'executor', state: 'completed' },
+    { agent_id: 'executor-1', agent_name: '琴纱月', ticket_id: 'ticket-3', title: '修复会议回传与上下文同步', index: 3, role: 'executor', state: 'running' },
+  ]
+
+  await act(async () => root.render(
+    <PanelProvider t={((key: string) => key) as T} loadState={false}>
+      <HybridContextDrawer open scopeId={taskId} scopeTitle={detail.task.title} profiles={profiles} detail={detail} />
+    </PanelProvider>
+  ))
+  await flush()
+
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="查看成员用量：琴纱月"]')!.click())
+  await flush()
+
+  const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
+  expect(dialog.textContent).toContain('全部计划（2）')
+  expect(dialog.textContent).toContain('407,000')
+  expect(dialog.textContent).toContain('共 2 次调用')
+  expect(dialog.textContent).toContain('切换上方计划可分开查看')
+
+  const buttons = [...dialog.querySelectorAll<HTMLButtonElement>('.fc-telemetry-filter')]
+  expect(buttons).toHaveLength(3)
+
+  // Switch to #1 (legacy assignment-matched ticket)
+  await act(async () => buttons[1]!.click())
+  await flush()
+  expect(buttons[1]!.getAttribute('aria-pressed')).toBe('true')
+  expect(dialog.textContent).toContain('#1 Token 消耗')
+  expect(dialog.textContent).toContain('102,000')
+  expect(dialog.textContent).toContain('80.0%')
+  expect(dialog.textContent).toContain('40,000')
+  expect(dialog.textContent).toContain('共 1 次调用')
+
+  // Switch to #3 (explicit ticket_id)
+  await act(async () => buttons[2]!.click())
+  await flush()
+  expect(buttons[2]!.getAttribute('aria-pressed')).toBe('true')
+  expect(dialog.textContent).toContain('#3 Token 消耗')
+  expect(dialog.textContent).toContain('305,000')
+  expect(dialog.textContent).toContain('90.0%')
+  expect(dialog.textContent).toContain('120,000')
+  expect(dialog.textContent).toContain('共 1 次调用')
+})

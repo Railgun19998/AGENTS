@@ -14,6 +14,7 @@ import { canonical, fileError, fileRootId, isWithin, locateFile, mediaType, type
 import { stableRead } from './stable-read.ts'
 import { FileResponse, StreamFileResponse, fileHeaders } from '../app/file-response.ts'
 
+/** Reports a rejected attachment operation. */
 export class AttachmentError extends Error {}
 export const AttachmentIds = z.array(z.string().uuid()).refine(ids => new Set(ids).size === ids.length, '附件不能重复')
 const upload = z.object({ name: z.string().trim().min(1).max(200).refine(name => !/[\\/\x00-\x1f\x7f]/.test(name), '文件名不能包含路径或控制字符'),

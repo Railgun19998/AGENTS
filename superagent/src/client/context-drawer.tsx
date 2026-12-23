@@ -349,24 +349,36 @@ export function MemberTelemetryModal({ member, scopeId, scopeTitle, scopeLabel =
   onClose: () => void
 }) {
   const { call } = usePanel()
-  const [report, setReport] = useState<TokenUsageReport>()
+  const [selectedTicketId, setSelectedTicketId] = useState<string>()
+  const [reportState, setReportState] = useState<{ key: string; data?: TokenUsageReport }>({ key: '' })
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [reloadSeq, setReloadSeq] = useState(0)
 
+  useEffect(() => { setSelectedTicketId(undefined) }, [open, member?.id, scopeId])
+
+  const activeWorkItem = selectedTicketId ? member?.workItems.find(item => item.ticketId === selectedTicketId) : undefined
+  const activeTicketId = member && member.workItems.length > 1 ? activeWorkItem?.ticketId : undefined
+  const requestKey = `${scopeId ?? ''}:${member?.id ?? ''}:${activeTicketId ?? ''}`
+
   useEffect(() => {
     if (!open || !member) return
-    if (!scopeId) { setReport(undefined); setLoading(false); setError(''); return }
+    if (!scopeId) { setReportState({ key: requestKey, data: undefined }); setLoading(false); setError(''); return }
     let cancelled = false
     setLoading(true); setError('')
-    call('GET token-usage', { query: { task_id: scopeId, agent_id: member.id } }).then(
-      value => { if (!cancelled) { setReport(value); setLoading(false) } },
+    call('GET token-usage', {
+      query: activeTicketId
+        ? { task_id: scopeId, agent_id: member.id, ticket_id: activeTicketId }
+        : { task_id: scopeId, agent_id: member.id },
+    }).then(
+      value => { if (!cancelled) { setReportState({ key: requestKey, data: value }); setLoading(false) } },
       failure => { if (!cancelled) { setError(failure instanceof Error ? failure.message : '用量读取失败。'); setLoading(false) } },
     )
     return () => { cancelled = true }
-  }, [call, open, member?.id, scopeId, reloadSeq])
+  }, [call, open, member?.id, scopeId, activeTicketId, requestKey, reloadSeq])
 
   if (!member) return null
+  const report = reportState.key === requestKey ? reportState.data : undefined
   const counts = report?.cumulative
   const coverage = report?.breakdown_coverage?.cumulative
   const telemetry = report?.telemetry
@@ -411,19 +423,40 @@ export function MemberTelemetryModal({ member, scopeId, scopeTitle, scopeLabel =
             {!member.enabled && <span className="fc-badge">已停用</span>}
           </div>
           <small>{scopeTitle ? `当前范围：${scopeTitle}` : scopeId ? `任务/对话 ID：${scopeId}` : '发送首条消息后开始统计'}</small>
-          {member.workItems.length > 0 && <div className="fc-telemetry-tags">
+          {member.workItems.length > 1 ? <div className="fc-telemetry-tags" role="group" aria-label="按计划工作项切换用量">
+            <button
+              type="button"
+              className={'fc-approval-pill fc-telemetry-filter' + (!activeWorkItem ? ' is-primary' : '')}
+              aria-pressed={!activeWorkItem}
+              onClick={() => setSelectedTicketId(undefined)}
+            >
+              全部计划（{member.workItems.length}）
+            </button>
+            {member.workItems.map(item => {
+              const selectedItem = activeWorkItem?.ticketId === item.ticketId
+              return <button
+                key={item.ticketId}
+                type="button"
+                className={'fc-approval-pill fc-telemetry-filter' + (selectedItem ? ' is-primary' : '')}
+                aria-pressed={selectedItem}
+                onClick={() => setSelectedTicketId(item.ticketId)}
+              >
+                #{item.index} {item.title} · {item.outcome}
+              </button>
+            })}
+          </div> : member.workItems.length === 1 && <div className="fc-telemetry-tags">
             {member.workItems.map(item => <span key={item.ticketId} className="fc-approval-pill is-primary">#{item.index} {item.title} · {item.outcome}</span>)}
           </div>}
         </div>
       </div>
 
       {error && <p className="fc-info fc-error" role="alert">{error}</p>}
-      {loading && !report && <p className="fc-field-note" role="status">正在读取本次{scopeLabel}用量…</p>}
+      {loading && !report && <p className="fc-field-note" role="status">正在读取{activeWorkItem ? `#${activeWorkItem.index}` : `本次${scopeLabel}`}用量…</p>}
 
       {/* 1. Token 消耗量 */}
-      <section className="fc-telemetry-section" aria-label={`本次${scopeLabel} Token 消耗`}>
+      <section className="fc-telemetry-section" aria-label={activeWorkItem ? `#${activeWorkItem.index} Token 消耗` : `本次${scopeLabel} Token 消耗`}>
         <header>
-          <h4>本次{scopeLabel} Token 消耗</h4>
+          <h4>{activeWorkItem ? `#${activeWorkItem.index} Token 消耗` : `本次${scopeLabel} Token 消耗`}</h4>
           <span className="fc-muted">{!scopeId ? '待开始' : telemetry ? `共 ${telemetry.calls} 次调用` : '等待统计'}</span>
         </header>
         <div className="fc-telemetry-grid">
@@ -478,6 +511,7 @@ export function MemberTelemetryModal({ member, scopeId, scopeTitle, scopeLabel =
               {contextWindow ? `窗口上限 ${fmt(contextWindow)} Token${lastContext ? ` · 当前会话占用 ${fmt(lastContext)}` : ''}`
                 : lastContext ? `当前会话上下文 ${fmt(lastContext)} Token · 窗口上限未上报`
                 : '当前运行时未返回上下文窗口占用与上限'}
+              {!activeWorkItem && member.workItems.length > 1 ? ' · 切换上方计划可分开查看' : ''}
             </small>
           </div>
           <div className="fc-telemetry-bar is-context" role="progressbar" aria-label="上下文窗口占用" aria-valuenow={contextPercent !== undefined ? Math.round(contextPercent) : 0} aria-valuemin={0} aria-valuemax={100}>
@@ -500,7 +534,11 @@ export function MemberTelemetryModal({ member, scopeId, scopeTitle, scopeLabel =
         </dl>
       </section>
 
-      <p className="fc-telemetry-footnote">{scopeId ? `仅统计本次${scopeLabel}内该成员已由提供方上报的用量；不含历史任务及其他会话。` : `尚未创建${scopeLabel}记录，发送首条消息后将统计本次${scopeLabel}内该成员的用量。`}</p>
+      <p className="fc-telemetry-footnote">{!scopeId
+        ? `尚未创建${scopeLabel}记录，发送首条消息后将统计本次${scopeLabel}内该成员的用量。`
+        : activeWorkItem
+          ? `仅统计「#${activeWorkItem.index} ${activeWorkItem.title}」内该成员已由提供方上报的用量；不含其他计划及历史任务。`
+          : `仅统计本次${scopeLabel}内该成员已由提供方上报的用量；不含历史任务及其他会话。`}</p>
     </div>
   </Modal>
 }

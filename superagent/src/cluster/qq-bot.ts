@@ -4,6 +4,7 @@ import { fetch as networkFetch, WebSocket as NetworkWebSocket } from 'undici'
 import { DEFAULT_PROXY, networkDispatcher } from './network.ts'
 import type { ProxySettings } from './configuration-model.ts'
 
+/** Reports a failed QQ API operation. */
 export class QQApiError extends Error {
   constructor(readonly status: number, readonly code: number, readonly unknown = false, readonly diagnostic?: string) {
     super((unknown ? 'QQ 发送结果待核实，未自动重发。' : `QQ 接口失败（HTTP ${status}，错误码 ${code}）。`) + (diagnostic ? ` ${diagnostic}` : ''))
@@ -35,6 +36,7 @@ export interface QQPort {
   uploadFile?(user: string, data: string, name: string): Promise<{ file_info: string; ttl: number }>
   acknowledge?(id: string): Promise<void>
 }
+/** Handles QQ bot connections and message delivery. */
 export class QQBot implements QQPort {
   private readonly request: typeof fetch
   private readonly dispatcher?: ReturnType<typeof networkDispatcher>

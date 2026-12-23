@@ -367,7 +367,7 @@ it('uses the configured orchestrator profile name across plans, commands, receip
   expect(rows()[3]!.querySelector('.fc-message-recipient')?.textContent).toBe('→ 甘织玲奈子')
   expect(rows()[4]!.querySelector('.fc-message-recipient')?.textContent).toBe('→ 甘织玲奈子')
   expect(rows()[5]!.querySelector('header strong')?.textContent).toBe('甘织玲奈子')
-  expect(container.querySelector('.fc-recipient-name')?.textContent).toBe('甘织玲奈子')
+  expect(container.querySelector('textarea')?.placeholder).toBe('给甘织玲奈子发送消息，或 @指定接收方…')
 
   // Ordinary workspace chat also resolves the configured orchestrator name for both recipient and reply author.
   await render(<WorkspacePage conversationId="chat" onSelect={() => {}} />)
@@ -380,5 +380,29 @@ it('uses the configured orchestrator profile name across plans, commands, receip
     { key: 'u:1', order: 2, at: at(2), author: '你', recipient: '甘织玲奈子', recipientAgentId: 'orchestrator', user: true, text: '补充一下', kind: '用户消息', source: '' },
   ]
   await render(<GroupChatMessages id="renamed-close" messages={chainMessages} active />)
+  expect(log().querySelector('.fc-thought-chain')?.getAttribute('data-running')).toBeNull()
+})
+
+it('renders one guidance reply outside while keeping subsequent worker progress syncing inside the same ThoughtChain', async () => {
+  const item = { id: 'ticket-3', index: 3, title: '修复会议回传与上下文同步', attempt: 1 }
+  const messages: ChatMessage[] = [
+    { key: 'p:1', order: 1, at: at(10), author: '琴纱月', agentId: 'executor', text: '直接调用 Vitest 验证。', kind: '过程同步', source: '', workItem: item, progress: broadcast('直接调用 Vitest 验证。') },
+    { key: 'u:1', order: 2, at: at(20), author: '你', recipient: '琴纱月 · #3 修复会议回传与上下文同步', recipientAgentId: 'executor', user: true, text: '@琴纱月 在干嘛呢', kind: '直接消息', source: '' },
+    { key: 'n:1', order: 3, at: at(30), author: '琴纱月', agentId: 'executor', text: '正在验证会议结论回传。', kind: '原生消息', source: '', workItem: item, progress: { ...broadcast('正在验证会议结论回传。'), kind: 'native_message', state: 'completed' } },
+    { key: 'p:2', order: 4, at: at(40), author: '琴纱月', agentId: 'executor', text: '任务计划隔离和界面测试已通过。', kind: '过程同步', source: '', workItem: item, progress: broadcast('任务计划隔离和界面测试已通过。') },
+  ]
+  await render(<GroupChatMessages id="steer-continuity" messages={messages} active />)
+  const chains = [...log().querySelectorAll<HTMLLIElement>('li.is-thought-chain')]
+  expect(chains).toHaveLength(1)
+  expect(chains[0]!.querySelector('.fc-thought-chain')?.getAttribute('data-running')).toBe('true')
+  expect([...chains[0]!.querySelectorAll('.fc-progress-preview')].map(el => el.textContent)).toEqual(['直接调用 Vitest 验证。', '任务计划隔离和界面测试已通过。'])
+  const replyRow = container.querySelector('[data-message-key="n:1"]')!
+  expect(replyRow).toBeTruthy()
+  expect(replyRow.textContent).toContain('正在验证会议结论回传。')
+
+  // Completing the work item closes the ThoughtChain.
+  await render(<GroupChatMessages id="steer-continuity" messages={[...messages, {
+    key: 'done:1', order: 5, at: at(50), author: '琴纱月', agentId: 'executor', recipient: '总控', text: '全部修复完成', kind: '工作项完成', source: '', workItem: item,
+  }]} active />)
   expect(log().querySelector('.fc-thought-chain')?.getAttribute('data-running')).toBeNull()
 })

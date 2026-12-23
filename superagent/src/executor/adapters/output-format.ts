@@ -9,6 +9,16 @@ import { visibleText } from './visible-output.ts'
 import { isHostEnvelope } from './host-envelope.ts'
 
 type Schema = Record<string, any>
+export function meetingOutputReminder(schema: Schema): string {
+  const wrapped = isHostEnvelope(schema)
+  const answer = wrapped ? schema.properties?.response?.anyOf?.[0] : schema
+  const fields = ['text', 'next', 'draft'].every(key => answer?.properties?.[key])
+    ? '发言对象须包含 text、next、draft。' : ''
+  return '最终只返回符合本轮 JSON Schema 的单个纯 JSON 对象，禁止前言、围栏或额外文字。' +
+    (wrapped ? '将发言或获准的动作对象放在 response 中，保留所有必填外层字段。' : '') + fields
+}
+
+/** Signals a response that violates the requested output format. */
 export class OutputFormatError extends Error {
   constructor(readonly detail: string, readonly value: unknown, readonly repairable = true) { super(`原生结构化输出校验失败：${detail}`) }
 }
@@ -187,6 +197,7 @@ const withoutDefaults = (schema: Schema): Schema => {
   for (const key of ['anyOf', 'oneOf', 'allOf', 'prefixItems']) if (Array.isArray(schema[key])) result[key] = schema[key].map(withoutDefaults)
   return result
 }
+/** Validates structured replies and coordinates format correction. */
 export class OutputFormat {
   private readonly validators = new Map<Schema, z.ZodType>()
   constructor(private readonly schema: Schema) { this.validator(schema) }

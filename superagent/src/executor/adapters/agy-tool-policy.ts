@@ -1,6 +1,7 @@
 /** Host-generated AGY profiles. Empty tool arrays can implicitly select defaults. */
 import type { NativeSession } from './native-session.ts'
 
+/** Reports failure to enforce the selected AGY tool profile. */
 export class AgyProfileError extends Error {
   constructor(message: string, readonly reason: string) { super(message) }
 }

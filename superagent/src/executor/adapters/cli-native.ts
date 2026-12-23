@@ -102,7 +102,7 @@ export class NativeCli implements Reasoner {
       let retain = false, requests = 0, policyConfirmed = lease.warm || !session.permission_mode
       let result: ReasoningResult | undefined, failure: Error | undefined, bytes = 0, thread = '', initialized = lease.warm && !!offline, initSeen = false
       const guidance = new GuidanceInbox(), guided = new Map<string, GuidanceInput>()
-      let inputClosed = false, guidanceCount = 0
+      let inputClosed = false, guidanceCount = 0, pendingGuidanceReplies = 0
       const shownMessages = new Set<string>()
       const fail = (message: string) => { failure ??= new Error(message); finish(null) }
       const onAbort = () => fail('原生调用已取消。')
@@ -155,6 +155,7 @@ export class NativeCli implements Reasoner {
             if (thread && thread !== sessionId) { fail('原生会话编号不匹配。'); return }
             if (!thread) {
               thread = sessionId; session.event('session.started', { thread_id: thread })
+              session.submission?.('accepted')
               observe?.({ thread_id: thread, turn_id: `${thread}:${randomUUID()}`, delivery: 'native', steer: async (text, attachments) => {
                 if (failure || signal.aborted || inputClosed) return { state: 'rejected', code: 'turn_ended', message: '原 Claude 输入轮次已结束。' }
                 const delivery = guidance.enqueue(text, attachments)
@@ -170,6 +171,7 @@ export class NativeCli implements Reasoner {
           }
           if (event.type === 'user' && event.session_id === thread && guided.has(event.uuid)) {
             guided.get(event.uuid)!.confirm(guidanceAccepted); guided.delete(event.uuid)
+            pendingGuidanceReplies++
           }
           if (['assistant', 'user', 'system'].includes(event.type)) {
             const progress = claudeProgress(event)
@@ -180,7 +182,8 @@ export class NativeCli implements Reasoner {
               const text = blocks.map((block: any) => visibleText(block.text, configuration, source)).join('')
               if (text && progress.some(update => update.kind === 'progress') && !shownMessages.has(source.message_id)) {
                 if (source.message_id) shownMessages.add(source.message_id)
-                reportAssistantText(configuration, guidanceCount > 0, text, thread, source.message_id)
+                if (reportAssistantText(configuration, pendingGuidanceReplies > 0, text, thread, source.message_id) === 'native_message')
+                  pendingGuidanceReplies = Math.max(0, pendingGuidanceReplies - 1)
               }
             }
             if (event.type === 'assistant' && event.message?.usage && event.message?.id) reportUsage(event.message.usage, event.message.id)
@@ -247,6 +250,7 @@ export class NativeCli implements Reasoner {
       try {
         const content = input
         const images = attachmentImages(configuration?.attachments)
+        session.submission?.('sending')
         child.stdin.write(`${JSON.stringify({ type: 'user', ...(session.resumed_thread ? { session_id: session.resumed_thread } : {}), message: { role: 'user', content: images.length
           ? [{ type: 'text', text: content }, ...images.map(file => ({ type: 'image', source: { type: 'base64', media_type: file.media_type, data: file.data } }))] : content } })}\n`)
         const code = await closed

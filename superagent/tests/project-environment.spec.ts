@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os'
 import { Store } from '../src/app/store.ts'
 import { clusterHost } from './fixtures/cluster.ts'
 import { TaskProjects } from '../src/cluster/projects.ts'
+import { readonlyInvestigation } from '../src/cluster/master-readonly.ts'
 import { environmentCatalog, verifyEnvironment, ProjectEnvironmentSchema } from '../src/cluster/project-environment.ts'
 import { spawnEnvironment, cleanupEnvironmentProcess } from '../src/executor/adapters/environment-process.ts'
 import { HarnessTools } from '../src/executor/adapters/dsh-runtime.ts'
@@ -69,6 +70,23 @@ it('rejects missing mounts, stopped/replaced containers, extra host mounts, netw
   outputs(() => inspection())
   await expect(verifyEnvironment(docker(), process.cwd(), true, false)).rejects.toThrow('只读')
   await expect(verifyEnvironment(docker(), process.cwd(), false, false)).resolves.toBeUndefined()
+})
+it('checks the actual read-only Docker grant and network before opening a meeting scope', async () => {
+  const host = clusterHost(); clean.push(host.close)
+  const group = { project_id: 'fixture-project', owner: 'local-owner' }
+  host.store.cluster.projects.save({ ...host.store.cluster.projects.get(group.project_id)!, working_directory: process.cwd(), environment: docker() })
+  const snapshot = host.orchestrator.meetings.preview(group.project_id, group.owner)
+  expect(snapshot.project_probe.available).toBe(true)
+  expect(snapshot.meeting_test.available).toBe(false)
+  const open = (network_access: boolean) => readonlyInvestigation(host.store, group, new AbortController().signal, () => {}, () => {}, { network_access })
+  const mounts = [{ Type: 'bind', Source: process.cwd(), Destination: '/workspace', RW: false }]
+  outputs(() => inspection({ readonly: true, mounts }))
+  await expect(open(false)).resolves.toMatchObject({ read_only: true, network_access: false })
+  outputs(() => inspection({ readonly: true, mounts, network: 'bridge' }))
+  await expect(open(false)).rejects.toThrow('network=none')
+  await expect(open(true)).resolves.toMatchObject({ read_only: true, network_access: true })
+  outputs(() => inspection())
+  await expect(open(true)).rejects.toThrow('只读')
 })
 it('rejects command-like container identifiers, relative paths and unrecognized environment fields', () => {
   for (const value of [{ ...docker(), container_id: '--privileged' }, { ...docker(), directory: '/workspace/../outside' },

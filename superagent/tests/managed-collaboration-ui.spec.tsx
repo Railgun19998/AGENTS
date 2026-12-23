@@ -69,6 +69,7 @@ it('15) shows deduplicated consulted members with real usage, collapsed work rec
     await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}><ProjectWorkbench /></PanelProvider>))
     await tick()
     await click('测试项目工作空间')
+    await click('展开项目对话')
     await act(async () => container.querySelector<HTMLButtonElement>('.fc-chat-sidebar button')!.click())
     await tick()
 
@@ -86,6 +87,8 @@ it('15) shows deduplicated consulted members with real usage, collapsed work rec
       expect(container.textContent).toContain('已汇总两轮研究结论。')
     })
 
+    expect(container.querySelector('.fc-context-drawer')).toBeNull()
+    await click('概览面板')
     // Right-hand drawer has Master + ONE deduplicated researcher (not two!)
     const memberBtns = [...container.querySelectorAll<HTMLButtonElement>('.fc-drawer-member-btn')]
     expect(memberBtns.map(b => b.getAttribute('aria-label'))).toEqual(['查看成员用量：总控', '查看成员用量：调研'])

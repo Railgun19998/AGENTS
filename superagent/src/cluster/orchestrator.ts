@@ -26,6 +26,7 @@ import { Effects, Later, type EffectPayloads } from '../app/effects.ts'
 import { HealthBoard } from '../infra/health.ts'
 import { ProjectHistory, HistoryQuerySchema, CURRENT_MEMORY_PROTOCOL, currentReadSchema, currentIndexSchema, type HistoryResult } from './history.ts'
 import { SkillActionSchema, SKILL_PROTOCOL } from './skills.ts'
+import { MessageSteeringCoordinator, checkReplay, shouldSteer, validateMessageKey, withdrawQueued } from './message-steering-coordinator.ts'
 import { taskSteering } from './steering.ts'
 import { meteredReasoner } from './token-usage.ts'
 import { Meetings } from './meetings.ts'
@@ -47,7 +48,7 @@ import { progressReasoner } from './progress-broadcast.ts'
 
 const PLAN_OUTPUT = z.toJSONSchema(PlanningOutputSchema)
 const CHAT_OUTPUT = z.toJSONSchema(ChatOutputSchema)
-const MESSAGE_INPUT = z.object({ text: z.string().trim().min(1).max(16000), attachment_ids: AttachmentIds.optional(), reference_attachment_ids: AttachmentIds.optional() }).strict()
+const MESSAGE_INPUT = z.object({ delivery: z.enum(['auto', 'queue', 'steer']).optional(), text: z.string().trim().min(1).max(16000), attachment_ids: AttachmentIds.optional(), reference_attachment_ids: AttachmentIds.optional() }).strict()
 const MESSAGE_OUTPUT = z.object({ reply: z.string().trim().min(1).max(16000), blocks: VisualBlocksSchema, forward: z.object({
   target_id: z.string().min(1), text: z.string().trim().min(1).max(16000),
 }).strict().nullable(), control: z.enum(['dispatch_verification', 'replan', 'resume', 'pause', 'stop', 'approve_plan', 'approve_plan_and_execution', 'approve_execution', 'reject_plan', 'reject_execution', 'approve_delivery', 'reject_delivery']).nullable().optional(),
@@ -64,6 +65,16 @@ function masterAuditSource(type: string, data: Record<string, unknown>, runtime:
     const item = data.item as { type?: string } | undefined
     if (item?.type && ['commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall', 'webSearch', 'imageView'].includes(item.type)) return 'tool'
   }
+}
+
+// Only factual lookups are eligible. Include headings and options in the
+// decision check so a technical title cannot hide a request for consent.
+const sensitiveDecision = /授权|许可|决定|选用|推荐|希望|接受|切换|更改|开启|关闭|支付|对外|密文|签名|联系方式|邮箱|手机|权限|允许|批准|确认|同意|凭据|密码|密钥|业务|风险|发布|删除|扩权|登录|偏好|需求|新增|变更|修改|选择|是否|能否|可否|要不要|应该|个人|隐私|账号|令牌|付费|上传|发送|部署|覆盖|approve|permission|credential|password|confirm|publish|delete|secret|token|consent|should|choose|prefer|authoriz|deploy|allow|risk|business|change|new |private|personal|can we|may i|would you|could we|enable|disable|send|upload|email|phone|api.key|login|billing|replace|overwrite|remove/i
+function technicalQuestion(q: { question: string; [key: string]: unknown }) {
+  const { question, ...metadata } = q
+  return !sensitiveDecision.test(question + JSON.stringify(metadata)) &&
+    /测试命令|测试脚本|测试指令|运行测试|执行测试|路径|文件位置|目录|字段|接口|规范|test command|file path|field|interface|convention/i.test(question) &&
+    /什么|哪里|哪[个些里儿条]|何处|如何|怎么|是多少|在哪|what|where|which|how/i.test(question)
 }
 
 /** Serializes each conversation/task while allowing independent scopes to use bounded concurrent calls. */
@@ -85,7 +96,7 @@ export class Orchestrator {
   private shutdownDrain?: Promise<void>
   private closed = false
   private readonly memoryTimer: ReturnType<typeof setInterval>
-  private readonly messageSteering = new Map<string, { taskId: string; promise: Promise<TaskMessage> }>()
+  private readonly coordinator = new MessageSteeringCoordinator<TaskMessage>()
   private readonly provider: Reasoner
   private readonly dsh: Reasoner
   private available(id: string) { return !this.closed && this.active.size < MAX_ACTIVE_CALLS && !this.active.has(id) }
@@ -116,7 +127,8 @@ export class Orchestrator {
     if (runtime === 'codex_app_server') return meteredReasoner(this.store, this.reasoner)
     throw new Error('所选运行时的文本会话适配尚未接入。')
   }
-  constructor(private readonly store: Store, private readonly engine: EngineForCluster, private readonly reasoner: Reasoner = new CodexReasoner(), private readonly agy: Reasoner = new AgyReasoner(), effects?: Effects, private readonly secretsFile?: string) {
+  constructor(private readonly store: Store, private readonly engine: EngineForCluster, private readonly reasoner: Reasoner = new CodexReasoner(), private readonly agy: Reasoner = new AgyReasoner(), effects?: Effects, private readonly secretsFile?: string,
+    private readonly native?: Pick<import('../executor/dispatcher.ts').NativeDispatcher, 'recovery' | 'answerWorkerQuestions'>) {
     this.provider = new ProviderReasoner({ apiKey: runtime => this.settings().providerKey(runtime) })
     this.dsh = new DshReasoner({ apiKey: runtime => this.settings().providerKey(runtime) })
     this.memoryEffects = effects ?? new Effects(store, new HealthBoard())
@@ -182,7 +194,7 @@ export class Orchestrator {
       try { await this.runMessage(taskId, messageId, signal) }
       finally { if (!this.closed) this.projectMemory.queue(taskId) }
     }), { limit: () => this.closed ? 0 : MAX_ACTIVE_CALLS, ordered: true, quiet: true, scope: ({ taskId }) => taskId,
-      ready: ({ taskId }) => this.available(taskId) && ![...this.messageSteering.values()].some(entry => entry.taskId === taskId) })
+      ready: ({ taskId }) => this.available(taskId) && !this.coordinator.busy(taskId) })
     this.memoryEffects.handle('conversation_message', async ({ conversationId, messageId }) => {
       await this.withActive(conversationId, async signal => {
         try { await this.conversations.run(conversationId, messageId, runtime => this.reasonerFor(runtime, true), this.settings(), signal, this.projectMemory,
@@ -220,6 +232,12 @@ export class Orchestrator {
     recoverAttachmentRuns(this.store)
     if (this.closed) return
     for (const group of this.store.cluster.groups.list()) {
+      if (!group.deleted_at) {
+        const interrupted = this.store.db.prepare(`SELECT value FROM cluster_event WHERE seq IN (
+          SELECT MAX(seq) FROM cluster_event WHERE group_id=? AND json_extract(value,'$.type') LIKE 'conversation.%'
+          GROUP BY json_extract(value,'$.data.id')) AND json_extract(value,'$.type') IN ('conversation.steering','conversation.steered')`).all(group.id)
+        for (const row of interrupted) this.recoverMessage(JSON.parse(String(row.value)).data as TaskMessage)
+      }
       if (!group.deleted_at && group.stage === 'awaiting_delivery_approval' && group.ticket_ids.length
         && group.ticket_ids.every(id => this.store.tickets.get(id)?.ended?.outcome === 'completed')) this.engine.dispatchTaskGroup(group.id)
       if (this.store.cluster.deliveries.get(group.id)?.manifest?.completed_at) this.queueDeliveryNotice(group.id)
@@ -271,7 +289,7 @@ export class Orchestrator {
   }
   deleteConversation(id: string, input: unknown, identity: CommandIdentity) {
     return this.conversations.remove(id, input, identity, this.projectMemory, scope => this.busyTask(scope)
-      || [...this.messageSteering.values()].some(entry => entry.taskId === scope))
+      || this.coordinator.busy(scope))
   }
   private busyTask(id: string): boolean {
     const owner = this.store.cluster.groups.get(id)?.owner ?? this.store.cluster.conversations?.get(id)?.owner ?? ''
@@ -310,7 +328,8 @@ export class Orchestrator {
         const message = JSON.parse(String(row.value)).data as TaskMessage
         if (seen.has(message.id)) continue
         seen.add(message.id)
-        if (['queued', 'running', 'steering'].includes(message.state)) this.recordMessage({ ...message, state: 'cancelled' })
+        if (['queued', 'running', 'steering'].includes(message.state) || message.state === 'steered' && message.steering?.state === 'queued')
+          this.recordMessage({ ...message, state: 'cancelled' })
       }
     })
     this.active.get(id)?.abort.abort()
@@ -344,7 +363,7 @@ export class Orchestrator {
   }
   message(taskId: string, input: unknown, identity: CommandIdentity): TaskMessage {
     const body = MESSAGE_INPUT.parse(input)
-    if (!identity.idempotency_key || identity.idempotency_key.length > 200) throw new ClusterError(400, 'idempotency_key_required', '请提供有效幂等键。')
+    validateMessageKey(identity)
     const hash = digest({ taskId, ...body })
     return this.store.atomic(() => {
       const task = this.engine.taskGroup(taskId, identity.actor).task
@@ -353,14 +372,24 @@ export class Orchestrator {
         .get(taskId, identity.actor, identity.idempotency_key)
       if (row) {
         const saved = JSON.parse(String(row.value)).data as TaskMessage
-        if (saved.hash !== hash) throw new ClusterError(409, 'idempotency_conflict', '此幂等键已用于另一条消息。')
-        return saved
+        checkReplay(saved.hash, hash)
+        return this.recoverMessage(saved)
       }
       if (task.stage === 'cancelling') throw new ClusterError(409, 'task_cancelled', '任务正在终止，请等待结束后继续聊天。')
       this.store.cluster.attachments.selected(body.reference_attachment_ids ?? [], taskId, identity.actor)
       this.store.cluster.attachments.bind(body.attachment_ids ?? [], taskId, identity.actor)
       const message: TaskMessage = { id: randomUUID(), task_id: taskId, actor: identity.actor, key: identity.idempotency_key,
         hash, ...body, created_at: new Date().toISOString(), state: 'queued' }
+      // Legacy callers (including QQ) submit queue-only messages without a delivery field.
+      const target = body.delivery && body.delivery !== 'queue'
+        ? taskSteering(this.store).view(taskId, identity.actor).targets.find(item => item.available && item.agent_id === 'orchestrator')
+        : undefined
+      if (target && shouldSteer(body.delivery, target, this.queuedMessages(taskId, identity.actor).items.length > 0)) {
+        this.store.afterCommit(() => {
+          void this.steerMessage(taskId, message.id, { target_id: target.id },
+            { actor: identity.actor, idempotency_key: 'auto-steer:' + message.id }).catch(() => {})
+        })
+      }
       this.recordMessage(message)
       this.memoryEffects.enqueue('master_message', message.id, { taskId, messageId: message.id })
       return message
@@ -392,15 +421,13 @@ export class Orchestrator {
     return JSON.parse(String(row.value)).data as TaskMessage
   }
   private recoverMessage(message: TaskMessage): TaskMessage {
-    if (message.state !== 'steering' || this.messageSteering.has(message.id)) return message
-    const row = this.store.db.prepare(`SELECT value FROM cluster_event WHERE group_id=? AND json_extract(value,'$.type') LIKE 'steering.%'
-      AND json_extract(value,'$.data.key')=? AND json_extract(value,'$.data.actor')=? ORDER BY seq DESC LIMIT 1`)
-      .get(message.task_id, 'queue-steer:' + message.id + ':' + digest(message.steering_key), message.actor)
-    const receipt = row ? JSON.parse(String(row.value)).data as TaskMessage['steering'] : undefined
-    const recovered: TaskMessage = { ...message, state: receipt?.state === 'delivered' ? 'steered' : 'unknown',
-      ...(receipt ? { steering: receipt.state === 'pending' ? { ...receipt, state: 'unknown', code: 'host_restarted', message: '引导过程已中断，接收结果未知；没有自动重发。' } : receipt } : {}),
-      error: receipt?.state === 'delivered' ? undefined : '引导过程已中断，未自动重发或重新排队。' }
-    this.recordMessage(recovered)
+    const recovered = this.coordinator.recover(message, () => {
+      const row = this.store.db.prepare(`SELECT value FROM cluster_event WHERE group_id=? AND json_extract(value,'$.type') LIKE 'steering.%'
+        AND json_extract(value,'$.data.key')=? AND json_extract(value,'$.data.actor')=? ORDER BY seq DESC LIMIT 1`)
+        .get(message.task_id, 'queue-steer:' + message.id + ':' + digest(message.steering_key), message.actor)
+      return row ? JSON.parse(String(row.value)).data as TaskMessage['steering'] : undefined
+    })
+    if (recovered !== message) this.savePromotion(recovered)
     return recovered
   }
   queuedMessages(taskId: string, actor: string): { items: TaskMessage[] } {
@@ -415,53 +442,32 @@ export class Orchestrator {
   withdrawMessage(taskId: string, messageId: string, actor: string): TaskMessage {
     return this.store.atomic(() => {
       const message = this.savedMessage(taskId, messageId, actor)
-      if (message.state === 'withdrawn') return message
-      if (message.state !== 'queued') throw new ClusterError(409, 'message_claimed', '消息已开始处理，无法从队列删除。')
-      const withdrawn: TaskMessage = { ...message, state: 'withdrawn' }
+      const withdrawn = withdrawQueued(message)
+      if (withdrawn === message) return message
       this.recordMessage(withdrawn); this.memoryEffects.cancel('master_message', message.id)
       return withdrawn
     })
   }
+  private savePromotion(message: TaskMessage) {
+    this.store.atomic(() => {
+      this.recordMessage(message)
+      if (message.state === 'queued') this.memoryEffects.enqueue('master_message', message.id, { taskId: message.task_id, messageId: message.id })
+      else if (message.state !== 'steering' && message.steering?.state !== 'queued') this.memoryEffects.cancel('master_message', message.id)
+    })
+  }
   async steerMessage(taskId: string, messageId: string, input: unknown, identity: CommandIdentity): Promise<TaskMessage> {
-    const body = z.object({ target_id: z.string().min(1).max(200) }).strict().parse(input)
-    if (!identity.idempotency_key || identity.idempotency_key.length > 200) throw new ClusterError(400, 'idempotency_key_required', '请提供有效幂等键。')
-    let message = this.savedMessage(taskId, messageId, identity.actor)
-    if (message.steering_key === identity.idempotency_key) {
-      if (message.steering_target_id !== body.target_id) throw new ClusterError(409, 'idempotency_conflict', '此幂等键已用于另一接收方。')
-      return this.messageSteering.get(message.id)?.promise ?? this.recoverMessage(message)
+    const read = () => {
+      const message = this.savedMessage(taskId, messageId, identity.actor)
+      if (message.task_id !== taskId) throw new ClusterError(404, 'message_missing', '消息不存在。')
+      return message
     }
-    if (message.state !== 'queued') throw new ClusterError(409, 'message_claimed', '消息已开始处理，无法转为引导。')
-    message = { ...message, state: 'steering', steering_key: identity.idempotency_key, steering_target_id: body.target_id, error: undefined, steering: undefined }
-    // Keep the original Effect position while the claimed message is excluded from normal processing.
-    this.store.atomic(() => this.recordMessage(message))
-    const deliver = async (): Promise<TaskMessage> => {
-      let receipt: TaskMessage['steering']
-      try {
-        const attachment_ids = [...new Set([...(message.reference_attachment_ids ?? []), ...(message.attachment_ids ?? [])])]
-        receipt = await taskSteering(this.store).send(taskId, { target_id: body.target_id, text: message.text, ...(attachment_ids.length ? { attachment_ids } : {}) },
-          { actor: identity.actor, idempotency_key: 'queue-steer:' + message.id + ':' + digest(identity.idempotency_key) })
-        receipt = taskSteering(this.store).view(taskId, identity.actor).receipts.find(item => item.id === receipt!.id) ?? receipt
-      } catch (error) {
-        // A transport failure must never put potentially delivered text back into the inbox.
-        const failed = { ...message, state: 'unknown' as const, error: error instanceof Error ? error.message : '引导结果未知，未自动重发。' }
-        if (this.savedMessage(taskId, messageId, identity.actor).state === 'steering') this.store.atomic(() => {
-          this.recordMessage(failed); this.memoryEffects.cancel('master_message', message.id)
-        })
-        return this.savedMessage(taskId, messageId, identity.actor)
-      }
-      return this.store.atomic(() => {
-        const fresh = this.savedMessage(taskId, messageId, identity.actor)
-        if (fresh.state !== 'steering') return fresh
-        const result: TaskMessage = { ...message, state: receipt.state === 'rejected' ? 'queued' : 'steered', steering: receipt,
-          error: receipt.state === 'rejected' ? receipt.message : undefined }
-        this.recordMessage(result)
-        if (result.state === 'queued') this.memoryEffects.enqueue('master_message', message.id, { taskId, messageId })
-        else this.memoryEffects.cancel('master_message', message.id)
-        return result
-      })
-    }
-    const promise = deliver(); this.messageSteering.set(message.id, { taskId, promise })
-    try { return await promise } finally { this.messageSteering.delete(message.id); this.memoryEffects.kick() }
+    return this.coordinator.steer(taskId, this.recoverMessage(read()), input, identity, taskSteering(this.store), {
+      read, save: result => this.savePromotion(result), kick: () => this.memoryEffects.kick(),
+      beforeSend: () => {
+        if (this.store.cluster.groups.get(taskId)?.stage === 'cancelling')
+          throw new ClusterError(409, 'task_cancelled', '任务正在终止，请等待结束后继续聊天。')
+      },
+    })
   }
   /** Trusted transport metadata; public message schemas do not accept this field. */
   markQQ(taskId: string, messageId: string, qq: import('./qq-model.ts').QQSource, owner: string): void {
@@ -842,8 +848,32 @@ export class Orchestrator {
       const pending = current()!, detail = this.engine.taskGroup(group.id, group.owner)
       const questions = z.array(z.object({ id: z.string().min(1), question: z.string().min(1) }).passthrough()).max(32)
         .parse(pending.request?.params.questions ?? [])
-      const controls = !questions.length && pending.group.stage === 'verifying' && this.engine.canVerify(group.id) ? ['dispatch_verification' as const] : []
-      const schema = z.object({ control: controls.length ? z.literal('dispatch_verification').nullish() : z.null().optional(), reply: z.string().trim().min(1).max(8000), blocks: VisualBlocksSchema,
+      const controls: Array<'dispatch_verification' | 'rework_steps' | 'resume_stalled' | 'answer_worker_questions'> = []
+      const audit = this.native?.recovery(assignment.id)
+      const counts = detail.plan && pending.group.automation?.[detail.plan.hash]
+      const safe = audit?.tool_records_complete && (audit.side_effects === 'none' ||
+        (audit.side_effects === 'local_verifiable' && assignment.native?.thread_id && !isApiRuntime(assignment.native.runtime)))
+      const stalled = assignment.report?.state === 'blocked' || assignment.report?.state === 'failed'
+      const grant = this.store.cluster.grants.get(group.grant_id!)
+      if (grant && !grant.revoked_at && !pending.group.paused) {
+        if (pending.request) {
+          if (this.native && pending.request.communication?.state === 'pending' && questions.length &&
+            questions.every(technicalQuestion)) controls.push('answer_worker_questions')
+        } else if (['waiting_input', 'verifying'].includes(pending.group.stage)) {
+          if (stalled && safe && audit.error_class === 'transient' && (counts?.recoveries[ticket!.id] ?? 0) < 2 &&
+            Object.values(counts?.recoveries ?? {}).reduce((n, count) => n + count, 0) < 3) controls.push('resume_stalled')
+          if ((counts?.reworks ?? 0) < 3 && (stalled
+            ? safe && audit.error_class === 'unknown' && assignment.report?.state === 'blocked' && assignment.native?.state === 'failed'
+            : pending.group.stage === 'verifying' && detail.delivery?.checks.some(check => check.status === 'failed'))) controls.push('rework_steps')
+          if (!stalled && pending.group.stage === 'verifying' && this.engine.canVerify(group.id)) controls.push('dispatch_verification')
+        }
+      }
+      const schema = z.object({
+        control: controls.length ? z.enum(controls).nullish() : z.null().optional(),
+        targets: z.array(z.object({ step_id: z.string().min(1), instruction: z.string().trim().min(1).max(4000) }).strict()).nullish(),
+        reason: z.string().trim().max(1000).nullish(),
+        answers: z.array(z.object({ id: z.string(), answer: z.string().trim().min(1).max(4000) }).strict()).max(32).nullish(),
+        reply: z.string().trim().min(1).max(8000), blocks: VisualBlocksSchema,
         questions: z.array(z.object({ id: z.string(), question: z.string().trim().min(1).max(4000) }).strict()).max(32) }).strict()
       const settings = this.settings(), master = settings.agents().find(agent => agent.id === 'orchestrator')!
       const result = await taskSteering(this.store).run(group.id, { agent_id: master.id, label: `${master.name} · 回复`, runtime: master.runtime }, () => {
@@ -851,12 +881,57 @@ export class Orchestrator {
       }, this.taskReasoner(group.id, master.runtime), ['orchestrator', JSON.stringify({
         purpose: 'master_communication', goal: group.goal, stage: pending.group.stage, work_items: detail.work_items,
         available_controls: controls, control_instructions: masterControlInstructions(controls),
-        source_work_item: ticket!.title, questions, delivery: detail.delivery, blocker: pending.group.blocker,
+        source_work_item: ticket!.title, source_ticket_id: ticket!.id, recovery: audit, automation: counts,
+        steps: detail.plan?.steps.map(({ id, title, role, input_files, output_files, acceptance }) =>
+          ({ step_id: id, title, role, input_files, output_files, acceptance })),
+        questions, delivery: detail.delivery, blocker: pending.group.blocker,
         delivery_instruction: MASTER_DELIVERY_STATUS_INSTRUCTIONS,
         reporting_instruction: RESULT_REPORTING_INSTRUCTIONS,
         instruction: MASTER_RESULT_INSTRUCTIONS,
       }), z.toJSONSchema(schema), signal, { ...settings.reasoning(master), mode: 'agent', prompt_purpose: 'result', context_protocol: VISUAL_PROTOCOL }])
       const output = schema.parse(result.output)
+      if (signal.aborted || this.closed) return
+      const latest = current()
+      if (!latest) return
+      const action = output.control
+      if (action && action !== 'dispatch_verification') {
+        if (latest.group.version !== detail.task.version || latest.group.paused ||
+          this.store.cluster.grants.get(group.grant_id!)?.revoked_at) throw new ClusterError(409, 'stale_control', '任务状态已变化，未执行自主动作。')
+        const identity = { actor: group.owner, idempotency_key: 'orchestrator:' + key }
+        // Backoff must run outside a database transaction. The engine checks the
+        // grant, assignment and persisted limits again immediately before replay.
+        if (action === 'resume_stalled') {
+          await this.engine.autoResumeStalled(group.id, [ticket!.id], output.reason || output.reply, identity)
+        } else if (action === 'rework_steps') {
+          this.engine.reworkSteps(group.id, output.targets ?? [], identity)
+        } else {
+          const answers = output.answers ?? []
+          const evidence = [group.goal, ...detail.work_items.map(item => item.report),
+            ...(detail.delivery?.artifacts ?? []).map(file => file.path ?? file.name),
+            ...(detail.plan?.steps ?? []).flatMap(step => [step.acceptance, ...(step.output_files ?? []),
+              ...(step.input_files ?? []).map(file => file.path)])]
+          if (output.questions.length || answers.length !== questions.length ||
+            !questions.every(q => answers.some(a => a.id === q.id && !sensitiveDecision.test(a.answer) &&
+              evidence.some(text => text?.includes(a.answer)))))
+            throw new ClusterError(409, 'user_required', '请用户核对整批问题。')
+          this.native!.answerWorkerQuestions(group.id, payload.requestId!, detail.task.version,
+            Object.fromEntries(answers.map(a => [a.id, [a.answer]])), identity)
+        }
+        // The action can replace the assignment or resolve the pending request.
+        // Never save the pre-action group or ticket over its successor.
+        this.store.atomic(() => {
+          const fresh = this.store.cluster.groups.get(group.id)!
+          const label = action === 'resume_stalled' ? '已恢复受阻工作项' : action === 'rework_steps'
+            ? '已安排返工 ' + output.targets!.map(t => t.step_id).join('、') : '已代答项目技术问题'
+          this.memory.record(group.id, { scope: '', key: 'communication-reply:' + key, kind: 'agent.reply',
+            actor: 'orchestrator', role: 'orchestrator', trust: 'context', content: label + '。' + output.reply, ...outputOrigin(master.runtime, result) })
+          this.store.cluster.events.add({ task_group_id: group.id, at: new Date().toISOString(), version: fresh.version,
+            type: 'orchestrator.message', data: { actor: 'orchestrator', action, ticket_id: ticket!.id,
+              assignment_id: assignment.id, request_id: payload.requestId } })
+        })
+        return
+      }
+      if (questions.length && !output.questions.length) throw new ClusterError(409, 'user_required', '需要用户核对问题。')
       if (output.questions.length !== questions.length || new Set(output.questions.map(item => item.id)).size !== questions.length
         || output.questions.some(item => !questions.some(original => original.id === item.id))) throw new Error('question identities changed')
       if (signal.aborted || this.closed) return
@@ -901,8 +976,22 @@ export class Orchestrator {
           this.queueDeliveryNotice(group.id)
           return
         }
+        if (latest.request && (error instanceof ClusterError || (error instanceof z.ZodError && error.issues.some(issue => ['control', 'answers'].includes(String(issue.path[0])))))) {
+          const originals = z.array(z.object({ id: z.string(), question: z.string() })).min(1).safeParse(latest.request.params.questions)
+          if (originals.success) {
+            const reply = '本批问题需要用户核对，请逐项回答。'
+            latest.request.communication = { state: 'ready', reply, questions: originals.data }
+            this.store.tickets.save(latest.ticket)
+            this.memory.record(group.id, { scope: '', key: 'communication-reply:' + key, kind: 'agent.reply',
+              actor: 'orchestrator', role: 'orchestrator', trust: 'context', content: [reply, ...originals.data.map(q => q.question)].join('\n') })
+            latest.group.version++; this.store.cluster.groups.save(latest.group)
+            this.store.cluster.events.add({ task_group_id: group.id, at: new Date().toISOString(), version: latest.group.version,
+              type: 'orchestrator.message', data: { ticket_id: ticket!.id, assignment_id: assignment.id, request_id: payload.requestId } })
+            return
+          }
+        }
         if (latest.request) { latest.request.communication = { state: 'failed' }; this.store.tickets.save(latest.ticket) }
-        latest.group.blocker = '总控暂时无法整理执行结果或问题，请检查总控配置并通过反馈调整继续。'
+        latest.group.blocker = error instanceof ClusterError ? error.message : '总控暂时无法整理执行结果或问题，请检查总控配置并通过反馈调整继续。'
         latest.group.version++; this.store.cluster.groups.save(latest.group)
         const settings = this.settings(), secrets = settings.providerSecrets()
         const { reason, diagnostic } = planningError(error, 'runtime', undefined, secrets)

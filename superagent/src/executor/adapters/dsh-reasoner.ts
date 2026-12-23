@@ -98,7 +98,7 @@ export class DshInProcess implements Reasoner {
         session?.no_subagents ? SINGLE_AGENT_INSTRUCTIONS : '', configuration?.context_protocol,
         `身份 ${role}；${session ? '最终结束本轮时' : '最终'}仅输出符合以下 JSON Schema 的纯 JSON：${JSON.stringify(schema)}`].filter(Boolean).join('\n\n') })
       ctx.on('agent/error', ({ error }) => { failure = error })
-      let prompting = false, activeThread = '', receivedGuidance = false
+      let prompting = false, activeThread = '', hadGuidance = false, pendingGuidanceReplies = 0
       // Only the active attempt is tracked; committed reasoning blocks fill in blocks without deltas.
       const streamedReasoning = new Set<number>()
       ctx.on('agent/assistant-stream', ({ agent, frame }) => {
@@ -121,8 +121,10 @@ export class DshInProcess implements Reasoner {
           progress.flush()
           const text = event.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
           const body = visibleText(String(safe(text)), configuration, { thread_id: _session.id, message_id: String(event.seq) })
-          if (receivedGuidance && !visibleBySequence.has(event.seq) && event.data.message.content.some(block => block.type === 'tool-call'))
-            reportAssistantText(configuration, true, body, _session.id, String(event.seq))
+          if (hadGuidance && !visibleBySequence.has(event.seq) && event.data.message.content.some(block => block.type === 'tool-call')) {
+            if (reportAssistantText(configuration, pendingGuidanceReplies > 0, body, _session.id, String(event.seq)) === 'native_message')
+              pendingGuidanceReplies = Math.max(0, pendingGuidanceReplies - 1)
+          }
           visibleBySequence.set(event.seq, body)
         }
         if (event.type === 'assistant/message') configuration?.on_token_usage?.({ id: `${_session.id}:${event.seq}`,
@@ -165,7 +167,7 @@ export class DshInProcess implements Reasoner {
       native.followup({ id: MessageId(randomUUID()), role: 'user', content: [{ type: 'text', text: input }], source: { kind: 'dsh-superagent', form: 'relay' } })
       ctx.on('agent/inbox/claimed', ({ agent, message }) => {
         if (agent.id !== native.id) return
-        if (guided.has(message.id)) receivedGuidance = true
+        if (guided.has(message.id)) { hadGuidance = true; pendingGuidanceReplies++ }
         guided.get(message.id)?.confirm(guidanceAccepted); guided.delete(message.id)
       })
       ctx.on('agent/inbox/discarded', ({ message }) => {

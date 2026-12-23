@@ -62,7 +62,8 @@ export interface ClusterApi {
   'GET artifacts/:id': { query: { scope_id: string }; response: VisualArtifact }
   'GET artifacts/:id/preview': { query: { scope_id: string }; response: FileResponse | StreamFileResponse }
   'GET artifacts/:id/download': { query: { scope_id: string }; response: FileResponse | StreamFileResponse }
-  'GET projects/:id/meetings': { response: ReturnType<Meetings['list']> }
+  'GET projects/:id/meetings': { query?: { view: 'capabilities'; conversation_id?: string }
+    response: ReturnType<Meetings['list']> | ReturnType<Meetings['preview']> }
   'GET meetings/:id': { response: MeetingView }
   'POST meetings': Mutation & { body: StartMeeting; response: MeetingView }
   'POST meetings/:id': Mutation & { body: MeetingCommand; response: MeetingView | null }
@@ -109,7 +110,7 @@ export interface ClusterApi {
   'GET task-groups/:id/steering': { response: { targets: SteeringTarget[]; receipts: SteeringReceipt[] } }
   'POST task-groups/:id/steering': Mutation & { body: SteeringInput; response: SteeringReceipt }
   'POST task-groups/:id/delivery-summary': Mutation & { body: { manifest_hash: string; failure_seq: number }; response: { queued: true } }
-  'POST task-groups/:id/messages': Mutation & { body: TaskMessageInput; response: TaskMessage }
+  'POST task-groups/:id/messages': Mutation & { body: TaskMessageInput & { delivery?: import('../cluster/message-steering-coordinator.ts').DeliveryMode }; response: TaskMessage }
   'GET task-groups/:id/messages': { response: { items: TaskMessage[] } }
   'GET attachment-runs/:id': { response: AttachmentRun[] }
   'POST attachment-runs/:id/:input/control': Mutation & { body: { action: 'pause' | 'resume' | 'skip' | 'retry'; batch_id?: string }; response: AttachmentRun }
@@ -198,11 +199,15 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
     'GET artifacts/:id': ({ params, query }) => readArtifact(store, params.id!, query.scope_id ?? '', LOCAL_OWNER),
     'GET artifacts/:id/preview': ({ params, query, signal }) => artifactContent(store, params.id!, query.scope_id ?? '', LOCAL_OWNER, true, signal),
     'GET artifacts/:id/download': ({ params, query, signal }) => artifactContent(store, params.id!, query.scope_id ?? '', LOCAL_OWNER, false, signal),
-    'GET projects/:id/meetings': ({ params }) => orchestrator.meetings.list(params.id!, LOCAL_OWNER),
+    'GET projects/:id/meetings': ({ params, query }) => query.view === 'capabilities'
+      ? orchestrator.meetings.preview(params.id!, LOCAL_OWNER, query.conversation_id)
+      : orchestrator.meetings.list(params.id!, LOCAL_OWNER),
     'GET meetings/:id': ({ params }) => orchestrator.meetings.get(params.id!, LOCAL_OWNER),
     'POST meetings': async ({ body, headers }) => orchestrator.meetings.start(await body(), identity(headers)),
     'POST meetings/:id': async ({ params, body, headers }) => {
-      const result = orchestrator.meetings.update(params.id!, await body(), identity(headers))
+      // Require the idempotency key before reading any command, including resume_answer.
+      const actor = identity(headers)
+      const result = orchestrator.meetings.update(params.id!, await body(), actor)
       orchestrator.wake()
       return result
     },
@@ -328,7 +333,7 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
           OR json_extract(value,'$.type') LIKE 'collaboration.%' OR json_extract(value,'$.type') LIKE 'delivery.%' OR json_extract(value,'$.type') IN
            ('planning.queued','self_check.queued','self_check.result','planning.started','planning.failed','plan.revised','execution.prepared','execution.blocked','orchestrator.notice_failed','approval.approved','approval.rejected','task.cancelling','task.cancelled'))`
         : `AND scope='' AND (json_extract(value,'$.kind') LIKE 'user.%' OR json_extract(value,'$.kind')='plan'
-          OR (json_extract(value,'$.kind')='agent.reply' AND json_extract(value,'$.role')='orchestrator'))`
+          OR (json_extract(value,'$.kind')='agent.reply' AND (json_extract(value,'$.role')='orchestrator' OR json_extract(value,'$.actor')='meeting')))`
       const tail = <T,>(table: string, before: number | undefined): T[] => store.db.prepare(`SELECT seq,value FROM ${table} WHERE group_id=? ${filter(table)}
         ${before === undefined ? '' : 'AND seq<?'} ORDER BY seq DESC LIMIT 101`).all(...(before === undefined ? [params.id!] : [params.id!, before]))
         .map(row => ({ ...JSON.parse(String(row.value)), seq: Number(row.seq) }) as T)

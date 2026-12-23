@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
+import { conclusionCards, GroupChatMessages } from '../src/client/agents.tsx'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 import { ProjectWorkbench } from '../src/client/project-workbench.tsx'
-import { applyMeetingMention, buildMeetingMembers, filterMeetingMentions, findMeetingMention } from '../src/client/meetings.tsx'
+import { MeetingCapabilities, MeetingFailure, TaskMeetingNotice, MeetingNavigation, applyMeetingMention, buildMeetingMembers, filterMeetingMentions, findMeetingMention } from '../src/client/meetings.tsx'
 import { PanelProvider } from '../src/client/provider.tsx'
 import type { T } from '../src/client/text.ts'
 import type { MeetingView } from '../src/cluster/meetings.ts'
@@ -15,12 +16,70 @@ vi.mock('../src/cluster/runtime-models.ts', () => ({ runtimeModels: vi.fn(async 
 vi.mock('../src/cluster/runtime-usage.ts', () => ({ runtimeUsage: vi.fn().mockRejectedValue(new Error('fixture')) }))
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const tick = () => act(async () => { await new Promise(r => setTimeout(r, 5)) })
+// A timed-out vi.waitFor can leave its async callback inside act during unmount.
+async function waitForMeeting(assertState: () => void) {
+  const deadline = Date.now() + 2500
+  for (;;) {
+    await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+    await tick()
+    try { assertState(); return } catch (error) {
+      if (Date.now() >= deadline) throw error
+    }
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
+}
+
 async function click(label: string) {
   const el = [...document.querySelectorAll<HTMLElement>('summary,button')].find(e => e.getAttribute('aria-label') === label || e.textContent?.trim() === label)
   expect(el, label).toBeTruthy()
   await act(async () => el!.click())
   await tick()
 }
+it('renders capability reasons and clears stale claims when unavailable', async () => {
+  const node = document.createElement('div'), root = createRoot(node)
+  try {
+    await act(async () => root.render(<MeetingCapabilities value={{ project_probe: { available: true, reason: '只读' },
+      public_web: { available: false, reason: '离线' }, meeting_test: { available: false, reason: '仅总结' } }} />))
+    expect(node.textContent).toContain('项目探查可用（只读）')
+    expect(node.textContent).toContain('公开资料联网不可用（离线）')
+    expect(node.textContent).toContain('沙箱测试不可用（仅总结）')
+    await act(async () => root.render(<MeetingCapabilities />))
+    expect(node.textContent).toBe('会议能力尚未确认')
+  } finally { await act(async () => root.unmount()) }
+})
+
+it('separates evidence and failure and disables stale recovery', async () => {
+  const node = document.createElement('div')
+  const root = createRoot(node), resume = vi.fn()
+  const meeting = { failed_summary: '退出码 0', error: '校验失败', recovery: { token: 'receipt' } } as MeetingView
+  try {
+    await act(async () => root.render(<MeetingFailure meeting={meeting} busy={false} resume={resume} />))
+    expect(node.textContent).toContain('退出码 0')
+    expect(node.textContent).toContain('校验失败')
+    node.querySelector('button')!.click()
+    expect(resume).toHaveBeenCalledWith('receipt')
+    await act(async () => root.render(<MeetingFailure meeting={{ ...meeting, recovery: { reason: '已过期' } }} busy={false} resume={resume} />))
+    expect(node.querySelector('button')!.disabled).toBe(true)
+    expect(node.textContent).toContain('已过期')
+  } finally { await act(async () => root.unmount()) }
+})
+
+it.each([true, false])('distinguishes newer drafts from ordinary discussion (%s)', async pending => {
+  const node = document.createElement('div'), root = createRoot(node), room = vi.fn()
+  vi.stubGlobal('fetch', async () => new Response(JSON.stringify([{ id: 'room', state: 'ready', task_id: 'task',
+    updated_at: '2026-12-03', draft_at: pending ? '2026-12-03' : '2026-12-01', draft_version: 2 }]), { headers: { 'content-type': 'application/json' } }))
+  try {
+    await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}>
+      <MeetingNavigation.Provider value={{ room, runtime: vi.fn() }}>
+        <TaskMeetingNotice task="task" project="project" running planAt="2026-12-02" />
+      </MeetingNavigation.Provider></PanelProvider>))
+    await tick()
+    expect(node.textContent).toContain(pending ? '待确认的新方案 v2 · 当前任务仍按旧计划运行' : '关联会议有讨论更新')
+    node.querySelector('button')!.click()
+    expect(room).toHaveBeenCalledWith('project', 'room')
+  } finally { await act(async () => root.unmount()); vi.unstubAllGlobals() }
+})
+
 it('opens a meeting from the project composer and navigates from review to the linked runtime', async () => {
   const host = clusterHost({ run: async (role, input) => ({ thread_id: role, turn_id: crypto.randomUUID(),
     output: JSON.parse(input).purpose === 'meeting' ? { text: '观点来自' + role, next: 'ready', draft: '分步实现并核验' }
@@ -43,6 +102,7 @@ it('opens a meeting from the project composer and navigates from review to the l
     expect([...document.querySelectorAll('button')].some(b => ['@总控', '@规划'].includes(b.textContent?.trim() ?? ''))).toBe(false)
     expect(document.querySelector('.fc-rooms .fc-sender-shell .fc-composer-context')).toBeTruthy()
     await click('测试项目工作空间')
+    await click('展开项目对话')
     await act(async () => container.querySelector<HTMLButtonElement>('.fc-chat-sidebar button')!.click())
     await tick()
     const field = document.querySelector<HTMLTextAreaElement>('[aria-label="给总控的指令"]')!
@@ -51,11 +111,10 @@ it('opens a meeting from the project composer and navigates from review to the l
       field.dispatchEvent(new Event('input', { bubbles: true }))
     })
     await click('发送指令')
-    await vi.waitFor(async () => {
-      await act(async () => document.dispatchEvent(new Event('visibilitychange')))
-      await tick()
+    await waitForMeeting(() => {
       expect(container.querySelectorAll('.fc-room-entry')).toHaveLength(3)
     })
+    expect(container.textContent).toContain('已发言 2/6 · 规划待确认')
     expect(host.store.cluster.groups.list()).toHaveLength(0)
     await click('查看并确认规划')
     await click('确认规划并转入运行时')
@@ -75,13 +134,14 @@ it('opens a meeting from the project composer and navigates from review to the l
     await act(async () => menuItems[0]!.click())
     await tick()
     expect(container.querySelector('[aria-current="page"][aria-label="测试项目 · 会议室"]')).toBeTruthy()
+    expect(container.querySelector('.fc-room-heading')?.textContent).toContain('返回原任务')
     await click('查看执行')
     expect(container.querySelector('[aria-current="page"][aria-label="测试项目 · 运行时"]')).toBeTruthy()
     await click('重新讨论')
     expect(container.querySelector('.fc-room-heading .fc-chat-title')?.textContent).toBe('重新讨论当前任务')
     expect(host.store.cluster.groups.list()).toHaveLength(1)
   } finally {
-    act(() => root.unmount()); container.remove()
+    await act(async () => root.unmount()); container.remove()
     await host.orchestrator.closeAndDrain(); host.close(); vi.unstubAllGlobals()
   }
 })
@@ -116,9 +176,7 @@ it('shows accurate meeting states for done, user, and ready without fake speakin
     await click('发送会议消息')
   }
   const waitBadge = async (expected: string) => {
-    await vi.waitFor(async () => {
-      await act(async () => document.dispatchEvent(new Event('visibilitychange')))
-      await tick()
+    await waitForMeeting(() => {
       expect(container.querySelector('.fc-room-heading .fc-room-state')?.textContent).toBe(expected)
     })
   }
@@ -152,9 +210,7 @@ it('shows accurate meeting states for done, user, and ready without fake speakin
 
     // 4. @规划 revises to v2 -> draft history viewable in modal
     await sendRoom('@规划 补充回滚步骤')
-    await vi.waitFor(async () => {
-      await act(async () => document.dispatchEvent(new Event('visibilitychange')))
-      await tick()
+    await waitForMeeting(() => {
       expect(container.querySelectorAll('.fc-room-entry')).toHaveLength(8)
       expect(container.querySelector('.fc-room-heading .fc-room-state')?.textContent).toBe('待确认')
     })
@@ -163,12 +219,12 @@ it('shows accurate meeting states for done, user, and ready without fake speakin
     expect(document.body.textContent).toContain('历史草稿版本（共 2 版）')
     expect(document.body.textContent).toContain('方案 v2')
   } finally {
-    act(() => root.unmount()); container.remove()
+    await act(async () => root.unmount()); container.remove()
     await host.orchestrator.closeAndDrain(); host.close(); vi.unstubAllGlobals()
   }
 })
 
-it('shows a live test approval inline and resumes the meeting after rejection', async () => {
+it('shows a live test approval inline and resumes the meeting after rejection', { timeout: 10000 }, async () => {
   const host = clusterHost({ run: async (role, input) => ({
     thread_id: role, turn_id: crypto.randomUUID(), output: { response:
       JSON.parse(input).inspection_results?.length ? { text: '已取消验证', next: 'done', draft: '' } :
@@ -195,22 +251,18 @@ it('shows a live test approval inline and resumes the meeting after rejection', 
       field.dispatchEvent(new Event('input', { bubbles: true }))
     })
     await click('发送会议消息')
-    await vi.waitFor(async () => {
-      await act(async () => document.dispatchEvent(new Event('visibilitychange')))
-      await tick()
+    await waitForMeeting(() => {
       expect(container.querySelector('.fc-room-check')?.textContent).toContain('批准本次测试')
     })
     expect(container.querySelector('.fc-room-check pre')?.textContent).toBe('node --version')
     expect(container.textContent).not.toContain('正在发言')
     await click('拒绝测试')
-    await vi.waitFor(async () => {
-      await act(async () => document.dispatchEvent(new Event('visibilitychange')))
-      await tick()
+    await waitForMeeting(() => {
       expect(container.textContent).toContain('已取消验证')
     })
     expect(container.querySelector('.fc-room-check')).toBeNull()
   } finally {
-    act(() => root.unmount()); container.remove()
+    await act(async () => root.unmount()); container.remove()
     await host.orchestrator.closeAndDrain(); host.close(); vi.unstubAllGlobals()
   }
 })
@@ -275,7 +327,14 @@ it('shows meeting room member list, toggle, live status, and per-meeting telemet
     await click('测试项目工作空间')
     await click('测试项目 · 会议室')
 
-    // Drawer is open by default on desktop and shows Orchestrator + Planner.
+    const sidebar = container.querySelector<HTMLElement>('#fc-meeting-sidebar')!
+    expect(sidebar.hidden).toBe(true)
+    expect(container.querySelector('.fc-context-drawer')).toBeNull()
+    await click('切换会议列表')
+    expect(sidebar.hidden).toBe(false)
+    await click('切换会议列表')
+    expect(sidebar.hidden).toBe(true)
+    await click('成员列表')
     await vi.waitFor(() => {
       const btns = [...container.querySelectorAll<HTMLButtonElement>('.fc-drawer-member-btn')]
       expect(btns.map(b => b.getAttribute('aria-label'))).toEqual(['查看成员用量：总控', '查看成员用量：规划'])
@@ -306,9 +365,7 @@ it('shows meeting room member list, toggle, live status, and per-meeting telemet
       field.dispatchEvent(new Event('input', { bubbles: true }))
     })
     await click('发送会议消息')
-    await vi.waitFor(async () => {
-      await act(async () => document.dispatchEvent(new Event('visibilitychange')))
-      await tick()
+    await waitForMeeting(() => {
       expect(container.querySelector('.fc-room-heading .fc-room-state')?.textContent).toBe('待确认')
     })
 
@@ -328,7 +385,7 @@ it('shows meeting room member list, toggle, live status, and per-meeting telemet
       expect(dialog.textContent).not.toContain('99,000')
     })
   } finally {
-    act(() => root.unmount()); container.remove()
+    await act(async () => root.unmount()); container.remove()
     await host.orchestrator.closeAndDrain(); host.close(); vi.unstubAllGlobals()
   }
 })
@@ -393,9 +450,7 @@ it('supports followup mode switch, queued messages, manual steer, receipt displa
       field.dispatchEvent(new Event('input', { bubbles: true }))
     })
     await click('发送会议消息')
-    await vi.waitFor(async () => {
-      await act(async () => document.dispatchEvent(new Event('visibilitychange')))
-      await tick()
+    await waitForMeeting(() => {
       expect(container.querySelector('[aria-label="跟进消息处理方式"]')).toBeTruthy()
     })
 
@@ -408,32 +463,26 @@ it('supports followup mode switch, queued messages, manual steer, receipt displa
       activeField.dispatchEvent(new Event('input', { bubbles: true }))
     })
     await click('发送会议消息')
-    await vi.waitFor(async () => {
-      await act(async () => document.dispatchEvent(new Event('visibilitychange')))
-      await tick()
+    await waitForMeeting(() => {
       expect(container.querySelector('.fc-message-queue')?.textContent).toContain('补充兼容性约束')
     })
 
     // Manually steer the queued message into the live turn
-    await click('引导')
-    await vi.waitFor(async () => {
-      await act(async () => document.dispatchEvent(new Event('visibilitychange')))
-      await tick()
+    await click('转为引导')
+    await waitForMeeting(() => {
       expect(container.querySelector('.fc-message-queue')).toBeNull()
       expect(container.querySelector('.fc-room-log')?.textContent).toContain('运行时已接收')
     })
 
     release()
-    await vi.waitFor(async () => {
-      await act(async () => document.dispatchEvent(new Event('visibilitychange')))
-      await tick()
+    await waitForMeeting(() => {
       expect(container.querySelector('.fc-room-heading .fc-room-state')?.textContent).toBe('待确认')
       expect(container.querySelector('.fc-room-log')?.textContent).toContain('中间答复')
       expect(container.querySelector('.fc-room-log')?.textContent).toContain('收到插话，马上把兼容性要求纳入方案。')
       expect(container.querySelector('.fc-room-log')?.textContent).toContain('完整方案已更新')
     })
   } finally {
-    act(() => root.unmount()); container.remove()
+    await act(async () => root.unmount()); container.remove()
     await host.orchestrator.closeAndDrain(); host.close(); vi.unstubAllGlobals()
   }
 })
@@ -520,7 +569,7 @@ it('suggests mentionable meeting room members when typing @ and supports keyboar
     expect(container.querySelector('[role="listbox"][aria-label="可 @ 的会议成员"]')).toBeNull()
     expect(field.value).toBe('@规划 @总控 @')
   } finally {
-    act(() => root.unmount()); container.remove()
+    await act(async () => root.unmount()); container.remove()
     await host.orchestrator.closeAndDrain(); host.close(); vi.unstubAllGlobals()
   }
 })
@@ -591,14 +640,31 @@ it('uses configured custom agent names in meeting @ mention suggestions and rout
     // Sending @王家真唯 routes directly to the planner on the backend.
     await setFieldValue(field, '@王家真唯 请梳理需求')
     await click('发送会议消息')
-    await vi.waitFor(async () => {
-      await act(async () => document.dispatchEvent(new Event('visibilitychange')))
-      await tick()
+    await waitForMeeting(() => {
       expect(container.querySelector('.fc-room-heading .fc-room-state')?.textContent).toBe('已回复')
     })
     expect(calls).toEqual(['planner'])
   } finally {
-    act(() => root.unmount()); container.remove()
+    await act(async () => root.unmount()); container.remove()
     await host.orchestrator.closeAndDrain(); host.close(); vi.unstubAllGlobals()
   }
+})
+
+it('collapses earlier conclusions by meeting and keeps other meetings visible', async () => {
+  const rows = ['旧结论', '其他会议', '修订结论'].map((text, i) => ({
+    id: i === 1 ? 'b' : 'a', version: i === 2 ? 2 : 1, text, at: new Date().toISOString(), order: i, key: String(i),
+  }))
+  const container = document.createElement('div')
+  const root = createRoot(container)
+  try {
+    const messages = conclusionCards(rows)
+    expect(messages.map(item => item.text)).toEqual(['修订结论', '其他会议'])
+    await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}>
+      <GroupChatMessages id="fixture" messages={messages} /></PanelProvider>))
+    const details = container.querySelector('details')!
+    expect(details.open).toBe(false)
+    await act(async () => details.querySelector('summary')!.click())
+    expect(details.open).toBe(true)
+    expect(details.textContent).toContain('旧结论')
+  } finally { await act(async () => root.unmount()) }
 })

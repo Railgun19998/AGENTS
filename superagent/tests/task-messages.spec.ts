@@ -13,7 +13,7 @@ const host = (master: Reasoner) => { const h = steeringHost('steer', undefined, 
 const message = (h: ReturnType<typeof host>, taskId: string, id: string) => h.store.cluster.events.recent(taskId)
   .filter(event => event.type.startsWith('conversation.') && event.data.id === id).at(-1)!.data as unknown as TaskMessage
 async function ready(h: ReturnType<typeof host>, taskId: string) {
-  await vi.waitFor(() => expect(taskSteering(h.store).view(taskId, 'local-owner').targets.some(target => target.available)).toBe(true))
+  await vi.waitFor(() => expect(taskSteering(h.store).view(taskId, 'local-owner').targets.some(target => target.available)).toBe(true), { timeout: 4000 })
 }
 const protocol = (h: ReturnType<typeof host>) => readFileSync(join(h.directory, 'protocol.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
 

@@ -1,3 +1,6 @@
+import { z } from 'zod'
+import { MeetingCheckSchema } from '../src/cluster/meeting-check.ts'
+import { extendHostEnvelope } from '../src/executor/adapters/host-envelope.ts'
 import { afterEach, expect, it, vi } from 'vitest'
 import { mkdtempSync, readdirSync, existsSync, rmSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -23,6 +26,19 @@ function fixture(scenario: string, timeout_ms = 3000, timeouts: { startup_timeou
   const directory = mkdtempSync(join(tmpdir(), 'agy-protocol-')); directories.push(directory)
   return { directory, reasoner: new AgyReasoner({ directory, binary: process.execPath, prefix: [resolve('tests/fixtures/agy-server.mjs'), scenario], timeout_ms, ...timeouts }) }
 }
+
+it.each(['meeting', 'format_correction'] as const)('writes the AGY transport schema for %s', async prompt_purpose => {
+  const { directory, reasoner } = fixture('meeting-text')
+  const schema = extendHostEnvelope({ type: 'object' }, [z.toJSONSchema(MeetingCheckSchema)]).schema
+  await reasoner.runRaw('orchestrator', 'synthetic', schema, new AbortController().signal, {
+    prompt_purpose, runtime: { version: 0, path: '', model: '', api_key_env: '' },
+    agent: { id: 'orchestrator', version: 0, role: 'orchestrator', name: 'master', description: '', runtime: 'antigravity_cli', model: '', enabled: true, agent_md: '', skills: [], prompts: [] },
+  })
+  const file = readFileSync(join(rulesDirectory(directory), 'output-schema.json'), 'utf8')
+  expect(file).toContain(String.fromCharCode(0x202a))
+  expect(JSON.stringify(schema)).toContain('\\u202a')
+})
+
 it('classifies a broken TLS stream without forwarding stderr', async () => {
   await expect(fixture('tls-failed').reasoner.run('orchestrator', 'private-goal', {}, new AbortController().signal))
     .rejects.toThrow(/^AGY 网络连接中断。$/)

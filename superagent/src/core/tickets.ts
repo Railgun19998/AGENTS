@@ -164,7 +164,7 @@ export class Tickets extends EnginePart {
   /** Interrupt local work without ending its ticket or discarding its native session reference. */
   pause(ticketId: string): void {
     const ticket = this.require(ticketId), latest = latestAssignment(ticket)
-    if (ticket.ended || !latest || latest.state === 'ended' || latest.idleAt
+    if (ticket.ended || !latest || latest.deferred || latest.state === 'ended' || latest.idleAt
       || latest.native && ['failed', 'interrupted', 'stopped', 'completed'].includes(latest.native.state)) return
     this.endAssignment(ticket, latest, 'paused')
     latest.report = { state: 'blocked', summary: '用户暂停了当前任务；恢复前核对已有操作。', at: this.now() }
@@ -395,11 +395,32 @@ export class Tickets extends EnginePart {
     delete ticket.delivery
     return assignment
   }
-  /** First launch of an already-authorized local work item, using the native Assignment lifecycle. */
+  reopenLocal(ticketId: string, feedback: string, resumeThreadId?: string, defer = false): void {
+    const ticket = this.require(ticketId), previous = latestAssignment(ticket)
+    if (!ticket.cluster || !previous || (ticket.ended?.outcome !== 'completed'
+      && (ticket.ended || !['blocked', 'failed'].includes(previous.report?.state ?? '')))) throw new UserError('notRetryable')
+    if (!ticket.ended) {
+      this.endAssignment(ticket, previous, 'retried')
+      this.requeueUntaken(ticket, previous)
+      this.options.executor.stop(ticket, previous, 'retried')
+    }
+    delete ticket.ended
+    delete ticket.attention
+    const next = this.newAssignment(ticket)
+    next.reworkFeedback = feedback
+    if (resumeThreadId) next.resumeThreadId = resumeThreadId
+    if (defer) next.deferred = true
+    ticket.updatedAt = this.now()
+    this.repo.tickets.save(ticket)
+    if (!defer) this.options.executor.start(ticket, next)
+  }
+
   launchLocal(ticketId: string): void {
     const ticket = this.require(ticketId)
-    if (!ticket.cluster || ticket.ended || ticket.assignments.length) return
-    const assignment = this.newAssignment(ticket)
+    const pending = latestAssignment(ticket)
+    if (!ticket.cluster || ticket.ended || (pending && !pending.deferred)) return
+    const assignment = pending ?? this.newAssignment(ticket)
+    delete assignment.deferred
     ticket.updatedAt = this.now(); this.repo.tickets.save(ticket)
     this.options.executor.start(ticket, assignment)
   }

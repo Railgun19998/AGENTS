@@ -44,6 +44,7 @@ export function ProviderUsageControl({ compact = false }: { compact?: boolean } 
   const [tokens, setTokens] = useState(() => tokenUsageCache.read()?.data)
   const data = snapshot?.data, error = snapshot?.failed
   const [open, setOpen] = useState(false), [refreshing, setRefreshing] = useState(false)
+  const [quota, setQuota] = useState(false)
   const [tokenRevision, setTokenRevision] = useState(0)
   const [position, setPosition] = useState({ left: 12, bottom: 72 })
   const anchor = useRef<HTMLButtonElement>(null), panel = useRef<HTMLDivElement>(null), mounted = useRef(true), id = useId()
@@ -52,16 +53,21 @@ export function ProviderUsageControl({ compact = false }: { compact?: boolean } 
     if (!open) return
     const place = () => {
       const box = anchor.current?.getBoundingClientRect()
-      if (box) setPosition({ left: Math.max(12, Math.min(box.left, window.innerWidth - Math.min(360, window.innerWidth - 24) - 12)), bottom: Math.max(12, window.innerHeight - box.top + 10) })
+      if (!box || !panel.current) return
+      const left = Math.max(12, Math.min(box.left, window.innerWidth - panel.current.offsetWidth - 12))
+      const bottom = Math.max(12, Math.min(window.innerHeight - box.top + 10, window.innerHeight - panel.current.offsetHeight - 12))
+      setPosition({ left, bottom })
     }
     const close = (event: PointerEvent) => {
       if (!panel.current?.contains(event.target as Node) && !anchor.current?.contains(event.target as Node)) setOpen(false)
     }
     const key = (event: KeyboardEvent) => { if (event.key === 'Escape') { event.preventDefault(); setOpen(false); anchor.current?.focus() } }
+    const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(place)
+    if (panel.current) observer?.observe(panel.current)
     place(); panel.current?.focus()
     document.addEventListener('pointerdown', close); document.addEventListener('keydown', key)
     window.addEventListener('resize', place); window.addEventListener('scroll', place, true)
-    return () => { document.removeEventListener('pointerdown', close); document.removeEventListener('keydown', key); window.removeEventListener('resize', place); window.removeEventListener('scroll', place, true) }
+    return () => { observer?.disconnect(); document.removeEventListener('pointerdown', close); document.removeEventListener('keydown', key); window.removeEventListener('resize', place); window.removeEventListener('scroll', place, true) }
   }, [open])
   const providers = data ?? []
   const refresh = async () => {
@@ -88,33 +94,40 @@ export function ProviderUsageControl({ compact = false }: { compact?: boolean } 
       </> : <small>{refreshing ? '正在查询…' : !data && !error ? '点击查询' : `${providers.length} 个提供商`}</small>}</span>
     </button>
     {open && createPortal(<div ref={panel} id={id} className="fc-usage-popover" role="dialog" aria-label="模型用量、额度与余额" tabIndex={-1} style={position}>
-      <header><div><strong>用量与额度</strong><p>整体 Token 消耗与提供商账号额度</p></div><button type="button" aria-label="关闭额度面板" onClick={() => { setOpen(false); anchor.current?.focus() }}>×</button></header>
-      <p className="fc-usage-notice">打开时自动刷新额度，查询至少间隔 5 分钟；间隔内显示上次结果。</p>
-      {error && <p className="fc-usage-notice" role="status">{data ? '查询失败，当前显示上次查询结果。' : '额度查询失败，请重试。'}<button type="button" disabled={refreshing} onClick={() => void refresh()}>重试</button></p>}
-      {!data && !error && <p className="fc-usage-empty" role="status">正在读取账号额度…</p>}
-      {data && providers.length === 0 && <p className="fc-usage-empty">尚未接入模型提供商，可在 Agents 中配置。</p>}
-      <div className="fc-usage-providers"><TokenUsageSummary revision={tokenRevision} onData={setTokens} />{providers.map(provider => <section className="fc-usage-provider" key={provider.id} aria-label={`${provider.label}额度信息`}>
-        <h3><span className="fc-usage-dot" style={{ background: color(provider.id) }} /><span>{provider.label}</span><small>{provider.kind === 'balance' ? '按量计费' : '订阅额度'}</small></h3>
-        {provider.source && <p className="fc-usage-source">{provider.source}</p>}
-        {provider.models.length > 0 && <p className="fc-usage-models" title={provider.models.join('、')}>已选模型：{provider.models.join('、')}</p>}
-        {provider.status !== 'available' ? <p className="fc-usage-notice"><strong>{provider.status === 'unsupported' ? '暂不支持查询' : '暂时无法查询'}</strong>{provider.detail}</p>
-          : <>
-            {provider.detail && <p className="fc-usage-notice">{provider.detail}</p>}
-            {provider.limits.map(limit => <div className="fc-usage-window" key={limit.id}>
-              <div className="fc-usage-row"><span>{limit.label}</span><strong>剩余 {Number(limit.remaining_percent.toFixed(1))}%</strong></div>
-              <progress value={limit.remaining_percent} max={100} aria-label={`${provider.label} ${limit.label}剩余额度`} style={{ '--usage-color': limit.remaining_percent <= 10 ? '#c65050' : color(provider.id) } as CSSProperties} />
-              {limit.resets_at && <small>{time(limit.resets_at)} 重置</small>}
-            </div>)}
-            {provider.balances.map(balance => <div key={balance.currency} className="fc-usage-balance">
-              <div className="fc-usage-row"><span>可用余额 · {balance.currency}</span><strong>{money(balance.total, balance.currency)}</strong></div>
-              <div className="fc-usage-row"><span>充值余额</span><span>{money(balance.topped_up, balance.currency)}</span></div>
-              <div className="fc-usage-row"><span>赠送余额</span><span>{money(balance.granted, balance.currency)}</span></div>
-            </div>)}
-            {provider.credits && <div className="fc-usage-row"><span>Credits</span><span>{provider.credits.unlimited ? '不限量' : provider.credits.balance === undefined ? '未提供余额' : `${provider.credits.balance} credits`}</span></div>}
-            {provider.checked_at && <p className="fc-usage-updated">更新于 {time(provider.checked_at)}</p>}
-          </>}
-      </section>)}</div>
-      <footer><span>提供商内的模型可能共享限额</span><button type="button" disabled={refreshing} onClick={() => void refresh()}>{refreshing ? '刷新中…' : '刷新'}</button></footer>
+      <header><strong>用量与额度</strong><button type="button" aria-label="关闭额度面板" onClick={() => { setOpen(false); anchor.current?.focus() }}>×</button></header>
+      <div className="fc-usage-switch" role="group" aria-label="查看内容">
+        <button type="button" aria-pressed={!quota} onClick={() => setQuota(false)}>Token 消耗</button>
+        <button type="button" aria-pressed={quota} onClick={() => setQuota(true)}>账号额度</button>
+      </div>
+      <div className="fc-usage-providers" hidden={quota}><TokenUsageSummary revision={tokenRevision} onData={setTokens} /></div>
+      <div className="fc-usage-providers" hidden={!quota}>
+        <p className="fc-usage-notice">打开时自动刷新额度，5 分钟内显示上次结果。</p>
+        {error && <p className="fc-usage-notice" role="status">{data ? '查询失败，当前显示上次查询结果。' : '额度查询失败，请重试。'}<button type="button" disabled={refreshing} onClick={() => void refresh()}>重试</button></p>}
+        {!data && !error && <p className="fc-usage-empty" role="status">正在读取账号额度…</p>}
+        {data && providers.length === 0 && <p className="fc-usage-empty">尚未接入模型提供商，可在 Agents 中配置。</p>}
+        {providers.map(provider => <section className="fc-usage-provider" key={provider.id} aria-label={`${provider.label}额度信息`}>
+          <h3><span className="fc-usage-dot" style={{ background: color(provider.id) }} /><span>{provider.label}</span><small>{provider.kind === 'balance' ? '按量计费' : '订阅额度'}</small></h3>
+          {provider.source && <p className="fc-usage-source">{provider.source}</p>}
+          {provider.models.length > 0 && <p className="fc-usage-models" title={provider.models.join('、')}>已选模型：{provider.models.join('、')}</p>}
+          {provider.status !== 'available' ? <p className="fc-usage-notice"><strong>{provider.status === 'unsupported' ? '暂不支持查询' : '暂时无法查询'}</strong>{provider.detail}</p>
+            : <>
+              {provider.detail && <p className="fc-usage-notice">{provider.detail}</p>}
+              {provider.limits.map(limit => <div className="fc-usage-window" key={limit.id}>
+                <div className="fc-usage-row"><span>{limit.label}</span><strong>剩余 {Number(limit.remaining_percent.toFixed(1))}%</strong></div>
+                <progress value={limit.remaining_percent} max={100} aria-label={`${provider.label} ${limit.label}剩余额度`} style={{ '--usage-color': limit.remaining_percent <= 10 ? '#c65050' : color(provider.id) } as CSSProperties} />
+                {limit.resets_at && <small>{time(limit.resets_at)} 重置</small>}
+              </div>)}
+              {provider.balances.map(balance => <div key={balance.currency} className="fc-usage-balance">
+                <div className="fc-usage-row"><span>可用余额 · {balance.currency}</span><strong>{money(balance.total, balance.currency)}</strong></div>
+                <div className="fc-usage-row"><span>充值余额</span><span>{money(balance.topped_up, balance.currency)}</span></div>
+                <div className="fc-usage-row"><span>赠送余额</span><span>{money(balance.granted, balance.currency)}</span></div>
+              </div>)}
+              {provider.credits && <div className="fc-usage-row"><span>Credits</span><span>{provider.credits.unlimited ? '不限量' : provider.credits.balance === undefined ? '未提供余额' : `${provider.credits.balance} credits`}</span></div>}
+              {provider.checked_at && <p className="fc-usage-updated">更新于 {time(provider.checked_at)}</p>}
+            </>}
+        </section>)}
+      </div>
+      <footer hidden={!quota}><span>提供商内的模型可能共享限额</span><button type="button" disabled={refreshing} onClick={() => void refresh()}>{refreshing ? '刷新中…' : '刷新'}</button></footer>
     </div>, document.body)}
   </div>
 }

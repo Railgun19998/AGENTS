@@ -10,7 +10,7 @@ import { agyTokens } from '../../cluster/token-usage.ts'
 import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
 import type { ReasoningResult, SteeringAck } from './codex-reasoner.ts'
 import { spawnEnvironment } from './environment-process.ts'
-import { NATIVE_SAFETY_INSTRUCTIONS, inlineDelivery, nativePrompt, nativeRuleIdentity, type NativeSession } from './native-session.ts'
+import { BeforePromptTimeout, NATIVE_SAFETY_INSTRUCTIONS, inlineDelivery, nativePrompt, nativeRuleIdentity, type NativeSession } from './native-session.ts'
 import { acquireAgyRules, type RuleLease } from './agy-rule-cache.ts'
 import { AgyProfileError, agyProfile, agyTools } from './agy-tool-policy.ts'
 import { attachmentImages, attachmentText, AttachmentError } from '../../cluster/attachments.ts'
@@ -18,6 +18,7 @@ import { delegationTool } from './single-agent.ts'
 import { outputParser } from './visible-output.ts'
 import { OutputFormat } from './output-format.ts'
 import { nativeMessageText, reportAssistantText, reportProgress } from '../../cluster/progress-broadcast.ts'
+/** Represents a rejected AGY protocol request. */
 class AgyRpcRejection extends Error {}
 const startupEvents = channel('agents.agy.startup')
 /** Only pre-prompt setup checks can issue this. CLI output cannot authorize replay. */
@@ -71,6 +72,7 @@ export async function agyNative(input: string, schema: Record<string, unknown>, 
     heartbeat_ms?: number; steering_timeout_ms?: number; tool_free?: boolean; text_profile_dir?: string;
     text_guard?: { lease: RuleLease; transfer(): void }; instructions?: string; directory?: string; on_guard_violation?: () => void }, observe?: Parameters<import('./codex-reasoner.ts').Reasoner['run']>[6]): Promise<ReasoningResult> {
   const deadline = performance.now() + (options.timeout_ms ?? 30 * 60000)
+  session.submission?.('starting')
   for (let attempt = 1; ; attempt++) {
     signal.throwIfAborted()
     try {
@@ -144,18 +146,21 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
   let failure: Error | undefined, denied = false, denialSummary = '', configOptions: any[] = []
   let contextWindow: number | undefined, lastContextTokens: number | undefined
   const pending = new Map<number, { resolve(value: any): void; reject(error: Error): void }>()
-  let acceptingGuidance = false, primaryPromptId = -1, primaryEnded = false, progressSeq = 0, guidanceCount = 0, acceptedGuidance = 0
+  let acceptingGuidance = false, primaryPromptId = -1, primaryEnded = false, progressSeq = 0, guidanceCount = 0, acceptedGuidance = 0, pendingGuidanceReplies = 0
   let guidedSegment = false, hadNativeMessage = false
   const completedMessages = new Set<string>()
   const publishSegment = (text: string) => {
     if (messageId && completedMessages.has(messageId)) return
     if (messageId) completedMessages.add(messageId)
-    if (guidedSegment && !configuration?.visible_output && nativeMessageText(text)) hadNativeMessage = true
-    reportAssistantText(configuration, guidedSegment, text, thread, messageId)
+    const kind = reportAssistantText(configuration, guidedSegment, text, thread, messageId)
+    if (kind === 'native_message') {
+      hadNativeMessage = true
+      pendingGuidanceReplies = Math.max(0, pendingGuidanceReplies - 1)
+    }
   }
   const guiding = new Set<Promise<SteeringAck>>()
   const permissions = new Set<string | number>(), tools = new Map<string, Record<string, any>>()
-  const idleMs = options.idle_timeout_ms ?? 180000
+  const idleMs = options.idle_timeout_ms ?? 360_000
   let idle: NodeJS.Timeout | undefined, heartbeat: NodeJS.Timeout | undefined, lastActivity = started, approvals = 0
   // Keep only a bounded prefix in memory. Only fixed categories can cross the diagnostic boundary.
   let stderr = '', stderrTruncated = false, configFailure = false, tail = ''
@@ -309,6 +314,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
       return
     }
     if (!prompting) return // Loading a session replays history; it is not this turn's answer.
+    if (['agent_message_chunk', 'agent_thought_chunk', 'tool_call'].includes(update?.sessionUpdate)) session.submission?.('accepted')
     if (options.tool_free && ['tool_call', 'tool_call_update'].includes(update?.sessionUpdate)) {
       options.on_guard_violation?.()
       fail('AGY 无工具推理返回了业务工具调用，已终止。'); return
@@ -330,7 +336,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
           publishSegment(text)
           visible = outputParser(configuration, outputSource); answer = ''
         }
-        if (!answer) guidedSegment = guidanceCount > 0
+        if (!answer) guidedSegment = pendingGuidanceReplies > 0
         outputSource.thread_id = thread; outputSource.message_id = update.messageId
         configuration?.on_runtime_text?.({ type: 'delta', thread_id: thread, message_id: update.messageId, text: update.content.text })
         visible?.push(update.content.text)
@@ -387,8 +393,9 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
   const startup = setTimeout(() => {
     if (terminal || prompting) return
     const history = [...stages, stage + ' ' + Math.round(performance.now() - since) + 'ms']
-    fail(new RetryableStartup('原生 AGY 启动超时，未发送本轮内容。第 ' + attempt + ' 次，等待 ' + stage
-      + '，共 ' + Math.round(performance.now() - started) + 'ms（' + history.join('，') + '）。', thread))
+    const message = '原生 AGY 启动超时，未发送本轮内容。第 ' + attempt + ' 次，等待 ' + stage
+      + '，共 ' + Math.round(performance.now() - started) + 'ms（' + history.join('，') + '）。'
+    fail(session.submission ? new BeforePromptTimeout(message) : new RetryableStartup(message, thread))
   }, limit)
   const timeout = setTimeout(() => fail('原生 AGY 调用超时，已达总时限，未自动重试。'), total)
   conn.listen(child, 'error', () => fail('原生 AGY 无法启动，请检查路径与登录。'))
@@ -462,6 +469,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
     // AGY ACP accepts session/prompt during a running turn as steering, not a second turn.
     // https://antigravity.google/docs/ide/extensions/acp/#work-with-the-agent
     primaryPromptId = conn.sequence + 1; acceptingGuidance = true
+    session.submission?.('sending')
     const running = rpc('session/prompt', { sessionId: thread, prompt })
     // The dispatcher gates follow-up inputs on session.turn. Publish before waiting for the primary response.
     void running.catch(() => {}) // An observer can throw before we reach await running below.
@@ -478,6 +486,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
       if (attachmentImages(attachments).length && init.agentCapabilities?.promptCapabilities?.image !== true)
         return { state: 'rejected', code: 'image_unsupported', message: 'AGY 当前会话不支持图片补充输入，未发送。' }
       if (++guidanceCount > 32) return { state: 'rejected', code: 'guidance_full', message: '当前轮次的引导已达上限，请等待结束。' }
+      pendingGuidanceReplies++
       const seqAtSteer = progressSeq
       const confirmation: Promise<SteeringAck> = rpc('session/prompt', { sessionId: thread, prompt: [
         { type: 'text', text: attachmentText(text, attachments) },
@@ -485,15 +494,20 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
       ] }, options.steering_timeout_ms ?? 90_000).then(result => {
         if (result?.stopReason !== 'end_turn' || result.sessionId !== undefined && result.sessionId !== thread)
           return { state: 'unknown' as const, code: 'receipt_mismatch', message: 'AGY 未返回有效引导回执，结果未知；未自动重发。' }
-        if (primaryEnded && progressSeq === seqAtSteer)
+        if (primaryEnded && progressSeq === seqAtSteer) {
+          pendingGuidanceReplies = Math.max(0, pendingGuidanceReplies - 1)
           return { state: 'rejected' as const, code: 'turn_ended', message: '原 AGY 轮次在引导生效前已结束，将自动转为下一轮排队。' }
+        }
         acceptedGuidance++
         return { state: 'delivered' as const, code: 'runtime_accepted', message: 'AGY 原活动轮次已接收引导；是否落实请查看后续结果。',
           ...(attachments?.length ? { delivered_attachments: inlineDelivery(attachments) } : {}) }
       },
-      error => error instanceof AgyRpcRejection
-        ? { state: 'rejected' as const, code: 'runtime_rejected', message: 'AGY 拒绝了本次引导，未自动重发。' }
-        : { state: 'unknown' as const, code: 'receipt_lost', message: 'AGY 引导回执丢失，结果未知；未自动重发。' })
+      error => {
+        if (error instanceof AgyRpcRejection) pendingGuidanceReplies = Math.max(0, pendingGuidanceReplies - 1)
+        return error instanceof AgyRpcRejection
+          ? { state: 'rejected' as const, code: 'runtime_rejected', message: 'AGY 拒绝了本次引导，未自动重发。' }
+          : { state: 'unknown' as const, code: 'receipt_lost', message: 'AGY 引导回执丢失，结果未知；未自动重发。' }
+      })
       guiding.add(confirmation)
       const settled = () => guiding.delete(confirmation)
       void confirmation.then(settled, settled)

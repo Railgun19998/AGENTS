@@ -31,6 +31,7 @@ const finish = () => {
 }
 createInterface({ input: process.stdin }).on('line', line => {
   const { id, method, params, result } = JSON.parse(line)
+  if (scenario === 'no-turn-ack' && method === 'turn/start') return
   if (scenario.startsWith('steer')) appendFileSync(`${process.cwd()}/protocol.jsonl`, JSON.stringify({ pid: process.pid, id, method, params, result }) + '\n')
   if (method === 'initialize') send({ id, result: {} })
   if (method === 'model/list') send({ id, result: { data: [{ model: 'fixture', isDefault: true, inputModalities: ['text', 'image'] }] } })
@@ -73,12 +74,16 @@ createInterface({ input: process.stdin }).on('line', line => {
     if (scenario === 'steer-rejected') { send({ id, error: { code: -32001 } }); finish(); return }
     if (scenario === 'steer-lost') return
     if (scenario === 'steer-disconnect') { process.exit(0); return }
-    if (scenario === 'steer-commentary') {
+    if (scenario === 'steer-commentary' || scenario === 'steer-commentary-then-progress') {
       send({ id, result: { turnId: 'native-turn' } })
       const params = { threadId: 'native-thread', turnId: 'native-turn',
         item: { id: 'note', type: 'agentMessage', phase: 'commentary', text: '正在比对数据。' } }
       send({ method: 'item/completed', params })
       send({ method: 'item/completed', params })
+      if (scenario === 'steer-commentary-then-progress') {
+        send({ method: 'item/completed', params: { threadId: 'native-thread', turnId: 'native-turn',
+          item: { id: 'note-2', type: 'agentMessage', phase: 'commentary', text: '继续执行后续校验。' } } })
+      }
       finish()
       return
     }

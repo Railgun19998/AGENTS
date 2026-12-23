@@ -1,5 +1,6 @@
 /** Shared execution scope and audit callbacks; native loops and AGENTS API tool definitions stay separate. */
 import { spawn, type ChildProcess } from 'node:child_process'
+import { meetingOutputReminder } from './output-format.ts'
 import { createHash } from 'node:crypto'
 import type { ProjectEnvironment } from '../../cluster/model.ts'
 import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
@@ -36,7 +37,12 @@ export function inlineDelivery(files: ModelAttachment[] = []): AttachmentDeliver
   return delivered
 }
 
+/** Only adapter watchdogs may attest that no prompt was sent. */
+export class BeforePromptTimeout extends Error {}
+
 export interface NativeSession {
+  /** Host-only lifecycle signal, never inferred from CLI text or tool output. */
+  submission?: (stage: 'starting' | 'sending' | 'accepted') => void
   /** Host-selected task/conversation/assignment identity for immutable native rule versions. */
   scope_id?: string
   /** Exact immutable input files; never the host database or the entire input root. */
@@ -103,7 +109,9 @@ export function nativePrompt(configuration: ReasoningConfiguration | undefined, 
   const previous = delivery?.previous
   const sameScene = !!resumed && previous?.thread_id === resumed && previous.scene === summary.scene
   const continued = sameScene && previous.instructions === summary.instructions
-  return { continued, schemaText: sameScene && previous.schema === summary.schema ? '' : `最终结束本轮时，只返回符合以下 JSON Schema 的纯 JSON 对象，不要 Markdown 围栏或额外文字（执行中途若收到用户插话且仍会继续调用工具，可先输出一段简短自然语言回应用户，再继续工具并在最后单独返回此 JSON）：\n${JSON.stringify(schema)}`,
+  const reminder = configuration?.agent.runtime === 'antigravity_cli' && configuration.prompt_purpose === 'meeting'
+    ? meetingOutputReminder(schema) : ''
+  return { continued, schemaText: sameScene && previous.schema === summary.schema ? reminder : `最终结束本轮时，只返回符合以下 JSON Schema 的纯 JSON 对象，不要 Markdown 围栏或额外文字（执行中途若收到用户插话且仍会继续调用工具，可先输出一段简短自然语言回应用户，再继续工具并在最后单独返回此 JSON）：\n${JSON.stringify(schema)}`,
     confirm(thread_id: string) { if (delivery) delivery.delivered = { thread_id, ...summary } } }
 }
 

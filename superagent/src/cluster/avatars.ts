@@ -16,6 +16,7 @@ const version = z.object({ expected_revision: z.string().regex(/^[a-f0-9]{64}$/)
 const upload = version.extend({ name: z.string().trim().min(1).max(200),
   data: z.string().min(1).max(Math.ceil(MAX_AVATAR_BYTES / 3) * 4).regex(/^[A-Za-z0-9+/]*={0,2}$/) })
 
+/** Manages stored portraits for agent profiles. */
 export class AgentAvatars {
   constructor(private readonly store: Store, private readonly settings: Pick<ClusterSettings, 'agents'>) {}
   private agent(id: string) {

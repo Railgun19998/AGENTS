@@ -21,6 +21,31 @@ import { formattedRun } from './output-format.ts'
 import { spawnEnvironment } from './environment-process.ts'
 import type { ProjectEnvironment } from '../../cluster/model.ts'
 
+import { agySchema } from './agy-schema.ts'
+
+// Retain only fixed classifications and a bounded branch number across stderr chunks.
+export function agySchemaDiagnostic() {
+  let tail = '', rejected = false, root = false, escape = false, field = ''
+  const prefix = 'invalid --json-schema:'
+  return (chunk: string): string | undefined => {
+    let text = tail + chunk
+    tail = text.slice(-128)
+    if (!rejected) {
+      const start = text.indexOf(prefix)
+      if (start < 0) return
+      rejected = true
+      text = text.slice(start + prefix.length)
+      tail = text.slice(-128)
+    }
+    root ||= text.includes('schema root must specify "type": "object"')
+    escape ||= text.includes('invalid escape sequence')
+    const branch = /\/properties\/response\/anyOf\/(\d{1,3})\/properties\/command\/pattern/.exec(text)
+    if (branch) field = 'response.anyOf[' + branch[1] + '].command.pattern'
+    const reason = root ? '根节点必须显式声明 type: object' : escape ? 'invalid escape sequence' : '请检查结构定义'
+    return 'AGY 拒绝输出 Schema（invalid_json_schema）' + (field ? ' ' + field : '') + '：' + reason + '。'
+  }
+}
+
 /** Strict text agent with a native finish-only tool list. */
 export class AgyReasoner implements Reasoner {
   readonly capabilities = { steer: 'next_turn', intermediate: 'native', attribution: 'unknown', streaming: false } as const
@@ -62,7 +87,7 @@ export class AgyReasoner implements Reasoner {
     ruleFiles['.agents/agents/cluster-text.md'] = agyProfile('cluster-text', ['finish'], `本次身份为 ${role}。仅输出指定 JSON。${HOST_ACTION_TEXT_INSTRUCTIONS}\n${instructions}\n${configuration?.mode === 'agent' && configuration?.prompt_purpose !== 'chat' ? '本次使用普通 Agent 模式，直接回复用户，不生成正式计划或要求阶段确认。' : ''}\n${configuration?.context_protocol ?? ''}\n${multimodal ? '本轮资料通过消息原文和原图直接输入。阅读图像不需要文件或工具；禁止任何工具调用，直接返回符合 JSON Schema 的对象。' : '结构化结果提交：仅允许原生内部 finish 提交答案。提交参数必须是下方 JSON Schema 要求的对象；对象和数组字段必须保留原类型，不得 JSON.stringify 成字符串。尤其 response 字段要求对象时，直接提交该对象。如果 finish 报参数类型错误，根据原生错误在本轮内修正后重新提交，不能改用其他工具。'}\nJSON Schema：\n${JSON.stringify(schema)}`)
     // Empty tool lists inherit defaults in the real CLI; its init inventory is not an effective permission list.
     // ACP denies every tool; stream-json permits only its internal result finalization.
-    ruleFiles['output-schema.json'] = JSON.stringify(schema)
+    ruleFiles['output-schema.json'] = JSON.stringify(agySchema(schema))
     let transferred = false
     const pinned = await acquireAgyRules(base, nativeRuleIdentity(configuration), ruleFiles, signal)
     try {
@@ -107,6 +132,7 @@ export class AgyReasoner implements Reasoner {
       const guidance = new GuidanceInbox('next_turn')
       let supplemental: GuidanceInput[] = [], rounds = 0
       let finishError: string | undefined, failedFinishIndex = -1
+      const diagnose = agySchemaDiagnostic()
       let stderr = '', schemaError: string | undefined
       const connectionError = (detail: unknown) => typeof detail === 'string'
         && /bad record mac|\b(?:EOF|ECONNRESET|EAI_AGAIN|ETIMEDOUT)\b|connection reset|TLS handshake timeout/i.test(detail)
@@ -204,10 +230,9 @@ export class AgyReasoner implements Reasoner {
       conn.listen(child.stdin, 'error', () => stop('AGY 标准输入连接已断开。'))
       conn.listen(child.stderr, 'data', chunk => {
         // Classify only known schema errors; raw stderr can contain account details or credentials.
-        stderr = (stderr + chunk.toString()).slice(-4096)
-        if (stderr.includes('invalid --json-schema:')) schemaError = stderr.includes('schema root must specify "type": "object"')
-          ? 'AGY 拒绝输出 Schema：根节点必须显式声明 type: object（invalid_json_schema）；未发送用户目标。'
-          : 'AGY 拒绝输出 Schema（invalid_json_schema）；未发送用户目标，请检查结构定义。'
+        const text = chunk.toString()
+        stderr = (stderr + text).slice(-4096)
+        schemaError = diagnose(text)
       })
       try {
         if (lease.warm && !failure) submit(configuration!.text_session!.id!)

@@ -50,10 +50,35 @@ it('runs independent speakers, carries peer responses and only transfers a revie
   expect((await host.request('GET', 'projects/' + project_id + '/meetings')).body).toHaveLength(1)
   const revision = await post('meetings', { project_id, text: '@总控 修订规划', conversation_id: handoff.body.conversation_id })
   const reviewed = await wait(revision.body.id)
+  expect(reviewed.linked_task).toMatchObject({ revision: 1, status: '等待计划确认' })
+  expect(host.store.cluster.groups.get(task.id)?.plan_id).toBe(task.plan_id)
+  expect(host.orchestrator.meetings.list(project_id, owner).find(room => room.id === reviewed.id))
+    .toMatchObject({ draft_version: reviewed.draft_version, draft_at: reviewed.draft_history?.at(-1)?.at })
   const update = { action: 'confirm', expected_version: reviewed.version, task_version: reviewed.task_version }
   expect((await post('meetings/' + reviewed.id, { ...update, task_version: 999 })).status).toBe(409)
   expect((await post('meetings/' + reviewed.id, update)).body.task_id).toBe(task.id)
   expect(host.store.cluster.groups.list()).toHaveLength(1)
+  await vi.waitFor(() => expect(host.store.cluster.groups.get(task.id)?.stage).toBe('awaiting_plan_approval'))
+  const before = host.store.cluster.groups.get(task.id)!
+  const linked = host.orchestrator.meetings.inviteFromMaster({ project_id, task_id: task.id, topic: '后续讨论' },
+    { actor: owner, idempotency_key: 'task-note' }).meeting
+  expect((await wait(linked.id)).return_result?.status).toBe('sent')
+  const firstNote = host.orchestrator.memory.context(task.id, owner).recent.find(e => e.meeting_id === linked.id)!
+  host.store.memory.summaries.add({
+    id: crypto.randomUUID(), task_group_id: task.id, scope: '@master', revision: 1, through_seq: firstNote.seq,
+    source_ids: [firstNote.seq], items: [{ category: 'decision', text: '旧摘要不得复用', source_ids: [firstNote.seq] }],
+    input_hash: 'fixture', hash: 'fixture', created_at: firstNote.at, runtime: 'antigravity_cli', model: 'fixture',
+    thread_id: 'fixture', turn_id: 'fixture', job_id: 'fixture', configuration_hash: 'fixture',
+  })
+  run.mockImplementation(async () => reply({ ...ready, draft: '未确认的新建议' }))
+  await post('meetings/' + linked.id, { action: 'continue', expected_version: get(linked.id).version })
+  expect((await wait(linked.id)).conclusion_version).toBe(2)
+  expect(host.store.cluster.groups.get(task.id)?.plan_id).toBe(before.plan_id)
+  const memory = host.orchestrator.memory.context(task.id, owner)
+  expect(memory.summaries[0]?.items).toEqual([])
+  const notes = memory.recent.filter(e => e.meeting_id === linked.id)
+  expect(notes.map(e => e.conclusion_version)).toEqual([2])
+  expect(notes[0]?.content).toContain('未确认的新建议')
 })
 it('supports mention-only discussion, returning a non-authorizing note and deleting the meeting', async () => {
   const run = vi.fn<Reasoner['run']>(async () => reply(ready))
@@ -105,4 +130,32 @@ it.each([project_id, undefined])('promotes ordinary chat through the engine with
   expect(task.grant_id).toBeUndefined()
   expect(host.orchestrator.conversations.get(body.conversation.id, owner).task_id).toBe(task.id)
   expect(JSON.parse(run.mock.calls[0]![1]).available_agents.map((a: {id:string}) => a.id)).not.toContain('planner')
+})
+
+it('supersedes only successful returns and retries a failed done without reusing a stale draft', async () => {
+  let answer = ready
+  const run = vi.fn<Reasoner['run']>(async role => ({ ...reply(answer), thread_id: role }))
+  host = clusterHost({ run })
+  const chats = host.orchestrator.conversations
+  const chat = chats.create({ project_id }, { actor: owner, idempotency_key: 'chat' }).conversation
+  const { meeting: { id } } = host.orchestrator.meetings.inviteFromMaster({
+    project_id, conversation_id: chat.id, topic: '校验方案',
+  }, { actor: owner, idempotency_key: 'invite' })
+  const command = async (action: string) => (await post('meetings/' + id, { action, expected_version: get(id).version })).body
+  expect((await wait(id)).return_result).toEqual({ mode: 'auto', status: 'sent' })
+  expect((await command('return')).return_result).toEqual({ mode: 'manual', status: 'unchanged' })
+  answer = { ...ready, draft: '修订后的草稿' }
+  await command('continue')
+  expect((await wait(id)).conclusion_version).toBe(2)
+  const failed = vi.spyOn(chats, 'addMeetingNote').mockImplementationOnce(() => { throw Error('private detail') })
+  answer = { next: 'done', draft: '', text: '共识是取消方案，分歧与未验证事项均无。' }
+  await command('continue')
+  expect((await wait(id, 'idle')).return_result).toMatchObject({ status: 'failed', reason: '写入原对话失败，请重试。' })
+  failed.mockRestore()
+  expect(chats.meetingContext(chat)).toHaveLength(1)
+  expect(chats.meetingContext(chat)[0]?.text).toContain('修订后的草稿')
+  expect((await command('return')).return_result).toEqual({ mode: 'manual', status: 'sent' })
+  expect(chats.meetingContext(chat).map(row => row.text)).toEqual([expect.stringContaining(answer.text)])
+  expect(host.store.memory.entries.list(chat.id, '', 0, 10).map(e => [e.conclusion_version, e.superseded_by]))
+    .toEqual([[1, 2], [2, 3], [3, undefined]])
 })

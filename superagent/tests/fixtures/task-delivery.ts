@@ -11,7 +11,7 @@ import { ClusterSettings } from '../../src/cluster/configuration.ts'
 import type { PlanStep, TaskGroupDetail } from '../../src/cluster/model.ts'
 
 export const deliveryIdentity = () => ({ actor: 'local-owner', idempotency_key: crypto.randomUUID() })
-export function deliveryHost(adapter: Reasoner) {
+export function deliveryHost(adapter: Reasoner, live?: { path: string; model: string }) {
   const base = resolve('.cache/delivery-workspaces'); mkdirSync(base, { recursive: true })
   const directory = mkdtempSync(join(base, 'acceptance-')), filename = join(directory, 'orchestrator.sqlite'), store = new Store(filename)
   const effects = new Effects(store, new HealthBoard()), dispatcher = new NativeDispatcher(store, effects,
@@ -22,17 +22,17 @@ export function deliveryHost(adapter: Reasoner) {
     scope: { scope: () => ({ listened: false, reason: 'local' }) }, assessor: { request: deny }, outbox: { send: deny, status: () => undefined, withdraw: () => {} } })
   dispatcher.attach(engine)
   const settings = new ClusterSettings(store)
-  settings.saveRuntime('codex_app_server', { expected_version: 0, path: process.execPath, model: 'controlled', api_key_env: '' }, deliveryIdentity())
+  settings.saveRuntime('codex_app_server', { expected_version: 0, path: live?.path ?? process.execPath, model: live?.model ?? 'controlled', api_key_env: '' }, deliveryIdentity())
   store.cluster.projects.add({ id: 'delivery-project', name: '交付测试', owner: 'local-owner', created_at: new Date().toISOString(), working_directory: directory })
   function prepare(steps: PlanStep[] = [
     { id: 'build', role: 'executor', title: '制作成果', acceptance: '生成实际文件', depends_on: [] },
     { id: 'verify', role: 'verifier', title: '独立验收', acceptance: '核对文件及需求', depends_on: ['build'] },
   ], existing?: TaskGroupDetail, tools = ['native'], maxWorkers = 1) {
-    let detail = existing ?? engine.createTaskGroup({ title: '完整交付', goal: '制作并独立核查成果，通过后自动完成并由总控汇报', project_id: 'delivery-project' }, deliveryIdentity())
+    let detail = existing ?? engine.createTaskGroup({ title: '完整交付', goal: '制作并独立核查成果，通过后自动完成并由总控汇报', project_id: 'delivery-project', ...(live ? { permission_mode: 'auto' as const } : {}) }, deliveryIdentity())
     detail = engine.saveTaskPlan(detail.task.id, { expected_version: detail.task.version, steps }, deliveryIdentity())
     detail = engine.approveTaskStage(detail.task.id, { expected_version: detail.task.version, stage: 'plan', target_hash: detail.plan!.hash, decision: 'approve' }, deliveryIdentity())
     detail = engine.saveTaskEnvelope(detail.task.id, { expected_version: detail.task.version, runtime: 'agent_profiles', working_directory: directory,
-      tools, network_access: true, external_data: '仅合成验收内容', max_workers: maxWorkers }, deliveryIdentity())
+      tools, network_access: !live, external_data: '仅合成验收内容', max_workers: maxWorkers }, deliveryIdentity())
     return engine.approveTaskStage(detail.task.id, { expected_version: detail.task.version, stage: 'execution', target_hash: detail.envelope!.hash, decision: 'approve' }, deliveryIdentity())
   }
   return { store, engine, dispatcher, effects, directory, filename, settings, prepare,

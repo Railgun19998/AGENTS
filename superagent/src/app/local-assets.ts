@@ -6,6 +6,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { gzipSync } from 'node:zlib'
 
 interface Asset { stamp: string; data: Buffer; hash: string; gzip?: Buffer }
+/** Serves local application assets. */
 export class LocalAssets {
   private readonly files = new Map<string, Asset>()
   constructor(private readonly directory: string) {}

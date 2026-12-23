@@ -95,7 +95,7 @@ it('loads completed members before a global 200-event window and retains them on
   expect(snapshot.events).toHaveLength(200)
   expect(snapshot.events.some(row => row.data.agent_id === 'researcher')).toBe(false)
   vi.stubGlobal('fetch', async (path: string, init: RequestInit = {}) => {
-    const url = new URL(path, 'http://127.0.0.1'); paths.push(url)
+    const url = new URL(path, 'http://127.0.0.1'); if (url.pathname.endsWith('/activity')) paths.push(url)
     expect(init.method).toBe('GET')
     const result = await host!.request('GET', path, undefined, Object.fromEntries(new Headers(init.headers).entries()))
     return new Response(JSON.stringify(result.body), { status: result.status })
@@ -134,7 +134,7 @@ it('reports an incomplete history and retries from the last successful page with
   for (let index = 0; index < 350; index++) host.store.cluster.events.add({ ...event(0, 'planning.started'), task_group_id: id })
   let calls = 0
   vi.stubGlobal('fetch', async (path: string, init: RequestInit = {}) => {
-    if (++calls === 2) return new Response(JSON.stringify({ error: '分页连接中断' }), { status: 503 })
+    if (new URL(path, 'http://localhost').pathname.endsWith('/activity') && ++calls === 2) return new Response(JSON.stringify({ error: '分页连接中断' }), { status: 503 })
     const result = await host!.request('GET', path, undefined, Object.fromEntries(new Headers(init.headers).entries()))
     return new Response(JSON.stringify(result.body), { status: result.status })
   })
@@ -142,7 +142,7 @@ it('reports an incomplete history and retries from the last successful page with
     <TaskWorkRecords detail={host!.engine.taskGroup(id, 'local-owner')} /></PanelProvider>))
   await vi.waitFor(() => expect(container.querySelector('[role="alert"]')!.textContent).toContain('当前显示可能不全'))
   expect(seqs(container).length).toBeLessThan(351)
-  await act(async () => container.querySelector<HTMLButtonElement>('button')!.click())
+  await act(async () => container.querySelector<HTMLButtonElement>('[role="alert"] button')!.click())
   await vi.waitFor(() => expect(seqs(container)).toHaveLength(351))
   expect(container.querySelector('[role="alert"]')).toBeNull()
   expect(new Set(seqs(container)).size).toBe(351)

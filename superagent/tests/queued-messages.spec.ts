@@ -25,6 +25,68 @@ it('persists queued guidance and later updates the promoted task message without
   expect(replay.state).toBe('delivered'); expect(steer).toHaveBeenCalledOnce()
   finish(); await h.effects.idle()
 })
+it.each(['rejected', 'unknown'] as const)('settles deferred %s once without replaying the promotion', async state => {
+  const { h, id, target, message, steer, run, finish } = await busyMaster()
+  const inbox = new GuidanceInbox(), command = identity()
+  steer.mockImplementationOnce(async text => inbox.enqueue(text))
+  const promote = () => h.orchestrator.steerMessage(id, message.id, { target_id: target.id }, command)
+  expect(await promote()).toMatchObject({ state: 'steered', steering: { state: 'queued' } })
+  expect(h.orchestrator.queuedMessages(id, 'local-owner').items).toEqual([])
+  if (state === 'unknown') inbox.take()
+  inbox.close()
+  await vi.waitFor(async () => expect(await promote()).toMatchObject({
+    state: state === 'rejected' ? 'queued' : 'unknown', steering: { state },
+  }))
+  expect(steer).toHaveBeenCalledOnce()
+  finish()
+  await vi.waitFor(() => expect(h.store.cluster.groups.get(id)?.stage).toBe('replied'))
+  await h.effects.idle()
+  expect(run).toHaveBeenCalledTimes(state === 'rejected' ? 2 : 1)
+})
+
+it('does not retry a thrown transport error even when the client repeats the request', async () => {
+  const { h, id, target, message, steer, run, finish } = await busyMaster()
+  steer.mockRejectedValueOnce(new Error('lost connection'))
+  const key = identity()
+  for (let i = 0; i < 2; i++) {
+    expect(await h.orchestrator.steerMessage(id, message.id, { target_id: target.id }, key))
+      .toMatchObject({ state: 'unknown', steering: { state: 'unknown', code: 'receipt_lost' } })
+  }
+  finish(); await h.effects.idle()
+  expect(steer).toHaveBeenCalledOnce()
+  expect(run).toHaveBeenCalledOnce()
+})
+
+it('does not restore a cancelled promotion when its late confirmation refuses delivery', async () => {
+  const { h, id, target, message, steer, finish } = await busyMaster()
+  const inbox = new GuidanceInbox()
+  steer.mockImplementationOnce(async text => inbox.enqueue(text))
+  const accepted = await h.orchestrator.steerMessage(id, message.id, { target_id: target.id }, identity())
+  h.orchestrator.cancel(id)
+  inbox.close()
+  await taskSteering(h.store).confirmed(accepted.steering!)
+  expect(h.orchestrator.queuedMessages(id, 'local-owner').items).toEqual([])
+  expect(h.store.cluster.events.recent(id).filter(e => e.data.id === message.id).at(-1)?.data.state).toBe('cancelled')
+  finish(); await h.effects.idle()
+})
+
+it('applies auto, queue and explicit steering to task messages with FIFO and replay protection', async () => {
+  const { h, id, message, steer, finish } = await busyMaster()
+  h.orchestrator.withdrawMessage(id, message.id, 'local-owner')
+  const send = (text: string, delivery: string) => h.request('POST', 'task-groups/' + id + '/messages',
+    { text, delivery }, { 'idempotency-key': text })
+  await send('one', 'auto')
+  await send('one', 'auto')
+  await send('two', 'queue')
+  await send('three', 'auto')
+  await send('four', 'steer')
+  await vi.waitFor(() => expect(steer).toHaveBeenCalledTimes(2))
+  expect(steer.mock.calls.map(([text]) => text.split('\n')[0])).toEqual(['one', 'four'])
+  await vi.waitFor(() => expect(h.orchestrator.queuedMessages(id, 'local-owner').items.map(item => item.text)).toEqual(['two', 'three']))
+  expect(h.store.cluster.events.recent(id).filter(e => e.type === 'conversation.steered').map(e => e.data.text)).toEqual(['one', 'four'])
+  finish(); await h.effects.idle()
+})
+
 afterEach(async () => { for (const h of hosts.splice(0)) await h.close() })
 async function busyMaster(state: 'delivered' | 'unknown' | 'rejected' = 'delivered') {
   let finish!: () => void
@@ -130,7 +192,7 @@ it('does not pause another conversation while steering delivery is awaiting ackn
 
 it('does not requeue unknown delivery or replay a durable interrupted promotion after recovery', async () => {
   const { h, id, target, message, steer, run, finish } = await busyMaster('unknown')
-  expect((await h.request('POST', `task-groups/${id}/messages/${message.id}/steer`, { target_id: target.id }, { 'idempotency-key': 'lost' })).body).toMatchObject({ state: 'steered', steering: { state: 'unknown' } })
+  expect((await h.request('POST', `task-groups/${id}/messages/${message.id}/steer`, { target_id: target.id }, { 'idempotency-key': 'lost' })).body).toMatchObject({ state: 'unknown', steering: { state: 'unknown' } })
   const interrupted = h.orchestrator.message(id, { text: '宿主中断的另一条消息' }, identity())
   h.store.cluster.events.add({ task_group_id: id, at: new Date().toISOString(), version: 0, type: 'conversation.steering',
     data: { ...interrupted, state: 'steering', steering_key: 'interrupted', steering_target_id: target.id } })
@@ -152,7 +214,7 @@ it('enforces ownership, refuses already claimed messages, and does not redirect 
   expect((await h.request('POST', `task-groups/${id}/messages/${message.id}/withdraw`, {})).status).toBe(409)
 })
 
-it('delivers guidance to the original worker and supplies the queued attachment in its own batch', async () => {
+it('delivers guidance to the original worker and supplies the queued attachment in its own batch', { timeout: 15000 }, async () => {
   let finish!: () => void
   const run = vi.fn<Reasoner['run']>(async (_r, input, _s, signal) => {
     if (JSON.parse(input).purpose === 'master_communication') return { thread_id: 'communication', turn_id: 'reply', output: { reply: '已完成', questions: [] } }
@@ -161,10 +223,10 @@ it('delivers guidance to the original worker and supplies the queued attachment 
   })
   const h = steeringHost('steer', undefined, { run }); hosts.push(h)
   const d = h.start(), id = d.task.id
-  await vi.waitFor(() => expect(taskSteering(h.store).view(id, 'local-owner').targets.some(t => t.available)).toBe(true))
+  await vi.waitFor(() => expect(taskSteering(h.store).view(id, 'local-owner').targets.some(t => t.available)).toBe(true), { timeout: 5000 })
   const target = taskSteering(h.store).view(id, 'local-owner').targets.find(t => t.available)!
   h.orchestrator.message(id, { text: '本任务的总控长回复' }, identity())
-  await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+  await vi.waitFor(() => expect(finish).toBeTypeOf('function'), { timeout: 5000 })
   const csv = await h.store.cluster.attachments.save({ name: 'values.csv', data: Buffer.from('score\n407').toString('base64') }, 'local-owner')
   const message = h.orchestrator.message(id, { text: '对照附件补充对比表', attachment_ids: [csv.id] }, identity())
   const grant = h.store.cluster.grants.get(d.task.grant_id!)

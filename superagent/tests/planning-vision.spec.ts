@@ -1,5 +1,4 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readdirSync, readFileSync, rmSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -32,9 +31,8 @@ it.each(['plan', 'task_message', 'diagnostic', 'chat'] as const)('reuses ACP ima
   expect(prompt.prompt[0].text).toContain('scan.pdf')
   expect(prompt.prompt.slice(1).map((block: any) => block.mimeType)).toEqual(['image/png', 'image/png', 'image/png'])
   const rules = join(directory, 'agy-rules-v1', readdirSync(join(directory, 'agy-rules-v1')).find(name => name.startsWith('v1-'))!)
-  const guard = join(rules, '.agents/deny-tools.cjs')
-  for (const name of ['read_file', 'run_command', 'send_message', 'finish'])
-    expect(JSON.parse(execFileSync(process.execPath, [guard], { encoding: 'utf8', input: JSON.stringify({ toolCall: { name } }) })).decision).toBe('deny')
+  const profile = readFileSync(join(rules, '.agents/agents/cluster-text.md'), 'utf8')
+  expect(profile.split('---')[1]?.match(/^tools:.*$/gm)).toEqual(['tools: [finish]'])
 })
 it('accepts later image guidance in the same ACP session even when planning started with text', async () => {
   const { reasoner } = fixture('guidance'), config = { ...configuration(), attachments: [] }
@@ -72,9 +70,11 @@ it.each(['tool', 'tool-update', 'permission'])('still refuses current ACP %s req
   await expect(reasoner.run('orchestrator', 'New message', {}, new AbortController().signal, config)).rejects.toThrow('无工具推理')
   expect(existsSync(join(directory, 'agy-stable', 'prompt-1.json'))).toBe(true)
 })
-it.each(['missing-hook', 'no-image'])('withholds the goal when the %s capability is unavailable', async scenario => {
-  const { directory, reasoner } = fixture(scenario)
-  await expect(reasoner.run('orchestrator', 'Private goal', {}, new AbortController().signal, configuration())).rejects.toThrow(scenario === 'missing-hook' ? '未发送用户目标' : '未声明支持图片')
+it.each(['missing-profile', 'missing-text-profile', 'no-image'])('withholds the goal when the %s capability is unavailable', async scenario => {
+  const textOnly = scenario === 'missing-text-profile'
+  const { directory, reasoner } = fixture(textOnly ? 'missing-profile' : scenario)
+  const config = textOnly ? { ...configuration(), attachments: [] } : configuration()
+  await expect(reasoner.run('orchestrator', 'Private goal', {}, new AbortController().signal, config)).rejects.toThrow(scenario === 'no-image' ? '未声明支持图片' : '尚未发送')
   expect(readdirSync(directory).some(name => existsSync(join(directory, name, 'prompt-1.json')))).toBe(false)
 })
 it.each(['plan', 'task_message'] as const)('passes Claude original image and PDF sources in tool-free %s', async purpose => {

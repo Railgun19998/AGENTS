@@ -15,6 +15,13 @@ export const MeetingCheckSchema = z.object({
   command: z.string().trim().min(1).max(6000).regex(/^[^\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]+$/),
 }).strict()
 export type MeetingCheck = z.infer<typeof MeetingCheckSchema>
+export function recoveryCheck(input: MeetingCheck, output: Awaited<ReturnType<typeof runMeetingCheck>>, secrets: string[]) {
+  const stream = (value?: { text: string; truncated: boolean }) => value && ({
+    text: redactText(value.text, { secrets }).slice(0, 2000), truncated: value.truncated || value.text.length > 2000,
+  })
+  return { command: redactText(input.command, { secrets }).slice(0, 160), status: output.status, message: output.message,
+    exit_code: output.exit_code ?? null, stdout: stream(output.stdout), stderr: stream(output.stderr) }
+}
 export interface CheckView {
   id: string
   description: string
@@ -33,8 +40,18 @@ export function safeCheck(input: MeetingCheck, secrets: readonly string[]): bool
   return [input.command, input.description].every(s => redactText(s, { secrets }) === s)
 }
 
+export function checkDiagnostic(stderr: string) {
+  if (/\bpnpm\b/i.test(stderr) && /CommandNotFoundException|not recognized|not found|无法将|无法识别/i.test(stderr))
+    return '当前沙箱或 Conda 环境无法解析 pnpm。请核对该环境 PATH、pnpm 入口及 Corepack 已缓存版本，未自动安装或重试。'
+  if (/CommandNotFoundException|command not found/i.test(stderr))
+    return '测试命令无法解析，请核对沙箱或 Conda 环境的 PATH 和工具安装情况。'
+}
+
 export async function runMeetingCheck(input: MeetingCheck, directory: string, environment: ProjectEnvironment | undefined,
-  signal: AbortSignal, live: () => void, secrets: readonly string[]) {
+  signal: AbortSignal, live: () => void, secrets: readonly string[]): Promise<{
+    status: string; message?: string; exit_code?: number | null
+    stdout?: { text: string; truncated: boolean }; stderr?: { text: string; truncated: boolean }
+  }> {
   if (environment?.kind === 'docker') throw new Error('需要只读项目挂载')
   await verifyEnvironment(environment, directory, false, true, signal)
   live()
@@ -70,7 +87,8 @@ export async function runMeetingCheck(input: MeetingCheck, directory: string, en
       const bounded = (stream?: { text: string; truncated: boolean }) => stream && ({
         text: stream.text.slice(0, 6000), truncated: stream.truncated || stream.text.length > 6000,
       })
-      return { status, exit_code: output.exitCode ?? null, stdout: bounded(output.stdout), stderr: bounded(output.stderr) }
+      const message = status === 'failed' ? checkDiagnostic(output.stderr?.text ?? '') : undefined
+      return { status, message, exit_code: output.exitCode ?? null, stdout: bounded(output.stdout), stderr: bounded(output.stderr) }
     } finally { await tools.close() }
   } finally {
     rmSync(scratch, { recursive: true, force: true, maxRetries: 2 })

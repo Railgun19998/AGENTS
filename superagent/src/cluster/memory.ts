@@ -1,3 +1,4 @@
+import { currentItems } from './memory-source.ts'
 /** Host-owned memory lifecycle: original retention, scoped retrieval, master compaction and explicit cross-ticket handoffs. */
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
@@ -159,7 +160,8 @@ export class TaskMemory {
       const base = this.store.memory.summaries.latest(id, scope)
       const pending = this.store.memory.entries.list(id, scope === MASTER_MEMORY_SCOPE ? undefined : scope, base?.through_seq ?? 0, 1000)
       if (!pending.length || !force && pending.length <= 32 && pending.reduce((sum, entry) => sum + entry.content.length, 0) <= MEMORY_BATCH_CHARS) return
-      const candidates = pending
+      const candidates = pending.filter(entry => !entry.superseded_by)
+      if (!candidates.length) return
       const selected: MemoryEntry[] = []
       let chars = 0
       for (const entry of candidates) {
@@ -234,6 +236,10 @@ export class TaskMemory {
     }
     return entry
   }
+  private currentSummary(summary: MemorySummary) {
+    const items = currentItems(this.store, summary.items)
+    return items === summary.items ? summary : { ...summary, items, hash: digest({ items }) }
+  }
   segments(head: MemorySummary): MemorySummary[] {
     const segments = [head]
     let current = head
@@ -243,7 +249,7 @@ export class TaskMemory {
         throw new MemoryFailure('历史摘要分段缺失或版本无效')
       segments.push(prior); current = prior
     }
-    return segments.reverse()
+    return segments.reverse().map(segment => this.currentSummary(segment))
   }
   context(id: string, actor: string, ticketId?: string): MemoryContext {
     const group = this.group(id, actor)
@@ -253,13 +259,14 @@ export class TaskMemory {
     for (const scope of ticketId ? ['', ticketId] : [MASTER_MEMORY_SCOPE]) {
       const summary = this.store.memory.summaries.latest(id, scope)
       if (summary) summaries.push(...this.segments(summary))
-      pending.push(...this.store.memory.entries.list(id, scope === MASTER_MEMORY_SCOPE ? undefined : scope, summary?.through_seq ?? 0, Number.MAX_SAFE_INTEGER))
+      pending.push(...this.store.memory.entries.list(id, scope === MASTER_MEMORY_SCOPE ? undefined : scope, summary?.through_seq ?? 0, Number.MAX_SAFE_INTEGER).filter(entry => !entry.superseded_by))
     }
     // Native runtimes carry and compact their own transcript; never trim task history at a fixed character budget.
+    const conclusionSeq = this.store.db.prepare("SELECT MAX(seq) AS seq FROM cluster_memory_entry WHERE group_id=? AND entry_key GLOB 'meeting:*'").get(id)?.seq
     const recent = pending.sort((a, b) => a.seq - b.seq)
     const grant = group.grant_id && this.store.cluster.grants.get(group.grant_id)
     const activeScope = !ticketId || group.ticket_ids.includes(ticketId) && !this.store.tickets.get(ticketId)?.ended
-    return { schema_version: 1, task_group_id: id, ...ticketId ? { ticket_id: ticketId } : {}, trust: 'context', goal: group.goal,
+    return { schema_version: 1, task_group_id: id, ...(conclusionSeq ? { conclusion_seq: Number(conclusionSeq) } : {}), ...ticketId ? { ticket_id: ticketId } : {}, trust: 'context', goal: group.goal,
       authoritative_state: { version: group.version, stage: group.stage, plan_hash: this.store.cluster.plans.get(group.plan_id ?? '')?.hash,
         execution_scope_approved: !!grant && !grant.revoked_at && !ended(group) && activeScope }, summaries, recent,
       omitted: pending.length - recent.length, complete: pending.length === recent.length, read: 'task-groups/' + id + '/memory' }
@@ -297,7 +304,7 @@ export class TaskMemory {
       job.configuration_hash = digest(configuration); this.store.memory.jobs.save(job)
       const compact = job.kind === 'compact'
       const instructions = MEMORY_INSTRUCTIONS + `输出整个 JSON（含引用和标点）不得超过 ${MEMORY_OUTPUT_LIMIT} 个 UTF-16 代码单元，目标不超过 10000。合并重复事实，保留 previous_summary 及本批全部来源编号。此前已归档的分段由宿主独立保留，无需重写。`
-      let previous = base && (JSON.stringify({ items: base.items }).length >= 12000 || base.items.length + entries.length > 100) ? undefined : base
+      let previous = base && (JSON.stringify({ items: base.items }).length >= 12000 || base.items.length + entries.length > 100) ? undefined : base && this.currentSummary(base)
       const valid = () => this.store.memory.jobs.get(jobId)?.state === 'running' && (!parentValid || parentValid())
         && (!job!.parent_job_id || generation() === started)
         && (!compact || this.store.memory.summaries.latest(group.id, job!.scope)?.id === job!.base_id)

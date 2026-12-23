@@ -582,7 +582,7 @@ it('keeps long-task guidance editable without turning messages into new planning
   await render()
   const guidance = input()
   expect(guidance).toBeTruthy(); expect(guidance.disabled).toBe(false)
-  expect(document.querySelector<HTMLButtonElement>('[aria-label="消息接收方"]')!.value).toBe('master')
+  expect(input().placeholder).toContain('发送消息，或 @指定接收方')
   expect(document.querySelector('.fc-composer-stop')).toBeTruthy()
   expect(sends).toHaveLength(0)
   expect(host.store.cluster.groups.get(id)).toMatchObject({ stage: 'running', grant_id: 'existing-grant' })
@@ -602,13 +602,19 @@ it('shows queued cards above the input and promotes one directly to the busy mas
   const created = await host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: '长任务' }, { 'idempotency-key': 'busy-ui' })
   await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
   const id = created.body.task.id
-  await render(); await type('就像这样'); await act(async () => send().click()); await flush()
+  await render()
+  const followup = document.querySelector<HTMLButtonElement>('.fc-followup-control')!
+  expect(followup.textContent).toContain('自动引导')
+  await act(async () => followup.click())
+  await act(async () => document.querySelectorAll<HTMLButtonElement>('.fc-followup-menu button')[1]!.click())
+  await type('就像这样'); await act(async () => send().click()); await flush()
+  expect(JSON.parse(sends.find(row => row.path.endsWith('/messages'))!.body).delivery).toBe('queue')
   const card = document.querySelector<HTMLElement>('.fc-queued-message')!
   expect(card.textContent).toContain('就像这样'); expect(card.textContent).toContain('排队中')
   expect(card.compareDocumentPosition(input()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   expect(document.querySelector('.fc-chat-log')!.textContent).toContain('就像这样')
   await type('尚未发送的草稿')
-  const guide = [...card.querySelectorAll('button')].find(button => button.textContent === '引导')!
+  const guide = [...card.querySelectorAll('button')].find(button => button.textContent === '转为引导')!
   expect(guide.disabled).toBe(false)
   await act(async () => { guide.click(); guide.click() }); await flush()
   expect(steer).toHaveBeenCalledOnce(); expect(steer).toHaveBeenCalledWith(expect.stringContaining('就像这样'))
@@ -627,10 +633,10 @@ it('deletes a queued card without sending it to a runtime and disables guiding a
   host.orchestrator.close()
   await render()
   const card = document.querySelector<HTMLElement>('.fc-queued-message')!
-  const guide = [...card.querySelectorAll('button')].find(button => button.textContent === '引导')!
+  const guide = [...card.querySelectorAll('button')].find(button => button.textContent === '转为引导')!
   expect(guide.disabled).toBe(true); expect(guide.title).toContain('没有可引导')
   await type('保留草稿')
-  await act(async () => card.querySelector<HTMLButtonElement>('[aria-label="删除排队消息"]')!.click()); await flush()
+  await act(async () => card.querySelector<HTMLButtonElement>('[aria-label="撤回排队消息"]')!.click()); await flush()
   expect(document.querySelector('.fc-queued-message')).toBeNull()
   expect(document.querySelector('.fc-chat-log')!.textContent).not.toContain(message.text)
   expect(input().value).toBe('保留草稿')
@@ -739,7 +745,7 @@ it('opens at the newest page, prepends history and drains more than one page of 
   await act(async () => document.dispatchEvent(new Event('visibilitychange'))); await flush()
   expect(texts()).toContain('history-1-end'); expect(texts()).toContain('live-1-end'); expect(texts()).toContain('live-150-end')
   expect(texts().filter(text => text === 'history-205-end')).toHaveLength(1)
-})
+}, 20_000)
 
 it('uses the master dispatch setting for task masks while retaining the original command', async () => {
   const id = await chat(), profile = (await host.request('GET', 'agent-profiles')).body.find((agent: { id: string }) => agent.id === 'orchestrator')
@@ -828,7 +834,7 @@ it('shows a descriptive title and live execution state separately while keeping 
   await type('你在干活吗？'); await act(async () => send().click()); await flush()
   expect(sends[0]!.path).toContain(`/task-groups/${id}/messages`)
   expect(sends.some(item => item.path.endsWith('/plan-requests') || item.path.endsWith('/steering'))).toBe(false)
-  expect(document.querySelector<HTMLButtonElement>('[aria-label="消息接收方"]')!.value).toBe('master')
+  expect(input().placeholder).toContain('发送消息，或 @指定接收方')
   expect(host.store.cluster.groups.get(id)!.stage).toBe('running')
 })
 

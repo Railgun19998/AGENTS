@@ -258,7 +258,8 @@ describe('work item and chat isolation', () => {
   it('numbers concurrent work items by plan position and increments only the retried attempt', async () => {
     const waiting = new Map<string, () => void>(), contexts: { id: string; attempt: number }[] = []
     const worker: Reasoner = { supportsSteering: true, run: async (_r, input, _f, _s, config, session, observe) => {
-      const step = JSON.parse(input).work_item, attempt = contexts.filter(value => value.id === step.id).length + 1
+      const step = JSON.parse(input).work_item ?? { id: session!.resumed_thread }
+      const attempt = contexts.filter(value => value.id === step.id).length + 1
       contexts.push({ id: step.id, attempt })
       session!.event('session.started', { thread_id: step.id })
       observe?.({ thread_id: step.id, turn_id: 'turn', steer: async () => ({ state: 'delivered', code: 'ok', message: 'ok' }) })

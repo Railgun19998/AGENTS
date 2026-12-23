@@ -56,7 +56,7 @@ it('keeps deferred steering rejection in its original queue position and never r
   expect(host.store.db.prepare('SELECT seq FROM effect WHERE kind=? AND key=?').get('conversation_message', mid)!.seq).toBe(before)
   unknown = true
   await host.request('POST', `conversations/${id}/messages`, { text: '不能重发', delivery: 'steer' }, headers())
-  await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages.at(-1)?.steering?.state).toBe('unknown'))
+  await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages.at(-1)).toMatchObject({ state: 'unknown', steering: { state: 'unknown' } }))
   finish()
   await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(3))
   expect(run.mock.calls.map(call => JSON.parse(call[1]).goal)).toEqual(['原请求', '被拒绝的跟进', '后面的排队'])
@@ -99,8 +99,9 @@ it('guides an ordinary chat once, updates its confirmation and withdraws unsent 
   finish()
   await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages[0]?.state).toBe('replied'))
   await host.request('POST', `conversations/${id}/messages`, { text: '下一轮' }, headers()); await settled(id)
-  const context = JSON.parse(run.mock.calls[1]![1]).conversation
-  expect(context).toEqual([])
+  const context = JSON.parse(run.mock.calls[1]![1])
+  expect(context.conversation).toBeUndefined()
+  expect(context.native_context_delta.reset_results).toBe(true)
   expect(run.mock.calls[1]![5]?.resumed_thread).toBe('chat-thread')
   expect(JSON.stringify(host.orchestrator.conversations.page(id, 'local-owner').messages)).toContain('补充要求')
   expect(run).toHaveBeenCalledTimes(2); expect(host.store.cluster.groups.list()).toEqual([])
@@ -257,9 +258,10 @@ it('runs project and unassigned chats independently while keeping each chat in o
   } finally { finish(reply('第一轮结果')) }
   await settled(id)
   const followup = JSON.parse(run.mock.calls.find(call => JSON.parse(call[1]).goal === '项目后续0')![1])
-  expect(followup.conversation).toEqual([])
+  expect(followup.conversation).toBeUndefined()
+  expect(followup.native_context_delta.reset_results).toBe(true)
   expect(run.mock.calls.find(call => JSON.parse(call[1]).goal === '项目后续0')![5]?.resumed_thread).toBe('chat-thread')
-  expect(followup.conversation.some((entry: { text: string }) => entry.text === '项目外独立问题')).toBe(false)
+  expect(JSON.stringify(followup)).not.toContain('项目外独立问题')
 })
 it('stops only the selected chat and closes all remaining concurrent calls on shutdown', async () => {
   const calls: { goal: string; signal: AbortSignal; finish(value: ReturnType<typeof reply>): void }[] = []
@@ -365,8 +367,11 @@ it('marks interrupted replies visibly, preserves queued messages, and drops late
   expect(host.orchestrator.conversations.page(id, 'local-owner').messages[0]?.reply).toBeUndefined()
   const message = { ...first.body.messages[0], state: 'running' }
   host.store.set('master-chat-message:' + id + ':' + message.id, message)
+  const interrupted = { ...message, seq: 2, id: crypto.randomUUID(), state: 'steering', steering_key: 'pending' }
+  host.store.set('master-chat-message:' + id + ':' + interrupted.id, interrupted)
   host.orchestrator.conversations.recover()
   expect(host.orchestrator.conversations.page(id, 'local-owner').messages[0]?.error).toContain('中断')
+  expect(host.store.get('master-chat-message:' + id + ':' + interrupted.id)).toMatchObject({ state: 'unknown' })
 })
 it('pages exact original messages without truncating the persisted history', async () => {
   host = clusterHost()

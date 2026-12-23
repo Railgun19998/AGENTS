@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { PlanningProbe } from '../src/cluster/planning-probe.ts'
+import { fixedVolume, PlanningProbe } from '../src/cluster/planning-probe.ts'
 import { clusterHost } from './fixtures/cluster.ts'
 import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import { AgyReasoner } from '../src/executor/adapters/agy-reasoner.ts'
@@ -16,6 +16,19 @@ import { docx, xlsx, pptx } from './fixtures/office.ts'
 import { scanPdf } from './fixtures/scan-pdf.ts'
 import { createCanvas } from '@napi-rs/canvas'
 import { attachmentImages } from '../src/cluster/attachments.ts'
+
+it('accepts secondary fixed volumes and rejects UNC, mappings, aliases and unknown drives', () => {
+  const volume = (target: string, type: number) => ({
+    query: (_drive: string, buffer: Buffer) => buffer.write(target + '\0', 'utf16le'),
+    type: () => type,
+  })
+  const local = '\\Device\\HarddiskVolume12'
+  expect(fixedVolume('D:\\', volume(local, 3))).toBe(true)
+  for (const code of [0, 1, 2, 4, 5, 6]) expect(fixedVolume('X:\\', volume(local, code))).toBe(false)
+  for (const target of ['\\Device\\Mup\\server', '\\??\\C:\\alias', '\\Device\\LanmanRedirector', ''])
+    expect(fixedVolume('X:\\', volume(target, 3))).toBe(false)
+  expect(fixedVolume('\\\\server\\share\\', volume(local, 3))).toBe(false)
+})
 
 const io = vi.hoisted(() => ({ beforeOpen: undefined as (() => void) | undefined,
   afterRead: undefined as (() => void) | undefined, reads: 0 }))

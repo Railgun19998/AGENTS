@@ -22,13 +22,13 @@ import type { Conversation } from '../cluster/conversations.ts'
 import { qqDeliveryLabel } from '../cluster/qq-model.ts'
 import { AgentAvatar } from './agent-avatar.tsx'
 import { useMessageOutbox } from './message-outbox.ts'
-import { steeringLabel } from './steering-status.ts'
+import { messageLabels, steeringLabel } from './steering-status.ts'
 import type { AssistantMessage } from '../cluster/assistant-messages.ts'
 import type { ProgressBroadcast } from '../cluster/progress-broadcast.ts'
 import { progressPreview, startupNotice } from './conversation-feed.ts'
 import type { ChatMessage } from './chat-message.ts'
 import { HybridContextDrawer } from './context-drawer.tsx'
-import { InvitedMeetingCard } from './meetings.tsx'
+import { InvitedMeetingCard, TaskMeetingNotice } from './meetings.tsx'
 import type { Consultation } from '../cluster/consultations.ts'
 export type { ChatMessage } from './chat-message.ts'
 
@@ -37,7 +37,6 @@ const EVENTS: Record<string, string> = { 'planning.queued': '已收到指令', '
   'plan.revised': '保存了正式计划，等待确认', 'execution.prepared': '保存了执行范围，等待确认',
   'execution.blocked': '执行启动检查受阻', 'orchestrator.notice_failed': '总控故障说明暂不可用',
   'approval.approved': '已确认阶段', 'approval.rejected': '已退回修改', 'task.cancelling': '正在终止任务', 'task.cancelled': '已终止任务并撤销授权' }
-const DELIVERY = { pending: '正在发送引导', queued: '排队中', delivered: '运行时已接收', rejected: '未送达', unknown: '接收结果未知' }
 export function orchestratorName(profiles?: readonly AgentProfile[]): string {
   return profiles?.find(profile => profile.id === 'orchestrator')?.name.trim() || roleName('orchestrator')
 }
@@ -51,7 +50,7 @@ export function assistantChatMessage(message: AssistantMessage): ChatMessage {
     source: '助手消息 ' + message.id + ' · 输入 ' + message.input_id, busy: message.state === 'streaming',
     status: message.state === 'interrupted' ? '答复生成已中断，已产生正文保留' : undefined }
 }
-const MESSAGE_STATE = { queued: '总控已接收 · 排队中', running: '总控正在处理', replied: '总控已回复', failed: '总控回复失败', unknown: '处理结果未知', cancelled: '已停止处理', steering: '正在引导', steered: '已转为引导', withdrawn: '已删除排队消息' }
+const MESSAGE_STATE = { queued: messageLabels.queued, running: '总控正在处理', replied: '总控已回复', failed: '总控回复失败', unknown: messageLabels.unknown, cancelled: '已停止处理', steering: messageLabels.steering, steered: '已转为引导', withdrawn: messageLabels.withdrawn }
 const CONTROL_STATE = { dispatch_verification: '已申请只读补验', replan: '已提交本任务计划调整，新计划需确认', resume: '已通过原授权校验并提交恢复',
   approve_plan_and_execution: '已确认计划与执行范围并提交执行',
   pause: '已暂停任务，保留原计划与授权', stop: '已提交终止任务', approve_plan: '已确认当前计划', approve_execution: '已确认当前执行范围',
@@ -75,8 +74,30 @@ function original(entry: MemoryEntry, profiles: readonly AgentProfile[], content
     kind: entry.kind === 'plan' ? '工作计划' : user ? '用户消息' : '角色消息', user, blocks: entry.blocks, fileChangesRef: entry.file_changes_ref, source: '原文 #' + entry.seq }
 }
 /** Reassemble ordered plan memory parts for display without changing the saved originals. */
+export function conclusionCards(rows: { id: string; version: number; text: string; at: string; order: number; key: string; replaced?: number }[]): ChatMessage[] {
+  const groups = new Map<string, Map<number, typeof rows[number]>>()
+  for (const row of rows) {
+    const versions = groups.get(row.id) ?? new Map<number, typeof row>()
+    groups.set(row.id, versions)
+    const part = versions.get(row.version)
+    if (part) part.text += row.text
+    else versions.set(row.version, { ...row })
+  }
+  return [...groups.values()].flatMap(versions => {
+    const ordered = [...versions.values()].sort((a, b) => a.version - b.version)
+    const latest = ordered.pop()!
+    if (latest.replaced) return []
+    return [{ key: latest.key, sourceKey: latest.key, order: latest.order, at: latest.at, author: '会议室',
+      text: latest.text, kind: '讨论结论 v' + latest.version, source: '会议结论', conclusionHistory: ordered }]
+  })
+}
 function originalMessages(entries: MemoryEntry[], profiles: readonly AgentProfile[]): ChatMessage[] {
   const messages: ChatMessage[] = [], plans = new Map<string, { entry: MemoryEntry; offset: number }[]>()
+  messages.push(...conclusionCards(entries.flatMap(entry => {
+    const id = entry.meeting_id ?? /^meeting:([^:]+):/.exec(entry.key)?.[1]
+    return !entry.scope && entry.actor === 'meeting' && id ? [{ id, version: entry.conclusion_version ?? 1,
+      replaced: entry.superseded_by, text: entry.content, at: entry.at, order: entry.seq, key: 'memory:' + entry.seq }] : []
+  })))
   const planVisuals = entries.filter(entry => !entry.scope && entry.kind === 'agent.reply' && entry.key.startsWith('plan-visual:'))
   const merged = new Set<number>()
   for (const entry of entries) {
@@ -148,11 +169,12 @@ function eventMessages(event: ClusterEvent, profiles: AgentProfile[], projectId?
     const sent: ChatMessage = { ...base, key: 'message:' + message.id, at: message.created_at, author: '你', recipient: steered ? steered.target.label : masterName,
       recipientAgentId: steered ? steered.target.agent_id : 'orchestrator',
       text: message.text, user: true, kind: message.qq ? '来自 QQ' : '用户消息', pending: ['queued', 'steering', 'withdrawn'].includes(message.state), busy: message.state === 'running',
-      status: (message.steering && message.state === 'steered' ? steeringLabel(message.steering) : MESSAGE_STATE[message.state]) + (message.error ? '：' + message.error : '') }
+      status: message.state === 'unknown' && message.error ? message.error
+        : (message.steering && message.state === 'steered' ? steeringLabel(message.steering) : MESSAGE_STATE[message.state]) + (message.error ? '：' + message.error : '') }
     return [sent, ...(message.reply ? [{ ...base, key: 'message-reply:' + message.id, author: masterName, agentId: 'orchestrator', text: message.reply, blocks: message.blocks, kind: '总控回复', busy: !message.control && message.forwarded?.state === 'pending',
       ...(message.invited_meeting_id && projectId ? { invitedMeeting: { projectId, id: message.invited_meeting_id, topic: message.invited_meeting_topic } } : {}),
       status: qqDeliveryLabel(message.qq?.delivery) ?? (message.control ? CONTROL_STATE[message.control.action]
-        : message.forwarded ? '转交给' + message.forwarded.target.label + '：' + DELIVERY[message.forwarded.state] : undefined) }] : [])]
+        : message.forwarded ? '转交给' + message.forwarded.target.label + '：' + steeringLabel(message.forwarded) : undefined) }] : [])]
   }
   if (event.type.startsWith('steering.')) {
     const receipt = data as unknown as SteeringReceipt
@@ -259,7 +281,7 @@ export function TaskConversation(props: TaskConversationProps) {
 }
 function TaskConversationContent({ id, chatOnly = false, compose = false, approvals = true, title, headerActions, intro = EMPTY_INTRO, toolEvents, originalHistory }: TaskConversationProps) {
   const outbox = useMessageOutbox()
-  const [drawerOpen, setDrawerOpen] = useState(() => typeof window !== 'undefined' && window.innerWidth >= 1180)
+  const [drawerOpen, setDrawerOpen] = useState(false)
   const { data, error, reload, older, loading, failure } = useConversation(id)
   const { call } = usePanel(), profiles = usePoll(() => call('GET agent-profiles'), [])
   const progress = useTaskLive(id)
@@ -377,6 +399,7 @@ function TaskConversationContent({ id, chatOnly = false, compose = false, approv
     <div className={'fc-section-heading' + (title ? ' fc-conversation-heading' : '')}>{title ? <h2>{title}</h2> : <h3>协作群聊</h3>}<div className="fc-actions">{headerActions}<Button variant="ghost" size="sm" className="fc-drawer-toggle" aria-label="概览面板" aria-expanded={drawerOpen} icon={<Icon name="team" size={14} />} onClick={() => setDrawerOpen(!drawerOpen)}>概览</Button></div></div>
     <div className="fc-chat-stage">
       <div className="fc-chat-stage-main">
+        {task?.project_id && <TaskMeetingNotice project={task.project_id} task={id} planAt={detail?.plan?.created_at} running={task.stage === 'running'} />}
         {approvals && <ChatApprovals key={'approvals:' + id} id={id} changed={reload} />}
         <div className="fc-conversation-scroll" ref={scroll} onScroll={event => {
           const element = event.currentTarget
@@ -523,6 +546,8 @@ export function GroupChatMessages({ id, messages, active = false, onResend, rese
       } else {
         if (message.user) {
           if (!message.recipient || message.recipientAgentId === 'orchestrator' || message.recipient === '总控') closeChain('orchestrator')
+        } else if (message.progress?.kind === 'native_message' || message.kind === '中间答复') {
+          // Intermediate replies to user guidance render outside without closing the ongoing work box.
         } else if (message.agentId) {
           closeChain(chainKey(message.agentId, message.workItem))
           if (message.agentId === 'orchestrator' && message.workItem) closeChain('orchestrator')
@@ -557,10 +582,13 @@ export function GroupChatMessages({ id, messages, active = false, onResend, rese
           {message.displayText !== undefined ? <button type="button" className="fc-message-body fc-message-mask fc-preserve" title="点击查看原文" aria-haspopup="dialog"
             onClick={() => setSelected(message)}>{message.displayText}</button>
             : message.user || message.progress?.kind === 'native_message' ? <p className="fc-message-body fc-preserve">{message.text}{message.progress?.truncated && '…（已截断）'}</p> : <MessageContent className="fc-message-body" text={message.text} blocks={message.blocks} scopeId={message.scopeId ?? id} />}
+          {!!message.conclusionHistory?.length && <details><summary>历史结论（{message.conclusionHistory.length}）</summary>
+            {message.conclusionHistory.map(item => <section key={item.version}><strong>v{item.version}（已被取代）</strong>
+              <p className="fc-preserve">{item.text}</p></section>)}</details>}
           {message.status && <MessageStatus text={message.status} active={message.busy} />}
           {!!message.submission?.attachments && <small>{message.submission.attachments} 个附件</small>}
           {message.resendId && onResend && <Button size="sm" disabled={resending} onClick={() => onResend(message.resendId!)}>重新发送</Button>}
-          {message.submission?.state === 'failed' && message.retry && <Button size="sm" onClick={message.retry}>重试发送</Button>}
+          {message.submission?.state === 'failed' && message.retry && <Button size="sm" onClick={message.retry}>{messageLabels.retry}</Button>}
           {message.fileChangesRef && <FileChangesCard key={message.fileChangesRef} id={message.scopeId ?? id} replyId={message.fileChangesRef} />}
           {message.invitedMeeting && <InvitedMeetingCard project={message.invitedMeeting.projectId} meetingId={message.invitedMeeting.id} topic={message.invitedMeeting.topic} />}
           {!!message.consultations?.length && <ConsultationRecords items={message.consultations} />}
@@ -616,7 +644,7 @@ export function AgentsPage({ projectId, asRuntime = false, initialConversationId
     ? { items: (await call('GET conversations')).items.filter(chat => !projectId || chat.project_id === projectId) }
     : call('GET task-groups', { query: { project_id: projectId } })) }), [projectId, !!renderConversation, conversations !== undefined], conversations !== undefined && renderConversation ? null : 1000)
   const [selection, setSelection] = useState<{ projectId?: string; id?: string; creating: boolean }>({ projectId, id: initialConversationId, creating: false })
-  const [directoryOpen, setDirectoryOpen] = useState(true)
+  const [directoryOpen, setDirectoryOpen] = useState(false)
   const selected = selection.projectId === projectId ? selection.id : undefined, creating = selection.projectId === projectId && selection.creating
   const listing = renderConversation && conversations !== undefined ? { items: conversations.filter(chat => !projectId || chat.project_id === projectId) }
     : groups.data && groups.data.projectId === projectId && groups.data.conversation === !!renderConversation ? groups.data : undefined

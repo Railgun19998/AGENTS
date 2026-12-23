@@ -252,12 +252,12 @@ it.each([401, 402, 429, 500])('reports HTTP %i without exposing the response bod
 })
 it('cancels a pending HTTP request and times out without retries', async () => {
   let requests = 0
-  const url = await endpoint(() => { requests++ })
+  const abort = new AbortController()
+  const url = await endpoint(() => { if (++requests === 1) abort.abort() })
   const adapter = new ProviderReasoner({ apiKey: () => 'fixture', timeout_ms: 5000 })
-  const abort = new AbortController(), pending = adapter.run('orchestrator', 'test', schema, abort.signal, configuration(url))
-  const cancelled = expect(pending).rejects.toThrow('已取消')
-  await vi.waitFor(() => expect(requests).toBe(1)); abort.abort(); await cancelled
-  await expect(new ProviderReasoner({ apiKey: () => 'fixture', timeout_ms: 80 }).run('orchestrator', 'test', schema, new AbortController().signal, configuration(url))).rejects.toThrow('超时')
+  await expect(adapter.run('orchestrator', 'test', schema, abort.signal, configuration(url))).rejects.toThrow('已取消')
+  expect(requests).toBe(1)
+  await expect(new ProviderReasoner({ apiKey: () => 'fixture', timeout_ms: 500 }).run('orchestrator', 'test', schema, new AbortController().signal, configuration(url))).rejects.toThrow('超时')
   expect(requests).toBe(2)
 })
 it('fetches dynamic API model IDs without a hardcoded model list', async () => {

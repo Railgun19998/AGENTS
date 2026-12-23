@@ -17,6 +17,7 @@ interface Request {
 interface Action { id: string; generation: string; snapshot: string; request: Request; expires: number; reviewable: boolean; pages: string[]; state: 'pending' | 'done' | 'expired'; answers?: Record<string, string[]>; result?: { decision: 'approve' | 'reject'; at: string } }
 const actions = family<Action>('qq-approval:')
 
+/** Coordinates approval requests and responses over QQ. */
 export class QQApprovals {
   constructor(private readonly store: Store, private readonly engine: EngineForCluster, private readonly orchestrator: Orchestrator,
     private readonly native: NativeDispatcher | undefined, private readonly owner: string,

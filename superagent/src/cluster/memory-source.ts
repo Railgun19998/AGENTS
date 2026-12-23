@@ -26,7 +26,8 @@ export function indexConversationMessage(store: Store, message: ConversationMess
   if (!chat) return
   const source = { task_group_id: chat.id, scope: '', source_ids: [] as number[], conversation_state: message.state }
   if (message.meeting_id) {
-    appendMemory(store.memory, { ...source, key: 'meeting:' + message.meeting_id, kind: 'agent.reply', actor: 'meeting',
+    appendMemory(store.memory, { ...source, meeting_id: message.meeting_id, conclusion_version: message.conclusion_version ?? 1,
+      superseded_by: message.superseded_by, key: 'meeting:' + message.meeting_id + ((message.conclusion_version ?? 1) > 1 ? ':v' + message.conclusion_version : ''), kind: 'agent.reply', actor: 'meeting',
       trust: 'context', content: message.text, at: message.created_at })
     return
   }
@@ -48,4 +49,13 @@ export function seedConversationMemory(store: Store, id: string): void {
   for (const row of store.db.prepare("SELECT value FROM kv WHERE key LIKE ? ESCAPE '\\' ORDER BY value ->> '$.seq'").all(prefix))
     indexConversationMessage(store, JSON.parse(String(row.value)) as ConversationMessage)
   store.set('master-chat-memory-index:' + id, revision)
+}
+
+/** Keep audit originals intact. Exclude derived items citing a replaced conclusion. */
+export function currentItems<T extends { source_ids: number[] }>(store: Store, items: T[]): T[] {
+  if (!items.length) return items
+  const replaced = new Set(store.db.prepare(`SELECT seq FROM cluster_memory_entry
+    WHERE seq IN (SELECT value FROM json_each(?)) AND json_extract(value,'$.superseded_by') IS NOT NULL`)
+    .all(JSON.stringify(items.flatMap(item => item.source_ids))).map(row => Number(row.seq)))
+  return replaced.size ? items.filter(item => !item.source_ids.some(id => replaced.has(id))) : items
 }

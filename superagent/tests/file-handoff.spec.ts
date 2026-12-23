@@ -240,7 +240,7 @@ it('completes a production step when an unrelated external file changes and reco
   expect(notice!.data.paths).toContain('external-fix.ts')
   expect(String(notice!.data.reason)).toContain('external-fix.ts')
 })
-it('tolerates unrelated external changes during independent verification while still rejecting reviewed byte changes', async () => {
+it('requires revalidation for unrelated and reviewed byte changes during verification', async () => {
   const build = step('build', 'shared.txt')
   const verify: PlanStep = { id: 'verify', role: 'verifier', title: 'verify', acceptance: '核对交付文件', depends_on: ['build'], input_files: [{ path: 'shared.txt', from_step: 'build' }], write_paths: [], output_files: [] }
   for (const mutateReviewed of [false, true]) {
@@ -258,10 +258,9 @@ it('tolerates unrelated external changes during independent verification while s
     h.effects.start(); await h.effects.idle()
     const final = current(h, detail.task.id)
     if (!mutateReviewed) {
-      expect(final.task.stage, final.task.blocker).toBe('completed')
-      expect(final.delivery!.checks).toHaveLength(1)
-      expect(final.delivery!.checks[0]!.status).toBe('passed')
-      const notice = final.events.find(event => event.type === 'file.undeclared_observed')
+      expect(final.task.stage).toBe('waiting_input')
+      expect(final.delivery!.checks).toEqual([])
+      const notice = final.events.find(event => event.type === 'verification.scope_violation')
       expect(notice).toBeTruthy()
       expect(notice!.data.paths).toContain('external-fix.ts')
       expect(String(notice!.data.reason)).toContain('external-fix.ts')

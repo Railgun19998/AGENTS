@@ -251,7 +251,14 @@ it.each(['ask', 'auto', 'full'] as const)('selects %s for the entire new workflo
     field.dispatchEvent(new Event('input', { bubbles: true }))
   })
   await act(async () => field.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))); await flush()
-  expect(posts[0]!.body.permission_mode).toBe(mode)
+  expect(posts.find(item => item.path.endsWith('/meetings'))?.body.permission_mode).toBe(mode)
+  expect(host.store.cluster.groups.list()).toHaveLength(0)
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, '自检')
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await act(async () => field.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))); await flush()
+  expect(posts.find(item => item.path.endsWith('/task-groups'))?.body.permission_mode).toBe(mode)
   const task = host.store.cluster.groups.list()[0]!
   expect(task.permission_mode).toBe(mode)
   expect(host.engine.taskGroup(task.id, 'local-owner').grant).toBeUndefined()

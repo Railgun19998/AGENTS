@@ -135,15 +135,28 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
     // pre-allowlist session or its context receipts. Other runtimes and workers keep their keys.
     const agyProfile = configuration.agent.runtime === 'antigravity_cli' && (!session || session.no_subagents)
       ? { version: 1, tools: session ? agyTools(session) : ['finish'] } : undefined
-    const binding = digest({ role, runtime: configuration.agent.runtime, path: configuration.runtime.path, agent: configuration.agent.id,
+    // Reused native transcripts cannot retract notes and normally skip chat history.
+    const conclusions = Array.isArray(value?.conversation)
+      ? value.conversation.filter(row => row?.meeting_id).map(row => [row.meeting_id, row.conclusion_version])
+      : []
+    const taskConclusion = ((value?.memory_context ?? value?.memory) as { conclusion_seq?: number } | undefined)?.conclusion_seq
+    // Only the persistence key omits the attempt. The actual input retains its full authorization.
+    const authorization = value?.worker_authorization as Record<string, unknown> | undefined
+    const worker = authorization?.valid === true && authorization.ticket_id && authorization.task_id
+      && authorization.plan_hash && authorization.envelope_hash && authorization.grant_id
+    const attempt = worker && typeof authorization?.assignment_id === 'string' ? authorization.assignment_id : undefined
+    const binding = digest({ role,
+      ...(conclusions.length ? { conclusions } : {}), ...(taskConclusion ? { taskConclusion } : {}),
+      runtime: configuration.agent.runtime, path: configuration.runtime.path, agent: configuration.agent.id,
       ...(agyProfile ? { agyProfile } : {}),
       model: configuration.agent.model || configuration.runtime.model, directory: session?.directory, environment: session?.environment,
       read_only: session?.read_only, network_access: session?.network_access, no_subagents: session?.no_subagents, permission_mode: session?.permission_mode,
-      purpose: session?.purpose, read_paths: session?.read_paths, text: !session, worker_authorization: value?.worker_authorization })
+      purpose: session?.purpose, read_paths: session?.read_paths, text: !session,
+      worker_authorization: worker ? { ...authorization, assignment_id: undefined } : authorization })
     const key = 'cluster-runtime-session:' + scope + ':' + binding
     const generationKey = 'cluster-runtime-generation:' + scope, generation = randomUUID()
     store.set(generationKey, generation)
-    let saved = store.get<{ thread_id: string; memory_delivery?: MemoryDelivery; completed?: boolean; attachment_policy?: number;
+    let saved = store.get<{ thread_id: string; assignment_id?: string; memory_delivery?: MemoryDelivery; completed?: boolean; attachment_policy?: number;
       attachment_history?: boolean; input_turn?: string; input_batch?: string; attachment_requests?: string[]; result_history?: ResultHistory;
       delivered_attachments?: AttachmentDelivery[];
       context_delivery?: ContextDelivery; context_scene?: string;
@@ -152,6 +165,7 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
     let expectedState = JSON.stringify(saved)
     const saveIfCurrent = (next: NonNullable<typeof saved>) => store.atomic(() => {
       if (store.get(generationKey) !== generation || JSON.stringify(store.get(key)) !== expectedState) return
+      if (attempt) next.assignment_id = attempt
       store.set(key, next)
       expectedState = JSON.stringify(next)
       return true
@@ -162,7 +176,12 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
     const retired = !!(context && saved && (saved.attachment_history && (saved.input_turn !== context.turn || !!context.batch && saved.input_batch !== context.batch)
       || context.archived && saved.attachment_policy !== 1))
     if (retired) saved = undefined
-    const resumedThread = retired ? undefined : session?.resumed_thread ?? saved?.thread_id
+    const sameAttempt = attempt && saved?.assignment_id === attempt
+    const requested = sameAttempt ? saved?.thread_id : session?.resumed_thread
+    const resumedThread = retired ? undefined : worker
+      ? requested && saved?.thread_id === requested ? requested : undefined
+      : session?.resumed_thread ?? saved?.thread_id
+    if (worker && value?.require_resume && !resumedThread) throw new Error('原生会话绑定已变化，请核对已有文件后再恢复。')
     const staticContext = digest({ role, purpose: configuration.prompt_purpose, mode: configuration.mode, agent: configuration.agent,
       protocol: configuration.context_protocol, schema, binding, visible: !!configuration.visible_output })
     const continued = saved?.completed && saved.thread_id === resumedThread
@@ -192,6 +211,7 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
     }
     const native = session ? { ...session, resumed_thread: resumedThread,
       event(type: string, data: Record<string, unknown>, sourceThread?: string) {
+        if (attempt && store.get(generationKey) !== generation) return
         if (type === 'session.started' && typeof data.thread_id === 'string') remember(data.thread_id)
         const expected = started || resumedThread
         session.event(type, data, sourceThread && (!expected || expected === sourceThread) ? sourceThread : undefined)

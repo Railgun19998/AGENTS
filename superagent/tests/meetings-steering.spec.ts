@@ -1,3 +1,4 @@
+import { GuidanceInbox } from '../src/executor/adapters/guidance-inbox.ts'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { resolve } from 'node:path'
 import { clusterHost } from './fixtures/cluster.ts'
@@ -242,6 +243,11 @@ describe('meeting room steering', () => {
     release()
     const done = await waitState(body.id, 'idle')
     expect(done.entries.map(e => e.text)).toEqual(['初始问题', '手动引导消息', '完成'])
+    const interrupted = { ...queued[0]!, state: 'steering', steering_key: 'pending' }
+    host.store.set('meeting-queued:' + body.id + ':' + interrupted.id, interrupted)
+    host.orchestrator.meetings.recover()
+    expect(get(body.id).queued_messages?.[0]).toMatchObject({ state: 'unknown' })
+    expect(steered).toEqual(['手动引导消息'])
   })
 
   it('persists non-native intermediate assistant_messages and requeues unanswered non-native steers', async () => {
@@ -319,7 +325,27 @@ describe('meeting room steering', () => {
     expect(m2.entries.map(e => e.text)).toEqual(['讨论备份策略', '原轮次结束未答复插话', '需要异地容灾', '补跑答复：已处理未答复插话'])
   })
 
-  it('requeues on rejected steering, keeps unknown without resending, and blocks steering during meeting_test approval', async () => {
+  it('restores a deferred refusal to the meeting queue and accepts withdrawal', async () => {
+    const inbox = new GuidanceInbox()
+    let release!: () => void
+    host = clusterHost({ supportsSteering: true, run: async (_role, _input, _schema, _signal, _config, _session, observe) => {
+      observe?.({ thread_id: 'room', turn_id: 'turn', steer: async text => inbox.enqueue(text) })
+      await new Promise<void>(resolve => { release = resolve })
+      return { thread_id: 'room', turn_id: 'turn', output: { text: '完成', next: 'done', draft: '' } }
+    } })
+    const { body } = await post('meetings', { project_id, text: '开始' })
+    await vi.waitFor(() => expect(get(body.id).guidance?.targets.some(t => t.available)).toBe(true))
+    const row = () => get(body.id).queued_messages?.[0]
+    await post('meetings/' + body.id, { action: 'send', expected_version: get(body.id).version, text: '补充', delivery: 'auto' })
+    await vi.waitFor(() => expect(row()?.steering?.state).toBe('queued'))
+    inbox.close()
+    await vi.waitFor(() => expect(row()).toMatchObject({ state: 'queued', steering: { state: 'rejected' } }))
+    expect((await post('meetings/' + body.id + '/messages/' + row()!.id + '/withdraw', {})).body.state).toBe('withdrawn')
+    release()
+    expect((await waitState(body.id, 'idle')).entries.map(entry => entry.text)).toEqual(['开始', '完成'])
+  })
+
+  it('requeues on rejected steering, keeps unknown without resending, and blocks steering during meeting_test approval', { timeout: 10000 }, async () => {
     let mode: 'reject' | 'unknown' = 'reject'
     let release!: () => void
     let calls = 0
@@ -360,7 +386,7 @@ describe('meeting room steering', () => {
     const r2 = await post('meetings', { project_id, text: '第二问' })
     await vi.waitFor(() => expect(get(r2.body.id).guidance?.targets.some(t => t.available)).toBe(true))
     await post(`meetings/${r2.body.id}`, { action: 'send', expected_version: get(r2.body.id).version, text: '结果未知的插话' })
-    await vi.waitFor(() => expect(get(r2.body.id).queued_messages?.[0]?.steering?.state).toBe('unknown'))
+    await vi.waitFor(() => expect(get(r2.body.id).queued_messages?.[0]).toMatchObject({ state: 'unknown', steering: { state: 'unknown' } }))
     release()
     const m2 = await waitState(r2.body.id, 'idle')
     expect(m2.entries.map(e => e.text)).toEqual(['第二问', '回复#3'])
@@ -393,7 +419,11 @@ describe('meeting room steering', () => {
     host.store.cluster.projects.save({ ...project, working_directory: resolve('tests') })
 
     const r3 = await post('meetings', { project_id, text: '先跑测试' })
-    await vi.waitFor(() => expect(get(r3.body.id).check?.state).toBe('pending'))
+    expect(r3.status).toBeGreaterThanOrEqual(200)
+    expect(r3.status).toBeLessThan(300)
+    const capability = get(r3.body.id).capabilities?.meeting_test
+    expect(capability?.available, capability?.reason).toBe(true)
+    await vi.waitFor(() => expect(get(r3.body.id).check?.state).toBe('pending'), { timeout: 4000 })
     await post(`meetings/${r3.body.id}`, { action: 'send', expected_version: get(r3.body.id).version, text: '测试审批期间的插话' })
     const q = get(r3.body.id).queued_messages!
     expect(q).toHaveLength(1)

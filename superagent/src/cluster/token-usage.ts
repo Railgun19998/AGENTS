@@ -22,7 +22,7 @@ export interface TokenUsageUpdate {
   aggregate?: boolean
 }
 export interface UsageFilter {
-  task_id?: string; agent_id?: string; runtime?: string; input_id?: string; thread_id?: string; turn_id?: string
+  task_id?: string; agent_id?: string; ticket_id?: string; runtime?: string; input_id?: string; thread_id?: string; turn_id?: string
 }
 interface UsageCall extends UsageFilter {
   provider: string; label: string; started_at: string
@@ -168,7 +168,8 @@ export function meteredReasoner(store: Store, adapter: Reasoner): Reasoner {
     if (!configuration || signal.aborted) return adapter.run(role, input, schema, signal, configuration, session, observe)
     const provider = tokenProvider(configuration), key = calls(randomUUID()), now = new Date().toISOString()
     const row: UsageCall = { provider: provider.id, label: provider.label, started_at: now, days: {}, reported: false, incomplete: false,
-      task_id: configuration.task_id, agent_id: configuration.agent.id, runtime: configuration.agent.runtime, input_id: configuration.input_id,
+      task_id: configuration.task_id, agent_id: configuration.agent.id, ticket_id: configuration.ticket_id,
+      runtime: configuration.agent.runtime, input_id: configuration.input_id,
       model: configuration.agent.model || configuration.runtime.model || undefined,
       reasoning_effort: configuration.agent.reasoning_effort || undefined }
     const bind = (turn: { thread_id?: string; turn_id?: string }) => {
@@ -233,7 +234,19 @@ export function tokenUsage(store: Store, at = new Date(), filter: UsageFilter = 
   const view = (source: DetailCoverage): Coverage => Object.fromEntries(details.map(field => [field, !source[field].known ? 'unknown' : source[field].unknown ? 'partial' : 'complete'])) as Coverage
   // Closed column list, bound values. Missing historical dimensions match only unfiltered totals.
   const fields = (['task_id', 'agent_id', 'runtime', 'input_id', 'thread_id', 'turn_id'] as const).filter(field => filter[field] !== undefined)
-  const where = fields.map(field => " AND json_extract(value, '$." + field + "') = ?").join('')
+  const clauses = fields.map(field => " AND json_extract(value, '$." + field + "') = ?")
+  const params: string[] = fields.map(field => filter[field]!)
+  if (filter.ticket_id !== undefined) {
+    const legacyInputs = (store.tickets.get(filter.ticket_id)?.assignments ?? []).map(item => item.id).filter(Boolean)
+    if (legacyInputs.length > 0) {
+      clauses.push(" AND (json_extract(value, '$.ticket_id') = ? OR (json_extract(value, '$.ticket_id') IS NULL AND json_extract(value, '$.input_id') IN (" + legacyInputs.map(() => '?').join(',') + ')))')
+      params.push(filter.ticket_id, ...legacyInputs)
+    } else {
+      clauses.push(" AND json_extract(value, '$.ticket_id') = ?")
+      params.push(filter.ticket_id)
+    }
+  }
+  const where = clauses.join('')
   const telemetry: UsageTelemetry = { calls: 0 }
   const agentTelemetry = new Map<string, UsageTelemetry>()
   const telemetryThread = new WeakMap<UsageTelemetry, string>()
@@ -255,7 +268,7 @@ export function tokenUsage(store: Store, at = new Date(), filter: UsageFilter = 
       if (valid(call.last_context_tokens) && call.last_context_tokens > 0) target.last_context_tokens = call.last_context_tokens
     }
   }
-  for (const item of store.db.prepare("SELECT value FROM kv WHERE key GLOB 'cluster-token-call:*'" + where + " ORDER BY json_extract(value, '$.started_at') ASC").iterate(...fields.map(field => filter[field]!))) {
+  for (const item of store.db.prepare("SELECT value FROM kv WHERE key GLOB 'cluster-token-call:*'" + where + " ORDER BY json_extract(value, '$.started_at') ASC").iterate(...params)) {
     const call = JSON.parse(String(item.value)) as UsageCall
     if (!report.started_at || call.started_at < report.started_at) report.started_at = call.started_at
     recordTelemetry(telemetry, call)
@@ -283,7 +296,7 @@ export function tokenUsage(store: Store, at = new Date(), filter: UsageFilter = 
     merge(combined.today, detail.today); merge(combined.cumulative, detail.cumulative)
   }
   report.breakdown_coverage = { today: view(combined.today), cumulative: view(combined.cumulative) }
-  if (fields.length > 0) report.telemetry = telemetry
+  if (fields.length > 0 || filter.ticket_id !== undefined) report.telemetry = telemetry
   if (filter.task_id !== undefined && filter.agent_id === undefined) report.agents = Object.fromEntries(agentTelemetry)
   return report
 }

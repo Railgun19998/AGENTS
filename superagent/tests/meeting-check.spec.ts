@@ -1,7 +1,16 @@
 import { expect, it } from 'vitest'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, mkdirSync } from 'node:fs'
 import { resolve, join } from 'node:path'
-import { MeetingCheckSchema, runMeetingCheck, safeCheck } from '../src/cluster/meeting-check.ts'
+import { checkDiagnostic, MeetingCheckSchema, runMeetingCheck, safeCheck } from '../src/cluster/meeting-check.ts'
+
+it('diagnoses missing pnpm without exposing stderr or mislabeling test failures', () => {
+  for (const message of ['pnpm: command not found', '无法将 pnpm 识别为命令', 'pnpm CommandNotFoundException']) {
+    const hint = checkDiagnostic(message + ' private-directory')
+    expect(hint).toContain('Corepack')
+    expect(hint).not.toContain('private-directory')
+  }
+  expect(checkDiagnostic('pnpm test failed')).toBeUndefined()
+})
 
 it('accepts only the fixed command schema and rejects sensitive approval text', () => {
   const action = { action: 'meeting_test' as const, description: '测试', command: 'node test.cjs' }

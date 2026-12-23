@@ -34,6 +34,7 @@ export interface MemoryEntry {
   native_history?: NativeHistory | null
   file_changes_ref?: string
   conversation_state?: string
+  meeting_id?: string; conclusion_version?: number; superseded_by?: number
   role?: AgentRole; agent_id?: string; ticket_id?: string; assignment_id?: string; plan_hash?: string; thread_id?: string; turn_id?: string
 }
 export interface MemorySummary extends MemoryOutput {
@@ -52,6 +53,7 @@ export interface MemoryJob {
   task_ids?: string[]; task_hashes?: Record<string, string>
 }
 export interface MemoryContext {
+  conclusion_seq?: number
   schema_version: 1; task_group_id: string; ticket_id?: string; trust: 'context'; goal: string
   authoritative_state: { version: number; stage: string; plan_hash?: string; execution_scope_approved: boolean }
   summaries: MemorySummary[]; recent: MemoryEntry[]; omitted: number; complete: boolean; read: string

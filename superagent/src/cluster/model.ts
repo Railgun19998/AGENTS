@@ -79,6 +79,8 @@ export interface ExecutionGrant {
   created_at: string; revoked_at?: string
 }
 export interface TaskGroup {
+  automation?: Record<string, { reworks: number; recoveries: Record<string, number> }>
+  rework?: { plan_hash: string; feedback: string; processed: string[]; before: string[]; reviewers: string[]; invalidated: string[] }
   permission_mode?: import('./workflow-permissions.ts').PermissionMode
   id: string; title: string; goal: string; owner: string; version: number; stage: GroupStage
   created_at: string; updated_at: string; trigger_id: string; plan_id?: string; envelope_id?: string; grant_id?: string
@@ -108,7 +110,15 @@ export interface TaskGroupDetail {
   work_items: { id: string; title: string; role: AgentRole; agent_id?: string; agent_name?: string; attempts: number; outcome?: string; report?: string; file_wait?: string; blocks?: import('./visual-model.ts').VisualBlock[]; runtime?: RuntimeId }[]
   native_requests?: NativeRequest[]
 }
+export interface NativeRecovery {
+  submission?: 'starting' | 'sending' | 'accepted' | 'not_sent'
+  tool_records_complete: boolean
+  side_effects: 'none' | 'local_verifiable' | 'external_or_unknown'
+  error_class: 'transient' | 'authentication' | 'quota' | 'permission' | 'missing' | 'unknown'
+  retry_after_ms?: number
+}
 export interface NativeRequest {
+  answered_by?: 'user' | 'orchestrator'
   id: string; ticket_id: string; assignment_id: string; method: string; params: Record<string, unknown>;
   state: 'pending' | 'answered' | 'expired'; created_at: string
   response_key?: string; response_hash?: string

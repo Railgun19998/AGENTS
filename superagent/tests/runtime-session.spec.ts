@@ -410,3 +410,14 @@ it('deltas inspection and per-file results with explicit replacement offsets, sh
   expect(h.input().inspection_results).toEqual([a, b])
   expect(h.input().native_file_context.results).toEqual([a, b])
 })
+
+it('rotates the master thread when a returned conclusion changes and reuses it otherwise', async () => {
+  const h = fixture()
+  const chat = (version: number) => ({ purpose: 'chat', conversation: [
+    { role: 'assistant', meeting_id: 'room', conclusion_version: version, text: 'note-' + version },
+  ] })
+  const first = await h.invoke(chat(1))
+  expect((await h.invoke(chat(1))).thread_id).toBe(first.thread_id)
+  expect((await h.invoke(chat(2))).thread_id).not.toBe(first.thread_id)
+  expect(h.input().conversation).toEqual(chat(2).conversation)
+})

@@ -1,13 +1,14 @@
 /** Tests for scripts/dsh-superagent using a temporary checkout path with spaces and stubbed ps, tmux, and dsh binaries. */
-import { execFile, spawn, type ChildProcess } from 'node:child_process'
+import { execFile, spawnSync, spawn, type ChildProcess } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync }
   from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, expect, it } from 'vitest'
+import { afterEach, beforeEach, expect, it as spec } from 'vitest'
 
+const it = spec.skipIf(process.platform === 'win32' || spawnSync('/bin/sh', ['-c', 'command -v sleep && python3 -c "import fcntl"']).status !== 0)
 let root: string
 let server: Server | undefined
 let sleepers: ChildProcess[] = []

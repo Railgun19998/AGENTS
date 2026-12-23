@@ -51,6 +51,22 @@ export class TaskDelivery {
     for (const artifact of state.artifacts) if (!archived.has(artifact.id)) latest.set(artifact.path?.toLowerCase() ?? artifact.source_key ?? `report:${artifact.ticket_id}`, artifact)
     return [...latest.values()]
   }
+  completedSource(ticket: Ticket | undefined, file: DeliveryArtifact) {
+    if (!ticket || ticket.ended?.outcome !== 'completed') return false
+    const current = ticket.assignments.at(-1)
+    return current?.id === file.assignment_id || !!(current?.reworkFeedback && file.file && ticket.cluster?.planHash === file.plan_hash
+      && ticket.assignments.some(a => a.id === file.assignment_id && a.state === 'ended' && a.report?.state === 'ready'))
+  }
+  unchangedOutputs(ticket: Ticket) {
+    const group = this.repo.cluster!.groups.get(ticket.cluster!.taskGroupId)!
+    if (!ticket.assignments.at(-1)?.reworkFeedback) return []
+    return this.candidates(group.id).filter(file => {
+      if (!file.file || group.rework?.invalidated.includes(file.id) || file.ticket_id !== ticket.id || file.plan_hash !== ticket.cluster!.planHash
+        || !ticket.assignments.some(a => a.id === file.assignment_id && a.state === 'ended' && a.report?.state === 'ready')) return false
+      const current = fingerprint(this.path(group, file))
+      return current.sha256 === file.sha256 && current.bytes === file.bytes
+    })
+  }
   capture(ticket: Ticket, assignmentId: string, output: { summary: string; delivery?: unknown; blocks?: VisualBlock[] }, legacy = false): void {
     const cluster = ticket.cluster!, group = this.repo.cluster!.groups.get(cluster.taskGroupId)!
     const assignment = ticket.assignments.at(-1)!
@@ -77,7 +93,16 @@ export class TaskDelivery {
         block.type === 'file' && !block.error && block.artifact_id ? [{ path: /^(?:artifact:|data:|https?:)/i.test(block.source) ? '' : block.source,
           name: block.name, artifact_id: block.artifact_id }] : [])
       if (files.length > 24) throw new ClusterError(400, 'delivery_limit', '单次成果最多 24 个文件。')
-      const sources = files.length ? files : [{ path: '', name: ticket.title + '.txt' }]
+      const retained = this.unchangedOutputs(ticket)
+      for (const prior of retained) {
+        const file = state.artifacts.find(a => a.id === prior.id)!.file!
+        if (group.rework?.before.includes(prior.id) && file.error_code === 'editing') {
+          file.state = 'ready'
+          delete file.error_code
+          delete file.invalidated_at
+        }
+      }
+      const sources = files.length || retained.length ? files : [{ path: '', name: ticket.title + '.txt' }]
       for (const source of sources) {
         // Replaying the same native result must not make new versions or replace verification evidence.
         const resource = 'artifact_id' in source && source.artifact_id ? this.repo.cluster!.deliveries.visual(source.artifact_id) : undefined
@@ -88,6 +113,7 @@ export class TaskDelivery {
         const file = location ? { data: Buffer.alloc(0), mediaType: location.media_type, name: source.name, path: location.relative_path }
           : { data: resource ? Buffer.from(resource.data, 'base64') : Buffer.from(output.summary), mediaType: resource?.media_type ?? 'text/plain', name: source.name, path: '' }
         const sourceKey = file.path.toLowerCase() || (resource ? `inline:${source.name.toLowerCase()}` : `report:${ticket.id}`)
+        if (retained.some(a => a.source_key === sourceKey)) continue
         if (state.artifacts.some(item => item.assignment_id === assignmentId && item.source_key === sourceKey)) continue
         const artifact: DeliveryArtifact = { id: randomUUID(), name: source.name, source_key: sourceKey, ...(file.path ? { path: file.path } : {}),
           revision: 1 + state.artifacts.filter(item => item.source_key === sourceKey).length,
@@ -207,7 +233,7 @@ export class TaskDelivery {
     const receipts = []
     for (const file of this.inputs(taskId, step)) {
       const source = this.repo.tickets.get(file.ticket_id)
-      if (source?.ended?.outcome !== 'completed' || source.assignments.at(-1)?.id !== file.assignment_id || file.plan_hash !== source.cluster?.planHash)
+      if (!this.completedSource(source, file) || file.plan_hash !== source?.cluster?.planHash)
         throw new ClusterError(409, 'handoff_not_ready', '来源工作项未正常结束，残留文件不能作为交接输入。')
       if (file.file) {
         try {
@@ -264,7 +290,7 @@ export class TaskDelivery {
     const files = this.candidates(group.id), checks = this.selectedChecks(group, files)
     for (const file of files) {
       const source = this.repo.tickets.get(file.ticket_id)
-      if (source?.ended?.outcome !== 'completed' || source.assignments.at(-1)?.id !== file.assignment_id
+      if (!this.completedSource(source, file)
         || checks.some(c => c.artifact_id === file.id && c.sha256 === file.sha256 && c.status === 'failed')) return false
       if (file.path) this.assertUnchanged(group, file)
     }
@@ -277,7 +303,7 @@ export class TaskDelivery {
       && this.repo.tickets.get(check.ticket_id)?.ended?.outcome === 'completed'
       && this.repo.tickets.get(check.ticket_id)?.assignments.at(-1)?.id === check.assignment_id)
   }
-  private selectedChecks(group: TaskGroup, artifacts: DeliveryArtifact[]) {
+  selectedChecks(group: TaskGroup, artifacts: DeliveryArtifact[]) {
     const checks = this.validChecks(group)
     return artifacts.flatMap(artifact => {
       const byReviewer = new Map<string, (typeof checks)[number]>()
@@ -297,11 +323,11 @@ export class TaskDelivery {
     if (!artifacts.length) return '尚未登记交付成果，请由总控安排成果整理。'
     if (artifacts.some(artifact => {
       const source = this.repo.tickets.get(artifact.ticket_id)
-      return source?.ended?.outcome !== 'completed' || source.assignments.at(-1)?.id !== artifact.assignment_id
+      return !this.completedSource(source, artifact)
     })) return '成果来源工作项尚未确认完成，请总控核查来源并重新整理成果。'
     const selected = this.selectedChecks(group, artifacts)
     if (selected.some(check => check.status === 'failed')) return '独立验收尚未全部通过，已发现缺陷，请由总控安排返工后重新验收。'
-    if (independent && artifacts.some(artifact => !selected.some(check => check.artifact_id === artifact.id))) return '成果已登记，仍有成果缺少独立验收记录；总控可在授权和次数允许时申请只读补验，否则请重新规划。'
+    if (independent && artifacts.some(artifact => !selected.some(check => check.artifact_id === artifact.id))) return '成果已登记，仍有成果缺少独立验收记录；总控可在授权和次数允许时申请补验，否则请重新规划。'
     if (selected.some(check => check.status !== 'passed')) return '独立验收尚未全部通过，请查看问题并交给总控安排返工或补充验证。'
     for (const artifact of artifacts) if (artifact.path) this.assertUnchanged(group, artifact)
     const manifest = { id: randomUUID(), plan_hash: plan.hash, verification: independent ? 'passed' as const : 'not_requested' as const,

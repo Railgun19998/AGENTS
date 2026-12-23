@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { z } from 'zod'
+import * as checks from '../src/cluster/meeting-check.ts'
 import { clusterHost } from './fixtures/cluster.ts'
 import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import { ClusterSettings } from '../src/cluster/configuration.ts'
@@ -24,6 +25,7 @@ let host: ReturnType<typeof clusterHost> | undefined
 const tempDirs: string[] = []
 
 afterEach(async () => {
+  vi.restoreAllMocks()
   await host?.orchestrator.closeAndDrain()
   host?.close()
   host = undefined
@@ -54,6 +56,67 @@ function makeProjectDir(files: Record<string, string>) {
 }
 
 describe('meeting autonomous speaking and termination', () => {
+  it('resumes a failed speech once with sanitized evidence and no tools', async () => {
+    const check = vi.spyOn(checks, 'runMeetingCheck').mockResolvedValue({ status: 'completed', exit_code: 0,
+      stdout: { text: 'fixture-output password=superPrivateValue ' + 'x'.repeat(3000), truncated: false }, stderr: undefined })
+    const resumed: any[] = []
+    host = clusterHost({ run: async (role, input, schema, _signal, _config, session) => {
+      const context = JSON.parse(input)
+      if (context.recovered_results) {
+        resumed.push({ role, context, schema, session })
+        return reply({ text: '验证已完成', next: 'done', draft: '' })
+      }
+      if (context.inspection_results?.length) throw new Error('failed speech')
+      return reply({ response: { action: 'meeting_test', command: 'node test.cjs', description: '验证入口' } })
+    } })
+    makeProjectDir({ 'test.cjs': '' })
+    const { body } = await post('meetings', { project_id, text: '验证入口', permission_mode: 'full' })
+    const m = await waitState(body.id, 'paused')
+    expect(m.end_reason).toBe('turn_failed')
+    expect(m.failed_summary).toContain('退出码 0')
+    expect(JSON.stringify(m)).not.toContain('fixture-output')
+    const path = 'meetings/' + m.id
+    const request = { action: 'resume_answer', expected_version: m.version, token: m.recovery?.token }
+    expect((await post(path, { ...request, token: crypto.randomUUID() })).status).toBe(409)
+    expect((await post(path, request, 'resume')).status).toBe(200)
+    expect((await post(path, request, 'resume')).status).toBe(200)
+    expect((await post(path, request)).status).toBe(409)
+    const done = await waitState(m.id, 'idle')
+    expect(done).toMatchObject({ spoken: 1, end_reason: 'speaker_done' })
+    expect(done.recovery).toBeUndefined()
+    expect(JSON.stringify(done)).not.toContain('fixture-output')
+    expect(check).toHaveBeenCalledTimes(1)
+    expect(resumed).toHaveLength(1)
+    expect(resumed[0].role).toBe('orchestrator')
+    expect(resumed[0].session).toBeUndefined()
+    expect(JSON.stringify(resumed[0].schema)).not.toMatch(/meeting_test|project_read|read_attachments/)
+    expect(resumed[0].context.network_access).toBe(false)
+    const result = JSON.parse(resumed[0].context.recovered_results[0])
+    expect(result).toMatchObject({ exit_code: 0, stdout: { truncated: true } })
+    expect(result.stdout.text).toContain('fixture-output')
+    expect(result.stdout.text).not.toContain('superPrivateValue')
+  })
+
+  it.each(['restart', 'expiry', 'configuration', 'permission'])('rejects cached project evidence after %s', async mode => {
+    host = clusterHost({ run: async (_role, input) => {
+      if (JSON.parse(input).inspection_results?.length) throw new Error('failed speech')
+      return reply({ response: { action: 'project_read', path: 'README.md', start_line: 1, lines: 10 } })
+    } })
+    makeProjectDir({ 'README.md': 'private fixture' })
+    const { body } = await post('meetings', { project_id, text: '检查', permission_mode: 'full' })
+    const m = await waitState(body.id, 'paused')
+    expect(m.recovery?.token).toBeTruthy()
+    if (mode === 'restart') host.orchestrator.meetings.recover()
+    if (mode === 'expiry') vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 610000)
+    if (mode === 'configuration') host.store.cluster.projects.save({ ...host.store.cluster.projects.get(project_id)!, working_directory: undefined })
+    if (mode === 'permission') {
+      const key = 'meeting:' + m.id
+      host.store.set(key, { ...host.store.get<object>(key), permission_mode: 'ask' })
+    }
+    expect(get(m.id).recovery?.reason).toContain(mode === 'expiry' ? '过期' : mode === 'restart' ? '重启' : '权限、配置')
+    expect((await post('meetings/' + m.id, { action: 'resume_answer', expected_version: m.version, token: m.recovery?.token })).status).toBe(409)
+  })
+
   it('shows only safe AGY startup status and explains a blocked profile', async () => {
     let release!: () => void
     const done = new Promise<void>(resolve => { release = resolve })
@@ -176,6 +239,40 @@ describe('meeting autonomous speaking and termination', () => {
     expect(host.store.cluster.groups.list()).toHaveLength(0)
   }, 30000)
 
+  it.each(['docker', 'conda'] as const)('explains unsupported or missing %s environments before offering tools', kind => {
+    host = clusterHost({ run: vi.fn() })
+    const dir = makeProjectDir({})
+    const project = host.store.cluster.projects.get(project_id)!
+    const executable = join(dir, 'missing')
+    const environment = kind === 'conda' ? { kind, executable, prefix: dir }
+      : { kind, executable, container_id: 'fixture', directory: '/project', name: 'fixture' }
+    host.store.cluster.projects.save({ ...project, environment })
+    const snapshot = host.orchestrator.meetings.preview(project_id, owner)
+    expect(snapshot.meeting_test.available).toBe(false)
+    expect(snapshot.project_probe.reason.toLowerCase()).toContain(kind)
+  })
+
+  it('reports invalid roots in preview, meeting and model without granting native access', async () => {
+    let context: any
+    host = clusterHost({ run: async (_role, input) => {
+      context = JSON.parse(input)
+      return reply({ text: '目录不可用', next: 'done', draft: '' })
+    } })
+    const dir = makeProjectDir({})
+    rmSync(dir, { recursive: true })
+    const preview = await host.request('GET', 'projects/' + project_id + '/meetings?view=capabilities')
+    expect(preview.body.project_probe.available).toBe(false)
+    expect(preview.body.project_probe.reason).toBeTruthy()
+    expect(JSON.stringify(preview.body)).not.toContain(dir)
+    const { body } = await post('meetings', { project_id, text: '查看目录' })
+    const room = await waitState(body.id, 'idle')
+    expect(room.capabilities).toEqual(preview.body)
+    expect(context.capabilities).toEqual(room.capabilities)
+    expect(context.project_files_available).toBe(false)
+    expect(context.meeting_test.available).toBe(false)
+    expect(context.project_probe_capability).toBeUndefined()
+  })
+
   it('keeps offline rooms offline and omits the shell capability', async () => {
     let request: any
     host = clusterHost({ run: async (_role, input, schema) => {
@@ -185,6 +282,9 @@ describe('meeting autonomous speaking and termination', () => {
     makeProjectDir({})
     const { body } = await post('meetings', { project_id, text: '核查', network_access: false, permission_mode: 'full' })
     await waitState(body.id, 'idle')
+    expect(get(body.id).capabilities).toEqual(request.context.capabilities)
+    expect(request.context.capabilities.public_web.available).toBe(false)
+    expect(request.context.capabilities.project_probe.available).toBe(true)
     expect(request.context.planning_web_capability).toBeUndefined()
     expect(request.context.meeting_test.available).toBe(false)
     expect(request.schema).not.toContain('meeting_test')
@@ -295,7 +395,7 @@ describe('meeting autonomous speaking and termination', () => {
     const run = vi.fn<Reasoner['run']>(async (role, input) => {
       const ctx = JSON.parse(input)
       calls.push(role)
-      if (ctx.goal.includes('缺信息')) {
+      if ((ctx.goal ?? ctx.transcript[0].text).includes('缺信息')) {
         return reply({ text: '缺少关键预算约束，请用户先补充。', next: 'user', draft: '' })
       }
       if (role === 'orchestrator') return reply({ text: '总控意见：先保兼容性。', next: 'ready', draft: '兼容优先草稿' })
@@ -493,6 +593,8 @@ describe('meeting autonomous speaking and termination', () => {
     })
     host = clusterHost({ run })
     const { body } = await post('meetings', { project_id, text: '深度辩论', budget: 4 })
+    expect(await waitState(body.id, 'paused')).toMatchObject({ spoken: 4, round_limit: 4, end_reason: 'budget_exhausted' })
+    expect(MEETING_PROTOCOL_INSTRUCTIONS).toContain('实质异议')
     const m = await waitState(body.id, 'paused')
     expect(calls).toEqual(['orchestrator', 'planner', 'orchestrator', 'planner'])
     expect(m.remaining).toBe(0)
@@ -597,9 +699,10 @@ describe('meeting autonomous speaking and termination', () => {
       let releaseDiscussing!: () => void
       const run1 = vi.fn<Reasoner['run']>(async (_role, input, _s, signal) => {
         const ctx = JSON.parse(input)
-        if (ctx.goal === 'ready-room') return reply({ text: 'ok', next: 'ready', draft: '规划稿' })
-        if (ctx.goal === 'waiting-room') return reply({ text: 'ask', next: 'user', draft: '' })
-        if (ctx.goal === 'idle-room') return reply({ text: 'hi', next: 'done', draft: '' })
+        const topic = ctx.goal ?? ctx.transcript[0].text
+        if (topic === 'ready-room') return reply({ text: 'ok', next: 'ready', draft: '规划稿' })
+        if (topic === 'waiting-room') return reply({ text: 'ask', next: 'user', draft: '' })
+        if (topic === 'idle-room') return reply({ text: 'hi', next: 'done', draft: '' })
         await new Promise<void>(resolve => {
           releaseDiscussing = resolve
           signal.addEventListener('abort', () => resolve(), { once: true })

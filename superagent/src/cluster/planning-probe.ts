@@ -1,4 +1,5 @@
 /** Guard project paths, then reuse attachment conversion and task-scoped model input. No native tools. */
+import koffi from 'koffi'
 import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync, type Stats } from 'node:fs'
 import { extname, isAbsolute, join, parse, resolve, sep, win32 } from 'node:path'
 import { z } from 'zod'
@@ -32,19 +33,42 @@ function allowedName(name: string): boolean {
     && !/[\\:\x00-\x1f]/.test(name) && !/[. ]$/.test(name) && !/\.(?:pem|key|pfx|p12|keystore|kdbx)$/i.test(name)
     && !/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(name)
 }
+function volumeApi() {
+  const kernel = koffi.load('kernel32.dll')
+  return {
+    query: kernel.func('uint32_t __stdcall QueryDosDeviceW(str16, void *, uint32_t)'),
+    type: kernel.func('uint32_t __stdcall GetDriveTypeW(str16)'),
+    attributes: kernel.func('uint32_t __stdcall GetFileAttributesW(str16)'),
+  }
+}
+let windows: ReturnType<typeof volumeApi> | undefined
+
+export function fixedVolume(root: string, api: {
+  query(drive: string, buffer: Buffer, size: number): number
+  type(root: string): number
+}): boolean {
+  if (!/^[a-z]:\\$/i.test(root)) return false
+  const buffer = Buffer.alloc(8192)
+  // Reject redirectors and SUBST aliases before accessing the drive.
+  return !!api.query(root.slice(0, 2), buffer, buffer.length / 2)
+    && /^\\Device\\HarddiskVolume\d+$/i.test(buffer.toString('utf16le').split('\0')[0]!)
+    && api.type(root) === 3
+}
+
+function checkedStat(path: string): Stats {
+  // FILE_ATTRIBUTE_REPARSE_POINT also covers volume mounts. INVALID_FILE_ATTRIBUTES fails closed.
+  if (windows && (windows.attributes(path) & 0x400)) deny()
+  return lstatSync(path)
+}
+
 function localRoot(directory: string): Stats {
   // Check every ancestor before touching its child: a project nested under a junction is also forbidden.
   if (/^(?:\\\\|\/\/)/.test(directory)) deny()
-  // Without executing a drive-inspection command, only the Windows system volume is trusted local.
-  // Other drive letters can be SMB mappings; fail closed rather than probing them over the network.
-  if (process.platform === 'win32') {
-    const system = process.env.SystemRoot ?? process.env.windir
-    if (!system || normalized(parse(directory).root) !== normalized(parse(system).root)) deny()
-  }
-  let current = parse(directory).root, stat = lstatSync(current)
+  if (process.platform === 'win32' && !fixedVolume(parse(directory).root, windows ??= volumeApi())) deny()
+  let current = parse(directory).root, stat = checkedStat(current)
   for (const part of directory.slice(current.length).split(sep).filter(Boolean)) {
     if (stat.isSymbolicLink() || !stat.isDirectory()) deny()
-    current = join(current, part); stat = lstatSync(current)
+    current = join(current, part); stat = checkedStat(current)
   }
   if (stat.isSymbolicLink() || !stat.isDirectory()) deny()
   return stat
@@ -83,7 +107,7 @@ export class PlanningProbe {
     let absolute = this.root, stat = this.identity
     for (const part of input === '.' ? [] : input.split('/')) {
       absolute = join(absolute, part)
-      stat = lstatSync(absolute)
+      stat = checkedStat(absolute)
       if (stat.isSymbolicLink() || normalized(realpathSync(absolute)) !== normalized(absolute)) deny()
     }
     return { absolute, stat }

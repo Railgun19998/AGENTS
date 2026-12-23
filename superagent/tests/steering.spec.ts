@@ -45,6 +45,16 @@ it('displays a native Codex message once without treating it as a report or writ
   expect(final.task.stage).toBe('completed')
 })
 
+it('routes only the first post-steer reply outside and returns subsequent Codex commentary to progress', async () => {
+  const h = host('steer-commentary-then-progress'), d = h.start(), recipient = await target(h, d.task.id)
+  const receipt = await taskSteering(h.store).send(d.task.id, { target_id: recipient.id, text: '在干嘛呢' }, identity())
+  expect(receipt.state).toBe('delivered')
+  await h.effects.idle('launch')
+  const progressEvents = h.engine.taskGroup(d.task.id, 'local-owner').events.filter(event => event.type === 'collaboration.progress')
+  expect(progressEvents.filter(event => event.data.kind === 'native_message').map(event => event.data.text)).toEqual(['正在比对数据。'])
+  expect(progressEvents.filter(event => event.data.kind === 'progress').map(event => event.data.text)).toEqual(['继续执行后续校验。'])
+})
+
 it('steers the same owned Codex process once across concurrent HTTP retries and completes the original attempt', async () => {
   const h = host(), d = h.start(), recipient = await target(h, d.task.id)
   const input = { target_id: recipient.id, text: '继续当前任务，但最后加一张对比表\n保留 0 与 null。' }, headers = { 'idempotency-key': 'once' }

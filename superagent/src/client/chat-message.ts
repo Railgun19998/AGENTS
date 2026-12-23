@@ -4,6 +4,7 @@ import type { Consultation } from '../cluster/consultations.ts'
 
 export interface ChatMessage { key: string; order: number; at: string; author: string; recipient?: string; text: string; kind: string; source: string
   sourceKey?: string; submission?: { keys: string[]; state: 'sending' | 'accepted' | 'failed'; attachments: number }; retry?: () => void
+  conclusionHistory?: { version: number; text: string }[]
   resendId?: string
   agentId?: string
   recipientAgentId?: string

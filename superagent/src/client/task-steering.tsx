@@ -1,5 +1,5 @@
 /** The master is the stable default; direct worker messages require an explicit, immutable recipient. */
-import { applyMeetingMention, findMeetingMention, invitesPlanner, MeetingNavigation } from './meetings.tsx'
+import { applyMeetingMention, findMeetingMention, invitesPlanner, MeetingNavigation } from './meeting-mentions.ts'
 import { useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { usePanel } from './provider.tsx'
@@ -12,11 +12,11 @@ import type { RequestPlan, TaskMessage, TaskMessageInput } from '../cluster/mode
 import { useAttachmentDraft } from './attachments.tsx'
 import { WorkflowPermissionBadge } from './workflow-permissions.tsx'
 import { MessageStatus } from './chat-status.tsx'
-import { steeringLabel } from './steering-status.ts'
+import { messageLabels, steeringLabel } from './steering-status.ts'
 import type { MessageOutbox } from './message-outbox.ts'
 import { taskPollDelay, useTaskLive } from './task-live.tsx'
 
-type Pending = { key: string } & ({ kind: 'plan'; body: RequestPlan } | { kind: 'master'; body: TaskMessageInput } | { kind: 'direct'; body: SteeringInput })
+type Pending = { key: string } & ({ kind: 'plan'; body: RequestPlan } | { kind: 'master'; body: TaskMessageInput & { delivery: 'auto' | 'queue' } } | { kind: 'direct'; body: SteeringInput })
 type RecipientOption = {
   id: string; agentId: string; name: string; meta: string; title: string
   available: boolean; ended?: boolean; target?: SteeringTarget
@@ -241,14 +241,14 @@ export function QueuedMessage({ id, message, targets, changed, conversation = fa
   return <li className="fc-queued-message" aria-label={'排队消息：' + message.text}>
     <div className="fc-queued-message-main"><Icon name="steer" /><p>{message.text}</p><div className="fc-queued-message-actions">
       <Button size="sm" icon={<Icon name="steer" />} disabled={busy || message.state === 'steering' || !pending.current && !!reason}
-        title={reason || (recipient?.delivery === 'next_turn' ? '当前原生轮次结束后，发送到同一会话' : recipient?.delivery === 'next_step' ? '由原执行循环在下一步骤接收' : '将这条消息发送给所选 Agent 的当前轮次')} onClick={() => { void act('steer') }}>{pending.current ? '查询回执' : busy || message.state === 'steering' ? '引导中…' : '引导'}</Button>
-      <Button size="sm" icon={<Icon name="trash" />} aria-label="删除排队消息" title="删除排队消息" disabled={busy || !!pending.current || message.state !== 'queued'} onClick={() => { void act('withdraw') }} />
+        title={reason || (recipient?.delivery === 'next_turn' ? '当前原生轮次结束后，发送到同一会话' : recipient?.delivery === 'next_step' ? '由原执行循环在下一步骤接收' : '将这条消息发送给所选 Agent 的当前轮次')} onClick={() => { void act('steer') }}>{pending.current ? '查询回执' : busy || message.state === 'steering' ? messageLabels.steering : '转为引导'}</Button>
+      <Button size="sm" icon={<Icon name="trash" />} aria-label="撤回排队消息" title="撤回排队消息" disabled={busy || !!pending.current || message.state !== 'queued'} onClick={() => { void act('withdraw') }} />
     </div></div>
     <div className="fc-queued-recipient">{meeting
       ? <span className="fc-room-queued-target">目标：{meetingTargetLabel}</span>
       : <RecipientMenu compact label="引导接收方" menuLabel="引导目标" value={target} masterName={masterName}
         workers={targets.filter(item => item.agent_id !== 'orchestrator')} disabled={busy || !!pending.current || message.state !== 'queued'}
-        onChange={next => { setTarget(next); setFailure('') }} />}{!!message.attachment_ids?.length && <span>{message.attachment_ids.length} 个附件</span>}<MessageStatus text={message.state === 'steering' ? '正在发送引导' : '排队中'} active={message.state === 'steering'} className="" /></div>
+        onChange={next => { setTarget(next); setFailure('') }} />}{!!message.attachment_ids?.length && <span>{message.attachment_ids.length} 个附件</span>}<MessageStatus text={message.state === 'steering' ? messageLabels.steering : messageLabels.queued} active={message.state === 'steering'} className="" /></div>
     {(failure || message.error) && <Message error>{failure || message.error}</Message>}
   </li>
 }
@@ -343,6 +343,7 @@ export function GuidanceComposer({ id, changed, outbox, beforeSend, masterName =
     const found = allMentions.find(item => item.target && containsMention(text, `@${item.handle}`))
     return found?.target ? { target: found.target, token: `@${found.handle}` } : undefined
   }, [pinned, busy, text, allMentions])
+  const [delivery, setDelivery] = useState<'auto' | 'queue'>('auto')
   const target = matchedWorker?.target
   const current = data?.targets.find(item => item.id === target?.id)
   const mention = useMemo(() => findMeetingMention(text, cursor), [text, cursor])
@@ -434,11 +435,10 @@ export function GuidanceComposer({ id, changed, outbox, beforeSend, masterName =
     if (!pending.current) {
       const attachment_ids = attachments.ids.length ? attachments.ids : undefined
       const key = crypto.randomUUID()
-      const directText = effectiveText ? text.trim() : `${matchedWorker!.token} 请结合附件继续当前任务。`
-      pending.current = target ? { kind: 'direct', key, body: { target_id: target.id, text: directText, attachment_ids } }
+      pending.current = matchedWorker && target ? { kind: 'direct', key, body: { target_id: target.id, text: effectiveText ? text.trim() : `${matchedWorker.token} 请结合附件继续当前任务。`, attachment_ids } }
         : restarting && task?.mode === 'agent' || continueChat || retry && canRetry ? { kind: 'plan', key, body: { expected_version: task!.version, feedback: retry ? '' : text.trim() || '请阅读附件。',
           ...(retry ? { intent: 'retry' as const } : {}), attachment_ids } }
-          : { kind: 'master', key, body: { text: text.trim() || '请阅读附件。', attachment_ids } }
+          : { kind: 'master', key, body: { delivery, text: text.trim() || '请阅读附件。', attachment_ids } }
     }
     const send = pending.current
     locked.current = true; setBusy(true); setFailure(''); setStatus('')
@@ -453,10 +453,10 @@ export function GuidanceComposer({ id, changed, outbox, beforeSend, masterName =
         const receipt = await call('POST task-groups/:id/steering', { id, body: send.body, idempotency_key: send.key })
         if (receipt.state === 'rejected') { pending.current = undefined; if (clearDraft) { setText(draft); setCursor(draft.length) } outbox.fail(send.key, receipt.message); setFailure(receipt.message); return }
         outbox.accept(send.key, id, ['steering:' + receipt.id], steeringLabel(receipt), ['queued', 'pending'].includes(receipt.state))
-        setStatus(steeringLabel(receipt) + (receipt.state === 'unknown' ? '，未自动重发。' : '。'))
+        setStatus(steeringLabel(receipt) + '。')
       } else if (send.kind === 'master') {
         const result = await call('POST task-groups/:id/messages', { id, body: send.body, idempotency_key: send.key })
-        outbox.accept(send.key, id, ['message:' + result.id], result.state === 'queued' ? '总控已接收 · 排队中' : result.state === 'running' ? '总控正在处理' : '已发送', result.state === 'running')
+        outbox.accept(send.key, id, ['message:' + result.id], result.state === 'queued' ? messageLabels.queued : result.state === 'running' ? '总控正在处理' : '已发送', result.state === 'running')
       } else {
         const result = await call('POST task-groups/:id/plan-requests', { id, body: send.body, idempotency_key: send.key })
         outbox.accept(send.key, id, result.task.planning ? ['feedback:' + result.task.planning.id + ':0'] : [])
@@ -529,9 +529,11 @@ export function GuidanceComposer({ id, changed, outbox, beforeSend, masterName =
       }} />
     {attachments.picker}
     <div className="fc-composer-tools">{attachments.addButton}<WorkflowPermissionBadge mode={task?.permission_mode} /><div className="fc-composer-actions">
+      {!target && !continueChat && !(restarting && task?.mode === 'agent') && data?.targets.some(item => item.agent_id === 'orchestrator') &&
+        <FollowupMenu value={delivery} onChange={setDelivery} disabled={busy || !!pending.current} />}
       {!target && canRetry && <Button variant="outline" disabled={busy || !!pending.current || attachments.hasFiles} onClick={() => { void submit({ preventDefault() {} } as FormEvent, true) }}>重试原任务</Button>}
       <Button className="fc-composer-send" type="submit" variant="primary" title={target ? '发送给子 Agent' : '发送给总控'} icon={<Icon name="arrow-up" size={18} />}
-        disabled={busy || attachments.blocked || !pending.current && (!available || !hasContent)}><span className="fc-sr-only">{busy ? '发送中…' : pending.current ? pending.current.kind === 'direct' ? '查询投递结果' : '重试发送' : '发送'}</span></Button>
+        disabled={busy || attachments.blocked || !pending.current && (!available || !hasContent)}><span className="fc-sr-only">{busy ? messageLabels.sending : pending.current ? pending.current.kind === 'direct' ? '查询投递结果' : messageLabels.retry : '发送'}</span></Button>
       <StopTaskButton id={id} changed={async () => { await detail.reload(); await changed?.() }} compact />
     </div></div>
     {target && !current?.available && <p className="fc-composer-status" role="status">{current?.reason || '该工作轮次已结束，草稿已保留。'}<Button variant="ghost" disabled={!!pending.current} onClick={switchToMaster}>联系{masterName}</Button></p>}

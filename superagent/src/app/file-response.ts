@@ -1,9 +1,11 @@
 /** Explicit binary responses keep ordinary management endpoints JSON-only. */
 import type { Readable } from 'node:stream'
 
+/** Carries a buffered download and its response headers. */
 export class FileResponse {
   constructor(readonly data: Buffer, readonly headers: Record<string, string>) {}
 }
+/** Pairs a streamed download with its headers and cleanup callback. */
 export class StreamFileResponse {
   constructor(readonly stream: Readable, readonly headers: Record<string, string>, readonly close: () => void | Promise<void>) {}
 }

@@ -9,11 +9,13 @@ import { Message, StopTaskButton, useMutation } from './cluster-actions.tsx'
 import { AgentProfilesSection, RuntimeCard, AddLocalRuntime } from './cluster-profiles.tsx'
 import { ProjectSkillsSection } from './cluster-skills.tsx'
 import { MemoryPanel, ProjectMemoryPanel } from './cluster-memory.tsx'
+import { TaskMeetingNotice } from './meetings.tsx'
 import { TaskConversation, GroupChatMessages } from './agents.tsx'
 import { useMessageOutbox } from './message-outbox.ts'
 import STYLES from './fluent.css?raw'
 import { ProjectPicker, TaskProject, HistoryReferences } from './task-projects.tsx'
 import { EnvelopeEditor, Scope, NativeRequestCard } from './task-approvals.tsx'
+import { messageLabels } from './steering-status.ts'
 import { GuidanceComposer } from './task-steering.tsx'
 import { TaskAttachmentList, useAttachmentDraft } from './attachments.tsx'
 import { PermissionSelect, usePermissionDraft } from './workflow-permissions.tsx'
@@ -94,7 +96,7 @@ function PlanRequest({ detail, changed }: { detail: TaskGroupDetail; changed: ()
     <p>{pending ? '结果会自动更新，可在下方输入框引导当前任务或直接终止。' : selfCheck ? '重新自检会创建新的独立会话，逐项更新可达性结果。' : diagnostic ? '输入问题只让总控解释故障；留空后点击“重试原任务”才会重新处理目标。' : chat ? '总控直接回复，保留本次对话上下文。' : '描述需要调整的内容，由总控生成新版本，再由你确认。'}</p>
     {!pending && !selfCheck && <><label>{chat ? '对话消息' : '调整意见'}<textarea onPaste={attachments.onPaste} rows={3} maxLength={16000} value={feedback} onChange={event => setFeedback(event.target.value)} placeholder={chat ? '继续向 Agent 提问…' : '例如：先研究资料，再制作报告，并增加独立验证。'} /></label>{attachments.picker}</>}
     {action.error && <Message error>{action.error}</Message>}
-    {!pending && <div className="fc-actions"><Button variant="primary" type="submit" disabled={action.busy || attachments.blocked || (chat && !diagnostic && !feedback.trim() && !attachments.hasFiles)}>{action.busy ? '正在提交…' : diagnostic ? feedback.trim() || attachments.hasFiles ? '询问总控' : '重试原任务' : selfCheck ? '重新自检' : chat ? '发送消息' : '交给总控调整'}</Button></div>}
+    {!pending && <div className="fc-actions"><Button variant="primary" type="submit" disabled={action.busy || attachments.blocked || (chat && !diagnostic && !feedback.trim() && !attachments.hasFiles)}>{action.busy ? messageLabels.sending : diagnostic ? feedback.trim() || attachments.hasFiles ? '询问总控' : '重试原任务' : selfCheck ? '重新自检' : chat ? '发送消息' : '交给总控调整'}</Button></div>}
   </form>
 }
 export function TaskDetail({ id, back, showGuidance = true, chatApprovals = false }: { id: string; back: () => void; showGuidance?: boolean; chatApprovals?: boolean }) {
@@ -126,6 +128,7 @@ function TaskDetailContent({ id, back, showGuidance, chatApprovals }: { id: stri
   return <div className="fc-detail">
     <Button variant="ghost" icon={<Icon name="chevron-left" />} onClick={back}>返回任务列表</Button>
     <header className="fc-detail-heading"><div><p className="fc-eyebrow">任务详情 · 版本 {task.version}</p><h2>{taskTitle(task)}</h2></div><div className="fc-actions"><Status task={task} /><TaskAttachmentList id={id} toolbar detail={data} /></div></header>
+    {!chatApprovals && task.project_id && <TaskMeetingNotice project={task.project_id} task={id} planAt={data.plan?.created_at} running={task.stage === 'running'} />}
     <TaskProject task={task} changed={reload} />
     {error && <Message error>刷新失败：{error.message}。以下为上次读取的数据。</Message>}
     {action.error && <Message error>{action.error}</Message>}

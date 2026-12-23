@@ -33,7 +33,7 @@ export function referenceEntries(repo: Pick<Repositories, 'cluster' | 'memory'>,
   if (reference.source_task_id !== current.id) historySource(repo, current, reference.source_task_id)
   return reference.source_ids.map(seq => {
     const entry = repo.memory?.entries.get(seq)
-    if (!entry || entry.task_group_id !== reference.source_task_id || entry.kind === 'history.query')
+    if (!entry || entry.task_group_id !== reference.source_task_id || entry.superseded_by || entry.kind === 'history.query')
       throw new ClusterError(403, 'history_scope', '原文编号不属于选定的同项目任务。')
     return entry
   })
@@ -58,7 +58,7 @@ export class ProjectHistory {
       if (current.project_id && (!project || project.deleted_at || project.owner !== actor)) throw new ClusterError(403, 'history_scope', '当前项目已不可用。')
       if (request.source_ids.length !== 1) throw new ClusterError(400, 'history_budget', '当前任务原文每次按一个编号分页读取。')
       const entry = this.store.memory.entries.get(request.source_ids[0]!)
-      if (!entry || entry.task_group_id !== current.id || !['', MASTER_MEMORY_SCOPE].includes(entry.scope) || entry.kind === 'history.query')
+      if (!entry || entry.task_group_id !== current.id || entry.superseded_by || !['', MASTER_MEMORY_SCOPE].includes(entry.scope) || entry.kind === 'history.query')
         throw new ClusterError(403, 'history_scope', '原文编号不属于当前总控可见范围。')
       const start = request.offset ?? 0, end = Math.min(entry.content.length, start + (request.limit ?? 6000))
       if (start > entry.content.length) throw new ClusterError(400, 'history_budget', '续读位置超出已保存原文。')
@@ -107,7 +107,7 @@ export class ProjectHistory {
     ...(group.conversation ? { kind: 'conversation' as const } : {}) } }
   private preview(entry: MemoryEntry) { return { seq: entry.seq, kind: entry.kind, preview: entry.content.slice(0, 500) } }
   private records(id: string, query: string, after: number, limit: number): MemoryEntry[] {
-    return this.store.db.prepare(`SELECT seq,value FROM cluster_memory_entry WHERE group_id=? AND seq>? AND json_extract(value,'$.kind')<>'history.query'
+    return this.store.db.prepare(`SELECT seq,value FROM cluster_memory_entry WHERE group_id=? AND seq>? AND json_extract(value,'$.superseded_by') IS NULL AND json_extract(value,'$.kind')<>'history.query'
       ORDER BY CASE WHEN ?='' THEN 0
         WHEN json_extract(value,'$.kind') IN ('worker.report','agent.reply','user.note','handoff','history.reference')
           THEN CASE WHEN instr(lower(json_extract(value,'$.content')),lower(?))>0 THEN 0 ELSE 1 END

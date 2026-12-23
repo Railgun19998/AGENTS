@@ -8,7 +8,7 @@ import type { AgentRole } from '../../cluster/model.ts'
 import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
 import { runtimeEnvironment } from '../../cluster/network.ts'
 import { runtimeEntry } from '../../cluster/runtime-entry.ts'
-import { executionInstructions, inlineDelivery, nativePrompt, type AttachmentDelivery, type NativeSession } from './native-session.ts'
+import { BeforePromptTimeout, executionInstructions, inlineDelivery, nativePrompt, type AttachmentDelivery, type NativeSession } from './native-session.ts'
 import { agentInstructions, HOST_ACTION_TEXT_INSTRUCTIONS } from './agent-instructions.ts'
 import { attachmentImages, attachmentText, imageUrl, AttachmentError } from '../../cluster/attachments.ts'
 import { codexTokens } from '../../cluster/token-usage.ts'
@@ -35,6 +35,7 @@ export interface Reasoner {
   run(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal, configuration?: ReasoningConfiguration, session?: NativeSession,
     observe?: (turn?: LiveTurn) => void): Promise<ReasoningResult>
 }
+/** Represents a rejected Codex protocol request. */
 class RpcRejection extends Error {}
 
 /** Read only public App Server reasoning text, never encrypted reasoning state. */
@@ -107,27 +108,29 @@ export class CodexReasoner implements Reasoner {
     const conn = lease.resource, { child, lines } = conn
     let retain = false
     let threadId = '', turnId = '', terminal = false, bytes = 0
-    let collectingUsage = false
+    session?.submission?.('starting')
+    let turnSubmitted = false
     const pendingUsage = new Map<string, any>()
     const messages = new Map<string, string>()
     const visible = new Map<string, VisibleOutputParser>()
     const reasoningStreamed = new Map<string, Set<'summary' | 'text'>>()
     const progressMessages = new Set<string>()
-    let guided = false
+    let pendingGuidanceReplies = 0
     const commentary = (item: any, text: string) => {
       if (progressMessages.has(item.id)) return
       progressMessages.add(item.id)
-      reportAssistantText(configuration, guided && item.phase === 'commentary', text, threadId, item.id)
+      if (reportAssistantText(configuration, pendingGuidanceReplies > 0 && item.phase === 'commentary', text, threadId, item.id) === 'native_message')
+        pendingGuidanceReplies = Math.max(0, pendingGuidanceReplies - 1)
     }
     const pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void }>()
     let complete!: (value: unknown) => void, fail!: (error: Error) => void
     const finished = new Promise<unknown>((yes, no) => { complete = yes; fail = no })
     // A protocol failure may arrive before the setup RPCs finish.
     void finished.catch(() => {})
-    const failure = (message: string) => {
+    const failure = (message: string | Error) => {
       if (terminal) return
       terminal = true
-      const error = new Error(message)
+      const error = typeof message === 'string' ? new Error(message) : message
       for (const item of pending.values()) item.reject(error)
       pending.clear(); fail(error)
     }
@@ -178,14 +181,14 @@ export class CodexReasoner implements Reasoner {
         pending.delete(message.id)
         if (message.error) item.reject(new RpcRejection(`Codex 协议请求失败（${Number.isInteger(message.error.code) ? message.error.code : 'unknown'}）${errorReason(message.error.data?.codexErrorInfo, message.error.message) ? `：${errorReason(message.error.data?.codexErrorInfo, message.error.message)}` : ''}。`))
         else {
-          if (collectingUsage && !turnId && message.result?.turn?.id) turnId = message.result.turn.id
+          if (turnSubmitted && !turnId && message.result?.turn?.id) turnId = message.result.turn.id
           item.resolve(message.result)
         }
         return
       }
       const params = message.params
       if (message.method === 'thread/tokenUsage/updated' && params?.threadId === (threadId || session?.resumed_thread)) {
-        if (!collectingUsage) recordUsage(params, true)
+        if (!turnSubmitted) recordUsage(params, true)
         else if (turnId && params.turnId === turnId) recordUsage(params)
         else if (!turnId && typeof params.turnId === 'string') {
           // Notifications can arrive in the same stdout chunk as the turn/start response. Match them after its acknowledgement.
@@ -242,7 +245,9 @@ export class CodexReasoner implements Reasoner {
     })
     const onAbort = () => failure('总控请求已取消。')
     const timeout = setTimeout(() => failure(withCause(`Codex 调用超时：已达到 ${Math.ceil(totalMs / 1000)} 秒总时限；未自动重试。`)), totalMs)
-    const startupTimeout = setTimeout(() => failure(`Codex 启动超时：${Math.ceil(startupMs / 1000)} 秒内未能启动模型轮次，请检查入口、账号和连接。`), startupMs)
+    const startupTimeout = setTimeout(() => failure(turnSubmitted
+      ? 'Codex 启动超时：已发送任务，未确认接收，请核对执行状态。'
+      : new BeforePromptTimeout(`Codex 启动超时：${Math.ceil(startupMs / 1000)} 秒内未能启动模型轮次，尚未发送任务。`)), startupMs)
     signal.addEventListener('abort', onAbort, { once: true })
     conn.listen(child, 'error', () => failure('Codex 子进程无法启动，请检查可执行文件与运行权限。'))
     conn.listen(child, 'exit', () => { if (!terminal) failure('Codex 子进程提前退出。') })
@@ -301,11 +306,13 @@ export class CodexReasoner implements Reasoner {
         if (Array.isArray(info?.inputModalities) && !info.inputModalities.includes('image'))
           throw new AttachmentError('附件图片无法发送：所选 Codex 模型不支持图片输入，请选择视觉模型。')
       }
-      collectingUsage = true
+      turnSubmitted = true
+      session?.submission?.('sending')
       const turn = await rpc('turn/start', { threadId, input: [{ type: 'text', text: input, text_elements: [] },
         ...images.map(file => ({ type: 'image', url: imageUrl(file) }))], outputSchema: codexChatSchema(schema),
         approvalPolicy: policy, approvalsReviewer: reviewer, sandboxPolicy: nativePolicy, ...(agent?.reasoning_effort ? { effort: agent.reasoning_effort } : {}) })
       turnId = turn.turn.id
+      if (turnId) session?.submission?.('accepted')
       if (pendingUsage.has(turnId)) recordUsage(pendingUsage.get(turnId))
       pendingUsage.clear()
       clearTimeout(startupTimeout); touch()
@@ -314,7 +321,7 @@ export class CodexReasoner implements Reasoner {
         if (terminal || signal.aborted) return { state: 'rejected', code: 'turn_ended', message: '目标轮次已结束或取消，未发送。' }
         let timer: ReturnType<typeof setTimeout> | undefined
         try {
-          guided = true
+          pendingGuidanceReplies++
           const response = await Promise.race([
             rpc('turn/steer', { threadId, expectedTurnId: turnId, input: [{ type: 'text', text: attachmentText(text, attachments), text_elements: [] },
               ...attachmentImages(attachments).map(file => ({ type: 'image', url: imageUrl(file) }))] }),
@@ -324,6 +331,7 @@ export class CodexReasoner implements Reasoner {
           return { state: 'delivered', code: 'runtime_accepted', message: '已送达：运行时已接收；是否落实要求请查看后续执行结果。',
             ...(attachments?.length ? { delivered_attachments: inlineDelivery(attachments) } : {}) }
         } catch (error) {
+          if (error instanceof RpcRejection) pendingGuidanceReplies = Math.max(0, pendingGuidanceReplies - 1)
           return error instanceof RpcRejection
             ? { state: 'rejected', code: 'runtime_rejected', message: '运行时拒绝引导：目标轮次可能已经结束或发生变化，未自动重发。' }
             : { state: 'unknown', code: 'receipt_lost', message: '未收到运行时确认，接收结果未知；没有自动重发。' }

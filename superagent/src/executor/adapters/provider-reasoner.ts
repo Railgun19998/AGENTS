@@ -181,6 +181,7 @@ export async function providerModels(runtime: RuntimeConfiguration, proxy: Proxy
   }
 }
 
+/** Runs reasoning requests through a configured model provider. */
 export class ProviderReasoner implements Reasoner {
   readonly supportsSteering = true
   readonly capabilities = { steer: 'next_step', intermediate: 'explicit', attribution: 'explicit', streaming: false } as const

@@ -5,8 +5,8 @@ import { usePanel } from './provider.tsx'
 import { usePoll } from './api.ts'
 import { Button, Icon } from './controls.tsx'
 import { Message, useConversationDeletion, useMutation } from './cluster-actions.tsx'
-import { assistantChatMessage, GroupChatMessages, orchestratorName, TaskConversation, type ChatMessage } from './agents.tsx'
-import { steeringLabel } from './steering-status.ts'
+import { conclusionCards, assistantChatMessage, GroupChatMessages, orchestratorName, TaskConversation, type ChatMessage } from './agents.tsx'
+import { messageLabels, steeringLabel } from './steering-status.ts'
 import STYLES from './fluent.css?raw'
 import { ProjectMenu } from './task-projects.tsx'
 import { ProjectEnvironmentControl } from './project-environment.tsx'
@@ -64,15 +64,20 @@ function chatMessages(messages: ConversationMessage[], consultations: Consultati
     list.push(item)
     byMessage.set(item.message_id, list)
   }
-  return messages.flatMap(message => {
+  const cards = conclusionCards(messages.flatMap(message => message.meeting_id ? [{
+    id: message.meeting_id, version: message.conclusion_version ?? 1, replaced: message.superseded_by,
+    text: message.text, at: message.created_at, order: message.seq * 2, key: 'chat:' + message.id,
+  }] : []))
+  return messages.flatMap<ChatMessage>(message => {
+    if (message.meeting_id) return cards.filter(card => card.key === 'chat:' + message.id)
     const msgConsultations = byMessage.get(message.id) ?? []
     const hasReply = !!(message.reply || message.error)
-    return [{ key: 'chat:' + message.id, sourceKey: 'chat:' + message.id, order: message.seq * 2, at: message.created_at, author: message.meeting_id ? '会议室' : '你', recipient: masterName, recipientAgentId: 'orchestrator',
-      text: message.text, user: !message.meeting_id, kind: message.meeting_id ? '讨论结论' : message.qq ? '来自 QQ' : '用户消息', source: '对话原文 #' + message.seq, busy: message.state === 'running',
+    return [{ key: 'chat:' + message.id, sourceKey: 'chat:' + message.id, order: message.seq * 2, at: message.created_at, author: '你', recipient: masterName, recipientAgentId: 'orchestrator',
+      text: message.text, user: true, kind: message.qq ? '来自 QQ' : '用户消息', source: '对话原文 #' + message.seq, busy: message.state === 'running',
       pending: ['queued', 'steering', 'withdrawn'].includes(message.state),
       ...(!hasReply && msgConsultations.length ? { consultations: msgConsultations } : {}),
-      status: message.state === 'steered' && message.steering ? steeringLabel(message.steering) : message.state === 'queued' ? '排队中' : message.state === 'steering' ? '正在发送引导'
-        : message.state === 'withdrawn' ? '已删除排队消息' : message.state === 'running' ? (message.waiting_consultations ? '正在协同成员处理' : '总控正在回复') : message.state === 'cancelled' ? '已停止回复' : message.state === 'unknown' ? '接收结果未知' : message.state === 'failed' ? '回复失败' : undefined },
+      status: message.state === 'steered' && message.steering ? steeringLabel(message.steering) : message.state === 'queued' ? messageLabels.queued : message.state === 'steering' ? messageLabels.steering
+        : message.state === 'withdrawn' ? messageLabels.withdrawn : message.state === 'running' ? (message.waiting_consultations ? '正在协同成员处理' : '总控正在回复') : message.state === 'cancelled' ? '已停止回复' : message.state === 'unknown' ? messageLabels.unknown : message.state === 'failed' ? '回复失败' : undefined },
       ...(message.assistant_messages ?? []).map(item => assistantChatMessage({ ...item,
         agent_name: item.agent_name || profiles?.find(profile => profile.id === (item.agent_id ?? 'orchestrator'))?.name })),
       ...(hasReply ? [{ key: 'reply:' + message.id, sourceKey: 'reply:' + message.id, order: message.seq * 2 + 1, at: message.failed_at ?? message.replied_at ?? message.created_at,
@@ -84,7 +89,7 @@ function chatMessages(messages: ConversationMessage[], consultations: Consultati
 }
 function ConversationView({ id, outbox }: { id: string; outbox: MessageOutbox }) {
   const { call } = usePanel(), page = useConversationPage(id)
-  const [drawerOpen, setDrawerOpen] = useState(() => typeof window !== 'undefined' && window.innerWidth >= 1180)
+  const [drawerOpen, setDrawerOpen] = useState(false)
   const [profiles, setProfiles] = useState<AgentProfile[]>()
   const [history, setHistory] = useState<ConversationMessage[]>([]), [before, setBefore] = useState<number>(), [hasOlder, setHasOlder] = useState(false)
   const [loadingOlder, setLoadingOlder] = useState(false), [historyError, setHistoryError] = useState('')
@@ -122,7 +127,7 @@ function ConversationView({ id, outbox }: { id: string; outbox: MessageOutbox })
   const request = page.data?.tools?.requests.find(item => item.state === 'pending')
   const masterStatus = request ? request.method === 'item/tool/requestUserInput' ? '等待补充' : '等待审批'
     : rows.some(row => row.state === 'running' && row.waiting_consultations) ? '协同中'
-    : rows.some(row => row.state === 'running') ? '思考中' : rows.some(row => ['queued', 'steering'].includes(row.state)) ? '排队中'
+    : rows.some(row => row.state === 'running') ? '思考中' : rows.some(row => ['queued', 'steering'].includes(row.state)) ? messageLabels.queued
     : ({ failed: '回复失败', cancelled: '已停止', replied: '已回复', unknown: '状态未知' } as Record<string, string>)[rows.at(-1)?.state ?? ''] ?? '待命'
   const busy = rows.some(message => ['queued', 'running', 'steering'].includes(message.state))
     || !!page.data?.consultations?.some(item => item.state === 'queued' || item.state === 'running')
@@ -196,7 +201,7 @@ function ChatComposer({ id, projectId, latest, created, changed = async () => {}
     const accepted = (result: { conversation: { id: string; task_id?: string }; messages: ConversationMessage[] }) => {
       const sent = result.messages.at(-1)
       outbox.accept(key, result.conversation.id, sent ? ['chat:' + sent.id] : [],
-        sent?.state === 'running' ? '总控正在回复' : sent?.state === 'queued' ? '排队中' : '已发送', sent?.state === 'running')
+        sent?.state === 'running' ? '总控正在回复' : sent?.state === 'queued' ? messageLabels.queued : '已发送', sent?.state === 'running')
     }
     const settled = (ok: boolean) => {
       locked.current = false
@@ -267,7 +272,7 @@ function ChatComposer({ id, projectId, latest, created, changed = async () => {}
       <PermissionSelect value={permissions.value} onChange={permissions.onChange} disabled={action.busy || permissions.blocked} />
       <AgentModelPicker disabled={action.busy} onBusyChange={setModelBusy} />
       {busy && stop && <Button className="fc-composer-pause" aria-label="停止回复" title="停止回复" disabled={action.busy} onClick={stop} icon={<Icon name="pause" size={16} />}><span className="fc-sr-only">停止回复</span></Button>}
-      <Button className="fc-composer-send" variant="primary" aria-label="发送指令" onClick={() => void submit({ preventDefault() {} } as FormEvent)} disabled={action.busy || modelBusy || attachments.blocked || permissions.blocked || meeting && (!project || busy) || !text.trim() && !attachments.hasFiles && !references.length} icon={<Icon name="arrow-up" size={18} />}><span className="fc-sr-only">发送</span></Button>
+      <Button className="fc-composer-send" variant="primary" aria-label={action.busy ? messageLabels.sending : '发送指令'} onClick={() => void submit({ preventDefault() {} } as FormEvent)} disabled={action.busy || modelBusy || attachments.blocked || permissions.blocked || meeting && (!project || busy) || !text.trim() && !attachments.hasFiles && !references.length} icon={<Icon name="arrow-up" size={18} />}><span className="fc-sr-only">{action.busy ? messageLabels.sending : '发送'}</span></Button>
     </div>
   </div></div>
   {meeting && busy && <p className="fc-composer-hint" role="status">请等待当前回复结束，再进入会议室。</p>}

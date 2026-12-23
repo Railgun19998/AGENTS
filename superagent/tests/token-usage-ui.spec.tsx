@@ -20,7 +20,15 @@ it('shows overall daily and cumulative counts with exact provider totals and inc
   expect(call).toHaveBeenCalledWith('GET token-usage')
   const section = container.querySelector('[aria-label="Token 消耗统计"]')!
   for (const text of ['1,234', '9,876', 'OpenAI', 'DeepSeek', '1,000', '9,000', '234', '876', '2 次调用用量未完整返回', '香港时间']) expect(section.textContent).toContain(text)
-  expect(section.querySelectorAll('tbody tr')).toHaveLength(2)
+  expect(section.querySelectorAll('tbody th[scope="row"]')).toHaveLength(2)
+  const toggle = section.querySelector<HTMLButtonElement>('tbody button')!
+  expect(toggle.getAttribute('aria-expanded')).toBe('false')
+  expect(section.querySelector('tbody .fc-token-details')).toBeNull()
+  await act(async () => toggle.click())
+  expect(toggle.getAttribute('aria-expanded')).toBe('true')
+  expect(section.querySelector('tbody .fc-token-details')?.textContent).toContain('缓存输入 未知')
+  await act(async () => toggle.click())
+  expect(section.querySelector('tbody .fc-token-details')).toBeNull()
 })
 it('shows an explicit start boundary when no AGENTS call has been recorded', async () => {
   call.mockResolvedValue({ ...report, today: counts(0), cumulative: counts(0), providers: [] })

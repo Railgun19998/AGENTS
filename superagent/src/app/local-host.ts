@@ -35,7 +35,7 @@ const engine = new Engine({ repo: store, policy: () => ({ version: 'local-develo
 native.attach(engine)
 const superagentDir = resolve(root, '..')
 const secretsFile = resolve(superagentDir, '.env.local')
-const orchestrator = new Orchestrator(store, engine, new CodexReasoner({ directory: resolve(root, 'planning') }), new AgyReasoner({ directory: resolve(root, 'planning') }), effects, secretsFile)
+const orchestrator = new Orchestrator(store, engine, new CodexReasoner({ directory: resolve(root, 'planning') }), new AgyReasoner({ directory: resolve(root, 'planning') }), effects, secretsFile, native)
 const qq = new QQBridge(store, engine, orchestrator, effects, secretsFile, native)
 let stopHost = () => {}
 const updater = new AppUpdater(store, new ClusterSettings(store, secretsFile), {
