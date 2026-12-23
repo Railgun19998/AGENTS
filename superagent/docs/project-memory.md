@@ -70,7 +70,7 @@ verifying 表示工作项结束但尚未满足本轮成果检查，包含按计�
 
 传给执行者的 references 仍要求先读取来源，服务端在保存计划和派发工作项时再次检查。来源格式为任务 ID 与原文序号，不能用项目文件路径或 revision 代替原文授权。项目记忆不改变计划、范围、Grant 或角色可读范围，其他项目与所有者拒绝访问。总控可以整理同一任务已保存的各工作项资料，子 Agent 不因此获得总控完整摘要。
 
-任务详情的“任务记忆”包含项目长期记忆版本、文件字节大小、整理状态和文件查看。取消任务只读，completed 允许明确重试整理；普通补充资料与角色交接保持关闭。项目归档保留记忆，彻底删除在原事务删除快照，提交后清理应用管理的文件；不删除用户源项目文件。
+任务详情的“任务记忆”包含项目长期记忆版本、文件字节大小、整理状态和文件查看。取消任务只读，completed 允许明确重试整理。普通补充资料与角色交接保持关闭。项目归档保留记忆。在“已删除项目”点击“恢复项目”可重新使用原项目的对话、任务、环境设置和记忆。同名项目需换名恢复，仍沿用各自的项目 ID，历史互相隔离。彻底删除在原事务删除快照，提交后清理应用管理的文件，不删除用户源项目文件。
 
 ## 操作、接口与故障定位
 
@@ -85,6 +85,7 @@ HTTP 基路径为 `/orchestrator/api/`，沿用原 loopback、同源和服务端
 | 方法与路径 | 返回 / 行为 |
 | --- | --- |
 | GET `projects/:id/memory` | revision、updated_at、summary、directory、files[{path,bytes}]、total_bytes、limits、最近最多 10 个项目 jobs，以及可选 export_error；无模型调用 |
+| POST `projects/:id/restore` | 传入 expected_version 和 Idempotency-Key，同名时可指定 name。核对所有者、版本及归档状态，恢复原项目并递增版本。保留项目记忆、目录和关联记录，不触发模型调用或任务重放。 |
 | POST `projects/:id/memory/retry` | 提交 job_id、expected_revision 和 Idempotency-Key。核对项目所有者、当前版本、各来源最近的失败记录和原文代际。已取消、来源变化、已被新操作替代或归档的项目不能按旧记录重试。混合批次中的普通聊天仍需满足正文、回复和空闲条件。 |
 | GET `projects/:id/memory/file?path=...` | 只读取快照中精确存在的文件名，返回 `{content}`；不直接读取请求指定的磁盘路径，未知文件返回 404 |
 | POST `conversations/:id/memory/retry` | expected_revision、Idempotency-Key；仅所有者的项目独立普通聊天，仍需 5000 字符、有回复且空闲至少 6 小时；返回 `{job}` |

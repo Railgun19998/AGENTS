@@ -3,11 +3,13 @@ import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs'
 import type { PdfPage } from './attachment-model.ts'
+import { finishWorker } from '../infra/worker-reply.ts'
 const require = createRequire(import.meta.url), assets = dirname(require.resolve('pdfjs-dist/package.json'))
 process.once('message', async (message: { data: string }) => {
   const loading = getDocument({ data: new Uint8Array(Buffer.from(message.data, 'base64')),
     useSystemFonts: true, cMapUrl: join(assets, 'cmaps') + '/', cMapPacked: true,
     standardFontDataUrl: join(assets, 'standard_fonts') + '/', wasmUrl: join(assets, 'wasm') + '/', stopAtErrors: true })
+  let result: { pages: PdfPage[] } | { error: string }
   try {
     const pdf = await loading.promise
     if (!pdf.numPages || pdf.numPages > 20) throw new Error('PDF 每次支持 1–20 页，请按页拆分后上传；未跳过任何页。')
@@ -28,10 +30,11 @@ process.once('message', async (message: { data: string }) => {
         pages.push({ page: number, text, data: image.toString('base64'), width: canvas.canvas.width, height: canvas.canvas.height })
       } finally { factory.destroy(canvas); page.cleanup() }
     }
-    process.send?.({ pages })
+    result = { pages }
   } catch (error) {
     const message = error instanceof Error ? error.message : ''
-    process.send?.({ error: /password/i.test(message) ? 'PDF 已加密，请解密后上传。'
-      : /^(PDF |PDF 每次)/.test(message) ? message : 'PDF 无法完整解析或渲染，请检查文件是否损坏；未保存不完整页面。' })
-  } finally { await loading.destroy(); process.disconnect() }
+    result = { error: /password/i.test(message) ? 'PDF 已加密，请解密后上传。'
+      : /^(PDF |PDF 每次)/.test(message) ? message : 'PDF 无法完整解析或渲染，请检查文件是否损坏；未保存不完整页面。' }
+  } finally { await loading.destroy() }
+  finishWorker(result)
 })

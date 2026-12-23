@@ -131,6 +131,19 @@ export function memoryRepository(db: DatabaseSync): MemoryRepository {
       list: (group, scope, after = 0, limit = 200) => entries(scope === undefined
         ? db.prepare('SELECT seq,value FROM cluster_memory_entry WHERE group_id=? AND seq>? ORDER BY seq LIMIT ?').all(group, after, limit)
         : db.prepare('SELECT seq,value FROM cluster_memory_entry WHERE group_id=? AND scope=? AND seq>? ORDER BY seq LIMIT ?').all(group, scope, after, limit)),
+      pending: (group, scope, summaries, limit) => {
+        const through = summaries.at(-1)?.through_seq ?? 0
+        // A replaced conclusion can invalidate a mixed item in any archived segment. Use
+        // surviving citations for coverage, including on older databases already compacted again.
+        const revised = through && db.prepare(`SELECT 1 FROM cluster_memory_entry WHERE group_id=?
+          AND entry_key GLOB 'meeting:*' AND seq<=? AND value ->> '$.superseded_by' IS NOT NULL LIMIT 1`).get(group, through)
+        const covered = revised ? [...new Set(summaries.flatMap(part => part.items.flatMap(item => item.source_ids)))] : []
+        return entries(db.prepare(`SELECT seq,value FROM cluster_memory_entry WHERE group_id=? AND seq>?
+          ${scope === undefined ? '' : 'AND scope=?'}
+          ${covered.length ? 'AND seq NOT IN (SELECT value FROM json_each(?))' : ''}
+          AND value ->> '$.superseded_by' IS NULL ORDER BY seq LIMIT ?`)
+          .all(group, revised ? 0 : through, ...(scope === undefined ? [] : [scope]), ...(covered.length ? [JSON.stringify(covered)] : []), limit))
+      },
       last: group => Number(db.prepare('SELECT IFNULL(MAX(seq),0) AS seq FROM cluster_memory_entry WHERE group_id=?').get(group)?.seq ?? 0),
     },
     summaries: {

@@ -1,5 +1,5 @@
 /** Local Windows host. Text reasoning follows Agent runtime selection; native execution remains gated. */
-import { createServer } from 'node:http'
+import { listenLocal } from './local-listener.ts'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Engine } from '../core/engine.ts'
@@ -22,9 +22,14 @@ import { AppUpdater } from '../cluster/app-update.ts'
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const port = Number(process.env.CLUSTER_LOCAL_PORT ?? 4178)
 if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('CLUSTER_LOCAL_PORT must be an integer between 1024 and 65535')
-const store = new Store(resolve(process.env.CLUSTER_LOCAL_DATA_DIR ?? resolve(root, 'data'), 'orchestrator.sqlite'))
+const dataDir = resolve(process.env.CLUSTER_LOCAL_DATA_DIR ?? resolve(root, 'data'))
+const { server, lease } = await listenLocal(port, dataDir)
+const store = new Store(resolve(dataDir, 'orchestrator.sqlite'))
 const runtimes = enableRuntimePool(store)
-const drain = async () => { await effects.drain(); await runtimes.close(); store.close() }
+const drain = async () => {
+  try { await effects.drain(); await runtimes.close() }
+  finally { try { store.close() } finally { lease.close() } }
+}
 const effects = new Effects(store, new HealthBoard())
 const native = new NativeDispatcher(store, effects, undefined, resolve(root, '..', '.env.local'))
 const unavailable = () => { throw new ClusterError(503, 'runtime_unverified', 'Local runtime adapters have not been accepted; no external action was dispatched.') }
@@ -51,7 +56,7 @@ orchestrator.recover()
 const assets = new LocalAssets(resolve(root, 'app'))
 const favicon = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" rx="6" fill="#005fb8"/><svg x="4" y="4" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v14H4zM8 10l3 2-3 2M13 15h3"/></svg></svg>')
 const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>AGENTS</title><link rel="icon" type="image/svg+xml" href="${favicon}"></head><body><div id="root"></div><script type="module" src="/local-ui.js"></script></body></html>`
-const server = createServer((req, res) => {
+server.on('request', (req, res) => {
   const path = new URL(req.url ?? '/', 'http://localhost').pathname
   if (path.startsWith('/orchestrator/')) { void handle(req, res); return }
   // Protect even static responses from DNS rebinding; no directory listing or arbitrary path resolution.
@@ -68,18 +73,19 @@ const clearUpdateTimers = () => {
   if (updateStartupTimer) { clearTimeout(updateStartupTimer); updateStartupTimer = undefined }
   if (updateIntervalTimer) { clearInterval(updateIntervalTimer); updateIntervalTimer = undefined }
 }
-server.on('error', error => {
-  console.error(error.message); clearInterval(tick); clearUpdateTimers(); qq.close(); native.close(); orchestrator.close()
-  void drain(); process.exitCode = 1
-})
-server.listen(port, '127.0.0.1', () => {
-  qq.start()
-  updateStartupTimer = setTimeout(() => { void updater.check(true).catch(() => {}) }, 5000)
-  updateStartupTimer.unref()
-  updateIntervalTimer = setInterval(() => { void updater.check(true).catch(() => {}) }, 6 * 60 * 60 * 1000)
-  updateIntervalTimer.unref()
-  console.log(`Agent Cluster: http://127.0.0.1:${port}\nNative execution requires approved Agent snapshots and project scope; local access only.`)
-})
-const stop = () => { clearInterval(tick); clearUpdateTimers(); qq.close(); native.close(); orchestrator.close(); server.close(() => { void drain() }) }
+let stopping = false
+const stop = () => {
+  if (stopping) return
+  stopping = true
+  clearInterval(tick); clearUpdateTimers(); qq.close(); native.close(); orchestrator.close()
+  server.close(() => { void drain() })
+}
 stopHost = stop
+server.on('error', error => { console.error(error.message); process.exitCode = 1; stop() })
 process.once('SIGINT', stop); process.once('SIGTERM', stop)
+qq.start()
+updateStartupTimer = setTimeout(() => { void updater.check(true).catch(() => {}) }, 5000)
+updateStartupTimer.unref()
+updateIntervalTimer = setInterval(() => { void updater.check(true).catch(() => {}) }, 6 * 60 * 60 * 1000)
+updateIntervalTimer.unref()
+console.log(`Agent Cluster: http://127.0.0.1:${port}\nNative execution requires approved Agent snapshots and project scope; local access only.`)

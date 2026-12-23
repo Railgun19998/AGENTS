@@ -86,6 +86,7 @@ export interface ClusterApi {
   'GET projects/:id/memory/file': { query: { path: string }; response: { content: string } }
   'POST attachments': Mutation & { body: AttachmentUpload; response: AttachmentRef }
   'GET attachments': { query: { scope_id: string; offset?: number; limit?: number }; response: { items: AttachmentRef[]; total: number; next_offset: number | null } }
+  'GET attachment-drafts': { query?: { offset?: number; limit?: number }; response: { items: Pick<AttachmentRef, 'id' | 'name' | 'created_at' | 'bytes'>[]; total: number; next_offset: number | null } }
   'POST attachments/content': Mutation & { query: { name: string }; body: Blob; signal?: AbortSignal; response: AttachmentRef }
   'GET attachments/:id/content': { response: FileResponse | StreamFileResponse }
   'GET attachments/:id/preview': { response: FileResponse | StreamFileResponse }
@@ -98,6 +99,7 @@ export interface ClusterApi {
   'GET projects/:id/environments': { response: EnvironmentCatalog }
   'PUT projects/:id/environment': Mutation & { body: Versioned & { environment: ProjectEnvironment }; response: TaskProject }
   'DELETE projects/:id': Mutation & { body: Versioned; response: { deleted: string } }
+  'POST projects/:id/restore': Mutation & { body: Versioned & { name?: string }; response: TaskProject }
   'DELETE projects/:id/permanent': Mutation & { body: Versioned & { confirm_name: string }; response: { purged: string } }
   'DELETE task-groups/:id': Mutation & { body: Versioned; response: { deleted: string } }
   'PUT task-groups/:id/project': Mutation & { body: Versioned & { project_id: string }; response: TaskGroupDetail }
@@ -246,6 +248,8 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
       else orchestrator.conversations.get(id, LOCAL_OWNER)
       return store.cluster.attachments.page(id, LOCAL_OWNER, z.coerce.number().int().nonnegative().default(0).parse(query.offset), z.coerce.number().int().min(1).max(100).default(50).parse(query.limit))
     },
+    'GET attachment-drafts': ({ query }) => store.cluster.attachments.drafts(LOCAL_OWNER,
+      z.coerce.number().int().nonnegative().default(0).parse(query.offset), z.coerce.number().int().min(1).max(100).default(50).parse(query.limit)),
     'POST attachments/content': async ({ query, stream, headers, signal }) => {
       const { idempotency_key } = identity(headers)
       if (headers['content-type'] !== 'application/octet-stream' || !stream) throw new ClusterError(400, 'attachment_stream_required', '请使用二进制文件请求体。')
@@ -269,6 +273,7 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
     'PUT projects/:id/environment': async ({ params, body, headers }) => projects.saveEnvironment(params.id!, await body(), identity(headers)),
     'POST projects': async ({ body, headers }) => projects.create(await body(), identity(headers)),
     'DELETE projects/:id': async ({ params, body, headers }) => projects.remove(params.id!, await body(), identity(headers)),
+    'POST projects/:id/restore': async ({ params, body, headers }) => projects.restore(params.id!, await body(), identity(headers)),
     'DELETE projects/:id/permanent': async ({ params, body, headers }) => projects.purge(params.id!, await body(), identity(headers)),
     'PUT task-groups/:id/project': async ({ params, body, headers }) => engine.assignTaskProject(params.id!, await body(), identity(headers)),
     'POST task-groups/:id/history/query': async ({ params, body }) => orchestrator.history.query(params.id!, LOCAL_OWNER, await body()),

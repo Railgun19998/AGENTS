@@ -250,6 +250,7 @@ export class AppUpdater {
   private phase: AppUpdateStatus['phase'] = 'idle'
   private progress?: { downloaded: number; total: number | null }
   private lastCheck?: UpdateCheckResult
+  private checkedConfig?: AppUpdateConfig
   private lastError?: string
 
   constructor(private readonly store: Store, private readonly settings: ClusterSettings, options: AppUpdaterOptions) {
@@ -274,6 +275,8 @@ export class AppUpdater {
   }
 
   saveConfig(input: unknown): AppUpdateStatus {
+    if (this.phase === 'downloading' || this.phase === 'applying')
+      throw new ClusterError(409, 'update_in_progress', '更新执行期间不能切换更新源。')
     const parsed = saveConfigSchema.parse(input)
     const mirrorUrl = validateMirrorUrl(parsed.mirror_url)
     this.store.atomic(() => {
@@ -283,8 +286,15 @@ export class AppUpdater {
       }
       this.store.set(CONFIG_KEY, { mirror_url: mirrorUrl, version: current.version + 1 })
     })
+    this.lastCheck = undefined
+    this.checkedConfig = undefined
     this.lastError = undefined
     return this.status()
+  }
+
+  private matchesSource(checked?: AppUpdateConfig) {
+    const current = this.config()
+    return checked?.version === current.version && checked.mirror_url === current.mirror_url
   }
 
   private readLastUpdate(): LastUpdateRecord | undefined {
@@ -316,7 +326,7 @@ export class AppUpdater {
       config: this.config(),
       phase: this.phase,
       ...(this.progress ? { progress: this.progress } : {}),
-      ...(this.lastCheck ? { check: this.lastCheck } : {}),
+      ...(this.lastCheck && this.matchesSource(this.checkedConfig) ? { check: this.lastCheck } : {}),
       ...(this.readLastUpdate() ? { last_update: this.readLastUpdate() } : {}),
       ...(this.lastError ? { error: this.lastError } : {}),
     }
@@ -380,14 +390,14 @@ export class AppUpdater {
   }
 
   async check(silent = false): Promise<AppUpdateStatus> {
-    if (this.phase === 'downloading' || this.phase === 'applying') {
+    if (this.phase !== 'idle') {
       throw new ClusterError(409, 'update_in_progress', '当前正在执行更新，请稍候。')
     }
+    const config = this.config()
+    const dispatcher = this.createDispatcher()
     this.phase = 'checking'
     if (!silent) this.lastError = undefined
-    const dispatcher = this.createDispatcher()
     try {
-      const config = this.config()
       const mirrorUrl = config.mirror_url
       const manifestUrl = mirrorUrl
         ? `${mirrorUrl}/update-manifest.json`
@@ -494,12 +504,14 @@ export class AppUpdater {
         throw new ClusterError(404, 'update_manifest_missing', `在镜像源中未找到 update-manifest.json（${manifestUrl}）。`)
       }
 
+      if (!this.matchesSource(config)) throw new ClusterError(409, 'update_source_changed', '更新源已变更，请重新检查更新。')
       this.lastCheck = result
+      this.checkedConfig = config
       this.lastError = undefined
       return this.status()
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      if (!silent) this.lastError = message
+      if (!silent && this.matchesSource(config)) this.lastError = message
       if (error instanceof ClusterError) throw error
       throw new ClusterError(503, 'update_check_failed', `检查更新失败：${message}`)
     } finally {
@@ -516,7 +528,7 @@ export class AppUpdater {
     if (this.phase !== 'idle') {
       throw new ClusterError(409, 'update_in_progress', '当前正在执行更新操作，请勿重复提交。')
     }
-    if (!this.lastCheck || !this.lastCheck.has_update || this.lastCheck.mode !== 'patch' || !this.lastCheck.patch) {
+    if (!this.matchesSource(this.checkedConfig) || !this.lastCheck || !this.lastCheck.has_update || this.lastCheck.mode !== 'patch' || !this.lastCheck.patch) {
       throw new ClusterError(409, 'update_patch_unavailable', '请先检查更新并确认存在可用的增量补丁包。')
     }
     if (normalizeVersion(this.lastCheck.latest_version) !== normalizeVersion(target_version)) {
@@ -542,10 +554,10 @@ export class AppUpdater {
       throw new ClusterError(503, 'update_script_missing', '缺少热更新执行脚本 superagent/scripts/apply-update.ps1。')
     }
 
+    const dispatcher = this.createDispatcher()
     this.phase = 'downloading'
     this.progress = { downloaded: 0, total: patch.size || null }
     this.lastError = undefined
-    const dispatcher = this.createDispatcher()
     try {
       rmSync(stagingDir, { recursive: true, force: true })
       mkdirSync(stagingDir, { recursive: true })
@@ -600,6 +612,7 @@ export class AppUpdater {
       }
 
       // Re-check idle right before handing off to the external updater.
+      if (!this.matchesSource(this.checkedConfig)) throw new ClusterError(409, 'update_source_changed', '更新源已变更，请重新检查更新。')
       const busyAfterDownload = findActiveWork(this.store)
       if (busyAfterDownload) {
         throw new ClusterError(409, 'update_busy', `下载完成，但当前${busyAfterDownload}，请等待空闲后重试。`)

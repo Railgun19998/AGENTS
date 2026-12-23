@@ -158,14 +158,12 @@ export class TaskMemory {
       if (active) return active
       this.seed(id)
       const base = this.store.memory.summaries.latest(id, scope)
-      const pending = this.store.memory.entries.list(id, scope === MASTER_MEMORY_SCOPE ? undefined : scope, base?.through_seq ?? 0, 1000)
-      if (!pending.length || !force && pending.length <= 32 && pending.reduce((sum, entry) => sum + entry.content.length, 0) <= MEMORY_BATCH_CHARS) return
-      const candidates = pending.filter(entry => !entry.superseded_by)
-      if (!candidates.length) return
+      const pending = this.store.memory.entries.pending(id, scope === MASTER_MEMORY_SCOPE ? undefined : scope, base ? this.segments(base) : [], 100)
+      if (!pending.length) return
       const selected: MemoryEntry[] = []
       let chars = 0
-      for (const entry of candidates) {
-        if (selected.length >= 100 || selected.length && chars + entry.content.length > MEMORY_BATCH_CHARS) break
+      for (const entry of pending) {
+        if (selected.length && chars + entry.content.length > MEMORY_BATCH_CHARS) break
         selected.push(entry); chars += entry.content.length
       }
       const input_hash = digest({ entries: selected, base })
@@ -193,6 +191,7 @@ export class TaskMemory {
       if (!reachable(target.cluster!.stepId)) throw new ClusterError(403, 'memory_dependency', '接收工作项必须在当前计划中依赖来源工作项。')
       const entries = this.originals(group.id, [...new Set(request.source_ids)])
       if (entries.some(entry => entry.scope !== source.id && entry.scope !== '')) throw new ClusterError(403, 'memory_scope', '交接引用包含其他工作项的私有记录。')
+      if (entries.some(entry => entry.superseded_by)) throw new ClusterError(409, 'memory_stale', '交接引用包含已被替换的会议结论，请选择当前版本。')
       const job: MemoryJob = { id: randomUUID(), task_group_id: id, kind: 'handoff', scope: target.id, state: 'queued', source_ids: entries.map(entry => entry.seq),
         input_hash: digest({ entries, base: undefined }), source_ticket_id: source.id, target_ticket_id: target.id,
         plan_hash: plan.hash, created_at: new Date().toISOString() }
@@ -238,7 +237,9 @@ export class TaskMemory {
   }
   private currentSummary(summary: MemorySummary) {
     const items = currentItems(this.store, summary.items)
-    return items === summary.items ? summary : { ...summary, items, hash: digest({ items }) }
+    if (items === summary.items) return summary
+    const covered = new Set(items.flatMap(item => item.source_ids))
+    return { ...summary, items, source_ids: summary.source_ids.filter(id => covered.has(id)), hash: digest({ items }) }
   }
   segments(head: MemorySummary): MemorySummary[] {
     const segments = [head]
@@ -258,8 +259,9 @@ export class TaskMemory {
     const summaries: MemorySummary[] = [], pending: MemoryEntry[] = []
     for (const scope of ticketId ? ['', ticketId] : [MASTER_MEMORY_SCOPE]) {
       const summary = this.store.memory.summaries.latest(id, scope)
-      if (summary) summaries.push(...this.segments(summary))
-      pending.push(...this.store.memory.entries.list(id, scope === MASTER_MEMORY_SCOPE ? undefined : scope, summary?.through_seq ?? 0, Number.MAX_SAFE_INTEGER).filter(entry => !entry.superseded_by))
+      const segments = summary ? this.segments(summary) : []
+      summaries.push(...segments)
+      pending.push(...this.store.memory.entries.pending(id, scope === MASTER_MEMORY_SCOPE ? undefined : scope, segments, Number.MAX_SAFE_INTEGER))
     }
     // Native runtimes carry and compact their own transcript; never trim task history at a fixed character budget.
     const conclusionSeq = this.store.db.prepare("SELECT MAX(seq) AS seq FROM cluster_memory_entry WHERE group_id=? AND entry_key GLOB 'meeting:*'").get(id)?.seq
@@ -300,7 +302,7 @@ export class TaskMemory {
         this.ticket(this.group(group.id), job.source_ticket_id!, true, true); this.ticket(this.group(group.id), job.target_ticket_id!, true)
         if (this.store.cluster.plans.get(group.plan_id!)?.hash !== job.plan_hash) throw new MemoryFailure('任务计划已变化')
       }
-      if (digest({ entries, base }) !== job.input_hash) throw new MemoryFailure('原文快照已变化')
+      if (entries.some(entry => entry.superseded_by) || digest({ entries, base }) !== job.input_hash) throw new MemoryFailure('原文快照已变化')
       job.configuration_hash = digest(configuration); this.store.memory.jobs.save(job)
       const compact = job.kind === 'compact'
       const instructions = MEMORY_INSTRUCTIONS + `输出整个 JSON（含引用和标点）不得超过 ${MEMORY_OUTPUT_LIMIT} 个 UTF-16 代码单元，目标不超过 10000。合并重复事实，保留 previous_summary 及本批全部来源编号。此前已归档的分段由宿主独立保留，无需重写。`
@@ -344,6 +346,7 @@ export class TaskMemory {
         const current = this.subject(group.id)
         if (job.state !== 'running' || ended(current) && !(current.stage === 'completed' && job.kind === 'compact')) return
         if (job.kind === 'handoff') {
+          if (this.originals(group.id, job.source_ids).some(entry => entry.superseded_by)) throw new MemoryFailure('交接引用的会议结论已被替换')
           this.ticket(this.group(group.id), job.source_ticket_id!, true, true); this.ticket(this.group(group.id), job.target_ticket_id!, true)
           if (this.store.cluster.plans.get(current.plan_id!)?.hash !== job.plan_hash) throw new MemoryFailure('任务计划已变化')
           const delivered = this.record(group.id, { scope: job.scope, key: 'handoff:' + job.id, kind: 'handoff', actor: 'orchestrator', role: 'orchestrator',
@@ -355,7 +358,7 @@ export class TaskMemory {
           if (latest?.id !== job.base_id) throw new MemoryFailure('摘要版本已变化')
           const summary: MemorySummary = { id: randomUUID(), task_group_id: group.id, scope: job.scope, revision: (latest?.revision ?? 0) + 1,
             previous_segment_id: previous ? previous.previous_segment_id : base?.id,
-            ...job.base_id ? { base_id: job.base_id } : {}, through_seq: Math.max(...job.source_ids), source_ids: job.source_ids, input_hash: job.input_hash,
+            ...job.base_id ? { base_id: job.base_id } : {}, through_seq: Math.max(latest?.through_seq ?? 0, ...job.source_ids), source_ids: job.source_ids, input_hash: job.input_hash,
             hash: digest(output), created_at: new Date().toISOString(), ...output, runtime: configuration.agent.runtime,
             job_id: job.id, configuration_hash: job.configuration_hash!,
             model: configuration.agent.model || configuration.runtime.model, thread_id: result.thread_id, turn_id: result.turn_id }

@@ -70,6 +70,7 @@ export class Engine {
   failTaskPlanning(id: string, jobId: string, message: string, diagnostic?: import('../cluster/planning-error.ts').PlanningDiagnostic) { return this.repo.atomic(() => this.cluster.planningFailure(id, jobId, message, diagnostic)) }
   recordTaskCheck(id: string, jobId: string, check: Reachability) { return this.repo.atomic(() => this.cluster.recordCheck(id, jobId, check)) }
   authorizeTicketExecution(ticket: Ticket) { this.cluster.assertExecution(ticket) }
+  deferTaskLaunch(ticketId: string, assignmentId: string, failure?: { error: unknown }) { this.repo.atomic(() => this.cluster.deferLaunch(ticketId, assignmentId, failure)) }
   dispatchTaskGroup(id: string) { this.repo.atomic(() => this.cluster.dispatch(id)) }
   reworkSteps(id: string, targets: import('../cluster/engine.ts').ReworkTarget[], identity: CommandIdentity) {
     return this.repo.atomic(() => this.cluster.reworkSteps(id, targets, identity))

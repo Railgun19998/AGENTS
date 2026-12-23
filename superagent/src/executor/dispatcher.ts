@@ -163,7 +163,7 @@ export class NativeDispatcher {
   private readonly settings: ClusterSettings
   private readonly adapters: Partial<Record<string, Reasoner>>
   private readonly active = new Map<string, { taskId: string; abort: AbortController }>()
-  private readonly requests = new Map<string, { resolve(value: unknown): void; reject(error: Error): void }>()
+  private readonly requests = new Map<string, { taskId: string; resolve(value: unknown): void; reject(error: Error): void }>()
   private closed = false
   private readonly writes = new FileWriteCoordinator()
   private readonly fileWaits = new Set<string>()
@@ -289,11 +289,16 @@ export class NativeDispatcher {
     if (!binding || binding.configuration.agent.role !== ticket.cluster?.role) throw new ClusterError(409, 'binding_missing', '执行包缺少已确认的 Agent 配置快照，请重新准备执行范围。')
     return binding.configuration
   }
-  private current(ticketId: string, assignmentId: string): Ticket | undefined {
+  private current(ticketId: string, assignmentId: string, onRefusal?: (error: unknown) => void): Ticket | undefined {
     const ticket = this.store.tickets.get(ticketId)
     if (!ticket || ticket.ended || ticket.assignments.at(-1)?.id !== assignmentId || ticket.assignments.at(-1)?.deferred) return
     if (ticket.cluster && this.store.cluster.groups.get(ticket.cluster.taskGroupId)?.paused) return
-    try { this.engine.authorizeTicketExecution(ticket); return ticket } catch { return }
+    try { this.engine.authorizeTicketExecution(ticket); return ticket }
+    catch (error) {
+      // Expired grants and superseded assignments stay inert. A live launch must account for an environmental refusal.
+      if (!(error instanceof ClusterError && error.code === 'execution_not_authorized')) onRefusal?.(error)
+      return
+    }
   }
   private stepContext(ticket: Ticket, assignmentId: string) {
     const group = this.store.cluster.groups.get(ticket.cluster!.taskGroupId)!
@@ -400,7 +405,7 @@ export class NativeDispatcher {
     const request: NativeRequest = { id: randomUUID(), ticket_id: ticketId, assignment_id: assignmentId, method,
       params: this.visible(params) as Record<string, unknown>, state: 'pending', created_at: new Date().toISOString(),
       ...method === 'item/tool/requestUserInput' ? { communication: { state: 'pending' as const } } : {} }
-    const response = new Promise<unknown>((resolve, reject) => { this.requests.set(request.id, { resolve, reject }) })
+    const response = new Promise<unknown>((resolve, reject) => { this.requests.set(request.id, { taskId: group.id, resolve, reject }) })
     this.store.atomic(() => {
       const fresh = this.current(ticketId, assignmentId)
       if (!fresh) throw new Error('执行授权已失效。')
@@ -417,6 +422,7 @@ export class NativeDispatcher {
     return response
   }
   isRequestLive(requestId: string): boolean { return this.requests.has(requestId) }
+  liveRequestTasks() { return new Set([...this.requests.values()].map(request => request.taskId)) }
   respond(taskId: string, requestId: string, input: unknown, identity: CommandIdentity): { answered: string } {
     return this.respondAs(taskId, requestId, input, identity, false)
   }
@@ -484,12 +490,21 @@ export class NativeDispatcher {
   }
   recovery(assignmentId: string) { return this.store.get<NativeRecovery>('native-recovery:' + assignmentId) }
   private async launch(ticketId: string, assignmentId: string): Promise<void> {
-    const ticket = this.current(ticketId, assignmentId), assignment = ticket?.assignments.at(-1)
-    if (!ticket?.cluster || !assignment || assignment.state !== 'pending' || this.closed) return
+    if (this.closed) throw new Later()
+    const defer = (error: unknown) => {
+      this.fileWaits.delete(assignmentId)
+      this.engine.deferTaskLaunch(ticketId, assignmentId, { error })
+    }
+    const ticket = this.current(ticketId, assignmentId, defer), assignment = ticket?.assignments.at(-1)
+    if (!ticket?.cluster || !assignment || assignment.state !== 'pending') return
     const group = this.store.cluster.groups.get(ticket.cluster.taskGroupId)!, envelope = this.store.cluster.envelopes.get(group.envelope_id!)!
     if ([...this.active.values()].filter(item => item.taskId === group.id).length >= envelope.max_workers) throw new Later()
     // A persisted starting/running marker means the previous request may have had side effects. Never replay it.
     if (assignment.native) { this.block(ticketId, assignmentId, '上次原生调用结果待核对，没有自动重发；请明确恢复。'); return }
+    const stillAuthorized = () => this.current(ticketId, assignmentId, error => {
+      const reason = error instanceof ClusterError && error.code === 'workspace_missing' ? '无法访问已批准的工作目录' : '执行条件检查未通过'
+      this.block(ticketId, assignmentId, `工作项启动后${reason}，请核对原生会话和文件。没有自动重发。`)
+    })
     const abort = new AbortController(); this.active.set(assignmentId, { taskId: group.id, abort })
     let files: ReturnType<typeof observeFileChanges> | undefined
     let scratch: ReturnType<typeof scratchArea> | undefined
@@ -500,7 +515,7 @@ export class NativeDispatcher {
       type, data: { ticket_id: ticketId, assignment_id: assignmentId, ...data },
     })
     let check = () => ''
-    let violation = '', exitUnknown = false
+    let violation = '', exitUnknown = false, started = false
     const saveRecovery = (error: unknown) => {
       const observed = files?.finish()
       const recovery = audit.result(error, !!observed?.files.length)
@@ -511,10 +526,10 @@ export class NativeDispatcher {
     try {
       const configuration = this.binding(ticket, envelope), adapter = this.adapter(configuration.agent.runtime)!
       this.store.atomic(() => {
-        const fresh = this.current(ticketId, assignmentId)!
-        fresh.assignments.at(-1)!.native = { runtime: configuration.agent.runtime, configuration_hash: digest(configuration), state: 'starting' }
-        this.store.tickets.save(fresh); this.engine.assignmentStarted(ticketId, assignmentId)
+        assignment.native = { runtime: configuration.agent.runtime, configuration_hash: digest(configuration), state: 'starting' }
+        this.store.tickets.save(ticket); this.engine.assignmentStarted(ticketId, assignmentId)
       })
+      started = true
       const claims = this.fileClaims(ticketId)
       this.writes.acquire(assignmentId, claims)
       const own = claims.filter(c => c.write).map(c => c.path)
@@ -538,7 +553,7 @@ export class NativeDispatcher {
       const handoff = (await delivery.handoff(group.id, step, abort.signal)).map(file => ({ ...file,
         ...(isApiRuntime(configuration.agent.runtime) || configuration.agent.runtime === 'dsh' ? { path: file.host_path } : {}) }))
       abort.signal.throwIfAborted()
-      if (!this.current(ticketId, assignmentId)) return
+      if (!stillAuthorized()) return
       const writing = writePaths(step, readOnly)
       if (independentVerification(step) && writing.some(path => delivery.candidates(group.id).some(file => file.path && pathsOverlap(projectFileScope(envelope.working_directory, path), projectFileScope(envelope.working_directory, file.path)))))
         throw new ClusterError(409, 'verifier_changed_artifacts', '验证步骤的写入声明与被验收成果重叠，请仅声明独立报告路径。')
@@ -631,7 +646,7 @@ export class NativeDispatcher {
         { ...configuration, task_id: group.id, ticket_id: ticketId, context_protocol: [configuration.context_protocol, VISUAL_PROTOCOL].filter(Boolean).join('\n'), attachments: [] }, session])
       const changes = files.finish()
       violation = check()
-      if (!this.current(ticketId, assignmentId) || abort.signal.aborted || this.closed) return
+      if (abort.signal.aborted || this.closed || !stillAuthorized()) return
       const output = OUTPUT.parse(result.output)
       if (output.state !== 'ready') saveRecovery(output.summary)
       else if (violation) throw new ClusterError(409, 'verifier_changed_artifacts', violation)
@@ -680,10 +695,11 @@ export class NativeDispatcher {
       if (output.state !== 'ready' || ['verifying', 'awaiting_delivery_approval'].includes(this.store.cluster.groups.get(group.id)?.stage ?? ''))
         this.effects.enqueue('communication', assignmentId, { ticketId, assignmentId })
     } catch (error) {
+      if (!started) { defer(error); return }
       exitUnknown = /无法确认退出|进程清理超时/.test(String(error))
       violation ||= check()
       saveRecovery(error)
-      if (!abort.signal.aborted && !this.closed && this.current(ticketId, assignmentId))
+      if (!abort.signal.aborted && !this.closed && stillAuthorized())
         this.block(ticketId, assignmentId, violation || `${error instanceof ClusterError || error instanceof Error && /^(Codex|AGY|DSH|模型 API|原生|工作项)/.test(error.message) ? (error as Error).message + ' ' : ''}原生调用未确认成功，可能存在部分操作；请检查原生会话与文件后明确恢复或重新规划。`)
     } finally {
       if (scratch) {
@@ -700,9 +716,9 @@ export class NativeDispatcher {
       }
       this.concurrentWrites.delete(assignmentId)
       this.active.delete(assignmentId); this.writes.release(assignmentId); this.fileWaits.delete(assignmentId); this.effects.kick(); this.expire(ticketId, assignmentId)
-      if (abort.signal.aborted && !this.closed) this.store.atomic(() => {
+      if (abort.signal.aborted && !exitUnknown) this.store.atomic(() => {
         const fresh = this.store.tickets.get(ticketId), native = fresh?.assignments.find(item => item.id === assignmentId)?.native
-        if (fresh && native) { native.state = 'stopped'; this.store.tickets.save(fresh) }
+        if (fresh && native && (!this.closed || fresh.ended?.outcome === 'stopped')) { native.state = 'stopped'; this.store.tickets.save(fresh) }
       })
       this.finishCancellation(group.id)
     }
@@ -735,11 +751,18 @@ export class NativeDispatcher {
         data: { assignment_id: item.assignmentId, path: item.path, reason: '上次验证临时区可能残留，请人工核对，未自动删除。' } })
     }
     for (const ticket of this.store.tickets.list()) for (const assignment of ticket.assignments) {
+      if (this.active.has(assignment.id)) continue
+      // Earlier hosts could consume the effect on preflight failure. Restore only never-started work to dependency scheduling.
+      if (ticket.cluster && !ticket.ended && assignment.state === 'pending' && !assignment.deferred && !assignment.native && !this.effects.pending('launch', assignment.id))
+        this.engine.deferTaskLaunch(ticket.id, assignment.id)
       if (assignment.native && ticket.assignments.at(-1)?.id === assignment.id && !ticket.ended && ['starting', 'running'].includes(assignment.native.state))
         this.block(ticket.id, assignment.id, '主机退出中断了原生会话，结果待核对；没有自动重发。')
       this.expire(ticket.id, assignment.id)
     }
-    for (const group of this.store.cluster.groups.list()) if (group.stage === 'running') this.engine.dispatchTaskGroup(group.id)
+    for (const group of this.store.cluster.groups.list()) {
+      if (group.stage === 'running') this.engine.dispatchTaskGroup(group.id)
+      else if (group.stage === 'cancelling') this.finishCancellation(group.id)
+    }
   }
   close(): void {
     this.closed = true

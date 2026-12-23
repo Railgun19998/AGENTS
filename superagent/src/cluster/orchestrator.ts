@@ -1178,7 +1178,7 @@ export class Orchestrator {
           this.checking.set(job.id, agent.id)
           try {
             const response = await this.reasonerFor(agent.runtime).run(role, `总控发起可达性自检。仅回复 JSON：role 为 ${role}，reply 为 ready。不要执行任何业务任务。`, PING_OUTPUT, signal,
-              settings.reasoning(agent))
+              { ...settings.reasoning(agent), task_id: group.id, input_id: job.id, prompt_purpose: 'self_check' })
             const output = z.object({ role: z.literal(role), reply: z.literal('ready') }).strict().parse(response.output)
             check = { role: output.role, runtime: agent.runtime, status: 'reachable', detail: '独立会话已返回有效身份回执。',
               thread_id: response.thread_id, turn_id: response.turn_id }

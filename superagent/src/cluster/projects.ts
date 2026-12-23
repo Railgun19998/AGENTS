@@ -100,6 +100,32 @@ export class TaskProjects {
       return result
     })
   }
+  /** Restore the existing identity so its history, environment and directory stay attached. */
+  restore(id: string, input: unknown, identity: CommandIdentity): TaskProject {
+    const request = z.object({ expected_version: z.number().int().positive(), name: z.string().trim().min(1).max(160).optional() }).strict().parse(input)
+    if (!identity.actor || !identity.idempotency_key || identity.idempotency_key.length > 200) throw new ClusterError(400, 'idempotency_key_required', '请提供有效的 Idempotency-Key。')
+    return this.store.atomic(() => {
+      const key = 'cluster-project-command:' + JSON.stringify([identity.actor, identity.idempotency_key]), hash = digest({ operation: 'restore', id, request })
+      const receipt = this.store.get<{ hash: string; result: TaskProject }>(key)
+      if (receipt) {
+        if (receipt.hash !== hash) throw new ClusterError(409, 'idempotency_conflict', '此幂等键已用于其他项目请求。')
+        return receipt.result
+      }
+      const project = this.store.cluster.projects.get(id)
+      if (!project) throw new ClusterError(404, 'project_not_found', '项目不存在或已被彻底删除。')
+      if (project.owner !== identity.actor) throw new ClusterError(403, 'project_scope', '无权恢复此项目。')
+      if ((project.version ?? 1) !== request.expected_version) throw new ClusterError(409, 'version_conflict', '项目版本已变化，请刷新。')
+      if (!project.deleted_at) throw new ClusterError(409, 'project_not_deleted', '项目已在工作空间中。')
+      const name = request.name ?? project.name
+      if (this.list(identity.actor).some(active => active.name === name))
+        throw new ClusterError(409, 'project_exists', '工作空间已有同名项目，请换一个名称恢复。')
+      const result = { ...project, name, version: request.expected_version + 1 }
+      delete result.deleted_at
+      this.store.cluster.projects.save(result)
+      this.store.set(key, { hash, result })
+      return result
+    })
+  }
   /** Permanently remove one archived project's owned database records in a single transaction. */
   purge(id: string, input: unknown, identity: CommandIdentity): { purged: string } {
     const request = z.object({ expected_version: z.number().int().positive(), confirm_name: z.string().min(1).max(160) }).strict().parse(input)

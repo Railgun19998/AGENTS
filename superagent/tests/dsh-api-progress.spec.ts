@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createServer, type RequestListener, type Server } from 'node:http'
+import { listenForFetch } from './fixtures/http-listener.ts'
 import { LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { DshInProcess, DshReasoner } from '../src/executor/adapters/dsh-reasoner.ts'
 import { createDshWorkerProgress } from '../src/executor/adapters/dsh-worker.ts'
@@ -64,8 +65,8 @@ afterEach(async () => {
 })
 async function endpoint(handler: RequestListener) {
   const server = createServer(handler); servers.push(server)
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
-  return `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`
+  const port = await listenForFetch(server)
+  return `http://127.0.0.1:${port}/v1`
 }
 async function body(req: Parameters<RequestListener>[0]) {
   const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(chunk)

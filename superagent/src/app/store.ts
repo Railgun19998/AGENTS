@@ -62,14 +62,16 @@ export class Store implements Repositories {
    * @throws When the database schema is older than `OLDEST_SCHEMA` (10), newer than `SCHEMA_VERSION` (15), or when migration fails; the SQLite handle is closed so a later attempt in the same process can open it.
    */
   constructor(readonly path: string, private readonly report: (error: unknown) => void = () => {}) {
-    if (process.platform === 'win32' && path !== ':memory:') prepareWindowsState(path)
-    else mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+    if (path !== ':memory:') {
+      if (process.platform === 'win32') prepareWindowsState(path)
+      else mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+    }
     this.db = new DatabaseSync(path)
     this.cluster = clusterRepository(this.db, scope => this.afterCommit(() => runtimePool(this)?.invalidate(scope)))
     this.memory = memoryRepository(this.db)
     this.read = storeReads(this.db)
     try {
-      chmodSync(path, 0o600)
+      if (path !== ':memory:') chmodSync(path, 0o600)
       this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
       const version = this.get(KV.store.schema)
       if (version !== undefined && version > SCHEMA_VERSION) throw new Error(`Unsupported orchestrator database version ${version}`)

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createServer } from 'node:http'
+import { listenForFetch } from './fixtures/http-listener.ts'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { parseEnv } from 'node:util'
@@ -156,10 +157,9 @@ it('reads a saved project key after reopening and uses it for a real local API c
   let authorization = '', requested = ''
   const server = createServer((req, res) => { authorization = req.headers.authorization ?? ''; requested = req.url ?? ''
     res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ id: 'project-check', choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ role: 'researcher', reply: 'ready' }) } }] })) })
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const port = await listenForFetch(server)
   const reopened = new Store(String(host.store.db.prepare('PRAGMA database_list').get()!.file))
   try {
-    const { port } = server.address() as { port: number }
     const saved = await host.request('PUT', 'runtime-profiles/provider_api', { expected_version: 0, path: `http://127.0.0.1:${port}/v1`,
       model: 'deepseek-flash', api_key_env: '', api_key: 'sk-project-check-fixture' }, headers('save-local-key'))
     expect(saved).toMatchObject({ status: 200, body: { api_key_saved: true, api_key_env: 'DEEPSEEK_API_KEY' } })
@@ -224,10 +224,9 @@ it('checks a real compatible API with an environment key without returning secre
     proxy: { mode: 'direct', url: '', no_proxy: '' } }, headers('api-test-direct'))
   let authorization = ''
   const server = createServer((req, res) => { authorization = req.headers.authorization ?? ''; res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ id: 'environment-check', choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ role: 'researcher', reply: 'ready' }) } }] })) })
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const port = await listenForFetch(server)
   try {
-    const address = server.address() as { port: number }
-    await host.request('PUT', 'runtime-profiles/provider_api', { expected_version: 0, path: `http://127.0.0.1:${address.port}/v1`, model: 'model-a', api_key_env: 'CLUSTER_TEST_API_KEY' }, headers('api-save'))
+    await host.request('PUT', 'runtime-profiles/provider_api', { expected_version: 0, path: `http://127.0.0.1:${port}/v1`, model: 'model-a', api_key_env: 'CLUSTER_TEST_API_KEY' }, headers('api-save'))
     const result = await host.request('POST', 'runtime-profiles/provider_api/check', { expected_version: 1 }, headers('api-check'))
     expect(result.body.last_check.status).toBe('reachable'); expect(authorization).toBe('Bearer private-test-value')
     expect(JSON.stringify(result)).not.toContain('private-test-value')

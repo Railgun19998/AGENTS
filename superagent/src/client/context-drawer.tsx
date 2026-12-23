@@ -4,7 +4,7 @@ import { usePanel } from './provider.tsx'
 import { usePoll } from './api.ts'
 import { Button, Icon, Modal } from './controls.tsx'
 import { AgentAvatar } from './agent-avatar.tsx'
-import { currentDeliveryArtifacts, DeliveryResults } from './task-delivery.tsx'
+import { currentDeliveryArtifacts, DeliveryResults, hasIndependentReview } from './task-delivery.tsx'
 import { ChatToolRecords } from './chat-tools.tsx'
 import { AttachmentProgress } from './attachments.tsx'
 import { artifactUrl } from './visuals.tsx'
@@ -203,7 +203,7 @@ function TaskPlanModal({ open, detail, scopeTitle, steps, focusStepId, onClose }
 
   if (!detail || !plan) return null
   const completedCount = steps.filter(step => step.tone === 'done').length
-  const hasVerifier = steps.some(step => step.role === 'verifier')
+  const hasVerifier = hasIndependentReview(detail)
   const reusedArtifactIds = [...new Set(plan.steps.flatMap(step => step.reuse_artifact_ids ?? []))]
   const createdText = plan.created_at ? new Date(plan.created_at).toLocaleString('zh-CN', { hour12: false }) : ''
 
@@ -296,7 +296,7 @@ function DrawerTaskPlan({ detail, steps, onOpenPlan }: {
   const planningActive = detail.task.planning?.kind === 'plan' && ['queued', 'running'].includes(detail.task.planning.state)
   const completedCount = steps.filter(step => step.tone === 'done').length
   const progress = steps.length > 0 ? Math.round((completedCount / steps.length) * 100) : 0
-  const hasVerifier = steps.some(step => step.role === 'verifier')
+  const hasVerifier = hasIndependentReview(detail)
 
   return <section className="fc-drawer-plan" aria-label="任务工作计划">
     <div className="fc-drawer-plan-head">
@@ -736,7 +736,7 @@ export function HybridContextDrawer({ open, scopeId, scopeTitle, profiles, detai
           <p>{scopeTitle || '当前对话'}</p>
           {detail && <>
             <small>任务版本：v{detail.task.version} · 工作项：{detail.work_items.length} 个</small>
-            <small>{detail.plan?.steps.some(step => step.role === 'verifier') ? '已安排独立验收 (verifier)' : '未安排独立验收'}</small>
+            <small>{hasIndependentReview(detail) ? '已安排独立验收 (verifier)' : '未安排独立验收'}</small>
           </>}
         </div>
         <div className="fc-drawer-summary-card">

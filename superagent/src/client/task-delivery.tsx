@@ -1,6 +1,6 @@
 /** The user reviews the same immutable results and evidence that the host will confirm. */
 import { useState } from 'react'
-import type { TaskGroupDetail } from '../cluster/model.ts'
+import { independentVerification, type TaskGroupDetail } from '../cluster/model.ts'
 import { Button, Modal } from './controls.tsx'
 import { Message } from './cluster-actions.tsx'
 import type { DeliveryArtifact, TaskDeliveryState } from '../cluster/delivery-model.ts'
@@ -18,12 +18,17 @@ export function currentDeliveryArtifacts(state?: TaskDeliveryState): DeliveryArt
   for (const artifact of state.artifacts) if (!state.archived_artifact_ids?.includes(artifact.id)) latest.set(artifact.path?.toLowerCase() ?? artifact.source_key ?? `report:${artifact.ticket_id}`, artifact)
   return state.manifest ? state.artifacts.filter(item => state.manifest!.artifact_ids.includes(item.id)) : [...latest.values()]
 }
+/** Supplemental verification tickets follow the frozen plan's original work items. */
+export function hasIndependentReview(detail: TaskGroupDetail) {
+  const steps = detail.plan?.steps
+  return !!steps && (steps.some(independentVerification) || detail.work_items.slice(steps.length).some(item => item.role === 'verifier'))
+}
 export function DeliveryResults({ detail, compact = false }: { detail: TaskGroupDetail; compact?: boolean }) {
   const [preview, setPreview] = useState<DeliveryArtifact>()
   const state = detail.delivery
   if (!state) return <p>尚未登记交付成果。</p>
   const artifacts = currentDeliveryArtifacts(state)
-  const independent = state.manifest ? state.manifest.verification !== 'not_requested' : detail.plan?.steps.some(step => step.role === 'verifier')
+  const independent = state.manifest ? state.manifest.verification !== 'not_requested' : hasIndependentReview(detail)
   const finished = !!(state.manifest?.completed_at || state.manifest?.confirmed_at)
   const stale = artifacts.some(artifact => artifact.file && ['dirty', 'missing', 'checking'].includes(artifact.file.state))
   return <div className={'fc-delivery-results' + (compact ? ' is-compact' : '')}>

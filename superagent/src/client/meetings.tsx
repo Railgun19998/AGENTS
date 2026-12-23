@@ -473,7 +473,8 @@ function Room({ project, id, source, open, toggle, membersOpen, toggleMembers, p
           {done && m.conversation_id && <Button variant="primary" size="sm" onClick={() => nav.runtime(project, m.conversation_id!)}>{m.state === 'transferred' ? '查看执行' : '返回原对话'}</Button>}
         </div>}
         {!done && m && !!pendingQueue.length && <ol className="fc-message-queue" aria-label="待发送消息" aria-live="polite">{pendingQueue.map(item =>
-          <QueuedMessage key={item.id} id={m.id} message={item} targets={m.guidance?.targets ?? []} meeting changed={async () => { await Promise.all([page.reload(), reload()]) }} />)}</ol>}
+          <QueuedMessage key={item.id} id={m.id} message={item.invited_by ? { ...item, text: '总控邀请规划 Agent：' + item.text } : item}
+            targets={item.invited_by ? [] : m.guidance?.targets ?? []} meeting changed={async () => { await Promise.all([page.reload(), reload()]) }} />)}</ol>}
         {!done && <div ref={composerRef} className="fc-sender-shell">
           {mentionOpen && <div id={mentionListId} className="fc-mention-menu fc-room-mention-menu" role="listbox" aria-label="可 @ 的会议成员">
             <div className="fc-mention-head">

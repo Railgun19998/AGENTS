@@ -21,6 +21,7 @@ const ICON_PATHS = {
   check: 'M5 12l4 4L19 6',
   'arrow-up': 'M12 19V5M6 11l6-6 6 6',
   trash: 'M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3',
+  restore: 'M3 10l6-6M3 10l6 6M3 10h12a5 5 0 0 1 0 10h-4',
   refresh: 'M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5',
   clock: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 7v5l3 2',
   history: 'M3.5 12a8.5 8.5 0 1 0 2.5-6M3.5 4v4h4M12 8v4l3 2',

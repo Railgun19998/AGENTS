@@ -536,6 +536,7 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `src/executor/adapters/visible-output.ts` | Framed visible actions, strict-schema action continuation, final-JSON separation and validation independent of tools or reasoning |
 | `src/client/steering-status.ts` | Distinct queue, dispatch, connection-written, accepted and unknown steering labels |
 | `src/client/attachments.tsx` | Direct paste/drop uploads without a persistent attachment button or hint; conditional previews, retry/removal and original downloads shared by conversation entry points |
+| `src/client/composer-drafts.ts` | Panel-scoped in-memory drafts for unsent conversation text and attachments |
 | `src/cluster/file-changes.ts`, `src/client/file-changes.tsx` | Bounded programmatic file observations and exact text diffs; owner-scoped immutable reply snapshots, frozen-result references and a Codex-style summary bound to the post-delivery closing reply or originating ordinary-chat reply; full diffs load only on demand |
 | `src/cluster/steering.ts` | Live master/worker turn ownership, fixed recipient selection, current authorization checks and idempotent steering receipts in the existing task activity table; unknown receipts never auto-replay |
 | `src/cluster/message-steering-coordinator.ts` | Shared queue-message steering coordinator across ordinary chats, meetings and task groups: idempotency checks, atomic claim transitions, async `confirmed()` rejection rollback, withdrawal and restart recovery; transport errors remain `unknown` without auto-replay |
@@ -556,6 +557,7 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `src/executor/adapters/contract.ts` | Reserved business execution capability and receipt ports; Google agy CLI configuration |
 | `src/sources/local.ts` | Server-owned local requests as native Triggers; goal text grants no stage authority |
 | `src/app/cluster-http.ts`, `local-host.ts` | Local task API contracts and routes; isolated loopback development host reusing the original Engine, Store and HTTP boundary |
+| `src/app/local-listener.ts` | Binds the loopback port and holds exclusive ownership of the data directory before startup recovery |
 | `src/app/local-assets.ts` | Stable JavaScript module entry with ETag revalidation, gzip and immutable content-hashed chunks; HTML and private APIs remain uncached |
 | `src/client/task-live.tsx`, `conversation-feed.ts` | Shared event-free task snapshots, adaptive polling and revision-based ordinary-chat updates with append-only tool cursors |
 | `src/cluster/conversation-store.ts` | Persistent ordinary-chat revision counters covering replies, cancellation and asynchronous steering receipts |
@@ -601,7 +603,7 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `src/client/usage-cache.ts` | Validated browser-persisted quota/token snapshots, cooldown restoration and in-flight coalescing across view remounts |
 | `src/client/runtime-account-cache.ts` | Public account snapshots scoped to the saved CLI entry, browser persistence and storage-disabled fallback; no expiry or polling |
 | `src/cluster/memory-model.ts`, `memory-store.ts`, `memory.ts` | Schema 13 append-only originals, immutable cited master summaries, scoped context assembly and dependency-checked handoffs; operations use the original Effects queue |
-| `src/cluster/projects.ts`, `history.ts` | Project identity and canonical workspace directory in existing KV, nonrecursive folder browsing, selected current-task references, same-project history with memory matches and master query audit |
+| `src/cluster/projects.ts`, `history.ts` | Project identity and canonical workspace directory in existing KV, versioned archive and restore by original project ID, nonrecursive folder browsing, selected current-task references, same-project history with memory matches and master query audit |
 | `src/cluster/project-memory.ts` | Six-hour idle candidates, bounded project batches, source/lifecycle validation, UTF-8 budgets, progressive indexes and recoverable mirrors |
 | `src/cluster/runtime-session.ts` | Task/work-item-scoped native history, current-invocation permissions, delivered static-input and instruction/schema/scene fingerprints, incremental memory/result ledgers, accessible-project-history detection and the explicit API exception |
 | `src/client/meeting-mentions.ts` | Shared meeting navigation and mention parsing |
@@ -693,6 +695,7 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `src/infra/commands.ts` | `Commands`, the CLI transport: `run`; `api` and `pages`, limited to the configured repository and validated; `lark` as the bot; `git`. `CliError` carries the code a command's output reports, such as a GitHub HTTP status, and a command that prints nothing fails with how it ended, never with its arguments; `validItems` skips and counts the malformed items of a list |
 | `src/infra/environment.ts` | The agent's process environment: command shims, the git configuration and credential helper, `runAsWorker`, and the checks of the environment and of a Ticket's directory |
 | `src/infra/paths.ts` | The package's root, where packaged files are |
+| `src/infra/worker-reply.ts` | Flushes the final IPC response before a one-shot PDF, document or DSH worker disconnects |
 | `src/infra/text.ts` | Word counts and the chat message limit, `fill` and `sameName` |
 | `src/infra/health.ts` | The `HealthBoard`, every part's health entry, each claimed by its one writer |
 | `src/sources/kind.ts` | The `SourceKind` protocol |
@@ -795,6 +798,8 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `tests/cli-models.spec.ts` | Claude capability handshake, AGY account-derived levels and fixed / unknown states, legacy-version gating and metadata child cleanup |
 | `tests/provider-reasoner.spec.ts`, `tests/provider-orchestrator.spec.ts` | API HTTP contracts, nested schema and bounded text correction, shared timeout/cancellation and per-response usage, model selection, single-job planning approval boundaries, inference probes, mixed-runtime checks and project-local secret routing |
 | `tests/local-runtime.spec.ts` | Multiple named local OpenAI-compatible endpoints, durable creation, endpoint validation, persistence, isolated optional credentials and catalogs, direct local requests, model selection and token attribution |
+| `tests/local-listener.spec.ts` | Port conflicts, competing hosts, and reacquisition after shutdown without touching live state |
+| `tests/live-verify-loop.spec.ts` | Opt-in live Codex verification of defect discovery, producer rework, retesting and scratch cleanup |
 | `tests/runtime-tools.spec.ts` | API local tool loop and native DSH tools, all-role API matrix, question bridging, recursive secret and junction exclusion, web permission/private-target refusal, actual command sandbox, cancellation and one-call grants |
 | `tests/dsh-roles.spec.ts` | Official DSH Agent loop with controlled model transport for seven built-in and a custom role; actual native search/file execution and separate tool-free role paths |
 | `tests/dsh-steering-bridge.spec.ts` | Original DSH child/session identity, queued and confirmed IPC steering, stale handles and lost confirmations without replay |

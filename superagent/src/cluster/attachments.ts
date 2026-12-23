@@ -192,7 +192,7 @@ export class TaskAttachments {
     return ref
   }
   private owned(id: string, owner: string) {
-    const row = this.db.prepare('SELECT value,group_id FROM cluster_attachment WHERE id=? AND owner=?').get(id, owner)
+    const row = this.db.prepare('SELECT value,group_id,upload_key FROM cluster_attachment WHERE id=? AND owner=?').get(id, owner)
     if (!row) throw new ClusterError(404, 'attachment_missing', '附件不存在或无权读取。')
     return row
   }
@@ -223,6 +223,19 @@ export class TaskAttachments {
   list(groupId: string, owner: string): AttachmentRef[] {
     return this.db.prepare('SELECT value FROM cluster_attachment WHERE group_id=? AND owner=? ORDER BY rowid').all(groupId, owner)
       .map(row => JSON.parse(String(row.value)) as AttachmentRef)
+  }
+  /** Only the web composer uses a UUIDv4 upload key. Exclude QQ inbox and delivery snapshots. */
+  drafts(owner: string, offset = 0, limit = 50) {
+    z.number().int().nonnegative().parse(offset); z.number().int().min(1).max(100).parse(limit)
+    const where = `owner=? AND group_id IS NULL
+      AND upload_key GLOB '????????-????-4???-[89ab]???-????????????' AND upload_key NOT GLOB '*[^0-9a-f-]*'`
+    const total = Number(this.db.prepare('SELECT count(*) AS n FROM cluster_attachment WHERE ' + where).get(owner)!.n)
+    const items = this.db.prepare('SELECT value FROM cluster_attachment WHERE ' + where + ' ORDER BY rowid DESC LIMIT ? OFFSET ?')
+      .all(owner, limit, offset).map(row => {
+        const { id, name, created_at, bytes } = JSON.parse(String(row.value)) as AttachmentRef
+        return { id, name, created_at, bytes }
+      })
+    return { items, total, next_offset: offset + items.length < total ? offset + items.length : null }
   }
   page(groupId: string, owner: string, offset = 0, limit = 50) {
     z.number().int().nonnegative().parse(offset); z.number().int().min(1).max(100).parse(limit)
@@ -271,6 +284,8 @@ export class TaskAttachments {
   remove(id: string, owner: string): { deleted: string } {
     const row = this.owned(id, owner)
     if (row.group_id !== null) throw new ClusterError(409, 'attachment_bound', '已发送附件作为对话原始资料保留，不能从草稿删除。')
+    if (!row.upload_key || String(row.upload_key).startsWith('qq-image-'))
+      throw new ClusterError(409, 'attachment_scope', '此附件不属于网页上传草稿，不能移除。')
     const ref = JSON.parse(String(row.value)) as AttachmentRef
     if (ref.file) { try { unlinkSync(this.path(ref)) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error } }
     this.db.prepare('DELETE FROM cluster_attachment WHERE id=? AND owner=?').run(id, owner)

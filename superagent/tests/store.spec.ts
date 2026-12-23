@@ -16,6 +16,15 @@ let directory: string
 beforeEach(() => { directory = mkdtempSync(join(tmpdir(), 'orchestrator-store-')) })
 afterEach(() => { rmSync(directory, { recursive: true, force: true }) })
 
+it('supports isolated in-memory stores without touching a database file', () => {
+  const store = new Store(':memory:')
+  try {
+    store.set('local', 'sample')
+    expect(store.get('local')).toBe('sample')
+    expect(store.db.prepare('PRAGMA database_list').get()?.file).toBe('')
+  } finally { store.close() }
+})
+
 it('refuses databases newer than this build and rolls back failed atomic work', () => {
   const path = join(directory, 'orchestrator.sqlite')
   const store = new Store(path)

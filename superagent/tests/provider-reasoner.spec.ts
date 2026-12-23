@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { createServer, type Server, type RequestListener } from 'node:http'
+import { listenForFetch } from './fixtures/http-listener.ts'
 import { enableRuntimePool, bindRuntime } from '../src/cluster/runtime-pool.ts'
 import { ProviderReasoner, providerModels } from '../src/executor/adapters/provider-reasoner.ts'
 import type { ReasoningConfiguration } from '../src/cluster/configuration-model.ts'
@@ -95,8 +96,8 @@ it('keeps later image guidance out of the text-only context limit in a planning 
 })
 async function endpoint(handler: RequestListener) {
   server = createServer(handler)
-  await new Promise<void>(resolve => server!.listen(0, '127.0.0.1', resolve))
-  return `http://127.0.0.1:${(server.address() as { port: number }).port}/custom/v1/`
+  const port = await listenForFetch(server)
+  return `http://127.0.0.1:${port}/custom/v1/`
 }
 function configuration(path: string): ReasoningConfiguration {
   return { proxy, runtime: { path, model: 'runtime-model', api_key_env: 'FIXTURE_KEY', version: 1 }, mode: 'agent', context_protocol: '保留历史引用',

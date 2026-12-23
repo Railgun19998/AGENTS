@@ -486,9 +486,11 @@ export class QQBridge {
     const bound = this.binding()
     if (!bound) return
     this.store.atomic(() => {
-      for (const key of this.store.keys(inbound)) {
-        const row = this.store.get(key)!
-        if (row.handled || row.generation !== bound.generation) continue
+      // Take a stable snapshot before updating the pending index in this transaction.
+      const waiting = this.store.db.prepare(`SELECT key,value FROM kv WHERE key GLOB 'qq-inbound:*'
+        AND COALESCE(json_extract(value,'$.handled'),0)=0 AND json_extract(value,'$.generation')=? ORDER BY key`).all(bound.generation)
+      for (const item of waiting) {
+        const row = JSON.parse(String(item.value)) as QQInbound, key = String(item.key)
         const outputInput = getOutputInput(this.store, row.target.id, row.message_id)
         if (outputInput) {
           const outputs = assistantMessages(this.store, row.target.id, row.message_id)
@@ -541,7 +543,10 @@ export class QQBridge {
         row.handled = true; this.store.set(key, row)
       }
       this.approvals.reconcile(bound)
-      for (const row of this.delivery.list().filter(row => row.approval_id && row.state === 'pending')) {
+      const cards = this.store.db.prepare(`SELECT value FROM kv WHERE key GLOB 'qq-delivery:*'
+        AND json_extract(value,'$.state')='pending' AND json_extract(value,'$.approval_id') IS NOT NULL`).all()
+      for (const item of cards) {
+        const row = JSON.parse(String(item.value)) as QQDelivery
         if (this.approvals.valid(row.approval_id!)) continue
         row.parts.forEach(part => { if (part.state === 'pending') part.state = 'cancelled' }); row.state = 'cancelled'; this.store.set(qqDeliveries(row.id), row)
       }

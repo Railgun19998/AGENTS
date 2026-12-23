@@ -15,15 +15,14 @@ function formatBytes(bytes: number): string {
 export function AppUpdateSettings() {
   const { call } = usePanel()
   const [restartingTo, setRestartingTo] = useState<string>()
-  const sawOffline = useRef(false)
+  const previousUpdate = useRef<string>()
   const page = usePoll(() => call('GET app-update'), [], value => {
     if (restartingTo) return 1200
     return value && value.phase !== 'idle' ? 1000 : 15000
   })
 
   useEffect(() => {
-    if (!restartingTo) { sawOffline.current = false; return }
-    if (page.error) { sawOffline.current = true; return }
+    if (!restartingTo || page.error) return
     const data = page.data
     if (!data) return
     if (data.current_version === restartingTo) {
@@ -31,7 +30,9 @@ export function AppUpdateSettings() {
       window.location.reload()
       return
     }
-    if (sawOffline.current && data.phase === 'idle' && data.last_update && ['rolled_back', 'failed'].includes(data.last_update.state)) {
+    // A fast rollback can complete between two polling ticks without an offline response.
+    if (data.phase === 'idle' && data.last_update?.target_version === restartingTo
+      && data.last_update.at !== previousUpdate.current && ['rolled_back', 'failed'].includes(data.last_update.state)) {
       setRestartingTo(undefined)
     }
   }, [page.data, page.error, restartingTo])
@@ -42,7 +43,8 @@ export function AppUpdateSettings() {
     {page.error && !restartingTo && <Message error>{page.error.message}</Message>}
     {restartingTo && <Message>正在停止旧服务、应用补丁并重启至 ver{restartingTo}，服务恢复后页面将自动刷新…</Message>}
     {page.data
-      ? <AppUpdateBody key={`${page.data.config.version}:${page.data.current_version}`} status={page.data} reload={page.reload} restartingTo={restartingTo} onRestarting={setRestartingTo} />
+      ? <AppUpdateBody key={page.data.current_version} status={page.data} reload={page.reload} restartingTo={restartingTo}
+        onRestarting={version => { previousUpdate.current = page.data?.last_update?.at; setRestartingTo(version) }} />
       : !page.error && <Message>正在读取版本信息…</Message>}
   </section>
 }
@@ -54,6 +56,7 @@ function AppUpdateBody({ status, reload, restartingTo, onRestarting }: {
   onRestarting: (version?: string) => void
 }) {
   const [mirrorUrl, setMirrorUrl] = useState(status.config.mirror_url)
+  useEffect(() => { setMirrorUrl(status.config.mirror_url) }, [status.config.mirror_url, status.config.version])
   const [notice, setNotice] = useState('')
   const action = useMutation(reload)
   const check = status.check
@@ -75,7 +78,7 @@ function AppUpdateBody({ status, reload, restartingTo, onRestarting }: {
     event.preventDefault()
     setNotice('')
     const result = await action.mutate('PUT app-update/config', { body: { mirror_url: mirrorUrl, expected_version: status.config.version } })
-    if (result) setNotice('更新源配置已保存。')
+    if (result) setNotice('更新源配置已保存。请重新检查更新。')
   }
 
   const percent = status.progress?.total
@@ -134,7 +137,8 @@ function AppUpdateBody({ status, reload, restartingTo, onRestarting }: {
     {status.last_update && ['rolled_back', 'failed'].includes(status.last_update.state) && (
       <Message error>
         {status.last_update.state === 'rolled_back' ? `更新失败，已自动回滚至 ver${status.current_version}：` : '最近一次更新未完成：'}
-        {status.last_update.error ?? '已保留原版本。'}
+        {status.last_update.error ?? '请核对当前版本与服务状态。'}
+        {status.last_update.backup_dir && <div>备份目录：{status.last_update.backup_dir}</div>}
       </Message>
     )}
     {notice && <Message>{notice}</Message>}
@@ -164,7 +168,7 @@ function AppUpdateBody({ status, reload, restartingTo, onRestarting }: {
               setMirrorUrl('')
               setNotice('')
               void action.mutate('PUT app-update/config', { body: { mirror_url: '', expected_version: status.config.version } })
-                .then(result => { if (result) setNotice('已恢复默认 GitHub Releases 更新源。') })
+                .then(result => { if (result) setNotice('已恢复默认 GitHub Releases 更新源。请重新检查更新。') })
             }}>恢复默认 GitHub</Button>
           )}
         </div>

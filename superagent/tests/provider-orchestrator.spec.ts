@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createServer, type Server } from 'node:http'
+import { listenForFetch } from './fixtures/http-listener.ts'
 import { dirname, join } from 'node:path'
 import { ClusterSettings } from '../src/cluster/configuration.ts'
 import { Orchestrator } from '../src/cluster/orchestrator.ts'
@@ -23,9 +24,9 @@ beforeEach(async () => {
     res.writeHead(status)
     res.end(JSON.stringify(status === 200 ? { id: `completion-${requests.length}`, choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(respond(body)) } }] } : { error: 'isolated-secret' }))
   })
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const port = await listenForFetch(server)
   settings.saveHarness({ expected_version: 0, lan_port: 4179, proxy: { mode: 'direct', url: '', no_proxy: '' } }, identity('proxy'))
-  settings.saveRuntime('provider_api', { expected_version: 0, path: `http://127.0.0.1:${(server.address() as { port: number }).port}/gateway/v1`,
+  settings.saveRuntime('provider_api', { expected_version: 0, path: `http://127.0.0.1:${port}/gateway/v1`,
     model: 'runtime-default', api_key_env: 'PROVIDER_FIXTURE_KEY', api_key: 'isolated-secret' }, identity('api'))
 })
 afterEach(async () => { host.close(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); vi.unstubAllEnvs() })
@@ -86,7 +87,9 @@ it('self-checks mixed runtimes with each Agent model and a separate API request 
     return role === 'orchestrator' ? { title: '可达性自检', reply: '准备检查' } : { role, reply: 'ready' }
   }
   const detail = await submit('自检')
-  expect(detail.task.stage).toBe('self_checked'); expect(detail.task.planning?.checks?.every(check => check.status === 'reachable')).toBe(true)
+  const { state, error, diagnostic } = detail.task.planning!
+  expect(detail.task.stage, JSON.stringify({ state, error, diagnostic })).toBe('self_checked')
+  expect(detail.task.planning?.checks?.every(check => check.status === 'reachable')).toBe(true)
   expect(requests.map(request => request.body.model)).toEqual(['master-model', 'research-model', 'runtime-default'])
   expect(cli.mock.calls.map(call => call[0])).toEqual(['executor', 'document_builder', 'verifier'])
   expect(new Set(detail.task.planning?.checks?.map(check => check.thread_id)).size).toBe(5)

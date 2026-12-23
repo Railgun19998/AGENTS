@@ -627,6 +627,26 @@ export class ClusterCommands {
     }))
   }
 
+  private blockPreflight(group: TaskGroup, error: unknown) {
+    group.stage = 'waiting_input'; group.blocker = error instanceof ClusterError ? error.message : '原生运行时预检失败，请检查已确认配置。'
+    group.version++; this.event(group, 'execution.blocked', { reason: group.blocker, code: error instanceof ClusterError ? error.code : 'preflight_failed',
+      plan_id: group.plan_id, grant_id: group.grant_id, phase: 'preflight' })
+    this.execution?.blocked?.(group)
+  }
+
+  /** Return a lost or refused launch to dependency scheduling. Never reopen an attempt with evidence of execution. */
+  deferLaunch(ticketId: string, assignmentId: string, failure?: { error: unknown }): void {
+    const ticket = this.repo.tickets.get(ticketId), assignment = ticket?.assignments.at(-1)
+    if (!ticket?.cluster || ticket.ended || assignment?.id !== assignmentId || assignment.state !== 'pending'
+      || assignment.native || assignment.startedAt || assignment.deliveredAt || assignment.idleAt || assignment.endedAt
+      || assignment.report || assignment.deferred) return
+    const group = this.records.groups.get(ticket.cluster.taskGroupId)
+    if (!group || !group.ticket_ids.includes(ticketId) || group.paused || !['running', 'waiting_input'].includes(group.stage)) return
+    assignment.deferred = true
+    this.repo.tickets.save(ticket)
+    if (failure) this.blockPreflight(group, failure.error)
+  }
+
   /** Dispatch dependencies only after their native work items have ended successfully. */
   dispatch(id: string): void {
     const group = this.records.groups.get(id)
@@ -641,13 +661,7 @@ export class ClusterCommands {
     const failures = done ? this.failures(group) : []
     const mayReopen = !!group.rework || (failures.length > 0 && this.budget(group).reworks < MAX_AUTO_REWORK)
     try { for (const ticket of tickets.filter(ticket => !ticket.ended || mayReopen)) this.assertExecution(ticket) }
-    catch (error) {
-      group.stage = 'waiting_input'; group.blocker = error instanceof ClusterError ? error.message : '原生运行时预检失败，请检查已确认配置。'
-      group.version++; this.event(group, 'execution.blocked', { reason: group.blocker, code: error instanceof ClusterError ? error.code : 'preflight_failed',
-        plan_id: group.plan_id, grant_id: group.grant_id, phase: 'preflight' })
-      this.execution.blocked?.(group)
-      return
-    }
+    catch (error) { this.blockPreflight(group, error); return }
     if (group.rework && this.advanceRework(group, tickets)) return
     if (done) {
       if (failures.length && this.budget(group).reworks < MAX_AUTO_REWORK && failures.every(({ file }) => {
@@ -702,7 +716,27 @@ export class ClusterCommands {
   cancelled(id: string): void {
     const group = this.records.groups.get(id)
     if (group?.stage !== 'cancelling') return
-    group.stage = 'cancelled'; group.version++; this.event(group, 'task.cancelled')
+    const tickets: Ticket[] = []
+    for (const ticketId of group.ticket_ids) {
+      const ticket = this.repo.tickets.get(ticketId)
+      if (!ticket?.ended || ticket.assignments.some(a => a.state !== 'ended')) return
+      tickets.push(ticket)
+    }
+    const interrupted: string[] = []
+    for (const ticket of tickets) {
+      const before = interrupted.length
+      for (const assignment of ticket.assignments) {
+        const native = assignment.native
+        if (!native || !['starting', 'running'].includes(native.state)) continue
+        native.state = 'interrupted'
+        native.error = '停止期间未能确认原生会话退出，请核对原生会话和文件。未自动重发。'
+        interrupted.push(assignment.id)
+      }
+      if (interrupted.length !== before) this.repo.tickets.save(ticket)
+    }
+    if (interrupted.length) group.blocker = '任务已停止，部分原生会话退出结果未知，请核对会话和文件。'
+    group.stage = 'cancelled'; group.version++
+    this.event(group, 'task.cancelled', interrupted.length ? { interrupted, reason: group.blocker } : {})
   }
   resume(id: string, input: Versioned, identity: CommandIdentity): TaskGroupDetail {
     const request = VersionSchema.parse(input)

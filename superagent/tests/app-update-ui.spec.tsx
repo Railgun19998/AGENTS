@@ -48,6 +48,11 @@ it('renders update check, patch hot-update action, and mirror config in Settings
   const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
     const method = init?.method ?? 'GET'
     if (input.endsWith('/app-update') && method === 'GET') return jsonResponse(state)
+    if (input.endsWith('/app-update/config') && method === 'PUT') {
+      const saved = JSON.parse(String(init?.body))
+      state = { ...state, check: undefined, config: { mirror_url: saved.mirror_url, version: saved.expected_version + 1 } }
+      return jsonResponse(state)
+    }
     if (input.endsWith('/app-update/check') && method === 'POST') {
       state = {
         ...state,
@@ -83,9 +88,27 @@ it('renders update check, patch hot-update action, and mirror config in Settings
   expect(container.textContent).toContain('发现新版本 ver1.3.2')
   expect(container.textContent).toContain('支持增量热更新')
 
+  const mirror = container.querySelector('input[type="url"]')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(mirror, 'https://mirror.example/agents')
+    mirror.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await act(async () => { [...container.querySelectorAll('button')].find(btn => btn.textContent === '保存更新源')!.click() })
+  expect(container.textContent).toContain('更新源：https://mirror.example/agents')
+  expect(container.textContent).toContain('请重新检查更新')
+  expect(container.textContent).not.toContain('下载并热更新至')
+  await act(async () => { checkBtn.click() })
+
   const applyBtn = [...container.querySelectorAll('button')].find(btn => btn.textContent?.includes('下载并热更新至 ver1.3.2'))!
   await act(async () => { applyBtn.click() })
   expect(container.textContent).toContain('正在停止旧服务、应用补丁并重启至 ver1.3.2')
+  state = { ...state, phase: 'idle', last_update: { state: 'rolled_back', from_version: '1.3.1', target_version: '1.3.2',
+    at: new Date().toISOString(), backup_dir: 'fixture-backup' } }
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+  expect(container.textContent).not.toContain('正在停止旧服务')
+  expect(container.textContent).toContain('已自动回滚至 ver1.3.1')
+  expect(container.textContent).toContain('fixture-backup')
+  expect(checkBtn.disabled).toBe(false)
 })
 
 it('shows the clickable update badge beside the local status pill in the sidebar brand header', async () => {

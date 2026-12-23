@@ -120,6 +120,25 @@ it('polls one request at a time, keeps the data while new dependencies load, and
   vi.useRealTimers()
 })
 
+it('protects sending attachments across message routes and fails closed on another tab’s active Web Lock', async () => {
+  const call = caller(() => ({ offline: 'offline', notRunning: '', serverError: () => '', requestFailed: () => '', setup: () => '', user: () => '' }))
+  const remove = () => call('DELETE attachments/:id', { id: 'sample', idempotency_key: 'remove' })
+  let finish!: (value: Response) => void
+  const fetch = vi.fn().mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve }))
+    .mockImplementation(async () => Response.json({ deleted: 'sample' }))
+  vi.stubGlobal('fetch', fetch)
+  const pending = call('POST meetings', { body: { project_id: 'project', text: 'test', attachment_ids: ['sample'] }, idempotency_key: 'send' })
+  await expect(remove()).rejects.toMatchObject({ status: 409 })
+  finish(Response.json({ error: 'test' }, { status: 400 }))
+  await expect(pending).rejects.toMatchObject({ status: 400 })
+  const request = vi.fn(async (_name, _options, run) => run(null))
+  vi.stubGlobal('navigator', { locks: { request } })
+  await expect(remove()).rejects.toMatchObject({ status: 409 })
+  expect(request).toHaveBeenCalledWith('orchestrator:attachment:sample', { ifAvailable: true }, expect.any(Function))
+  expect(fetch).toHaveBeenCalledTimes(1)
+  request.mockImplementationOnce(async (_name, _options, run) => run({}))
+  await expect(remove()).resolves.toEqual({ deleted: 'sample' })
+})
 it('tells a dsh-superagent that does not answer from a record it does not have, and words each failure by what failed', async () => {
   const messages = { offline: 'offline', notRunning: 'not running', serverError: (status: number) => `server ${status}`,
     requestFailed: (status: number) => `request ${status}`, setup: () => 'setup', user: ({ code }: { code: string }) => `user ${code}` }

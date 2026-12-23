@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import { createServer, type Server } from 'node:http'
+import { listenForFetch } from './fixtures/http-listener.ts'
 import { dirname, join } from 'node:path'
 import { readFileSync } from 'node:fs'
 import { ClusterSettings } from '../src/cluster/configuration.ts'
@@ -20,8 +21,8 @@ beforeEach(async () => {
     res.end(JSON.stringify(req.method === 'GET' ? { data: [{ id: req.url!.startsWith('/second') ? 'second-model' : 'first-model' }] }
       : { id: `local-completion-${requests.length}`, choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ role: 'researcher', reply: 'ready' }) } }] }))
   })
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
-  base = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+  const port = await listenForFetch(server)
+  base = `http://127.0.0.1:${port}`
 })
 afterEach(async () => {
   host.close(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve()))

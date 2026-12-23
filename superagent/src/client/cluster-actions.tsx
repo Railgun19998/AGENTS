@@ -7,6 +7,7 @@ import { ApiError } from './api.ts'
 import type { ApiRequest, ApiResponse } from '../app/api.ts'
 import type { ClusterApi } from '../app/cluster-http.ts'
 import { useTaskLive } from './task-live.tsx'
+import { forgetConversationDraft } from './composer-drafts.ts'
 
 type MutationRoute = { [K in keyof ClusterApi]: K extends `GET ${string}` ? never : K }[keyof ClusterApi]
 export function useMutation(onChanged: () => Promise<unknown>) {
@@ -61,7 +62,7 @@ export function useConversationDeletion(reload: () => Promise<void>, onDeleted: 
     setAttempted(true)
     const result = await action.mutate('DELETE conversations/:id', {
       id: confirmedVersion.id, body: { expected_token: confirmedVersion.delete_token },
-    }, ({ deleted }) => { setTarget(undefined); onDeleted(deleted) })
+    }, ({ deleted }) => { forgetConversationDraft(call, deleted); setTarget(undefined); onDeleted(deleted) })
     if (!result) void reload()
   }
   const chat = confirmedVersion ?? target

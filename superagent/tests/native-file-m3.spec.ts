@@ -2,6 +2,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { listenForFetch } from './fixtures/http-listener.ts'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { readRange, searchFile } from '../src/executor/adapters/file-read-tools.ts'
@@ -115,8 +116,8 @@ it('sends only selected PDF page images to an API and keeps base64 out of tool r
       res.end(JSON.stringify({ id: 'page-answer', choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: '{"reply":"selected page received"}' } }] }))
     }
   })
-  await new Promise<void>(yes => server.listen(0, '127.0.0.1', yes)); cleanup.push(async () => { server.closeAllConnections(); await new Promise<void>(yes => server.close(() => yes())) })
-  const scope = session(project), config = { runtime: { version: 0, path: `http://127.0.0.1:${(server.address() as any).port}`, model: 'fixture', api_key_env: '' },
+  const port = await listenForFetch(server); cleanup.push(async () => { server.closeAllConnections(); await new Promise<void>(yes => server.close(() => yes())) })
+  const scope = session(project), config = { runtime: { version: 0, path: `http://127.0.0.1:${port}`, model: 'fixture', api_key_env: '' },
     agent: { id: 'orchestrator', version: 0, runtime: 'local_api', role: 'orchestrator', name: 'Master', enabled: true, description: '', model: 'fixture', agent_md: '', skills: [], prompts: [] } } as any
   const result = await new ProviderReasoner({ apiKey: () => undefined }).run('orchestrator', 'Read selected PDF page.', { type: 'object', properties: { reply: { type: 'string' } }, required: ['reply'], additionalProperties: false }, signal(), config, scope)
     .catch(error => { throw new Error(JSON.stringify({ calls, events: (scope.event as any).mock.calls }), { cause: error }) })

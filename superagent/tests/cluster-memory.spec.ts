@@ -93,6 +93,69 @@ it('keeps earlier summary versions, original inputs and native provenance after 
   expect(host!.store.memory.summaries.get(old.id)).toEqual(old)
   expect(host!.store.memory.jobs.get(second.id)?.raw_output).toBeTruthy()
 })
+it('recovers uncovered originals from a mixed obsolete summary across compactions without exposing other ticket scopes', async () => {
+  const id = await create(), [source, other] = await tickets(id), memory = host!.orchestrator.memory
+  const owner = 'local-owner', store = host!.store
+  const note = (text: string, ticket_id?: string) => memory.note(id, { expected_version: detail(id).task.version, ticket_id, text }, identity(text))[0]!
+  const keep = note('必须保留单位 MPa'), privateNote = note('仅来源工作项可读', source), covered = note('已有其他有效摘要')
+  const old = appendMemory(store.memory, { task_group_id: id, scope: '', key: 'meeting:one', kind: 'agent.reply',
+    actor: 'meeting', meeting_id: 'one', conclusion_version: 1, trust: 'context', content: '旧结论', at: new Date().toISOString(), source_ids: [] })[0]!
+  const job = memory.compact(id, { expected_version: detail(id).task.version }, identity('first'))!
+  await memory.run(job.id, { run: async () => result({ items: [
+    { category: 'decision', text: '旧结论与其他限制', source_ids: [keep.seq, old.seq, privateNote.seq, covered.seq] },
+    { category: 'reference', text: '有效来源', source_ids: job.source_ids.filter(seq => ![keep.seq, old.seq, privateNote.seq].includes(seq)) },
+  ] }) }, config(), new AbortController().signal)
+  expect(store.memory.jobs.get(job.id)?.state).toBe('completed')
+  store.db.prepare("UPDATE cluster_memory_entry SET value=json_set(value,'$.superseded_by',2) WHERE seq=?").run(old.seq)
+  const next = appendMemory(store.memory, { task_group_id: id, scope: '', key: 'meeting:one:v2', kind: 'agent.reply',
+    actor: 'meeting', meeting_id: 'one', conclusion_version: 2, trust: 'context', content: '新结论', at: new Date().toISOString(), source_ids: [] })[0]!
+  const context = memory.context(id, owner)
+  expect(context.recent.map(e => e.seq)).toEqual([keep.seq, privateNote.seq, next.seq])
+  expect(JSON.stringify(context)).not.toContain('旧结论')
+  expect(JSON.stringify(memory.forTicket(other!))).not.toContain(privateNote.content)
+  expect(JSON.stringify(memory.forTicket(source!))).toContain(privateNote.content)
+  const repaired = await manualCompact(id)
+  expect(repaired.source_ids).toEqual([keep.seq, privateNote.seq, next.seq])
+  expect(memory.context(id, owner).recent).toEqual([])
+  note('下一批')
+  expect((await manualCompact(id)).state).toBe('completed')
+  const after = memory.context(id, owner)
+  expect(after.summaries.flatMap(s => s.items).filter(item => item.text.includes(keep.content))).toHaveLength(1)
+  expect(JSON.stringify(after)).not.toContain('旧结论')
+  expect(JSON.stringify(after)).toContain('新结论')
+  expect(store.memory.entries.get(old.seq)?.content).toBe('旧结论')
+})
+it('repairs shared originals dropped by a previous compact without rewinding the high water mark', async () => {
+  const id = await create(), [source, other] = await tickets(id), memory = host!.orchestrator.memory
+  const store = host!.store
+  const keep = memory.note(id, { expected_version: detail(id).task.version, text: '共用的验收条件' }, identity('shared'))[0]!
+  const hidden = memory.note(id, { expected_version: detail(id).task.version, ticket_id: source, text: '仅来源可见' }, identity('private'))[0]!
+  const meeting = { task_group_id: id, scope: '', kind: 'agent.reply', actor: 'meeting', trust: 'context' as const,
+    meeting_id: 'room', at: new Date().toISOString(), source_ids: [] }
+  const old = appendMemory(store.memory, { ...meeting, key: 'meeting:room', conclusion_version: 1, content: '废弃方案' })[0]!
+  const first = memory.queueCompact(id, '', true)!
+  await memory.run(first.id, { run: async () => result({ items: [
+    { category: 'reference', text: '废弃方案与验收条件', source_ids: [keep.seq, old.seq] },
+    { category: 'reference', text: '其他资料', source_ids: first.source_ids.filter(seq => seq !== keep.seq && seq !== old.seq) },
+  ] }) }, config(), new AbortController().signal)
+  const base = store.memory.summaries.latest(id, '')!
+  store.db.prepare("UPDATE cluster_memory_entry SET value=json_set(value,'$.superseded_by',2) WHERE seq=?").run(old.seq)
+  const next = appendMemory(store.memory, { ...meeting, key: 'meeting:room:v2', conclusion_version: 2, content: '新方案' })[0]!
+  // An older version already advanced the cursor and omitted both citations in the mixed item.
+  store.memory.summaries.add({ ...base, id: crypto.randomUUID(), base_id: base.id, revision: base.revision + 1,
+    through_seq: next.seq, source_ids: [next.seq], items: [base.items[1]!, { category: 'decision', text: '新方案', source_ids: [next.seq] }] })
+  const context = memory.forTicket(other!)
+  expect(context.recent.map(entry => entry.seq)).toEqual([keep.seq])
+  expect(JSON.stringify(context)).not.toContain('废弃方案')
+  expect(JSON.stringify(context)).not.toContain(hidden.content)
+  expect(memory.forTicket(source!).recent.map(entry => entry.seq)).toEqual([keep.seq, hidden.seq])
+  const repaired = memory.queueCompact(id, '', true)!
+  expect(repaired.source_ids).toEqual([keep.seq])
+  await memory.run(repaired.id, { run: summarise }, config(), new AbortController().signal)
+  expect(store.memory.summaries.latest(id, '')?.through_seq).toBe(next.seq)
+  expect(memory.queueCompact(id, '', true)).toBeUndefined()
+  expect(memory.forTicket(other!).recent).toEqual([])
+})
 it.each([
   { items: [{ category: 'pending', text: 'invented reference', source_ids: [999999] }] },
   { items: [{ category: 'pending', text: 'missing coverage', source_ids: [1] }] },
@@ -163,6 +226,22 @@ it('rejects unrelated dependencies, foreign groups and another ticket private re
   expect(() => memory.context(foreign, 'not-owner')).toThrow('所有者')
   expect(() => memory.context(foreign, 'local-owner', source)).toThrow('不属于')
   expect(() => memory.handoff(id, { ...body, source_ids: [host!.store.memory.entries.last(foreign)] }, identity('foreign'))).toThrow('不属于')
+})
+it('rejects a superseded meeting citation before and during handoff while preserving audit access', async () => {
+  const id = await create(), [source, target] = await tickets(id), memory = host!.orchestrator.memory
+  const store = host!.store
+  const old = appendMemory(store.memory, { task_group_id: id, scope: '', key: 'meeting:old', kind: 'agent.reply',
+    actor: 'meeting', meeting_id: 'old', conclusion_version: 1, trust: 'context', content: '旧会议结论', at: new Date().toISOString(), source_ids: [] })[0]!
+  const body = { expected_version: detail(id).task.version, source_ticket_id: source, target_ticket_id: target, source_ids: [old.seq] }
+  const job = memory.handoff(id, body, identity('first'))
+  await memory.run(job.id, { run: async (...args) => {
+    store.db.prepare("UPDATE cluster_memory_entry SET value=json_set(value,'$.superseded_by',2) WHERE seq=?").run(old.seq)
+    return summarise(...args)
+  } }, config(), new AbortController().signal)
+  expect(store.memory.jobs.get(job.id)?.state).toBe('failed')
+  expect(() => memory.handoff(id, body, identity('again'))).toThrow('已被替换')
+  expect(JSON.stringify(memory.forTicket(target!))).not.toContain(old.content)
+  expect(memory.entry(id, old.seq, 'local-owner').content).toBe(old.content)
 })
 it('cancels pending memory and ignores an abort-resistant late provider result', async () => {
   const id = await create(), memory = host!.orchestrator.memory

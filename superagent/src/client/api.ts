@@ -1,5 +1,5 @@
 /** Same-origin client and polling hook for the orchestrator management API. */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { Api, ApiRequest, ApiResponse } from '../app/api.ts'
 import { USER_ERRORS, type UserErrorCode } from '../core/errors.ts'
 import type { TicketStage } from '../core/stage.ts'
@@ -29,8 +29,40 @@ export interface ApiMessages {
 }
 const isUserError = (code: unknown): code is UserErrorCode => typeof code === 'string' && Object.hasOwn(USER_ERRORS, code)
 
+// Keep send/delete mutually exclusive even if the composer unmounts. Web Locks also coordinate same-origin tabs.
+let busyAttachments = new Set<string>()
+const attachmentListeners = new Set<() => void>()
+const watchAttachments = (listener: () => void) => { attachmentListeners.add(listener); return () => { attachmentListeners.delete(listener) } }
+export function useBusyAttachments(): ReadonlySet<string> {
+  return useSyncExternalStore(watchAttachments, () => busyAttachments, () => busyAttachments)
+}
+async function withAttachments<T>(ids: string[], send: () => Promise<T>): Promise<T> {
+  const conflict = () => new ApiError('附件正在发送或移除，请稍后刷新。', 409)
+  if (ids.some(id => busyAttachments.has(id))) throw conflict()
+  busyAttachments = new Set([...busyAttachments, ...ids])
+  for (const listener of attachmentListeners) listener()
+  const locks = globalThis.navigator?.locks
+  const run = (index: number): Promise<T> => !locks || index >= ids.length ? send()
+    : locks.request('orchestrator:attachment:' + ids[index], { ifAvailable: true }, lock => {
+      if (!lock) throw conflict()
+      return run(index + 1)
+    })
+  try { return await run(0) }
+  finally {
+    busyAttachments = new Set(busyAttachments)
+    for (const id of ids) busyAttachments.delete(id)
+    for (const listener of attachmentListeners) listener()
+  }
+}
+
 /** Calls one management endpoint; the `x-orchestrator-request` header marks the request as originating from this page. */
 async function api<T>(messages: ApiMessages, path: string, method: string, body?: unknown, idempotencyKey?: string, signal?: AbortSignal): Promise<T> {
+  const ids = method === 'DELETE' && path.startsWith('attachments/') ? [path.slice('attachments/'.length)]
+    : (body as { attachment_ids?: string[] } | undefined)?.attachment_ids
+  const send = () => request<T>(messages, path, method, body, idempotencyKey, signal)
+  return ids?.length ? withAttachments([...new Set(ids)], send) : send()
+}
+async function request<T>(messages: ApiMessages, path: string, method: string, body?: unknown, idempotencyKey?: string, signal?: AbortSignal): Promise<T> {
   let response: Response
   const json = body === undefined ? {} : body instanceof Blob ? { headers: { 'content-type': 'application/octet-stream' }, body }
     : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }

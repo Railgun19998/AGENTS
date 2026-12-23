@@ -65,6 +65,7 @@ export interface ConfirmedMeetingDraft {
 }
 export interface MeetingQueuedMessage {
   id: string; seq: number; meeting_id: string; text: string
+  invited_by?: 'orchestrator'
   attachment_ids: string[]; reference_attachment_ids?: string[]; files?: string[]
   addressed: MeetingAddressed
   delivery?: 'auto' | 'queue' | 'steer'
@@ -382,39 +383,66 @@ export class Meetings {
     })
     return this.get(id, owner)
   }
-  private findActiveForSource(projectId: string, owner: string, conversationId?: string, taskId?: string, topic?: string): Meeting | undefined {
-    const normalized = (topic ?? '').trim().slice(0, 80).toLowerCase()
+  private findActiveForSource(source: Pick<Meeting, 'project_id' | 'owner' | 'conversation_id' | 'task_id' | 'permission_mode' | 'network_access'>,
+    topic: string): Meeting | undefined {
+    if (!source.task_id && !source.conversation_id) return
+    const normalized = topic.trim().toLowerCase()
     const rows = this.store.keys(rooms).map(key => this.store.get(key)!).filter(m =>
-      m.owner === owner && m.project_id === projectId && !closed(m)
-      && (taskId ? m.task_id === taskId : conversationId ? m.conversation_id === conversationId && !m.task_id : false))
+      m.owner === source.owner && m.project_id === source.project_id && !closed(m)
+      && (m.network_access ?? true) === source.network_access && m.permission_mode === source.permission_mode
+      && m.task_id === source.task_id && (source.task_id || m.conversation_id === source.conversation_id)
+      && (m.entries[0]?.text.split('\n关注点：')[0] ?? m.title).trim().toLowerCase() === normalized
+    )
       .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
-    return rows.find(m => m.state === 'discussing') ?? rows.find(m => normalized && m.title.trim().toLowerCase() === normalized)
+    return rows.find(m => m.state === 'discussing') ?? rows[0]
   }
   inviteFromMaster(input: {
     project_id: string; conversation_id?: string; task_id?: string; topic: string; focus?: string
     attachment_ids?: string[]; permission_mode?: StartMeeting['permission_mode']; network_access?: boolean; budget?: number
   }, identity: CommandIdentity): { meeting: MeetingView; reused: boolean } {
     const owner = identity.actor
-    let reused = false
+    let reused = true
     const id = this.mutate(identity, { invite: input }, () => {
       this.project(input.project_id, owner)
       const chat = input.conversation_id ? this.chats.get(input.conversation_id, owner) : undefined
       if (chat?.project_id && chat.project_id !== input.project_id) conflict('不能跨项目发起讨论。')
       const taskId = input.task_id ?? chat?.task_id
       const detail = taskId ? this.engine.taskGroup(taskId, owner) : undefined
+      if ((detail && detail.task.project_id !== input.project_id) || (chat && taskId !== chat.task_id)) conflict('不能跨项目或任务发起讨论。')
       if (detail && detail.task.mode !== 'plan') conflict('当前任务不支持修订计划。')
       const linkedConversation = taskId ? this.chats.list(owner).find(c => c.task_id === taskId)?.id ?? chat?.id : chat?.id
-      const existing = this.findActiveForSource(input.project_id, owner, linkedConversation, taskId, input.topic)
-      if (existing) { reused = true; return existing.id }
       const networkAccess = (input.network_access ?? true) && detail?.envelope?.network_access !== false
       const text = input.focus?.trim() ? `${input.topic.trim()}\n关注点：${input.focus.trim()}` : input.topic.trim()
       const scope = taskId ?? linkedConversation ?? randomUUID()
       const files = [...new Set(input.attachment_ids ?? [])]
       const refs = files.length ? this.store.cluster.attachments.selected(files, scope, owner) : []
+      const source = { owner, project_id: input.project_id, conversation_id: linkedConversation, task_id: taskId,
+        permission_mode: input.permission_mode, network_access: networkAccess }
+      const existing = this.findActiveForSource(source, input.topic)
+      if (existing) {
+        this.source(existing)
+        const last = existing.entries.findLast(entry => entry.author === 'orchestrator' && !entry.next)
+        if (last?.text === text && files.every(id => existing.attachment_ids.includes(id))) return existing.id
+        if (this.queuedRows(existing.id).some(row => row.state === 'queued' && row.invited_by === 'orchestrator'
+          && row.text === text && files.every(id => row.reference_attachment_ids?.includes(id)))) return existing.id
+        const invitation: MeetingQueuedMessage = {
+          id: randomUUID(), seq: this.nextQueuedSeq(existing.id), meeting_id: existing.id, text,
+          invited_by: 'orchestrator', addressed: 'planner', delivery: 'queue', state: 'queued', created_at: now(),
+          attachment_ids: [], reference_attachment_ids: files, ...(refs.length ? { files: refs.map(f => f.name) } : {}),
+        }
+        if (existing.state === 'idle' || existing.state === 'ready') {
+          this.consumeQueued(existing, invitation)
+          this.save(existing)
+        } else {
+          // Do not interrupt an active speaker or override a pause or a request for user input.
+          this.saveQueued(invitation)
+        }
+        return existing.id
+      }
+      reused = false
       const m: Meeting = {
-        id: randomUUID(), title: input.topic.trim().slice(0, 80), owner, project_id: input.project_id,
-        state: 'discussing', version: 0, updated_at: now(), conversation_id: linkedConversation, task_id: taskId,
-        permission_mode: input.permission_mode, network_access: networkAccess,
+        ...source, id: randomUUID(), title: input.topic.trim().slice(0, 80),
+        state: 'discussing', version: 0, updated_at: now(),
         initiated_by: 'orchestrator', auto_return: true, auto_returned: false, addressed: 'planner',
         budget: input.budget ?? 6, speaker: 'planner', remaining: input.budget ?? 6, both: false, summary: false,
         entries: [{ author: 'orchestrator', name: '总控', text, at: now(), ...(refs.length ? { files: refs.map(f => f.name) } : {}) }],
@@ -512,16 +540,24 @@ export class Meetings {
     m.spoken = 0; m.remaining = m.budget
     m.summary = false; m.state = 'discussing'
   }
-  private consumeQueued(m: Meeting, queued: MeetingQueuedMessage) {
+  private recordQueued(m: Meeting, queued: MeetingQueuedMessage) {
     const files = [...queued.reference_attachment_ids ?? [], ...queued.attachment_ids]
     m.attachment_ids = [...new Set([...m.attachment_ids, ...files])]
-    m.entries.push({
+    const { assistant_messages } = this.hydrateQueued(queued)
+    if (!m.entries.some(entry => entry.id === queued.id)) m.entries.push({
       id: queued.id,
-      author: 'user',
+      author: queued.invited_by ?? 'user',
+      ...(queued.invited_by ? { name: '总控' } : {}),
       text: queued.text,
       at: queued.created_at,
       ...(queued.files?.length ? { files: queued.files } : {}),
+      ...(queued.steering?.state === 'delivered' ? { steering: queued.steering } : {}),
+      ...(assistant_messages?.length ? { assistant_messages } : {}),
     })
+    this.saveQueued({ ...queued, state: 'consumed' })
+  }
+  private consumeQueued(m: Meeting, queued: MeetingQueuedMessage) {
+    this.recordQueued(m, queued)
     m.addressed = queued.addressed
     m.both = queued.addressed === 'both'
     m.speaker = queued.addressed === 'planner' ? 'planner' : 'orchestrator'
@@ -529,7 +565,6 @@ export class Meetings {
     m.summary = false
     m.state = 'discussing'
     delete m.error
-    this.saveQueued({ ...queued, state: 'consumed' })
   }
   private drainQueuedIfIdle(id: string) {
     const m = this.store.get(rooms(id))
@@ -590,12 +625,21 @@ export class Meetings {
     if (!item) throw new ClusterError(404, 'message_missing', '消息不存在。')
     const saved = await this.coordinator.steer(id, item, input, identity, taskSteering(this.store), {
       beforeSend: () => {
+        if (item.invited_by) conflict('总控发起的邀请将交给规划成员，不能转为用户引导。')
         if (this.checks.has(id)) throw new ClusterError(409, 'meeting_check_active', '正在等待或执行会议测试，当前暂不可引导。')
       },
       read: () => this.store.get(key)!,
       save: result => this.store.atomic(() => {
         if (result.state === 'steering') result.steered_into ??= this.activeTurns.get(id)?.turnId
         if (result.state === 'steered') result.steered_into ??= result.steering?.parent_input_id
+        if (result.state === 'steered' && result.steering?.state === 'delivered') {
+          const room = this.store.get(rooms(id))
+          if (room?.state === 'paused') {
+            this.recordQueued(room, result)
+            this.save(room)
+            return
+          }
+        }
         this.saveQueued(result)
         if (result.state === 'queued') this.drainQueuedIfIdle(id)
       }),
@@ -637,6 +681,9 @@ export class Meetings {
           return id
         }
         if (!['pause', 'summarize', 'end'].includes(request.action)) conflict('请等待本轮讨论结束。')
+        for (const row of this.queuedRows(id)) {
+          if (row.state === 'steered' && row.steering?.state === 'delivered') this.recordQueued(m, row)
+        }
         this.effects.cancel('meeting', id)
         this.store.afterCommit(() => this.interrupt(id))
       }
@@ -699,16 +746,31 @@ export class Meetings {
   }
   recover() {
     for (const id of this.recoveries.keys()) this.forget(id)
+    const delivered = new Set<string>()
     for (const key of this.store.keys(queuedMessages)) {
       const item = this.store.get(key)!
-      const recovered = this.coordinator.recover(item)
+      const recovered = this.coordinator.recover(item, () => {
+        const room = this.store.get(rooms(item.meeting_id))
+        if (!room || !item.steering_key) return
+        const key = 'queue-steer:' + item.id + ':' + digest(item.steering_key)
+        return taskSteering(this.store).view(room.id, room.owner).receipts.find(receipt => receipt.key === key)
+      })
       if (recovered !== item) this.saveQueued(recovered)
+      if (recovered.state === 'steered' && recovered.steering?.state === 'delivered') delivered.add(item.meeting_id)
     }
     for (const key of this.store.keys(rooms)) {
       const m = this.store.get(key)!
-      if (m.state !== 'discussing') continue
-      this.effects.cancel('meeting', m.id)
-      delete m.resuming; m.end_reason = 'turn_failed'; m.state = 'paused'; m.error = '服务重启，讨论已暂停。请核对最后一条发言后继续。'; this.save(m)
+      if (m.state !== 'discussing' && !(m.state === 'paused' && delivered.has(m.id))) continue
+      this.store.atomic(() => {
+        if (delivered.has(m.id)) for (const item of this.queuedRows(m.id)) {
+          if (item.state === 'steered' && item.steering?.state === 'delivered') this.recordQueued(m, item)
+        }
+        if (m.state === 'discussing') {
+          this.effects.cancel('meeting', m.id)
+          delete m.resuming; m.end_reason = 'turn_failed'; m.state = 'paused'; m.error = '服务重启，讨论已暂停。请核对最后一条发言后继续。'
+        }
+        this.save(m)
+      })
     }
   }
   async run(id: string, generation: number, settings: ClusterSettings, reasoner: (runtime: RuntimeId, hasSession?: boolean) => Reasoner,
@@ -915,7 +977,7 @@ export class Meetings {
         const latest = this.store.get(rooms(id))
         if (signal.aborted || !latest || latest.version !== generation || latest.state !== 'discussing' || closed(latest))
           throw new Error('stale meeting turn')
-        const deliveredSteers: MeetingQueuedMessage[] = []
+        let steeredBoth = false
         for (const row of this.queuedRows(id)) {
           if (row.state !== 'steered') continue
           const outputInput = getOutputInput(this.store, id, row.id)
@@ -932,23 +994,8 @@ export class Meetings {
             this.saveQueued({ ...row, state: 'queued', steered_into: undefined, steering: undefined, steering_key: undefined, steering_target_id: undefined, error: undefined })
             continue
           }
-          const intermediate = assistantMessages(this.store, id, row.id).filter(msg => msg.kind === 'intermediate')
-          deliveredSteers.push({ ...row, ...(intermediate.length ? { assistant_messages: intermediate } : {}) })
-          this.saveQueued({ ...row, state: 'consumed' })
-        }
-        const steeredBoth = deliveredSteers.some(row => row.addressed === 'both')
-        for (const row of deliveredSteers) {
-          const steeredFiles = [...row.reference_attachment_ids ?? [], ...row.attachment_ids]
-          if (steeredFiles.length) m.attachment_ids = [...new Set([...m.attachment_ids, ...steeredFiles])]
-          m.entries.push({
-            id: row.id,
-            author: 'user',
-            text: row.text,
-            at: row.created_at,
-            ...(row.files?.length ? { files: row.files } : {}),
-            ...(row.steering ? { steering: row.steering } : {}),
-            ...(row.assistant_messages?.length ? { assistant_messages: row.assistant_messages } : {}),
-          })
+          this.recordQueued(m, row)
+          steeredBoth ||= row.addressed === 'both'
         }
         const entryIndex = m.entries.length
         let entryDraftVersion: number | undefined
@@ -1044,10 +1091,12 @@ export class Meetings {
         if (turnId) {
           for (const row of this.queuedRows(id)) {
             if (row.state !== 'steered') continue
-            if (row.steered_into !== turnId && row.steering?.parent_input_id !== turnId) continue
+            if (row.steered_into !== turnId && row.steering?.parent_input_id !== turnId && getOutputInput(this.store, id, row.id)?.parent_input_id !== turnId) continue
             if (row.steering?.state === 'rejected') {
               this.saveQueued({ ...row, state: 'queued', steered_into: undefined, steering: undefined, steering_key: undefined, steering_target_id: undefined, error: undefined })
-            } else if (row.steering?.state !== 'delivered') {
+            } else if (row.steering?.state === 'delivered') {
+              this.recordQueued(latest, row)
+            } else {
               this.saveQueued({ ...row, state: 'unknown', error: row.steering?.message || '引导接收结果未知，未自动重发。' })
             }
           }

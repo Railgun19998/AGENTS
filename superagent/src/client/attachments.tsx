@@ -1,7 +1,8 @@
 /** Shared attachment drafts and persisted previews for all conversation entry points. */
 import { useEffect, useId, useRef, useState, type ClipboardEvent, type DragEvent } from 'react'
 import { usePanel } from './provider.tsx'
-import { usePoll } from './api.ts'
+import { ApiError, usePoll } from './api.ts'
+import { useComposerDraft } from './composer-drafts.ts'
 import { Button, Icon, Modal } from './controls.tsx'
 import { ChatToolRecords } from './chat-tools.tsx'
 import type { ChatToolEvent } from '../cluster/chat-tools.ts'
@@ -12,12 +13,16 @@ import type { VisualArtifact } from '../cluster/visual-model.ts'
 import { artifactUrl } from './visuals.tsx'
 import { currentDeliveryArtifacts, DeliveryResults } from './task-delivery.tsx'
 interface Draft { key: string; file: File; ref?: AttachmentRef; error?: string; uploading: boolean; controller?: AbortController }
-export function useAttachmentDraft(disabled = false) {
-  const { call } = usePanel(), [items, setItems] = useState<Draft[]>([]), [error, setError] = useState('')
+export function useAttachmentDraft(disabled = false, scope?: string) {
+  const { call } = usePanel(), [items, setItems] = useComposerDraft<Draft[]>(scope && scope + ':files', []), [error, setError] = useState('')
   const lock = useRef(false)
   const queue = useRef<Draft[]>([])
   const active = useRef<AbortController>()
-  useEffect(() => () => { active.current?.abort(); queue.current = [] }, [])
+  useEffect(() => () => {
+    active.current?.abort()
+    queue.current = []
+    if (scope) setItems(rows => rows.map(row => row.uploading ? { ...row, uploading: false, error: '上传已中断，请重试。' } : row))
+  }, [scope, setItems])
   const fileInput = useRef<HTMLInputElement>(null)
   async function upload(item: Draft) {
     const controller = new AbortController(); item.controller = controller
@@ -26,7 +31,7 @@ export function useAttachmentDraft(disabled = false) {
     try {
       const ref = await call('POST attachments/content', { query: { name: item.file.name }, body: item.file, idempotency_key: item.key, signal: controller.signal })
       setItems(items => items.map(row => row.key === item.key ? { ...row, ref, uploading: false } : row))
-    } catch (error) { setItems(items => items.map(row => row.key === item.key ? { ...row, uploading: false, error: error instanceof Error ? error.message : '附件上传失败。' } : row)) }
+    } catch (error) { setItems(items => items.map(row => row.key === item.key && row.controller === controller ? { ...row, uploading: false, error: error instanceof Error ? error.message : '附件上传失败。' } : row)) }
   }
   async function add(files: File[]) {
     if (disabled || !files.length) return
@@ -44,7 +49,10 @@ export function useAttachmentDraft(disabled = false) {
     try {
       if (item.ref) await call('DELETE attachments/:id', { id: item.ref.id, idempotency_key: crypto.randomUUID() })
       setItems(items => items.filter(row => row.key !== item.key))
-    } catch (error) { setError(error instanceof Error ? error.message : '移除失败。') }
+    } catch (error) {
+      if (error instanceof ApiError && error.missing) setItems(items => items.filter(row => row.key !== item.key))
+      else setError(error instanceof Error ? error.message : '移除失败。')
+    }
   }
   const blocked = items.some(item => item.uploading || !item.ref)
   return {

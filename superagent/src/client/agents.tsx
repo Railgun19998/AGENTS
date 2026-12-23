@@ -653,6 +653,10 @@ export function AgentsPage({ projectId, asRuntime = false, initialConversationId
     if (id && !listing?.items.some(item => item.id === id)) void (reloadConversations ?? groups.reload)()
   }
   const task = listing?.items.find(item => item.id === selected) ?? listing?.items[0]
+  // Pin both the first displayed chat and the empty-project composer before a later poll can reorder the list.
+  useLayoutEffect(() => {
+    if (renderConversation && listing && !creating && !selected) setSelection({ projectId, id: task?.id, creating: !task })
+  }, [!!renderConversation, !!listing, creating, selected, projectId, task?.id])
   const removal = useConversationDeletion(reloadConversations ?? groups.reload, id => {
     if (!creating && (selected ?? task?.id) === id) select(listing?.items.find(item => item.id !== id)?.id)
   })

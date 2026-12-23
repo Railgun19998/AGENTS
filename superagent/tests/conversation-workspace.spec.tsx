@@ -359,6 +359,62 @@ function projectChats(): Conversation[] {
     host.store.set('master-chat:' + chat.id, chat); return chat
   })
 }
+it('pins the first project chat on refresh and keeps unsent instructions in memory per conversation', async () => {
+  const [chat] = projectChats()
+  await render(); await click('测试项目 · 运行时')
+  const draft = () => document.querySelector<HTMLTextAreaElement>('[aria-label="给总控的指令"]')!.value
+  await type('草稿只属于原对话')
+  const recent = { ...chat!, id: 'sibling', title: '新回复', updated_at: new Date(Date.now() + 3000).toISOString() }
+  host.store.set('master-chat:' + recent.id, recent); await refresh()
+  expect(document.querySelector('.fc-chat-sidebar li button')?.textContent).toContain('新回复')
+  expect(button('项目会话 0总控对话').getAttribute('aria-pressed')).toBe('true')
+  expect(draft()).toBe('草稿只属于原对话')
+  await click('新回复总控对话'); expect(draft()).toBe('')
+  await type('另一份内容'); await click('项目会话 0总控对话')
+  expect(draft()).toBe('草稿只属于原对话')
+  expect(JSON.stringify([localStorage, sessionStorage])).not.toContain('草稿只属于原对话')
+  await click('新回复总控对话'); expect(draft()).toBe('另一份内容')
+})
+it('retains the original command key and text after a lost receipt and navigation', async () => {
+  const original = globalThis.fetch, keys: string[] = []
+  vi.stubGlobal('fetch', async (path: string, init?: RequestInit) => {
+    const response = await original(path, init)
+    if (path.endsWith('/conversations') && init?.method === 'POST') {
+      keys.push(new Headers(init.headers).get('idempotency-key')!)
+      if (keys.length === 1) throw new TypeError('lost receipt')
+    }
+    return response
+  })
+  await render(); await type('网络断开后的草稿'); await click('发送指令')
+  await click('设置'); await click('新聊天')
+  expect(document.querySelector<HTMLTextAreaElement>('[aria-label="给总控的指令"]')!.value).toBe('网络断开后的草稿')
+  await click('发送指令'); await refresh()
+  expect(keys).toEqual([expect.any(String), keys[0]])
+  expect(host.orchestrator.conversations.list('local-owner')).toHaveLength(1)
+  await click('新聊天')
+  expect(document.querySelector<HTMLTextAreaElement>('[aria-label="给总控的指令"]')!.value).toBe('')
+})
+it.each(['第二项目', '不在项目中工作'])('routes a new conversation to its saved project after choosing %s', async destination => {
+  projectChats()
+  await render(); await click('测试项目 · 运行时'); await click('展开项目对话')
+  await act(async () => container.querySelector<HTMLButtonElement>('.fc-chat-sidebar button')!.click()); await flush()
+  await click('所属项目')
+  const choice = [...document.querySelectorAll<HTMLButtonElement>('.fc-project-menu button')].find(item => item.textContent === destination)!
+  await act(async () => choice.click())
+  await type('跨项目新对话'); await click('发送指令'); await refresh()
+  const saved = host.orchestrator.conversations.list('local-owner').find(chat => chat.next_seq === 1)!
+  expect(saved.project_id).toBe(destination === '第二项目' ? 'other-project' : undefined)
+  expect(button('测试项目 · 运行时').getAttribute('aria-current')).toBeNull()
+  expect(document.querySelector('.fc-chat-log')?.textContent).toContain('跨项目新对话')
+  if (saved.project_id) {
+    expect(button('第二项目 · 运行时').getAttribute('aria-current')).toBe('page')
+    expect(document.querySelector('.fc-chat-sidebar')?.textContent).toContain('项目会话 1')
+    expect(document.querySelector('.fc-chat-sidebar')?.textContent).not.toContain('项目会话 0')
+  } else {
+    expect(document.querySelector('.fc-chat-sidebar')).toBeNull()
+    expect(document.querySelector('.fc-nav-conversation[aria-current="page"]')).toBeTruthy()
+  }
+})
 it('uses the shared project list immediately when switching Runtime pages without flashing a new-chat composer', async () => {
   projectChats()
   const original = globalThis.fetch, reads: string[] = []

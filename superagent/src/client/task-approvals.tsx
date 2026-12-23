@@ -6,6 +6,7 @@ import { Button, Icon, Input, Modal, Select } from './controls.tsx'
 import { Message, useMutation } from './cluster-actions.tsx'
 import { roleName } from '../cluster/configuration-model.ts'
 import { taskTitle, type ExecutionScope, type NativeRequest, type TaskGroupDetail } from '../cluster/model.ts'
+import { hasIndependentReview } from './task-delivery.tsx'
 import { projectEnvironmentLabel } from './project-environment.tsx'
 import { permissionLabel } from '../cluster/workflow-permissions.ts'
 import { useTaskLive } from './task-live.tsx'
@@ -122,7 +123,7 @@ export function ChatApprovals({ id, changed }: { id: string; changed: () => Prom
     else if (item.kind === 'prepare') content = <EnvelopeEditor key={item.key} detail={detail} changed={answered} onBusyChange={setChildBusy} />
     else if (item.kind === 'plan' || item.kind === 'execution') content = <>
       <p>{item.kind === 'plan' ? '本次同时确认计划与以下执行范围、Agent 配置。确认后开始执行。' : '本次授权以下执行范围与 Agent 配置。确认后将启动原生工具执行。'}</p>
-      <p>{detail.plan?.steps.some(step => step.role === 'verifier') ? '本轮已安排独立验收。' : '本轮未安排独立验收。'}</p>
+      <p>{hasIndependentReview(detail) ? '本轮已安排独立验收。' : '本轮未安排独立验收。'}</p>
       {detail.plan?.steps.some(step => step.reuse_artifact_ids?.length) && <p>本轮复用成果：{[...new Set(detail.plan.steps.flatMap(step => step.reuse_artifact_ids ?? []))].map(id => {
         const artifact = detail.delivery?.artifacts.find(item => item.id === id)
         return artifact ? `${artifact.name}（版本 ${artifact.revision}）` : '成果版本不可用'
@@ -140,7 +141,7 @@ export function ChatApprovals({ id, changed }: { id: string; changed: () => Prom
       {data && (item.kind === 'plan' || item.kind === 'execution') && <div className="fc-approval-bar-pills">
         <span className="fc-approval-pill is-primary">版本 v{data.task.version}</span>
         {data.plan && <span className="fc-approval-pill">{data.plan.steps.length} 个工作项</span>}
-        {data.plan && <span className={'fc-approval-pill' + (data.plan.steps.some(step => step.role === 'verifier') ? ' is-verified' : '')}>{data.plan.steps.some(step => step.role === 'verifier') ? '已安排独立验收' : '未安排独立验收'}</span>}
+        {data.plan && <span className={'fc-approval-pill' + (hasIndependentReview(data) ? ' is-verified' : '')}>{hasIndependentReview(data) ? '已安排独立验收' : '未安排独立验收'}</span>}
         {data.envelope && <span className="fc-approval-pill">权限：{permissionLabel(data.task.permission_mode)}</span>}
       </div>}
     </div>)}</div>}

@@ -48,6 +48,34 @@ function host(reasoner = reply) {
 async function qqIdle(h: { effects: Effects }) {
   await h.effects.idle('qq_interaction'); await h.effects.idle('qq_send')
 }
+it('reconciles only unfinished inbound messages for the active binding and pending approval cards', async () => {
+  const h = host(), bound = h.bind()
+  await qqIdle(h)
+  const base = { app_id: bound.app_id, user: bound.user, generation: bound.generation, target: { kind: 'chat', id: 'example' },
+    message_id: 'example', external_id: 'external', at: new Date().toISOString() }
+  for (const [id, extra] of [['done', { handled: true }], ['other', { generation: 'old' }], ['waiting', {}], ['pending', { handled: false }]] as const) {
+    h.store.set('master-chat-message:example:' + id, { id, conversation_id: 'example', state: 'replied', reply: 'test', created_at: base.at })
+    h.store.set('qq-inbound:' + id, { ...base, id, message_id: id, ...extra })
+  }
+  h.store.set('qq-delivery:old-card', { id: 'old-card', state: 'pending', approval_id: 'expired', parts: [{ state: 'pending' }] })
+  const keys = vi.spyOn(h.store, 'keys'), list = vi.spyOn(h.bridge.delivery, 'list')
+  const conversations = vi.spyOn(h.orchestrator.conversations, 'list'), groups = vi.spyOn(h.store.cluster.groups, 'list')
+  h.bridge.reconcile()
+  expect(list).not.toHaveBeenCalled()
+  expect(conversations).not.toHaveBeenCalled()
+  expect(groups).not.toHaveBeenCalled()
+  expect(keys.mock.calls.flat().map(value => typeof value === 'string' ? value : (value as { prefix: string }).prefix))
+    .not.toContainEqual(expect.stringMatching(/^qq-(inbound|delivery|approval):/))
+  expect(h.store.get('qq-inbound:other')).not.toHaveProperty('handled')
+  expect(h.store.get('qq-delivery:old-card')).toMatchObject({ state: 'cancelled' })
+  expect(h.store.get('qq-delivery:reply:done')).toBeUndefined()
+  expect(h.store.get('qq-delivery:reply:other')).toBeUndefined()
+  for (const id of ['waiting', 'pending']) {
+    expect(h.store.get('qq-inbound:' + id)).toMatchObject({ handled: true })
+    expect(h.store.get('qq-delivery:reply:' + id)).toMatchObject({ text: 'test' })
+  }
+  await qqIdle(h)
+})
 it('refreshes current approval controls and approves once through C2C command messages without any interaction callback', async () => {
   const h = combinedHost(); await qqIdle(h)
   let detail = h.engine.createTaskGroup({ title: '指令按钮', goal: '通过消息通道审批', project_id: 'fixture-project' }, identity())

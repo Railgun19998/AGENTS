@@ -66,6 +66,7 @@ export interface MemoryRepository {
     add(entry: Omit<MemoryEntry, 'seq'>): MemoryEntry; get(seq: number): MemoryEntry | undefined
     find?(groupId: string, key: string): MemoryEntry | undefined
     list(groupId: string, scope?: string, after?: number, limit?: number): MemoryEntry[]
+    pending(groupId: string, scope: string | undefined, summaries: MemorySummary[], limit: number): MemoryEntry[]
     last(groupId: string): number
   }
   summaries: { get(id: string): MemorySummary | undefined; latest(groupId: string, scope: string): MemorySummary | undefined

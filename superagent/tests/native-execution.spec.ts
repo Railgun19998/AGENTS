@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { Store } from '../src/app/store.ts'
@@ -80,28 +80,39 @@ it('shows only dispatched agents and retains completed work across live reads an
   expect(workerParticipation(h.store, { ...detail.task, ticket_ids: [] })).toMatchObject([{ state: 'completed' }])
 })
 
-function host(adapter: Reasoner, reviewer?: Reasoner) {
-  const base = resolve('.cache/native-workspaces'); mkdirSync(base, { recursive: true })
-  const directory = mkdtempSync(join(base, 'cluster-native-')), store = new Store(join(directory, 'state.sqlite'))
+function runtime(store: Store, adapter: Reasoner, reviewer?: Reasoner) {
   const effects = new Effects(store, new HealthBoard()), dispatcher = new NativeDispatcher(store, effects, { codex_app_server: adapter, claude_cli: adapter, antigravity_cli: adapter, provider_api: adapter }, undefined, reviewer)
   const deny = () => { throw new Error('not an authorized source') }
   const engine = new Engine({ repo: store, policy: () => ({ version: 'native', paused: true, evalTimeoutMs: 1000, gate: () => ({ admissible: false, reason: 'local' }), revalidate: () => true, admitsInferred: () => false }),
     scope: { scope: () => ({ listened: false, reason: 'local' }) }, assessor: { request: deny }, executor: dispatcher.port, clusterExecution: dispatcher.policy,
     outbox: { send: deny, status: () => undefined, withdraw: () => {} } })
   dispatcher.attach(engine)
+  return { effects, dispatcher, engine }
+}
+function host(adapter: Reasoner, reviewer?: Reasoner) {
+  const base = resolve('.cache/native-workspaces'); mkdirSync(base, { recursive: true })
+  const directory = mkdtempSync(join(base, 'cluster-native-')), store = new Store(join(directory, 'state.sqlite'))
+  const { effects, dispatcher, engine } = runtime(store, adapter, reviewer)
   const settings = new ClusterSettings(store)
   settings.saveRuntime('codex_app_server', { expected_version: 0, path: process.execPath, model: 'snapshot-model', api_key_env: '' }, identity())
   clean.push(async () => { dispatcher.close(); await effects.drain(); store.close(); rmSync(directory, { recursive: true, force: true }) })
-  const create = (roles: readonly AgentRole[] = ROLES, tools = 'native', agent_id?: string, permission_mode?: 'ask' | 'auto' | 'full') => {
+  const create = (roles: readonly AgentRole[] = ROLES, tools = 'native', agent_id?: string, permission_mode?: 'ask' | 'auto' | 'full', workspace = directory) => {
     let detail = engine.createTaskGroup({ title: '原生工具', goal: '使用原生工具制作并检查文件', ...permission_mode ? { permission_mode } : {} }, identity())
     detail = engine.saveTaskPlan(detail.task.id, { expected_version: detail.task.version, steps: roles.map((role, index) => ({ id: `s${index}`, role, ...agent_id ? { agent_id } : {}, title: role, acceptance: '真实文件与结果', depends_on: index ? [`s${index - 1}`] : [] })) }, identity())
     detail = engine.approveTaskStage(detail.task.id, { expected_version: detail.task.version, stage: 'plan', target_hash: detail.plan!.hash, decision: 'approve' }, identity())
-    detail = engine.saveTaskEnvelope(detail.task.id, { expected_version: detail.task.version, runtime: 'agent_profiles', working_directory: directory,
+    detail = engine.saveTaskEnvelope(detail.task.id, { expected_version: detail.task.version, runtime: 'agent_profiles', working_directory: workspace,
       tools: [tools], external_data: '仅合成测试资料', max_workers: 1, network_access: false }, identity())
     return detail
   }
   const approve = (detail: TaskGroupDetail) => engine.approveTaskStage(detail.task.id, { expected_version: detail.task.version, stage: 'execution', target_hash: detail.envelope!.hash, decision: 'approve' }, identity())
-  return { directory, store, effects, dispatcher, engine, settings, create, approve }
+  const restart = async () => {
+    dispatcher.close(); await effects.drain()
+    const next = runtime(store, adapter, reviewer)
+    clean.push(async () => { next.dispatcher.close(); await next.effects.drain() })
+    next.dispatcher.recover(); next.effects.start(); await next.effects.idle()
+    return next
+  }
+  return { directory, store, effects, dispatcher, engine, settings, create, approve, restart }
 }
 it.each(['default', 'additional'])('dispatches the %s local interface with its approved endpoint, model and tool permissions', async kind => {
   const run = vi.fn<Reasoner['run']>(async (_role, _input, _schema, _signal, config, session) => {
@@ -136,8 +147,9 @@ it.each([
   { role: 'analyst', decision: 'approve' }, { role: 'analyst', decision: 'reject' },
   { role: 'verifier', decision: 'approve' }, { role: 'verifier', decision: 'reject' },
 ] as const)('routes AGY ACP $decision for $role through the existing workflow request and report', async ({ role, decision }) => {
+  const timeoutMs = 5000
   const adapter = new NativeCli('antigravity_cli', { binary: process.execPath,
-    prefix: [resolve('tests/fixtures/native-cli-server.mjs'), 'agy', 'approval'], timeout_ms: 5000 })
+    prefix: [resolve('tests/fixtures/native-cli-server.mjs'), 'agy', 'approval'], timeout_ms: timeoutMs })
   const h = host(adapter)
   h.settings.saveRuntime('antigravity_cli', { expected_version: 0, path: process.execPath, model: 'controlled-agy', api_key_env: '' }, identity())
   const { id, version, ...agent } = h.settings.agents().find(agent => agent.id === role)!
@@ -146,8 +158,10 @@ it.each([
   detail = h.engine.saveTaskEnvelope(detail.task.id, { expected_version: detail.task.version, runtime: 'agent_profiles', working_directory: h.directory,
     tools: ['native'], external_data: '仅合成协议测试资料', max_workers: 1, network_access: true }, identity())
   detail = h.approve(detail); h.effects.start()
-  await vi.waitFor(() => expect(h.engine.taskGroup(detail.task.id, 'owner').native_requests).toHaveLength(1))
-  const waiting = h.engine.taskGroup(detail.task.id, 'owner'), request = waiting.native_requests![0]!
+  await vi.waitFor(() => expect(h.dispatcher.liveRequestTasks().has(detail.task.id)).toBe(true), { timeout: timeoutMs })
+  const waiting = h.engine.taskGroup(detail.task.id, 'owner')
+  expect(waiting.native_requests).toHaveLength(1)
+  const request = waiting.native_requests![0]!
   expect(workerParticipation(h.store, waiting.task)).toMatchObject([{ state: 'approval' }])
   expect(request.params.arguments).toMatchObject({ CommandLine: 'Write-Output fixture' })
   h.dispatcher.respond(detail.task.id, request.id, { expected_version: waiting.task.version, decision }, identity())
@@ -568,11 +582,100 @@ it('shows cancelling until the owned call has actually exited and ignores its la
   await vi.waitFor(() => expect(release).toBeDefined())
   const current = h.engine.taskGroup(detail.task.id, 'owner')
   expect(h.engine.stopTaskGroup(detail.task.id, { expected_version: current.task.version }, identity()).task.stage).toBe('cancelling')
+  h.dispatcher.recover()
+  expect(h.engine.taskGroup(detail.task.id, 'owner').task.stage).toBe('cancelling')
   release(); await h.effects.idle()
   const final = h.engine.taskGroup(detail.task.id, 'owner')
   expect(final.task.stage).toBe('cancelled'); expect(final.grant!.revoked_at).toBeTruthy()
   expect(JSON.stringify(final)).not.toContain('late result')
   expect(final.events.some(event => event.type === 'collaboration.reply')).toBe(false)
+})
+it('retains an unstarted assignment when its approved directory disappears in the launch queue', async () => {
+  const run = vi.fn(async () => success()), h = host({ run })
+  const directory = mkdtempSync(join(h.directory, 'workspace-'))
+  const { task } = h.approve(h.create(['executor'], 'native-read-only', undefined, undefined, directory))
+  const ticketId = task.ticket_ids[0]!, original = h.store.tickets.get(ticketId)!.assignments[0]!
+  expect(h.effects.pending('launch', original.id)).toBe(true)
+  rmdirSync(directory)
+  h.effects.start(); await h.effects.idle()
+  const blocked = h.engine.taskGroup(task.id, 'owner')
+  expect(blocked.task).toMatchObject({ stage: 'waiting_input', blocker: expect.stringContaining('工作目录') })
+  expect(blocked.events.at(-1)).toMatchObject({ type: 'execution.blocked', data: { code: 'workspace_missing', phase: 'preflight' } })
+  expect(h.store.tickets.get(ticketId)!.assignments).toEqual([{ ...original, deferred: true }])
+  expect(h.effects.pending('communication')).toBe(true)
+  expect(() => h.engine.resumeTaskExecution(task.id, { expected_version: blocked.task.version }, identity())).toThrow('工作目录')
+  mkdirSync(directory)
+  const next = await h.restart()
+  expect(run).not.toHaveBeenCalled()
+  next.engine.resumeTaskExecution(task.id, { expected_version: blocked.task.version }, identity())
+  await next.effects.idle()
+  expect(run).toHaveBeenCalledOnce()
+  expect(next.engine.taskGroup(task.id, 'owner').task.stage).toBe('completed')
+  expect(h.store.tickets.get(ticketId)!.assignments.map(a => a.id)).toEqual([original.id])
+})
+it('recovers a lost launch row only for an unstarted assignment with current authorization', async () => {
+  const run = vi.fn(async () => success()), h = host({ run })
+  const approved = h.approve(h.create(['executor'])), revoked = h.approve(h.create(['executor']))
+  for (const { task } of [approved, revoked]) {
+    const assignment = h.store.tickets.get(task.ticket_ids[0]!)!.assignments[0]!
+    h.effects.cancel('launch', assignment.id)
+  }
+  h.store.cluster.grants.revoke(revoked.task.grant_id!, new Date().toISOString())
+  const next = await h.restart()
+  expect(next.engine.taskGroup(approved.task.id, 'owner').task.stage).toBe('completed')
+  expect(next.engine.taskGroup(revoked.task.id, 'owner').task.stage).toBe('waiting_input')
+  expect(run).toHaveBeenCalledOnce()
+})
+it('keeps a post-start workspace refusal out of automatic launch recovery', async () => {
+  const run = vi.fn<Reasoner['run']>(async (_role, _input, _schema, _signal, _config, session) => {
+    session!.event('session.started', { thread_id: 'started-thread' })
+    rmdirSync(session!.directory)
+    return success()
+  })
+  const h = host({ run }), directory = mkdtempSync(join(h.directory, 'started-'))
+  const { task } = h.approve(h.create(['executor'], 'native-read-only', undefined, undefined, directory))
+  h.effects.start(); await h.effects.idle()
+  const latest = h.store.tickets.get(task.ticket_ids[0]!)!.assignments.at(-1)!
+  expect(latest.deferred).toBeUndefined()
+  expect(latest.native).toMatchObject({ state: 'interrupted', thread_id: 'started-thread' })
+  expect(latest.native?.error).toContain('工作目录')
+  expect(latest.native?.error).not.toContain('未派发')
+  mkdirSync(directory)
+  const next = await h.restart()
+  expect(next.engine.taskGroup(task.id, 'owner').task.stage).toBe('waiting_input')
+  expect(run).toHaveBeenCalledOnce()
+})
+it('finishes a durable stop on restart without accepting a late result or replaying the worker', async () => {
+  let release!: () => void
+  const run = vi.fn(async () => { await new Promise<void>(resolve => { release = resolve }); return success() })
+  const h = host({ run }), { task } = h.approve(h.create(['executor']))
+  h.effects.start()
+  await vi.waitFor(() => expect(release).toBeDefined())
+  const current = h.engine.taskGroup(task.id, 'owner')
+  h.engine.stopTaskGroup(task.id, { expected_version: current.task.version }, identity())
+  h.dispatcher.close(); release()
+  const next = await h.restart()
+  next.dispatcher.recover(); await next.effects.idle()
+  const final = next.engine.taskGroup(task.id, 'owner')
+  expect(final.task.stage).toBe('cancelled')
+  expect(final.grant!.revoked_at).toBeTruthy()
+  expect(final.events.filter(e => e.type === 'task.cancelled')).toHaveLength(1)
+  expect(final.events.some(e => e.type === 'collaboration.reply')).toBe(false)
+  expect(h.store.tickets.get(task.ticket_ids[0]!)!.assignments[0]!.native?.state).toBe('stopped')
+  expect(run).toHaveBeenCalledOnce()
+  expect(next.engine.deleteTaskGroup(task.id, { expected_version: final.task.version }, identity())).toEqual({ deleted: task.id })
+})
+it('keeps an unconfirmed native exit visible after a crash during cancellation', async () => {
+  const run = vi.fn(), h = host({ run }), { task } = h.approve(h.create(['executor']))
+  h.dispatcher.close()
+  const ticket = h.store.tickets.get(task.ticket_ids[0]!)!
+  ticket.assignments[0]!.native = { runtime: 'codex_app_server', configuration_hash: 'test', state: 'running', thread_id: 'existing' }
+  h.store.tickets.save(ticket)
+  h.engine.stopTaskGroup(task.id, { expected_version: task.version }, identity())
+  const next = await h.restart()
+  expect(next.engine.taskGroup(task.id, 'owner').task).toMatchObject({ stage: 'cancelled', blocker: expect.stringContaining('核对') })
+  expect(h.store.tickets.get(ticket.id)!.assignments[0]!.native).toMatchObject({ state: 'interrupted', thread_id: 'existing', error: expect.stringContaining('核对') })
+  expect(run).not.toHaveBeenCalled()
 })
 it('does not replay a durable starting call after restart recovery', async () => {
   const run = vi.fn(); const h = host({ run }), detail = h.approve(h.create(['executor']))

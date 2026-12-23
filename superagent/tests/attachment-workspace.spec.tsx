@@ -3,6 +3,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { WorkspacePage } from '../src/client/workspace.tsx'
+import { ProjectWorkbench } from '../src/client/project-workbench.tsx'
 import { PanelProvider } from '../src/client/provider.tsx'
 import type { T } from '../src/client/text.ts'
 import { clusterHost } from './fixtures/cluster.ts'
@@ -13,7 +14,8 @@ let host: ReturnType<typeof clusterHost>, root: Root, container: HTMLDivElement
 afterEach(() => { if (root) act(() => root.unmount()); container?.remove(); host?.close(); vi.unstubAllGlobals() })
 async function flush() { await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) }) }
 const button = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent?.trim() === label)!
-async function setup() {
+async function click(label: string) { await act(async () => button(label).click()); await flush() }
+async function setup(workbench = false) {
   host = clusterHost(); container = document.createElement('div'); document.body.append(container); root = createRoot(container)
   vi.stubGlobal('fetch', async (url: string, init: RequestInit = {}) => {
     const headers = new Headers(init.headers)
@@ -22,15 +24,57 @@ async function setup() {
     const response = await host.request(init.method ?? 'GET', url, body, Object.fromEntries(headers.entries()))
     return new Response(JSON.stringify(response.body), { status: response.status })
   })
-  await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}><WorkspacePage /></PanelProvider>))
+  await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}>{workbench ? <ProjectWorkbench /> : <WorkspacePage />}</PanelProvider>))
   await flush()
+}
+async function upload(element: HTMLElement, event: Event, count = 1) {
+  const total = () => host.store.cluster.attachments.drafts('local-owner').total
+  const expected = total() + count
+  await act(async () => {
+    element.dispatchEvent(event)
+    await vi.waitFor(() => expect(total()).toBe(expected))
+  })
+  expect(document.body.textContent).not.toContain('上传中…')
 }
 async function drop(files: File[], form = document.querySelector<HTMLFormElement>('.fc-composer')!) {
   const event = new Event('drop', { bubbles: true, cancelable: true })
   Object.defineProperty(event, 'dataTransfer', { value: { files, types: ['Files'] } })
-  await act(async () => form.dispatchEvent(event))
-  await vi.waitFor(() => expect(document.body.textContent).not.toContain('上传中…'))
+  await upload(form, event, files.length)
 }
+it('recovers an upload after navigation and removes only an explicitly confirmed draft copy', async () => {
+  await setup(true)
+  await drop([new File(['fixture'], 'unsent.txt')])
+  const id = (await host.request('GET', 'attachment-drafts')).body.items[0].id
+  await click('设置'); await click('新聊天')
+  expect(document.querySelector('[aria-label="待发送附件"]')?.textContent).toContain('unsent.txt')
+  await click('设置'); await click('管理未发送附件')
+  const list = document.querySelector('[aria-label="未发送附件"]')!
+  expect(list.textContent).toContain('unsent.txt')
+  expect(list.querySelector('a')?.getAttribute('href')).toBe('/orchestrator/api/attachments/' + id + '/content')
+  await click('移除副本'); await click('保留')
+  expect((await host.request('GET', 'attachment-drafts')).body.total).toBe(1)
+  await click('移除副本'); await click('确认移除副本')
+  expect((await host.request('GET', 'attachment-drafts')).body.items).toEqual([])
+  await click('新聊天')
+  expect(document.querySelector('[aria-label="待发送附件"]')).toBeNull()
+})
+it('keeps pending uploads locked until the send settles without leaving the settings page', async () => {
+  await setup(true)
+  await drop([new File(['fixture'], 'pending.txt')])
+  const original = globalThis.fetch
+  let finish!: () => Promise<void>
+  vi.stubGlobal('fetch', (path: string, init?: RequestInit) => path.endsWith('/conversations') && init?.method === 'POST'
+    ? new Promise<Response>(resolve => { finish = async () => resolve(await original(path, init)) }) : original(path, init))
+  await click('发送'); await click('设置'); await click('管理未发送附件')
+  expect(button('移除副本').disabled).toBe(true)
+  await act(async () => finish()); await flush()
+  expect(button('刷新附件')).toBeTruthy()
+  await click('刷新附件')
+  expect(button('移除副本')).toBeUndefined()
+  expect((await host.request('GET', 'attachment-drafts')).body.total).toBe(0)
+  await click('新聊天')
+  expect(document.querySelector('[aria-label="待发送附件"]')).toBeNull()
+})
 it('uploads through the actual HTTP boundary, submits a file-only message and reopens its persisted preview', async () => {
   await setup()
   expect(document.body.textContent).not.toContain('添加图片或文件')
@@ -84,7 +128,7 @@ it('saves unsupported originals without requiring extraction, permits draft remo
   expect(document.body.textContent).toContain('drop.txt')
   const paste = new Event('paste', { bubbles: true, cancelable: true })
   Object.defineProperty(paste, 'clipboardData', { value: { files: [new File(['paste-content'], 'paste.txt')] } })
-  await act(async () => document.querySelector('textarea')!.dispatchEvent(paste)); await flush(); await flush()
+  await upload(document.querySelector('textarea')!, paste)
   expect(document.body.textContent).toContain('paste.txt')
 })
 it('uploads files through the composer file picker attachment button', async () => {
@@ -95,8 +139,8 @@ it('uploads files through the composer file picker attachment button', async () 
   await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="添加附件"]')!.click())
   expect(choose).toHaveBeenCalledTimes(1)
   Object.defineProperty(field, 'files', { configurable: true, value: [new File(['picker-content'], 'picker.txt')] })
-  await act(async () => field.dispatchEvent(new Event('change', { bubbles: true })))
-  await vi.waitFor(() => expect(document.body.textContent).toContain('原件已保存'))
+  await upload(field, new Event('change', { bubbles: true }))
+  expect(document.body.textContent).toContain('原件已保存')
   expect(document.body.textContent).toContain('picker.txt')
   expect(button('发送').disabled).toBe(false)
 })

@@ -4,6 +4,7 @@ import { realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { Store } from '../src/app/store.ts'
 import { ClusterSettings } from '../src/cluster/configuration.ts'
+import { TaskProjects } from '../src/cluster/projects.ts'
 import { runtimeEnvironment } from '../src/cluster/network.ts'
 import { runtimeEntry } from '../src/cluster/runtime-entry.ts'
 import { clusterHost } from './fixtures/cluster.ts'
@@ -163,6 +164,80 @@ it('deletes a project idempotently while retaining tasks, memory, original IDs a
   const newTask = host.engine.createTaskGroup({ title: '新项目任务', goal: '检查记录', project_id: recreated.body.id }, { actor: 'local-owner', idempotency_key: 'new-task' })
   expect(host.orchestrator.history.query(newTask.task.id, 'local-owner', { action: 'search_history', query: '缺少单位', offset: 0 })).toEqual({ items: [], next_offset: null })
   expect(host.store.memory.jobs.list()).toEqual([])
+})
+
+it('restores the original project, chat, task, memory and environment durably without replaying any work', async () => {
+  const project = host.store.cluster.projects.get('fixture-project')!
+  const chat = await host.request('POST', 'conversations', { text: '只保留原对话', project_id: project.id }, headers())
+  const chatId = chat.body.conversation.id
+  await vi.waitFor(() => expect(host.orchestrator.conversations.page(chatId, project.owner).messages[0]?.state).toBe('replied'))
+  const history = (await host.request('GET', `conversations/${chatId}`)).body.messages
+  const { task } = host.engine.createTaskGroup({ title: '旧任务', goal: '必须保留原始单位', project_id: project.id },
+    { actor: project.owner, idempotency_key: 'old-task' })
+  const entries = host.store.memory.entries.list(task.id)
+  expect(entries.length).toBeGreaterThan(0)
+  // A temporarily offline working directory must not prevent history recovery.
+  const saved = { ...project, working_directory: 'D:\\Offline\\project', version: 6,
+    environment: { kind: 'conda' as const, executable: 'D:\\Offline\\conda.exe', prefix: 'D:\\Offline\\env' } }
+  host.store.cluster.projects.save(saved)
+  expect((await host.request('DELETE', 'projects/fixture-project', { expected_version: 6 }, headers())).status).toBe(200)
+  const request = { expected_version: 7 }, key = headers(), restored = await host.request('POST', 'projects/fixture-project/restore', request, key)
+  expect(restored).toEqual({ status: 200, body: { ...saved, version: 8 } })
+  expect((await host.request('GET', 'projects')).body).toEqual([restored.body])
+  expect((await host.request('GET', `conversations/${chatId}`)).body).toMatchObject({ conversation: { id: chatId, project_id: project.id }, messages: history })
+  expect(host.store.cluster.groups.list()).toEqual([task])
+  expect(host.store.memory.jobs.list()).toEqual([])
+  const reopened = new Store(host.store.path)
+  try {
+    const projects = new TaskProjects(reopened)
+    expect(projects.list(project.owner)).toEqual([restored.body])
+    expect(projects.restore(project.id, request, { actor: project.owner, idempotency_key: key['idempotency-key'] })).toEqual(restored.body)
+    expect(reopened.cluster.groups.get(task.id)).toEqual(task)
+    expect(reopened.memory.entries.list(task.id)).toEqual(entries)
+  } finally { reopened.close() }
+})
+
+it('requires a distinct name when restoring beside a newer namesake and keeps their histories separate', async () => {
+  const old = host.engine.createTaskGroup({ title: '旧资料', goal: '仅旧项目的说明', project_id: 'fixture-project' },
+    { actor: 'local-owner', idempotency_key: 'old-history' })
+  await host.request('DELETE', 'projects/fixture-project', { expected_version: 1 }, headers())
+  const other = (await host.request('POST', 'projects', { name: '测试项目' }, headers())).body
+  const path = 'projects/fixture-project/restore', request = { expected_version: 2 }
+  for (const input of [request, { ...request, name: ' 测试项目 ' }])
+    expect(await host.request('POST', path, input, headers())).toMatchObject({ status: 409, body: { code: 'project_exists' } })
+  expect((await host.request('GET', 'projects')).body).toEqual([other])
+  const restored = await host.request('POST', path, { ...request, name: ' 旧项目 ' }, headers())
+  expect(restored).toMatchObject({ status: 200, body: { id: 'fixture-project', name: '旧项目', version: 3 } })
+  expect(host.store.cluster.projects.get(other.id)).toEqual(other)
+  expect((await host.request('GET', 'task-groups?project_id=fixture-project')).body.items).toContainEqual(expect.objectContaining({ id: old.task.id }))
+  expect((await host.request('GET', 'task-groups?project_id=' + other.id)).body.items).toEqual([])
+  const next = await host.request('POST', 'task-groups', { project_id: restored.body.id, goal: '继续讨论' }, headers())
+  expect((await settled(next.body.task.id)).task).toMatchObject({ stage: 'replied', project_id: 'fixture-project' })
+})
+
+it('checks restore authorization, version, strict input and command identity, including legacy archives', async () => {
+  const path = 'projects/fixture-project/restore', input = { expected_version: 1 }
+  expect(await host.request('POST', path, input, headers())).toMatchObject({ status: 409, body: { code: 'project_not_deleted' } })
+  const archived = { ...host.store.cluster.projects.get('fixture-project')!, deleted_at: new Date().toISOString() }
+  host.store.cluster.projects.save(archived)
+  host.store.cluster.projects.add({ ...archived, id: 'foreign', owner: 'someone-else' })
+  expect((await host.request('POST', 'projects/foreign/restore', input, headers())).status).toBe(403)
+  expect((await host.request('POST', 'projects/missing/restore', input, headers())).status).toBe(404)
+  expect((await host.request('POST', path, input, { ...headers(), origin: 'https://other.example' })).status).toBe(403)
+  expect((await host.request('POST', path, input)).status).toBe(400)
+  for (const body of [{}, { expected_version: 0 }, { ...input, owner: 'other' }, { ...input, name: ' ' }, { ...input, name: 'a'.repeat(161) }])
+    expect((await host.request('POST', path, body, headers())).status).toBe(400)
+  expect(await host.request('POST', path, { expected_version: 2 }, headers())).toMatchObject({ status: 409, body: { code: 'version_conflict' } })
+  expect(host.store.cluster.projects.get('fixture-project')).toEqual(archived)
+  const key = headers(), restored = await host.request('POST', path, input, key)
+  expect(restored).toMatchObject({ status: 200, body: { version: 2, id: 'fixture-project' } })
+  expect(await host.request('POST', path, { ...input, name: '不同请求' }, key)).toMatchObject({ status: 409, body: { code: 'idempotency_conflict' } })
+  expect(await host.request('DELETE', 'projects/fixture-project', { expected_version: 2 }, key)).toMatchObject({ status: 409, body: { code: 'idempotency_conflict' } })
+  expect((await host.request('DELETE', 'projects/fixture-project', { expected_version: 2 }, headers())).status).toBe(200)
+  expect(await host.request('POST', path, input, key)).toEqual(restored)
+  expect((await host.request('GET', 'projects')).body).toEqual([])
+  expect((await host.request('DELETE', 'projects/fixture-project/permanent', { expected_version: 3, confirm_name: archived.name }, headers())).status).toBe(200)
+  expect((await host.request('POST', path, input, key)).status).toBe(404)
 })
 
 it('checks project delete ownership, versions, command keys and the same-origin boundary', async () => {

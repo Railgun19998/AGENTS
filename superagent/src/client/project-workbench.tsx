@@ -38,7 +38,11 @@ export function ProjectWorkbench() {
   const current = projects?.find(project => project.id === selection.projectId)
   const projectId = current?.id, page = selection.page
   const go = (page: string, id = projectId) => { setSelection({ projectId: page === 'chat' ? undefined : id, page }); setMenu(false); document.getElementById('fc-content')?.focus() }
-  const openChat = (conversationId?: string) => { setSelection({ page: 'chat', conversationId }); setMenu(false); void conversations.reload(); document.getElementById('fc-content')?.focus() }
+  const openChat = (conversationId?: string, projectId?: string) => {
+    if (projectId && !projects?.some(project => project.id === projectId)) void reload()
+    setSelection({ page: projectId ? 'runtimes' : 'chat', conversationId, projectId })
+    setMenu(false); void conversations.reload(); document.getElementById('fc-content')?.focus()
+  }
   const items = conversations.data?.items.filter(chat => !chat.project_id) ?? []
   const removal = useConversationDeletion(conversations.reload, id => {
     if (page === 'chat' && selection.conversationId === id) {
@@ -128,16 +132,21 @@ export function ProjectWorkbench() {
         runtime: (projectId, conversationId) => { setSelection({ projectId, page: 'runtimes', conversationId }); void conversations.reload() }
       }}>
       <div key={`${projectId}:${page}`}>{page === 'settings' ? <HarnessSettingsPage /> : page === 'agents' ? <RuntimeProfilesPage asAgents />
-        : page === 'deleted' ? <DeletedProjects /> : page === 'chat' || !projectId ? <WorkspacePage conversationId={selection.conversationId} onSelect={openChat} />
+        : page === 'deleted' ? <DeletedProjects refreshProjects={async restored => {
+          if (restored) setProjectsOpen(true)
+          await Promise.all([reload(), conversations.reload()])
+        }} /> : page === 'chat' || !projectId ? <WorkspacePage conversationId={selection.conversationId} onSelect={openChat} />
           : page === 'meetings' ? <MeetingsPage project={projectId} selected={selection.meetingId} source={selection.conversationId} />
-          : page === 'workspace' ? <WorkspacePage projectId={projectId} conversationId={selection.conversationId} onSelect={id => { setSelection({ projectId, page: id ? 'runtimes' : 'workspace', conversationId: id }); void conversations.reload() }} />
-            : page === 'runtimes' ? <AgentsPage projectId={projectId} asRuntime initialConversationId={selection.conversationId} conversations={conversations.data?.items} reloadConversations={conversations.reload} renderConversation={(id, select) => <WorkspacePage key={id ?? 'new'} projectId={projectId} conversationId={id} onSelect={select} />} /> : <ClusterPage projectId={projectId} compose={() => go('workspace')} />}</div>
+          : page === 'workspace' ? <WorkspacePage projectId={projectId} conversationId={selection.conversationId} onSelect={openChat} />
+            : page === 'runtimes' ? <AgentsPage projectId={projectId} asRuntime initialConversationId={selection.conversationId} conversations={conversations.data?.items} reloadConversations={conversations.reload}
+              renderConversation={(id, select) => <WorkspacePage key={id ?? 'new'} projectId={projectId} conversationId={id}
+                onSelect={(created, target) => target === projectId ? select(created) : openChat(created, target)} />} /> : <ClusterPage projectId={projectId} compose={() => go('workspace')} />}</div>
       </MeetingNavigation.Provider>
     </main>
     {removal.dialog}
     {creating && <CreateProjectDialog close={() => setCreating(false)} changed={reload} created={project => { setCreating(false); go('workspace', project.id) }} />}
     <Modal open={!!deleting} className="fc-dialog" title={`删除项目“${deleting?.name ?? ''}”`} closeLabel="关闭" onClose={() => { if (!action.busy) setDeleting(undefined) }}
-      description="项目将从工作空间列表移除。任务和记忆保留，可在“已删除项目”查看；新建同名项目不会混用旧历史。"
+      description="项目将从工作空间列表移除。任务和记忆保留，可在“已删除项目”中查看或恢复。新建同名项目不会混用旧历史。"
       footer={<><Button variant="outline" disabled={action.busy} onClick={() => setDeleting(undefined)}>取消</Button><Button variant="primary" disabled={action.busy} onClick={() => {
         if (deleting) void action.mutate('DELETE projects/:id', { id: deleting.id, body: { expected_version: deleting.version ?? 1 } }).then(result => {
           if (result) { setDeleting(undefined); if (selection.projectId === result.deleted) go('chat') }
@@ -154,10 +163,27 @@ function formatDeletedTime(iso?: string) {
   return Number.isNaN(date.getTime()) ? iso : date.toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
 }
 
-function DeletedProjects() {
+function DeletedProjects({ refreshProjects }: { refreshProjects: (restored: boolean) => Promise<void> }) {
   const { call } = usePanel(), { data, error, reload } = usePoll(() => call('GET projects', { query: { include_deleted: '1' } }), [])
   const [selected, setSelected] = useState<string>()
   const [purging, setPurging] = useState<TaskProject>(), [confirmation, setConfirmation] = useState(''), action = useMutation(reload)
+  const [restored, setRestored] = useState(''), [renaming, setRenaming] = useState<TaskProject>(), [name, setName] = useState('')
+  const [attempt, setAttempt] = useState<TaskProject>()
+  const refresh = (success: boolean) => Promise.all([reload(), refreshProjects(success)])
+  const restore = useMutation(() => refresh(true))
+  const taken = (value: string) => data?.some(item => !item.deleted_at && item.name === value.trim())
+  const busy = action.busy || restore.busy
+  async function restoreProject(project: TaskProject, value = project.name) {
+    setRestored('')
+    if (taken(value)) { setAttempt(undefined); setRenaming(project); setName(value); return }
+    setAttempt(project)
+    const result = await restore.mutate('POST projects/:id/restore', { id: project.id, body: {
+      expected_version: project.version ?? 1, ...(value.trim() === project.name ? {} : { name: value.trim() }),
+    } })
+    setRenaming(undefined)
+    if (result) { setAttempt(undefined); setRestored(result.name) }
+    else await refresh(false)
+  }
   if (selected) return <div className="fc-workspace fc-deleted-detail">
     <div className="fc-deleted-back"><Button variant="outline" icon={<Icon name="chevron-left" size={14} />} onClick={() => setSelected(undefined)}>返回已删除项目</Button></div>
     <ClusterPage projectId={selected} canCreate={false} />
@@ -168,11 +194,13 @@ function DeletedProjects() {
       <div>
         <p className="fc-eyebrow">ARCHIVED PROJECTS</p>
         <h2>已删除项目</h2>
-        <p>项目任务和记忆继续保留，点击查看历史记录，或按需彻底清除。</p>
+        <p>恢复项目后，可在工作空间继续使用原有的对话、任务、记忆和环境配置。</p>
       </div>
       {!!projects?.length && <span className="fc-count">{projects.length} 个归档</span>}
     </header>
     {error && <Message error>{error.message}</Message>}
+    {restored && <Message>已将“{restored}”恢复到项目工作空间。</Message>}
+    {attempt && restore.error && <Message error>未能恢复“{attempt.name}”。{restore.error}</Message>}
     {!data && !error && <Message>正在读取已删除项目…</Message>}
     {!!projects?.length && <ul className="fc-deleted-project-list">{projects.map(project => {
       const deletedAt = formatDeletedTime(project.deleted_at)
@@ -191,16 +219,26 @@ function DeletedProjects() {
           </div>
         </div>
         <div className="fc-deleted-project-actions">
-          <Button variant="outline" icon={<Icon name="history" size={14} />} onClick={() => setSelected(project.id)}><span className="fc-sr-only">{project.name} · </span>查看记录</Button>
-          <Button variant="outline" className="fc-btn-danger-outline" aria-label={`彻底删除项目 ${project.name}`} disabled={action.busy} icon={<Icon name="trash" size={14} />} onClick={() => { setPurging(project); setConfirmation('') }}>彻底删除</Button>
+          <Button variant="outline" className="fc-project-restore" aria-label={`恢复项目 ${project.name}`} disabled={busy} icon={<Icon name="restore" size={14} />} onClick={() => void restoreProject(project)}>{restore.busy && attempt?.id === project.id ? '正在恢复…' : '恢复项目'}</Button>
+          <Button variant="outline" disabled={busy} icon={<Icon name="history" size={14} />} onClick={() => setSelected(project.id)}><span className="fc-sr-only">{project.name} · </span>查看记录</Button>
+          <Button variant="outline" className="fc-btn-danger-outline" aria-label={`彻底删除项目 ${project.name}`} disabled={busy} icon={<Icon name="trash" size={14} />} onClick={() => { setPurging(project); setConfirmation('') }}>彻底删除</Button>
         </div>
       </li>
     })}</ul>}
     {projects?.length === 0 && <section className="fc-empty">
       <span className="fc-empty-icon"><Icon name="history" size={26} /></span>
       <h3>暂无已删除项目。</h3>
-      <p>从侧边栏移除的项目会归档在这里，任务和记忆不会被立即清除。</p>
+      <p>从侧边栏移除的项目会归档在这里，可随时恢复。彻底删除后无法恢复。</p>
     </section>}
+    {renaming && <Modal open className="fc-dialog" title={`恢复项目“${renaming.name}”`} closeLabel="关闭" onClose={() => { if (!busy) setRenaming(undefined) }}
+      description="更改名称只影响要恢复的项目。原工作目录保持不变，两个项目的历史记录各自保留。"
+      footer={<><Button variant="outline" disabled={busy} onClick={() => setRenaming(undefined)}>取消</Button>
+        <Button variant="primary" disabled={busy || !name.trim() || taken(name)} onClick={() => void restoreProject(renaming, name)}>{restore.busy ? '正在恢复…' : '确认恢复'}</Button></>}>
+      <div className="fc-form">
+        <label>恢复后的项目名称<Input autoFocus value={name} disabled={busy} maxLength={160} onChange={event => setName(event.target.value)} /></label>
+        {taken(name) && <Message error>工作空间已有同名项目，请换一个名称恢复。</Message>}
+      </div>
+    </Modal>}
     <Modal open={!!purging} className="fc-dialog" title={`彻底删除项目“${purging?.name ?? ''}”`} closeLabel="关闭" onClose={() => { if (!action.busy) setPurging(undefined) }}
       description="项目及其任务、对话、计划、记忆和归档记录将永久删除，无法恢复。不会删除工作目录中的文件。"
       footer={<><Button variant="outline" disabled={action.busy} onClick={() => setPurging(undefined)}>取消</Button><Button variant="primary" disabled={action.busy || !purging || confirmation !== purging.name} onClick={() => {

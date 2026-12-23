@@ -6,7 +6,7 @@ import { TaskConversation } from '../src/client/agents.tsx'
 import { WorkspacePage } from '../src/client/workspace.tsx'
 import { PanelProvider } from '../src/client/provider.tsx'
 import type { T } from '../src/client/text.ts'
-import type { NativeRequest } from '../src/cluster/model.ts'
+import type { NativeRequest, PlanStep } from '../src/cluster/model.ts'
 import { clusterHost } from './fixtures/cluster.ts'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -22,10 +22,10 @@ async function click(text: string) { expect(button(text)).toBeTruthy(); await ac
 async function refresh() {
   await act(async () => document.dispatchEvent(new Event('visibilitychange'))); await flush()
 }
-function planned(title = '群聊计划', withScope = true) {
+function planned(title = '群聊计划', withScope = true, planSteps: PlanStep[] = steps) {
   host.store.cluster.projects.save({ ...host.store.cluster.projects.get('fixture-project')!, working_directory: scope.working_directory })
   const created = host.engine.createTaskGroup({ title, goal: '核对原始实验结果', project_id: 'fixture-project' }, identity(crypto.randomUUID()))
-  return host.engine.saveTaskPlan(created.task.id, { expected_version: created.task.version, steps,
+  return host.engine.saveTaskPlan(created.task.id, { expected_version: created.task.version, steps: planSteps,
     ...(withScope ? { execution: { ...scope, runtime: 'agent_profiles' as const } } : {}) }, identity(crypto.randomUUID()))
 }
 async function render(id: string) {
@@ -56,6 +56,12 @@ beforeEach(() => {
   })
 })
 afterEach(() => { act(() => root.unmount()); container.remove(); host.close(); Reflect.deleteProperty(document, 'hidden'); vi.unstubAllGlobals() })
+
+it('does not advertise an independent check for a verifier with no upstream or reused result', async () => {
+  const detail = planned('单独核查', true, [{ ...steps[0]!, role: 'verifier' }])
+  await render(detail.task.id)
+  expect(dialog()?.textContent).toContain('本轮未安排独立验收。')
+})
 
 it('approves the reviewed plan and frozen execution scope with one confirmation and one request', async () => {
   const detail = planned(), id = detail.task.id

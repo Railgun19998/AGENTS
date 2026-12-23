@@ -163,6 +163,93 @@ it('6) reuses an active meeting for the same source/topic and handles unassigned
   expect(host.orchestrator.meetings.list(project_id, owner)).toHaveLength(1)
 })
 
+it('resumes same-topic work for a new focus or attachment, but deduplicates identical invitations', async () => {
+  const inputs: string[] = []
+  host = clusterHost({ run: async (_role, input) => {
+    inputs.push(input)
+    return reply({ response: { text: '结论 ' + inputs.length, next: 'done', draft: '' }, attachment_notes: [] })
+  } })
+  const actor = owner, meetings = host.orchestrator.meetings
+  const chat = host.orchestrator.conversations.create({ project_id }, { actor, idempotency_key: 'conversation' }).conversation
+  const base = { project_id, conversation_id: chat.id, topic: '产品方案' }
+  const invite = (key: string, focus: string, attachment_ids?: string[]) =>
+    meetings.inviteFromMaster({ ...base, focus, attachment_ids }, { actor, idempotency_key: key })
+  const id = invite('first', '预算').meeting.id
+  const wait = () => vi.waitFor(() => expect(meetings.get(id, owner).state).toBe('idle'))
+  await wait()
+  expect(invite('same', '预算').meeting.state).toBe('idle')
+  expect(() => invite('same', '不同内容')).toThrow('请求编号')
+  expect(invite('focus', '兼容性').meeting.id).toBe(id)
+  await wait()
+  expect(inputs).toHaveLength(2)
+  expect(inputs[1]).toContain('兼容性')
+  const upload = await post('attachments', { name: 'input.txt', data: Buffer.from('more data').toString('base64') })
+  expect(() => invite('unbound', '兼容性', [upload.body.id])).toThrow('附件不属于')
+  host.store.cluster.attachments.bind([upload.body.id], chat.id, owner)
+  expect(invite('attached', '兼容性', [upload.body.id]).meeting.id).toBe(id)
+  await wait()
+  expect(invite('attached', '兼容性', [upload.body.id]).meeting.state).toBe('idle')
+  expect(inputs).toHaveLength(3)
+  expect(meetings.get(id, owner)).toMatchObject({ attachment_ids: [upload.body.id], conclusion_version: 3 })
+  expect(meetings.get(id, owner).entries.at(-2)).toMatchObject({ author: 'orchestrator', files: ['input.txt'] })
+  meetings.update(id, { action: 'end', expected_version: meetings.get(id, actor).version }, { actor, idempotency_key: 'end' })
+  expect(invite('reopen', '兼容性', [upload.body.id]).meeting.id).not.toBe(id)
+  expect(meetings.get(id, actor).state).toBe('ended')
+})
+
+it('queues an additional master focus on a busy room, isolates different topics and never widens access', async () => {
+  let release!: () => void
+  const inputs: string[] = []
+  host = clusterHost({ run: async (_role, input, _schema, signal) => {
+    inputs.push(input)
+    if (inputs.length === 1) await new Promise<void>(resolve => { release = resolve; signal.addEventListener('abort', () => resolve(), { once: true }) })
+    return reply({ response: { text: '已讨论', next: 'done', draft: '' } })
+  } })
+  const actor = owner, meetings = host.orchestrator.meetings
+  const chat = host.orchestrator.conversations.create({ project_id }, { actor, idempotency_key: 'conversation' }).conversation
+  const invite = (key: string, focus: string, topic = '路线', network_access = false) =>
+    meetings.inviteFromMaster({ project_id, conversation_id: chat.id, topic, focus, network_access }, { actor, idempotency_key: key }).meeting
+  const { id } = invite('first', '预算')
+  await vi.waitFor(() => expect(release).toBeDefined())
+  expect(invite('new', '独立风险').id).toBe(id)
+  const queued = invite('repeat', '独立风险').queued_messages!
+  expect(queued).toHaveLength(1)
+  expect(queued[0]?.invited_by).toBe('orchestrator')
+  await expect(meetings.steer(id, queued[0]!.id, { target_id: 'speaker' }, { actor, idempotency_key: 'steer' })).rejects.toThrow('不能转为用户引导')
+  expect(invite('different', '进度', '里程碑').id).not.toBe(id)
+  expect(invite('online', '网络调查', '路线', true).id).not.toBe(id)
+  expect(meetings.inviteFromMaster({ project_id, conversation_id: chat.id, topic: '路线', network_access: false, permission_mode: 'full' },
+    { actor, idempotency_key: 'changed-permission' }).meeting.id).not.toBe(id)
+  release()
+  await vi.waitFor(() => expect(meetings.get(id, owner).state).toBe('idle'))
+  const final = meetings.get(id, owner)
+  expect(final.network_access).toBe(false)
+  expect(final.queued_messages).toBeUndefined()
+  expect(final.entries.filter(entry => entry.text.includes('独立风险')).map(entry => entry.author)).toEqual(['orchestrator'])
+  expect(final.entries.some(entry => entry.text.includes('网络调查') || entry.text.includes('进度'))).toBe(false)
+  expect(inputs.some(input => input.includes('独立风险'))).toBe(true)
+})
+
+it('preserves a paused room and its queued planner invitation until the owner continues', async () => {
+  const inputs: string[] = []
+  host = clusterHost({ run: async (_role, input) => {
+    inputs.push(input)
+    return reply({ response: { text: '已回答', next: 'done', draft: '' } })
+  } })
+  const actor = owner, meetings = host.orchestrator.meetings
+  const chat = host.orchestrator.conversations.create({ project_id }, { actor, idempotency_key: 'conversation' }).conversation
+  const invite = (focus: string) => meetings.inviteFromMaster({ project_id, conversation_id: chat.id, topic: '预算', focus },
+    { actor, idempotency_key: focus }).meeting
+  const first = invite('目标')
+  meetings.update(first.id, { action: 'pause', expected_version: first.version }, { actor, idempotency_key: 'pause' })
+  const later = invite('补充成本测算')
+  expect(later).toMatchObject({ id: first.id, state: 'paused', end_reason: 'paused_by_user', queued_messages: [{ invited_by: 'orchestrator' }] })
+  expect(inputs).toEqual([])
+  meetings.update(first.id, { action: 'continue', expected_version: later.version }, { actor, idempotency_key: 'continue' })
+  await vi.waitFor(() => expect(meetings.get(first.id, owner).state).toBe('idle'))
+  expect(inputs.some(input => input.includes('补充成本测算'))).toBe(true)
+})
+
 it('6, 12) lets master invite planner during a formal task without stopping execution and respects offline network_access=false', async () => {
   let plannerNetworkFlag: boolean | undefined
   let plannerHadWebCapability: boolean | undefined

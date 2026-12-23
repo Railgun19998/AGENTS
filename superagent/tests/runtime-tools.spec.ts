@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { createServer, type Server } from 'node:http'
+import { listenForFetch } from './fixtures/http-listener.ts'
 import { mkdtempSync, mkdirSync, readFileSync, existsSync, rmSync, writeFileSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -52,12 +53,12 @@ async function endpoint(handler: (request: any) => unknown | Promise<unknown>) {
       res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(result))
     }
   })
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const port = await listenForFetch(server)
   clean.push(async () => {
     server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve()))
     if (failures.length) throw failures[0]
   })
-  return `http://127.0.0.1:${(server.address() as { port: number }).port}`
+  return `http://127.0.0.1:${port}`
 }
 const completion = (round: number, tool?: [string, object], id = `call-${round}`) => ({ id: `turn-${round}`, choices: [{
   finish_reason: tool ? 'tool_calls' : 'stop', message: { role: 'assistant', reasoning_content: `private-reasoning-${round}`,

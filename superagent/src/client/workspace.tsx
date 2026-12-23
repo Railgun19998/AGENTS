@@ -24,12 +24,13 @@ import { useMessageOutbox, type MessageOutbox } from './message-outbox.ts'
 import type { AttachmentRef } from '../cluster/attachment-model.ts'
 import type { AgentProfile } from '../cluster/configuration-model.ts'
 import { HybridContextDrawer } from './context-drawer.tsx'
+import { useComposerDraft } from './composer-drafts.ts'
 
-export function WorkspacePage({ projectId, conversationId, onSelect }: { projectId?: string; conversationId?: string; onSelect?: (id?: string) => void } = {}) {
+export function WorkspacePage({ projectId, conversationId, onSelect }: { projectId?: string; conversationId?: string; onSelect?: (id?: string, project?: string) => void } = {}) {
   const outbox = useMessageOutbox()
   const [localSelected, setLocalSelected] = useState<string>()
   const selected = onSelect ? conversationId : localSelected
-  const select = (id?: string) => { if (onSelect) onSelect(id); else setLocalSelected(id) }
+  const select = (id?: string, project?: string) => { if (onSelect) onSelect(id, project); else setLocalSelected(id) }
   const { call } = usePanel(), recent = usePoll(() => call('GET conversations'), [!!onSelect], onSelect ? null : 15000)
   const items = recent.data?.items.filter(chat => !projectId || chat.project_id === projectId)
   const removal = useConversationDeletion(recent.reload, id => {
@@ -45,7 +46,7 @@ export function WorkspacePage({ projectId, conversationId, onSelect }: { project
             <p>总控可以按需安排协作。开启「规划模式」，与总控和规划 Agent 在会议室讨论方案。</p>
           </div>
         </div>}
-      <ChatComposer key={projectId ?? 'unassigned'} projectId={projectId} outbox={outbox} created={id => { select(id); void recent.reload() }} />
+      <ChatComposer key={projectId ?? 'unassigned'} projectId={projectId} outbox={outbox} created={(id, project) => { select(id, project); void recent.reload() }} />
     </>}
     {!onSelect && <section className="fc-recent-commands"><h3>最近对话</h3>{recent.error && <Message error>{recent.error.message}</Message>}
       <ul>{items?.map(chat => <li key={chat.id}>
@@ -93,7 +94,7 @@ function ConversationView({ id, outbox }: { id: string; outbox: MessageOutbox })
   const [profiles, setProfiles] = useState<AgentProfile[]>()
   const [history, setHistory] = useState<ConversationMessage[]>([]), [before, setBefore] = useState<number>(), [hasOlder, setHasOlder] = useState(false)
   const [loadingOlder, setLoadingOlder] = useState(false), [historyError, setHistoryError] = useState('')
-  const [references, setReferences] = useState<AttachmentRef[]>([])
+  const [references, setReferences] = useComposerDraft<AttachmentRef[]>('chat:' + id + ':references', [])
   const scroll = useRef<HTMLDivElement>(null), follow = useRef(true), anchor = useRef<{ top: number; height: number }>()
   const action = useMutation(page.reload), chat = page.data?.conversation
   useEffect(() => {
@@ -164,19 +165,26 @@ function ConversationView({ id, outbox }: { id: string; outbox: MessageOutbox })
 }
 type ChatSubmission = { key: string; input: ChatInput; draft: string; planning: boolean; project: string }
 function ChatComposer({ id, projectId, latest, created, changed = async () => {}, busy = false, stop, queue, outbox, masterName = '总控', beforeSend, references = [], setReferences }: {
-  id?: string; projectId?: string; created: (id: string) => void; changed?: () => Promise<unknown>; busy?: boolean; stop?: () => void; queue?: ReactNode
+  id?: string; projectId?: string; created: (id: string, project?: string) => void; changed?: () => Promise<unknown>; busy?: boolean; stop?: () => void; queue?: ReactNode
   latest?: ConversationMessage; outbox: MessageOutbox; masterName?: string; beforeSend?: () => void
   references?: AttachmentRef[]; setReferences?: Dispatch<SetStateAction<AttachmentRef[]>>
 }) {
   const { call } = usePanel(), projects = usePoll(() => call('GET projects'), [])
-  const [project, setProject] = useState(projectId ?? ''), [text, setText] = useState(''), [planning, setPlanning] = useState(false), [modelBusy, setModelBusy] = useState(false)
+  const scope = id ? 'chat:' + id : 'new-chat:' + (projectId ?? '')
+  const [project, setProject] = useComposerDraft(scope + ':project', projectId ?? ''), [text, setText] = useComposerDraft(scope + ':text', '')
+  const [planning, setPlanning] = useComposerDraft(scope + ':planning', false), [modelBusy, setModelBusy] = useState(false)
+  const [posting, setPosting] = useComposerDraft(scope + ':posting', false)
+  const [attempt, setAttempt] = useComposerDraft<ChatSubmission | undefined>(scope + ':attempt', undefined)
+  const mounted = useRef(false)
+  useLayoutEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
   const nav = useContext(MeetingNavigation), meeting = planning || invitesPlanner(text)
   const [setupOpen, setSetupOpen] = useState(false)
-  const [delivery, setDelivery] = useState<'auto' | 'queue'>('auto')
+  const [delivery, setDelivery] = useComposerDraft<'auto' | 'queue'>(scope + ':delivery', 'auto')
   const currentProject = projects.data?.find(item => item.id === project)
   const showProjectControls = !id || !!projectId || !!project || meeting || !!latest?.team_requested || !!latest?.planner_requested
-  const form = useRef<HTMLFormElement>(null), locked = useRef(false), retrySend = useRef<(send: ChatSubmission) => void>(), attempt = useRef<ChatSubmission>()
-  const action = useMutation(async () => {}), attachments = useAttachmentDraft(action.busy), permissions = usePermissionDraft()
+  const form = useRef<HTMLFormElement>(null), locked = useRef(false), retrySend = useRef<(send: ChatSubmission) => void>()
+  const mutation = useMutation(async () => {})
+  const action = { ...mutation, busy: mutation.busy || posting }, attachments = useAttachmentDraft(action.busy, scope), permissions = usePermissionDraft()
   retrySend.current = send => { void submit({ preventDefault() {} } as FormEvent, send) }
   async function submit(event: FormEvent, resend?: ChatSubmission) {
     event.preventDefault()
@@ -185,14 +193,18 @@ function ChatComposer({ id, projectId, latest, created, changed = async () => {}
       ...(!planning ? { delivery } : {}),
       ...(references.length ? { reference_attachment_ids: references.map(file => file.id) } : {}),
       ...(attachments.ids.length ? { attachment_ids: attachments.ids } : {}) }, draft: text, planning: meeting, project }
-    if (!resend && attempt.current && JSON.stringify({ ...send, key: '' }) === JSON.stringify({ ...attempt.current, key: '' })) send = attempt.current
-    attempt.current = send
+    if (!resend && attempt && JSON.stringify({ ...send, key: '' }) === JSON.stringify({ ...attempt, key: '' })) send = attempt
+    setAttempt(send); setPosting(true)
     const { input, key, draft } = send, clearDraft = !resend || text === draft
     if (send.planning) {
       const room = await action.mutate('POST meetings', { body: { text: input.text, project_id: send.project,
         conversation_id: id, permission_mode: input.permission_mode, attachment_ids: input.attachment_ids,
         reference_attachment_ids: input.reference_attachment_ids } }, undefined, key)
-      if (room) { attempt.current = undefined; attachments.clear(); setReferences?.([]); setText(''); setPlanning(false); if (id && !projectId) setProject(''); nav?.room(room.project_id, room.id) }
+      setPosting(false)
+      if (room) {
+        setAttempt(undefined); attachments.clear(); setReferences?.([]); setText(''); setPlanning(false); setProject(projectId ?? '')
+        if (mounted.current) nav?.room(room.project_id, room.id)
+      }
       return
     }
     locked.current = true; if (clearDraft) setText('')
@@ -204,25 +216,25 @@ function ChatComposer({ id, projectId, latest, created, changed = async () => {}
         sent?.state === 'running' ? '总控正在回复' : sent?.state === 'queued' ? messageLabels.queued : '已发送', sent?.state === 'running')
     }
     const settled = (ok: boolean) => {
-      locked.current = false
+      locked.current = false; setPosting(false)
       if (ok) {
-        if (attempt.current?.key === key) attempt.current = undefined
+        setAttempt(current => current?.key === key ? undefined : current)
         if (JSON.stringify(attachments.ids) === JSON.stringify(input.attachment_ids ?? [])) attachments.clear()
         setReferences?.(current => current.filter(file => !input.reference_attachment_ids?.includes(file.id)))
-        if (clearDraft) setPlanning(false)
+        if (clearDraft) { setPlanning(false); if (!id) setProject(projectId ?? '') }
         void changed().catch(() => {})
       } else { if (clearDraft) setText(draft); outbox.fail(key) }
     }
     if (!id && draft.trim() === '自检' && !input.attachment_ids?.length) {
       const result = await action.mutate('POST task-groups', { body: { goal: '自检', ...(send.project ? { project_id: send.project } : {}), mode: 'agent', permission_mode: input.permission_mode } }, value => outbox.accept(key, value.task.id, ['goal:0']), key)
       settled(!!result)
-      if (result) created(result.task.id)
+      if (result && mounted.current) created(result.task.id, result.task.project_id)
       return
     }
     const result = id ? await action.mutate('POST conversations/:id/messages', { id, body: input }, accepted, key)
       : await action.mutate('POST conversations', { body: { ...input, ...(send.project ? { project_id: send.project } : {}), mode: 'chat' } }, accepted, key)
     settled(!!result)
-    if (result) created(result.conversation.id)
+    if (result && mounted.current) created(result.conversation.id, result.conversation.project_id)
   }
   async function startTeam() {
     if (!id || !project || !latest?.team_requested) return

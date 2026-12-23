@@ -90,6 +90,22 @@ function sampleDetail(): TaskGroupDetail {
   }
 }
 
+it.each([false, true])('uses actual verifier inputs in the drawer and full plan for reuse=%s', async reuse => {
+  const detail = sampleDetail(), step = detail.plan!.steps[1]!
+  step.depends_on = []
+  step.input_files = []
+  step.reuse_artifact_ids = reuse ? ['historical-output'] : []
+  await act(async () => root.render(
+    <PanelProvider t={((key: string) => key) as T} loadState={false}>
+      <HybridContextDrawer open scopeId={detail.task.id} scopeTitle={detail.task.title} profiles={profiles} detail={detail} />
+    </PanelProvider>
+  ))
+  await flush()
+  expect(!!container.querySelector('.fc-drawer-plan-tag')).toBe(reuse)
+  await act(async () => container.querySelector<HTMLButtonElement>('.fc-drawer-plan-open')!.click())
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain(reuse ? '已安排独立验收' : '未安排独立验收')
+})
+
 it('renders the task work plan below members in the context drawer and opens full plan details on click', async () => {
   const detail = sampleDetail()
   const projected = buildDrawerPlanSteps(detail, profiles)

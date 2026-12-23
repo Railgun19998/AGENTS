@@ -248,17 +248,23 @@ it.each(['codex_app_server', 'antigravity_cli', 'claude_cli', 'provider_api', 'l
       case 3:
         expect(config?.attachments).toMatchObject([{ id: pptId, text: expect.stringContaining('逐页备注 1.2345') }])
         return respond(read('chart.png'))
-      case 4:
-        imageId = input.project_probe_results.at(-1).result.attachment.id
+      case 4: {
+        const receipt = input.project_probe_results.at(-1).result
+        expect(receipt.attachment, 'chart.png: ' + (receipt.error ?? 'missing attachment')).toMatchObject({ id: expect.any(String), kind: 'image' })
+        imageId = receipt.attachment.id
         // Reading uses the immutable imported bytes, even if the live project file changes later.
         writeFileSync(join(root, 'chart.png'), 'changed-after-import')
         return load(imageId)
+      }
       case 5:
         expect(attachmentImages(config?.attachments)).toMatchObject([{ id: imageId, data: image.toString('base64'), media_type: 'image/png' }])
         return respond(read('scan.pdf'))
-      case 6:
-        pdfId = input.project_probe_results.at(-1).result.attachment.id
+      case 6: {
+        const receipt = input.project_probe_results.at(-1).result
+        expect(receipt.attachment, 'scan.pdf: ' + (receipt.error ?? 'missing attachment')).toMatchObject({ id: expect.any(String), kind: 'pdf' })
+        pdfId = receipt.attachment.id
         return load(pdfId, [2])
+      }
       case 7:
         expect(config?.attachments?.[0]?.pages?.map(page => page.page)).toEqual([2])
         expect(attachmentImages(config?.attachments)).toMatchObject([{ id: pdfId + ':page:2', media_type: 'image/png', data: expect.stringMatching(/^iVBOR/) }])

@@ -145,6 +145,24 @@ it('continues through all six child probes, rejects wrong identities and persist
   expect(detail.approvals).toEqual([]); expect(detail.work_items).toEqual([])
   expect(host.store.cluster.groups.get(id)?.planning?.checks).toEqual(detail.task.planning?.checks)
 })
+it('attributes each self-check call to the task, its agent and the self-check input exactly once', async () => {
+  host = clusterHost({ run: async (role, _text, _schema, _signal, config) => {
+    config!.on_token_usage!({ id: 'sample', kind: 'request', counts: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } })
+    return result(role === 'orchestrator' ? { title: '自检', reply: '准备检查' } : { role, reply: 'ready' })
+  } })
+  const id = await create('自检'), detail = await settled(id)
+  expect(detail.task.stage).toBe('self_checked')
+  const all = await host.request('GET', 'token-usage')
+  const scoped = await host.request('GET', `token-usage?task_id=${id}&input_id=${detail.task.planning!.id}`)
+  expect(all.body.cumulative.total_tokens).toBe(90)
+  expect(scoped.body.cumulative).toEqual(all.body.cumulative)
+  expect(Object.keys(scoped.body.agents).sort()).toEqual(['orchestrator', ...CHILD_ROLES].sort())
+  for (const agent of CHILD_ROLES) {
+    const member = await host.request('GET', `token-usage?task_id=${id}&agent_id=${agent}`)
+    expect(member.body.cumulative.total_tokens).toBe(15)
+    expect(member.body.telemetry.calls).toBe(1)
+  }
+})
 it('shows every child as unchecked when the master cannot be reached', async () => {
   host = clusterHost({ run: async () => { throw new Error('offline') } }); const id = await create('自检')
   const detail = await settled(id)

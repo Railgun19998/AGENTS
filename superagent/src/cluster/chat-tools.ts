@@ -27,6 +27,9 @@ export class ChatTools {
   private readonly pending = new Map<string, { conversation: string; owner: string; resolve(value: unknown): void }>()
   constructor(private readonly store: Store) {}
   isLive(requestId: string): boolean { return this.pending.has(requestId) }
+  liveConversations(owner: string) {
+    return new Set([...this.pending.values()].filter(request => request.owner === owner).map(request => request.conversation))
+  }
   release(messageId: string): void {
     for (const [id, pending] of this.pending) {
       const state = this.state(pending.conversation), request = state.requests.find(item => item.id === id)

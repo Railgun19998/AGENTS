@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
+import { listenForFetch } from './fixtures/http-listener.ts'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -42,8 +43,7 @@ afterEach(async () => {
 
 async function startMockServer(handler: (url: string, res: import('node:http').ServerResponse) => void): Promise<string> {
   server = createServer((req, res) => handler(req.url ?? '/', res))
-  await new Promise<void>(resolveListen => server!.listen(0, '127.0.0.1', resolveListen))
-  const port = (server.address() as AddressInfo).port
+  const port = await listenForFetch(server)
   return `http://127.0.0.1:${port}`
 }
 
@@ -249,6 +249,24 @@ describe('AppUpdater service', () => {
     const mirrored = await updater.check()
     expect(mirrored.check?.has_update).toBe(true)
     expect(mirrored.check?.patch?.url).toBe(`${baseUrl}/mirror/AGENTS-ver1.3.3-app-patch.zip`)
+    expect(updater.saveConfig({ mirror_url: '', expected_version: 1 }).check).toBeUndefined()
+    await expect(updater.apply({ target_version: '1.3.3' })).rejects.toMatchObject({ code: 'update_patch_unavailable' })
+  })
+
+  it('discards a late manifest even when a mirror is changed back to the same address', async () => {
+    const baseUrl = await startMockServer((_url, res) => res.end(JSON.stringify({
+      schema: 1, version: '1.3.2', patch: { file: 'patch.zip', url: 'https://example.org/patch.zip', sha256: 'a'.repeat(64), size: 12 },
+    })))
+    const updater = new AppUpdater(store, new ClusterSettings(store), { superagentDir: join(tempRoot, 'superagent'), port: 4178, platform: 'win32' })
+    updater.saveConfig({ mirror_url: baseUrl, expected_version: 0 })
+    const stale = updater.check()
+    updater.saveConfig({ mirror_url: '', expected_version: 1 })
+    updater.saveConfig({ mirror_url: baseUrl, expected_version: 2 })
+    await expect(stale).rejects.toMatchObject({ code: 'update_source_changed' })
+    expect(updater.status()).toMatchObject({ phase: 'idle', config: { version: 3 } })
+    expect(updater.status().check).toBeUndefined()
+    await expect(updater.apply({ target_version: '1.3.2' })).rejects.toMatchObject({ code: 'update_patch_unavailable' })
+    expect((await updater.check()).check?.patch?.url).toBe(baseUrl + '/patch.zip')
   })
 
   it('resolves latest release via github.com redirect without hitting rate-limited api.github.com', async () => {
@@ -286,7 +304,10 @@ describe.skipIf(process.platform !== 'win32')('apply-update.ps1 real execution',
   it('installs patch cleanly while preserving .env.local and SQLite data, removing stale app chunks', async () => {
     const superagentDir = join(tempRoot, 'superagent')
     const appDir = join(superagentDir, '.local-cluster', 'app')
-    const dataDir = join(superagentDir, '.local-cluster', 'data')
+    const dataDir = join(tempRoot, 'custom data')
+    mkdirSync(dataDir)
+    store.close()
+    copyFileSync(store.path, join(dataDir, 'orchestrator.sqlite'))
     const updatesDir = join(superagentDir, '.local-cluster', 'updates')
     const stagingDir = join(updatesDir, 'staging', '1.3.2')
     mkdirSync(stagingDir, { recursive: true })
@@ -295,46 +316,41 @@ describe.skipIf(process.platform !== 'win32')('apply-update.ps1 real execution',
     writeFileSync(join(appDir, 'visual-old-chunk.js'), '// stale chunk\n')
     writeFileSync(join(superagentDir, '.env.local'), 'OPENAI_API_KEY=secret-keep-me\n')
 
+    // Run the real launcher in the fixture on a non-default port and data directory.
+    const probe = createServer()
+    const testPort = await listenForFetch(probe)
+    await new Promise<void>(done => probe.close(() => done()))
+    copyFileSync(resolve('scripts/start-local.ps1'), join(superagentDir, 'scripts', 'start-local.ps1'))
+    const observed = join(tempRoot, 'observed.json')
+    const newHost = `
+      // new host 1.3.2
+      const { createServer } = require('node:http')
+      const { readFileSync, writeFileSync } = require('node:fs')
+      const pkg = JSON.parse(readFileSync('package.json', 'utf8'))
+      const port = Number(process.env.CLUSTER_LOCAL_PORT)
+      if (port !== ${testPort}) process.exit(2)
+      const srv = createServer((req, res) => {
+        if (req.url === '/') {
+          res.writeHead(200, { 'content-type': 'text/html', connection: 'close' })
+          res.end('<title>AGENTS</title><script src="/local-ui.js"></script>')
+          return
+        }
+        if (req.url !== '/orchestrator/api/app-update') { res.writeHead(404).end(); return }
+        writeFileSync(${JSON.stringify(observed)}, JSON.stringify({ port, dataDir: process.env.CLUSTER_LOCAL_DATA_DIR }))
+        res.writeHead(200, { 'content-type': 'application/json', connection: 'close' })
+        res.end(JSON.stringify({ current_version: pkg.version }))
+        srv.close()
+      })
+      srv.listen(port, '127.0.0.1')
+      setTimeout(() => srv.close(), 20000).unref()
+    `
     const patchZip = join(stagingDir, 'AGENTS-ver1.3.2-app-patch.zip')
     const patchBytes = await buildZip({
-      'superagent/.local-cluster/app/local-host.js': '// new host 1.3.2\n',
+      'superagent/.local-cluster/app/local-host.js': newHost,
       'superagent/.local-cluster/app/visual-new-chunk.js': '// new chunk\n',
       'superagent/package.json': JSON.stringify({ name: 'dsh-superagent', version: '1.3.2' }),
     })
     writeFileSync(patchZip, patchBytes)
-
-    // Reserve a free port by starting a fake new-version server only after fake start script runs.
-    let activeVersion = '1.3.1'
-    const healthServer = createServer((req, res) => {
-      if (req.url === '/orchestrator/api/app-update') {
-        res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ current_version: activeVersion }))
-        return
-      }
-      res.writeHead(200).end('ok')
-    })
-    // Pick a free port, close it so apply-update sees port released, and have the fake start script launch a tiny node responder!
-    await new Promise<void>(r => healthServer.listen(0, '127.0.0.1', r))
-    const testPort = (healthServer.address() as AddressInfo).port
-    await new Promise<void>(r => healthServer.close(() => r()))
-
-    const responderScript = join(tempRoot, 'fake-host.mjs')
-    const pidFile = join(tempRoot, 'fake-host.pid')
-    writeFileSync(responderScript, `
-      import { createServer } from 'node:http'
-      import { readFileSync, writeFileSync } from 'node:fs'
-      const pkg = JSON.parse(readFileSync(${JSON.stringify(join(superagentDir, 'package.json'))}, 'utf8'))
-      const srv = createServer((req, res) => {
-        res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ current_version: pkg.version }))
-      })
-      srv.listen(${testPort}, '127.0.0.1', () => {
-        writeFileSync(${JSON.stringify(pidFile)}, String(process.pid))
-      })
-      setTimeout(() => srv.close(() => process.exit(0)), 15000)
-    `)
-    const fakeStartPs1 = join(tempRoot, 'fake-start.ps1')
-    writeFileSync(fakeStartPs1, `param([switch]$NoBrowser)\nStart-Process -FilePath '${process.execPath}' -ArgumentList '"${responderScript}"' -WindowStyle Hidden\n`)
 
     const statusFile = join(updatesDir, 'status.json')
     const backupDir = join(updatesDir, 'backups', '1.3.1-test')
@@ -354,34 +370,25 @@ describe.skipIf(process.platform !== 'win32')('apply-update.ps1 real execution',
       backup_dir: backupDir,
       staging_dir: stagingDir,
       updates_dir: updatesDir,
-      start_script: fakeStartPs1,
     }))
 
-    try {
-      store.close()
-      execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', SCRIPT_SOURCE, '-JobFile', jobFile], {
-        stdio: 'pipe',
-        timeout: 30000,
-      })
+    execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', SCRIPT_SOURCE, '-JobFile', jobFile], {
+      stdio: 'pipe',
+      timeout: 30000,
+    })
 
-      const status = JSON.parse(readFileSync(statusFile, 'utf8')) as { state: string; target_version: string }
-      expect(status.state).toBe('succeeded')
-      expect(status.target_version).toBe('1.3.2')
-      expect(readFileSync(join(appDir, 'local-host.js'), 'utf8')).toContain('1.3.2')
-      expect(existsSync(join(appDir, 'visual-old-chunk.js'))).toBe(false)
-      expect(existsSync(join(appDir, 'visual-new-chunk.js'))).toBe(true)
-      expect(readFileSync(join(superagentDir, '.env.local'), 'utf8')).toBe('OPENAI_API_KEY=secret-keep-me\n')
-      expect(existsSync(join(backupDir, 'data', 'orchestrator.sqlite'))).toBe(true)
-    } finally {
-      if (existsSync(pidFile)) {
-        const pid = Number(readFileSync(pidFile, 'utf8').trim())
-        if (pid > 0) try { process.kill(pid) } catch {}
-      }
-      activeVersion = '1.3.1'
-    }
+    const status = JSON.parse(readFileSync(statusFile, 'utf8')) as { state: string; target_version: string }
+    expect(status.state).toBe('succeeded')
+    expect(status.target_version).toBe('1.3.2')
+    expect(JSON.parse(readFileSync(observed, 'utf8'))).toEqual({ port: testPort, dataDir })
+    expect(readFileSync(join(appDir, 'local-host.js'), 'utf8')).toBe(newHost)
+    expect(existsSync(join(appDir, 'visual-old-chunk.js'))).toBe(false)
+    expect(existsSync(join(appDir, 'visual-new-chunk.js'))).toBe(true)
+    expect(readFileSync(join(superagentDir, '.env.local'), 'utf8')).toBe('OPENAI_API_KEY=secret-keep-me\n')
+    expect(existsSync(join(backupDir, 'data', 'orchestrator.sqlite'))).toBe(true)
   }, 40000)
 
-  it('automatically rolls back files when the new version fails to start', async () => {
+  it.each([true, false])('restores files and reports rollback only if the old host recovers (healthy=%s)', async healthy => {
     const superagentDir = join(tempRoot, 'superagent')
     const appDir = join(superagentDir, '.local-cluster', 'app')
     const dataDir = join(superagentDir, '.local-cluster', 'data')
@@ -397,15 +404,35 @@ describe.skipIf(process.platform !== 'win32')('apply-update.ps1 real execution',
     })
     writeFileSync(patchZip, patchBytes)
 
-    // First call (new version) fails with exit 1; rollback call (old version) succeeds with exit 0.
+    const probe = createServer()
+    await new Promise<void>(done => probe.listen(0, '127.0.0.1', done))
+    const port = (probe.address() as AddressInfo).port
+    await new Promise<void>(done => probe.close(() => done()))
+    const responder = join(tempRoot, 'old-host.mjs')
+    const checked = join(tempRoot, 'checked.txt')
+    writeFileSync(responder, `
+      import { createServer } from 'node:http'
+      import { readFileSync, writeFileSync } from 'node:fs'
+      const version = JSON.parse(readFileSync(${JSON.stringify(join(superagentDir, 'package.json'))}, 'utf8')).version
+      const srv = createServer((req, res) => {
+        writeFileSync(${JSON.stringify(checked)}, req.url)
+        res.writeHead(200, { 'content-type': 'application/json', connection: 'close' })
+        res.end(JSON.stringify({ current_version: version }))
+        srv.close()
+      })
+      srv.listen(${port}, '127.0.0.1')
+      setTimeout(() => srv.close(), 15000).unref()
+    `)
     const markerFile = join(tempRoot, 'start-attempts.txt')
     const flakyStartPs1 = join(tempRoot, 'flaky-start.ps1')
-    writeFileSync(flakyStartPs1, `param([switch]$NoBrowser)
+    writeFileSync(flakyStartPs1, `param([switch]$NoBrowser, [int]$Port, [string]$DataDirectory)
+if ($Port -ne ${port} -or $DataDirectory -ne '${dataDir}') { exit 8 }
 if (-not (Test-Path -LiteralPath '${markerFile}')) {
   Set-Content -LiteralPath '${markerFile}' -Value '1'
   exit 1
 }
 Set-Content -LiteralPath '${markerFile}' -Value '2'
+${healthy ? `Start-Process -FilePath '${process.execPath}' -ArgumentList '"${responder}"' -WindowStyle Hidden` : 'exit 7'}
 exit 0
 `)
 
@@ -421,7 +448,7 @@ exit 0
       project_root: tempRoot,
       superagent_dir: superagentDir,
       data_dir: dataDir,
-      port: 49123,
+      port,
       host_pid: 0,
       status_file: statusFile,
       backup_dir: backupDir,
@@ -443,8 +470,15 @@ exit 0
 
     expect(exitCode).toBe(1)
     const status = JSON.parse(readFileSync(statusFile, 'utf8')) as { state: string; error?: string }
-    expect(status.state).toBe('rolled_back')
-    expect(status.error).toContain('rolled back')
+    expect(status.state).toBe(healthy ? 'rolled_back' : 'failed')
+    expect(status.error).toContain('New version failed to start')
+    if (healthy) {
+      expect(status.error).toContain('rolled back')
+      expect(readFileSync(checked, 'utf8')).toBe('/orchestrator/api/app-update')
+    } else {
+      expect(status.error).toContain('Restored version failed to start (exit code 7)')
+      expect(status).toMatchObject({ backup_dir: backupDir })
+    }
     expect(readFileSync(join(appDir, 'local-host.js'), 'utf8')).toBe('// original 1.3.1\n')
     expect(JSON.parse(readFileSync(join(superagentDir, 'package.json'), 'utf8')).version).toBe('1.3.1')
     expect(readFileSync(markerFile, 'utf8').trim()).toBe('2')

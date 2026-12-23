@@ -24,6 +24,50 @@ describe('meeting room steering', () => {
     return get(id)
   }
 
+  it.each(['failure', 'restart', 'pause'])('keeps accepted steering and files after %s without delivering them twice', async interruption => {
+    let release!: () => void
+    const delivered: string[] = [], contexts: string[] = []
+    host = clusterHost({ supportsSteering: true,
+      capabilities: { steer: 'native', intermediate: 'native', attribution: 'unknown', streaming: false },
+      run: async (_role, input, _schema, signal, _config, _session, observe) => {
+        contexts.push(input)
+        if (contexts.length === 1) {
+          observe?.({ thread_id: 'failed-room', turn_id: 'first', delivery: 'native', steer: async text => {
+            delivered.push(text)
+            return { state: 'delivered', code: 'native_accepted', message: '已接收' }
+          } })
+          await new Promise<void>(resolve => { release = resolve; signal.addEventListener('abort', () => resolve(), { once: true }) })
+          throw new Error('model disconnected')
+        }
+        return { thread_id: 'retried', turn_id: 'retry', output: { response: { text: '已保留单位', next: 'done', draft: '' }, attachment_notes: [] } }
+      } })
+    const upload = await post('attachments', { name: 'units.txt', data: Buffer.from('units').toString('base64') })
+    const { body: { id } } = await post('meetings', { project_id, text: '核对图表' })
+    await vi.waitFor(() => expect(get(id).guidance?.targets.some(t => t.available)).toBe(true))
+    await post('meetings/' + id, { action: 'send', expected_version: get(id).version, text: '请保留单位 MPa', attachment_ids: [upload.body.id] })
+    await vi.waitFor(() => expect(get(id).queued_messages?.[0]?.steering?.state).toBe('delivered'))
+    if (interruption === 'restart') {
+      // Simulate a host exit after the receipt was committed but before the queue was updated.
+      const row = get(id).queued_messages![0]!
+      host.store.set('meeting-queued:' + id + ':' + row.id, { ...row, state: 'steering', steering: undefined })
+      host.orchestrator.meetings.recover()
+    } else if (interruption === 'pause') {
+      await post('meetings/' + id, { action: 'pause', expected_version: get(id).version })
+    }
+    release()
+    const paused = await waitState(id, 'paused')
+    expect(paused.end_reason).toBe(interruption === 'pause' ? 'paused_by_user' : 'turn_failed')
+    expect(paused.entries.at(-1)).toMatchObject({ author: 'user', text: '请保留单位 MPa', files: ['units.txt'], steering: { state: 'delivered' } })
+    expect(paused.attachment_ids).toEqual([upload.body.id])
+    expect(paused.queued_messages).toBeUndefined()
+    host.orchestrator.meetings.recover()
+    await post('meetings/' + id, { action: 'continue', expected_version: paused.version })
+    const done = await waitState(id, 'idle')
+    expect(done.entries.filter(entry => entry.text === '请保留单位 MPa')).toHaveLength(1)
+    expect(contexts[1]).toContain('请保留单位 MPa')
+    expect(delivered).toHaveLength(1)
+  })
+
   it('auto-steers into the active speaker turn without aborting and folds receipt + attachments into entries', async () => {
     const steered: { role: string; text: string }[] = []
     const seenAttachments: string[][] = []

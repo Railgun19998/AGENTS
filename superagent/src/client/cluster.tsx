@@ -4,6 +4,7 @@ import { usePoll } from './api.ts'
 import { usePanel } from './provider.tsx'
 import { Button, Icon, Input, Modal, Select } from './controls.tsx'
 import { taskTitle, type ApprovalStage, type GroupStage, type TaskGroup, type TaskGroupDetail } from '../cluster/model.ts'
+import { hasIndependentReview } from './task-delivery.tsx'
 import { roleName } from '../cluster/configuration-model.ts'
 import { Message, StopTaskButton, useMutation } from './cluster-actions.tsx'
 import { AgentProfilesSection, RuntimeCard, AddLocalRuntime } from './cluster-profiles.tsx'
@@ -146,7 +147,7 @@ function TaskDetailContent({ id, back, showGuidance, chatApprovals }: { id: stri
     {task.planning?.kind === 'chat' && <details className="fc-card"><summary>任务记忆</summary><MemoryPanel key={id} detail={data} /></details>}
     {plan && task.planning?.kind !== 'self_check' && <details className="fc-card fc-task-plan">
       <summary>总控工作计划 <span className="fc-muted">v{plan.revision}</span></summary>
-      <p>{plan.steps.some(step => step.role === 'verifier') ? '本轮已安排独立验收。' : '本轮未安排独立验收。'}</p>
+      <p>{hasIndependentReview(data) ? '本轮已安排独立验收。' : '本轮未安排独立验收。'}</p>
       {plan.steps.some(step => step.reuse_artifact_ids?.length) && <p>本轮复用成果：{[...new Set(plan.steps.flatMap(step => step.reuse_artifact_ids ?? []))].map(id => {
         const artifact = data.delivery?.artifacts.find(item => item.id === id)
         return artifact ? `${artifact.name}（版本 ${artifact.revision}）` : '成果版本不可用'

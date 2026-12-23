@@ -28,7 +28,11 @@ export class QQApprovals {
   }
   private requests(): Request[] {
     const requests: Request[] = []
-    for (const chat of this.orchestrator.conversations.list(this.owner).filter(chat => !chat.task_id)) {
+    // Only live tool prompts and groups awaiting approval can generate cards.
+    // Building full history views also loads every task's events and attachments.
+    for (const id of this.orchestrator.conversations.tools.liveConversations(this.owner)) {
+      const chat = this.orchestrator.conversations.get(id, this.owner)
+      if (chat.task_id) continue
       const target = this.target('chat', chat.id, chat.title, chat.project_id)
       for (const item of this.orchestrator.conversations.tools.state(chat.id).requests.filter(item => item.state === 'pending' && this.orchestrator.conversations.tools.isLive(item.id))) {
         const questions = item.method === 'item/tool/requestUserInput' ? item.params.questions as Request['questions'] : undefined
@@ -36,7 +40,13 @@ export class QQApprovals {
           card: toolApprovalCard(item.method, item.params, '总控'), questions })
       }
     }
-    for (const task of this.store.cluster.groups.list().filter(task => task.owner === this.owner && !task.deleted_at)) {
+    const waiting = this.store.db.prepare(`SELECT id FROM cluster_task_group WHERE json_extract(value,'$.owner')=?
+      AND json_extract(value,'$.stage') IN ('awaiting_plan_approval','awaiting_execution_approval') ORDER BY rowid DESC`).all(this.owner)
+    const tasks = new Set(waiting.map(row => String(row.id)))
+    for (const id of this.native?.liveRequestTasks() ?? []) tasks.add(id)
+    for (const id of tasks) {
+      const task = this.store.cluster.groups.get(id)
+      if (!task || task.owner !== this.owner || task.deleted_at) continue
       const detail = this.engine.taskGroup(task.id, this.owner), target = this.target('task', task.id, task.title, task.project_id)
       const stage = task.stage === 'awaiting_plan_approval' ? 'plan' : task.stage === 'awaiting_execution_approval' ? 'execution' : undefined
       if (stage && (stage === 'plan' ? detail.plan : detail.envelope)) {
@@ -59,16 +69,21 @@ export class QQApprovals {
     return requests
   }
   reconcile(binding: QQBinding): void {
-    const current = this.requests(), saved = this.store.keys(actions).map(key => this.store.get(key)!)
-    for (const action of saved.filter(item => item.state === 'pending')) {
-      if (action.generation !== binding.generation || action.expires < Date.now() || !current.some(item => digest(item) === action.snapshot)) {
+    const current = this.requests().map(request => ({ request, snapshot: digest(request) }))
+    const pending = this.store.db.prepare(`SELECT value FROM kv WHERE key GLOB 'qq-approval:*'
+      AND json_extract(value,'$.state')='pending'`).all()
+    for (const row of pending) {
+      const action = JSON.parse(String(row.value)) as Action
+      if (action.generation !== binding.generation || action.expires < Date.now() || !current.some(item => item.snapshot === action.snapshot)) {
         action.state = 'expired'; this.store.set(actions(action.id), action)
         if (action.generation === binding.generation) this.push('approval-ended:' + action.id, action.request.target, `审批 ${action.id} 已处理、撤销或失效，请以网页当前记录为准。`)
       }
     }
-    for (const request of current) {
-      const snapshot = digest(request)
-      if (saved.some(item => item.generation === binding.generation && item.snapshot === snapshot && (item.state === 'done' || item.expires > Date.now()))) continue
+    for (const { request, snapshot } of current) {
+      if (this.store.db.prepare(`SELECT 1 FROM kv WHERE key GLOB 'qq-approval:*'
+        AND json_extract(value,'$.generation')=? AND json_extract(value,'$.snapshot')=?
+        AND (json_extract(value,'$.state')='done' OR json_extract(value,'$.expires')>?) LIMIT 1`)
+        .get(binding.generation, snapshot, Date.now())) continue
       const action: Action = { id: randomBytes(8).toString('hex'), generation: binding.generation, snapshot, request, expires: Date.now() + 600000, ...approvalPages(request.card), state: 'pending' }
       this.store.set(actions(action.id), action)
       this.show(action, 0)

@@ -3,6 +3,7 @@ import { createCanvas, loadImage } from '@napi-rs/canvas'
 import { Store } from '../src/app/store.ts'
 import { clusterHost } from './fixtures/cluster.ts'
 import { scanPdf } from './fixtures/scan-pdf.ts'
+import { finishWorker } from '../src/infra/worker-reply.ts'
 import { attachmentImages, attachmentText } from '../src/cluster/attachments.ts'
 import { CodexReasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import { DshReasoner } from '../src/executor/adapters/dsh-reasoner.ts'
@@ -15,6 +16,17 @@ const headers = (key = crypto.randomUUID()) => ({ 'idempotency-key': key })
 const text = (name = 'data.csv', content = 'name,value\n测试,407\n') => ({ name, data: Buffer.from(content).toString('base64') })
 const config = (): ReasoningConfiguration => ({ runtime: { path: '', model: '', version: 0, api_key_env: '' },
   agent: { id: 'orchestrator', version: 0, name: '总控', description: '', role: 'orchestrator', runtime: 'codex_app_server', model: '', enabled: true, agent_md: '', skills: [], prompts: [] } })
+it.each([true, false])('waits for the final IPC write before disconnecting a worker (success=%s)', success => {
+  const send = vi.fn((_data: object, _callback: (error: Error | null) => void) => false)
+  const channel = { send, connected: true, disconnect: vi.fn(), exitCode: 0 }
+  finishWorker({ pages: ['first', 'second'] }, channel)
+  expect(send).toHaveBeenCalledOnce()
+  expect(channel.disconnect).not.toHaveBeenCalled()
+  send.mock.calls[0]![1](success ? null : new Error('pipe closed'))
+  expect(channel.exitCode).toBe(success ? 0 : 1)
+  expect(channel.disconnect).toHaveBeenCalledOnce()
+})
+
 it('uploads immutably, enforces ownership and returns the same upload after a lost receipt', async () => {
   host = clusterHost(); const key = headers(), first = await host.request('POST', 'attachments', text(), key)
   expect(first.status).toBe(200); expect(first.body).toMatchObject({ name: 'data.csv', kind: 'text', bytes: Buffer.from('name,value\n测试,407\n').length })
@@ -25,6 +37,26 @@ it('uploads immutably, enforces ownership and returns the same upload after a lo
   expect(() => host!.store.cluster.attachments.read(first.body.id, 'other-owner')).toThrow('无权')
   expect((await host.request('GET', 'attachments/missing')).status).toBe(404)
   expect((await host.request('POST', 'attachments', text(), { ...headers(), origin: 'https://foreign.example' })).status).toBe(403)
+})
+it('pages only the current owner’s unbound web uploads and rechecks scope on deletion', async () => {
+  host = clusterHost()
+  const files = host.store.cluster.attachments
+  const first = await files.save(text('one.csv'), 'local-owner', crypto.randomUUID())
+  const second = await files.save(text('two.csv'), 'local-owner', crypto.randomUUID())
+  const foreign = await files.save(text('other.csv'), 'other-owner', crypto.randomUUID())
+  const inbox = await files.save(text('in.csv'), 'local-owner', 'qq-image-input:in:1')
+  const outbox = await files.save(text('out.csv'), 'local-owner', 'qq-image-output:out:1')
+  const page = await host.request('GET', 'attachment-drafts?limit=1')
+  expect(page.body).toEqual({ total: 2, next_offset: 1, items: [{ id: second.id, name: second.name, bytes: second.bytes, created_at: second.created_at }] })
+  expect((await host.request('GET', 'attachment-drafts?offset=1')).body.items[0].id).toBe(first.id)
+  expect((await host.request('GET', 'attachment-drafts?limit=0')).status).toBe(400)
+  files.bind([second.id], 'sent-by-another-tab', 'local-owner')
+  for (const file of [second, inbox, outbox]) {
+    expect((await host.request('DELETE', 'attachments/' + file.id, undefined, headers())).status).toBe(409)
+    expect(files.read(file.id, 'local-owner').id).toBe(file.id)
+  }
+  expect((await host.request('DELETE', 'attachments/' + foreign.id, undefined, headers())).status).toBe(404)
+  expect((await host.request('GET', 'attachment-drafts')).body.total).toBe(1)
 })
 it('rejects unsupported, binary, malformed image, encoding, path and oversized inputs before storing them', async () => {
   host = clusterHost()

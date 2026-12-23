@@ -62,6 +62,23 @@ function Test-PortOpen {
     }
 }
 
+function Assert-RunningVersion {
+    param([int]$Port, [string]$ExpectedVersion)
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    $url = "http://127.0.0.1:$Port/orchestrator/api/app-update"
+    while ($timer.Elapsed.TotalSeconds -lt 25) {
+        try {
+            $resp = Invoke-WebRequest -UseBasicParsing -Uri $url -Headers @{ 'x-orchestrator-request' = '1' } -TimeoutSec 3
+            if ($resp.StatusCode -eq 200) {
+                $body = $resp.Content | ConvertFrom-Json
+                if ((Normalize-Version ([string]$body.current_version)) -eq $ExpectedVersion) { return }
+            }
+        } catch {}
+        Start-Sleep -Milliseconds 500
+    }
+    throw "Host ver$ExpectedVersion did not pass health verification on port $Port."
+}
+
 function Stop-OwnedHostOnPort {
     param([int]$Port, [string]$Entrypoint)
     try {
@@ -288,31 +305,12 @@ try {
     $env:CLUSTER_LOCAL_PORT = [string]$port
     $env:CLUSTER_LOCAL_DATA_DIR = $dataDir
 
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $startScript -NoBrowser
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $startScript -NoBrowser -Port $port -DataDirectory $dataDir
     if ($LASTEXITCODE -ne 0) {
         throw "New version failed to start (exit code $LASTEXITCODE)."
     }
 
-    $verified = $false
-    $verifyTimer = [System.Diagnostics.Stopwatch]::StartNew()
-    $verifyUrl = "http://127.0.0.1:$port/orchestrator/api/app-update"
-    while ($verifyTimer.Elapsed.TotalSeconds -lt 25) {
-        try {
-            $resp = Invoke-WebRequest -UseBasicParsing -Uri $verifyUrl -Headers @{ 'x-orchestrator-request' = '1' } -TimeoutSec 3
-            if ($resp.StatusCode -eq 200) {
-                $body = $resp.Content | ConvertFrom-Json
-                if ((Normalize-Version ([string]$body.current_version)) -eq $targetVersion) {
-                    $verified = $true
-                    break
-                }
-            }
-        } catch {}
-        Start-Sleep -Milliseconds 500
-    }
-
-    if (-not $verified) {
-        throw "New version ver$targetVersion did not pass health verification on port $port."
-    }
+    Assert-RunningVersion -Port $port -ExpectedVersion $targetVersion
 
     Write-UpdateStatus -StatusFile $statusFile -State 'succeeded' -FromVersion $fromVersion -TargetVersion $targetVersion -Message "Updated to ver$targetVersion" -BackupDir $backupDir
 
@@ -369,7 +367,11 @@ try {
             }
             $env:CLUSTER_LOCAL_PORT = [string]$port
             $env:CLUSTER_LOCAL_DATA_DIR = $dataDir
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $startScript -NoBrowser | Out-Null
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $startScript -NoBrowser -Port $port -DataDirectory $dataDir | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                throw "Restored version failed to start (exit code $LASTEXITCODE)."
+            }
+            Assert-RunningVersion -Port $port -ExpectedVersion $fromVersion
             Write-UpdateStatus -StatusFile $statusFile -State 'rolled_back' -FromVersion $fromVersion -TargetVersion $targetVersion -ErrorText "Update failed and rolled back to ver$($fromVersion): $failureMessage" -BackupDir $backupDir
         } catch {
             Write-UpdateStatus -StatusFile $statusFile -State 'failed' -FromVersion $fromVersion -TargetVersion $targetVersion -ErrorText "Update failed and rollback errored: $failureMessage / $($_.Exception.Message)" -BackupDir $backupDir

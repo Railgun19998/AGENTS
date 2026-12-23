@@ -690,9 +690,16 @@ export class Conversations {
             }, { actor: chat.owner, idempotency_key: 'invite-planner:' + message.id })
             message.invited_meeting_id = invited.meeting.id
             message.invited_meeting_topic = invitePlanner.data.topic
-            replyText = invited.reused
-              ? `已关联正在进行的会议室讨论「${invited.meeting.title}」。你可以在原对话继续交流，或随时进入会议室查看、插话与停止讨论。`
-              : `已邀请规划 Agent 在会议室讨论「${invited.meeting.title}」。你可以留在当前对话继续工作，或随时进入会议室旁观、插话与停止讨论；讨论结论会作为参考返回本对话，正式计划仍需你确认。`
+            const { title, state } = invited.meeting
+            if (!invited.reused) {
+              replyText = `已邀请规划 Agent 在会议室讨论「${title}」。你可以留在当前对话继续工作，或随时进入会议室旁观、插话与停止讨论。讨论结论会作为参考返回本对话，正式计划仍需你确认。`
+            } else if (state === 'discussing') {
+              replyText = `已关联正在进行的会议室讨论「${title}」。你可以在原对话继续交流，或随时进入会议室查看、插话与停止讨论。`
+            } else if (state === 'paused' || state === 'waiting') {
+              replyText = `已关联会议室「${title}」。请进入会议室${state === 'paused' ? '继续讨论' : '回复提问'}。`
+            } else {
+              replyText = `会议室「${title}」已有相同议题和关注点的讨论记录，可进入查看或补充要求。`
+            }
           }
         }
         message.state = 'replied'; message.reply = replyText; message.replied_at = new Date().toISOString(); this.saveMessage(message)

@@ -3,6 +3,7 @@ import { DshInProcess } from './dsh-reasoner.ts'
 import { dshPlugin } from './dsh-runtime.ts'
 import { randomUUID } from 'node:crypto'
 import type { LiveTurn } from './codex-reasoner.ts'
+import { finishWorker } from '../../infra/worker-reply.ts'
 import { createProgressBroadcast, type ProgressBroadcast } from '../../cluster/progress-broadcast.ts'
 
 /** Redact and bound display updates before crossing the child-process boundary. */
@@ -75,9 +76,9 @@ if (process.send) process.on('message', async (message: any) => {
     process.off('message', receive)
     abort.abort()
     try { await releaseProxy?.() } catch { final = { type: 'error' } }
-    send(final)
+    if (message.keep) send(final)
+    else if (active === abort) finishWorker({ ...final, runId })
     active = undefined
-    if (!message.keep && process.connected) process.disconnect()
   }
 })
 if (process.send) process.once('disconnect', () => active?.abort())

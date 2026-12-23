@@ -1,10 +1,10 @@
-param([switch]$NoBrowser)
+param([switch]$NoBrowser, [ValidateRange(1024, 65535)][int]$Port = 4178, [string]$DataDirectory)
 
 $ErrorActionPreference = 'Stop'
 $projectDir = Split-Path -Parent $PSScriptRoot
 $entrypoint = Join-Path $projectDir '.local-cluster\app\local-host.js'
-$url = 'http://127.0.0.1:4178'
-$mutex = New-Object System.Threading.Mutex($false, 'Local\AGENTS.LocalHost.4178')
+$url = "http://127.0.0.1:$Port"
+$mutex = New-Object System.Threading.Mutex($false, "Local\AGENTS.LocalHost.$Port")
 $locked = $false
 
 function Test-AgentsReady {
@@ -28,8 +28,8 @@ try {
     } else {
         $connection = New-Object System.Net.Sockets.TcpClient
         try {
-            try { $connection.Connect('127.0.0.1', 4178) } catch {}
-            if ($connection.Connected) { throw 'Port 4178 is occupied but AGENTS is not ready. No second instance was started.' }
+            try { $connection.Connect('127.0.0.1', $Port) } catch {}
+            if ($connection.Connected) { throw "Port $Port is occupied but AGENTS is not ready. No second instance was started." }
         } finally { $connection.Dispose() }
 
         if (-not (Test-Path -LiteralPath $entrypoint -PathType Leaf)) {
@@ -38,8 +38,8 @@ try {
         $node = (Get-Command node.exe -ErrorAction Stop).Source
         $logDir = Join-Path $projectDir '.local-cluster\logs'
         New-Item -ItemType Directory -Path $logDir -Force | Out-Null
-        $env:CLUSTER_LOCAL_PORT = '4178'
-        $env:CLUSTER_LOCAL_DATA_DIR = Join-Path $projectDir '.local-cluster\data'
+        $env:CLUSTER_LOCAL_PORT = [string]$Port
+        $env:CLUSTER_LOCAL_DATA_DIR = if ($DataDirectory) { [System.IO.Path]::GetFullPath($DataDirectory) } else { Join-Path $projectDir '.local-cluster\data' }
         $service = Start-Process -FilePath $node -ArgumentList ('"' + $entrypoint + '"') `
             -WorkingDirectory $projectDir -WindowStyle Hidden -PassThru `
             -RedirectStandardOutput (Join-Path $logDir 'host.out.log') `

@@ -8,6 +8,8 @@ export function migrateCluster(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS cluster_attachment (id TEXT PRIMARY KEY, owner TEXT NOT NULL, group_id TEXT, value TEXT NOT NULL, data BLOB NOT NULL, text TEXT, pages TEXT, upload_key TEXT, UNIQUE(owner,upload_key));
     CREATE INDEX IF NOT EXISTS cluster_attachment_group ON cluster_attachment(group_id);
     CREATE TABLE IF NOT EXISTS cluster_task_group (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS cluster_stage_approvals ON cluster_task_group(json_extract(value,'$.owner'))
+      WHERE json_extract(value,'$.stage') IN ('awaiting_plan_approval','awaiting_execution_approval');
     CREATE TABLE IF NOT EXISTS cluster_plan (id TEXT PRIMARY KEY, group_id TEXT NOT NULL, value TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS cluster_plan_group ON cluster_plan(group_id);
     CREATE TABLE IF NOT EXISTS cluster_envelope (id TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -19,6 +21,16 @@ export function migrateCluster(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS cluster_event_participants ON cluster_event(group_id, seq)
       WHERE value ->> '$.type' IN ('collaboration.command','collaboration.started','collaboration.reply');
     CREATE TABLE IF NOT EXISTS cluster_command (actor TEXT NOT NULL, key TEXT NOT NULL, hash TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(actor, key));
+    CREATE INDEX IF NOT EXISTS qq_inbound_waiting ON kv(json_extract(value,'$.generation'),key)
+      WHERE key GLOB 'qq-inbound:*' AND COALESCE(json_extract(value,'$.handled'),0)=0;
+    CREATE INDEX IF NOT EXISTS qq_pending_cards ON kv(key) WHERE key GLOB 'qq-delivery:*'
+      AND json_extract(value,'$.state')='pending' AND json_extract(value,'$.approval_id') IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS qq_open_approvals ON kv(key)
+      WHERE key GLOB 'qq-approval:*' AND json_extract(value,'$.state')='pending';
+    CREATE INDEX IF NOT EXISTS qq_approval_snapshot ON kv(json_extract(value,'$.generation'),json_extract(value,'$.snapshot'))
+      WHERE key GLOB 'qq-approval:*';
+    CREATE INDEX IF NOT EXISTS token_call_task_time ON kv(json_extract(value,'$.task_id'),json_extract(value,'$.started_at'))
+      WHERE key GLOB 'cluster-token-call:*';
   `)
 }
 export function clusterRepository(db: DatabaseSync, release?: (scope: string) => void): ClusterRepository {

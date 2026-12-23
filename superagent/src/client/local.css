@@ -418,13 +418,18 @@ button { font-family: inherit; }
   white-space: nowrap;
 }
 .fc-deleted-project-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; flex-wrap: wrap; }
+.fc-deleted-project-actions .dt-btn.fc-project-restore { color: var(--fc-accent); border-color: var(--fc-accent-border); }
 .fc-workspace .fc-btn-danger-outline { color: #cf1322; border-color: rgba(207, 19, 34, 0.28); }
 .fc-workspace .fc-btn-danger-outline:hover { color: #cf1322; border-color: #ff4d4f; background: rgba(255, 77, 79, 0.08); }
 :root[data-cluster-theme='dark'] .fc-workspace .fc-btn-danger-outline { color: #ff7875; border-color: rgba(255, 120, 117, 0.32); }
 :root[data-cluster-theme='dark'] .fc-workspace .fc-btn-danger-outline:hover { color: #ff9c9a; border-color: #ff7875; background: rgba(255, 77, 79, 0.14); }
-@media (max-width: 640px) {
+@media (max-width: 960px) {
   .fc-deleted-project-row { flex-wrap: wrap; align-items: flex-start; padding: 14px 16px; }
   .fc-deleted-project-actions { width: 100%; justify-content: flex-end; }
+}
+@media (max-width: 420px) {
+  .fc-deleted-project-actions .dt-btn { padding-inline: 8px; flex: 1 0 auto; }
+  .fc-deleted-project-actions .dt-btn-icon { display: none; }
 }
 .fc-project-heading h1 { font-size: 20px; font-weight: 600; margin: 0; letter-spacing: -0.01em; }
 
