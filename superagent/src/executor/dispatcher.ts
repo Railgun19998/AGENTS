@@ -516,6 +516,10 @@ export class NativeDispatcher {
     })
     let check = () => ''
     let violation = '', exitUnknown = false, started = false
+    const writes: (() => void)[] = []
+    const finishWrites = () => {
+      for (const finish of writes.splice(0)) finish()
+    }
     const saveRecovery = (error: unknown) => {
       const observed = files?.finish()
       const recovery = audit.result(error, !!observed?.files.length)
@@ -557,9 +561,10 @@ export class NativeDispatcher {
       const writing = writePaths(step, readOnly)
       if (independentVerification(step) && writing.some(path => delivery.candidates(group.id).some(file => file.path && pathsOverlap(projectFileScope(envelope.working_directory, path), projectFileScope(envelope.working_directory, file.path)))))
         throw new ClusterError(409, 'verifier_changed_artifacts', '验证步骤的写入声明与被验收成果重叠，请仅声明独立报告路径。')
-      for (const target of this.store.cluster.groups.list()) {
+      if (writing.length) for (const target of this.store.cluster.groups.list()) {
         const scope = target.envelope_id && this.store.cluster.envelopes.get(target.envelope_id)
-        if (scope && resolve(scope.working_directory).toLowerCase() === resolve(envelope.working_directory).toLowerCase()) delivery.beginWrite(target.id, writing)
+        if (scope && canonical(scope.working_directory) === canonical(envelope.working_directory))
+          writes.push(delivery.beginWrite(target.id, writing, assignment.reworkFeedback ? ticketId : undefined))
       }
       new TaskMemory(this.store).recordWorker(ticketId, assignmentId, 'file-handoff', 'file.handoff', JSON.stringify({ inputs: handoff, write_paths: writing }))
       const dependencies = group.ticket_ids.flatMap(id => {
@@ -595,7 +600,7 @@ export class NativeDispatcher {
         network_access: envelope.network_access ?? false, external_data: envelope.external_data }, dependencies, memory,
         file_handoff: handoff, file_writes: scratch ? [...writing, scratch.relative] : writing, delivery_candidates: deliveryCandidates,
         instruction: instruction + (scratch ? ' 在项目相对路径 verify_scratch_dir 内独立编写、修改并运行正常、边界和反例测试，确认实际用例数大于零，记录输入、预期、实际与复现方法。仅此临时区允许测试写入，退出后自动清理，不提交临时文件，不启动后台进程。' : '') +
-          ' 文件交接以 file_handoff 的路径、revision 和摘要为准；在原路径继续编辑，结束前在 delivery.files 提交 output_files 声明的文件。文件工具使用 path，容器命令使用 command_path。只写 file_writes 范围；发现其他改动应报告并补登记。独立验收步骤不修改被验收文件，独立报告仅在计划批准的路径生成。' })
+          ' 文件交接以 file_handoff 的路径、revision 和摘要为准。制作步骤在原路径继续编辑，结束前在 delivery.files 提交 output_files 声明的文件。文件工具使用 path，容器命令使用 command_path。只写 file_writes 范围，发现其他改动应报告并补登记。独立验收步骤不修改被验收文件，独立报告仅在计划批准的 write_paths 路径生成，在 summary 中说明，delivery.files 保持为空。' })
       const agyImages = !readOnly && configuration.agent.runtime === 'antigravity_cli' && (envelope.network_access ?? false)
         ? new AgyNativeImageCapture() : undefined
       const session: NativeSession = { scope_id: group.id + ':' + assignmentId, directory: envelope.working_directory, read_only: readOnly,
@@ -646,6 +651,7 @@ export class NativeDispatcher {
         { ...configuration, task_id: group.id, ticket_id: ticketId, context_protocol: [configuration.context_protocol, VISUAL_PROTOCOL].filter(Boolean).join('\n'), attachments: [] }, session])
       const changes = files.finish()
       violation = check()
+      finishWrites()
       if (abort.signal.aborted || this.closed || !stillAuthorized()) return
       const output = OUTPUT.parse(result.output)
       if (output.state !== 'ready') saveRecovery(output.summary)
@@ -702,6 +708,8 @@ export class NativeDispatcher {
       if (!abort.signal.aborted && !this.closed && stillAuthorized())
         this.block(ticketId, assignmentId, violation || `${error instanceof ClusterError || error instanceof Error && /^(Codex|AGY|DSH|模型 API|原生|工作项)/.test(error.message) ? (error as Error).message + ' ' : ''}原生调用未确认成功，可能存在部分操作；请检查原生会话与文件后明确恢复或重新规划。`)
     } finally {
+      // On an unknown exit keep acceptance suspended. An ordinary failure still releases untouched files.
+      if (!exitUnknown) finishWrites()
       if (scratch) {
         try {
           if (exitUnknown) throw new Error('无法确认退出')

@@ -3,6 +3,7 @@ import { existsSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { runtimePool } from './runtime-pool.ts'
+import { purgeTurnRecords } from './store.ts'
 import { z } from 'zod'
 import type { Store } from '../app/store.ts'
 import type { Effects } from '../app/effects.ts'
@@ -172,11 +173,10 @@ function remove(store: Store, m: Meeting) {
   if (m.state === 'discussing') conflict('请先暂停讨论再删除。')
   store.delete(rooms(m.id))
   store.delete(queuedSeq(m.id))
-  store.delete('assistant-message-seq:' + m.id)
+  purgeTurnRecords(store, m.id)
   store.db.prepare("DELETE FROM effect WHERE kind='meeting' AND key=?").run(m.id)
   if (!store.cluster.groups.get(m.id)) store.db.prepare('DELETE FROM cluster_memory_entry WHERE group_id=?').run(m.id)
-  for (const prefix of ['attachment-run:', 'attachment-prelude:', 'cluster-runtime-session:', 'cluster-runtime-generation:',
-    'meeting-queued:', 'meeting-guidance:', 'assistant-message:', 'output-input:'])
+  for (const prefix of ['meeting-queued:', 'meeting-guidance:'])
     for (const key of store.keys(prefix + m.id + ':')) store.delete(key)
   store.afterCommit(store.cluster.attachments.purgeScope(m.id, m.owner))
 }
@@ -830,7 +830,7 @@ export class Meetings {
       const historyEnabled = !saved && hasProjectHistory(this.store, { id: scope, owner: m.owner, project_id: m.project_id })
       const memoryOpt = historyEnabled ? { history: new ProjectHistory(this.store, projectMemory), id: scope, owner: m.owner, search: true } : undefined
       const base = saved ? reasoner(agent.runtime, false) : persistentReasoner(this.store, `${m.id}:${m.speaker}`, reasoner(agent.runtime, !!native))
-      const withAttachments = attachmentReasoner(this.store, scope, m.owner, turn, base)
+      const withAttachments = attachmentReasoner(this.store, scope, m.owner, turn, base, probe)
       const scopeHash = digest(task?.envelope ?? {})
       const checkLive = () => {
         live()

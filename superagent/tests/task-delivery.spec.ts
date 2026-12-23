@@ -111,6 +111,58 @@ async function run(worker = adapter(), steps?: PlanStep[]) {
   const detail = h.prepare(steps); h.effects.start(); await h.effects.idle()
   return { ...h, id: detail.task.id, final: h.engine.taskGroup(detail.task.id, 'local-owner') }
 }
+it.each([false, true])('delivers only the requested files and explicitly dependent summary snapshots to structured reviewers (mixed %s)', async mixed => {
+  const received: Record<string, string[]> = {}
+  const worker = adapter()
+  const producer = (id: string): PlanStep => ({ id, role: 'executor', title: id, acceptance: id, depends_on: [], input_files: [], output_files: [], write_paths: [] })
+  const h = await run({ run: async (...args) => {
+    const context = JSON.parse(args[1]), id = context.work_item.id
+    if (id === 'one' || id === 'two') return response({ state: 'ready', summary: '文字报告 ' + id })
+    if (id === 'make') {
+      writeFileSync(join(args[5]!.directory, 'result.csv'), '1,2')
+      return response({ state: 'ready', summary: '生成结果', delivery: { files: [{ path: 'result.csv', name: 'result.csv' }], checks: [] } })
+    }
+    received[id] = context.delivery_candidates.map((file: any) => file.path ?? file.report_text)
+    return worker.run(...args)
+  } }, [producer('one'), producer('two'),
+    ...(mixed ? [{ ...producer('make'), output_files: ['result.csv'], write_paths: ['result.csv'] }] : []),
+    { ...producer('checkOne'), role: 'verifier', depends_on: mixed ? ['one', 'make'] : ['one'],
+      input_files: mixed ? [{ from_step: 'make', path: 'result.csv' }] : [] },
+    { ...producer('checkTwo'), role: 'verifier', depends_on: ['two'] }])
+  expect(received.checkOne).toEqual(mixed ? ['result.csv', '文字报告 one'] : ['文字报告 one'])
+  expect(received.checkTwo).toEqual(['文字报告 two'])
+  expect(h.final.task.stage, h.final.task.blocker).toBe('completed')
+})
+it.each(['failure', 'restored', 'unknown'])('suspends accepted downloads across tasks until safe writer exit (%s)', async scenario => {
+  const worker = adapter()
+  let start!: () => void, release!: () => void
+  const entered = new Promise<void>(resolve => { start = resolve }), running = new Promise<void>(resolve => { release = resolve })
+  const h = await run({ run: async (...args) => {
+    if (JSON.parse(args[1]).work_item.id !== 'writer') return worker.run(...args)
+    start(); await running
+    throw new Error(scenario === 'unknown' ? '无法确认退出' : 'controlled failure')
+  } })
+  const delivery = new TaskDelivery(h.store, () => new Date().toISOString())
+  const first = h.final.delivery!.artifacts[0]!, path = join(h.directory, first.path!)
+  const download = () => delivery.content(h.id, first.id, 'local-owner', false, false, first.revision, undefined, true)
+  const writer = h.prepare([{ ...productionOnly[0]!, id: 'writer', write_paths: ['.'] }])
+  try {
+    await entered
+    expect(h.engine.taskGroup(h.id, 'local-owner').delivery!.artifacts[0]!.file!.error_code).toBe('editing')
+    await expect(download()).rejects.toMatchObject({ code: 'verification_required' })
+    if (scenario === 'restored') {
+      const original = readFileSync(path)
+      writeFileSync(path, 'different'); delivery.refresh(h.id)
+      writeFileSync(path, original); delivery.refresh(h.id)
+    }
+  } finally { release() }
+  await h.effects.idle()
+  expect(h.engine.taskGroup(writer.task.id, 'local-owner').task.stage).toBe('waiting_input')
+  if (scenario === 'failure') {
+    const file = await download() as StreamFileResponse
+    try { expect(file.headers['x-agents-file-version']).toBe('verified') } finally { await file.close() }
+  } else await expect(download()).rejects.toMatchObject({ code: 'verification_required' })
+})
 it('automatically completes independently checked files atomically without inventing a user approval; dispatch replay is idempotent', async () => {
   const h = await run(), detail = h.final
   expect(detail.task.stage).toBe('completed'); expect(detail.grant!.revoked_at).toBeTruthy()

@@ -40,6 +40,7 @@ export function useMessageOutbox() {
       update(rows => rows.map(entry => entry.message.key !== 'outgoing:' + key ? entry : { ...entry, message: { ...entry.message,
         submission: { ...entry.message.submission!, state: 'failed' }, status, busy: false } }))
     },
+    discard(key: string) { update(rows => rows.filter(entry => entry.message.key !== 'outgoing:' + key)) },
     merge(saved: ChatMessage[], scope: string) { return mergeOutgoingMessages(saved, entries.filter(entry => entry.scope === scope).map(entry => entry.message)) },
   }
 }

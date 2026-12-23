@@ -1,6 +1,8 @@
 /** GitHub Release / mirror incremental patch checks, verified downloads, and external applier handoff. */
 import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
+import { Transform } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import { copyFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fetch as undiciFetch, type Dispatcher } from 'undici'
@@ -582,26 +584,24 @@ export class AppUpdater {
       this.progress = { downloaded: 0, total }
 
       const hasher = createHash('sha256')
-      const writer = createWriteStream(patchZip, { flags: 'w' })
       let downloaded = 0
-      try {
-        for await (const chunk of response.body) {
-          const buf = Buffer.from(chunk)
-          downloaded += buf.length
+      const report = (bytes: number) => { this.progress = { downloaded: bytes, total } }
+      const meter = new Transform({
+        transform(chunk: Buffer, _encoding, done) {
+          downloaded += chunk.length
           if (downloaded > MAX_PATCH_BYTES) {
-            throw new ClusterError(503, 'update_patch_too_large', '补丁包体积超过 100 MiB 安全上限。')
+            done(new ClusterError(503, 'update_patch_too_large', '补丁包体积超过 100 MiB 安全上限。'))
+            return
           }
-          hasher.update(buf)
-          if (!writer.write(buf)) await new Promise<void>(resolveWrite => writer.once('drain', resolveWrite))
-          this.progress = { downloaded, total }
-        }
-        await new Promise<void>((resolveEnd, rejectEnd) => {
-          writer.on('error', rejectEnd)
-          writer.end(() => resolveEnd())
-        })
+          hasher.update(chunk)
+          report(downloaded)
+          done(null, chunk)
+        },
+      })
+      try {
+        await pipeline(response.body, meter, createWriteStream(patchZip, { flags: 'w' }))
       } catch (error) {
-        writer.destroy()
-        rmSync(patchZip, { force: true })
+        try { rmSync(patchZip, { force: true }) } catch { /* Keep the original error. The next attempt recreates staging. */ }
         throw error
       }
 

@@ -59,6 +59,8 @@ export const PlanSchema = z.object({ expected_version: version, steps: z.array(z
     }
     if (independentVerification(step) && step.write_paths?.some(write => write === '.' || step.input_files?.some(file => file.path === write || file.path.startsWith(write + '/'))))
       ctx.addIssue({ code: 'custom', message: '独立验证角色不能声明写入被验收成果', path: ['steps', index, 'write_paths'] })
+    if (independentVerification(step) && step.output_files?.length)
+      ctx.addIssue({ code: 'custom', message: '独立验收步骤的 output_files 必须为空，独立报告路径仅填入 write_paths', path: ['steps', index, 'output_files'] })
     for (const file of step.input_files ?? []) {
       const reachable = (id: string, seen = new Set<string>()): boolean => {
         if (seen.has(id)) return false

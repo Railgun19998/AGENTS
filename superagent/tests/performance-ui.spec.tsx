@@ -3,7 +3,8 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { TaskConversation } from '../src/client/agents.tsx'
+import { GroupChatMessages, TaskConversation } from '../src/client/agents.tsx'
+import { MeetingNavigation } from '../src/client/meeting-mentions.ts'
 import { PanelProvider } from '../src/client/provider.tsx'
 import { MessageContent } from '../src/client/message-content.tsx'
 import * as markdown from '../src/client/markdown.ts'
@@ -33,6 +34,55 @@ it('shares one event-free task snapshot between progress, approvals, composer an
   await act(async () => { await vi.advanceTimersByTimeAsync(1000) }); await flush()
   expect(detailReads()).toHaveLength(2)
   expect(document.querySelector('[aria-label="任务消息"]')).toBeTruthy()
+})
+it('refreshes the shared live task once for a send and once for a withdrawal', async () => {
+  const task = host.engine.createTaskGroup({ title: '队列', goal: '合成检查' }, { actor: 'local-owner', idempotency_key: 'send-refresh' }).task
+  host.orchestrator.close()
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><TaskConversation id={task.id} compose /></PanelProvider>)); await flush()
+  const field = container.querySelector<HTMLTextAreaElement>('[aria-label="任务消息"] textarea')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, '保留在队列中')
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const reads = () => requests.filter(path => path.endsWith('/task-groups/' + task.id + '?view=live')).length
+  expect(reads()).toBe(1)
+  await act(async () => field.form!.requestSubmit()); await flush()
+  expect(reads()).toBe(2)
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="撤回排队消息"]')!.click()); await flush()
+  expect(reads()).toBe(3)
+  expect(container.querySelector('.fc-queued-message')).toBeNull()
+})
+it('shares repeated invitations, retries a temporarily unavailable host and stops after confirmed meeting deletion', async () => {
+  const original = fetch
+  let reads = 0
+  vi.stubGlobal('fetch', async (path: string, init: RequestInit = {}) => {
+    if (!path.endsWith('/meetings/shared')) return original(path, init)
+    reads++
+    if (reads === 1) return new Response('', { status: 404 })
+    if (reads === 2) return Response.json({ id: 'shared', state: 'discussing', title: '重复邀请', version: 1 })
+    return original(path, init)
+  })
+  const messages = [1, 2].map(order => ({ key: 'invite-' + order, order, at: new Date().toISOString(), author: '总控', kind: '总控回复',
+    source: '测试', text: '发起讨论', invitedMeeting: { projectId: 'fixture-project', id: 'shared' } }))
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}>
+    <MeetingNavigation.Provider value={{ room: vi.fn(), runtime: vi.fn() }}>
+      <GroupChatMessages id="chat" messages={messages} />
+    </MeetingNavigation.Provider>
+  </PanelProvider>)); await flush()
+  expect(reads).toBe(1)
+  expect(container.querySelectorAll('[data-meeting-state="loading"]')).toHaveLength(2)
+  await act(async () => { await vi.advanceTimersByTimeAsync(2000) }); await flush()
+  expect(reads).toBe(2)
+  expect(container.querySelectorAll('[data-meeting-state="discussing"]')).toHaveLength(2)
+  expect(container.textContent).toContain('进入会议室')
+  await act(async () => { await vi.advanceTimersByTimeAsync(2000) }); await flush()
+  expect(container.querySelectorAll('[data-meeting-state="deleted"]')).toHaveLength(2)
+  expect(container.textContent).toContain('会议已删除')
+  expect(container.textContent).not.toContain('进入会议室')
+  expect(container.textContent).not.toContain('停止讨论')
+  await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+  await act(async () => { await vi.advanceTimersByTimeAsync(30000) }); await flush()
+  expect(reads).toBe(3)
 })
 it('backs off ended tasks, refreshes immediately on visibility and resumes fast polling after a new stage', async () => {
   const task = host.engine.createTaskGroup({ title: '结束后刷新', goal: '合成检查' }, { actor: 'local-owner', idempotency_key: 'idle' }).task

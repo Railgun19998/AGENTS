@@ -30,6 +30,11 @@ const messageKey = (scope: string, id: string) => `assistant-message:${scope}:${
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 export const getOutputInput = (store: Store, scope: string, id: string) => store.get<OutputInput>(inputKey(scope, id))
 export function assistantMessages(store: Store, scope: string, input?: string): AssistantMessage[] {
+  const ids = input && getOutputInput(store, scope, input)?.message_ids
+  if (ids) return ids.map(id => store.get<AssistantMessage>(messageKey(scope, id)))
+    .filter((message): message is AssistantMessage => !!message && message.scope === scope && message.input_id === input)
+    .sort((a, b) => a.seq - b.seq)
+  // Unfiltered history and old rows without an input index.
   return store.keys(`assistant-message:${scope}:`).map(key => store.get<AssistantMessage>(key)!)
     .filter(message => !input || message.input_id === input).sort((a, b) => a.seq - b.seq)
 }
@@ -66,7 +71,8 @@ export function recordAssistantFinal(store: Store, scope: string, inputId: strin
     const clock = 'assistant-message-seq:' + scope, seq = (store.get<number>(clock) ?? 0) + 1
     store.set(clock, seq)
     const now = new Date().toISOString(), input = getOutputInput(store, scope, inputId)
-    for (const open of assistantMessages(store, scope, inputId)) if (open.state === 'streaming') { open.state = 'interrupted'; open.revision++; saveMessage(store, open) }
+    // Streaming messages always register their input before publishing.
+    if (input) for (const open of assistantMessages(store, scope, inputId)) if (open.state === 'streaming') { open.state = 'interrupted'; open.revision++; saveMessage(store, open) }
     const message: AssistantMessage = { id, scope, input_id: inputId, parent_input_id: inputId, run_id: input?.run_id ?? 'final', seq,
       revision: 1, action_id: 'final', action_revision: 0, text, blocks, state: 'completed', kind: 'final', completes_input: true, created_at: now, completed_at: now }
     saveMessage(store, message)

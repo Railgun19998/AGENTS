@@ -1,7 +1,19 @@
 /** Additive schema 12 tables in the existing orchestrator database, never a second task store. */
 import type { DatabaseSync } from 'node:sqlite'
+import type { Store } from '../app/store.ts'
 import { TaskAttachments } from './attachments.ts'
 import type { ClusterEvent, ClusterRepository, ExecutionEnvelope, ExecutionGrant, PlanRevision, StageApproval, TaskGroup, TaskGroupDetail, TaskProject } from './model.ts'
+
+/** Remove per-turn data in the same transaction as the owning chat, meeting or task. */
+export function purgeTurnRecords(store: Store, scope: string): void {
+  store.delete('assistant-message-seq:' + scope)
+  for (const prefix of ['assistant-message:', 'output-input:', 'attachment-run:', 'attachment-prelude:',
+    'cluster-runtime-session:', 'cluster-runtime-generation:']) {
+    const start = prefix + scope + ':'
+    for (const key of store.keys(start)) if (key.startsWith(start)) store.delete(key)
+  }
+  store.db.prepare("DELETE FROM effect WHERE kind='attachment_read' AND json_extract(value,'$.scope')=?").run(scope)
+}
 
 export function migrateCluster(db: DatabaseSync): void {
   db.exec(`

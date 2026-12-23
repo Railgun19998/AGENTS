@@ -192,13 +192,20 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
     if (!terminal && !signal.aborted) child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message as object }) + '\n',
       error => { if (error) fail('原生 AGY 输入连接断开。') })
   }
-  const rpc = (method: string, params: unknown, receiptMs?: number): Promise<any> => new Promise((resolve, reject) => {
+  const rpc = (method: string, params: unknown, steering?: { timeoutMs: number; seqAtSteer: number }): Promise<any> => new Promise((resolve, reject) => {
     if (terminal) { reject(failure ?? new Error('原生 AGY 会话已结束。')); return }
     const id = ++conn.sequence
-    const timer = receiptMs === undefined ? undefined : setTimeout(() => {
+    const timer = !steering ? undefined : setTimeout(() => {
       if (pending.delete(id)) reject(new Error('AGY 引导确认超时。'))
-    }, receiptMs)
-    pending.set(id, { resolve(value) { clearTimeout(timer); resolve(value) }, reject(error) { clearTimeout(timer); reject(error) } })
+    }, steering.timeoutMs)
+    pending.set(id, {
+      resolve(value) {
+        clearTimeout(timer)
+        // readline may deliver several frames before a promise callback runs. Preserve their wire order.
+        resolve(steering ? { result: value, late: primaryEnded && progressSeq === steering.seqAtSteer } : value)
+      },
+      reject(error) { clearTimeout(timer); reject(error) },
+    })
     try { send({ id, method, params }) } catch { fail('原生 AGY 输入连接断开。') }
   })
   const activity = () => {
@@ -491,10 +498,10 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
       const confirmation: Promise<SteeringAck> = rpc('session/prompt', { sessionId: thread, prompt: [
         { type: 'text', text: attachmentText(text, attachments) },
         ...attachmentImages(attachments).map(file => ({ type: 'image', mimeType: file.media_type, data: file.data })),
-      ] }, options.steering_timeout_ms ?? 90_000).then(result => {
+      ] }, { timeoutMs: options.steering_timeout_ms ?? 90_000, seqAtSteer }).then(({ result, late }) => {
         if (result?.stopReason !== 'end_turn' || result.sessionId !== undefined && result.sessionId !== thread)
           return { state: 'unknown' as const, code: 'receipt_mismatch', message: 'AGY 未返回有效引导回执，结果未知；未自动重发。' }
-        if (primaryEnded && progressSeq === seqAtSteer) {
+        if (late) {
           pendingGuidanceReplies = Math.max(0, pendingGuidanceReplies - 1)
           return { state: 'rejected' as const, code: 'turn_ended', message: '原 AGY 轮次在引导生效前已结束，将自动转为下一轮排队。' }
         }

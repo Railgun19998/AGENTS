@@ -61,7 +61,7 @@ export class TaskDelivery {
     const group = this.repo.cluster!.groups.get(ticket.cluster!.taskGroupId)!
     if (!ticket.assignments.at(-1)?.reworkFeedback) return []
     return this.candidates(group.id).filter(file => {
-      if (!file.file || group.rework?.invalidated.includes(file.id) || file.ticket_id !== ticket.id || file.plan_hash !== ticket.cluster!.planHash
+      if (!file.file || file.file.invalidated_at !== undefined || group.rework?.invalidated.includes(file.id) || file.ticket_id !== ticket.id || file.plan_hash !== ticket.cluster!.planHash
         || !ticket.assignments.some(a => a.id === file.assignment_id && a.state === 'ended' && a.report?.state === 'ready')) return false
       const current = fingerprint(this.path(group, file))
       return current.sha256 === file.sha256 && current.bytes === file.bytes
@@ -94,14 +94,6 @@ export class TaskDelivery {
           name: block.name, artifact_id: block.artifact_id }] : [])
       if (files.length > 24) throw new ClusterError(400, 'delivery_limit', '单次成果最多 24 个文件。')
       const retained = this.unchangedOutputs(ticket)
-      for (const prior of retained) {
-        const file = state.artifacts.find(a => a.id === prior.id)!.file!
-        if (group.rework?.before.includes(prior.id) && file.error_code === 'editing') {
-          file.state = 'ready'
-          delete file.error_code
-          delete file.invalidated_at
-        }
-      }
       const sources = files.length || retained.length ? files : [{ path: '', name: ticket.title + '.txt' }]
       for (const source of sources) {
         // Replaying the same native result must not make new versions or replace verification evidence.
@@ -173,6 +165,8 @@ export class TaskDelivery {
   private mark(taskId: string, id: string, status: FileState, error?: string, observed?: string, identity?: string): void {
     const state = this.state(taskId), artifact = state.artifacts.find(file => file.id === id)
     if (artifact?.file) {
+      // A refresh or download cannot release another assignment's write reservation.
+      if (artifact.file.error_code === 'editing' && error !== 'hash_mismatch' && status !== 'missing') return
       artifact.file = { ...artifact.file, state: status, error_code: error,
         ...(observed ? { observed_sha256: observed } : {}), ...(identity ? { observed_identity: identity } : {}),
         ...(['dirty', 'missing'].includes(status) || error === 'editing' ? { invalidated_at: artifact.file.invalidated_at ?? (this.now() || new Date().toISOString()) } : {}) }
@@ -205,11 +199,40 @@ export class TaskDelivery {
     }
     return matched
   }
-  /** Editing revokes acceptance before the native process obtains write responsibility. */
-  beginWrite(taskId: string, paths: string[]): void {
+  /** Suspend acceptance under the write lock. Only this assignment can release untouched versions. */
+  beginWrite(taskId: string, paths: string[], reworkingTicket?: string): () => void {
     const group = this.repo.cluster!.groups.get(taskId)!, envelope = this.repo.cluster!.envelopes.get(group.envelope_id!)!
-    for (const artifact of this.candidates(taskId)) if (artifact.file && paths.some(path => pathsOverlap(projectFileScope(envelope.working_directory, path), projectFileScope(envelope.working_directory, artifact.file!.relative_path))))
-      this.mark(taskId, artifact.id, 'checking', 'editing')
+    const scopes = paths.map(path => projectFileScope(envelope.working_directory, path))
+    const held = this.candidates(taskId).filter(artifact => artifact.file && artifact.file.invalidated_at === undefined &&
+      scopes.some(scope => pathsOverlap(scope, projectFileScope(envelope.working_directory, artifact.file!.relative_path))))
+    for (const artifact of held) this.mark(taskId, artifact.id, 'checking', 'editing')
+    return () => {
+      if (!held.length) return
+      const state = this.state(taskId)
+      for (const prior of held) {
+        const current = state.artifacts.find(file => file.id === prior.id)
+        if (current?.file?.error_code !== 'editing' || !prior.file) continue // A mismatch or deletion already invalidated it.
+        const reservation = current.file
+        try {
+          const path = this.path(group, prior), identity = fileIdentity(path)
+          // The original producer may explicitly resubmit identical bytes in a rework round.
+          // Other writers must also leave the registered file identity unchanged.
+          if (identity === prior.file.observed_identity || prior.ticket_id === reworkingTicket) {
+            const actual = fingerprint(path)
+            if (actual.bytes === prior.bytes && actual.sha256 === prior.sha256 && fileIdentity(path) === identity) {
+              current.file = { ...prior.file, observed_identity: identity }
+              continue
+            }
+          }
+          reservation.state = 'dirty'
+          reservation.error_code = 'verification_invalidated'
+        } catch (error) {
+          reservation.error_code = fileError(error).code
+          reservation.state = reservation.error_code === 'not_found' ? 'missing' : 'dirty'
+        }
+      }
+      this.save(taskId, state)
+    }
   }
   inputs(taskId: string, step: PlanStep): DeliveryArtifact[] {
     const group = this.repo.cluster!.groups.get(taskId)!, plan = this.repo.cluster!.plans.get(group.plan_id!)!, state = this.state(taskId)
@@ -217,13 +240,17 @@ export class TaskDelivery {
     const upstream = new Set<string>()
     const visit = (id: string) => { for (const dependency of plan.steps.find(item => item.id === id)?.depends_on ?? []) if (!upstream.has(dependency)) { upstream.add(dependency); visit(dependency) } }
     visit(step.id)
-    const requested = step.input_files
+    const requested = step.input_files, candidates = this.candidates(taskId)
     const files = requested ? requested.map(input => {
       const expected = normalizeFilePath(input.path).toLowerCase()
-      const file = this.candidates(taskId).findLast(file => file.plan_hash === plan.hash && sourceStep(file) === input.from_step && file.path?.toLowerCase() === expected)
+      const file = candidates.findLast(file => file.plan_hash === plan.hash && sourceStep(file) === input.from_step && file.path?.toLowerCase() === expected)
       if (!file) throw new ClusterError(409, 'handoff_not_ready', `上游尚未登记输入文件“${input.path}”。`)
       return file
-    }) : this.candidates(taskId).filter(file => independentVerification(step) || upstream.has(sourceStep(file) ?? ''))
+    }) : candidates.filter(file => independentVerification(step) || upstream.has(sourceStep(file) ?? ''))
+    // Structured plans always specify input_files. Summary snapshots have no path to put in it.
+    if (requested && independentVerification(step)) files.push(...candidates.filter(file =>
+      !file.path && file.source_key === 'report:' + file.ticket_id && file.plan_hash === plan.hash &&
+      group.ticket_ids.includes(file.ticket_id) && step.depends_on.includes(sourceStep(file) ?? '')))
     const selected = [...new Map([...files, ...state.artifacts.filter(file => step.reuse_artifact_ids?.includes(file.id))].map(file => [file.id, file])).values()]
     if (selected.length > 100) throw new ClusterError(409, 'budget_exhausted', '交接文件过多，请在计划中明确本步骤需要的输入文件。')
     return selected

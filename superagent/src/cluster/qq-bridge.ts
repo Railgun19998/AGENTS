@@ -444,7 +444,8 @@ export class QQBridge {
     const identity: CommandIdentity = { actor: this.owner, idempotency_key: 'qq-inbound:' + row.id }
     if (row.target.kind === 'chat') {
       const page = this.orchestrator.conversations.send(row.target.id, { text, attachment_ids: row.attachment_ids, reference_attachment_ids: row.reference_attachment_ids, delivery: row.delivery }, identity)
-      const message = page.messages.at(-1)!
+      const message = page.sent_message_id && this.store.get<ConversationMessage>('master-chat-message:' + row.target.id + ':' + page.sent_message_id)
+      if (!message) throw new ClusterError(409, 'message_missing', '无法确认 QQ 消息对应的对话记录。')
       row.message_id = message.id
       saveConversationMessage(this.store, { ...message, qq: { inbound_id: row.id } })
     } else {

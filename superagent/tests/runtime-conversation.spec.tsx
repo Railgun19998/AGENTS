@@ -219,6 +219,46 @@ it('retries an unconfirmed message from its row while preserving a newer draft',
   expect([...container.querySelectorAll('.fc-chat-log .is-user .fc-message-body')].filter(body => body.textContent === '需要查询原回执的消息')).toHaveLength(1)
 })
 
+it.each([false, true])('retries a lost receipt after a second send without aliasing the newer row (legacy=%s)', async legacy => {
+  const created = await host.request('POST', 'conversations', { text: '原聊天' }, { 'idempotency-key': 'retry-before-another-send' })
+  const id = created.body.conversation.id
+  await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages[0]?.state).toBe('replied'))
+  await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}><WorkspacePage conversationId={id} onSelect={() => {}} /></PanelProvider>)); await flush()
+  const field = container.querySelector<HTMLTextAreaElement>('textarea')!
+  const submit = async (text: string) => {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, text)
+      field.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => field.form!.requestSubmit()); await flush()
+  }
+  loseReceipt = true
+  await submit('丢失回执 A')
+  const failed = container.querySelector<HTMLLIElement>('[data-send-state="failed"]')!
+  await submit('成功接收 B')
+  const rows = (text: string) => [...container.querySelectorAll('.fc-chat-log .is-user .fc-message-body')].filter(body => body.textContent === text)
+  const second = rows('成功接收 B')[0]!.closest('li')
+  if (legacy) {
+    const original = fetch
+    vi.stubGlobal('fetch', async (path: string, init: RequestInit = {}) => {
+      const response = await original(path, init)
+      if (init.method !== 'POST') return response
+      const body = await response.json()
+      delete body.sent_message_id
+      return Response.json(body)
+    })
+  }
+  await act(async () => failed.querySelector<HTMLButtonElement>('button')!.click()); await flush()
+  expect(sends).toHaveLength(3)
+  expect(sends[2]).toEqual(sends[0])
+  expect(host.orchestrator.conversations.page(id, 'local-owner').messages).toHaveLength(3)
+  expect(container.querySelector('[data-send-state="failed"]')).toBeNull()
+  expect(rows('丢失回执 A')).toHaveLength(1)
+  expect(rows('成功接收 B')).toHaveLength(1)
+  expect(rows('成功接收 B')[0]!.closest('li')).toBe(second)
+  if (!legacy) expect(rows('丢失回执 A')[0]!.closest('li')).toBe(failed)
+})
+
 it('keeps two deliberately identical sends as two distinct transcript rows', async () => {
   const created = await host.request('POST', 'conversations', { text: '原聊天' }, { 'idempotency-key': 'two-same-texts' })
   const id = created.body.conversation.id

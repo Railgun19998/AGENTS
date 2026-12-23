@@ -1,6 +1,7 @@
 /** Persistent master chats are independent of the task state machine. */
 import { randomUUID } from 'node:crypto'
 import { runtimePool } from './runtime-pool.ts'
+import { purgeTurnRecords } from './store.ts'
 import { z } from 'zod'
 import type { Store } from '../app/store.ts'
 import type { Effects } from '../app/effects.ts'
@@ -65,6 +66,7 @@ export interface ConversationMessage {
   reference_attachment_ids?: string[]; delivery?: 'auto' | 'queue' | 'steer'; delivery_hint?: 'next_turn'; steered_into?: string
 }
 export interface ConversationPage { conversation: Conversation; messages: ConversationMessage[]; has_older: boolean; tools?: ChatToolState
+  sent_message_id?: string
   guidance?: { targets: SteeringTarget[]; receipts: SteeringReceipt[] }
   consultations?: Consultation[]
   participants?: WorkerParticipation[]
@@ -83,7 +85,8 @@ const InvitePlannerActionSchema = z.object({
 const INVITE_PLANNER_PROTOCOL = '主动邀请规划协议：遇到方案取舍、技术路线权衡或重大设计分歧，且规划 Agent 可用时，可返回 action=invite_planner（填写 topic 与可选 focus、attachment_ids、budget）。宿主会在会议室创建或复用关联讨论并在原对话展示会议入口和停止按钮，不抢占用户界面；会议结论会作为非授权参考资料返回原对话，正式计划和范围变更仍由用户确认。用户明确要求“自己完成”“不要讨论”时不得发起邀请。'
 const chats = family<Conversation>('master-chat:')
 const messages = family<ConversationMessage, [string, string]>('master-chat-message:')
-const commands = family<{ hash: string; id: string }, [string, string]>('master-chat-command:')
+interface ChatReceipt { id: string; sent_message_id?: string }
+const commands = family<ChatReceipt & { hash: string }, [string, string]>('master-chat-command:')
 const messageSchema = z.object({ text: z.string().trim().min(1).max(16000), attachment_ids: AttachmentIds.optional(), reference_attachment_ids: AttachmentIds.optional(),
   delivery: z.enum(['auto', 'queue', 'steer']).optional(), permission_mode: PermissionModeSchema.optional(), network_access: z.boolean().optional() }).strict()
 const startSchema = messageSchema.extend({ project_id: z.string().min(1).optional(), mode: z.enum(['chat', 'plan']).optional(), permission_mode: PermissionModeSchema.optional() })
@@ -118,14 +121,11 @@ function purgeChatRecords(store: Store, owned: Conversation[], owner: string, wh
     store.afterCommit(() => runtimePool(store)?.invalidate(chat.id))
     store.delete('master-chat-tools:' + chat.id)
     store.delete('cluster-chat-rules:' + chat.id + ':master')
-    for (const key of store.keys('cluster-runtime-session:' + chat.id + ':')) store.delete(key)
+    purgeTurnRecords(store, chat.id)
     purgeVisuals(store, chat.id)
     store.afterCommit(store.cluster.attachments.purgeScope(chat.id, owner))
     for (const key of store.keys('master-chat-history:' + chat.id + ':')) store.delete(key)
-    for (const prefix of ['master-chat-guidance:', 'assistant-message:', 'output-input:', 'attachment-run:'])
-      for (const key of store.keys(prefix + chat.id + ':')) store.delete(key)
-    store.delete('assistant-message-seq:' + chat.id)
-    store.db.prepare("DELETE FROM effect WHERE kind='attachment_read' AND json_extract(value,'$.scope')=?").run(chat.id)
+    for (const key of store.keys('master-chat-guidance:' + chat.id + ':')) store.delete(key)
     store.delete(chats(chat.id))
   }
   for (const id of ids) store.delete('master-chat-revision:' + id)
@@ -230,7 +230,7 @@ export class Conversations {
       }
       return id
     }))
-    return { deleted }
+    return { deleted: deleted.id }
   }
   private rows(id: string): ConversationMessage[] {
     return this.store.keys(messages.prefix + id + ':').map(key => this.store.get<ConversationMessage>(key)!).sort((a, b) => a.seq - b.seq)
@@ -238,7 +238,7 @@ export class Conversations {
   private saveMessage(message: ConversationMessage): void {
     saveConversationMessage(this.store, message)
   }
-  page(id: string, owner: string, before = Number.MAX_SAFE_INTEGER, afterRevision?: number, afterTool?: number): ConversationPage {
+  page(id: string, owner: string, before = Number.MAX_SAFE_INTEGER, afterRevision?: number, afterTool?: number, targetsOnly = false): ConversationPage {
     if (!Number.isSafeInteger(before) || before < 1) throw new ClusterError(400, 'invalid_cursor', '对话分页位置无效。')
     if ([afterRevision, afterTool].some(value => value !== undefined && (!Number.isSafeInteger(value) || value < 0)))
       throw new ClusterError(400, 'invalid_cursor', '对话增量位置无效。')
@@ -264,7 +264,7 @@ export class Conversations {
       consultations, participants,
       next_revision: incremental && rows.length > 50 ? selected.at(-1)!.revision : revision,
       next_tool: tools.events.length, incremental, has_more: incremental && rows.length > 50, ...(resetTools ? { reset_tools: true } : {}),
-      ...this.saved(id) && !conversation.task_id ? { guidance: taskSteering(this.store).view(id, owner) } : {} }
+      ...this.saved(id) && !conversation.task_id ? { guidance: taskSteering(this.store).view(id, owner, targetsOnly) } : {} }
   }
   withdraw(id: string, messageId: string, actor: string): ConversationMessage {
     this.get(id, actor)
@@ -296,18 +296,19 @@ export class Conversations {
     }))
     return this.page(id, identity.actor)
   }
-  private command(identity: CommandIdentity, input: unknown, work: () => string): string {
+  private command(identity: CommandIdentity, input: unknown, work: () => string | ChatReceipt): ChatReceipt {
     validateMessageKey(identity)
     const key = commands(identity.actor, identity.idempotency_key), hash = digest(input), previous = this.store.get(key)
     if (previous) {
       checkReplay(previous.hash, hash)
-      return previous.id
+      return previous
     }
-    const id = work(); this.store.set(key, { hash, id }); return id
+    const result = work(), receipt = typeof result === 'string' ? { id: result } : result
+    this.store.set(key, { hash, ...receipt }); return receipt
   }
   start(input: StartConversation, identity: CommandIdentity): ConversationPage {
     const request = startSchema.parse(input)
-    const id = this.store.atomic(() => this.command(identity, { start: request }, () => {
+    const receipt = this.store.atomic(() => this.command(identity, { start: request }, () => {
       if (request.project_id) {
         const project = this.store.cluster.projects.get(request.project_id)
         if (!project || project.deleted_at || project.owner !== identity.actor) throw new ClusterError(403, 'project_scope', '项目不存在、已删除或无权使用。')
@@ -317,15 +318,15 @@ export class Conversations {
       this.store.set(chats(chat.id), chat)
       if (request.mode === 'plan') this.plan(chat.id, { text: request.text, attachment_ids: request.attachment_ids, permission_mode: request.permission_mode },
         { ...identity, idempotency_key: 'chat-start-plan:' + digest(identity.idempotency_key) })
-      else { this.pinRules(chat.id); this.add(chat, request) }
+      else { this.pinRules(chat.id); return { id: chat.id, sent_message_id: this.add(chat, request) } }
       return chat.id
     }))
-    return this.page(id, identity.actor)
+    return { ...this.page(receipt.id, identity.actor), sent_message_id: receipt.sent_message_id }
   }
   /** Host command only: creating a chat does not enqueue a model request. */
   create(input: { title?: string; project_id?: string }, identity: CommandIdentity): ConversationPage {
     const request = z.object({ title: z.string().trim().min(1).max(80).optional(), project_id: z.string().min(1).optional() }).strict().parse(input)
-    const id = this.store.atomic(() => this.command(identity, { create: request }, () => {
+    const { id } = this.store.atomic(() => this.command(identity, { create: request }, () => {
       if (request.project_id) {
         const project = this.store.cluster.projects.get(request.project_id)
         if (!project || project.deleted_at || project.owner !== identity.actor) throw new ClusterError(403, 'project_scope', '项目不存在、已删除或无权使用。')
@@ -338,12 +339,12 @@ export class Conversations {
   }
   send(id: string, input: ChatInput, identity: CommandIdentity): ConversationPage {
     const request = messageSchema.parse(input)
-    this.store.atomic(() => this.command(identity, { send: id, request }, () => {
+    const receipt = this.store.atomic(() => this.command(identity, { send: id, request }, () => {
       const chat = this.get(id, identity.actor)
       if (chat.task_id) throw new ClusterError(409, 'task_conversation', '请通过当前任务的群聊发送消息。')
-      this.add(chat, request); return id
+      return { id, sent_message_id: this.add(chat, request) }
     }))
-    return this.page(id, identity.actor)
+    return { ...this.page(id, identity.actor), sent_message_id: receipt.sent_message_id }
   }
   private add(chat: Conversation, input: ChatInput) {
     this.store.cluster.attachments.selected(input.reference_attachment_ids ?? [], chat.id, chat.owner)
@@ -352,7 +353,7 @@ export class Conversations {
       attachment_ids: input.attachment_ids ?? [], created_at: new Date().toISOString(), state: 'queued' }
     message.reference_attachment_ids = input.reference_attachment_ids
     message.delivery = input.delivery ?? 'auto'
-    const target = taskSteering(this.store).view(chat.id, chat.owner).targets.find(target => target.available && target.agent_id === 'orchestrator')
+    const target = taskSteering(this.store).view(chat.id, chat.owner, true).targets.find(target => target.available && target.agent_id === 'orchestrator')
     if (target?.delivery === 'next_turn') message.delivery_hint = 'next_turn'
     message.permission_mode = input.permission_mode ?? this.defaultPermission?.() ?? 'ask'
     if (input.network_access !== undefined) message.network_access = input.network_access
@@ -366,6 +367,7 @@ export class Conversations {
       this.store.afterCommit(() => { void this.steer(chat.id, message.id, { target_id: target.id },
         { actor: chat.owner, idempotency_key: 'auto-steer:' + message.id }).catch(() => {}) })
     }
+    return message.id
   }
   /** Starting a plan is the only chat action that creates a formal task. */
   plan(id: string, input: ConversationTaskInput, identity: CommandIdentity): ConversationPage {

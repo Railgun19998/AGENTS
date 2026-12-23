@@ -16,9 +16,10 @@ async function fixture(stallFirst = false, request = vi.fn(), noClose = false, d
   vi.useFakeTimers()
   const progress = vi.fn(), event = vi.fn(), prompts: any[] = [], stop = vi.fn()
   const controller = new AbortController()
-  let live!: LiveTurn, write!: (frame: object) => void, stderr!: PassThrough
+  let live!: LiveTurn, write!: (frame: object) => void, stdout!: PassThrough, stderr!: PassThrough
   vi.mocked(spawnEnvironment).mockImplementation(() => {
-    const stdout = new PassThrough(), stdin = new PassThrough()
+    const stdin = new PassThrough()
+    stdout = new PassThrough()
     stderr = new PassThrough()
     const child = Object.assign(new EventEmitter(), { stdout, stdin, stderr, exitCode: null, pid: undefined })
     write = frame => { stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n') }
@@ -50,8 +51,10 @@ async function fixture(stallFirst = false, request = vi.fn(), noClose = false, d
   await vi.advanceTimersByTimeAsync(stallFirst ? 51 : 1)
   const update = (text: string) => write({ method: 'session/update', params: { sessionId: 'original',
     update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } })
-  const finish = (index: number, sessionId = 'original') => write({ id: prompts[index].id, result: { sessionId, stopReason: 'end_turn' } })
-  return { live, prompts, finish, write, update, progress, stderr, stop, event, outcome, controller }
+  const end = (index: number, sessionId = 'original') => ({ id: prompts[index].id, result: { sessionId, stopReason: 'end_turn' } })
+  const finish = (index: number, sessionId?: string) => write(end(index, sessionId))
+  const finishTogether = (...indices: number[]) => stdout.write(indices.map(index => JSON.stringify({ jsonrpc: '2.0', ...end(index) }) + '\n').join(''))
+  return { live, prompts, finish, finishTogether, write, update, progress, stderr, stop, event, outcome, controller }
 }
 
 it('recovers a disconnected config load even with cached models and keeps raw diagnostics private', async () => {
@@ -198,13 +201,19 @@ it('intercepts plain-text upstream network errors returned with end_turn', async
   h.finish(0)
   expect(await h.outcome).toMatch(/^AGY 网络连接中断/)
 })
-it('rejects a racing steer as turn_ended when primary ends with no new model output or tool calls', async () => {
+it.each([
+  { together: true, first: 1, state: 'delivered', code: 'runtime_accepted' },
+  { together: false, first: 1, state: 'delivered', code: 'runtime_accepted' },
+  { together: true, first: 0, state: 'rejected', code: 'turn_ended' },
+  { together: false, first: 0, state: 'rejected', code: 'turn_ended' },
+])('settles racing steering by RPC order with no new output (same chunk $together, first $first)', async ({ together, first, state, code }) => {
   const h = await fixture()
   h.update('{"state":"ready","summary":"primary done"}')
   const ack = await h.live.steer('late follow-up')
-  h.finish(0)
-  h.finish(1)
-  expect(await ack.confirmation).toMatchObject({ state: 'rejected', code: 'turn_ended' })
+  if (together) h.finishTogether(first, 1 - first)
+  else { h.finish(first); await Promise.resolve(); h.finish(1 - first) }
+  expect(await ack.confirmation).toMatchObject({ state, code })
+  expect(h.prompts).toHaveLength(2)
   expect(await h.outcome).toMatchObject({ output: '{"state":"ready","summary":"primary done"}' })
 })
 it('invokes on_guard_violation when ACP encounters a permission mode drift', async () => {

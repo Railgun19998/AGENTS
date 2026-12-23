@@ -15,7 +15,7 @@ import { AgentModelPicker } from './agent-model-picker.tsx'
 import { useAttachmentDraft } from './attachments.tsx'
 import { PermissionSelect, usePermissionDraft } from './workflow-permissions.tsx'
 import { ChatToolInbox } from './chat-tools.tsx'
-import type { ConversationMessage, ChatInput } from '../cluster/conversations.ts'
+import type { ConversationMessage, ConversationPage, ChatInput } from '../cluster/conversations.ts'
 import type { Consultation } from '../cluster/consultations.ts'
 import { FollowupMenu, QueuedMessage } from './task-steering.tsx'
 import { conversationProgressMessages, useConversationPage } from './conversation-feed.ts'
@@ -210,9 +210,11 @@ function ChatComposer({ id, projectId, latest, created, changed = async () => {}
     locked.current = true; if (clearDraft) setText('')
     beforeSend?.()
     outbox.begin(id ?? 'new', key, input.text, masterName, input.attachment_ids?.length ?? 0, () => retrySend.current?.(send), 'orchestrator')
-    const accepted = (result: { conversation: { id: string; task_id?: string }; messages: ConversationMessage[] }) => {
-      const sent = result.messages.at(-1)
-      outbox.accept(key, result.conversation.id, sent ? ['chat:' + sent.id] : [],
+    const accepted = (result: ConversationPage) => {
+      // A replay may return a page ending in a later submission. Legacy receipts have no message ID.
+      const sent = result.messages.find(message => message.id === result.sent_message_id)
+      if (!sent) { outbox.discard(key); return }
+      outbox.accept(key, result.conversation.id, ['chat:' + sent.id],
         sent?.state === 'running' ? '总控正在回复' : sent?.state === 'queued' ? messageLabels.queued : '已发送', sent?.state === 'running')
     }
     const settled = (ok: boolean) => {

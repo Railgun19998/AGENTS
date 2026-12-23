@@ -104,12 +104,13 @@ export class TaskSteering {
     } catch (error) { failed = true; throw error }
     finally { output.finish(args[3].aborted ? 'cancelled' : failed ? 'unknown' : 'ended', args[4]?.output_finalized_by_host); this.active.delete(target.id) }
   }
-  view(taskId: string, actor: string): { targets: SteeringTarget[]; receipts: SteeringReceipt[] } {
+  view(taskId: string, actor: string, targetsOnly = false): { targets: SteeringTarget[]; receipts: SteeringReceipt[] } {
     this.owned(taskId, actor)
     const targets = [...this.active.values()].filter(entry => entry.taskId === taskId).map(entry => {
       try { entry.validate(); return { ...entry.target } }
       catch (error) { return { ...entry.target, available: false, reason: error instanceof Error ? error.message : '授权已失效。' } }
     })
+    if (targetsOnly) return { targets, receipts: [] }
     const receipts = new Map<string, SteeringReceipt>()
     for (const event of this.store.cluster.events.recent(taskId, 200)) if (event.type.startsWith('steering.')) {
       const receipt = event.data as unknown as SteeringReceipt

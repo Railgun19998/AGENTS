@@ -5,7 +5,7 @@ import { clusterHost } from './fixtures/cluster.ts'
 import { attachmentReasoner } from '../src/cluster/attachment-context.ts'
 import { persistentReasoner } from '../src/cluster/runtime-session.ts'
 import type { ModelAttachment } from '../src/cluster/attachment-model.ts'
-import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
+import type { LiveTurn, Reasoner, SteeringAck } from '../src/executor/adapters/codex-reasoner.ts'
 import type { ReasoningConfiguration } from '../src/cluster/configuration-model.ts'
 import { createCanvas } from '@napi-rs/canvas'
 import { docx, xlsx } from './fixtures/office.ts'
@@ -188,6 +188,77 @@ it('queues twenty steer attachments arriving during an initially text-only call 
   expect(loaded.map(file => file.id)).toEqual(ids)
   expect(raw.mock.calls.slice(1).every(call => call[1].includes('新增资料请全部读取'))).toBe(true)
   expect(host.store.get<AttachmentRun>(attachmentRunKey(scope, 'late'))!.batches.every(batch => batch.state === 'completed')).toBe(true)
+})
+
+async function steeringFiles() {
+  host = clusterHost(); host.orchestrator.close()
+  const scope = host.orchestrator.conversations.create({}, identity()).conversation.id
+  const live = Promise.withResolvers<LiveTurn>(), original = Promise.withResolvers<void>()
+  const steer = vi.fn<LiveTurn['steer']>()
+  const run = vi.fn<Reasoner['run']>(async (_role, input, _schema, _signal, _config, _session, observe) => {
+    if (!JSON.parse(input).attachment_capability) {
+      observe?.({ thread_id: 'thread', turn_id: 'turn', steer })
+      await original.promise
+      return { thread_id: 'thread', turn_id: 'turn', output: { title: 'Original', reply: '原任务完成' } }
+    }
+    return { thread_id: 'thread', turn_id: 'batch', output: { response: { title: 'Done', reply: '已读取' }, attachment_notes: [] } }
+  })
+  const running = attachmentReasoner(host.store, scope, 'local-owner', 'original', { run }).run(
+    'orchestrator', '{}', {}, AbortSignal.timeout(5000), { ...config, attachments: [] }, undefined, turn => { if (turn) live.resolve(turn) })
+  const turn = await live.promise
+  const archive = host.store.cluster.attachments
+  const upload = async (name: string) => {
+    const { id } = await archive.save({ name, data: Buffer.from(name).toString('base64') }, 'local-owner')
+    archive.bind([id], scope, 'local-owner')
+    return archive.selected([id], scope, 'local-owner')[0]!
+  }
+  const saved = () => host.store.get<AttachmentRun>(attachmentRunKey(scope, 'original'))!
+  return { run, steer, turn, upload, saved, finish: () => { original.resolve(); return running } }
+}
+
+it.each(['rejected', 'unknown', 'queued'] as const)('keeps %s steering files out of the original turn and never replays guidance', async state => {
+  const h = await steeringFiles(), file = await h.upload('later.txt')
+  const ack = Promise.withResolvers<SteeringAck>()
+  h.steer.mockResolvedValueOnce({ state, code: state, message: '', confirmation: state === 'queued' ? ack.promise : undefined })
+  const receipt = await h.turn.steer('later', [file])
+  expect(receipt.state).toBe(state)
+  await h.finish()
+  expect(h.run).toHaveBeenCalledTimes(1)
+  expect(h.saved().batches).toEqual([])
+  expect(h.saved().guidance?.[0]?.state).toBe(state)
+  if (state !== 'rejected') expect(h.saved().state).toBe('paused')
+  if (state === 'queued') {
+    ack.resolve({ state: 'delivered', code: 'accepted', message: '' })
+    await receipt.confirmation
+    expect(h.saved()).toMatchObject({ state: 'paused', batches: [{ state: 'pending', files: [{ id: file.id }] }] })
+    expect(h.run).toHaveBeenCalledTimes(1)
+  }
+  expect(h.steer).toHaveBeenCalledTimes(1)
+})
+
+it('only reads accepted steering files when rejection and delivery confirmations overlap', async () => {
+  const h = await steeringFiles()
+  const declined = await h.upload('declined.txt'), shared = await h.upload('shared.txt')
+  const rejected = Promise.withResolvers<SteeringAck>(), delivered = Promise.withResolvers<SteeringAck>()
+  h.steer.mockResolvedValueOnce({ state: 'queued', code: 'pending', message: '', confirmation: rejected.promise })
+    .mockResolvedValueOnce({ state: 'queued', code: 'pending', message: '', confirmation: delivered.promise })
+  await h.turn.steer('declined guidance', [declined, shared])
+  await h.turn.steer('accepted guidance', [shared])
+  delivered.resolve({ state: 'delivered', code: 'accepted', message: '' })
+  rejected.resolve({ state: 'rejected', code: 'rejected', message: '' })
+  await Promise.all([delivered.promise, rejected.promise])
+  h.run.mockResolvedValueOnce({ thread_id: 'thread', turn_id: 'batch',
+    output: { response: { action: 'read_attachments', attachment_ids: [declined.id] }, attachment_notes: [] } })
+  await h.finish()
+  expect(h.run).toHaveBeenCalledTimes(3)
+  const batch = h.run.mock.calls[1]!
+  expect(h.run.mock.calls.flatMap(call => call[4]?.attachments?.map(file => file.id) ?? [])).toEqual([shared.id])
+  expect(batch[1]).toContain('accepted guidance')
+  expect(batch[1]).not.toContain('declined guidance')
+  expect(batch[1]).not.toContain(declined.id)
+  expect(JSON.parse(h.run.mock.calls[2]![1]).attachment_results.at(-1).result.error).toContain('本轮读取范围')
+  expect(h.saved()).toMatchObject({ saved: 1, batches: [{ state: 'completed', files: [{ id: shared.id }] }] })
+  expect(h.steer).toHaveBeenCalledTimes(2)
 })
 
 it('does not overwrite a skip made while a batch was running when the model response returns', async () => {

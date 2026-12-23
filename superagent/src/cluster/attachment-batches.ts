@@ -14,6 +14,8 @@ export interface AttachmentRun {
   state: 'active' | 'paused' | 'completed' | 'cancelled'; batches: AttachmentBatch[]
   failures: { id: string; name: string; error: string }[]; updated_at: string
   goal?: string; result?: string; handoff?: string
+  /** Newly bound originals remain outside this turn until a matching steering receipt confirms delivery. */
+  withheld_attachment_ids?: string[]
   guidance?: { id: number; input_id?: string; text: string; state: 'pending' | 'queued' | 'delivered' | 'rejected' | 'unknown'; at: string }[]
 }
 export const attachmentRunKey = (scope: string, input: string) => `attachment-run:${scope}:${input}`

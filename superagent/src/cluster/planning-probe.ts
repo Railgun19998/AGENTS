@@ -82,6 +82,8 @@ export class PlanningProbe {
   private bytes = 0
   private chars = 0
   private readonly published = new Map<string, AttachmentRef>()
+  /** Only originals imported by this probe may join its turn after the initial attachment snapshot. */
+  get snapshotIds(): string[] { return Array.from(this.published.values(), file => file.id) }
   readonly capability = { actions: ['project_list', 'project_read', 'project_search'], max_calls: 8,
     max_file_bytes: MAX_ATTACHMENT_BYTES, max_text_bytes: FILE_BYTES, max_total_bytes: TOTAL_BYTES, max_result_chars: RESULT_CHARS, max_entries_per_call: ENTRIES,
     formats: ['utf8_any_extension', 'image', 'pdf', 'docx', 'xlsx', 'pptx'], file_listing: 'all_non_sensitive_regular_files' }

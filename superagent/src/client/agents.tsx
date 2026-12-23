@@ -28,7 +28,7 @@ import type { ProgressBroadcast } from '../cluster/progress-broadcast.ts'
 import { progressPreview, startupNotice } from './conversation-feed.ts'
 import type { ChatMessage } from './chat-message.ts'
 import { HybridContextDrawer } from './context-drawer.tsx'
-import { InvitedMeetingCard, TaskMeetingNotice } from './meetings.tsx'
+import { InvitedMeetingCard, InvitedMeetings, TaskMeetingNotice } from './meetings.tsx'
 import type { Consultation } from '../cluster/consultations.ts'
 export type { ChatMessage } from './chat-message.ts'
 
@@ -418,7 +418,7 @@ function TaskConversationContent({ id, chatOnly = false, compose = false, approv
         {(planning || communication) && <div className="fc-task-progress" role="status" aria-live="polite"><MessageStatus text={progressText} active={!!communication || planning?.state === 'running'} /></div>}
         {data && !ordered.length && <p>暂无可展示的消息。新的回复会显示在这里。</p>}
         </div>
-        {compose && <GuidanceComposer key={'composer:' + id} id={id} outbox={outbox} masterName={orchestratorName(profiles.data)} beforeSend={() => { follow.current = true }} changed={async () => { await refresh() }} />}
+        {compose && <GuidanceComposer key={'composer:' + id} id={id} outbox={outbox} masterName={orchestratorName(profiles.data)} beforeSend={() => { follow.current = true }} changed={reload} />}
       </div>
       <HybridContextDrawer open={drawerOpen} scopeId={id} scopeTitle={title || (task?.title ? taskTitle(task) : undefined)} profiles={profiles.data} detail={detail} masterStatus={communication ? '汇报中' : undefined} toolEvents={toolEvents} tabRequest={drawerTabRequest} />
     </div>
@@ -563,7 +563,7 @@ export function GroupChatMessages({ id, messages, active = false, onResend, rese
     }
     return groups
   }, [messages])
-  return <><ol className="fc-chat-log" aria-live="polite" aria-relevant="additions text">{segments.map(segment => segment.kind === 'chain'
+  return <><InvitedMeetings key={id} messages={messages}><ol className="fc-chat-log" aria-live="polite" aria-relevant="additions text">{segments.map(segment => segment.kind === 'chain'
     ? <ThoughtChainCard key={segment.key} items={segment.items} running={active && !segment.closed}
       activeWorkItem={activeWorkItem} onToggleWorkItem={toggleWorkItem} onSelect={setSelected} />
     : (() => {
@@ -597,7 +597,7 @@ export function GroupChatMessages({ id, messages, active = false, onResend, rese
             {message.detail && <details className="fc-chat-source"><summary>执行详情</summary><pre>{message.detail}</pre></details>}
           </div>}
         </article></li>
-    })())}</ol>
+    })())}</ol></InvitedMeetings>
     <Modal open={!!selected} onClose={() => setSelected(undefined)} title="消息原文" closeLabel="关闭消息原文" className="fc-dialog fc-message-dialog">
       {selected && <><p className="fc-message-meta">{selected.author}{selected.workItem ? ` · #${selected.workItem.index} ${selected.workItem.title}${selected.workItem.attempt > 1 ? ` · 第 ${selected.workItem.attempt} 次` : ''}` : ''}{selected.recipient ? ' → ' + selected.recipient : ''} · {selected.kind} · {new Date(selected.at).toLocaleString('zh-CN', { hour12: false })}</p>
         {selected.receipt && <p className="fc-field-note">{selected.kind === '开始执行' ? '“收到”由运行时实际启动事件生成，以下是该事件原文。' : '运行时未返回有效结果，以下是宿主保存的故障原文。'}</p>}

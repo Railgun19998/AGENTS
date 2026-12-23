@@ -84,6 +84,18 @@ it('persists stable revisions, explicit input completion, deduplication and inte
   expect(getOutputInput(host.store, scope, 'root')!.state).toBe('answered')
   expect(() => run.context.emit(action('late'))).toThrow('已结束')
 })
+it('closes only the indexed input without scanning historical replies', () => {
+  host = clusterHost(); host.orchestrator.close()
+  const store = host.store, scope = 'indexed'
+  const run = createVisibleRun(store, scope, 'root', 'orchestrator', new AbortController().signal, () => {})
+  run.context.emit({ ...action(), state: 'streaming', completes_input: false })
+  const keys = vi.spyOn(store, 'keys')
+  recordAssistantFinal(store, scope, 'unregistered', 'other')
+  recordAssistantFinal(store, scope, 'root', 'done')
+  expect(assistantMessages(store, scope, 'root').map(m => m.state)).toEqual(['interrupted', 'completed'])
+  expect(keys).not.toHaveBeenCalledWith('assistant-message:indexed:')
+  keys.mockRestore()
+})
 it('marks open streams unknown after recovery and never fabricates a native acknowledgement', () => {
   host = clusterHost(); host.orchestrator.close()
   const scope = host.orchestrator.conversations.create({}, { actor: 'local-owner', idempotency_key: 'recover' }).conversation.id

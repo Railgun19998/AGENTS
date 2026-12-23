@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it } from 'vitest'
 import { Store } from '../src/app/store.ts'
 import { ClusterSettings } from '../src/cluster/configuration.ts'
 import { TaskProjects } from '../src/cluster/projects.ts'
+import { recordAssistantFinal } from '../src/cluster/assistant-messages.ts'
 import { clusterHost } from './fixtures/cluster.ts'
 import { existsSync } from 'node:fs'
 import { locateFile } from '../src/cluster/file-storage.ts'
@@ -32,6 +33,10 @@ function snapshot() {
 it('purges all owned task generations, memory, summaries, jobs, native records and cached originals, preserving another project and global settings', async () => {
   const project = create('彻底删除验收'), other = create('另一项目'), secret = 'PURGE-SECRET-319'
   const d = task(project.id, secret), second = task(project.id, secret + '-second'), otherTask = task(other.id, '其他项目原文')
+  recordAssistantFinal(host.store, d.task.id, 'input', secret)
+  recordAssistantFinal(host.store, otherTask.task.id, 'input', 'retain this reply')
+  for (const prefix of ['attachment-prelude:', 'attachment-run:', 'cluster-runtime-generation:'])
+    host.store.set(prefix + d.task.id + ':input', { result: secret })
   const file = await host.store.cluster.attachments.save({ name: 'purged.txt', data: Buffer.from(secret).toString('base64') }, 'local-owner')
   host.store.cluster.attachments.bind([file.id], d.task.id, 'local-owner')
   const firstPlan = approve(d.task.id), firstTicket = firstPlan.work_items[0]!.id
@@ -47,6 +52,7 @@ it('purges all owned task generations, memory, summaries, jobs, native records a
     thread_id: 'synthetic-thread', turn_id: 'synthetic-turn', job_id: 'purge-job', configuration_hash: 'config' })
   host.store.db.prepare('INSERT INTO outbox (id,value) VALUES (?,?)').run('purge-reply', JSON.stringify({ id: 'purge-reply', ticketId: secondTicket, text: secret, kind: 'notice', status: 'pending' }))
   for (const [kind, key, value] of [['memory', 'purge-job', { jobId: 'purge-job' }], ['launch', 'purge-launch', { ticketId: secondTicket }], ['reply', 'purge-reply', {}],
+    ['attachment_read', 'purge-read', { scope: d.task.id, input: 'input' }],
     ['master_message', 'purge-master-message', { taskId: d.task.id, messageId: 'pending-message' }],
     ['communication', 'purge-delivery-notice', { taskId: d.task.id, planId: revised.plan!.id, manifestHash: 'purge-manifest' }]] as const)
     host.store.db.prepare('INSERT INTO effect (kind,key,value,seq,due,since) VALUES (?,?,?,?,?,?)').run(kind, key, JSON.stringify(value), 1000, Date.now() + 600000, at)
@@ -69,6 +75,10 @@ it('purges all owned task generations, memory, summaries, jobs, native records a
   expect(host.store.cluster.plans.get(firstPlan.plan!.id)).toBeUndefined(); expect(host.store.cluster.envelopes.get(firstPlan.envelope!.id)).toBeUndefined()
   expect(host.store.cluster.grants.get(firstPlan.grant!.id)).toBeUndefined()
   expect(JSON.stringify(snapshot())).not.toContain(secret)
+  expect(host.store.keys('assistant-message:' + d.task.id + ':')).toEqual([])
+  expect(host.store.keys('output-input:' + d.task.id + ':')).toEqual([])
+  expect(host.store.get('assistant-message-seq:' + d.task.id)).toBeUndefined()
+  expect(host.store.keys('assistant-message:' + otherTask.task.id + ':')).toHaveLength(1)
   // The global event cursor may decrease when the removed project's later events disappear.
   expect({ ...host.engine.taskGroup(otherTask.task.id, 'local-owner'), last_seq: otherBefore.last_seq }).toEqual(otherBefore)
   expect(host.store.memory.entries.list(otherTask.task.id)).toEqual(otherMemory); expect(host.store.get('cluster-configuration')).toEqual(config)

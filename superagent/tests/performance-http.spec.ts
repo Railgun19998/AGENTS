@@ -6,6 +6,30 @@ let host: ReturnType<typeof clusterHost>
 afterEach(() => host?.close())
 const identity = () => ({ actor: 'local-owner', idempotency_key: crypto.randomUUID() })
 const headers = () => ({ 'idempotency-key': crypto.randomUUID() })
+it('can poll targets without reading historical receipts, preserving the full view on demand', async () => {
+  host = clusterHost()
+  const id = host.orchestrator.conversations.create({}, identity()).conversation.id
+  const prefix = 'master-chat-guidance:' + id + ':'
+  for (let i = 0; i < 100; i++) host.store.set(prefix + i, { id: String(i), state: 'delivered', text: 'history' })
+  const keys = vi.spyOn(host.store, 'keys')
+  const page = (await host.request('GET', `conversations/${id}?after_revision=0&guidance=targets`)).body
+  expect(page.guidance).toEqual({ targets: [], receipts: [] })
+  expect(keys).not.toHaveBeenCalledWith(prefix)
+  keys.mockRestore()
+  expect((await host.request('GET', `conversations/${id}`)).body.guidance.receipts).toHaveLength(100)
+})
+it('returns the original send receipt even after that row leaves the current page', () => {
+  host = clusterHost(); host.orchestrator.close()
+  const chats = host.orchestrator.conversations, start = identity(), send = identity()
+  const first = chats.start({ text: 'A' }, start), id = first.conversation.id
+  const second = chats.send(id, { text: 'B' }, send)
+  for (let i = 0; i < 51; i++) chats.send(id, { text: String(i) }, identity())
+  expect(chats.start({ text: 'A' }, start).sent_message_id).toBe(first.messages[0]!.id)
+  const replay = chats.send(id, { text: 'B' }, send)
+  expect(replay.sent_message_id).toBe(second.messages[1]!.id)
+  expect(replay.messages.some(m => m.id === replay.sent_message_id)).toBe(false)
+  expect(replay.conversation.next_seq).toBe(53)
+})
 it('keeps historical events out of live snapshots without changing the full detail or owner checks', async () => {
   host = clusterHost()
   const detail = host.engine.createTaskGroup({ title: '性能验收', goal: '只读比较' }, identity()), id = detail.task.id

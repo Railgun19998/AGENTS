@@ -15,6 +15,8 @@ import { purgeMeetings } from './meetings.ts'
 import { purgeConversations } from './conversations.ts'
 import { purgeVisuals } from './visuals.ts'
 import { purgeFileChanges } from './file-changes.ts'
+import { purgeTurnRecords } from './store.ts'
+import { runtimePool } from './runtime-pool.ts'
 
 /** Browse one folder at a time; selecting it never creates, scans recursively or modifies files. */
 export function projectFolders(value?: string): ProjectFolders {
@@ -43,7 +45,7 @@ function existingProjectDirectory(value: string): string {
 
 /** Owner-only project catalog and durable create receipts, without model-generated content. */
 export class TaskProjects {
-  constructor(private readonly store: Store) {}
+  constructor(private readonly store: Store, private readonly hasActiveTurn?: (projectId: string) => boolean) {}
   list(actor: string, includeDeleted = false): TaskProject[] { return this.store.cluster.projects.list().filter(project => project.owner === actor && (includeDeleted || !project.deleted_at)) }
   /** Change future execution defaults without mutating any existing approved envelope. */
   saveEnvironment(id: string, input: unknown, identity: CommandIdentity): TaskProject {
@@ -146,7 +148,7 @@ export class TaskProjects {
       const groups = this.store.cluster.groups.list().filter(group => group.project_id === id)
       if (groups.some(group => group.owner !== identity.actor)) throw new ClusterError(403, 'project_scope', '项目包含其他所有者的任务，不能删除。')
       const groupIds = new Set(groups.map(group => group.id)), tickets = this.store.tickets.list().filter(ticket => groupIds.has(ticket.cluster?.taskGroupId ?? ''))
-      if (groups.some(group => ['queued', 'running'].includes(group.planning?.state ?? '') || ['running', 'verifying', 'delivering', 'cancelling'].includes(group.stage))
+      if (this.hasActiveTurn?.(id) || groups.some(group => ['queued', 'running'].includes(group.planning?.state ?? '') || ['running', 'verifying', 'delivering', 'cancelling'].includes(group.stage))
         || tickets.some(ticket => ticket.assignments.some(assignment => assignment.state === 'running' || assignment.state === 'pending'))
         || groups.some(group => this.store.memory.jobs.list(group.id).some(job => job.state === 'running')))
         throw new ClusterError(409, 'project_busy', '项目仍有处理中任务，请结束当前处理后再彻底删除。')
@@ -175,7 +177,8 @@ export class TaskProjects {
         db.prepare("DELETE FROM effect WHERE kind='communication' AND json_extract(value,'$.taskId')=?").run(group.id)
         this.store.delete('cluster-report-backfill:' + group.id)
         this.store.delete('cluster-memory-candidate:' + group.id)
-        for (const key of this.store.keys('cluster-runtime-session:' + group.id + ':')) this.store.delete(key)
+        purgeTurnRecords(this.store, group.id)
+        this.store.afterCommit(() => runtimePool(this.store)?.invalidate(group.id))
         db.prepare('DELETE FROM cluster_task_group WHERE id=?').run(group.id)
       }
       for (const ticket of tickets) {

@@ -12,8 +12,9 @@ const actions = z.discriminatedUnion('action', [
   z.object({ action: z.literal('list_attachments'), offset: z.number().int().min(0) }).strict(),
   z.object({ action: z.literal('read_attachments'), attachment_ids: z.array(z.string().uuid()).min(1).max(100) }).strict(),
 ])
-export function nativeFileReasoner(store: Store, scope: string, owner: string, turn: string, adapter: Reasoner): Reasoner {
+export function nativeFileReasoner(store: Store, scope: string, owner: string, turn: string, adapter: Reasoner, visible?: ReadonlySet<string>): Reasoner {
   const delivered = new Map<string, AttachmentDelivery>(), selected = new Set<string>(), inlineImages = new Set<string>()
+  const canRead = (id: string) => !visible || visible.has(id) || selected.has(id)
   return { supportsSteering: adapter.supportsSteering, capabilities: adapter.capabilities,
     async run(role, input, schema, signal, configuration, session, observe) {
       if (!session) throw new Error('文件路径工具需要当前会话。')
@@ -105,9 +106,13 @@ export function nativeFileReasoner(store: Store, scope: string, owner: string, t
         const query = actions.safeParse(value)
         if (!query.success) return { ...result, output: envelope.finish(result.output) }
         if (query.data.action === 'list_attachments') {
-          const all = archive.list(scope, owner), offset = query.data.offset
+          const all = archive.list(scope, owner).filter(file => canRead(file.id)), offset = query.data.offset
           results.push({ action: query.data.action, files: all.slice(offset, offset + 40), next_offset: offset + 40 < all.length ? offset + 40 : null })
         } else {
+          if (!query.data.attachment_ids.every(canRead)) {
+            results.push({ action: query.data.action, error: '附件不属于当前对话或任务的本轮读取范围。' })
+            continue
+          }
           const items = archive.selected(query.data.attachment_ids, scope, owner)
           items.forEach(file => selected.add(file.id)); await prepare(items, false)
           results.push({ action: query.data.action, ids: items.map(file => file.id) })

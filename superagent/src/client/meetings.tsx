@@ -1,9 +1,10 @@
-import { Fragment, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createContext, Fragment, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { Meeting, MeetingCommand, MeetingView } from '../cluster/meetings.ts'
 import type { AssistantMessage } from '../cluster/assistant-messages.ts'
 import type { AgentProfile } from '../cluster/configuration-model.ts'
 import { usePanel } from './provider.tsx'
-import { usePoll } from './api.ts'
+import { ApiError, usePoll } from './api.ts'
+import type { ChatMessage } from './chat-message.ts'
 import { Button, Icon, Modal, Select } from './controls.tsx'
 import { useMutation, Message } from './cluster-actions.tsx'
 import { useAttachmentDraft } from './attachments.tsx'
@@ -143,20 +144,49 @@ export function buildMeetingMembers(profiles: AgentProfile[] | undefined, meetin
   })
 }
 
+type Invitation = { meeting: Pick<Meeting, 'id' | 'state' | 'title' | 'version'> | null; reload: () => Promise<void> }
+const Invitations = createContext<ReadonlyMap<string, Invitation>>(new Map())
+
+// Multiple replies can invite the user to the same meeting. Keep one poll per distinct room.
+function InvitationPoll({ id, save }: { id: string; save: (id: string, value: Invitation) => void }) {
+  const { call } = usePanel()
+  const { data, reload } = usePoll(async () => {
+    try {
+      const { title, state, version } = await call('GET meetings/:id', { id })
+      return { id, title, state, version }
+    } catch (error) {
+      if (error instanceof ApiError && error.missing) return null
+      throw error
+    }
+  }, [id], value => !value || value.state === 'discussing' ? 2000 : 15000)
+  useEffect(() => { if (data !== undefined) save(id, { meeting: data, reload }) }, [id, data, reload, save])
+  return null
+}
+
+export function InvitedMeetings({ messages, children }: { messages: ChatMessage[]; children: ReactNode }) {
+  const [rooms, setRooms] = useState(() => new Map<string, Invitation>())
+  const save = useCallback((id: string, value: Invitation) => setRooms(previous => new Map(previous).set(id, value)), [])
+  const ids = useMemo(() => [...new Set(messages.flatMap(message => message.invitedMeeting ? [message.invitedMeeting.id] : []))], [messages])
+  return <Invitations.Provider value={rooms}>
+    {ids.map(id => rooms.get(id)?.meeting === null ? null : <InvitationPoll key={id} id={id} save={save} />)}
+    {children}
+  </Invitations.Provider>
+}
+
 export function InvitedMeetingCard({ project, meetingId, topic }: { project: string; meetingId: string; topic?: string }) {
-  const nav = useContext(MeetingNavigation), { call } = usePanel()
-  const room = usePoll(() => call('GET meetings/:id', { id: meetingId }), [meetingId], value => !value || value.state === 'discussing' ? 2000 : 15000)
-  const stop = useMutation(room.reload)
-  const m = room.data
+  const nav = useContext(MeetingNavigation), room = useContext(Invitations).get(meetingId)
+  const stop = useMutation(async () => room?.reload())
+  const m = room?.meeting
   const state = m?.state
-  return <div className="fc-invited-meeting-card" data-meeting-id={meetingId} data-meeting-state={state ?? 'loading'}>
+  return <div className="fc-invited-meeting-card" data-meeting-id={meetingId} data-meeting-state={m === null ? 'deleted' : state ?? 'loading'}>
     <div className="fc-invited-meeting-meta">
       <Icon name="team" size={14} />
       <strong>{m?.title ?? topic ?? '会议室讨论'}</strong>
+      {m === null && <span className="fc-badge">会议已删除</span>}
       {state && <span className="fc-badge fc-room-state" data-room-state={state}>{states[state]}</span>}
     </div>
     <div className="fc-actions">
-      {nav && <Button variant="outline" size="sm" onClick={() => nav.room(project, meetingId)}>进入会议室</Button>}
+      {nav && m !== null && <Button variant="outline" size="sm" onClick={() => nav.room(project, meetingId)}>进入会议室</Button>}
       {m && state === 'discussing' && <Button variant="ghost" size="sm" disabled={stop.busy}
         onClick={() => { void stop.mutate('POST meetings/:id', { id: m.id, body: { action: 'end', expected_version: m.version } }) }}>停止讨论</Button>}
     </div>

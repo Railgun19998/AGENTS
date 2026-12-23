@@ -1,17 +1,23 @@
 /** Tests for GitHub/mirror hot-update checks, verification, idle guards, and real Windows apply-update.ps1 install & rollback. */
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { Writable } from 'node:stream'
 import { createServer, type Server } from 'node:http'
 import { listenForFetch } from './fixtures/http-listener.ts'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import JSZip from 'jszip'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Store } from '../src/app/store.ts'
 import { AppUpdater, compareVersions, isAllowedPatchEntry } from '../src/cluster/app-update.ts'
 import { ClusterSettings } from '../src/cluster/configuration.ts'
+
+vi.mock('node:fs', async importOriginal => {
+  const fs = await importOriginal<typeof import('node:fs')>()
+  return { ...fs, createWriteStream: vi.fn(fs.createWriteStream) }
+})
 
 const sha256 = (data: Buffer | string) => createHash('sha256').update(data).digest('hex')
 const SCRIPT_SOURCE = resolve('scripts/apply-update.ps1')
@@ -77,6 +83,34 @@ describe('app-update helpers', () => {
 })
 
 describe('AppUpdater service', () => {
+  it('handles asynchronous disk failure during backpressure and allows a fresh download', async () => {
+    const superagentDir = join(tempRoot, 'superagent'), file = 'AGENTS-ver1.3.2-app-patch.zip'
+    const lock = sha256(readFileSync(join(superagentDir, 'pnpm-lock.yaml')))
+    const bytes = Buffer.alloc(128 * 1024, 1)
+    const url = await startMockServer((path, res) => {
+      if (path === '/update-manifest.json') res.end(JSON.stringify({ version: '1.3.2', runtime_major: 22, lockfile_sha256: lock,
+        patch: { file, url: url + '/' + file, sha256: sha256(bytes), size: bytes.length } }))
+      else res.end(bytes)
+    })
+    const spawnApply = vi.fn(), onRestartRequired = vi.fn()
+    const updater = new AppUpdater(store, new ClusterSettings(store), { superagentDir, port: 4178, platform: 'win32',
+      nodeVersion: '22.20.0', manifestUrl: url + '/update-manifest.json', spawnApply, onRestartRequired })
+    await updater.check()
+    const staged = join(superagentDir, '.local-cluster', 'updates', 'staging', '1.3.2', file)
+    vi.mocked(createWriteStream).mockImplementationOnce(() => {
+      writeFileSync(staged, 'partial')
+      return new Writable({ highWaterMark: 1, write(_chunk, _encoding, done) {
+        setImmediate(() => done(new Error('ENOSPC')))
+      } }) as ReturnType<typeof createWriteStream>
+    })
+    await expect(updater.apply({ target_version: '1.3.2' })).rejects.toThrow('ENOSPC')
+    expect(updater.status()).toMatchObject({ phase: 'idle', error: 'ENOSPC' })
+    expect(existsSync(staged)).toBe(false)
+    expect(spawnApply).not.toHaveBeenCalled()
+    expect(onRestartRequired).not.toHaveBeenCalled()
+    expect((await updater.apply({ target_version: '1.3.2' })).phase).toBe('applying')
+    expect(spawnApply).toHaveBeenCalledOnce()
+  })
   it('detects eligible incremental patch, downloads, verifies sha256, and hands off to the external runner', async () => {
     const superagentDir = join(tempRoot, 'superagent')
     const lockHash = sha256(readFileSync(join(superagentDir, 'pnpm-lock.yaml')))

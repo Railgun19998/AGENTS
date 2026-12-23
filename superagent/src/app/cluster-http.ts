@@ -71,7 +71,7 @@ export interface ClusterApi {
   'POST meetings/:id/messages/:messageId/withdraw': Mutation & { body: Record<string, never>; response: MeetingQueuedMessage }
   'GET conversations': { response: { items: Conversation[] } }
   'POST conversations': Mutation & { body: StartConversation; response: ConversationPage }
-  'GET conversations/:id': { query?: { before_seq?: number; after_revision?: number; after_tool?: number }; response: ConversationPage }
+  'GET conversations/:id': { query?: { before_seq?: number; after_revision?: number; after_tool?: number; guidance?: 'targets' }; response: ConversationPage }
   'DELETE conversations/:id': Mutation & { body: { expected_token: string }; response: { deleted: string } }
   'POST conversations/:id/messages': Mutation & { body: ChatInput; response: ConversationPage }
   'POST conversations/:id/memory/retry': Mutation & { body: { expected_revision: number }; response: { job: MemoryJob } }
@@ -168,7 +168,7 @@ export const LOCAL_OWNER = 'local-owner'
 export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrator = new Orchestrator(store, engine), secretsFile?: string, native?: NativeDispatcher, qq?: QQBridge, updater?: AppUpdater): ManagementRoutes {
   const settings = new ClusterSettings(store, secretsFile)
   const avatars = new AgentAvatars(store, { agents: () => settings.read().agents })
-  const projects = new TaskProjects(store)
+  const projects = new TaskProjects(store, id => orchestrator.projectHasActiveTurn(id))
   const qqService = () => { if (!qq) throw new ClusterError(503, 'qq_host_required', 'QQ 集成需要支持它的本机宿主。'); return qq }
   const updateService = () => { if (!updater) throw new ClusterError(503, 'update_host_required', '应用内热更新需要本机独立宿主。'); return updater }
   // This identity is assigned by the loopback host, never taken from a JSON body or a model message.
@@ -223,7 +223,7 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
     },
     'GET conversations/:id': ({ params, query }) => orchestrator.conversations.page(params.id!, LOCAL_OWNER,
       query.before_seq === undefined ? undefined : Number(query.before_seq), query.after_revision === undefined ? undefined : Number(query.after_revision),
-      query.after_tool === undefined ? undefined : Number(query.after_tool)),
+      query.after_tool === undefined ? undefined : Number(query.after_tool), query.guidance === 'targets'),
     'DELETE conversations/:id': async ({ params, body, headers }) => orchestrator.deleteConversation(params.id!, await body(), identity(headers)),
     'POST conversations/:id/messages': async ({ params, body, headers }) => orchestrator.conversations.send(params.id!, await body() as ChatInput, identity(headers)),
     'POST conversations/:id/memory/retry': async ({ params, body, headers }) => ({ job: orchestrator.projectMemory.retryConversation(params.id!, await body(), identity(headers)) }),

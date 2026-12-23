@@ -100,6 +100,15 @@ export class Orchestrator {
   private readonly provider: Reasoner
   private readonly dsh: Reasoner
   private available(id: string) { return !this.closed && this.active.size < MAX_ACTIVE_CALLS && !this.active.has(id) }
+  /** A reply or attachment retry can still be active after the task itself has finished. */
+  projectHasActiveTurn(projectId: string): boolean {
+    for (const id of this.active.keys()) {
+      const scope = this.store.cluster.groups.get(id) ?? this.store.cluster.conversations?.get(id)
+        ?? this.store.get<{ project_id: string }>('meeting:' + id)
+      if (scope?.project_id === projectId) return true
+    }
+    return false
+  }
   private async withActive(id: string, work: (signal: AbortSignal) => Promise<void>, conversationMessageId?: string) {
     const abort = new AbortController()
     this.active.set(id, { abort, conversationMessageId })
@@ -107,10 +116,10 @@ export class Orchestrator {
     finally { this.active.delete(id); this.wake(); this.memoryEffects.kick() }
   }
   private settings() { return new ClusterSettings(this.store, this.secretsFile) }
-  private taskReasoner(id: string, runtime: RuntimeId, chat = false, turn: string = randomUUID()) {
+  private taskReasoner(id: string, runtime: RuntimeId, chat = false, turn: string = randomUUID(), probe?: PlanningProbe) {
     const master = this.settings().agents().find(agent => agent.id === 'orchestrator')!
     return progressReasoner(attachmentReasoner(this.store, id, this.store.cluster.groups.get(id)!.owner, turn,
-      persistentReasoner(this.store, id + ':master', this.reasonerFor(runtime, chat))), (progress, configuration) => {
+      persistentReasoner(this.store, id + ':master', this.reasonerFor(runtime, chat)), probe), (progress, configuration) => {
       const group = this.store.cluster.groups.get(id)
       if (!group || this.closed || this.active.get(id)?.abort.signal.aborted) return
       this.store.cluster.events.add({ task_group_id: id, at: new Date().toISOString(), version: group.version,
@@ -293,7 +302,7 @@ export class Orchestrator {
   }
   private busyTask(id: string): boolean {
     const owner = this.store.cluster.groups.get(id)?.owner ?? this.store.cluster.conversations?.get(id)?.owner ?? ''
-    if (this.active.has(id) || this.meetings.discussingSource(id) || this.consultations.hasActiveForConversation(id) || taskSteering(this.store).view(id, owner).targets.length) return true
+    if (this.active.has(id) || this.meetings.discussingSource(id) || this.consultations.hasActiveForConversation(id) || taskSteering(this.store).view(id, owner, true).targets.length) return true
     const states = new Map<unknown, unknown>()
     for (const event of this.store.cluster.events.recent(id, 200).reverse()) if (event.type.startsWith('conversation.') && !states.has(event.data.id))
       states.set(event.data.id, event.data.state)
@@ -550,7 +559,7 @@ export class Orchestrator {
       let probe: PlanningProbe | undefined
       if (project?.working_directory) try { probe = new PlanningProbe(project.working_directory, inspectLive, signal, settings.providerSecrets(),
         file => { inspectLive(); return this.store.cluster.attachments.importProject(file, taskId, task.owner) }) } catch { inspectLive() }
-      const inspection = inspectionReasoner(this.taskReasoner(taskId, master.runtime, false, message.id), probe,
+      const inspection = inspectionReasoner(this.taskReasoner(taskId, master.runtime, false, message.id, probe), probe,
         discussionNetwork ? new PlanningWeb(inspectLive, signal, settings.providerSecrets()) : undefined, { history: this.history, id: taskId, owner: task.owner })
       const result = await taskSteering(this.store).run(taskId, { agent_id: master.id, label: `${master.name} · 回复`, runtime: master.runtime }, () => {
         const fresh = this.store.cluster.groups.get(taskId)
@@ -1016,7 +1025,6 @@ export class Orchestrator {
       const memory = this.memory.context(group.id, group.owner)
       if (!memory.complete) throw new Error('总控记忆上下文超出范围，原文已保留；请先整理记忆再重试。')
       const master = profiles.find(agent => agent.id === 'orchestrator')!
-      const masterReasoner = this.taskReasoner(group.id, master.runtime, job.kind === 'chat', job.id)
       if (job.kind === 'chat') native = await this.conversations.tools.session(group.id, job.id, group.owner, group.project_id, group.permission_mode, signal)
       const formal = job.kind === 'plan'
       const project = group.project_id ? this.store.cluster.projects.get(group.project_id) : undefined
@@ -1042,6 +1050,7 @@ export class Orchestrator {
         return this.store.cluster.attachments.importProject(file, group.id, group.owner)
       })) }
       catch { planningLive(); probeUnavailable = true }
+      const masterReasoner = this.taskReasoner(group.id, master.runtime, job.kind === 'chat', job.id, probe)
       if (formal && !probeUnavailable) native = await masterReadonly(this.store, group, signal, planningLive, nativeAudit)
       const web = formal ? new PlanningWeb(planningLive, signal, secrets) : undefined
       const planOutput = formal && directory ? z.toJSONSchema(PlanningOutputSchema.safeExtend({ execution: ExecutionProposalSchema })) : PLAN_OUTPUT

@@ -34,8 +34,9 @@ export function useConversationPage(id: string) {
     let update: ConversationPage
     do {
       const previous = feed.data
-      update = await call('GET conversations/:id', { id, query: previous?.next_revision === undefined ? {} : {
-        after_revision: previous.next_revision, after_tool: previous.next_tool } })
+      // Receipt changes arrive with their message revision. Only live targets are needed separately.
+      update = await call('GET conversations/:id', { id, query: { guidance: 'targets',
+        ...(previous?.next_revision === undefined ? {} : { after_revision: previous.next_revision, after_tool: previous.next_tool }) } })
       const rows = new Map((update.incremental ? previous?.messages ?? [] : []).map(message => [message.id, message]))
       for (const message of update.messages) rows.set(message.id, equal(rows.get(message.id), message) ? rows.get(message.id)! : message)
       const messages = update.incremental && !update.messages.length ? previous!.messages : [...rows.values()].sort((a, b) => a.seq - b.seq)

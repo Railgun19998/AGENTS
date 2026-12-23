@@ -51,6 +51,32 @@ it('validates dependency provenance and safe relative declarations without chang
     expect(PlanSchema.safeParse({ expected_version: 1, steps: [a, changed] }).success).toBe(false)
   expect(normalizeFilePath('./a.txt')).toBe('a.txt')
 })
+it('allows independent reports only in write_paths and rejects contradictory delivery instructions before approval', () => {
+  const build = step('build', 'a.txt')
+  const review = { ...step('review', 'independent.md', ['build']), role: 'verifier' }
+  const parse = (output_files: string[]) => PlanSchema.safeParse({ expected_version: 1, steps: [build, { ...review, output_files }] })
+  expect(parse([]).success).toBe(true)
+  expect(parse(['independent.md']).error?.issues[0]).toMatchObject({ path: ['steps', 1, 'output_files'], message: expect.stringContaining('write_paths') })
+})
+it.each(['.', 'out'])('releases unchanged peer versions after a broad write to %s before verification', async scope => {
+  const h = host({ run: async (role, input, _schema, _signal, _configuration, session) => {
+    const context = JSON.parse(input)
+    if (role === 'verifier') return response({ state: 'ready', summary: '已核对', delivery: { files: [], checks:
+      context.delivery_candidates.map((file: any) => ({ artifact_id: file.id, sha256: file.sha256, status: 'passed', method: '核对文件', evidence: file.path })) } })
+    const name = context.work_item.output_files[0]
+    writeFileSync(join(session!.directory, name), name)
+    return summary(name)
+  } })
+  mkdirSync(join(h.directory, 'out'))
+  const detail = h.prepare([step('a', 'out/a.txt'), { ...step('b', 'out/b.txt', ['a']), write_paths: [scope] },
+    { id: 'verify', role: 'verifier', title: '独立核对', acceptance: '原版与新增文件', depends_on: ['a', 'b'],
+      input_files: [{ from_step: 'a', path: 'out/a.txt' }, { from_step: 'b', path: 'out/b.txt' }], output_files: [], write_paths: [] }])
+  h.effects.start(); await h.effects.idle()
+  const end = current(h, detail.task.id)
+  expect(end.task.stage, end.task.blocker).toBe('completed')
+  expect(end.delivery!.manifest!.check_ids).toHaveLength(2)
+  expect(end.delivery!.artifacts[0]!.file!.invalidated_at).toBeUndefined()
+})
 it('queues a conflicting native launch while allowing an unrelated file to run, then releases responsibility', async () => {
   const calls: string[] = []; let release!: () => void
   const gate = new Promise<void>(resolve => { release = resolve })

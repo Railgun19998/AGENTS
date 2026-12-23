@@ -407,7 +407,7 @@ export class Consultations {
       }
       const web = initial.network_access ? new PlanningWeb(live, signal, secrets) : undefined
       const baseAdapter = persistentReasoner(this.store, `${conversationId}:consult:${agent.id}`, reasoner(agent.runtime, !!native))
-      const withAttachments = attachmentReasoner(this.store, conversationId, initial.owner, initial.id, baseAdapter)
+      const withAttachments = attachmentReasoner(this.store, conversationId, initial.owner, initial.id, baseAdapter, probe)
       const adapter = inspectionReasoner(withAttachments, probe, web, undefined, {
         instruction: CONSULTATION_READONLY_INSTRUCTIONS,
         onAction: action => receipts.push({ kind: action.kind === 'web' ? 'web' : 'probe', tool: action.action, at: now() }),
