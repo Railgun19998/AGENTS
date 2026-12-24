@@ -1,9 +1,14 @@
 // @vitest-environment jsdom
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { documentsDirectory } from '../src/cluster/paths.ts'
 import { ClusterSettings } from '../src/cluster/configuration.ts'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { ClusterPage, RuntimeProfilesPage, TaskDetail } from '../src/client/cluster.tsx'
+import { PlanReview } from '../src/client/task-approvals.tsx'
+import type { ExecutionEnvelope, PlanRevision } from '../src/cluster/model.ts'
 import { PanelProvider } from '../src/client/provider.tsx'
 import type { T } from '../src/client/text.ts'
 import { clusterHost } from './fixtures/cluster.ts'
@@ -27,13 +32,16 @@ const t = ((key: string) => key) as T
 const contents = () => document.body.textContent ?? ''
 const button = (name: string) => [...(document.querySelector('[role="dialog"]') ?? document).querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent?.trim() === name)!
 async function flush() { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) }) }
-async function chooseProjectFolder(path = process.cwd()) {
-  await act(async () => document.querySelector<HTMLButtonElement>('.fc-project-add')!.click()); await flush()
+async function fillFolderInput(label: string, value: string) {
   await act(async () => {
-    const input = document.querySelector<HTMLInputElement>('[aria-label="文件夹路径"]')!
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, path)
+    const input = document.querySelector<HTMLInputElement>(`[aria-label="${label}"]`)!
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value)
     input.dispatchEvent(new Event('input', { bubbles: true }))
   })
+}
+async function chooseProjectFolder(path = process.cwd()) {
+  await act(async () => document.querySelector<HTMLButtonElement>('.fc-project-add')!.click()); await flush()
+  await fillFolderInput('文件夹路径', path)
   await click('前往'); await click('选择此文件夹')
 }
 async function click(name: string) { expect(button(name)).toBeTruthy(); await act(async () => { button(name).click() }); await flush() }
@@ -200,6 +208,9 @@ it('creates a legacy task, prepares its scope and starts it with one combined co
   expect(host.store.cluster.approvals.list(host.store.cluster.groups.list()[0]!.id)).toEqual([])
   await click('审阅并确认')
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain('native')
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('检查真实管理接口与持久化')
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('保存证据')
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('整个项目目录（.）')
   await click('确认计划并开始执行')
   await vi.waitFor(() => expect(contents()).toContain('等待处理'))
   const group = host.store.cluster.groups.list()[0]!
@@ -207,6 +218,29 @@ it('creates a legacy task, prepares its scope and starts it with one combined co
   expect(host.store.tickets.get(group.ticket_ids[0]!)?.assignments).toEqual([])
   expect(contents()).toContain('执行尝试 0 个')
   expect(contents()).not.toContain('正在执行')
+})
+it('shows the exact business intent, revision impact, bindings and effective permissions for a formal review', async () => {
+  const settings = new ClusterSettings(host.store)
+  const configuration = settings.reasoning({ ...settings.agents().find(agent => agent.id === 'executor')!,
+    name: '小王', model: 'test-frozen', agent_md: 'private-instructions' })
+  const plan: PlanRevision = { id: 'plan', task_group_id: 'task', revision: 2, hash: 'plan-hash', created_at: '2026-12-23',
+    goal: '实现导出按钮', constraints: ['不得修改原始数据'], deliverables: ['可用的 TSV 导出按钮'], approach: '复用格式转换模块',
+    generated_by: { role: 'planner', runtime: 'dsh', thread_id: 'thread', turn_id: 'turn' },
+    steps: [{ id: 'ship', title: '实现导出', role: 'executor', agent_id: 'executor', acceptance: '保留 null', depends_on: [], output_files: ['src/download.ts'], write_paths: ['src/download.ts'] },
+      { id: 'review', title: '独立验证', role: 'verifier', agent_id: 'verifier', acceptance: '样例哈希不变', depends_on: ['ship'], input_files: [{ path: 'src/download.ts', from_step: 'ship' }], write_paths: [] }] }
+  const envelope: ExecutionEnvelope = { id: 'scope', task_group_id: 'task', plan_hash: plan.hash, hash: 'scope-hash', created_at: plan.created_at,
+    runtime: 'agent_profiles', working_directory: 'C:\\Projects\\exports', tools: ['native'], max_workers: 2, network_access: false,
+    external_data: '仅脱敏样例', environment: { kind: 'conda', executable: 'conda.exe', prefix: 'base' }, bindings: [{ step_id: 'ship', configuration }] }
+  await act(async () => root.render(<PlanReview detail={{ plan, envelope, active_work: 2,
+    previous_plan: { ...plan, id: 'old', revision: 1, goal: '只导出 CSV', steps: plan.steps.slice(0, 1) },
+    previous_envelope: { ...envelope, network_access: true } }} />))
+  const overview = container.querySelector('.fc-plan-overview')!.textContent
+  for (const text of ['实现导出按钮', '不得修改原始数据', '可用的 TSV 导出按钮', '复用格式转换模块', 'src/download.ts', '不允许', '仅脱敏样例'])
+    expect(overview).toContain(text)
+  for (const text of ['正式执行计划 v2', '规划 Agent 定稿', '本轮已安排独立验收', '2 个在途工作项', '与 v1 相比', '新增 review', '只导出 CSV', '小王', 'test-frozen',
+    '保留 null', '样例哈希不变', '依赖 ship', 'src/download.ts（来自 ship）', '无项目写入', 'Conda · base', 'conda.exe', '并发上限（2）', plan.hash, envelope.hash])
+    expect(container.textContent).toContain(text)
+  expect(container.textContent).not.toContain('private-instructions')
 })
 it('freezes the reviewed hash and disables approval when another client changes the version', async () => {
   const identity = (key: string) => ({ actor: LOCAL_OWNER, idempotency_key: key })
@@ -868,6 +902,54 @@ it('opens the reference-style project dialog without inline fields and saves not
   await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))); await flush()
   expect(document.querySelector('.fc-project-dialog')).toBeNull()
   expect(host.store.cluster.projects.list()).toHaveLength(1)
+})
+it('opens Documents, creates a child in the browsed folder and only saves the project after confirmation', async () => {
+  const parent = mkdtempSync(join(realpathSync(process.cwd()), 'project-picker-'))
+  try {
+    mkdirSync(join(parent, '已存在'))
+    await act(async () => root.render(<PanelProvider t={t} loadState={false}><ProjectWorkbench /></PanelProvider>)); await flush()
+    await click('新建项目')
+    await act(async () => document.querySelector<HTMLButtonElement>('.fc-project-add')!.click()); await flush()
+    const location = () => document.querySelector<HTMLInputElement>('[aria-label="文件夹路径"]')!.value
+    expect(location()).toBe(realpathSync(documentsDirectory()))
+    expect(button('选择此文件夹').disabled).toBe(true)
+    expect(button('新建文件夹').disabled).toBe(false)
+    await click('此电脑')
+    expect(button('新建文件夹').disabled).toBe(true)
+    await fillFolderInput('文件夹路径', parent)
+    await click('前往')
+    expect(location()).toBe(parent)
+    await fillFolderInput('文件夹路径', join(parent, '已存在'))
+    expect(button('新建文件夹').disabled).toBe(true)
+    await fillFolderInput('文件夹路径', parent)
+    await click('新建文件夹')
+    expect(button('选择此文件夹').disabled).toBe(true)
+    expect(button('创建').disabled).toBe(true)
+    await fillFolderInput('新文件夹名称', '取消目录')
+    await click('取消')
+    expect(readdirSync(parent)).toEqual(['已存在'])
+    await click('新建文件夹')
+    await fillFolderInput('新文件夹名称', '已存在')
+    await click('创建')
+    expect(document.querySelector('.fc-folder-browser [role="alert"]')?.textContent).toContain('同名')
+    expect(location()).toBe(parent)
+    const name = '新项目 02', path = join(parent, name)
+    await fillFolderInput('新文件夹名称', name)
+    await click('创建')
+    expect(location()).toBe(path)
+    expect(readdirSync(path)).toEqual([])
+    // A click must not turn its own button into the next form's submitter in the browser.
+    const select = button('选择此文件夹')
+    await click('选择此文件夹')
+    expect(select.form).toBeNull()
+    expect(document.querySelector<HTMLInputElement>('.fc-project-form input')!.value).toBe(name)
+    expect(host.store.cluster.projects.list()).toHaveLength(1)
+    await click('更换')
+    expect(location()).toBe(path)
+    await click('选择此文件夹')
+    await click('创建项目')
+    expect(host.store.cluster.projects.list()).toContainEqual(expect.objectContaining({ name, working_directory: path }))
+  } finally { rmSync(parent, { recursive: true, force: true }) }
 })
 it('uses the same project dialog in planning and keeps the task draft when its nested dialog is dismissed', async () => {
   await render(); await click('新任务'); await type('目标与验收要求', '保留此目标')

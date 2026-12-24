@@ -4,7 +4,7 @@ import { mkdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { z } from 'zod'
 import type { Store } from '../app/store.ts'
-import { ClusterError } from './model.ts'
+import { ClusterError, type RuntimeId } from './model.ts'
 import { permissionMode, type PermissionMode } from './workflow-permissions.ts'
 import { verifyEnvironment } from './project-environment.ts'
 import { sessionDiagnostic, type NativeSession } from '../executor/adapters/native-session.ts'
@@ -71,18 +71,26 @@ export class ChatTools {
   async session(id: string, messageId: string, owner: string, projectId: string | undefined,
     mode: PermissionMode | undefined, signal: AbortSignal,
     review?: (method: string, params: Record<string, unknown>) => Promise<boolean>,
-    options?: { network_access?: boolean }): Promise<NativeSession> {
+    options?: { network_access?: boolean; runtime?: RuntimeId }): Promise<NativeSession> {
     const project = projectId ? this.store.cluster.projects.get(projectId) : undefined
     if (projectId && (!project || project.deleted_at || project.owner !== owner)) throw new Error('本段对话的项目已不可用，未启动工具。')
-    const directory = resolve(project?.working_directory ?? `.local-cluster/chat-workspaces/${id}`)
-    mkdirSync(directory, { recursive: true })
-    await verifyEnvironment(project?.environment ?? { kind: 'local' }, directory, false, true, signal)
     const selected = permissionMode(mode)
     const networkAccess = options?.network_access ?? true
+    if (!networkAccess && selected === 'full')
+      throw new ClusterError(409, 'network_scope', '本段对话禁止工具联网，与完全访问权限冲突，请先核对权限。')
+    // Outside a network-isolated container the AGY command tool cannot enforce offline execution.
+    const readOnly = !networkAccess && options?.runtime === 'antigravity_cli' && project?.environment?.kind !== 'docker'
+    const directory = resolve(project?.working_directory ?? `.local-cluster/chat-workspaces/${id}`)
+    mkdirSync(directory, { recursive: true })
+    await verifyEnvironment(project?.environment ?? { kind: 'local' }, directory, readOnly, networkAccess, signal)
     const files = observeFileChanges(this.store, id, owner, { directory, environment: project?.environment })
     const request: NativeSession['request'] = async (method, params) => {
       if (signal.aborted) return Promise.reject(new Error('本段对话已停止。'))
-      if (delegationTool(String(params.tool ?? params.tool_name ?? ''))) return Promise.resolve({ decision: 'decline' })
+      const tool = String(params.tool ?? params.tool_name ?? '')
+      if (!networkAccess && (params.networkApprovalContext || params.kind === 'fetch'
+        || /^(websearch|webfetch|searchweb|readurlcontent|readurl|fetchurl)$/i.test(tool.replace(/[-_ ]/g, '')))) return { decision: 'decline' }
+      if (readOnly && method !== 'item/tool/requestUserInput' && !['read', 'search', 'think'].includes(String(params.kind))) return { decision: 'decline' }
+      if (delegationTool(tool)) return { decision: 'decline' }
       if (!['item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'item/tool/requestUserInput'].includes(method))
         return Promise.reject(new Error('本段对话尚未接入此原生交互协议，未自动批准。'))
       if (method === 'item/tool/requestUserInput') z.object({ questions: z.array(z.object({ id: z.string().min(1), question: z.string(),
@@ -108,7 +116,7 @@ export class ChatTools {
         signal.addEventListener('abort', cancelled, { once: true }); if (signal.aborted) cancelled()
       })
     }
-    return { directory, permission_mode: selected, no_subagents: true, read_only: false, network_access: networkAccess, finish_files: files.finish,
+    return { directory, permission_mode: selected, no_subagents: true, read_only: readOnly, network_access: networkAccess, finish_files: files.finish,
       environment: project?.environment, request,
       event: (type, data) => {
         signal.throwIfAborted()

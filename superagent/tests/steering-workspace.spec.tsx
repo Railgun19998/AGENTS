@@ -2,6 +2,7 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
+import { createCanvas } from '@napi-rs/canvas'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { WorkspacePage } from '../src/client/workspace.tsx'
@@ -10,7 +11,7 @@ import { PanelProvider } from '../src/client/provider.tsx'
 import type { T } from '../src/client/text.ts'
 import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import { taskSteering } from '../src/cluster/steering.ts'
-import { steeringHost } from './fixtures/steering.ts'
+import { identity, steeringHost } from './fixtures/steering.ts'
 
 vi.mock('../src/cluster/runtime-models.ts', () => ({ runtimeModels: vi.fn(async () => ({ models: [{ id: 'test', label: 'test' }], default_model: 'test' })) }))
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -58,6 +59,64 @@ async function render(withSidebar = false) {
 async function ready(id: string, count = 1) {
   await vi.waitFor(() => expect(taskSteering(h.store).view(id, 'local-owner').targets.filter(item => item.available)).toHaveLength(count))
 }
+async function image(width: number) {
+  const data = createCanvas(width, 12).toBuffer('image/png').toString('base64')
+  return h.store.cluster.attachments.save({ name: 'image.png', data }, 'local-owner')
+}
+function previews(text: string, selector = '.fc-chat-log .is-user') {
+  const row = [...document.querySelectorAll(selector)].find(item => item.textContent?.includes(text))
+  expect(row, text).toBeTruthy()
+  return [...row!.querySelectorAll('.fc-attachment-thumb img')].map(img => img.getAttribute('src'))
+}
+
+it('keeps same-name images on the right goal, plan revision and queued follow-up after delivery', async () => {
+  h = steeringHost()
+  const project_id = 'task-image-preview'
+  h.store.cluster.projects.add({ id: project_id, name: '贴图测试', owner: 'local-owner', created_at: new Date().toISOString() })
+  const goal = await image(10), revision = await image(20), extra = await image(30)
+  const { task } = h.engine.submitTaskGoal({ project_id, mode: 'plan', goal: '检查首张图片', attachment_ids: [goal.id] }, identity())
+  h.engine.beginTaskPlanning(task.id, task.planning!.id)
+  h.engine.finishTaskPlanning(task.id, task.planning!.id, { title: '图片核对',
+    steps: [{ id: 'one', role: 'analyst', title: '核对', acceptance: '保存结果', depends_on: [] }] },
+    { role: 'orchestrator', runtime: 'codex_app_server', thread_id: 'test', turn_id: 'plan' })
+  h.engine.requestTaskPlan(task.id, { expected_version: h.engine.taskGroup(task.id, 'local-owner').task.version,
+    feedback: '改用第二张图片', attachment_ids: [revision.id] }, identity())
+  const message = h.orchestrator.message(task.id, { text: '补充第三张图片', reference_attachment_ids: [goal.id],
+    attachment_ids: [extra.id], delivery: 'queue' }, identity())
+  // Offsets for the two lists are independent. No matching event is present on this transcript page.
+  const page = await h.request('GET', `task-groups/${task.id}/activity?view=chat&latest=1&before_event=1`)
+  expect(page.body.events).toEqual([])
+  expect(page.body.entries).toEqual(expect.arrayContaining([
+    expect.objectContaining({ key: 'goal:0', attachment_ids: [goal.id] }),
+    expect.objectContaining({ kind: 'user.feedback', attachment_ids: [revision.id] }),
+  ]))
+  await render()
+  const url = (file: { id: string }) => `/orchestrator/api/attachments/${file.id}/preview`
+  expect(previews(task.goal)).toEqual([url(goal)])
+  expect(previews('改用第二张图片')).toEqual([url(revision)])
+  const expected = [url(goal), url(extra)]
+  expect(previews(message.text, '.fc-queued-message')).toEqual(expected)
+  h.effects.start()
+  await h.effects.idle('master_message')
+  expect(h.store.cluster.events.recent(task.id).some(e => e.type === 'conversation.replied' && e.data.id === message.id)).toBe(true)
+  await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+  await flush()
+  expect(document.querySelector('.fc-queued-message')).toBeNull()
+  expect(previews(message.text)).toEqual(expected)
+})
+
+it('shows the saved image in a direct worker message after reopening the task', async () => {
+  h = steeringHost()
+  const { task } = h.start()
+  await ready(task.id)
+  const target = taskSteering(h.store).view(task.id, 'local-owner').targets.find(item => item.available)!
+  const file = await image(15)
+  const receipt = await taskSteering(h.store).send(task.id, { target_id: target.id, text: '请按贴图继续核对', attachment_ids: [file.id] }, identity())
+  expect(receipt.state).toBe('delivered')
+  await h.effects.idle('launch')
+  await render()
+  expect(previews(receipt.text)).toEqual([`/orchestrator/api/attachments/${file.id}/preview`])
+})
 
 it('stops the owned process directly from the composer while a draft remains editable', async () => {
   h = steeringHost(); const detail = h.start(); await ready(detail.task.id); await render()

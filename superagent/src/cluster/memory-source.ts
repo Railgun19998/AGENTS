@@ -54,8 +54,10 @@ export function seedConversationMemory(store: Store, id: string): void {
 /** Keep audit originals intact. Exclude derived items citing a replaced conclusion. */
 export function currentItems<T extends { source_ids: number[] }>(store: Store, items: T[]): T[] {
   if (!items.length) return items
-  const replaced = new Set(store.db.prepare(`SELECT seq FROM cluster_memory_entry
-    WHERE seq IN (SELECT value FROM json_each(?)) AND json_extract(value,'$.superseded_by') IS NOT NULL`)
+  const replaced = new Set(store.db.prepare(`SELECT e.seq FROM cluster_memory_entry e
+    LEFT JOIN cluster_task_group g ON g.id=e.group_id
+    WHERE e.seq IN (SELECT value FROM json_each(?)) AND (json_extract(e.value,'$.superseded_by') IS NOT NULL
+      OR e.seq <= json_extract(g.value,'$.memory_boundary'))`)
     .all(JSON.stringify(items.flatMap(item => item.source_ids))).map(row => Number(row.seq)))
   return replaced.size ? items.filter(item => !item.source_ids.some(id => replaced.has(id))) : items
 }

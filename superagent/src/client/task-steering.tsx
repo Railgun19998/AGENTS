@@ -10,6 +10,7 @@ import { Message, StopTaskButton } from './cluster-actions.tsx'
 import type { SteeringInput, SteeringTarget } from '../cluster/steering.ts'
 import type { RequestPlan, TaskMessage, TaskMessageInput } from '../cluster/model.ts'
 import { useAttachmentDraft } from './attachments.tsx'
+import { attachmentIds, AttachmentImages, imageIndex, messageImages, type ImageFile } from './attachment-images.tsx'
 import { WorkflowPermissionBadge } from './workflow-permissions.tsx'
 import { MessageStatus } from './chat-status.tsx'
 import { messageLabels, steeringLabel } from './steering-status.ts'
@@ -181,12 +182,15 @@ export function FollowupMenu({ value, onChange, disabled }: { value: 'auto' | 'q
       </button>)}</div>}
   </div>
 }
-export function QueuedMessage({ id, message, targets, changed, conversation = false, meeting = false, masterName = '总控' }: {
+export function QueuedMessage({ id, message, images, targets, changed, conversation = false, meeting = false, masterName = '总控' }: {
   id: string
-  message: Pick<TaskMessage, 'id' | 'text' | 'attachment_ids' | 'error'> & { state: string; delivery_hint?: 'next_turn'; addressed?: 'default' | 'orchestrator' | 'planner' | 'both' }
+  images?: ImageFile[]
+  message: Pick<TaskMessage, 'id' | 'text' | 'attachment_ids' | 'reference_attachment_ids' | 'error'> & { state: string; delivery_hint?: 'next_turn'; addressed?: 'default' | 'orchestrator' | 'planner' | 'both'
+    recipient?: 'orchestrator' | 'planner'; new_topic?: boolean }
   targets: SteeringTarget[]; changed: () => Promise<unknown>; conversation?: boolean; meeting?: boolean; masterName?: string
 }) {
   const { call } = usePanel()
+  const fileCount = attachmentIds(message).length
   const [target, setTarget] = useState<SteeringTarget>(), [busy, setBusy] = useState(false), [failure, setFailure] = useState('')
   const pending = useRef<{ key: string; target_id: string }>(), locked = useRef(false)
   const meetingRecipient = meeting
@@ -199,15 +203,13 @@ export function QueuedMessage({ id, message, targets, changed, conversation = fa
   const recipient = meeting
     ? meetingRecipient
     : target ? targets.find(item => item.id === target.id) : targets.find(item => item.agent_id === 'orchestrator')
-  const reason = recipient?.available ? '' : recipient?.reason || (meeting
+  const reason = meeting && message.new_topic ? '新议题将在本轮之后单独处理。' : recipient?.available ? '' : recipient?.reason || (meeting
     ? (message.addressed === 'planner' ? '规划 Agent 当前没有可引导的活动轮次，将在本轮结束后发言。'
       : message.addressed === 'orchestrator' ? '总控当前没有可引导的活动轮次，将在本轮结束后发言。'
         : '当前发言者没有可引导的活动轮次。')
     : (target ? '该轮次已结束。' : '总控当前没有可引导的活动轮次。'))
-  const meetingTargetLabel = message.addressed === 'planner' ? '规划'
-    : message.addressed === 'orchestrator' ? '总控'
-      : message.addressed === 'both' ? '总控 + 规划'
-        : recipient?.agent_id === 'planner' ? '规划' : '总控'
+  const queuedTarget = message.addressed === 'default' ? message.new_topic ? 'orchestrator' : message.recipient ?? recipient?.agent_id : message.addressed
+  const meetingTargetLabel = queuedTarget === 'planner' ? '规划' : queuedTarget === 'both' ? '总控 + 规划' : '总控'
   async function act(kind: 'steer' | 'withdraw') {
     if (locked.current) return
     locked.current = true; setBusy(true); setFailure('')
@@ -244,11 +246,13 @@ export function QueuedMessage({ id, message, targets, changed, conversation = fa
         title={reason || (recipient?.delivery === 'next_turn' ? '当前原生轮次结束后，发送到同一会话' : recipient?.delivery === 'next_step' ? '由原执行循环在下一步骤接收' : '将这条消息发送给所选 Agent 的当前轮次')} onClick={() => { void act('steer') }}>{pending.current ? '查询回执' : busy || message.state === 'steering' ? messageLabels.steering : '转为引导'}</Button>
       <Button size="sm" icon={<Icon name="trash" />} aria-label="撤回排队消息" title="撤回排队消息" disabled={busy || !!pending.current || message.state !== 'queued'} onClick={() => { void act('withdraw') }} />
     </div></div>
+    <AttachmentImages images={images} />
     <div className="fc-queued-recipient">{meeting
-      ? <span className="fc-room-queued-target">目标：{meetingTargetLabel}</span>
+      ? <span className="fc-room-queued-target">{message.new_topic && '新议题 · '}目标：{meetingTargetLabel}
+        {!reason && message.addressed === 'default' && recipient?.agent_id !== queuedTarget && ' · 转为引导将发给' + (recipient?.agent_id === 'planner' ? '规划' : '总控')}</span>
       : <RecipientMenu compact label="引导接收方" menuLabel="引导目标" value={target} masterName={masterName}
         workers={targets.filter(item => item.agent_id !== 'orchestrator')} disabled={busy || !!pending.current || message.state !== 'queued'}
-        onChange={next => { setTarget(next); setFailure('') }} />}{!!message.attachment_ids?.length && <span>{message.attachment_ids.length} 个附件</span>}<MessageStatus text={message.state === 'steering' ? messageLabels.steering : messageLabels.queued} active={message.state === 'steering'} className="" /></div>
+        onChange={next => { setTarget(next); setFailure('') }} />}{!!fileCount && <span>{fileCount} 个附件</span>}<MessageStatus text={message.state === 'steering' ? messageLabels.steering : messageLabels.queued} active={message.state === 'steering'} className="" /></div>
     {(failure || message.error) && <Message error>{failure || message.error}</Message>}
   </li>
 }
@@ -336,6 +340,7 @@ export function GuidanceComposer({ id, changed, outbox, beforeSend, masterName =
   const mentionListId = useId()
   const retrySend = useRef<(send: Pending, retry: boolean) => void>()
   const attachments = useAttachmentDraft(busy || !!pending.current)
+  const queueImages = useMemo(() => imageIndex(detail.data?.attachments), [detail.data?.attachments])
   const workers = useMemo(() => data?.targets.filter(item => item.agent_id !== 'orchestrator') ?? [], [data?.targets])
   const allMentions = useMemo(() => buildTaskMentions(masterName, workers), [masterName, workers])
   const matchedWorker = useMemo(() => {
@@ -423,10 +428,12 @@ export function GuidanceComposer({ id, changed, outbox, beforeSend, masterName =
     if (!pending.current && !target && !retry && task?.project_id && task.mode === 'plan' && nav && invitesPlanner(text)) {
       locked.current = true; setBusy(true); setFailure('')
       try {
-        const body = { project_id: task.project_id, conversation_id: id, text, attachment_ids: attachments.ids }
+        const body = { project_id: task.project_id, conversation_id: id, text, attachment_ids: attachments.ids,
+          permission_mode: task.permission_mode, network_access: task.network_access === false ? false : detail.data?.envelope?.network_access ?? task.network_access }
         const signature = JSON.stringify(body)
         if (meetingAttempt.current?.signature !== signature) meetingAttempt.current = { signature, key: crypto.randomUUID() }
         const room = await call('POST meetings', { body, idempotency_key: meetingAttempt.current.key })
+        setText(''); setCursor(0); setDismissedStart(null); attachments.clear()
         nav.room(task.project_id, room.id)
       } catch (error) { setFailure(error instanceof Error ? error.message : '未能发起讨论。') }
       finally { locked.current = false; setBusy(false) }
@@ -447,7 +454,7 @@ export function GuidanceComposer({ id, changed, outbox, beforeSend, masterName =
     if (clearDraft) { setText(''); setCursor(0); setDismissedStart(null) }
     beforeSend?.()
     outbox.begin(id, send.key, sentText, target?.label.split(' · ')[0] ?? masterName, send.body.attachment_ids?.length ?? 0,
-      () => retrySend.current?.(send, retry), target?.agent_id ?? 'orchestrator')
+      () => retrySend.current?.(send, retry), target?.agent_id ?? 'orchestrator', messageImages(send.body, imageIndex(attachments.refs)))
     try {
       if (send.kind === 'direct') {
         const receipt = await call('POST task-groups/:id/steering', { id, body: send.body, idempotency_key: send.key })
@@ -473,7 +480,7 @@ export function GuidanceComposer({ id, changed, outbox, beforeSend, masterName =
     } finally { locked.current = false; setBusy(false) }
   }
   return <div className="fc-command-input fc-task-composer">
-    {!!queue.data?.items.length && <ol className="fc-message-queue" aria-label="待发送消息" aria-live="polite">{queue.data.items.map(message => <QueuedMessage key={message.id} id={id} message={message} targets={data?.targets ?? []} masterName={masterName}
+    {!!queue.data?.items.length && <ol className="fc-message-queue" aria-label="待发送消息" aria-live="polite">{queue.data.items.map(message => <QueuedMessage key={message.id} id={id} message={message} images={messageImages(message, queueImages)} targets={data?.targets ?? []} masterName={masterName}
       changed={async () => { await Promise.all([queue.reload(), reload(), detail.reload(), changed?.()]) }} />)}</ol>}
     {queue.error && <Message error>{queue.error.message}</Message>}
     <form ref={composerRef} className="fc-composer fc-chat-composer" aria-label="任务消息" onDragOver={attachments.onDragOver} onDrop={attachments.onDrop} onSubmit={event => { void submit(event) }}>

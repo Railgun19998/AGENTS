@@ -10,6 +10,40 @@ let host: ReturnType<typeof clusterHost>
 afterEach(() => host?.close())
 const headers = (key: string = crypto.randomUUID()) => ({ 'idempotency-key': key })
 const reply = (text = '已记住 0 是实测值。') => ({ thread_id: 'chat-thread', turn_id: 'chat-turn', output: { title: '数值讨论', reply: text } })
+it('keeps an offline follow-up out of online steering and carries the restriction into a linked room', async () => {
+  let finish!: () => void
+  const steer = vi.fn(async (_text: string) => guidanceAccepted)
+  const run = vi.fn<Reasoner['run']>(async (_role, text, _schema, _signal, _config, _session, observe) => {
+    const context = JSON.parse(text)
+    if (context.purpose === 'meeting') return { ...reply(), output: { text: '只用已有信息', next: 'done', draft: '' } }
+    if (context.goal === '第一条') {
+      observe?.({ thread_id: 'live', turn_id: 'original', delivery: 'native', steer })
+      await new Promise<void>(resolve => { finish = resolve })
+      observe?.(undefined)
+    }
+    return reply()
+  })
+  host = clusterHost({ supportsSteering: true, run })
+  const project_id = 'fixture-project', actor = 'local-owner'
+  const first = await host.request('POST', 'conversations', { text: '第一条', project_id }, headers())
+  const id = first.body.conversation.id
+  await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+  const next = await host.request('POST', `conversations/${id}/messages`, { text: '禁网跟进', network_access: false }, headers())
+  const message = next.body.messages.at(-1)
+  expect(message.state).toBe('queued')
+  const target = host.orchestrator.conversations.page(id, actor).guidance!.targets.find(t => t.available)!
+  const result = await host.request('POST', `conversations/${id}/messages/${message.id}/steer`, { target_id: target.id }, headers())
+  expect(result.status).toBe(409)
+  expect(steer).not.toHaveBeenCalled()
+  finish()
+  await settled(id)
+  expect(run.mock.calls[1]![5]?.network_access).toBe(false)
+  expect(host.orchestrator.meetings.preview(project_id, actor, id).public_web.available).toBe(false)
+  const room = await host.request('POST', 'meetings', { project_id, text: '继续讨论', conversation_id: id }, headers())
+  await vi.waitFor(() => expect(host.orchestrator.meetings.get(room.body.id, actor).state).toBe('idle'))
+  expect(JSON.parse(run.mock.calls.at(-1)![1]).network_access).toBe(false)
+  expect(JSON.stringify(run.mock.calls.at(-1)![2])).not.toContain('planning_web_search')
+})
 it('automatically steers a running chat while explicit queue messages wait for their own turn', async () => {
   let finish!: () => void
   const steer = vi.fn(async (_text: string) => guidanceAccepted)

@@ -96,6 +96,7 @@ export interface ClusterApi {
   'GET projects': { query?: { include_deleted?: '1' }; response: TaskProject[] }
   'POST projects': Mutation & { body: { name: string; working_directory?: string }; response: TaskProject }
   'GET project-folders': { query?: { path?: string }; response: ProjectFolders }
+  'POST project-folders': Mutation & { body: { parent: string; name: string }; response: ProjectFolders }
   'GET projects/:id/environments': { response: EnvironmentCatalog }
   'PUT projects/:id/environment': Mutation & { body: Versioned & { environment: ProjectEnvironment }; response: TaskProject }
   'DELETE projects/:id': Mutation & { body: Versioned; response: { deleted: string } }
@@ -121,7 +122,7 @@ export interface ClusterApi {
   'POST task-groups/:id/messages/:messageId/withdraw': Mutation & { body: Record<string, never>; response: TaskMessage }
   'GET task-groups/:id/activity': { query?: { after_event?: number; after_entry?: number; latest?: '1'; before_event?: number; before_entry?: number; view?: 'chat' }; response: {
     delivery_failure?: number; communication?: ReturnType<Orchestrator['communicationStatus']>
-    events: ClusterEvent[]; entries: MemoryEntry[]; next_event: number; next_entry: number; has_more: boolean
+    events: ClusterEvent[]; entries: (MemoryEntry & { attachment_ids?: string[] })[]; next_event: number; next_entry: number; has_more: boolean
     before_event: number; before_entry: number; has_older: boolean
   } }
   'POST task-groups/:id/plan-requests': Mutation & { body: RequestPlan; response: TaskGroupDetail }
@@ -265,6 +266,7 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
     'POST projects/:id/memory/retry': async ({ params, body, headers }) => ({ job: orchestrator.projectMemory.retry(params.id!, await body(), identity(headers)) }),
     'GET projects/:id/memory/file': ({ params, query }) => orchestrator.projectMemory.file(params.id!, LOCAL_OWNER, query.path ?? ''),
     'GET project-folders': ({ query }) => projectFolders(query.path),
+    'POST project-folders': async ({ body, headers }) => projects.createFolder(await body(), identity(headers)),
     'GET projects/:id/environments': ({ params }) => {
       const project = projects.list(LOCAL_OWNER).find(item => item.id === params.id)
       if (!project) throw new ClusterError(403, 'project_scope', '项目不存在、已删除或无权使用。')
@@ -355,6 +357,17 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
         && !detail.task.paused && event.version === detail.task.version) event.data = { ...event.data, reason: detail.task.blocker }
       const pageEvents = events.slice(0, 100), pageEntries = entries.slice(0, 100)
       if (latest) { pageEvents.reverse(); pageEntries.reverse() }
+      // Events and transcript entries paginate independently. Join the original input
+      // with its upload IDs for this view only, even if the event is on another page.
+      if (chat && detail.attachments?.length && pageEntries.some(entry => entry.kind === 'user.goal' || entry.kind === 'user.feedback')) {
+        const byKey = new Map(pageEntries.map(entry => [entry.key, entry]))
+        const uploads = store.db.prepare(`SELECT value ->> '$.data.source' source, value ->> '$.data.job_id' job, value ->> '$.data.ids' ids
+          FROM cluster_event WHERE group_id=? AND value ->> '$.type'='attachments.added'`).all(params.id!)
+        for (const row of uploads) {
+          const entry = byKey.get(row.source === 'goal' ? 'goal:0' : `feedback:${row.job}:0`)
+          if (entry && row.ids) Object.assign(entry, { attachment_ids: JSON.parse(String(row.ids)) })
+        }
+      }
       return { events: pageEvents, entries: pageEntries,
         delivery_failure: detail.task.stage === 'completed' && detail.delivery?.manifest ? orchestrator.deliveryFailure(params.id!, detail.delivery.manifest.hash) : undefined,
         communication: orchestrator.communicationStatus(params.id!, LOCAL_OWNER), next_event: pageEvents.at(-1)?.seq ?? afterEvent,

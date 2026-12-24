@@ -1,9 +1,9 @@
 /** Project paths retain one identity across local, Conda and container tool surfaces. */
 import { lstatSync, realpathSync } from 'node:fs'
-import { independentVerification } from './model.ts'
+export { writePaths } from './model.ts'
 import { isAbsolute, posix, relative, resolve } from 'node:path'
 import { canonical, isWithin, normalizeFilePath } from './file-storage.ts'
-import { ClusterError, type PlanStep, type ProjectEnvironment } from './model.ts'
+import { ClusterError, type ProjectEnvironment } from './model.ts'
 
 /** Validate existing ancestors too: missing outputs must not bypass junction/alias checks. */
 export function projectFileScope(directory: string, source: string): string {
@@ -19,9 +19,6 @@ export function projectFileScope(directory: string, source: string): string {
     if (!isWithin(root, target)) throw new ClusterError(403, 'denied', '文件声明超出项目范围。')
   }
   return canonical(target)
-}
-export function writePaths(step: PlanStep, readOnly = false): string[] {
-  return readOnly ? [] : step.write_paths ?? (independentVerification(step) ? [] : step.output_files ?? ['.'])
 }
 export const pathsOverlap = (a: string, b: string): boolean => isWithin(a, b) || isWithin(b, a)
 export interface FileClaim { path: string; write: boolean }

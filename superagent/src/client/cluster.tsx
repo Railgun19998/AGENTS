@@ -15,7 +15,7 @@ import { TaskConversation, GroupChatMessages } from './agents.tsx'
 import { useMessageOutbox } from './message-outbox.ts'
 import STYLES from './fluent.css?raw'
 import { ProjectPicker, TaskProject, HistoryReferences } from './task-projects.tsx'
-import { EnvelopeEditor, Scope, NativeRequestCard } from './task-approvals.tsx'
+import { EnvelopeEditor, Scope, NativeRequestCard, PlanOverview, PlanReview } from './task-approvals.tsx'
 import { messageLabels } from './steering-status.ts'
 import { GuidanceComposer } from './task-steering.tsx'
 import { TaskAttachmentList, useAttachmentDraft } from './attachments.tsx'
@@ -113,12 +113,14 @@ function TaskDetailContent({ id, back, showGuidance, chatApprovals }: { id: stri
   if (!data) return <Message error={!!error}>{error?.message ?? '正在读取任务…'}</Message>
   const { task, plan, envelope, approvals } = data
   const reviewed = review.current ?? data
+  const stale = task.id !== reviewed.task.id || task.version !== reviewed.task.version ||
+    data.plan?.hash !== reviewed.plan?.hash || data.envelope?.hash !== reviewed.envelope?.hash
   const currentStage = task.stage === 'awaiting_plan_approval' ? 'plan' : task.stage === 'awaiting_execution_approval' ? 'execution' : undefined
   const approved = (stage: ApprovalStage) => approvals.some(item => item.stage === stage && item.decision === 'approve'
     && item.target_hash === (stage === 'plan' ? plan?.hash : stage === 'execution' ? envelope?.hash : data.delivery?.manifest?.hash))
   async function decision(value: 'approve' | 'reject') {
     const selected = value === 'approve' ? review.current : data
-    if (!selected) return
+    if (!selected || value === 'approve' && (stale || error)) return
     const stage = selected.task.stage === 'awaiting_plan_approval' ? 'plan' : selected.task.stage === 'awaiting_execution_approval' ? 'execution' : undefined
     if (!stage) return
     const result = await action.mutate('POST task-groups/:id/approvals', { id, body: { expected_version: selected.task.version,
@@ -146,13 +148,14 @@ function TaskDetailContent({ id, back, showGuidance, chatApprovals }: { id: stri
     {(task.stage === 'planning' || editing || task.stage === 'self_checked' || task.stage === 'replied') && <section className="fc-card"><PlanRequest key={`${id}:${task.planning?.id ?? 'new'}`} detail={data} changed={async () => { await reload(); setEditing(false) }} /></section>}
     {task.planning?.kind === 'chat' && <details className="fc-card"><summary>任务记忆</summary><MemoryPanel key={id} detail={data} /></details>}
     {plan && task.planning?.kind !== 'self_check' && <details className="fc-card fc-task-plan">
-      <summary>总控工作计划 <span className="fc-muted">v{plan.revision}</span></summary>
+      <summary>正式执行计划 <span className="fc-muted">v{plan.revision}</span></summary>
+      <PlanOverview detail={data} />
       <p>{hasIndependentReview(data) ? '本轮已安排独立验收。' : '本轮未安排独立验收。'}</p>
       {plan.steps.some(step => step.reuse_artifact_ids?.length) && <p>本轮复用成果：{[...new Set(plan.steps.flatMap(step => step.reuse_artifact_ids ?? []))].map(id => {
         const artifact = data.delivery?.artifacts.find(item => item.id === id)
         return artifact ? `${artifact.name}（版本 ${artifact.revision}）` : '成果版本不可用'
       }).join('、')}</p>}
-      <div className="fc-section-heading"><p>{plan.generated_by ? '由总控 Agent 生成，等待你的阶段确认。' : '历史人工计划；可通过反馈交由总控重新规划。'}</p>{['awaiting_plan_approval', 'preparing_execution', 'awaiting_execution_approval', 'waiting_input'].includes(task.stage) && <Button variant="outline" size="sm" disabled={action.busy} onClick={() => setEditing(true)}>反馈调整</Button>}</div>
+      <div className="fc-section-heading"><p>{plan.generated_by ? (plan.generated_by.role === 'planner' ? '规划 Agent' : '总控') + '定稿' : '历史人工计划，可反馈调整。'}</p>{['awaiting_plan_approval', 'preparing_execution', 'awaiting_execution_approval', 'waiting_input'].includes(task.stage) && <Button variant="outline" size="sm" disabled={action.busy} onClick={() => setEditing(true)}>反馈调整</Button>}</div>
       <ol className="fc-plan">{plan.steps.map(step => <li key={step.id}><div className="fc-role-icon"><Icon name={step.role === 'verifier' ? 'shield' : step.role === 'document_builder' || step.role === 'reporter' ? 'message' : 'session'} /></div><div><strong>{step.title}</strong><p>{roleName(step.role)}{step.agent_id ? ` · ${envelope?.bindings?.find(binding => binding.step_id === step.id)?.configuration.agent.name ?? agents.data?.find(agent => agent.id === step.agent_id)?.name ?? '已移除的成员'}` : ''} · {step.id}{step.depends_on.length ? ` · 依赖 ${step.depends_on.join('、')}` : ' · 无前置依赖'}</p><p className="fc-preserve">验收：{step.acceptance}</p></div></li>)}</ol>
       <HistoryReferences taskId={id} steps={plan.steps} />
       {plan.execution && !envelope && <><h4>总控建议的执行设定</h4><Scope detail={data} /></>}
@@ -170,10 +173,10 @@ function TaskDetailContent({ id, back, showGuidance, chatApprovals }: { id: stri
     {actionable(task) && <div className="fc-task-footer"><span className="fc-muted">工作项 {data.work_items.length} 个 · 执行尝试 {data.work_items.reduce((sum, item) => sum + item.attempts, 0)} 个</span><StopTaskButton id={id} changed={reload} /></div>}
     {!actionable(task) && <div className="fc-task-footer"><DeleteTaskButton task={task} changed={async () => { back() }} /></div>}
     <Modal open={!!confirm} onClose={() => { if (!action.busy) setConfirm(undefined) }} title={`确认${confirm ? STAGE_NAMES[confirm] : ''}`} closeLabel="关闭" className="fc-dialog"
-      footer={<><Button variant="outline" disabled={action.busy} onClick={() => setConfirm(undefined)}>返回</Button><Button variant="primary" disabled={action.busy || !!error || task.version !== reviewed.task.version} onClick={() => { void decision('approve') }}>{action.busy ? '正在提交…' : confirm === 'plan' ? '确认计划并开始执行' : '授权并开始执行'}</Button></>}>
+      footer={<><Button variant="outline" disabled={action.busy} onClick={() => setConfirm(undefined)}>返回</Button><Button variant="primary" disabled={action.busy || !!error || stale} onClick={() => { void decision('approve') }}>{action.busy ? '正在提交…' : confirm === 'plan' ? '确认计划并开始执行' : '授权并开始执行'}</Button></>}>
       <p><strong>{reviewed.task.title}</strong> · 版本 {reviewed.task.version}</p>
-      <p>本次确认当前计划与以下执行范围、Agent 配置。确认后开始执行。</p><Scope detail={reviewed} /><code className="fc-hash">{confirm === 'plan' ? `${reviewed.plan?.hash}\n${reviewed.envelope?.hash}` : reviewed.envelope?.hash}</code>
-      {confirm && task.version !== reviewed.task.version && <Message error>任务版本已变化，请返回后重新审阅。当前弹窗保留了你打开时的版本。</Message>}
+      {confirm && stale && <Message error>任务版本已变化，请返回后重新审阅。当前弹窗保留了你打开时的版本。</Message>}
+      {confirm && <PlanReview detail={reviewed} />}
       {action.error && <Message error>{action.error}</Message>}
     </Modal>
     {showGuidance && <>{outbox.entries.length > 0 && <section className="fc-conversation is-chat"><div className="fc-conversation-scroll"><GroupChatMessages id={id} messages={outbox.merge([], id)} /></div></section>}<GuidanceComposer key={id} id={id} outbox={outbox} /></>}

@@ -53,6 +53,7 @@ export interface MemoryJob {
   task_ids?: string[]; task_hashes?: Record<string, string>
 }
 export interface MemoryContext {
+  effective_plan?: string
   conclusion_seq?: number
   schema_version: 1; task_group_id: string; ticket_id?: string; trust: 'context'; goal: string
   authoritative_state: { version: number; stage: string; plan_hash?: string; execution_scope_approved: boolean }

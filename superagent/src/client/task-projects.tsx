@@ -55,41 +55,63 @@ export function CreateProjectDialog({ close, created, changed }: { close: () => 
   const [name, setName] = useState(''), [directory, setDirectory] = useState('')
   const [browsing, setBrowsing] = useState(false), [folders, setFolders] = useState<ProjectFolders>()
   const [path, setPath] = useState(''), [loading, setLoading] = useState(false), [error, setError] = useState('')
+  const [folderName, setFolderName] = useState<string>()
+  const folderAction = useMutation(async () => {})
+  const editing = folderName !== undefined, current = !loading && folders && path === folders.path
   const sequence = useRef(0)
   useEffect(() => () => { sequence.current++ }, [])
+  function showFolder(result: ProjectFolders) {
+    setFolders(result); setPath(result.path === 'computer' ? '' : result.path)
+  }
   async function browse(location?: string) {
     const request = ++sequence.current
     setLoading(true); setError(''); setFolders(undefined)
     try {
       const result = await call('GET project-folders', { query: { path: location } })
       if (request !== sequence.current) return
-      setFolders(result); setPath(result.path === 'computer' ? '' : result.path)
+      showFolder(result)
     } catch (failure) { if (request === sequence.current) setError(failure instanceof Error ? failure.message : String(failure)) }
     finally { if (request === sequence.current) setLoading(false) }
   }
+  function createFolder() {
+    if (!current || !folders.creatable || !folderName?.trim()) return
+    void folderAction.mutate('POST project-folders', { body: { parent: folders.path, name: folderName } }, result => {
+      showFolder(result); setFolderName(undefined)
+    })
+  }
   const openBrowser = () => { setBrowsing(true); void browse(directory || undefined) }
   const selectFolder = () => {
-    if (!folders?.selectable || loading || path !== folders.path) return
+    if (!current || !folders.selectable || editing) return
     setDirectory(folders.path); setBrowsing(false)
-    if (!name.trim()) setName(folders.path.split(/[\\/]/).filter(Boolean).at(-1) ?? '')
+    if (!name.trim()) setName(folders.path.split(/[\\/]/).filter(Boolean).at(-1)?.slice(0, 160) ?? '')
   }
-  return <Modal open onClose={() => { if (!action.busy) close() }} title="创建项目" closeLabel="关闭" className="fc-dialog fc-project-dialog"
-    footer={browsing ? <><Button variant="ghost" onClick={() => { sequence.current++; setLoading(false); setBrowsing(false) }}>返回</Button>
-      <Button variant="primary" disabled={loading || !folders?.selectable || path !== folders.path} onClick={selectFolder}>选择此文件夹</Button></>
+  return <Modal open onClose={() => { if (!action.busy && !folderAction.busy) close() }} title="创建项目" closeLabel="关闭" className="fc-dialog fc-project-dialog"
+    footer={browsing ? <><Button variant="ghost" disabled={folderAction.busy} onClick={() => { sequence.current++; setFolderName(undefined); setLoading(false); setBrowsing(false) }}>返回</Button>
+      <Button key="select-folder" variant="primary" disabled={!current || !folders.selectable || editing} onClick={selectFolder}>选择此文件夹</Button></>
       : <><span className="fc-project-memory"><Icon name="shield" />仅限项目的记忆</span>
-        <Button variant="primary" type="submit" form="fc-create-project" disabled={action.busy || !name.trim() || !directory}>{action.busy ? '创建中…' : '创建项目'}</Button></>}>
+        <Button key="create-project" variant="primary" type="submit" form="fc-create-project" disabled={action.busy || !name.trim() || !directory}>{action.busy ? '创建中…' : '创建项目'}</Button></>}>
     {browsing ? <div className="fc-folder-browser"><h3>选择项目文件夹</h3>
-      <form className="fc-folder-location" onSubmit={event => { event.preventDefault(); void browse(path) }}>
-        <Input aria-label="文件夹路径" placeholder="输入文件夹的绝对路径" value={path} onChange={event => setPath(event.target.value)} />
-        <Button variant="outline" type="submit" disabled={loading || !path.trim()}>前往</Button></form>
-      <div className="fc-folder-toolbar"><Button variant="ghost" disabled={loading || folders?.path === 'computer'} onClick={() => { void browse('computer') }}>此电脑</Button>
-        <Button variant="ghost" disabled={loading || folders?.parent === undefined} icon={<Icon name="chevron-up" />} onClick={() => { void browse(folders?.parent) }}>上一级</Button></div>
+      <form className="fc-folder-location" onSubmit={event => { event.preventDefault(); event.stopPropagation(); if (!editing && !loading) void browse(path) }}>
+        <Input aria-label="文件夹路径" title={path} placeholder="输入文件夹的绝对路径" disabled={loading || editing} value={path} onChange={event => setPath(event.target.value)} />
+        <Button variant="outline" type="submit" disabled={loading || editing || !path.trim()}>前往</Button></form>
+      {editing ? <form className="fc-folder-location" onSubmit={event => { event.preventDefault(); event.stopPropagation(); createFolder() }}
+        onKeyDown={event => { if (event.key === 'Escape' && !event.nativeEvent.isComposing) { event.stopPropagation(); if (!folderAction.busy) setFolderName(undefined) } }}>
+        <Input autoFocus required maxLength={255} aria-label="新文件夹名称" placeholder="输入文件夹名称" disabled={folderAction.busy} value={folderName}
+          onChange={event => { setFolderName(event.target.value); folderAction.clearError() }} />
+        <Button variant="primary" type="submit" disabled={folderAction.busy || !folderName.trim()}>{folderAction.busy ? '创建中…' : '创建'}</Button>
+        <Button disabled={folderAction.busy} onClick={() => setFolderName(undefined)}>取消</Button>
+      </form> : <div className="fc-folder-toolbar">
+        <Button variant="ghost" disabled={loading || folders?.path === 'computer'} onClick={() => { void browse('computer') }}>此电脑</Button>
+        <Button variant="ghost" disabled={loading || folders?.parent === undefined} icon={<Icon name="chevron-up" />} onClick={() => { void browse(folders?.parent) }}>上一级</Button>
+        <Button variant="outline" disabled={!current || !folders.creatable} icon={<Icon name="plus" />} onClick={() => { folderAction.clearError(); setFolderName('') }}>新建文件夹</Button>
+      </div>}
+      {editing && folderAction.error && <Message error>{folderAction.error}</Message>}
       <div className="fc-folder-list" aria-label="文件夹列表" aria-busy={loading}>{loading ? <p role="status">正在读取文件夹…</p>
-        : folders?.directories.map(folder => <button type="button" key={folder.path} onClick={() => { void browse(folder.path) }}><Icon name="folder" /><span>{folder.name}</span><Icon name="chevron-right" /></button>)}
+        : folders?.directories.map(folder => <button type="button" key={folder.path} disabled={editing} onClick={() => { void browse(folder.path) }}><Icon name="folder" /><span>{folder.name}</span><Icon name="chevron-right" /></button>)}
         {!loading && folders?.directories.length === 0 && <p>此文件夹没有子文件夹。</p>}</div>
-      {!loading && folders && !folders.selectable && <p className="fc-folder-hint">请进入具体项目文件夹后选择。</p>}
+      {!loading && folders && !folders.selectable && !editing && <p className="fc-folder-hint">{folders.creatable ? '请新建或进入一个项目文件夹后选择。' : '请进入具体项目文件夹后选择。'}</p>}
       {error && <Message error>{error}</Message>}
-    </div> : <form id="fc-create-project" className="fc-project-form" onSubmit={event => { event.preventDefault(); if (!directory) return
+    </div> : <form id="fc-create-project" className="fc-project-form" onSubmit={event => { event.preventDefault(); event.stopPropagation(); if (!directory) return
       void action.mutate('POST projects', { body: { name, working_directory: directory } }).then(project => { if (project) created(project) })
     }}>
       <label>项目名称<Input autoFocus required maxLength={160} icon={<Icon name="folder" />} placeholder="为项目取个名字" value={name} disabled={action.busy} onChange={event => setName(event.target.value)} /></label>

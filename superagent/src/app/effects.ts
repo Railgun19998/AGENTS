@@ -25,7 +25,8 @@ export interface EffectPayloads {
   /** Run one durable master-memory operation; job originals and result provenance stay in the same Store. */
   memory: { jobId: string }
   /** Let the master explain a native result or relay a worker question using a tool-free session. */
-  communication: { ticketId: string; assignmentId: string; requestId?: string }
+  communication: { ticketId: string; assignmentId: string; requestId?: string
+    review?: { meetingId: string; taskVersion: number; conclusion: number } }
     | { taskId: string; version: number; planId: string; grantId: string; reason: string }
     | { taskId: string; planId: string; manifestHash: string; retryOf?: number }
   /** A user message to the master; claiming it never changes the approved worker execution. */

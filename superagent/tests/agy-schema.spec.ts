@@ -67,8 +67,22 @@ it('keeps a compact AGY meeting reminder after inspection and restores full defi
   expect(next.continued).toBe(true)
   expect(next.schemaText).toMatch(/纯 JSON.*response.*text、next、draft/)
   expect(next.schemaText).not.toContain('anyOf')
+  expect(next.schemaText).not.toContain('review')
   expect(prompt('new').schemaText).toContain('anyOf')
   expect(prompt('thread', answer).schemaText).toContain(JSON.stringify(answer))
+  const review = extendHostEnvelope(z.toJSONSchema(z.object({
+    text: z.string(), next: z.string(), draft: z.string(), review: z.enum(['none', 'agree', 'disagree', 'question', 'resolved']),
+  }).strict()), [web, check]).schema
+  const changed = prompt('thread', review)
+  expect(changed.schemaText).toContain('disagree')
+  changed.confirm('thread')
+  delivery.previous = delivery.delivered
+  expect(prompt('thread', review).schemaText).toContain('text、next、draft、review')
+  expect(prompt('thread', review).schemaText).not.toContain('anyOf')
+  expect(prompt('thread').schemaText).toContain('anyOf')
+  delivery.previous = undefined
+  first.confirm('thread')
+  delivery.previous = delivery.delivered
   config.prompt_purpose = 'format_correction'
   expect(prompt('thread').schemaText).toContain('anyOf')
 })

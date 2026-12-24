@@ -13,6 +13,7 @@ import { ProjectEnvironmentControl } from './project-environment.tsx'
 import { PlanningSetupDialog } from './planning-setup.tsx'
 import { AgentModelPicker } from './agent-model-picker.tsx'
 import { useAttachmentDraft } from './attachments.tsx'
+import { attachmentIds, AttachmentThumbnail, imageIndex, imageName, messageImages } from './attachment-images.tsx'
 import { PermissionSelect, usePermissionDraft } from './workflow-permissions.tsx'
 import { ChatToolInbox } from './chat-tools.tsx'
 import type { ConversationMessage, ConversationPage, ChatInput } from '../cluster/conversations.ts'
@@ -57,7 +58,7 @@ export function WorkspacePage({ projectId, conversationId, onSelect }: { project
     </section>}
   </div></>
 }
-function chatMessages(messages: ConversationMessage[], consultations: Consultation[] = [], projectId?: string, profiles?: AgentProfile[]): ChatMessage[] {
+function chatMessages(messages: ConversationMessage[], images: ReturnType<typeof imageIndex>, consultations: Consultation[] = [], projectId?: string, profiles?: AgentProfile[]): ChatMessage[] {
   const masterName = orchestratorName(profiles)
   const byMessage = new Map<string, Consultation[]>()
   for (const item of consultations) {
@@ -75,6 +76,7 @@ function chatMessages(messages: ConversationMessage[], consultations: Consultati
     const hasReply = !!(message.reply || message.error)
     return [{ key: 'chat:' + message.id, sourceKey: 'chat:' + message.id, order: message.seq * 2, at: message.created_at, author: '你', recipient: masterName, recipientAgentId: 'orchestrator',
       text: message.text, user: true, kind: message.qq ? '来自 QQ' : '用户消息', source: '对话原文 #' + message.seq, busy: message.state === 'running',
+      images: messageImages(message, images),
       pending: ['queued', 'steering', 'withdrawn'].includes(message.state),
       ...(!hasReply && msgConsultations.length ? { consultations: msgConsultations } : {}),
       status: message.state === 'steered' && message.steering ? steeringLabel(message.steering) : message.state === 'queued' ? messageLabels.queued : message.state === 'steering' ? messageLabels.steering
@@ -105,13 +107,23 @@ function ConversationView({ id, outbox }: { id: string; outbox: MessageOutbox })
   }, [call, profiles])
   const masterName = orchestratorName(profiles)
   const rows = useMemo(() => [...new Map([...history, ...(page.data?.messages ?? [])].map(message => [message.id, message])).values()].sort((a, b) => a.seq - b.seq), [history, page.data?.messages])
-  const messages = useMemo(() => outbox.merge([...chatMessages(rows, page.data?.consultations, chat?.project_id, profiles), ...conversationProgressMessages(page.data?.tools?.events ?? [], id,
-    new Set(rows.filter(row => ['failed','cancelled','replied','unknown'].includes(row.state)).map(row => row.id)), masterName)], id), [rows, page.data?.consultations, chat?.project_id, profiles, masterName, page.data?.tools?.events, outbox.entries, id])
+  const [images, setImages] = useState(() => imageIndex())
+  const fileKey = useMemo(() => [...new Set(rows.flatMap(attachmentIds))].join(','), [rows])
+  useEffect(() => {
+    if (!fileKey) return
+    let active = true
+    void call('GET conversations/:id/attachments', { id }).then(files => {
+      if (active) setImages(imageIndex(files))
+    }, () => { /* The conversation remains readable if file metadata is unavailable. */ })
+    return () => { active = false }
+  }, [call, id, fileKey])
+  const messages = useMemo(() => outbox.merge([...chatMessages(rows, images, page.data?.consultations, chat?.project_id, profiles), ...conversationProgressMessages(page.data?.tools?.events ?? [], id,
+    new Set(rows.filter(row => ['failed','cancelled','replied','unknown'].includes(row.state)).map(row => row.id)), masterName)], id), [rows, images, page.data?.consultations, chat?.project_id, profiles, masterName, page.data?.tools?.events, outbox.entries, id])
   useLayoutEffect(() => {
     if (!scroll.current) return
     if (anchor.current) { scroll.current.scrollTop = anchor.current.top + scroll.current.scrollHeight - anchor.current.height; anchor.current = undefined }
     else if (follow.current) scroll.current.scrollTop = scroll.current.scrollHeight
-  }, [page.data, history, outbox.entries])
+  }, [page.data, history, outbox.entries, images])
   async function older(beforeMerge?: () => void) {
     if (loadingOlder || !rows.length) return
     follow.current = false
@@ -150,7 +162,7 @@ function ConversationView({ id, outbox }: { id: string; outbox: MessageOutbox })
             </section>
             <ChatComposer id={id} projectId={chat.project_id} latest={rows.at(-1)} busy={busy} outbox={outbox} masterName={masterName} references={references} setReferences={setReferences} beforeSend={() => { follow.current = true }} created={() => {}} changed={page.reload}
               queue={rows.some(message => ['queued', 'steering'].includes(message.state)) && <ol className="fc-message-queue" aria-label="待发送消息">{rows.filter(message => ['queued', 'steering'].includes(message.state)).map(message =>
-                <QueuedMessage key={message.id} id={id} message={message} targets={page.data?.guidance?.targets ?? []} masterName={masterName} conversation changed={page.reload} />)}</ol>}
+                <QueuedMessage key={message.id} id={id} message={message} images={messageImages(message, images)} targets={page.data?.guidance?.targets ?? []} masterName={masterName} conversation changed={page.reload} />)}</ol>}
               stop={() => { void action.mutate('POST conversations/:id/stop', { id, body: {} }) }} />
           </div>
           <HybridContextDrawer open={drawerOpen} scopeId={id} scopeTitle={chat.title} profiles={profiles} participants={page.data?.participants} masterStatus={masterStatus} conversation toolEvents={page.data?.tools?.events}
@@ -158,7 +170,7 @@ function ConversationView({ id, outbox }: { id: string; outbox: MessageOutbox })
         </div>}
       {chat.history_task_id && !chat.task_id && <ChatComposer id={id} projectId={chat.project_id} latest={rows.at(-1)} busy={busy} outbox={outbox} masterName={masterName} references={references} setReferences={setReferences} beforeSend={() => { follow.current = true }} created={() => {}} changed={page.reload}
         queue={rows.some(message => ['queued', 'steering'].includes(message.state)) && <ol className="fc-message-queue" aria-label="待发送消息">{rows.filter(message => ['queued', 'steering'].includes(message.state)).map(message =>
-          <QueuedMessage key={message.id} id={id} message={message} targets={page.data?.guidance?.targets ?? []} masterName={masterName} conversation changed={page.reload} />)}</ol>}
+          <QueuedMessage key={message.id} id={id} message={message} images={messageImages(message, images)} targets={page.data?.guidance?.targets ?? []} masterName={masterName} conversation changed={page.reload} />)}</ol>}
         stop={() => { void action.mutate('POST conversations/:id/stop', { id, body: {} }) }} />}
     </>}
   </>
@@ -198,7 +210,7 @@ function ChatComposer({ id, projectId, latest, created, changed = async () => {}
     const { input, key, draft } = send, clearDraft = !resend || text === draft
     if (send.planning) {
       const room = await action.mutate('POST meetings', { body: { text: input.text, project_id: send.project,
-        conversation_id: id, permission_mode: input.permission_mode, attachment_ids: input.attachment_ids,
+        conversation_id: id, permission_mode: input.permission_mode, network_access: input.network_access, attachment_ids: input.attachment_ids,
         reference_attachment_ids: input.reference_attachment_ids } }, undefined, key)
       setPosting(false)
       if (room) {
@@ -209,7 +221,8 @@ function ChatComposer({ id, projectId, latest, created, changed = async () => {}
     }
     locked.current = true; if (clearDraft) setText('')
     beforeSend?.()
-    outbox.begin(id ?? 'new', key, input.text, masterName, input.attachment_ids?.length ?? 0, () => retrySend.current?.(send), 'orchestrator')
+    outbox.begin(id ?? 'new', key, input.text, masterName, attachmentIds(input).length, () => retrySend.current?.(send), 'orchestrator',
+      messageImages(input, imageIndex([...references, ...attachments.refs])))
     const accepted = (result: ConversationPage) => {
       // A replay may return a page ending in a later submission. Legacy receipts have no message ID.
       const sent = result.messages.find(message => message.id === result.sent_message_id)
@@ -241,6 +254,7 @@ function ChatComposer({ id, projectId, latest, created, changed = async () => {}
   async function startTeam() {
     if (!id || !project || !latest?.team_requested) return
     const result = await action.mutate('POST conversations/:id/plan', { id, body: { text: latest.text, project_id: project,
+      source_message_id: latest.id, network_access: latest.network_access,
       permission_mode: latest.permission_mode, reference_attachment_ids: [...new Set([...latest.attachment_ids, ...latest.reference_attachment_ids ?? []])] } })
     if (result) { void changed(); nav?.runtime(project, id) }
   }
@@ -248,6 +262,7 @@ function ChatComposer({ id, projectId, latest, created, changed = async () => {}
     if (!id || !project || !latest?.planner_requested) return
     const topic = latest.planner_requested.topic + (latest.planner_requested.focus ? '\n关注点：' + latest.planner_requested.focus : '')
     const room = await action.mutate('POST meetings', { body: { project_id: project, conversation_id: id, text: topic,
+      invitation_message_id: latest.id, network_access: latest.network_access,
       permission_mode: latest.permission_mode, reference_attachment_ids: [...new Set([...latest.attachment_ids, ...latest.reference_attachment_ids ?? []])] } })
     if (room) { void changed(); nav?.room(room.project_id, room.id) }
   }
@@ -263,7 +278,8 @@ function ChatComposer({ id, projectId, latest, created, changed = async () => {}
         if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit() }
       }} />
     {attachments.picker}
-    {!!references.length && <ul className="fc-attachments" aria-label="本条引用附件">{references.map(file => <li key={file.id}><span>引用：{file.name}</span>
+    {!!references.length && <ul className="fc-attachments" aria-label="本条引用附件">{references.map(file => <li key={file.id}>
+      {imageName(file.name) && <AttachmentThumbnail id={file.id} name={file.name} />}<span>引用：{file.name}</span>
       <Button aria-label={`取消引用 ${file.name}`} disabled={action.busy} onClick={() => setReferences?.(references.filter(item => item.id !== file.id))}>移除</Button></li>)}</ul>}
   </form><div className="fc-composer-context">{attachments.addButton}
     {showProjectControls && <>

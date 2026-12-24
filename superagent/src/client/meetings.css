@@ -1,21 +1,23 @@
 /* Ant Design X aligned Meeting Room styling */
+.fc-rooms .fc-chat-main { container: meeting / inline-size; }
 .fc-rooms .fc-room-heading {
   flex-shrink: 0;
   min-height: 46px;
   padding: 6px 0 10px;
-  gap: 12px;
+  gap: 8px 12px;
   border-bottom: 1px solid var(--fc-stroke);
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
 }
 .fc-rooms .fc-room-heading-lead {
   display: flex;
   align-items: center;
   gap: 10px;
   min-width: 0;
-  flex: 1;
+  flex: 1 1 240px;
 }
 .fc-rooms .fc-room-heading h2.fc-chat-title {
   margin: 0;
+  padding: 0;
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
@@ -42,8 +44,10 @@
 }
 .fc-rooms .fc-room-heading > .fc-actions {
   flex-shrink: 0;
+  max-width: 100%;
+  justify-content: flex-end;
   gap: 6px;
-  margin: 0;
+  margin: 0 0 0 auto;
 }
 .fc-rooms .fc-room-heading .fc-drawer-toggle {
   min-height: 30px;
@@ -220,7 +224,101 @@
   font-size: 13px;
 }
 .fc-room-draft summary { cursor: pointer; color: var(--fc-accent); font-weight: 500; padding: 2px 0; }
+.fc-room-entry .fc-room-draft:not([open]) { align-self: flex-start; padding: 0; border: 0; background: transparent; }
+.fc-room-entry .fc-room-draft > summary {
+  display: flex;
+  align-items: center;
+  width: fit-content;
+  gap: 6px;
+  min-height: 32px;
+  list-style: none;
+  border-radius: 8px;
+}
+.fc-room-entry .fc-room-draft > summary::-webkit-details-marker { display: none; }
+.fc-room-entry .fc-room-draft:not([open]) > summary { padding: 4px 8px; background: var(--fc-hover); }
+.fc-room-entry .fc-room-draft:not([open]) > summary:hover { background: var(--fc-accent-bg); }
+.fc-room-entry .fc-room-draft[open] > summary { margin-bottom: 8px; }
+.fc-room-entry .fc-room-draft[open] > summary svg:last-child,
+.fc-investigation-row[aria-expanded='true'] > svg:last-child { transform: rotate(180deg); }
 .fc-room-draft-version { padding-top: 8px; margin-top: 8px; border-top: 1px solid var(--fc-stroke); }
+.fc-room-reviews { margin: 12px 0 0; padding: 8px 0; border-top: 1px solid var(--fc-stroke); font-size: 13px; overflow-wrap: anywhere; }
+.fc-room-reviews p { margin: 4px 0; white-space: pre-wrap; }
+.fc-room-reviews span { color: var(--fc-accent); font-weight: 500; }
+
+/* Keep member usage and investigation actions in one card with separate focus targets. */
+.fc-rooms .fc-drawer-member-list > li,
+.fc-rooms .fc-drawer-body > .fc-investigation {
+  flex: none;
+  border: 1px solid var(--fc-stroke);
+  border-radius: 14px;
+  background: var(--fc-surface);
+  overflow: hidden;
+}
+.fc-rooms .fc-drawer-member-btn { border: 0; border-radius: 0; }
+.fc-rooms .fc-drawer-member-btn:hover { background: var(--fc-hover); box-shadow: none; transform: none; }
+.fc-rooms .fc-drawer-member-btn:focus-visible,
+.fc-investigation-row:focus-visible { outline: 2px solid var(--fc-accent); outline-offset: -2px; }
+.fc-rooms .fc-drawer-member-btn + * { border-top: 1px solid var(--fc-stroke); }
+.fc-investigation-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--fc-muted);
+  font: inherit;
+  font-size: 12.5px;
+}
+button.fc-investigation-row { cursor: pointer; color: var(--fc-text); }
+.fc-investigation-row > svg { color: var(--fc-muted); flex: none; }
+button.fc-investigation-row:hover { background: var(--fc-hover); }
+button.fc-investigation-row:is(:hover, [aria-expanded='true']),
+button.fc-investigation-row:is(:hover, [aria-expanded='true']) > svg { color: var(--fc-accent); }
+.fc-investigation-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  color: var(--fc-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.fc-investigation-meta .dt-state-dot[data-state='done'] { color: var(--adx-success); }
+.fc-investigation-meta .dt-state-dot[data-state='warning'] { color: #faad14; }
+.fc-investigation-content {
+  padding: 4px 12px 12px;
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.fc-investigation-content :is(dl, ol) { margin: 0; padding: 0; list-style: none; }
+.fc-investigation-content dl > div + div { margin-top: 10px; }
+.fc-investigation-content dt, .fc-investigation-heading { display: flex; align-items: center; gap: 6px; font-weight: 500; }
+.fc-investigation-content dd { margin: 2px 0 0; color: var(--fc-muted); }
+.fc-investigation-content li + li { border-top: 1px solid var(--fc-stroke); margin-top: 10px; padding-top: 10px; }
+.fc-investigation-heading { justify-content: space-between; flex-wrap: wrap; margin-bottom: 4px; }
+.fc-investigation-heading time { color: var(--fc-muted); font-size: 11.5px; font-weight: 400; }
+.fc-investigation-tool { display: flex; gap: 8px; padding: 2px 0; }
+.fc-investigation-tool span { flex: none; color: var(--fc-muted); }
+.fc-investigation-content code { min-width: 0; white-space: pre-wrap; font-size: 12px; }
+.fc-investigation-content p { margin: 4px 0 0; }
+@container meeting (max-width: 600px) {
+  .fc-rooms .fc-chat-stage { position: relative; }
+  .fc-rooms .fc-chat-stage-main:has(+ .fc-context-drawer) { visibility: hidden; }
+  .fc-rooms .fc-context-drawer { position: absolute; inset: 0; width: 100%; max-height: none; border: 0; }
+  .fc-investigation-row { min-height: 44px; }
+}
+@container meeting (max-width: 400px) {
+  .fc-rooms .fc-room-heading { gap: 8px; }
+  .fc-rooms .fc-room-heading-lead { gap: 6px; flex-basis: 166px; }
+  .fc-rooms .fc-room-history-btn { padding-inline: 8px; }
+  .fc-rooms .fc-room-history-label { display: none; }
+}
+.fc-room-unresolved { border-left: 3px solid #d48806; padding: 4px 12px; overflow-wrap: anywhere; }
+.fc-room-unresolved ul { margin: 4px 0; padding-left: 18px; }
 .fc-room-status-row, .fc-room-notice {
   width: 100%;
   max-width: 820px;
@@ -529,7 +627,7 @@
 }
 .fc-invited-meeting-meta strong { color: var(--fc-text); font-weight: 600; }
 
-.fc-consultation-records, .fc-room-receipts {
+.fc-consultation-records {
   margin-top: 8px;
   padding: 8px 12px;
   border: 1px solid var(--fc-thought-border);
@@ -537,7 +635,7 @@
   background: var(--fc-thought-bg);
   font-size: 12.5px;
 }
-.fc-consultation-records summary, .fc-room-receipts summary {
+.fc-consultation-records summary {
   cursor: pointer;
   color: var(--fc-muted);
   font-weight: 500;
@@ -564,7 +662,6 @@
 .fc-consultation-reply { margin: 0; color: var(--fc-text); white-space: pre-wrap; }
 .fc-consultation-note, .fc-consultation-meta { margin: 0; color: var(--fc-muted); font-size: 12px; }
 .fc-consultation-error { margin: 0; color: #ff4d4f; font-size: 12px; }
-.fc-room-receipts ul { margin: 6px 0 0; padding-left: 16px; color: var(--fc-muted); }
 .fc-room-check {
   box-sizing: border-box;
   border: 1px solid var(--fc-stroke);
@@ -586,7 +683,7 @@
 @media (max-width: 800px) {
   .fc-collaboration-workspace .fc-agents-layout.fc-rooms { display: flex; flex-direction: column; }
   .fc-rooms .fc-chat-sidebar { max-height: 22vh; overflow-y: auto; }
-  .fc-rooms .fc-chat-main { flex: 1; }
+  .fc-rooms .fc-chat-main { flex: 1; padding: 0; }
   .fc-rooms .fc-room-empty { flex-direction: column; align-items: flex-start; }
   .fc-room-entry.is-user .fc-room-entry-main { max-width: 92%; }
 }

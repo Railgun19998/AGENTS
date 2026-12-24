@@ -2,7 +2,7 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { meetingOutputReminder } from './output-format.ts'
 import { createHash } from 'node:crypto'
-import type { ProjectEnvironment } from '../../cluster/model.ts'
+import type { NativeRecovery, ProjectEnvironment } from '../../cluster/model.ts'
 import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
 import { cleanupEnvironmentProcess } from './environment-process.ts'
 import type { AttachmentSelection, ModelAttachment } from '../../cluster/attachment-model.ts'
@@ -37,8 +37,18 @@ export function inlineDelivery(files: ModelAttachment[] = []): AttachmentDeliver
   return delivered
 }
 
-/** Only adapter watchdogs may attest that no prompt was sent. */
-export class BeforePromptTimeout extends Error {}
+/** Only a host-side setup check can attest that the prompt has not been submitted. */
+export class BeforePromptTimeout extends Error {
+  constructor(message: string, readonly startupRetryHandled = false) { super(message) }
+}
+/** Distinguishes a confirmed setup disconnect from an explicit model rejection before submission. */
+export class BeforePromptFailure extends Error {
+  constructor(message: string, readonly kind: 'config_disconnect' | 'model_rejected') { super(message) }
+}
+/** The adapter supplies a fixed, sanitized failure class. This is never proof of safe submission or replay. */
+export class NativeProviderFailure extends Error {
+  constructor(message: string, readonly errorClass: NativeRecovery['error_class']) { super(message) }
+}
 
 export interface NativeSession {
   /** Host-only lifecycle signal, never inferred from CLI text or tool output. */
@@ -66,7 +76,7 @@ export interface NativeSession {
 /** Persist only host diagnostic enums, never native stderr, protocol payloads or credentials. */
 export function sessionDiagnostic(data: Record<string, unknown>): Record<string, unknown> {
   const pick = (key: string, values: readonly unknown[]) => values.includes(data[key]) ? { [key]: data[key] } : {}
-  if (data.category === 'stderr') return { category: 'stderr', ...pick('hint', ['network', 'authentication', 'quota', 'other']),
+  if (data.category === 'stderr') return { category: 'stderr', ...pick('hint', ['network', 'authentication', 'permission', 'quota', 'rate_limit', 'other']),
     ...pick('truncated', [true, false]), ...pick('prompt_sent', [true, false]) }
   return { category: typeof data.category === 'string' && ['authentication_required', 'startup_incomplete', 'mode_unavailable', 'protocol_error'].includes(data.category) ? data.category : 'protocol_error',
     ...pick('requested_mode', ['ask', 'auto', 'full']), ...pick('native_mode', ['default', 'auto', 'plan', 'accept-edits']),

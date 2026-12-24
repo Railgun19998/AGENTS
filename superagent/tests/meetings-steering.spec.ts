@@ -102,17 +102,21 @@ describe('meeting room steering', () => {
       run,
     })
     const chat = host.orchestrator.conversations.create({ project_id }, { actor: owner, idempotency_key: 'chat' }).conversation
+    const reference = await post('attachments', { name: 'reference.txt', data: Buffer.from('prior context').toString('base64') })
     const upload = await post('attachments', { name: 'extra.txt', data: Buffer.from('extra context').toString('base64') })
     const started = await post('meetings', { project_id, conversation_id: chat.id, text: '制定发布方案' })
     const id = started.body.id
     await vi.waitFor(() => expect(get(id).guidance?.targets.some(t => t.available && t.agent_id === 'orchestrator')).toBe(true))
 
+    // Reference an attachment bound to the same chat after this speaker's turn began.
+    host.store.cluster.attachments.bind([reference.body.id], chat.id, owner)
     const versionBefore = get(id).version
     const sent = await post(`meetings/${id}`, {
       action: 'send',
       expected_version: versionBefore,
       text: '请加上灰度放量步骤',
-      attachment_ids: [upload.body.id],
+      reference_attachment_ids: [reference.body.id],
+      attachment_ids: [upload.body.id, reference.body.id],
     })
     expect(sent.status).toBe(200)
     expect(get(id).version).toBe(versionBefore)
@@ -126,10 +130,11 @@ describe('meeting room steering', () => {
     // Live view shows steered item with receipt before turn finishes
     await vi.waitFor(() => expect(get(id).queued_messages?.[0]?.state).toBe('steered'))
     expect(get(id).queued_messages?.[0]?.steering?.state).toBe('delivered')
+    expect(get(id).queued_messages?.[0]?.files).toEqual(['reference.txt', 'extra.txt'])
 
     release()
     const done = await waitState(id, 'ready')
-    expect(seenAttachments).toEqual([[], ['extra.txt']])
+    expect(seenAttachments).toEqual([[], ['reference.txt', 'extra.txt']])
     expect(done.queued_messages).toBeUndefined()
     expect(done.attachment_ids).toContain(upload.body.id)
     expect(done.entries.map(e => [e.author, e.text])).toEqual([
@@ -138,7 +143,8 @@ describe('meeting room steering', () => {
       ['orchestrator', '已结合补充要求完成方案'],
     ])
     expect(done.entries[1]?.steering?.state).toBe('delivered')
-    expect(done.entries[1]?.files).toEqual(['extra.txt'])
+    expect(done.entries[1]?.files).toEqual(['reference.txt', 'extra.txt'])
+    expect(done.entries[1]?.attachment_ids).toEqual([reference.body.id, upload.body.id])
   })
 
   it('queues @planner while orchestrator is speaking without aborting, then hands off to planner', async () => {
@@ -179,6 +185,11 @@ describe('meeting room steering', () => {
     expect(steered).toEqual([])
     expect(run.mock.calls[0]![3].aborted).toBe(false)
     expect(get(body.id).queued_messages?.[0]).toMatchObject({ state: 'queued', addressed: 'planner', text: '@规划 评估迁移风险' })
+    const queued = get(body.id).queued_messages![0]!
+    const target = get(body.id).guidance!.targets.find(t => t.available && t.agent_id === 'orchestrator')!
+    await expect(host.orchestrator.meetings.steer(body.id, queued.id, { target_id: target.id },
+      { actor: 'local-owner', idempotency_key: crypto.randomUUID() })).rejects.toThrow('指定另一位发言人')
+    expect(get(body.id).queued_messages![0]!.state).toBe('queued')
 
     releaseFirst()
     const final = await waitState(body.id, 'ready')

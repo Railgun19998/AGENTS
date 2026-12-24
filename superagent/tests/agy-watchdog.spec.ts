@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
-import { agyNative } from '../src/executor/adapters/agy-native.ts'
+import { agyNative, agyQuotaMessage, agyQuotaNotice } from '../src/executor/adapters/agy-native.ts'
 import { cleanupEnvironmentProcess, spawnEnvironment } from '../src/executor/adapters/environment-process.ts'
 import type { LiveTurn } from '../src/executor/adapters/codex-reasoner.ts'
 import type { ReasoningConfiguration } from '../src/cluster/configuration-model.ts'
@@ -54,7 +54,7 @@ async function fixture(stallFirst = false, request = vi.fn(), noClose = false, d
   const end = (index: number, sessionId = 'original') => ({ id: prompts[index].id, result: { sessionId, stopReason: 'end_turn' } })
   const finish = (index: number, sessionId?: string) => write(end(index, sessionId))
   const finishTogether = (...indices: number[]) => stdout.write(indices.map(index => JSON.stringify({ jsonrpc: '2.0', ...end(index) }) + '\n').join(''))
-  return { live, prompts, finish, finishTogether, write, update, progress, stderr, stop, event, outcome, controller }
+  return { live, prompts, finish, finishTogether, write, update, progress, stderr, stop, event, outcome, controller, running }
 }
 
 it('recovers a disconnected config load even with cached models and keeps raw diagnostics private', async () => {
@@ -200,6 +200,61 @@ it('intercepts plain-text upstream network errors returned with end_turn', async
   h.update('⚠ There was a network issue connecting to the server. Please try again.')
   h.finish(0)
   expect(await h.outcome).toMatch(/^AGY 网络连接中断/)
+})
+const quota = '⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 82h58m6s.'
+it.each([quota, JSON.stringify({ reply: quota, questions: [] }), JSON.stringify({ response: { summary: quota } })])(
+  'rejects a nonempty AGY quota warning before report correction (%#)', async warning => {
+    const h = await fixture()
+    h.update(warning.slice(0, 14)); h.update(warning.slice(14)); h.finish(0)
+    await expect(h.running).rejects.toMatchObject({ errorClass: 'quota', message: agyQuotaMessage(quota) })
+    expect(await h.outcome).toContain('82小时58分6秒')
+    expect(h.prompts).toHaveLength(1)
+    expect(h.event.mock.calls.some(([type]) => type === 'native.result')).toBe(false)
+  })
+it('preserves quota discussion and never copies arbitrary warning text into the error', async () => {
+  const h = await fixture()
+  const answer = JSON.stringify({ reply: '报错原文是 ' + quota, evidence: [{ text: quota }] })
+  h.update(answer); h.finish(0)
+  expect(await h.outcome).toMatchObject({ output: answer })
+  expect(agyQuotaNotice({ text: '请分析本次额度不足。' })).toBe(false)
+  expect(agyQuotaMessage('⚠ Individual quota reached. Resets in 2h99m. private-token')).not.toMatch(/private|99/)
+})
+it.each([
+  ['rate limit exceeded', 'rate_limit', 'transient'],
+  ['429 quota exhausted', 'quota', 'quota'],
+  ['网络连接中断', 'network', 'transient'],
+  ['authentication failed 429', 'authentication', 'authentication'],
+  ['permission denied: rate limit', 'permission', 'permission'],
+])('classifies an empty response with %s and keeps diagnostics private', async (detail, hint, errorClass) => {
+  const h = await fixture()
+  h.stderr.write(detail + ' private-value')
+  h.finish(0)
+  await expect(h.running).rejects.toMatchObject({ errorClass })
+  expect(h.event).toHaveBeenCalledWith('session.diagnostic', expect.objectContaining({ hint }))
+  expect(JSON.stringify([h.event.mock.calls, await h.outcome])).not.toContain('private-value')
+})
+it.each([
+  ['⚠ Rate limit exceeded.', 'transient'],
+  ['⚠ Rate limit exceeded. Quota exhausted.', 'quota'],
+  ['⚠ Network error: permission denied', 'permission'],
+  ['⚠ 网络连接中断。', 'transient'],
+])('keeps mixed AGY warnings conservative (%s)', async (text, errorClass) => {
+  const h = await fixture()
+  h.update(text); h.finish(0)
+  await expect(h.running).rejects.toMatchObject({ errorClass })
+  expect(h.prompts).toHaveLength(1)
+})
+it.each([
+  [429, 'rate limit', 'transient'], [429, 'quota exceeded', 'quota'], [-32602, 'loadCodeAssist: EOF network timeout', 'unknown'],
+  [502, 'bad gateway', 'transient'], [503, 'service unavailable', 'transient'], [504, 'gateway timeout', 'transient'],
+  [503, 'permission denied', 'permission'], [503, 'quota exceeded', 'quota'],
+] as const)('classifies post-submit RPC %s/%s without startup replay', async (code, detail, errorClass) => {
+  const h = await fixture()
+  h.write({ id: h.prompts[0].id, error: { code, message: detail + ' private-value' } })
+  await expect(h.running).rejects.toMatchObject({ errorClass })
+  expect(await h.outcome).not.toContain('private-value')
+  expect(h.prompts).toHaveLength(1)
+  expect(spawnEnvironment).toHaveBeenCalledOnce()
 })
 it.each([
   { together: true, first: 1, state: 'delivered', code: 'runtime_accepted' },

@@ -9,7 +9,7 @@ import { agyTools } from '../executor/adapters/agy-tool-policy.ts'
 import { isApiRuntime, type RuntimeId } from './model.ts'
 import type { MemoryEntry, MemorySummary } from './memory-model.ts'
 import { attachmentDeliveryKey, inlineDelivery, pendingAttachments, trackNativePrompt, trackNativeRuleScope, type AttachmentDelivery, type NativePromptDelivery, type NativePromptSummary } from '../executor/adapters/native-session.ts'
-import { NATIVE_CONTEXT_DELTA_PROTOCOL, prepareContextDelta, type ContextDelivery } from './native-context-delta.ts'
+import { contextDeltaProtocol, prepareContextDelta, type ContextDelivery } from './native-context-delta.ts'
 import { memorySubject } from './memory-source.ts'
 import { projectToolAudit, TOOL_AUDIT_LIMIT } from './tool-audit-projection.ts'
 
@@ -139,7 +139,10 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
     const conclusions = Array.isArray(value?.conversation)
       ? value.conversation.filter(row => row?.meeting_id).map(row => [row.meeting_id, row.conclusion_version])
       : []
-    const taskConclusion = ((value?.memory_context ?? value?.memory) as { conclusion_seq?: number } | undefined)?.conclusion_seq
+    const memory = (value?.memory_context ?? value?.memory) as { conclusion_seq?: number; effective_plan?: string } | undefined
+    const taskConclusion = memory?.conclusion_seq
+    const effectivePlan = memory?.effective_plan
+    const meeting = configuration.prompt_purpose === 'meeting' || configuration.prompt_purpose === 'meeting_plan'
     // Only the persistence key omits the attempt. The actual input retains its full authorization.
     const authorization = value?.worker_authorization as Record<string, unknown> | undefined
     const worker = authorization?.valid === true && authorization.ticket_id && authorization.task_id
@@ -147,6 +150,8 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
     const attempt = worker && typeof authorization?.assignment_id === 'string' ? authorization.assignment_id : undefined
     const binding = digest({ role,
       ...(conclusions.length ? { conclusions } : {}), ...(taskConclusion ? { taskConclusion } : {}),
+      ...(effectivePlan ? { effectivePlan } : {}),
+      ...(meeting ? { meeting: configuration.prompt_purpose, profile: configuration.agent } : {}),
       runtime: configuration.agent.runtime, path: configuration.runtime.path, agent: configuration.agent.id,
       ...(agyProfile ? { agyProfile } : {}),
       model: configuration.agent.model || configuration.runtime.model, directory: session?.directory, environment: session?.environment,
@@ -177,10 +182,9 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
       || context.archived && saved.attachment_policy !== 1))
     if (retired) saved = undefined
     const sameAttempt = attempt && saved?.assignment_id === attempt
-    const requested = sameAttempt ? saved?.thread_id : session?.resumed_thread
-    const resumedThread = retired ? undefined : worker
-      ? requested && saved?.thread_id === requested ? requested : undefined
+    const requested = worker ? sameAttempt ? saved?.thread_id : session?.resumed_thread
       : session?.resumed_thread ?? saved?.thread_id
+    const resumedThread = retired || (worker || effectivePlan || meeting) && saved?.thread_id !== requested ? undefined : requested
     if (worker && value?.require_resume && !resumedThread) throw new Error('原生会话绑定已变化，请核对已有文件后再恢复。')
     const staticContext = digest({ role, purpose: configuration.prompt_purpose, mode: configuration.mode, agent: configuration.agent,
       protocol: configuration.context_protocol, schema, binding, visible: !!configuration.visible_output })
@@ -194,7 +198,7 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
     let contextDelivery: ContextDelivery | undefined
     if (value) {
       memoryDelivery = prepareMemory(store, scope.split(':')[0]!, value, previousMemory, configuration.agent.runtime, continued ? resumedThread : undefined)
-      if (continued && !session?.resumed_thread && value.conversation && value.purpose !== 'meeting') value.conversation = []
+      if (continued && !session?.resumed_thread && value.conversation && !meeting && value.purpose !== 'meeting') value.conversation = []
       contextDelivery = prepareContextDelta(value, continued && !restoreWorker && saved?.context_scene === contextScene ? saved.context_delivery : undefined, configuration.input_id)
       input = JSON.stringify(value)
     }
@@ -216,7 +220,7 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
         const expected = started || resumedThread
         session.event(type, data, sourceThread && (!expected || expected === sourceThread) ? sourceThread : undefined)
       } } : undefined
-    const base = { ...configuration, attachments, context_protocol: [configuration.context_protocol, NATIVE_CONTEXT_DELTA_PROTOCOL].filter(Boolean).join('\n') }
+    const base = { ...configuration, attachments, context_protocol: [configuration.context_protocol, contextDeltaProtocol(value)].filter(Boolean).join('\n') }
     const config = session ? base : { ...base,
       text_session: { id: resumedThread, key: digest([scope, binding]).slice(7), started: remember } }
     trackNativePrompt(config, promptDelivery)

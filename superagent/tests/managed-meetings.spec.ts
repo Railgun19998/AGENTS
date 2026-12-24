@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path'
 import { clusterHost } from './fixtures/cluster.ts'
 import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import { ClusterSettings } from '../src/cluster/configuration.ts'
+import { reviewPlan } from './fixtures/meeting-plan.ts'
 
 let host: ReturnType<typeof clusterHost>
 const tempDirs: string[] = []
@@ -41,8 +42,9 @@ it('6, 8, 10, 11) lets master proactively invite planner, both independently pro
       expect(context.collaboration_capabilities?.invite_planner?.available).toBe(true)
       return reply({ response: { action: 'invite_planner', topic: '架构路线取舍：方案A vs 方案B', focus: '核查源码约束和性能瓶颈' } })
     }
-    if (context.mode === 'plan' && context.purpose !== 'meeting') {
+    if (context.purpose === 'meeting_plan') {
       return reply({
+        goal: '按方案 B 实施改造', constraints: ['延迟上限 100ms'], deliverables: ['通过测试的方案 B'], approach: '按基准改造并复测',
         title: '确认后的正式计划',
         steps: [{ id: 's1', role: 'executor', agent_id: 'executor', title: '按方案B实施改造', acceptance: '测试通过', depends_on: [], references: [], reuse_artifact_ids: [], input_files: [], output_files: [], write_paths: ['src'] }],
         execution: { runtime: 'agent_profiles', working_directory: context.project.working_directory, tools: ['native'], network_access: true, external_data: '无', max_workers: 2 },
@@ -125,15 +127,19 @@ it('6, 8, 10, 11) lets master proactively invite planner, both independently pro
   const convPage = host.orchestrator.conversations.page(convId, owner)
   const note = convPage.messages.find(m => m.meeting_id === meetingId)
   expect(note?.text).toContain('讨论结论（仅供参考）')
-  expect(note?.text).toContain('P99=42ms')
+  expect(note?.text).toContain('planB_p99=42ms')
+  expect(note?.text).not.toContain(meeting.draft!)
+  expect(meeting.draft).toContain('P99=42ms')
   expect(host.store.cluster.groups.list()).toHaveLength(0)
 
-  // User confirms the draft -> enters formal plan generation (awaiting approval, no grant yet).
-  const confirm = await post(`meetings/${meetingId}`, { action: 'confirm', expected_version: meeting.version })
+  const reviewed = await reviewPlan(host, meeting)
+  expect(host.store.cluster.groups.list()).toHaveLength(0)
+  const confirm = await post(`meetings/${meetingId}`, reviewed)
   expect(confirm.status).toBe(200)
   expect(confirm.body.state).toBe('transferred')
-  await vi.waitFor(() => expect(host.store.cluster.groups.get(confirm.body.task_id)?.stage).toBe('awaiting_plan_approval'))
-  expect(host.store.cluster.groups.get(confirm.body.task_id)?.grant_id).toBeUndefined()
+  expect(host.store.cluster.groups.get(confirm.body.task_id)?.stage).toBe('waiting_input')
+  expect(host.store.cluster.groups.get(confirm.body.task_id)?.grant_id).toBeDefined()
+  expect(run.mock.calls.filter(call => JSON.parse(call[1]).mode === 'plan')).toHaveLength(0)
 })
 
 it('6) reuses an active meeting for the same source/topic and handles unassigned chat invite_planner', async () => {
@@ -155,12 +161,32 @@ it('6) reuses an active meeting for the same source/topic and handles unassigned
   const bound = await post('conversations', { project_id, text: '第一轮讨论架构', mode: 'chat' })
   await vi.waitFor(() => expect(host.orchestrator.conversations.page(bound.body.conversation.id, owner).messages[0]?.invited_meeting_id).toBeTruthy())
   const firstMeetingId = host.orchestrator.conversations.page(bound.body.conversation.id, owner).messages[0]!.invited_meeting_id!
-  await vi.waitFor(() => expect(host.orchestrator.meetings.get(firstMeetingId, owner).state).toBe('ready'))
+  await vi.waitFor(() => expect(host.orchestrator.meetings.get(firstMeetingId, owner)).toMatchObject({ state: 'ready', budget: 10, remaining: 9 }))
 
   const second = await post(`conversations/${bound.body.conversation.id}/messages`, { text: '再看同一议题' })
   expect(second.status).toBe(200)
   await vi.waitFor(() => expect(host.orchestrator.conversations.page(bound.body.conversation.id, owner).messages.at(-1)?.invited_meeting_id).toBe(firstMeetingId))
   expect(host.orchestrator.meetings.list(project_id, owner)).toHaveLength(1)
+})
+
+it('does not merge isolated blocker discussions into a regular room in either direction', async () => {
+  host = clusterHost({ run: async (_role, input) => reply(JSON.parse(input).purpose === 'chat'
+    ? { response: { title: '普通讨论', reply: '已收到。' } } : { text: '仅供参考', next: 'done', draft: '' }) })
+  makeProjectDir({ 'design.txt': '供核查的设计说明' })
+  const chat = host.orchestrator.conversations
+  const { body } = await post('conversations', { project_id, text: '普通讨论', mode: 'chat' })
+  const invite = (key: string, isolated = false) => host.orchestrator.meetings.inviteFromMaster({
+    topic: '同一主题', project_id, conversation_id: body.conversation.id, isolated, budget: 4, network_access: false,
+  }, { actor: owner, idempotency_key: key })
+  const regular = invite('regular')
+  const separate = invite('isolated', true)
+  expect(separate.reused).toBe(false)
+  expect(separate.meeting.id).not.toBe(regular.meeting.id)
+  expect(separate.meeting.budget).toBe(4)
+  expect(separate.meeting.capabilities).toMatchObject({ project_probe: { available: true },
+    public_web: { available: false }, meeting_test: { available: false } })
+  expect(invite('regular-again').meeting.id).toBe(regular.meeting.id)
+  expect(chat.get(body.conversation.id, owner).project_id).toBe(project_id)
 })
 
 it('resumes same-topic work for a new focus or attachment, but deduplicates identical invitations', async () => {

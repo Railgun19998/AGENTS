@@ -4,6 +4,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { ProjectWorkbench } from '../src/client/project-workbench.tsx'
+import { resolve } from 'node:path'
 import { WorkspacePage } from '../src/client/workspace.tsx'
 import { PanelProvider } from '../src/client/provider.tsx'
 import type { T } from '../src/client/text.ts'
@@ -37,6 +38,10 @@ beforeEach(() => {
     const request = JSON.parse(input)
     if (request.purpose === 'meeting') return { thread_id: _role, turn_id: crypto.randomUUID(),
       output: { text: '核对前面的讨论', next: 'ready', draft: '验证 0 与 null 的区别' } }
+    if (request.purpose === 'meeting_plan') return { thread_id: _role, turn_id: crypto.randomUUID(),
+      output: { title: '验证计划', goal: '核对数据缺失标记', constraints: ['保留原始值'], approach: '比对样例', deliverables: ['核对结论'],
+        execution: { runtime: 'agent_profiles', working_directory: resolve('tests'), tools: ['native-read-only'], network_access: false, max_workers: 1, external_data: '不得外传' },
+        steps: [{ id: 'one', agent_id: 'analyst', role: 'analyst', title: '核查数据', acceptance: '保留原始值', depends_on: [], input_files: [], output_files: [], write_paths: [], references: [], reuse_artifact_ids: [] }] } }
     return { thread_id: 'fixture', turn_id: 'fixture', output: request.mode === 'plan'
       ? { title: '验证计划', steps: [{ id: 'one', agent_id: 'analyst', role: 'analyst', title: '核查数据', acceptance: '保留原始值', depends_on: [] }] }
       : { title: request.goal === '独立话题' ? '独立话题' : '数据讨论', reply: native?.resumed_thread || request.conversation?.length ? '继续：0 是实测值。' : '### 数据说明\n\n0 是实测值，null 是未测试。' } }
@@ -50,6 +55,46 @@ beforeEach(() => {
   })
 })
 afterEach(() => { act(() => root.unmount()); container.remove(); host.close(); vi.unstubAllGlobals() })
+it.each(['request_team', 'invite_planner'])('binds the latest offline %s request when a project is selected', async action => {
+  host.close()
+  const calls: string[] = []
+  host = clusterHost({ run: async (role, input) => {
+    const request = JSON.parse(input)
+    calls.push(role)
+    return { thread_id: role, turn_id: crypto.randomUUID(), output: request.purpose === 'meeting'
+      ? { text: '讨论完成', next: 'done', draft: '' }
+      : request.mode === 'plan' ? { title: '成本分析', steps: [{ id: 'one', role: 'analyst', title: '分析成本', acceptance: '列出单价', depends_on: [] }] }
+      : { response: action === 'request_team' ? { action, reason: '需要拆分步骤' } : { action, topic: '两种方案比较' } } }
+  } })
+  const owner = 'local-owner', project = 'fixture-project'
+  const page = await host.request('POST', 'conversations', { text: '分析采购成本', mode: 'chat', network_access: false }, { 'idempotency-key': action })
+  const id = page.body.conversation.id
+  await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, owner).messages.at(-1)?.state).toBe('replied'))
+  expect(host.orchestrator.meetings.list(project, owner)).toEqual([])
+  expect(host.store.cluster.groups.list()).toEqual([])
+  await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}><WorkspacePage conversationId={id} onSelect={() => {}} /></PanelProvider>))
+  await flush()
+  const start = action === 'request_team' ? '在所选项目发起协作' : '在所选项目发起讨论'
+  expect(button(start).disabled).toBe(true)
+  await click('所属项目')
+  await act(async () => document.querySelector<HTMLButtonElement>('.fc-project-menu-list button')!.click())
+  await click(start)
+  if (action === 'request_team') {
+    await vi.waitFor(() => expect(host.store.cluster.groups.list()[0]?.stage).toBe('awaiting_plan_approval'))
+    const [task] = host.store.cluster.groups.list()
+    expect(task).toMatchObject({ project_id: project, goal: '分析采购成本', network_access: false })
+    expect(task?.grant_id).toBeUndefined()
+    expect(host.orchestrator.meetings.list(project, owner)).toEqual([])
+    expect(calls).toEqual(['orchestrator', 'orchestrator'])
+  } else {
+    await vi.waitFor(() => expect(host.orchestrator.meetings.list(project, owner)[0]?.state).toBe('idle'))
+    const meeting = host.orchestrator.meetings.get(host.orchestrator.meetings.list(project, owner)[0]!.id, owner)
+    expect(meeting).toMatchObject({ initiated_by: 'orchestrator', network_access: false, conversation_id: id })
+    expect(meeting.entries[0]).toMatchObject({ author: 'orchestrator', text: '两种方案比较' })
+    expect(host.store.cluster.groups.list()).toEqual([])
+    expect(calls).toEqual(['orchestrator', 'planner'])
+  }
+})
 it('clears optimistic queue status on failed and successful replies without resending', async () => {
   host.close()
   const run = vi.fn().mockRejectedValueOnce(new Error('AGY 未加载指定的 Agent，已停止调用，本轮内容尚未发送。'))
@@ -294,6 +339,7 @@ it('opens the newly created chat with its history controls even when the shared 
   expect(chat.task_id).toBeUndefined(); expect(host.store.cluster.groups.list()).toEqual([])
 })
 it('keeps project chats out of navigation, reopens them in project Runtime and enables plans in the same group view', async () => {
+  host.store.cluster.projects.save({ ...host.store.cluster.projects.get('fixture-project')!, working_directory: resolve('tests') })
   await render()
   await act(async () => document.querySelector<HTMLElement>('.fc-nav-project summary')!.click()); await flush()
   await type('解释 0 与 null'); await click('发送指令')
@@ -325,12 +371,26 @@ it('keeps project chats out of navigation, reopens them in project Runtime and e
   await type('按前面的讨论制定验证计划')
   await act(async () => document.querySelector<HTMLInputElement>('.fc-mode-switch input')!.click())
   await click('发送指令')
-  await vi.waitFor(async () => { await refresh(); expect(button('查看并确认规划')).toBeTruthy() })
+  await vi.waitFor(async () => { await refresh(); expect(button('生成正式计划')).toBeTruthy() })
   expect(host.store.cluster.groups.list()).toHaveLength(0)
-  await click('查看并确认规划')
-  await click('确认规划并转入运行时')
-  await vi.waitFor(() => expect(host.store.cluster.groups.list()[0]?.stage).toBe('awaiting_plan_approval'))
+  await click('生成正式计划')
+  await vi.waitFor(async () => { await refresh(); expect(button('审阅正式计划')).toBeTruthy() })
+  await click('审阅正式计划')
+  const pinned = document.querySelector('.fc-plan-review .fc-hash code')!.textContent
+  await click('稍后处理')
+  await click('返回原对话')
+  await vi.waitFor(async () => { await refresh(); expect(button('审阅正式计划')).toBeTruthy() })
+  expect(host.store.cluster.groups.list()).toHaveLength(0)
+  expect(document.querySelector('.fc-chat-log')?.textContent).toContain('解释 0 与 null')
+  await click('审阅正式计划')
+  await vi.waitFor(() => expect(document.querySelector('.fc-plan-review .fc-hash code')?.textContent).toBe(pinned))
+  await click('确认计划并开始执行')
+  await vi.waitFor(() => expect(host.store.cluster.groups.list()[0]?.stage).toBe('waiting_input'))
   await refresh()
+  const task = host.store.cluster.groups.list()[0]!
+  expect(host.store.cluster.approvals.list(task.id).map(a => a.stage)).toEqual(['plan', 'execution'])
+  expect(task.ticket_ids).toHaveLength(1)
+  expect(button('确认计划并开始执行')).toBeUndefined()
   expect(document.querySelectorAll('.fc-chat-log')).toHaveLength(1)
   expect(document.querySelector('.fc-chat-log')?.textContent).toContain('解释 0 与 null')
   expect(document.querySelector('.fc-chat-log')?.textContent).toContain('已保存工作计划，点击查看详情。')

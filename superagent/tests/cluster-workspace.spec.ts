@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createServer } from 'node:http'
-import { realpathSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
+import { join, relative } from 'node:path'
 import { Store } from '../src/app/store.ts'
 import { ClusterSettings } from '../src/cluster/configuration.ts'
+import { documentsDirectory } from '../src/cluster/paths.ts'
 import { TaskProjects } from '../src/cluster/projects.ts'
 import { runtimeEnvironment } from '../src/cluster/network.ts'
 import { runtimeEntry } from '../src/cluster/runtime-entry.ts'
@@ -36,6 +38,9 @@ it('persists an existing project directory, replays creation and retains it acro
   try { expect(reopened.cluster.projects.get(created.body.id)).toEqual(created.body) } finally { reopened.close() }
 })
 it('browses only one existing directory and refuses unsafe or missing project folders', async () => {
+  expect(await host.request('GET', 'project-folders')).toMatchObject({
+    status: 200, body: { path: realpathSync(documentsDirectory()), selectable: false, creatable: true },
+  })
   const folders = await host.request('GET', 'project-folders?path=' + encodeURIComponent(process.cwd()))
   expect(folders).toMatchObject({ status: 200, body: { path: realpathSync(process.cwd()), selectable: true } })
   expect(folders.body.directories.some((entry: { name: string }) => entry.name === 'src')).toBe(true)
@@ -45,6 +50,37 @@ it('browses only one existing directory and refuses unsafe or missing project fo
   expect((await host.request('GET', 'projects')).body).toHaveLength(1)
   expect((await host.request('GET', 'project-folders?path=relative')).status).toBe(400)
   expect((await host.request('GET', 'project-folders', undefined, { origin: 'https://other.example' })).status).toBe(403)
+})
+it('creates and enters one project folder, replays the command and waits for explicit project creation', async () => {
+  const parent = mkdtempSync(join(realpathSync(process.cwd()), 'project-folders-'))
+  try {
+    const name = '新项目 01', path = join(parent, name), input = { parent, name }, key = headers()
+    const created = await host.request('POST', 'project-folders', input, key)
+    expect(created).toMatchObject({ status: 200, body: { path, parent, selectable: true, directories: [] } })
+    expect(readdirSync(path)).toEqual([])
+    expect(await host.request('POST', 'project-folders', input, key)).toEqual(created)
+    expect((await host.request('POST', 'project-folders', { parent, name: '其他目录' }, key)).status).toBe(409)
+    expect((await host.request('POST', 'project-folders', input, headers())).status).toBe(409)
+    expect(readdirSync(parent)).toEqual([name])
+    expect((await host.request('GET', 'projects')).body).toHaveLength(1)
+    expect(await host.request('POST', 'projects', { name, working_directory: path }, headers()))
+      .toMatchObject({ status: 200, body: { name, working_directory: path } })
+  } finally { rmSync(parent, { recursive: true, force: true }) }
+})
+it('refuses cross-origin, unkeyed, invalid and nested folder creation without writing anything', async () => {
+  const root = mkdtempSync(join(realpathSync(process.cwd()), 'project-folders-'))
+  try {
+    const parent = join(root, 'parent'), input = { parent, name: '新项目' }
+    mkdirSync(parent)
+    expect((await host.request('POST', 'project-folders', input, { ...headers(), origin: 'https://other.example' })).status).toBe(403)
+    expect((await host.request('POST', 'project-folders', input)).status).toBe(400)
+    for (const location of ['computer', relative(process.cwd(), parent), join(parent, 'missing')])
+      expect((await host.request('POST', 'project-folders', { ...input, parent: location }, headers())).status).toBe(400)
+    for (const name of ['', ' ', '.', '..', '../escape', '..\\escape', 'a/b', 'a\\b', 'a:b', 'bad?', 'CON.txt', 'NUL', 'end.', 'end '])
+      expect((await host.request('POST', 'project-folders', { parent, name }, headers())).status, name).toBe(400)
+    expect(readdirSync(parent)).toEqual([])
+    expect(readdirSync(root)).toEqual(['parent'])
+  } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
 it.each([undefined, 'agent'] as const)('defaults %s to a direct reply without a plan, approvals, tickets or grant', async mode => {

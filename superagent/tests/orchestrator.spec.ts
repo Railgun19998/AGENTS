@@ -4,6 +4,10 @@ import { CHILD_ROLES, Orchestrator } from '../src/cluster/orchestrator.ts'
 import type { Reasoner, ReasoningResult } from '../src/executor/adapters/codex-reasoner.ts'
 import { EnvelopeSchema, ExecutionProposalSchema } from '../src/cluster/schema.ts'
 import { planningError } from '../src/cluster/planning-error.ts'
+import { ClusterSettings } from '../src/cluster/configuration.ts'
+import * as projectEnvironment from '../src/cluster/project-environment.ts'
+import { NativeCli } from '../src/executor/adapters/cli-native.ts'
+import { agyProfile, agyTools } from '../src/executor/adapters/agy-tool-policy.ts'
 
 let host: ReturnType<typeof clusterHost> | undefined
 afterEach(() => { host?.close(); host = undefined })
@@ -20,6 +24,97 @@ async function settled(id: string) {
   await vi.waitFor(() => expect(['completed', 'failed']).toContain(host!.store.cluster.groups.get(id)?.planning?.state))
   return host!.engine.taskGroup(id, 'local-owner')
 }
+
+it('keeps an offline agent goal offline in the native tool session and environment preflight', async () => {
+  const run = vi.fn<Reasoner['run']>(async () => result({ title: '检查', reply: '完成' }))
+  host = clusterHost({ run })
+  const verify = vi.spyOn(projectEnvironment, 'verifyEnvironment')
+  try {
+    const { body } = await host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: '检查', mode: 'agent',
+      network_access: false, permission_mode: 'ask' }, headers('agent-offline'))
+    expect((await settled(body.task.id)).task.stage).toBe('replied')
+    const [, raw, , , , session] = run.mock.calls[0]!
+    expect(JSON.parse(raw).network_access).toBe(false)
+    expect(session).toMatchObject({ network_access: false, read_only: false, no_subagents: true })
+    expect(verify).toHaveBeenCalledWith({ kind: 'local' }, session!.directory, false, false, expect.any(AbortSignal))
+    await expect(session!.request('item/commandExecution/requestApproval', { networkApprovalContext: { host: 'example.invalid' } }))
+      .resolves.toEqual({ decision: 'decline' })
+    expect(host.orchestrator.conversations.tools.state(body.task.id).requests).toEqual([])
+  } finally { verify.mockRestore() }
+})
+
+it('rejects full permissions combined with offline chat before the native runtime starts', async () => {
+  const run = vi.fn<Reasoner['run']>()
+  host = clusterHost({ run })
+  const permissions = { project_id: 'fixture-project', network_access: false, permission_mode: 'full' }
+  const task = await host.request('POST', 'task-groups', { ...permissions, goal: '检查', mode: 'agent' }, headers('task-full-offline'))
+  expect((await settled(task.body.task.id)).task.planning).toMatchObject({ state: 'failed', diagnostic: { code: 'network_scope' } })
+  const chat = await host.request('POST', 'conversations', { ...permissions, text: '检查' }, headers('chat-full-offline'))
+  const page = () => host!.orchestrator.conversations.page(chat.body.conversation.id, 'local-owner')
+  await vi.waitFor(() => expect(page().messages[0]).toMatchObject({ state: 'failed', error: expect.stringContaining('禁止工具联网') }))
+  expect(run).not.toHaveBeenCalled()
+})
+
+it('uses a file-only AGY profile for local offline chat and legacy agent goals without launching the CLI', async () => {
+  const cli = vi.spyOn(NativeCli.prototype, 'run').mockImplementation(async () => result({ title: '核查', reply: '已阅读' }))
+  try {
+    host = clusterHost()
+    const settings = new ClusterSettings(host.store)
+    const { id, version, ...fields } = settings.read().agents.find(a => a.id === 'orchestrator')!
+    settings.saveAgent(id, { ...fields, runtime: 'antigravity_cli', expected_version: version }, owner('agy'))
+    const permissions = { project_id: 'fixture-project', network_access: false, permission_mode: 'auto' }
+    const task = await host.request('POST', 'task-groups', { ...permissions, goal: '阅读', mode: 'agent' }, headers('agy-task'))
+    expect((await settled(task.body.task.id)).task.stage).toBe('replied')
+    const chat = await host.request('POST', 'conversations', { ...permissions, text: '阅读' }, headers('agy-chat'))
+    await vi.waitFor(() => expect(host!.orchestrator.conversations.page(chat.body.conversation.id, 'local-owner').messages[0]?.state).toBe('replied'))
+    expect(cli).toHaveBeenCalledTimes(2)
+    for (const [, raw, , , , session] of cli.mock.calls) {
+      expect(JSON.parse(raw)).toMatchObject({ network_access: false, read_only: true })
+      expect(session).toMatchObject({ network_access: false, read_only: true, no_subagents: true })
+      const tools = agyTools(session!)
+      expect(tools).toEqual(['read_file', 'list_dir', 'grep_search', 'find_by_name'])
+      const profile = agyProfile('offline-chat', tools, '')
+      expect(profile).toContain('commandExecutionPolicy: off')
+      expect(profile).not.toMatch(/shell|pwsh|run_command|command_status|send_command_input|search_web|read_url_content/)
+      await expect(session!.request('item/commandExecution/requestApproval', { kind: 'search', tool: 'search_web' }))
+        .resolves.toEqual({ decision: 'decline' })
+      for (const tool of ['pwsh', 'run_command', 'shell']) {
+        await expect(session!.request('item/commandExecution/requestApproval', { kind: 'execute', tool, harnessTool: true }))
+          .resolves.toEqual({ decision: 'decline' })
+      }
+    }
+  } finally { cli.mockRestore() }
+})
+
+it('keeps task discussions and planner invitations offline even before an envelope exists', async () => {
+  const run = vi.fn<Reasoner['run']>(async (_role, raw) => {
+    const { purpose } = JSON.parse(raw)
+    if (purpose === 'task_message') return result({ reply: '请规划复核', forward: null, invite_planner: { topic: '复核' } })
+    if (purpose === 'meeting') return result({ response: { text: '已复核', next: 'done', draft: '' } })
+    return result(plan)
+  })
+  host = clusterHost({ run })
+  const project_id = 'fixture-project'
+  const { body } = await host.request('POST', 'task-groups', { project_id, goal: '阅读', mode: 'plan', network_access: false }, headers('offline-task'))
+  const task = await settled(body.task.id)
+  expect(task.task.stage).toBe('awaiting_plan_approval')
+  expect(task.envelope).toBeUndefined()
+  host.store.cluster.projects.save({ ...host.store.cluster.projects.get(project_id)!, working_directory: process.cwd() })
+  await host.request('POST', `task-groups/${body.task.id}/messages`, { text: '请规划复核' }, headers('offline-invite'))
+  const meetings = host.orchestrator.meetings
+  await vi.waitFor(() => expect(meetings.list(project_id, 'local-owner')[0]?.state).toBe('idle'))
+  const room = meetings.get(meetings.list(project_id, 'local-owner')[0]!.id, 'local-owner')
+  expect(room.network_access).toBe(false)
+  expect(room.capabilities?.public_web.available).toBe(false)
+  expect(room.capabilities?.meeting_test.available).toBe(false)
+  expect(run.mock.calls.map(call => call[0])).toEqual(['orchestrator', 'orchestrator', 'planner'])
+  for (const [, raw, schema, , , session] of run.mock.calls) {
+    expect(JSON.parse(raw).network_access).toBe(false)
+    expect(JSON.stringify(schema)).not.toMatch(/planning_web_search|meeting_test/)
+    expect(session).toMatchObject({ network_access: false, read_only: true, no_subagents: true })
+  }
+  expect(host.engine.taskGroup(task.task.id, 'local-owner').grant).toBeUndefined()
+})
 
 it('creates a provider-generated task and plan, preserves provenance and never self-approves', async () => {
   const run = vi.fn(async () => result(plan)); host = clusterHost({ run })

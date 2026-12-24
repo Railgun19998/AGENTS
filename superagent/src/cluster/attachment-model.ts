@@ -15,6 +15,10 @@ export interface AttachmentRef {
   revision?: number
 }
 export interface AttachmentUpload { name: string; data: string }
+/** A referenced original precedes new uploads and appears once per message. */
+export function messageAttachmentIds(input: { attachment_ids?: string[]; reference_attachment_ids?: string[] }) {
+  return [...new Set([...(input.reference_attachment_ids ?? []), ...(input.attachment_ids ?? [])])]
+}
 export interface ModelAttachment extends AttachmentRef { data: string; text?: string; pages?: PdfPage[]; selection?: AttachmentSelection
   /** Invocation-only delivery projection, never persisted as source metadata. */
   omit_source_text?: boolean; omit_images?: boolean

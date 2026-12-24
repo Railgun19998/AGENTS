@@ -76,16 +76,7 @@ function sessionFixture() {
   return { store, raw, invoke, sentInput }
 }
 
-/** Rough offline token estimator (CJK chars ~1 token, non-CJK ~4 chars/token). Reported separately from exact JSON char count. */
-function estimateTokens(text: string): number {
-  let cjk = 0
-  for (const ch of text) {
-    if (/[\u3400-\u9fff\u3000-\u303f\uff00-\uffef]/.test(ch)) cjk++
-  }
-  const other = text.length - cjk
-  return Math.ceil(cjk + other / 4)
-}
-
+/** Measure serialized input in exact units. Provider billing and cache counts are unavailable offline. */
 describe('meeting context delta protocol & engine', () => {
   it('documents transcript delta, empty array, omitted_before and truncated_range in NATIVE_CONTEXT_DELTA_PROTOCOL', () => {
     expect(NATIVE_CONTEXT_DELTA_PROTOCOL).toContain('transcript')
@@ -473,8 +464,8 @@ describe('1 / 5 / 10 / 20 round simulated meeting payload comparison', () => {
     }
 
     let baselineChars = 0, deltaChars = 0
-    let baselineEstTokens = 0, deltaEstTokens = 0
-    const rows: { round: number; baselineChars: number; deltaChars: number; savedPct: string; baselineEstTokens: number; deltaEstTokens: number; tokenSavedPct: string }[] = []
+    let baselineBytes = 0, deltaBytes = 0
+    const rows: { round: number; baselineChars: number; deltaChars: number; savedPct: string; baselineBytes: number; deltaBytes: number; byteSavedPct: string }[] = []
 
     for (let round = 1; round <= totalRounds; round++) {
       const speaker: 'orchestrator' | 'planner' = round % 2 === 1 ? 'orchestrator' : 'planner'
@@ -495,7 +486,7 @@ describe('1 / 5 / 10 / 20 round simulated meeting payload comparison', () => {
       }
       const baselineJson = JSON.stringify(baselinePayload)
       baselineChars += baselineJson.length
-      baselineEstTokens += estimateTokens(baselineJson)
+      baselineBytes += Buffer.byteLength(baselineJson)
 
       // Delta (post-change): native persistent per-speaker cursor
       const deltaPayload = structuredClone(fullContext)
@@ -503,7 +494,7 @@ describe('1 / 5 / 10 / 20 round simulated meeting payload comparison', () => {
       for (const row of deltaPayload.transcript) receivedIndices[speaker].add(row.index)
       const deltaJson = JSON.stringify(deltaPayload)
       deltaChars += deltaJson.length
-      deltaEstTokens += estimateTokens(deltaJson)
+      deltaBytes += Buffer.byteLength(deltaJson)
 
       if (checkpoints.includes(round)) {
         rows.push({
@@ -511,9 +502,9 @@ describe('1 / 5 / 10 / 20 round simulated meeting payload comparison', () => {
           baselineChars,
           deltaChars,
           savedPct: `${((1 - deltaChars / baselineChars) * 100).toFixed(1)}%`,
-          baselineEstTokens,
-          deltaEstTokens,
-          tokenSavedPct: `${((1 - deltaEstTokens / baselineEstTokens) * 100).toFixed(1)}%`,
+          baselineBytes,
+          deltaBytes,
+          byteSavedPct: `${((1 - deltaBytes / baselineBytes) * 100).toFixed(1)}%`,
         })
       }
 
@@ -537,10 +528,10 @@ describe('1 / 5 / 10 / 20 round simulated meeting payload comparison', () => {
     // Round 20 cumulative delta payload must be dramatically smaller than baseline
     const finalRow = rows.at(-1)!
     expect(finalRow.deltaChars).toBeLessThan(finalRow.baselineChars * 0.5)
-    expect(finalRow.deltaEstTokens).toBeLessThan(finalRow.baselineEstTokens * 0.5)
+    expect(finalRow.deltaBytes).toBeLessThan(finalRow.baselineBytes * 0.5)
 
     console.log('\n[meeting-context-delta 1/5/10/20 round cumulative comparison]')
-    console.log('Token estimate formula: Math.ceil(cjkChars * 1.0 + otherChars / 4) (offline estimate; no provider API billing)')
+    console.log('Chars: UTF-16 code units. Bytes: UTF-8. Input, output and cache tokens: null.')
     console.table(rows)
   })
 })

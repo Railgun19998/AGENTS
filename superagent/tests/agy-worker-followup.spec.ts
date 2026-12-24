@@ -2,9 +2,59 @@ import { expect, it, vi } from 'vitest'
 import { deliveryHost } from './fixtures/task-delivery.ts'
 import { clusterHost } from './fixtures/cluster.ts'
 import { TaskMemory } from '../src/cluster/memory.ts'
+import { nativeFailure } from '../src/executor/dispatcher.ts'
 
 const diagnostic = { category: 'authentication_required', requested_mode: 'auto', os_sandbox: 'requested_unverified', prompt_sent: false }
 const unsafeDiagnostic = { ...diagnostic, stderr: 'private-stderr-sentinel', credentials: 'private-credential-sentinel', message: 'private-message-sentinel' }
+
+it.each([
+  ['AGY 网络连接中断（上游返回网络错误），本轮未完成。', 'transient'],
+  ['AGY 网络连接异常，本轮返回空响应。', 'transient'],
+  ['AGY 请求频率受限，本轮未完成。', 'transient'],
+  ['原生 AGY 协议请求失败（-32602） network timeout', 'unknown'],
+  ['429 quota exhausted network timeout', 'quota'],
+  ['网络连接中断，permission denied', 'permission'],
+])('classifies adapter errors conservatively: %s', (message, error_class) => {
+  expect(nativeFailure(new Error(message))).toEqual({ error_class })
+})
+it('never treats worker prose as a transport error or a retry delay, and keeps hard stops', () => {
+  const quote = '示例文档中包含 429 network timeout Retry-After: 1'
+  expect(nativeFailure(quote, true)).toEqual({ error_class: 'unknown' })
+  for (const error_class of ['quota', 'permission', 'authentication'])
+    expect(nativeFailure(error_class + ' ' + quote, true)).toEqual({ error_class })
+})
+it.each([
+  ['reads', true, 'none'], ['mixed', true, 'external_or_unknown'], ['command', true, 'external_or_unknown'],
+  ['unknown', true, 'external_or_unknown'], ['kind mismatch', true, 'external_or_unknown'],
+  ['orphan', false, 'external_or_unknown'], ['update only', false, 'external_or_unknown'], ['unfinished', false, 'external_or_unknown'],
+  ['duplicate', false, 'external_or_unknown'], ['switch', false, 'external_or_unknown'],
+] as const)('audits real ACP progress/terminal pairs, %s', async (scenario, tool_records_complete, side_effects) => {
+  const host = deliveryHost({ async run(_role, _input, _schema, _signal, _config, session) {
+    session!.submission!('starting')
+    session!.event('session.started', { thread_id: 'synthetic' })
+    session!.submission!('sending')
+    session!.submission!('accepted')
+    const tools = scenario === 'mixed' ? [...Array<string>(21).fill('read_file'), ...Array<string>(6).fill('run_command'), 'update_steps']
+      : [scenario === 'unknown' ? 'new_tool' : scenario === 'command' ? 'run_command' : 'read_file']
+    tools.forEach((name, index) => {
+      const toolCallId = String(index)
+      const kind = scenario === 'kind mismatch' ? 'execute' : 'read'
+      const event = (fields: object) => session!.event('native.tool', { sessionUpdate: 'tool_call_update', toolCallId, ...fields })
+      if (scenario === 'update only') event({ name, kind, status: 'in_progress' })
+      else if (scenario !== 'orphan') event({ sessionUpdate: 'tool_call', name, kind, status: 'in_progress', title: 'Read', rawInput: { command: 'echo test' } })
+      if (scenario === 'reads') event({ status: 'in_progress' })
+      if (scenario !== 'unfinished') event({ name: scenario === 'switch' ? 'list_dir' : name, status: 'completed' })
+      if (scenario === 'duplicate') event({ status: 'completed' })
+    })
+    throw new Error('AGY 网络连接中断（上游返回网络错误），本轮未完成。')
+  } })
+  try {
+    const ticket = host.prepare().task.ticket_ids[0]!
+    host.effects.start(); await host.effects.idle()
+    const attempt = host.store.tickets.get(ticket)!.assignments.at(-1)!
+    expect(host.dispatcher.recovery(attempt.id)).toMatchObject({ submission: 'accepted', error_class: 'transient', tool_records_complete, side_effects })
+  } finally { await host.close() }
+})
 
 it('persists only structured AGY diagnostics through the actual dispatcher event path', async () => {
   const host = deliveryHost({ async run(_role, _input, _schema, _signal, _config, session) {

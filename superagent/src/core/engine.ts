@@ -56,6 +56,8 @@ export class Engine {
   }
 
   createTaskGroup(input: CreateTask, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.create(input, identity)) }
+  previewMeetingPlan(...args: Parameters<ClusterCommands['previewMeetingPlan']>) { return this.cluster.previewMeetingPlan(...args) }
+  adoptMeetingPlan(...args: Parameters<ClusterCommands['adoptMeetingPlan']>) { return this.repo.atomic(() => this.cluster.adoptMeetingPlan(...args)) }
   saveTaskPlan(id: string, input: SavePlan, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.savePlan(id, input, identity)) }
   saveTaskEnvelope(id: string, input: SaveEnvelope, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.saveEnvelope(id, input, identity)) }
   approveTaskStage(id: string, input: ApproveStage, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.approve(id, input, identity)) }
@@ -75,8 +77,8 @@ export class Engine {
   reworkSteps(id: string, targets: import('../cluster/engine.ts').ReworkTarget[], identity: CommandIdentity) {
     return this.repo.atomic(() => this.cluster.reworkSteps(id, targets, identity))
   }
-  autoResumeStalled(id: string, ticketIds: string[], reason: string, identity: CommandIdentity) {
-    return this.cluster.autoResumeStalled(id, ticketIds, reason, identity)
+  autoResumeStalled(...args: Parameters<ClusterCommands['autoResumeStalled']>) {
+    return this.cluster.autoResumeStalled(...args)
   }
   recordTaskOutput(ticketId: string, assignmentId: string, output: { summary: string; delivery?: unknown; blocks?: import('../cluster/visual-model.ts').VisualBlock[] }) {
     this.repo.atomic(() => this.cluster.recordOutput(ticketId, assignmentId, output))
@@ -314,7 +316,7 @@ export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivere
 /** What people ask of the Engine, through the panel or the main Session. */
 export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
 export type EngineForCluster = Pick<Engine, 'onTaskSettled' | 'createTaskGroup' | 'saveTaskPlan' | 'saveTaskEnvelope' | 'approveTaskStage' | 'stopTaskGroup' | 'deleteTaskGroup' | 'taskGroup' | 'assignTaskProject'
-  | 'reworkSteps' | 'autoResumeStalled'
+  | 'reworkSteps' | 'autoResumeStalled' | 'previewMeetingPlan' | 'adoptMeetingPlan'
   | 'submitTaskGoal' | 'requestTaskPlan' | 'beginTaskPlanning' | 'finishTaskPlanning' | 'failTaskPlanning' | 'recordTaskCheck' | 'dispatchVerification' | 'canVerify' | 'resumeTaskExecution' | 'pauseTaskExecution' | 'dispatchTaskGroup'>
 /** What Settings tells the Engine. */
 export type EngineForSettings = Pick<Engine, 'policyChanged'>

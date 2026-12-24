@@ -1,5 +1,6 @@
 /** ACP keeps AGY permission requests interactive; headless stream-json soft-denies them. */
 import { channel } from 'node:diagnostics_channel'
+import { setTimeout as delay } from 'node:timers/promises'
 import { useRuntime } from '../../cluster/runtime-pool.ts'
 import { ResidentCli } from './resident-cli.ts'
 import { createHash, randomUUID } from 'node:crypto'
@@ -9,8 +10,9 @@ import { runtimeEntry } from '../../cluster/runtime-entry.ts'
 import { agyTokens } from '../../cluster/token-usage.ts'
 import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
 import type { ReasoningResult, SteeringAck } from './codex-reasoner.ts'
-import { spawnEnvironment } from './environment-process.ts'
-import { BeforePromptTimeout, NATIVE_SAFETY_INSTRUCTIONS, inlineDelivery, nativePrompt, nativeRuleIdentity, type NativeSession } from './native-session.ts'
+import { condaRuntimeIdentity, spawnEnvironment } from './environment-process.ts'
+import { BeforePromptFailure, BeforePromptTimeout, NativeProviderFailure, NATIVE_SAFETY_INSTRUCTIONS, inlineDelivery, nativePrompt, nativeRuleIdentity, type NativeSession } from './native-session.ts'
+import { agyStartupLogDisconnected, isAgyConfigDisconnect } from './agy-startup-log.ts'
 import { acquireAgyRules, type RuleLease } from './agy-rule-cache.ts'
 import { AgyProfileError, agyProfile, agyTools } from './agy-tool-policy.ts'
 import { attachmentImages, attachmentText, AttachmentError } from '../../cluster/attachments.ts'
@@ -19,12 +21,49 @@ import { outputParser } from './visible-output.ts'
 import { OutputFormat } from './output-format.ts'
 import { nativeMessageText, reportAssistantText, reportProgress } from '../../cluster/progress-broadcast.ts'
 /** Represents a rejected AGY protocol request. */
-class AgyRpcRejection extends Error {}
+class AgyRpcRejection extends NativeProviderFailure {}
+
+// ACP can return a provider warning as a successful end_turn. Inspect only the
+// reply itself or its report envelope, never quoted evidence or tool payloads.
+function quotaBody(output: unknown): string | undefined {
+  let value = output
+  if (typeof value === 'string' && /^\s*[{"]/.test(value)) {
+    try { value = JSON.parse(value) } catch { return }
+  }
+  if (value && typeof value === 'object' && 'response' in value) value = value.response
+  if (value && typeof value === 'object') {
+    const report = value as Record<string, unknown>
+    value = report.reply ?? report.summary ?? report.text
+  }
+  if (typeof value !== 'string') return
+  const text = value.trim()
+  if (/^(?:⚠\uFE0F?\s*)?(?:(?:HTTP )?429[\s:]+)?(?:(?:Individual|Team|Organization|Model|Daily|Weekly) )?quota (?:reached|exceeded|exhausted)(?:[.!:]|$)/i.test(text)
+    || /^⚠\uFE0F?\s*(?:You(?:'ve| have) (?:reached|exceeded|exhausted) (?:the |your )?(?:model |usage )?(?:limit|quota)\b|(?:当前模型|模型|账号)?(?:额度|配额)(?:已用尽|不足|耗尽|已达上限))/.test(text)) return text
+}
+export function agyQuotaNotice(output: unknown): boolean { return quotaBody(output) !== undefined }
+export function agyQuotaMessage(output: unknown): string {
+  const text = quotaBody(output)
+  const match = text && /\bResets in (?:(\d{1,4})h)?(?:(\d{1,2})m)?(?:(\d{1,2})s)?(?=[.\s]|$)/i.exec(text)
+  const remaining = match && Number(match[2] ?? 0) < 60 && Number(match[3] ?? 0) < 60
+    ? match.slice(1).map((n, i) => n ? Number(n) + ['小时', '分', '秒'][i]! : '').join('') : ''
+  return 'AGY 模型额度已用尽，本轮未完成。' + (remaining ? '服务商提示将在' + remaining + '后重置。' : '')
+}
+const rateLimited = /(?:^|HTTP[\s/.\d]+|status[=: ]+)429\b|\b(?:rate[ _-]?limit(?:ed|ing)?|too many requests)\b|请求过于频繁|请求频率过高|速率受限|限流/im
+const quotaExceeded = /quota|billing|insufficient[_ -]credits?|usage[_ -]?limit[_ -]?exceeded|额度|余额不足|配额/i
+const authenticationFailed = /unauthorized|authentication (?:required|failed)|login required|invalid.api.key|\b401\b|登录失败|认证失败/i
+const accessDenied = /permission denied|forbidden|\b403\b|权限不足|拒绝访问/i
+const rateLimitMessage = 'AGY 请求频率受限，本轮未完成。'
 const startupEvents = channel('agents.agy.startup')
 /** Only pre-prompt setup checks can issue this. CLI output cannot authorize replay. */
 class RetryableStartup extends Error {
   constructor(message: string, readonly thread: string) { super(message) }
 }
+/** Classify only after the failed transport has closed and its buffered log has been flushed. */
+class ModelSetupRejection extends Error {
+  constructor(readonly thread: string, readonly disconnected: boolean,
+    readonly source?: { pid: number; startedAt: number }) { super() }
+}
+const configBackoffMs = [500, 1000, 2000] as const
 
 /** Single-agent sessions use explicit tools. Formal workers retain their native policy. */
 async function pinnedAgent(instructions: string, session: NativeSession, base: string | undefined, signal: AbortSignal, configuration?: ReasoningConfiguration) {
@@ -69,8 +108,9 @@ function guidedOutput(text: string, schema: Record<string, unknown>, accepted: n
 export async function agyNative(input: string, schema: Record<string, unknown>, signal: AbortSignal,
   configuration: ReasoningConfiguration | undefined, session: NativeSession,
   options: { binary?: string; prefix?: string[]; timeout_ms?: number; startup_timeout_ms?: number; idle_timeout_ms?: number;
-    heartbeat_ms?: number; steering_timeout_ms?: number; tool_free?: boolean; text_profile_dir?: string;
-    text_guard?: { lease: RuleLease; transfer(): void }; instructions?: string; directory?: string; on_guard_violation?: () => void }, observe?: Parameters<import('./codex-reasoner.ts').Reasoner['run']>[6]): Promise<ReasoningResult> {
+    heartbeat_ms?: number; steering_timeout_ms?: number;
+    tool_free?: { acquire(): Promise<RuleLease>; prefix(directory: string): string[] };
+    instructions?: string; directory?: string; on_guard_violation?: () => void }, observe?: Parameters<import('./codex-reasoner.ts').Reasoner['run']>[6]): Promise<ReasoningResult> {
   const deadline = performance.now() + (options.timeout_ms ?? 30 * 60000)
   session.submission?.('starting')
   for (let attempt = 1; ; attempt++) {
@@ -78,7 +118,28 @@ export async function agyNative(input: string, schema: Record<string, unknown>, 
     try {
       return await attemptNative(input, schema, signal, configuration, session, options, observe, deadline, attempt)
     } catch (error) {
-      // The failed child is closed and leases released before obtaining fresh guards.
+      if (error instanceof ModelSetupRejection) {
+        signal.throwIfAborted()
+        const source = error.source
+        const disconnected = error.disconnected || !!source && agyStartupLogDisconnected(source.pid, source.startedAt)
+        const mode = session.permission_mode ?? 'ask'
+        try {
+          session.event('session.diagnostic', { category: disconnected ? 'startup_incomplete' : 'protocol_error',
+            requested_mode: mode, os_sandbox: mode === 'full' ? 'not_requested' : 'requested_unverified', prompt_sent: false })
+        } catch { throw new Error('原生 AGY 事件保存失败，已停止调用。') }
+        const history = attempt === 1 ? '未自动重试。' : `已自动重试 ${attempt - 1} 次。`
+        if (!disconnected) throw new BeforePromptFailure('原生 AGY 协议请求失败（-32602），设置模型时被拒绝，未发送本轮内容。请检查模型和连接。' + history, 'model_rejected')
+        const wait = configBackoffMs[attempt - 1]
+        const message = 'AGY 获取模型配置时连接中断（-32602），未发送本轮内容。'
+        if (wait === undefined || deadline - performance.now() < wait + 1000)
+          throw new BeforePromptFailure(message + history + (wait === undefined ? '' : '剩余时间不足。') + '请检查网络或代理。', 'config_disconnect')
+        reportProgress(configuration, { kind: 'progress', state: 'completed',
+          text: message + `${wait / 1000} 秒后进行第 ${attempt}/${configBackoffMs.length} 次启动重试。` })
+        await delay(wait, undefined, { signal })
+        session = { ...session, resumed_thread: error.thread }
+        continue
+      }
+      // Keep the established timeout/incomplete-mode policy separate from model disconnects.
       if (!(error instanceof RetryableStartup) || attempt !== 1 || signal.aborted || options.tool_free
         || deadline - performance.now() < 1000) throw error
       if (error.thread) session = { ...session, resumed_thread: error.thread }
@@ -101,7 +162,7 @@ async function attemptNative(input: string, schema: Record<string, unknown>, sig
   let transferred = false
   let pinned: (RuleLease & { profile?: string }) | undefined
   try {
-    pinned = options.tool_free ? undefined : await pinnedAgent(instructions, session, options.directory, signal, configuration)
+    pinned = options.tool_free ? await options.tool_free.acquire() : await pinnedAgent(instructions, session, options.directory, signal, configuration)
     signal.throwIfAborted()
     const remaining = Math.floor(deadline - performance.now())
     if (remaining <= 0) throw new Error('原生 AGY 准备会话时已达总时限，未发送本轮内容。')
@@ -112,7 +173,7 @@ async function attemptNative(input: string, schema: Record<string, unknown>, sig
 /** The outer lease guard covers setup failures before a native process has been created. */
 async function runPinned(input: string, schema: Record<string, unknown>, signal: AbortSignal, configuration: ReasoningConfiguration | undefined,
   session: NativeSession, options: Parameters<typeof agyNative>[5], observe: Parameters<typeof agyNative>[6], instructions: string,
-  pinned: (RuleLease & { profile?: string }) | undefined, mode: string, full: boolean, nativeMode: string, binary: string, attempt: number, transfer: () => void) {
+  pinned: RuleLease & { profile?: string }, mode: string, full: boolean, nativeMode: string, binary: string, attempt: number, transfer: () => void) {
   const investigation = session.purpose === 'master_readonly'
   const delivery = nativePrompt(configuration, session.resumed_thread, instructions, schema, {
     purpose: configuration?.prompt_purpose, mode: configuration?.mode, visible: !!configuration?.visible_output,
@@ -120,16 +181,17 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
   })
   const inputDirs = [...new Set((session.read_paths ?? []).map(path => dirname(path)))].flatMap(path => ['--add-dir', path])
   const started = performance.now()
-  const agent = pinned?.profile ?? (full ? 'cluster-native' : undefined)
-  const selectedProfile = pinned?.profile ?? (options.text_profile_dir ? 'cluster-text' : undefined)
-  const lease = useRuntime(options.tool_free && !options.text_guard ? undefined : configuration, 'agy-acp',
-    [binary, options.prefix, pinned?.key, pinned?.directory, options.text_guard?.lease.key, options.text_profile_dir, agent, inputDirs, nativeMode, instructions], () => {
-      const child = spawnEnvironment(binary, [...options.prefix ?? [], 'acp', ...pinned ? ['--add-dir', pinned.directory, ...agent ? ['--agent', agent] : []] : [],
-        ...options.text_profile_dir ? ['--add-dir', options.text_profile_dir, '--agent', 'cluster-text'] : [],
+  const selectedProfile = options.tool_free ? 'cluster-text' : pinned.profile
+  const agent = selectedProfile ?? (full ? 'cluster-native' : undefined)
+  const prefix = options.tool_free?.prefix(pinned.directory) ?? options.prefix ?? []
+  const startedAt = Date.now()
+  const lease = useRuntime(configuration, 'agy-acp',
+    [binary, prefix, pinned.key, pinned.directory, agent, inputDirs, nativeMode, instructions], () => {
+      const child = spawnEnvironment(binary, [...prefix, 'acp', '--add-dir', pinned.directory, ...agent ? ['--agent', agent] : [],
         ...inputDirs, ...full ? ['--dangerously-skip-permissions'] : ['--sandbox']],
         { cwd: session.directory, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: runtimeEnvironment(configuration?.proxy) }, session.environment)
-      const transport = Object.assign(new ResidentCli(child, pinned ?? options.text_guard?.lease), { init: undefined as any, contextWindow: undefined as number | undefined })
-      transfer(); options.text_guard?.transfer()
+      const transport = Object.assign(new ResidentCli(child, pinned), { init: undefined as any, contextWindow: undefined as number | undefined })
+      transfer()
       return transport
   })
   const conn = lease.resource, { child, lines } = conn
@@ -164,23 +226,27 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
   let idle: NodeJS.Timeout | undefined, heartbeat: NodeJS.Timeout | undefined, lastActivity = started, approvals = 0
   // Keep only a bounded prefix in memory. Only fixed categories can cross the diagnostic boundary.
   let stderr = '', stderrTruncated = false, configFailure = false, tail = ''
-  const configDisconnect = /loadCodeAssist[^\r\n]{0,100}(?:\b(?:EOF|ECONNRESET|ETIMEDOUT)\b|bad record mac|TLS handshake timeout|connection reset)/i
   child.stderr.setEncoding('utf8')
   conn.listen(child.stderr, 'data', (chunk: string) => {
     stderrTruncated ||= stderr.length + chunk.length > 4096
     stderr += chunk.slice(0, 4096 - stderr.length)
     const window = tail + chunk
-    if (!prompting && configDisconnect.test(window)) configFailure = true
+    if (!prompting && isAgyConfigDisconnect(window)) configFailure = true
     tail = window.slice(-256)
     if (selectedProfile && window.includes('Agent "' + selectedProfile + '" not found, falling back to default')) fail(policyFailure())
   })
   const configDisconnected = () => configFailure
-  const diagnostic = () => configDisconnected() || /ECONN|ENOTFOUND|ETIMEDOUT|network|proxy|bad record mac|TLS handshake timeout|connection reset/i.test(stderr) ? 'network'
-    : /auth|unauthorized|login/i.test(stderr) ? 'authentication' : /quota|rate limit/i.test(stderr) ? 'quota' : 'other'
+  const diagnostic = () => quotaExceeded.test(stderr) ? 'quota'
+    : authenticationFailed.test(stderr) ? 'authentication'
+    : accessDenied.test(stderr) ? 'permission'
+    : rateLimited.test(stderr) ? 'rate_limit'
+    : configDisconnected() || /ECONN|ENOTFOUND|ETIMEDOUT|network|proxy|bad record mac|TLS handshake timeout|connection reset|网络连接(?:异常|中断|断开)/i.test(stderr) ? 'network'
+    : /auth|login/i.test(stderr) ? 'authentication' : 'other'
   const upstreamNetworkError = (text: string) => {
     const trimmed = text.trim()
     return /^(?:⚠\s*)?(?:There was a network issue connecting to the server|Network error|Failed to connect to the server|Connection (?:reset|refused|timed out)|TLS handshake timeout)\b/i.test(trimmed)
-      || /^⚠\s*[^\r\n]*(?:network issue|connecting to the server|connection reset|TLS handshake timeout|bad record mac|ECONNRESET|ETIMEDOUT|EOF)\b/i.test(trimmed)
+      || /^⚠\uFE0F?\s*[^\r\n]*(?:network issue|connecting to the server|connection reset|TLS handshake timeout|bad record mac|ECONNRESET|ETIMEDOUT|EOF)\b/i.test(trimmed)
+      || /^⚠\uFE0F?\s*(?:网络连接(?:异常|中断|断开)|连接服务器时出现网络问题)/.test(trimmed)
   }
   const fail = (message: string | Error) => {
     if (terminal) return
@@ -284,21 +350,32 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
         acceptingGuidance = false; primaryEnded = true; clearTimeout(idle); clearInterval(heartbeat)
       }
       if (message.error) {
-        if (!prompting && stage === 'session/set_model' && message.error.code === -32602) {
-          const disconnected = configFailure || typeof message.error.message === 'string' && configDisconnect.test(message.error.message)
-          record('session.diagnostic', { category: disconnected ? 'startup_incomplete' : 'protocol_error',
-            requested_mode: mode, os_sandbox: full ? 'not_requested' : 'requested_unverified', prompt_sent: false })
-          request.reject(disconnected
-            ? new RetryableStartup(`AGY 获取模型配置时连接中断（-32602，第 ${attempt} 次），未发送本轮内容。请检查网络或代理。`, thread)
-            : new AgyRpcRejection('原生 AGY 协议请求失败（-32602），设置模型时被拒绝，未发送本轮内容。请检查模型和连接，未自动重试。'))
+        const reason = typeof message.error.message === 'string' ? message.error.message : ''
+        const authentication = message.error.code === 401 || authenticationFailed.test(reason)
+        const denied = message.error.code === 403 || accessDenied.test(reason)
+        if (quotaExceeded.test(reason)) { request.reject(new AgyRpcRejection(agyQuotaMessage(reason), 'quota')); return }
+        if (!authentication && !denied && !prompting && stage === 'session/set_model' && message.error.code === -32602) {
+          // An explicit model rejection wins over stale startup diagnostics.
+          const invalid = /(?:invalid|unknown|unsupported|missing) model|model (?:not found|unavailable)|模型不存在/i.test(reason)
+          const disconnected = !invalid && (configFailure || isAgyConfigDisconnect(reason))
+          // A Conda/Docker wrapper PID is never evidence of the AGY process identity.
+          const source = invalid || disconnected || session.environment?.kind === 'docker' ? undefined
+            : session.environment?.kind === 'conda' ? condaRuntimeIdentity(child)
+            : child.pid ? { pid: child.pid, startedAt } : undefined
+          request.reject(new ModelSetupRejection(thread, disconnected, source))
           return
         }
-        if (full) { request.reject(new AgyRpcRejection(`原生 AGY 协议请求失败（${Number.isInteger(message.error.code) ? message.error.code : 'unknown'}）。`)); return }
-        const authentication = message.error.code === -32000 && message.error.message === 'Authentication required'
+        const category = authentication ? 'authentication' : denied ? 'permission' : 'unknown'
+        if (category === 'unknown' && [429, 502, 503, 504].includes(message.error.code)) {
+          const notice = message.error.code === 429 ? rateLimitMessage : `AGY 上游服务暂时不可用（${message.error.code}），本轮未完成。`
+          request.reject(new AgyRpcRejection(notice, 'transient'))
+          return
+        }
+        if (full) { request.reject(new AgyRpcRejection(`原生 AGY 协议请求失败（${Number.isInteger(message.error.code) ? message.error.code : 'unknown'}）。`, category)); return }
         record('session.diagnostic', { category: authentication ? 'authentication_required' : 'protocol_error',
           requested_mode: mode, os_sandbox: full ? 'not_requested' : 'requested_unverified', prompt_sent: prompting })
         request.reject(new AgyRpcRejection(authentication ? '原生 AGY 需要登录验证：可能未登录，或代理/网络异常导致静默刷新令牌失败；尚未证明沙箱或工具不可用；未自动降级或重试。'
-          : `原生 AGY 协议请求失败（${Number.isInteger(message.error.code) ? message.error.code : 'unknown'}）；原因未知，未自动降级或重试。`))
+          : `原生 AGY 协议请求失败（${Number.isInteger(message.error.code) ? message.error.code : 'unknown'}）；原因未知，未自动降级或重试。`, category))
       }
       else request.resolve(message.result)
       return
@@ -402,7 +479,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
     const history = [...stages, stage + ' ' + Math.round(performance.now() - since) + 'ms']
     const message = '原生 AGY 启动超时，未发送本轮内容。第 ' + attempt + ' 次，等待 ' + stage
       + '，共 ' + Math.round(performance.now() - started) + 'ms（' + history.join('，') + '）。'
-    fail(session.submission ? new BeforePromptTimeout(message) : new RetryableStartup(message, thread))
+    fail(session.submission ? new BeforePromptTimeout(message, attempt > 1) : new RetryableStartup(message, thread))
   }, limit)
   const timeout = setTimeout(() => fail('原生 AGY 调用超时，已达总时限，未自动重试。'), total)
   conn.listen(child, 'error', () => fail('原生 AGY 无法启动，请检查路径与登录。'))
@@ -416,7 +493,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
     if (images.length && init.agentCapabilities?.promptCapabilities?.image !== true)
       throw new AttachmentError('AGY 当前 ACP 接口未声明支持图片，未发送图片或将其视为已识图。')
     if (!lease.warm && session.resumed_thread && !init.agentCapabilities?.loadSession) throw new Error('原生 AGY 不支持恢复原会话，未创建替代会话。')
-    const append = !!pinned && !agent
+    const append = !agent
     if (append && init.agentCapabilities?._meta?.antigravity?.systemPrompt?.append !== true)
       throw new Error('原生 AGY 未声明 systemPrompt.append，无法确认宿主规则，未发送工作项目标。')
     if (lease.warm) {
@@ -546,14 +623,22 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
       const finalText = visible?.finish() ?? answer
       if (!finalText.trim()) {
         const hint = diagnostic()
-        throw new Error(hint === 'network' ? 'AGY 网络连接异常，本轮返回空响应；请检查网络或代理连接。'
-          : hint === 'authentication' ? 'AGY 认证或登录状态异常，本轮返回空响应；请检查登录状态。'
-          : hint === 'quota' ? 'AGY 配额或速率受限，本轮返回空响应；请稍后重试。'
-          : hadNativeMessage ? 'AGY 已输出中间消息，但原任务缺少最终结果；未自动重试。'
+        if (hint === 'quota') throw new NativeProviderFailure(agyQuotaMessage(stderr), 'quota')
+        if (hint === 'rate_limit') throw new NativeProviderFailure(rateLimitMessage, 'transient')
+        if (hint === 'network') throw new NativeProviderFailure('AGY 网络连接异常，本轮返回空响应；请检查网络或代理连接。', 'transient')
+        if (hint === 'authentication') throw new NativeProviderFailure('AGY 认证或登录状态异常，本轮返回空响应；请检查登录状态。', 'authentication')
+        if (hint === 'permission') throw new NativeProviderFailure('AGY 访问被拒绝，本轮未完成。', 'permission')
+        throw new Error(hadNativeMessage ? 'AGY 已输出中间消息，但原任务缺少最终结果；未自动重试。'
           : 'AGY 本轮返回空响应，未产出有效答复；未自动重试。')
       }
-      if (upstreamNetworkError(finalText))
-        throw new Error('AGY 网络连接中断（上游返回网络错误），本轮未完成；请检查网络或代理连接。')
+      if (agyQuotaNotice(finalText)) throw new NativeProviderFailure(agyQuotaMessage(finalText), 'quota')
+      const throttle = /^\s*(?:⚠\uFE0F?\s*)?(?:Rate limit exceeded|Too many requests|请求频率过高|请求过于频繁)(?:[.!:。！：]|$)/i.test(finalText)
+      if (throttle || upstreamNetworkError(finalText)) {
+        if (quotaExceeded.test(finalText)) throw new NativeProviderFailure(agyQuotaMessage(finalText), 'quota')
+        if (authenticationFailed.test(finalText)) throw new NativeProviderFailure('AGY 认证失败，本轮未完成。', 'authentication')
+        if (accessDenied.test(finalText)) throw new NativeProviderFailure('AGY 访问被拒绝，本轮未完成。', 'permission')
+        throw new NativeProviderFailure(throttle ? rateLimitMessage : 'AGY 网络连接中断（上游返回网络错误），本轮未完成；请检查网络或代理连接。', 'transient')
+      }
       // Plain steering replies cannot prove task completion. Never ask a format repair to invent the report.
       if (guidedSegment && !configuration?.visible_output && nativeMessageText(finalText) && !/^\s*"/.test(finalText)) {
         publishSegment(finalText)
@@ -570,6 +655,13 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
     return { output, thread_id: thread, turn_id: turnId, ...(denied ? { native_output: false as const } : {}) }
   } catch (error) {
     if (stderr) record('session.diagnostic', { category: 'stderr', hint: diagnostic(), truncated: stderrTruncated, prompt_sent: prompting })
+    if (error instanceof ModelSetupRejection && error.source && !signal.aborted && !failure) {
+      // Give ACP a bounded opportunity to flush its own log before normal owned-process cleanup.
+      terminal = true
+      child.stdin.end()
+      await Promise.race([conn.closed, delay(300, undefined, { ref: false })])
+    }
+    if (error instanceof ModelSetupRejection && failure) throw failure
     throw error
   } finally {
     acceptingGuidance = false; clearTimeout(idle); clearInterval(heartbeat)

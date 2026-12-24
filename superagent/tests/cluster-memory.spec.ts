@@ -61,6 +61,22 @@ it('feeds earlier feedback and durable memory back into later planning calls', a
   expect(prompt.memory_context.trust).toBe('context')
   expect(detail(id).approvals).toEqual([])
 })
+it('cancels queued compaction at an adopted plan boundary and blocks old citations even from an explicit handoff', async () => {
+  const id = await create(), [source, target] = await tickets(id), memory = host!.orchestrator.memory
+  const job = memory.compact(id, { expected_version: detail(id).task.version }, identity('old-compact'))!
+  const task = detail(id).task
+  task.memory_boundary = host!.store.memory.entries.last(id)
+  host!.store.cluster.groups.save(task)
+  const run = vi.fn<Reasoner['run']>(summarise)
+  await memory.run(job.id, { run }, config(), new AbortController().signal)
+  expect(run).not.toHaveBeenCalled()
+  expect(host!.store.memory.jobs.get(job.id)?.state).toBe('cancelled')
+  expect(() => memory.handoff(id, { expected_version: task.version, source_ticket_id: source,
+    target_ticket_id: target, source_ids: job.source_ids.slice(0, 1) }, identity('old-handoff'))).toThrow('旧计划')
+  const [note] = memory.note(id, { expected_version: task.version, text: '当前约束' }, identity('new-note'))
+  const next = memory.compact(id, { expected_version: task.version }, identity('new-compact'))!
+  expect(next.source_ids).toEqual([note!.seq])
+})
 it('retains exact long Unicode originals through chunking and deduplicates owner commands', async () => {
   const id = await create(), memory = host!.orchestrator.memory, text = '原始数据🙂\n0 不等于 null。'.repeat(500)
   const body = { expected_version: detail(id).task.version, text }

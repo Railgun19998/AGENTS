@@ -17,7 +17,7 @@ export interface EnvironmentCatalog {
   docker: { available: boolean; detail: string; containers: { label: string; value: ProjectEnvironment }[] }
 }
 export interface TaskProject { id: string; name: string; owner: string; created_at: string; version?: number; deleted_at?: string; working_directory?: string; environment?: ProjectEnvironment }
-export interface ProjectFolders { path: string; parent?: string; selectable: boolean; directories: { name: string; path: string }[] }
+export interface ProjectFolders { path: string; parent?: string; selectable: boolean; creatable: boolean; directories: { name: string; path: string }[] }
 export interface HistoryReference { text: string; source_task_id: string; source_ids: number[] }
 
 export function independentVerification(step?: PlanStep): boolean {
@@ -39,9 +39,20 @@ export interface PlanStep {
   /** Project-relative files or directory prefixes; absent means unknown/exclusive. */
   write_paths?: string[]
 }
-export interface PlanRevision {
+export function writePaths(step: PlanStep, readOnly = false): string[] {
+  return readOnly ? [] : step.write_paths ?? (independentVerification(step) ? [] : step.output_files ?? ['.'])
+}
+export interface PlanBusiness {
+  goal?: string
+  constraints?: string[]
+  deliverables?: string[]
+  approach?: string
+}
+export interface PlanRevision extends PlanBusiness {
   id: string; task_group_id: string; revision: number; hash: string; created_at: string; steps: PlanStep[]
-  generated_by?: { role: 'orchestrator'; runtime: RuntimeId; thread_id: string; turn_id: string; native_output?: false }
+  generated_by?: { role: 'orchestrator' | 'planner'; runtime: RuntimeId; thread_id: string; turn_id: string; native_output?: false; meeting_id?: string; draft_version?: number }
+  previous_plan_id?: string
+  previous_envelope_id?: string
   execution?: ExecutionScope
 }
 export interface Reachability {
@@ -79,6 +90,11 @@ export interface ExecutionGrant {
   created_at: string; revoked_at?: string
 }
 export interface TaskGroup {
+  network_access?: boolean
+  draining_assignments?: string[]
+  dispatch_pending?: boolean
+  memory_boundary?: number
+  previous_envelope_id?: string
   automation?: Record<string, { reworks: number; recoveries: Record<string, number> }>
   rework?: { plan_hash: string; feedback: string; processed: string[]; before: string[]; reviewers: string[]; invalidated: string[] }
   permission_mode?: import('./workflow-permissions.ts').PermissionMode
@@ -102,6 +118,8 @@ export interface WorkerParticipation {
   runtime?: RuntimeId; state: 'checking' | 'reachable' | 'unreachable' | 'running' | 'approval' | 'input' | 'blocked' | 'failed' | 'stopped' | 'completed' | 'paused' | 'queued' | 'unknown'
 }
 export interface TaskGroupDetail {
+  previous_plan?: PlanRevision
+  previous_envelope?: ExecutionEnvelope
   participants?: WorkerParticipation[]
   delivery?: import('./delivery-model.ts').TaskDeliveryState
   attachments?: import('./attachment-model.ts').AttachmentRef[]
@@ -115,6 +133,8 @@ export interface NativeRecovery {
   tool_records_complete: boolean
   side_effects: 'none' | 'local_verifiable' | 'external_or_unknown'
   error_class: 'transient' | 'authentication' | 'quota' | 'permission' | 'missing' | 'unknown'
+  /** The adapter already applied its bounded startup retry policy to this failure. */
+  startup_retry_handled?: boolean
   retry_after_ms?: number
 }
 export interface NativeRequest {
@@ -142,7 +162,7 @@ export const RUNTIME_PROFILES: RuntimeProfile[] = [
 export interface CommandIdentity { actor: string; idempotency_key: string }
 export interface Versioned { expected_version: number }
 export interface CreateTask { title: string; goal: string; project_id?: string; permission_mode?: import('./workflow-permissions.ts').PermissionMode }
-export interface SubmitGoal { goal: string; mode?: 'agent' | 'plan'; project_id?: string; attachment_ids?: string[]; permission_mode?: import('./workflow-permissions.ts').PermissionMode }
+export interface SubmitGoal { goal: string; mode?: 'agent' | 'plan'; project_id?: string; attachment_ids?: string[]; permission_mode?: import('./workflow-permissions.ts').PermissionMode; network_access?: boolean }
 export interface RequestPlan extends Versioned { feedback: string; attachment_ids?: string[]; intent?: 'diagnose' | 'retry' }
 export interface TaskMessageInput { text: string; attachment_ids?: string[]; reference_attachment_ids?: string[] }
 export interface TaskMessage {
@@ -158,8 +178,19 @@ export interface TaskMessage {
   invited_meeting_topic?: string
   control?: { action: 'dispatch_verification' | 'replan' | 'resume' | 'pause' | 'stop' | 'approve_plan' | 'approve_plan_and_execution' | 'approve_execution' | 'reject_plan' | 'reject_execution' | 'approve_delivery' | 'reject_delivery'; version: number; planning_id?: string }
 }
-export interface SavePlan extends Versioned { steps: PlanStep[]; execution?: ExecutionScope }
+export interface SavePlan extends Versioned, PlanBusiness { steps: PlanStep[]; execution?: ExecutionScope }
 export interface SaveEnvelope extends Versioned, ExecutionScope {}
+export interface MeetingPlanInput {
+  task_id: string
+  task_version?: number
+  project_id: string
+  owner: string
+  permission_mode?: TaskGroup['permission_mode']
+  network_access?: boolean
+  title: string
+  proposal: Omit<SavePlan, 'expected_version'> & Required<PlanBusiness>
+  source: NonNullable<PlanRevision['generated_by']>
+}
 export interface ApproveStage extends Versioned { stage: ApprovalStage; target_hash: string; decision: 'approve' | 'reject'; execution_hash?: string }
 
 /** Historical seed titles must not look like live progress after the call has ended. */
@@ -180,6 +211,7 @@ export function taskStatus(task: TaskGroup): string {
 
 /** All writes are called inside the SAME repository transaction as native Ticket mutations. */
 export interface ClusterRepository {
+  legacyTransfers?(id: string, owner: string): { text: string; users: string[] }[]
   /** Read-only access to existing ordinary conversations for scoped memory references. */
   conversations?: { get(id: string): import('./conversations.ts').Conversation | undefined }
   deliveries: import('./delivery-model.ts').DeliveryRepository

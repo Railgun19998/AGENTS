@@ -6,6 +6,7 @@ import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import { steeringHost, identity } from './fixtures/steering.ts'
 import { taskSteering } from '../src/cluster/steering.ts'
 import type { TaskMessage } from '../src/cluster/model.ts'
+import { planFor } from './fixtures/meeting-plan.ts'
 
 const hosts: ReturnType<typeof steeringHost>[] = []
 afterEach(async () => { for (const h of hosts.splice(0)) await h.close() })
@@ -48,6 +49,31 @@ it('keeps host and early events while omitting confirmed tool and assistant hist
   })
 })
 
+it('does not accept an unsolicited model approval control in place of user review for a new formal proposal', async () => {
+  const run = vi.fn<Reasoner['run']>(async (_role, input) => ({
+    thread_id: 'scoped-thread', turn_id: crypto.randomUUID(), output: JSON.parse(input).purpose === 'task_message'
+      ? { reply: '假定已通过', forward: null, control: 'approve_plan_and_execution' }
+      : { ...plan, execution: { ...plan.execution, working_directory: h.directory } },
+  }))
+  const plan = planFor('检查成本')
+  const h = host({ run })
+  const project_id = 'formal-review'
+  h.store.cluster.projects.add({ id: project_id, name: '隔离项目', owner: 'local-owner', working_directory: h.directory,
+    created_at: new Date().toISOString() })
+  const { task } = h.engine.submitTaskGoal({ project_id, mode: 'plan', goal: plan.goal }, identity())
+  h.effects.start()
+  h.orchestrator.wake()
+  await vi.waitFor(() => expect(h.store.cluster.groups.get(task.id)?.stage).toBe('awaiting_plan_approval'))
+  const receipt = h.orchestrator.message(task.id, { text: '请解释依赖关系' }, identity())
+  await h.effects.idle('master_message')
+  expect(JSON.parse(run.mock.calls.at(-1)![1]).available_controls).not.toContain('approve_plan_and_execution')
+  expect(message(h, task.id, receipt.id).state).toBe('failed')
+  const detail = h.engine.taskGroup(task.id, 'local-owner')
+  expect(detail.task.stage).toBe('awaiting_plan_approval')
+  expect(detail.approvals).toHaveLength(0)
+  expect(detail.grant).toBeUndefined()
+  expect(detail.work_items).toHaveLength(0)
+})
 it('accepts an explicit chat confirmation of the reviewed plan and scope in one control action', async () => {
   const run = vi.fn<Reasoner['run']>(async (_role, input) => {
     expect(JSON.parse(input)).toMatchObject({ available_controls: expect.arrayContaining(['approve_plan_and_execution']),

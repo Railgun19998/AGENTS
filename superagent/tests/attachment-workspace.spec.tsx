@@ -2,6 +2,7 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
+import { createCanvas } from '@napi-rs/canvas'
 import { WorkspacePage } from '../src/client/workspace.tsx'
 import { ProjectWorkbench } from '../src/client/project-workbench.tsx'
 import { PanelProvider } from '../src/client/provider.tsx'
@@ -130,6 +131,45 @@ it('saves unsupported originals without requiring extraction, permits draft remo
   Object.defineProperty(paste, 'clipboardData', { value: { files: [new File(['paste-content'], 'paste.txt')] } })
   await upload(document.querySelector('textarea')!, paste)
   expect(document.body.textContent).toContain('paste.txt')
+})
+it('previews pasted images locally and restores the right saved originals after reopening a conversation', async () => {
+  await setup()
+  const create = vi.fn().mockReturnValueOnce('blob:first').mockReturnValueOnce('blob:second'), revoke = vi.fn()
+  vi.stubGlobal('URL', class extends URL { static createObjectURL = create; static revokeObjectURL = revoke })
+  const png = [12, 21].map(width => new Uint8Array(createCanvas(width, 10).toBuffer('image/png')))
+  const files = png.map(bytes => new File([bytes], 'image.png', { type: 'image/png' }))
+  files.splice(1, 0, new File(['notes'], 'notes.txt'))
+  const paste = new Event('paste', { bubbles: true, cancelable: true })
+  Object.defineProperty(paste, 'clipboardData', { value: { files } })
+  await upload(document.querySelector('textarea')!, paste, files.length)
+  const urls = (selector: string) => [...container.querySelectorAll(selector + ' .fc-attachment-thumb img')].map(img => img.getAttribute('src'))
+  expect(urls('.fc-attachment-picker')).toEqual(['blob:first', 'blob:second'])
+  expect(create).toHaveBeenCalledTimes(2)
+  await click('发送')
+  expect(revoke.mock.calls.flat()).toEqual(['blob:first', 'blob:second'])
+  const chat = host.orchestrator.conversations.list('local-owner')[0]!
+  const saved = host.store.cluster.attachments.list(chat.id, 'local-owner').filter(file => file.kind === 'image')
+  const expected = saved.map(file => '/orchestrator/api/attachments/' + file.id + '/preview')
+  expect(new Set(expected).size).toBe(2)
+  expect(urls('.fc-chat-log')).toEqual(expected)
+  for (const [i, url] of expected.entries()) {
+    const result = await host.request('GET', url, undefined, { 'x-orchestrator-request': undefined, 'sec-fetch-site': 'same-origin' })
+    expect(result.status).toBe(200)
+    expect(result.body).toEqual(Buffer.from(png[i]!))
+  }
+  await act(async () => root.render(<PanelProvider key="reopen" t={((key: string) => key) as T} loadState={false}>
+    <WorkspacePage conversationId={chat.id} onSelect={() => {}} /></PanelProvider>))
+  await flush()
+  expect(urls('.fc-chat-log')).toEqual(expected)
+  const thumbs = container.querySelectorAll<HTMLButtonElement>('.fc-chat-log .fc-attachment-thumb')
+  await act(async () => thumbs[1]!.click())
+  expect(document.querySelector('.fc-image-dialog img')?.getAttribute('src')).toBe(expected[1])
+  await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })))
+  expect(document.querySelector('.fc-image-dialog')).toBeNull()
+  await act(async () => thumbs[0]!.querySelector('img')!.dispatchEvent(new Event('error')))
+  expect(thumbs[0]!.textContent).toContain('重试预览')
+  await act(async () => thumbs[0]!.click())
+  expect(urls('.fc-chat-log')).toEqual(expected)
 })
 it('uploads files through the composer file picker attachment button', async () => {
   await setup()

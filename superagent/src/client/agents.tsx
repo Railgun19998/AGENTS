@@ -6,7 +6,7 @@ import { Button, Icon, Modal } from './controls.tsx'
 import { Message, useConversationDeletion } from './cluster-actions.tsx'
 import { GuidanceComposer } from './task-steering.tsx'
 import { DEFAULT_CHAT_REPLIES, DEFAULT_CHAT_DISPATCH, roleName, type AgentProfile, type ChatReplies } from '../cluster/configuration-model.ts'
-import type { MemoryEntry } from '../cluster/memory-model.ts'
+import { AttachmentImages, imageIndex, messageImages } from './attachment-images.tsx'
 import { taskTitle, taskStatus, type AgentRole, type ClusterEvent, type TaskMessage } from '../cluster/model.ts'
 import type { SteeringReceipt } from '../cluster/steering.ts'
 import type { ClusterApi } from '../app/cluster-http.ts'
@@ -34,7 +34,7 @@ export type { ChatMessage } from './chat-message.ts'
 
 const EVENTS: Record<string, string> = { 'planning.queued': '已收到指令', 'self_check.queued': '已收到自检指令',
   'planning.started': '开始处理指令', 'planning.failed': '总控调用失败；这条历史记录没有保存具体原因。',
-  'plan.revised': '保存了正式计划，等待确认', 'execution.prepared': '保存了执行范围，等待确认',
+  'plan.revised': '已保存正式计划', 'execution.prepared': '已保存执行范围',
   'execution.blocked': '执行启动检查受阻', 'orchestrator.notice_failed': '总控故障说明暂不可用',
   'approval.approved': '已确认阶段', 'approval.rejected': '已退回修改', 'task.cancelling': '正在终止任务', 'task.cancelled': '已终止任务并撤销授权' }
 export function orchestratorName(profiles?: readonly AgentProfile[]): string {
@@ -67,8 +67,8 @@ function original(entry: MemoryEntry, profiles: readonly AgentProfile[], content
     } catch { /* Unreadable plan data stays behind the explicit raw-text disclosure. */ }
   }
   const user = entry.kind.startsWith('user.')
-  const agentId = user ? undefined : entry.agent_id ?? (entry.role === 'orchestrator' || entry.kind === 'plan' ? 'orchestrator' : undefined)
-  const author = user ? '你' : profileName(profiles, agentId) ?? (entry.role ? roleName(entry.role) : '系统')
+  const agentId = user ? undefined : entry.agent_id ?? (entry.kind === 'plan' && entry.role === 'planner' ? 'planner' : entry.role === 'orchestrator' || entry.kind === 'plan' ? 'orchestrator' : undefined)
+  const author = user ? '你' : profileName(profiles, agentId) ?? (entry.role === 'planner' ? '规划 Agent' : entry.role ? roleName(entry.role) : '系统')
   return { key: 'memory:' + entry.seq, sourceKey: entry.key, order: entry.seq, at: entry.at, author, text, agentId,
     ...(entry.kind === 'plan' ? { displayText: '已保存工作计划，点击查看详情。', originalText: content } : {}),
     kind: entry.kind === 'plan' ? '工作计划' : user ? '用户消息' : '角色消息', user, blocks: entry.blocks, fileChangesRef: entry.file_changes_ref, source: '原文 #' + entry.seq }
@@ -91,7 +91,7 @@ export function conclusionCards(rows: { id: string; version: number; text: strin
       text: latest.text, kind: '讨论结论 v' + latest.version, source: '会议结论', conclusionHistory: ordered }]
   })
 }
-function originalMessages(entries: MemoryEntry[], profiles: readonly AgentProfile[]): ChatMessage[] {
+function originalMessages(entries: MemoryEntry[], profiles: readonly AgentProfile[], images: ReturnType<typeof imageIndex>): ChatMessage[] {
   const messages: ChatMessage[] = [], plans = new Map<string, { entry: MemoryEntry; offset: number }[]>()
   messages.push(...conclusionCards(entries.flatMap(entry => {
     const id = entry.meeting_id ?? /^meeting:([^:]+):/.exec(entry.key)?.[1]
@@ -108,6 +108,7 @@ function originalMessages(entries: MemoryEntry[], profiles: readonly AgentProfil
       parts.push({ entry, offset: Number(part[2]) }); plans.set(part[1]!, parts)
     } else {
       const message = original(entry, profiles)
+      if (message?.user) message.images = messageImages(entry, images)
       if (message) messages.push(message)
     }
   }
@@ -145,7 +146,7 @@ function chatWorkItem(step: ClusterEvent['data']): ChatMessage['workItem'] {
     ? { id: String(step.ticket_id ?? step.step_index), index: step.step_index, title: String(step.step_title ?? ''),
       attempt: typeof step.attempt === 'number' && step.attempt > 1 ? step.attempt : 1 } : undefined
 }
-function eventMessages(event: ClusterEvent, profiles: AgentProfile[], projectId?: string): ChatMessage[] {
+function eventMessages(event: ClusterEvent, profiles: AgentProfile[], images: ReturnType<typeof imageIndex>, projectId?: string): ChatMessage[] {
   const data = event.data, base = { order: event.seq, at: event.at, source: '事件 #' + event.seq + ' · 任务版本 ' + event.version }
   const workItem = chatWorkItem(data)
   const master = profiles.find(profile => profile.id === 'orchestrator')
@@ -168,6 +169,7 @@ function eventMessages(event: ClusterEvent, profiles: AgentProfile[], projectId?
     const steered = ['steered', 'unknown'].includes(message.state) && message.steering ? message.steering : undefined
     const sent: ChatMessage = { ...base, key: 'message:' + message.id, at: message.created_at, author: '你', recipient: steered ? steered.target.label : masterName,
       recipientAgentId: steered ? steered.target.agent_id : 'orchestrator',
+      images: messageImages(message, images),
       text: message.text, user: true, kind: message.qq ? '来自 QQ' : '用户消息', pending: ['queued', 'steering', 'withdrawn'].includes(message.state), busy: message.state === 'running',
       status: message.state === 'unknown' && message.error ? message.error
         : (message.steering && message.state === 'steered' ? steeringLabel(message.steering) : MESSAGE_STATE[message.state]) + (message.error ? '：' + message.error : '') }
@@ -183,6 +185,7 @@ function eventMessages(event: ClusterEvent, profiles: AgentProfile[], projectId?
     const forwarded = receipt.key.startsWith('conversation-forward:')
     return [{ ...base, key: 'steering:' + receipt.id, author: forwarded ? masterName : '你', agentId: forwarded ? 'orchestrator' : undefined, recipient: receipt.target.label, recipientAgentId: receipt.target.agent_id,
       text: receipt.text, displayText: forwarded ? '请按补充要求继续处理。' : undefined, kind: forwarded ? '转交要求' : '直接消息', user: !forwarded,
+      images: forwarded ? undefined : messageImages(receipt, images),
       status: steeringLabel(receipt), busy: receipt.state === 'pending' || receipt.state === 'queued', detail: receipt.message, source: base.source + ' · 执行尝试 ' + (receipt.target.assignment_id ?? '') }]
   }
   if (['collaboration.command', 'collaboration.started', 'collaboration.reply', 'collaboration.question'].includes(event.type)) {
@@ -211,11 +214,12 @@ function eventMessages(event: ClusterEvent, profiles: AgentProfile[], projectId?
     : event.type === 'planning.failed' && typeof data.reason === 'string'
     ? '本次总控调用失败：' + data.reason + failureDetails + '\n可以继续询问故障原因；点击“重试原任务”才会重新处理原目标。'
     : EVENTS[event.type] + (data.stage ? ' · ' + String(data.stage) : '')
-  return [{ ...base, key: 'event:' + event.seq, author: event.type.startsWith('planning.') || event.type === 'plan.revised' ? masterName : '系统',
-    agentId: event.type.startsWith('planning.') || event.type === 'plan.revised' ? 'orchestrator' : undefined,
+  return [{ ...base, key: 'event:' + event.seq, author: event.type.startsWith('planning.') ? masterName : '系统',
+    agentId: event.type.startsWith('planning.') ? 'orchestrator' : undefined,
     text, kind: '状态记录', failure: ['planning.failed', 'execution.blocked', 'orchestrator.notice_failed'].includes(event.type) }]
 }
 type Activity = ClusterApi['GET task-groups/:id/activity']['response']
+type MemoryEntry = Activity['entries'][number]
 /** Starts at the newest page, then drains forward pages and prepends older pages without losing live updates. */
 function useConversation(id: string) {
   const { call } = usePanel()
@@ -355,7 +359,8 @@ function TaskConversationContent({ id, chatOnly = false, compose = false, approv
       const indexed = /^chat-(user|reply):([^:]+)(?::\d+)?$/.exec(entry.key)
       return !indexed || !originals.has((indexed[1] === 'user' ? 'chat:' : 'reply:') + indexed[2])
     })
-    for (const message of originalMessages(entries, profiles.data ?? [])) messages.set(message.key, message)
+    const images = imageIndex(detail?.attachments)
+    for (const message of originalMessages(entries, profiles.data ?? [], images)) messages.set(message.key, message)
     const assignments = new Map<string, ClusterEvent['data']>()
     for (const event of data?.events ?? []) {
       if (event.type === 'assistant.message') {
@@ -375,7 +380,7 @@ function TaskConversationContent({ id, chatOnly = false, compose = false, approv
       if (event.type.startsWith('collaboration.') && typeof event.data.assignment_id === 'string' && typeof event.data.agent_id === 'string')
         assignments.set(event.data.assignment_id, event.data)
       if (!chatOnly || ['planning.failed', 'self_check.result', 'orchestrator.notice_failed'].includes(event.type) || /^(collaboration|conversation|steering)\./.test(event.type))
-        for (const message of eventMessages(event, profiles.data ?? [], detail?.task.project_id)) messages.set(message.key, message)
+        for (const message of eventMessages(event, profiles.data ?? [], images, detail?.task.project_id)) messages.set(message.key, message)
     }
     const settled = new Set<string>()
     let latest: ClusterEvent | undefined
@@ -394,7 +399,7 @@ function TaskConversationContent({ id, chatOnly = false, compose = false, approv
     }
     const combined = new Map([...intro, ...messages.values()].map(message => [message.sourceKey ?? message.key, message]))
     return outbox.merge([...combined.values()], id).filter(message => !message.pending)
-  }, [data, profiles.data, detail?.envelope?.bindings, intro, chatOnly, outbox.entries, task?.version])
+  }, [data, profiles.data, detail?.envelope?.bindings, detail?.attachments, intro, chatOnly, outbox.entries, task?.version])
   return <section className={'fc-conversation' + (compose || chatOnly ? ' is-chat' : '')} aria-label={chatOnly ? 'Agent 对话' : '协作消息'}>
     <div className={'fc-section-heading' + (title ? ' fc-conversation-heading' : '')}>{title ? <h2>{title}</h2> : <h3>协作群聊</h3>}<div className="fc-actions">{headerActions}<Button variant="ghost" size="sm" className="fc-drawer-toggle" aria-label="概览面板" aria-expanded={drawerOpen} icon={<Icon name="team" size={14} />} onClick={() => setDrawerOpen(!drawerOpen)}>概览</Button></div></div>
     <div className="fc-chat-stage">
@@ -582,6 +587,7 @@ export function GroupChatMessages({ id, messages, active = false, onResend, rese
           {message.displayText !== undefined ? <button type="button" className="fc-message-body fc-message-mask fc-preserve" title="点击查看原文" aria-haspopup="dialog"
             onClick={() => setSelected(message)}>{message.displayText}</button>
             : message.user || message.progress?.kind === 'native_message' ? <p className="fc-message-body fc-preserve">{message.text}{message.progress?.truncated && '…（已截断）'}</p> : <MessageContent className="fc-message-body" text={message.text} blocks={message.blocks} scopeId={message.scopeId ?? id} />}
+          <AttachmentImages images={message.images} />
           {!!message.conclusionHistory?.length && <details><summary>历史结论（{message.conclusionHistory.length}）</summary>
             {message.conclusionHistory.map(item => <section key={item.version}><strong>v{item.version}（已被取代）</strong>
               <p className="fc-preserve">{item.text}</p></section>)}</details>}

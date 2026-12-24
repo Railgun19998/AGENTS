@@ -43,6 +43,40 @@ it('classifies a broken TLS stream without forwarding stderr', async () => {
   await expect(fixture('tls-failed').reasoner.run('orchestrator', 'private-goal', {}, new AbortController().signal))
     .rejects.toThrow(/^AGY 网络连接中断。$/)
 })
+const meetingPlan = {
+  prompt_purpose: 'meeting_plan', mode: 'plan', runtime: { version: 0, path: '', model: '', api_key_env: '' },
+  agent: { id: 'orchestrator', version: 0, role: 'orchestrator', name: 'master', description: '', runtime: 'antigravity_cli', model: '', enabled: true, agent_md: '', skills: [], prompts: [] },
+} satisfies import('../src/cluster/configuration-model.ts').ReasoningConfiguration
+it.each(['stream-recovered', 'stream-error-state'])('allows the same AGY process to recover after an API error while finalizing a meeting (%s)', async scenario => {
+  const { directory, reasoner } = fixture(scenario)
+  await expect(reasoner.run('orchestrator', 'plan-once', {}, new AbortController().signal, meetingPlan))
+    .resolves.toMatchObject({ output: { response: { title: 'recovered' } }, turn_id: 'agy-native:1' })
+  expect(workspaces(directory)).toHaveLength(1)
+  expect(readFileSync(join(directory, workspaces(directory)[0]!, 'received.txt'), 'utf8')).toBe('plan-once')
+})
+it.each(['stream-failed', 'stream-exit', 'stream-response-only'])('classifies the final network failure without leaking diagnostics for %s', async scenario => {
+  await expect(fixture(scenario).reasoner.run('orchestrator', 'private-goal', {}, new AbortController().signal, meetingPlan))
+    .rejects.toThrow(/^AGY 网络连接中断。$/)
+})
+it.each(['stream-tool', 'stream-name', 'stream-agent', 'stream-foreign', 'stream-index', 'stream-state', 'stream-unknown'])('rejects unsafe or malformed AGY notices for %s', async scenario => {
+  await expect(fixture(scenario).reasoner.run('orchestrator', 'plan', {}, new AbortController().signal, meetingPlan))
+    .rejects.toThrow('工具调用或无效会话事件')
+})
+it('does not extend an idle deadline on repeated API error notices', async () => {
+  await expect(fixture('stream-hang', 3000, { idle_timeout_ms: 350 }).reasoner.run('orchestrator', 'plan', {}, new AbortController().signal, meetingPlan))
+    .rejects.toThrow('未收到当前会话响应')
+})
+it('gives a meeting plan 90 seconds for strict startup while honoring a shorter explicit limit', async () => {
+  const schedule = globalThis.setTimeout
+  const spy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: () => void, ms?: number, ...args: unknown[]) =>
+    schedule(callback, ms === 30000 ? 100 : ms, ...args)) as typeof setTimeout)
+  await expect(fixture('slow-plan-init').reasoner.run('orchestrator', 'plan', {}, new AbortController().signal, meetingPlan))
+    .resolves.toMatchObject({ thread_id: 'agy-native' })
+  expect(spy).toHaveBeenCalledWith(expect.any(Function), 90000)
+  const { reasoner, directory } = fixture('slow-plan-init', 3000, { startup_timeout_ms: 100 })
+  await expect(reasoner.run('orchestrator', 'plan', {}, new AbortController().signal, meetingPlan)).rejects.toThrow('未发送用户目标')
+  expect(existsSync(join(directory, workspaces(directory)[0]!, 'received.txt'))).toBe(false)
+})
 it('reports native schema rejection without leaking stderr or misdiagnosing login', async () => {
   await expect(fixture('schema-rejected').reasoner.run('researcher', 'private-goal', {}, new AbortController().signal))
     .rejects.toThrow(/AGY.*Schema.*type: object/)

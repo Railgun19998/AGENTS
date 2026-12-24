@@ -535,7 +535,7 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `src/cluster/assistant-messages.ts` | Explicit input attribution, stable user-visible messages and versions, input closure, final mirrors and recovery without fabricating native receipts |
 | `src/executor/adapters/visible-output.ts` | Framed visible actions, strict-schema action continuation, final-JSON separation and validation independent of tools or reasoning |
 | `src/client/steering-status.ts` | Distinct queue, dispatch, connection-written, accepted and unknown steering labels |
-| `src/client/attachments.tsx` | Direct paste/drop uploads without a persistent attachment button or hint; conditional previews, retry/removal and original downloads shared by conversation entry points |
+| `src/client/attachments.tsx`, `attachment-images.tsx` | Paste, drop and file picker uploads, draft and message thumbnails, full-size image previews, retry, removal and original downloads shared by chat, tasks and meetings |
 | `src/client/composer-drafts.ts` | Panel-scoped in-memory drafts for unsent conversation text and attachments |
 | `src/cluster/file-changes.ts`, `src/client/file-changes.tsx` | Bounded programmatic file observations and exact text diffs; owner-scoped immutable reply snapshots, frozen-result references and a Codex-style summary bound to the post-delivery closing reply or originating ordinary-chat reply; full diffs load only on demand |
 | `src/cluster/steering.ts` | Live master/worker turn ownership, fixed recipient selection, current authorization checks and idempotent steering receipts in the existing task activity table; unknown receipts never auto-replay |
@@ -545,7 +545,9 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `src/cluster/memory-call.ts` | Memory call retries, validity checks and failure descriptions |
 | `src/cluster/conversations.ts` | Persistent master conversations, recent and legacy records, paginated originals, durable replies, plan promotion, version-checked deletion of unassigned and project chats with scoped memory cleanup, and project purge |
 | `src/cluster/consultations.ts` | Read-only temporary collaboration, follow-ups, activity checks and cleanup when deleting a chat |
-| `src/cluster/meetings.ts` | Project discussions, participant investigation, meeting decisions and confirmed plan transfers |
+| `src/cluster/meetings.ts` | Speaker routing, versioned drafts, preflight, single-use review and transactional plan adoption |
+| `src/cluster/meeting-evidence.ts` | Bounded, sanitized investigation and test locators for both meeting participants |
+| `src/cluster/formal-plan.ts` | Shared formal proposal checks, team projection and concrete member resolution |
 | `src/client/meetings.tsx`, `meetings.css` | Meeting navigation, discussion and plan review in the project workbench |
 | `src/cluster/chat-tools.ts`, `src/client/chat-tools.tsx` | Message-bound native chat sessions, permission/input requests, ownership and stale-receipt checks, inline approvals and tool records |
 | `src/client/chat-message.ts` | Shared message fields for the conversation timeline, source details and progress |
@@ -575,6 +577,7 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `src/executor/adapters/cli-models.ts` | Claude initialization capabilities and AGY account model variants / read-only effort queries; preserves unsupported versus unknown |
 | `src/executor/adapters/agy-reasoner.ts` | Guarded Google agy reasoning: user-facing planning/task messages reuse ACP image input; dedicated text probes and memory retain strict stream-json; verifies the native tool-denial hook before input |
 | `src/executor/adapters/agy-native-images.ts` | Captures AGY native generate_image outputs from the current session brain directory into scoped VisualArtifacts with path rewriting and missing-block fallback |
+| `src/executor/adapters/agy-startup-log.ts` | Correlates bounded AGY startup log reads with a specific process and model setup request before submission |
 | `src/executor/adapters/agy-native.ts` | AGY ACP native-session adapter, single-operation permission forwarding and explicit rejection reasons with operation details; preserves explicit read-only and no-delegation limits |
 | `src/executor/adapters/provider-reasoner.ts` | Shared cloud/local compatible API SSE with JSON fallback, separate reasoning and cross-chunk think extraction before complete output-schema validation; up to three format submissions, approved tool loop with original assistant reasoning/call IDs, exact model/endpoint selection, optional isolated credentials, bounded cancellable transport, whole-batch tool validation and no automatic fallback/replay |
 | `src/executor/adapters/dsh-runtime.ts` | Separate DSH-native and AGENTS-local tool factories sharing session policy, canonical path guards, bounded project search processes, sandbox services, single-call grants and native question bridging |
@@ -800,6 +803,7 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `tests/local-runtime.spec.ts` | Multiple named local OpenAI-compatible endpoints, durable creation, endpoint validation, persistence, isolated optional credentials and catalogs, direct local requests, model selection and token attribution |
 | `tests/local-listener.spec.ts` | Port conflicts, competing hosts, and reacquisition after shutdown without touching live state |
 | `tests/live-verify-loop.spec.ts` | Opt-in live Codex verification of defect discovery, producer rework, retesting and scratch cleanup |
+| `tests/live-orchestrator-recovery.spec.ts` | Opt-in loopback model tests for meeting participation and decisions after a simulated disconnect, quota failure or missing field using an isolated host and synthetic project evidence |
 | `tests/runtime-tools.spec.ts` | API local tool loop and native DSH tools, all-role API matrix, question bridging, recursive secret and junction exclusion, web permission/private-target refusal, actual command sandbox, cancellation and one-call grants |
 | `tests/dsh-roles.spec.ts` | Official DSH Agent loop with controlled model transport for seven built-in and a custom role; actual native search/file execution and separate tool-free role paths |
 | `tests/dsh-steering-bridge.spec.ts` | Original DSH child/session identity, queued and confirmed IPC steering, stale handles and lost confirmations without replay |
@@ -827,9 +831,13 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `tests/token-breakdown.spec.ts` | Included Codex breakdowns, independent cumulative baselines, duplicates, late/missing fields, resets and coverage without rewriting totals |
 | `tests/agy-worker-boundaries.spec.ts` | Synthetic approval-before-operation traces, allow-once, refusal/cancellation/expiry, observed auth diagnostics, missing auto and unsupported client capabilities |
 | `tests/agy-watchdog.spec.ts` | Startup recovery, bounded diagnostics, generation deadlines, guidance and confirmed process shutdown |
+| `tests/agy-startup-log.spec.ts` | Checks log attribution, bounded reads, and unrelated startup errors |
+| `tests/agy-startup-retry.spec.ts` | Verifies AGY startup retry limits and prevents replay after possible submission |
 | `tests/agy-worker-followup.spec.ts` | Real dispatcher/chat diagnostic persistence and private-field exclusion, native chat errors, exact worker blockers, duplicate-reference mixed-report budgets, current-plan identity deduplication and original retention |
 | `tests/agy-schema.spec.ts` | AGY schema compatibility |
 | `tests/agy-tool-policy.spec.ts` | AGY tool isolation |
+| `tests/formal-plan.spec.ts` | Common proposal and meeting finalization contracts, member selection and tool scope |
+| `tests/independent-meeting.spec.ts` | Independent A1–A9 exercises with isolated SQLite, native dispatch and failure injection |
 | `tests/meeting-check.spec.ts` | Command sandbox and diagnostics |
 | `tests/meeting-context-delta.spec.ts` | Meeting incremental context |
 | `tests/meetings-steering.spec.ts` | Meeting guidance delivery |

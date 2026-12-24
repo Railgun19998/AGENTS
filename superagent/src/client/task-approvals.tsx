@@ -5,7 +5,7 @@ import { usePanel } from './provider.tsx'
 import { Button, Icon, Input, Modal, Select } from './controls.tsx'
 import { Message, useMutation } from './cluster-actions.tsx'
 import { roleName } from '../cluster/configuration-model.ts'
-import { taskTitle, type ExecutionScope, type NativeRequest, type TaskGroupDetail } from '../cluster/model.ts'
+import { independentVerification, taskTitle, writePaths, type ExecutionScope, type NativeRequest, type PlanRevision, type TaskGroupDetail } from '../cluster/model.ts'
 import { hasIndependentReview } from './task-delivery.tsx'
 import { projectEnvironmentLabel } from './project-environment.tsx'
 import { permissionLabel } from '../cluster/workflow-permissions.ts'
@@ -17,7 +17,7 @@ export function EnvelopeEditor({ detail, changed, onBusyChange }: { detail: Task
   const [directory, setDirectory] = useState(scope?.working_directory ?? '')
   const [tools, setTools] = useState(scope?.tools[0] ?? 'native')
   const [external, setExternal] = useState(detail.envelope?.external_data ?? '仅将当前任务资料与批准项目内容发送给所选模型；其他外传须另行确认')
-  const [network, setNetwork] = useState(scope?.network_access ?? true)
+  const [network, setNetwork] = useState(detail.task.network_access === false ? false : scope?.network_access ?? true)
   const [workers, setWorkers] = useState(scope?.max_workers ?? 1)
   const { call } = usePanel(), profiles = usePoll(() => call('GET runtime-profiles'), [])
   const projects = usePoll(() => call('GET projects'), []), project = projects.data?.find(item => item.id === detail.task.project_id)
@@ -36,20 +36,138 @@ export function EnvelopeEditor({ detail, changed, onBusyChange }: { detail: Task
     <label>允许的工具<Select value={tools}
       options={[{ value: 'native', label: '运行时原生工具（含已配置的 MCP 与插件）' }, { value: 'native-read-only', label: '运行时原生工具 · 只读模式' }]}
       onChange={setTools} /></label>
-    <label><input type="checkbox" checked={network} onChange={event => setNetwork(event.target.checked)} />允许工具联网并使用已配置的 MCP / 插件</label>
+    <label><input type="checkbox" checked={network} disabled={detail.task.network_access === false} onChange={event => setNetwork(event.target.checked)} />允许工具联网并使用已配置的 MCP / 插件</label>
     <small>禁网工具按运行时限制。Claude 在本机 / Conda 下支持项目内文件读取、搜索及按授权编辑，命令和联网集成不启用；Codex 保留原生沙箱内的文件与命令工具。</small>
     <label>对外数据范围<textarea required rows={3} value={external} maxLength={2000} onChange={event => setExternal(event.target.value)} /></label>
     {action.error && <Message error>{action.error}</Message>}
     <div className="fc-actions"><Button variant="primary" type="submit" disabled={action.busy || !profiles.data}>保存范围并审阅</Button></div>
   </form>
 }
-export function Scope({ detail }: { detail: TaskGroupDetail }) {
-  const source = detail.envelope ?? detail.plan?.execution
-  if (!source) return null
-  const envelope = detail.task.permission_mode === 'full' ? { ...source, tools: ['native'], network_access: true } : source
-  return <><dl className="fc-scope"><div><dt>操作权限</dt><dd>{permissionLabel(detail.task.permission_mode)}</dd></div><div><dt>执行入口</dt><dd>{envelope.runtime === 'agent_profiles' ? '按各 Agent 配置' : envelope.runtime}</dd></div><div><dt>工作目录</dt><dd>{envelope.working_directory}</dd></div><div><dt>执行环境</dt><dd>{projectEnvironmentLabel(envelope.environment)}</dd></div><div><dt>工具权限</dt><dd>{envelope.tools.join('、') || '未授权工具'}</dd></div><div><dt>工具网络</dt><dd>{envelope.network_access ? '允许' : '未授权额外网络访问'}</dd></div><div><dt>对外数据</dt><dd>{envelope.external_data}</dd></div><div><dt>后台并发上限</dt><dd>{envelope.max_workers}</dd></div></dl>
+type ReviewData = Pick<TaskGroupDetail, 'plan' | 'envelope' | 'delivery' | 'previous_plan' | 'previous_envelope'> & {
+  task?: Pick<TaskGroupDetail['task'], 'goal' | 'permission_mode'>
+  active_work?: number
+}
+export function Scope({ detail, showBindings = true }: { detail: ReviewData; showBindings?: boolean }) {
+  const envelope = detail.envelope ?? detail.plan?.execution
+  if (!envelope) return null
+  const environment = envelope.environment
+  return <><dl className="fc-scope">
+    <div><dt>操作权限</dt><dd>{permissionLabel(envelope.permission_mode ?? detail.task?.permission_mode)}</dd></div>
+    <div><dt>执行入口</dt><dd>{envelope.runtime === 'agent_profiles' ? '按各 Agent 配置' : envelope.runtime}</dd></div>
+    <div><dt>工作目录</dt><dd>{envelope.working_directory}</dd></div>
+    <div><dt>执行环境</dt><dd>{projectEnvironmentLabel(environment)}</dd></div>
+    {environment && environment.kind !== 'local' && <div><dt>环境程序</dt><dd>{environment.executable}</dd></div>}
+    {environment?.kind === 'docker' && <div><dt>容器 ID</dt><dd>{environment.container_id}</dd></div>}
+    <div><dt>工具权限</dt><dd>{envelope.tools.join('、') || '未授权工具'}</dd></div>
+    <div><dt>工具网络</dt><dd>{envelope.network_access ? '允许' : '未授权额外网络访问'}</dd></div>
+    <div><dt>对外数据</dt><dd>{envelope.external_data}</dd></div>
+    <div><dt>后台并发上限</dt><dd>{envelope.max_workers}</dd></div>
+  </dl>
     {!envelope.network_access && envelope.environment?.kind !== 'docker' && detail.envelope?.bindings?.some(binding => binding.configuration.agent.runtime === 'claude_cli') && <p>Claude 工具禁网：仅提供项目内文件工具；命令、网页、MCP 与插件未启用。模型通信仍可用。</p>}
-    {detail.envelope?.bindings?.map(binding => <p key={binding.step_id}>{binding.step_id}：{binding.configuration.agent.name} · {binding.configuration.agent.runtime} · {binding.configuration.agent.model || binding.configuration.runtime.model || '原生默认模型'} · 配置版本 {binding.configuration.agent.version}</p>)}</>
+    {showBindings && detail.envelope?.bindings?.map(binding => <p key={binding.step_id}>{binding.step_id}：{binding.configuration.agent.name} · {binding.configuration.agent.runtime} · {binding.configuration.agent.model || binding.configuration.runtime.model || '原生默认模型'} · 配置版本 {binding.configuration.agent.version}</p>)}</>
+}
+
+function writeRange(paths: string[]) {
+  return paths.includes('.') ? '整个项目目录（.）' : paths.join('、') || '无项目写入'
+}
+
+export function PlanOverview({ detail }: { detail: ReviewData }) {
+  const { plan, task } = detail
+  if (!plan) return null
+  const scope = detail.envelope ?? plan.execution
+  const writes = [...new Set(plan.steps.flatMap(step => writePaths(step, scope?.tools.includes('native-read-only'))))]
+  return <dl className="fc-scope fc-plan-overview">
+    <div><dt>业务目标</dt><dd>{plan.goal ?? task?.goal ?? '历史计划未单独记录'}</dd></div>
+    <div><dt>交付物</dt><dd>{plan.deliverables?.join('、') || '见各步骤验收标准'}</dd></div>
+    {!!plan.constraints?.length && <div><dt>业务约束</dt><dd>{plan.constraints.join('\n')}</dd></div>}
+    <div><dt>写入范围</dt><dd>{writeRange(writes)}</dd></div>
+    {scope && <><div><dt>操作权限</dt><dd>{permissionLabel(scope.permission_mode ?? task?.permission_mode)} · {scope.tools.join('、') || '未授权工具'}</dd></div>
+      <div><dt>工具联网</dt><dd>{scope.network_access ? '允许' : '不允许'}</dd></div>
+      <div><dt>外部数据</dt><dd>{scope.external_data}</dd></div></>}
+    {plan.approach && <div><dt>技术路线</dt><dd>{plan.approach}</dd></div>}
+  </dl>
+}
+
+function PlanChanges({ detail, plan }: { detail: ReviewData; plan: PlanRevision }) {
+  const { previous_plan: prior, previous_envelope: previous, envelope } = detail
+  if (!prior) return null
+  const diff = (a: unknown, b: unknown) => JSON.stringify(a) !== JSON.stringify(b)
+  const changed = []
+  for (const [key, name] of [['goal', '业务目标'], ['deliverables', '交付物'], ['approach', '技术路线'], ['constraints', '业务约束']] as const)
+    if (diff(prior[key], plan[key])) changed.push(name)
+  const before = previous ?? prior.execution
+  for (const [key, name] of [['working_directory', '工作目录'], ['environment', '执行环境'], ['runtime', '执行入口'], ['permission_mode', '操作权限'],
+    ['tools', '工具权限'], ['network_access', '联网'], ['external_data', '对外数据'], ['max_workers', '并发上限']] as const)
+    if (diff(before?.[key], envelope?.[key])) changed.push(name)
+  for (const step of plan.steps) {
+    const old = prior.steps.find(item => item.id === step.id)
+    if (!old) changed.push('新增 ' + step.id)
+    else if (diff(step, old)) {
+      const fields = []
+      for (const [key, name] of [['title', '步骤'], ['role', '角色'], ['agent_id', '成员'], ['depends_on', '依赖'], ['acceptance', '验收'],
+        ['input_files', '输入'], ['output_files', '输出'], ['write_paths', '写入'], ['reuse_artifact_ids', '复用'], ['references', '历史引用']] as const)
+        if (diff(step[key], old[key])) fields.push(name)
+      if (fields.length) changed.push(`调整 ${step.id}（${fields.join('、')}）`)
+    }
+    if (old && diff(previous?.bindings?.find(item => item.step_id === step.id), envelope?.bindings?.find(item => item.step_id === step.id)))
+      changed.push(step.id + ' 成员配置')
+  }
+  for (const step of prior.steps) if (!plan.steps.some(item => step.id === item.id)) changed.push('移除 ' + step.id)
+  return <div className="fc-plan-modal-wait">
+    <strong>与 v{prior.revision} 相比</strong> · {changed.join('、') || '目标、步骤和执行范围一致'}
+    <details><summary>对照上一版</summary>
+      <PlanOverview detail={{ plan: prior, envelope: previous }} />
+      {prior.steps.map(step => <div key={step.id}>
+        <p>{step.id} · {step.title} · {step.agent_id ?? roleName(step.role)} · {step.acceptance}</p>
+        {!!step.depends_on.length && <p>依赖 · {step.depends_on.join('、')}</p>}
+        {!!step.input_files?.length && <p>输入 · {step.input_files.map(file => file.path + '（' + file.from_step + '）').join('、')}</p>}
+        {!!step.output_files?.length && <p>输出 · {step.output_files.join('、')}</p>}
+        <p>写入 · {writeRange(writePaths(step, before?.tools.includes('native-read-only')))}</p>
+        {!!step.reuse_artifact_ids?.length && <p>复用 · {step.reuse_artifact_ids.join('、')}</p>}
+      </div>)}
+      <Scope detail={{ plan: prior, envelope: previous }} />
+    </details>
+  </div>
+}
+
+/** Only render the snapshots that the review action submits, never live agent defaults. */
+export function PlanReview({ detail }: { detail: ReviewData }) {
+  const { plan, envelope } = detail
+  if (!plan || !envelope) return <Scope detail={detail} />
+  const readOnly = envelope.tools.includes('native-read-only')
+  const generated = plan.generated_by
+  return <section className="fc-plan-modal-body fc-plan-review">
+    <div className="fc-plan-modal-hero">
+      <div className="fc-plan-modal-hero-title"><strong>正式执行计划 v{plan.revision}</strong>
+        {generated && <span>{generated.role === 'planner' ? '规划 Agent ' : '总控'}定稿 · {generated.runtime}</span>}</div>
+      <PlanOverview detail={detail} />
+      <strong>{plan.steps.some(independentVerification) ? '本轮已安排独立验收。' : '本轮未安排独立验收。'}</strong>
+    </div>
+    {!!detail.active_work && <Message>当前有 {detail.active_work} 个在途工作项。批准后将停止旧版工作项，待旧写入停止后再启动新版。</Message>}
+    <PlanChanges detail={detail} plan={plan} />
+    <details className="fc-plan-modal-extra"><summary>执行环境、权限与并发上限（{envelope.max_workers}）</summary><Scope detail={detail} showBindings={false} /></details>
+    <ol className="fc-plan-modal-steps" aria-label="正式计划步骤">{plan.steps.map((step, index) => {
+      const config = envelope.bindings?.find(binding => binding.step_id === step.id)?.configuration
+      return <li key={step.id}>
+        <div className="fc-plan-modal-step-head"><strong>#{index + 1} {step.title}</strong></div>
+        <p className="fc-plan-modal-step-meta">{step.id} · {roleName(step.role)} · {config ? `${config.agent.name}（${config.agent.id}）` : step.agent_id ?? '未保存成员快照'}
+          {step.depends_on.length ? ` · 依赖 ${step.depends_on.join('、')}` : ' · 无前置依赖'}</p>
+        {config && <p className="fc-plan-modal-step-meta">{config.agent.runtime} · {config.agent.model || config.runtime.model || '原生默认模型'} · 配置版本 {config.agent.version}
+          {config.agent.reasoning_effort && ' · 推理强度 ' + config.agent.reasoning_effort}
+          {!!config.agent.skills?.length && ' · Skill ' + config.agent.skills.map(skill => skill.name).join('、')}</p>}
+        <p className="fc-plan-modal-io">输入文件 · {step.input_files?.map(file => file.path + '（来自 ' + file.from_step + '）').join('、') || '无上游文件'}</p>
+        <p className="fc-plan-modal-io">输出文件 · {step.output_files?.join('、') || '无'}</p>
+        <p className="fc-plan-modal-io">写入范围 · {writeRange(writePaths(step, readOnly))}</p>
+        {!!step.reuse_artifact_ids?.length && <p className="fc-plan-modal-io">复用后重新验证 · {step.reuse_artifact_ids.map(id => {
+          const artifact = detail.delivery?.artifacts.find(item => item.id === id)
+          return artifact ? `${artifact.name}（版本 ${artifact.revision}）` : id
+        }).join('、')}</p>}
+        {!!step.references?.length && <details><summary>历史引用</summary>{step.references.map((ref, i) => <p key={i}>{ref.source_task_id} · #{ref.source_ids.join('、')} · {ref.text}</p>)}</details>}
+        <p className="fc-plan-modal-acceptance fc-preserve"><span>验收标准 · </span>{step.acceptance}</p>
+      </li>
+    })}</ol>
+    <details className="fc-hash"><summary>计划与执行范围指纹</summary><code>{plan.hash}{'\n'}{envelope.hash}</code></details>
+  </section>
 }
 export function NativeRequestCard({ request, detail, changed, onBusyChange }: { request: NativeRequest; detail: TaskGroupDetail; changed: () => Promise<unknown>; onBusyChange?: (busy: boolean) => void }) {
   const action = useMutation(changed), [answers, setAnswers] = useState<Record<string, string>>({})
@@ -123,13 +241,7 @@ export function ChatApprovals({ id, changed }: { id: string; changed: () => Prom
     else if (item.kind === 'prepare') content = <EnvelopeEditor key={item.key} detail={detail} changed={answered} onBusyChange={setChildBusy} />
     else if (item.kind === 'plan' || item.kind === 'execution') content = <>
       <p>{item.kind === 'plan' ? '本次同时确认计划与以下执行范围、Agent 配置。确认后开始执行。' : '本次授权以下执行范围与 Agent 配置。确认后将启动原生工具执行。'}</p>
-      <p>{hasIndependentReview(detail) ? '本轮已安排独立验收。' : '本轮未安排独立验收。'}</p>
-      {detail.plan?.steps.some(step => step.reuse_artifact_ids?.length) && <p>本轮复用成果：{[...new Set(detail.plan.steps.flatMap(step => step.reuse_artifact_ids ?? []))].map(id => {
-        const artifact = detail.delivery?.artifacts.find(item => item.id === id)
-        return artifact ? `${artifact.name}（版本 ${artifact.revision}）` : '成果版本不可用'
-      }).join('、')}</p>}
-      <ol className="fc-plan">{detail.plan?.steps.map(step => <li key={step.id}><div><strong>{step.title}</strong><p>{roleName(step.role)} · {step.id}{step.depends_on.length ? ` · 依赖 ${step.depends_on.join('、')}` : ''}</p><p className="fc-preserve">验收：{step.acceptance}</p></div></li>)}</ol>
-      <Scope detail={detail} /><code className="fc-hash">{item.kind === 'plan' ? `${detail.plan?.hash}\n${detail.envelope?.hash}` : detail.envelope?.hash}</code>
+      <PlanReview detail={detail} />
     </>
   }
   return <>
@@ -139,10 +251,10 @@ export function ChatApprovals({ id, changed }: { id: string; changed: () => Prom
         <Button variant="primary" size="sm" disabled={busy} onClick={() => { if (data) { seen.current.add(item.key); setReview({ item, detail: data }) } }}>查看请求</Button>
       </div>
       {data && (item.kind === 'plan' || item.kind === 'execution') && <div className="fc-approval-bar-pills">
-        <span className="fc-approval-pill is-primary">版本 v{data.task.version}</span>
+        <span className="fc-approval-pill is-primary">{data.plan ? `计划 v${data.plan.revision}` : `任务 v${data.task.version}`}</span>
         {data.plan && <span className="fc-approval-pill">{data.plan.steps.length} 个工作项</span>}
         {data.plan && <span className={'fc-approval-pill' + (hasIndependentReview(data) ? ' is-verified' : '')}>{hasIndependentReview(data) ? '已安排独立验收' : '未安排独立验收'}</span>}
-        {data.envelope && <span className="fc-approval-pill">权限：{permissionLabel(data.task.permission_mode)}</span>}
+        {data.envelope && <span className="fc-approval-pill">权限：{permissionLabel(data.envelope.permission_mode ?? data.task.permission_mode)}</span>}
       </div>}
     </div>)}</div>}
     <Modal open={!!review} title={review?.item.title ?? '权限请求'} closeLabel="稍后处理" className="fc-dialog"

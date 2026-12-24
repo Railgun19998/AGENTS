@@ -11,6 +11,7 @@ import { ApprovalSchema, AssignProjectSchema, ChatOutputSchema, CreateTaskSchema
 import { referenceEntries } from './history.ts'
 import { permissionMode, type PermissionMode } from './workflow-permissions.ts'
 import { TaskDelivery } from './delivery.ts'
+import { fileRootId, fingerprint, locateFile } from './file-storage.ts'
 import { independentVerification, isApiRuntime, type NativeRecovery } from './model.ts'
 export const MAX_AUTO_REWORK = 3
 export type ReworkTarget = { step_id: string; instruction: string }
@@ -41,7 +42,10 @@ export class ClusterCommands {
   detail(id: string, actor: string, includeEvents = true): TaskGroupDetail {
     const task = this.require(id, actor), r = this.records
     this.delivery.refresh(id)
-    return { task, ...(task.plan_id ? { plan: r.plans.get(task.plan_id) } : {}),
+    const plan = task.plan_id ? r.plans.get(task.plan_id) : undefined
+    return { task, ...(plan ? { plan } : {}),
+      ...(plan?.previous_plan_id ? { previous_plan: r.plans.get(plan.previous_plan_id) } : {}),
+      ...(plan?.previous_envelope_id ? { previous_envelope: r.envelopes.get(plan.previous_envelope_id) } : {}),
       attachments: r.attachments.list(id, actor), delivery: this.delivery.state(id),
       ...(task.envelope_id ? { envelope: r.envelopes.get(task.envelope_id) } : {}),
       ...(task.grant_id ? { grant: r.grants.get(task.grant_id) } : {}), approvals: r.approvals.list(id),
@@ -88,17 +92,17 @@ export class ClusterCommands {
     this.records.events.add({ task_group_id: group.id, at: group.updated_at, version: group.version, type, data })
     if (!group.deleted_at && ['verifying', 'awaiting_delivery_approval', 'completed', 'replied', 'self_checked'].includes(group.stage)) this.settled?.(group.id)
   }
-  create(input: CreateTask, identity: CommandIdentity): TaskGroupDetail {
+  create(input: CreateTask, identity: CommandIdentity, reserved?: string): TaskGroupDetail {
     const request = CreateTaskSchema.parse(input)
     return this.command(identity, 'create', request, () => {
       if (request.project_id) this.requireProject(request.project_id, identity.actor)
-      const id = randomUUID(), at = this.now(), triggerId = `local:${id}`
+      const id = reserved ?? randomUUID(), at = this.now(), triggerId = `local:${id}`
       const group: TaskGroup = { id, ...request, owner: identity.actor, version: 1, stage: 'planning', created_at: at, updated_at: at,
         trigger_id: triggerId, ticket_ids: [] }
       const trigger = localTrigger(triggerId, id, identity.actor, request.goal, at)
       // No Eval, model, filesystem read, or external effect is authorized by merely submitting a goal.
       this.repo.triggers.save(trigger)
-      appendMemory(this.repo.memory, { task_group_id: id, scope: '', key: 'goal', kind: 'user.goal', actor: identity.actor,
+      if (!reserved) appendMemory(this.repo.memory, { task_group_id: id, scope: '', key: 'goal', kind: 'user.goal', actor: identity.actor,
         trust: 'user', content: request.goal, at, source_ids: [] })
       this.repo.threads.save({ key: `local:${id}`, ref: trigger.threads[0]!, createdAt: at, lastAt: at,
         subscriptions: [], correlated: [], pending: [], meta: { label: request.title } })
@@ -116,6 +120,7 @@ export class ClusterCommands {
       if (request.attachment_ids?.length) this.event(group, 'attachments.added', { ids: request.attachment_ids, source: 'goal' })
       const selfCheck = /^(?:请|总控[，,：:]?|请总控[，,：:]?)?\s*(?:自检|检查(?:每个|所有|各个)?子\s*agent(?:的)?可达性)[。！!\s]*$/i.test(request.goal)
       group.mode = request.mode ?? 'agent'
+      if (request.network_access !== undefined) group.network_access = request.network_access
       group.planning = { id: randomUUID(), kind: selfCheck ? 'self_check' : request.mode === 'plan' ? 'plan' : 'chat', state: 'queued', feedback: '', attachment_ids: request.attachment_ids ?? [] }
       this.event(group, selfCheck ? 'self_check.queued' : 'planning.queued')
       return group.id
@@ -142,6 +147,7 @@ export class ClusterCommands {
     const request = RequestPlanSchema.parse(input)
     return this.command(identity, `request-plan:${id}`, request, () => {
       const group = this.require(id, identity.actor)
+      if (group.draining_assignments?.length) throw new ClusterError(409, 'previous_running', '旧版调用尚未确认退出，请先核实。')
       this.check(group, request.expected_version, ['planning', 'awaiting_plan_approval', 'preparing_execution', 'awaiting_execution_approval', 'waiting_input', 'running', 'verifying', 'awaiting_delivery_approval', 'self_checked', 'replied', 'cancelled', 'completed'])
       const restarting = group.stage === 'cancelled' || group.stage === 'completed'
       if (restarting && !request.feedback.trim() && !request.attachment_ids?.length)
@@ -150,6 +156,19 @@ export class ClusterCommands {
       if (request.intent === 'diagnose' && (group.stage !== 'planning' || group.planning?.state !== 'failed' && group.planning?.kind !== 'diagnostic'))
         throw new ClusterError(409, 'diagnostic_unavailable', '当前没有可解释的总控调用故障。')
       this.rememberPlanningFailure(group)
+      if (group.memory_boundary === undefined && group.mode === 'plan') {
+        const legacy = this.records.legacyTransfers?.(id, group.owner) ?? []
+        const original = legacy.find(entry => entry.text === group.goal)
+        if (original || legacy.some(entry => entry.text === group.planning?.feedback)) {
+          const decisions = legacy.flatMap(entry => entry.users)
+          if (original && !decisions.length && !request.feedback.trim())
+            throw new ClusterError(409, 'legacy_plan', '旧会议没有可确认的原始需求，请先补充业务目标与约束。')
+          const goal = [...new Set([...(original ? [] : [group.goal]), ...decisions])].join('\n') || request.feedback
+          if (goal.length > 16000) throw new ClusterError(409, 'legacy_plan', '旧会议需重新核对多条业务约束，请在会议室重新定稿。')
+          group.goal = goal
+          group.memory_boundary = this.repo.memory?.entries.last(group.id) ?? 0
+        }
+      }
       const retryKind = restarting ? group.mode === 'agent' ? 'chat' : 'plan'
         : group.planning?.retry_kind ?? (group.planning?.kind === 'diagnostic' ? group.mode === 'plan' ? 'plan' : 'chat' : group.planning?.kind ?? 'plan')
       const diagnostic = !restarting && request.intent !== 'retry' && (request.intent === 'diagnose' || group.planning?.kind === 'diagnostic')
@@ -164,6 +183,7 @@ export class ClusterCommands {
       delete group.rework
       group.ticket_ids = []; group.version++; group.stage = 'planning'
       delete group.paused
+      group.previous_envelope_id = group.envelope_id ?? group.previous_envelope_id
       delete group.grant_id; delete group.envelope_id; delete group.reply
       if (!diagnostic) delete group.blocker
       group.planning = { id: randomUUID(), kind: diagnostic ? 'diagnostic' : retryKind, state: 'queued', feedback: request.feedback,
@@ -202,7 +222,8 @@ export class ClusterCommands {
     group.title = result.title
     group.planning.state = 'completed'
     this.records.groups.save(group)
-    this.savePlan(id, { expected_version: group.version, steps: result.steps, ...(result.execution ? { execution: result.execution } : {}) }, { actor: group.owner, idempotency_key: `planner-result:${jobId}` }, source)
+    const { title: _title, blocks: _blocks, ...proposal } = result
+    this.savePlan(id, { expected_version: group.version, ...proposal }, { actor: group.owner, idempotency_key: `planner-result:${jobId}` }, source)
     if (blocks?.length) appendMemory(this.repo.memory, { task_group_id: id, scope: '', key: 'plan-visual:' + jobId, kind: 'agent.reply', actor: 'orchestrator',
       role: 'orchestrator', trust: 'context', content: '工作计划：' + result.title, blocks, at: this.now(), source_ids: [], thread_id: source.thread_id, turn_id: source.turn_id })
   }
@@ -227,42 +248,138 @@ export class ClusterCommands {
     group.planning.checks = [...(group.planning.checks ?? []).filter(item => (item.agent_id ?? item.role) !== (check.agent_id ?? check.role)), check]
     this.event(group, 'self_check.result', { ...check, job_id: jobId })
   }
+  private preparePlan(group: TaskGroup, request: ReturnType<typeof PlanSchema.parse>, source?: PlanRevision['generated_by']) {
+    const id = group.id
+    const directory = group.project_id ? this.records.projects.get(group.project_id)?.working_directory : undefined
+    if (request.execution && (!directory || win32.resolve(request.execution.working_directory).toLowerCase() !== win32.resolve(directory).toLowerCase()))
+      throw new ClusterError(400, 'project_directory_mismatch', '总控执行设定必须使用已选择的项目文件夹。')
+    for (const step of request.steps) for (const reference of step.references ?? []) {
+      if (referenceEntries(this.repo, group, reference).some(entry => entry.meeting_id || entry.actor === 'meeting'))
+        throw new ClusterError(409, 'meeting_reference', '会议结论仅供讨论参考，不能作为执行工单的历史原文。')
+    }
+    const reused = [...new Set(request.steps.flatMap(step => step.reuse_artifact_ids ?? []))]
+    const artifacts = this.delivery.state(id).artifacts
+    for (const artifactId of reused) {
+      const artifact = artifacts.find(item => item.id === artifactId), source = artifact && this.repo.tickets.get(artifact.ticket_id)
+      if (!artifact || source?.cluster?.taskGroupId !== id || source.ended?.outcome !== 'completed'
+        || !this.delivery.completedSource(source, artifact) || source.cluster.planHash !== artifact.plan_hash)
+        throw new ClusterError(409, 'delivery_reuse_invalid', '复用成果不存在、不属于当前任务或来源工作项未正常完成，请重新选择确定版本。')
+      if (artifact.file && directory) {
+        const file = artifact.file
+        const current = file.root_id === fileRootId(directory, 'project') && !file.invalidated_at
+          && fingerprint(locateFile(directory, file.relative_path).path)
+        if (!current || current.sha256 !== artifact.sha256 || current.bytes !== artifact.bytes)
+          throw new ClusterError(409, 'delivery_reuse_invalid', '复用文件已变更或失效，请重新核实成果。')
+      }
+    }
+    const revision = this.records.plans.count(id) + 1
+    const { expected_version: _, ...data } = request
+    const plan: PlanRevision = { id: randomUUID(), task_group_id: id, revision, created_at: this.now(),
+      hash: digest({ task_group_id: id, revision, goal: group.goal, ...data }), ...data,
+      previous_plan_id: group.plan_id, previous_envelope_id: group.envelope_id ?? group.previous_envelope_id,
+      ...(source ? { generated_by: source } : {}) }
+    return { plan, reused }
+  }
+  private prepareEnvelope(group: TaskGroup, plan: PlanRevision, request: ReturnType<typeof EnvelopeSchema.parse>) {
+    const id = group.id
+    const { expected_version: _, ...requestedScope } = request
+    const project = group.project_id ? this.records.projects.get(group.project_id) : undefined
+    const mode = permissionMode(group.permission_mode)
+    if (group.project_id) this.requireProject(group.project_id, group.owner)
+    if (plan.execution && !project?.working_directory ||
+      project?.working_directory && win32.resolve(project.working_directory).toLowerCase() !== win32.resolve(requestedScope.working_directory).toLowerCase())
+      throw new ClusterError(409, 'project_directory_mismatch', '执行范围与当前项目目录不一致，请重新核对。')
+    if (group.network_access === false && (requestedScope.network_access || mode === 'full'))
+      throw new ClusterError(409, 'network_scope', '本任务禁止工具联网，请保持禁网或向用户澄清。')
+    if (plan.generated_by && mode === 'full' && (!requestedScope.network_access || requestedScope.tools.includes('native-read-only')))
+      throw new ClusterError(409, 'permission_scope', '完全访问与计划要求的禁止联网或只读权限不一致，请核实权限。')
+    const scope = { ...requestedScope, ...group.permission_mode ? { permission_mode: mode } : {},
+      ...(mode === 'full' ? { tools: ['native'], network_access: true } : {}), ...(project?.environment ? { environment: project.environment } : {}) }
+    if (scope.environment?.kind !== undefined && scope.environment.kind !== 'local' && project?.working_directory !== scope.working_directory)
+      throw new ClusterError(400, 'project_directory_mismatch', '使用项目环境时，执行目录必须与项目文件夹一致。')
+    if (scope.tools.includes('native-read-only') && plan.steps.some(step => step.write_paths?.length || step.output_files?.length))
+      throw new ClusterError(409, 'tool_scope', '只读范围与写入或文件交付要求冲突。')
+    const bindings = this.execution?.prepare(plan, scope)
+    const envelope: ExecutionEnvelope = { id: randomUUID(), task_group_id: id, plan_hash: plan.hash, created_at: this.now(),
+      hash: digest({ task_group_id: id, plan_hash: plan.hash, ...scope, ...bindings ? { bindings } : {} }), ...scope, ...bindings ? { bindings } : {} }
+    return envelope
+  }
+  private persistPlan(group: TaskGroup, plan: PlanRevision, reused: string[]) {
+    const id = group.id, source = plan.generated_by
+    this.records.plans.add(plan)
+    appendMemory(this.repo.memory, { task_group_id: id, scope: '', key: 'plan:' + plan.id, kind: 'plan', actor: source?.role ?? 'orchestrator',
+      role: source?.role ?? 'orchestrator', trust: 'context', content: JSON.stringify({ ...plan, steps: plan.steps.map(({ references, ...step }) => step) }), at: plan.created_at, source_ids: [],
+      ...source ? { thread_id: source.thread_id, turn_id: source.turn_id } : {} })
+    if (group.grant_id) this.records.grants.revoke(group.grant_id, this.now())
+    for (const ticketId of group.ticket_ids) this.stopTicket(ticketId)
+    this.delivery.invalidate(id, true, reused)
+    delete group.previous_envelope_id
+    delete group.rework
+    group.ticket_ids = []; group.plan_id = plan.id; group.version++; group.stage = 'awaiting_plan_approval'
+    delete group.envelope_id; delete group.grant_id; delete group.blocker
+    this.event(group, 'plan.revised', { revision: plan.revision, hash: plan.hash })
+  }
+  private persistEnvelope(group: TaskGroup, envelope: ExecutionEnvelope) {
+    this.records.envelopes.add(envelope)
+    group.envelope_id = envelope.id; group.version++
+    if (group.stage !== 'awaiting_plan_approval') group.stage = 'awaiting_execution_approval'
+    this.event(group, 'execution.prepared', { hash: envelope.hash })
+  }
+  /** Pure preflight. In particular no task, delivery invalidation, attachment move or ticket stop. */
+  previewMeetingPlan(input: import('./model.ts').MeetingPlanInput) {
+    const { task_id: id, task_version, owner, project_id, proposal, source } = input
+    this.requireProject(project_id, owner)
+    const current = this.records.groups.get(id)
+    if (current ? current.deleted_at || current.project_id !== project_id || current.owner !== owner || current.version !== task_version
+      || current.mode !== 'plan' || ['cancelling', 'delivering'].includes(current.stage) || current.draining_assignments?.length
+      || ['running', 'queued'].includes(current.planning?.state ?? '') : task_version !== undefined)
+      throw new ClusterError(409, 'version_conflict', '任务归属、状态或版本已变更，请重新核对。')
+    const group: TaskGroup = { ...(current ?? { id, owner, project_id, version: 1, stage: 'planning', ticket_ids: [],
+      created_at: this.now(), updated_at: this.now(), trigger_id: 'local:' + id }), title: input.title, goal: proposal.goal,
+      permission_mode: current?.permission_mode ?? input.permission_mode ?? 'ask',
+      network_access: current?.network_access === false ? false : input.network_access }
+    const request = PlanSchema.parse({ ...proposal, expected_version: group.version })
+    const { plan, reused } = this.preparePlan(group, request, source)
+    if (!request.execution) throw new ClusterError(400, 'execution_required', '会议计划缺少执行范围。')
+    const envelope = this.prepareEnvelope(group, plan, { ...request.execution, expected_version: group.version })
+    return { plan, envelope, group, reused }
+  }
+  adoptMeetingPlan(input: import('./model.ts').MeetingPlanInput, reviewed: { plan: PlanRevision; envelope: ExecutionEnvelope }, identity: CommandIdentity) {
+    const { group, plan, envelope, reused } = this.previewMeetingPlan(input)
+    if (identity.actor !== group.owner || reviewed.plan.hash !== plan.hash || reviewed.envelope.hash !== envelope.hash)
+      throw new ClusterError(409, 'target_conflict', '计划、执行范围或成员已变化，请重新定稿。')
+    const id = group.id
+    if (input.task_version === undefined) {
+      this.create({ title: group.title, goal: group.goal, permission_mode: group.permission_mode, project_id: group.project_id },
+        { actor: group.owner, idempotency_key: 'meeting-seed:' + plan.id }, id)
+    } else {
+      if (['verifying', 'awaiting_delivery_approval'].includes(group.stage)) this.delivery.importLegacy(group)
+      const active = group.ticket_ids.flatMap(ticket => this.repo.tickets.get(ticket)?.assignments
+        .filter(a => this.execution?.active?.(a.id)).map(a => a.id) ?? [])
+      if (active.length) group.draining_assignments = active
+    }
+    group.mode = 'plan'
+    group.memory_boundary = this.repo.memory?.entries.last(id) ?? 0
+    group.dispatch_pending = true
+    delete group.paused
+    delete group.reply
+    delete group.planning
+    this.persistPlan(group, { ...plan, id: reviewed.plan.id, created_at: reviewed.plan.created_at }, reused)
+    this.persistEnvelope(group, { ...envelope, id: reviewed.envelope.id, created_at: reviewed.envelope.created_at })
+    return this.approve(id, { stage: 'plan', decision: 'approve', expected_version: group.version,
+      target_hash: plan.hash, execution_hash: envelope.hash }, identity)
+  }
   savePlan(id: string, input: SavePlan, identity: CommandIdentity, source?: PlanRevision['generated_by']): TaskGroupDetail {
     const request = PlanSchema.parse(input)
     return this.command(identity, `plan:${id}`, request, () => {
       const group = this.require(id, identity.actor)
+      if (group.draining_assignments?.length) throw new ClusterError(409, 'previous_running', '旧版调用尚未确认退出，请先核实。')
       if (group.planning && group.planning.kind !== 'plan') throw new ClusterError(409, 'plan_mode_required', '只有已进入正式规划流程的任务才能保存执行计划。')
-      const directory = group.project_id ? this.records.projects.get(group.project_id)?.working_directory : undefined
-      if (request.execution && (!directory || win32.resolve(request.execution.working_directory).toLowerCase() !== win32.resolve(directory).toLowerCase()))
-        throw new ClusterError(400, 'project_directory_mismatch', '总控执行设定必须使用已选择的项目文件夹。')
-      for (const step of request.steps) for (const reference of step.references ?? []) referenceEntries(this.repo, group, reference)
       this.check(group, request.expected_version, ['planning', 'awaiting_plan_approval', 'preparing_execution', 'awaiting_execution_approval', 'waiting_input'])
-      const reused = [...new Set(request.steps.flatMap(step => step.reuse_artifact_ids ?? []))]
-      const artifacts = this.delivery.state(id).artifacts
-      for (const artifactId of reused) {
-        const artifact = artifacts.find(item => item.id === artifactId), source = artifact && this.repo.tickets.get(artifact.ticket_id)
-        if (!artifact || source?.cluster?.taskGroupId !== id || source.ended?.outcome !== 'completed'
-          || !this.delivery.completedSource(source, artifact) || source.cluster.planHash !== artifact.plan_hash)
-          throw new ClusterError(409, 'delivery_reuse_invalid', '复用成果不存在、不属于当前任务或来源工作项未正常完成，请重新选择确定版本。')
-      }
-      const revision = this.records.plans.count(id) + 1
-      const plan: PlanRevision = { id: randomUUID(), task_group_id: id, revision, created_at: this.now(),
-        hash: digest({ task_group_id: id, revision, goal: group.goal, steps: request.steps, ...(request.execution ? { execution: request.execution } : {}) }), steps: request.steps,
-        ...(request.execution ? { execution: request.execution } : {}),
-        ...(source ? { generated_by: source } : {}) }
-      this.records.plans.add(plan)
-      appendMemory(this.repo.memory, { task_group_id: id, scope: '', key: 'plan:' + plan.id, kind: 'plan', actor: 'orchestrator',
-        role: 'orchestrator', trust: 'context', content: JSON.stringify({ ...plan, steps: plan.steps.map(({ references, ...step }) => step) }), at: plan.created_at, source_ids: [],
-        ...source ? { thread_id: source.thread_id, turn_id: source.turn_id } : {} })
-      if (group.grant_id) this.records.grants.revoke(group.grant_id, this.now())
-      for (const ticketId of group.ticket_ids) this.stopTicket(ticketId)
-      this.delivery.invalidate(id, true, reused)
-      delete group.rework
-      group.ticket_ids = []; group.plan_id = plan.id; group.version++; group.stage = 'awaiting_plan_approval'
-      delete group.envelope_id; delete group.grant_id; delete group.blocker
-      this.event(group, 'plan.revised', { revision, hash: plan.hash })
-      if (plan.execution) this.saveEnvelope(id, { ...plan.execution, expected_version: group.version },
-        { actor: identity.actor, idempotency_key: `plan-scope:${plan.id}` })
+      const { plan, reused } = this.preparePlan(group, request, source)
+      const envelope = request.execution && this.prepareEnvelope(group, plan, { ...request.execution, expected_version: group.version })
+      this.persistPlan(group, plan, reused)
+      if (envelope) this.persistEnvelope(group, envelope)
       return id
     })
   }
@@ -272,20 +389,7 @@ export class ClusterCommands {
       const group = this.require(id, identity.actor)
       this.check(group, request.expected_version, ['awaiting_plan_approval', 'preparing_execution', 'awaiting_execution_approval'])
       const plan = this.records.plans.get(group.plan_id!)!
-      const { expected_version: _, ...requestedScope } = request
-      const project = group.project_id ? this.records.projects.get(group.project_id) : undefined
-      const mode = permissionMode(group.permission_mode)
-      const scope = { ...requestedScope, ...group.permission_mode ? { permission_mode: mode } : {},
-        ...(mode === 'full' ? { tools: ['native'], network_access: true } : {}), ...(project?.environment ? { environment: project.environment } : {}) }
-      if (scope.environment?.kind !== undefined && scope.environment.kind !== 'local' && project?.working_directory !== scope.working_directory)
-        throw new ClusterError(400, 'project_directory_mismatch', '使用项目环境时，执行目录必须与项目文件夹一致。')
-      const bindings = this.execution?.prepare(plan, scope)
-      const envelope: ExecutionEnvelope = { id: randomUUID(), task_group_id: id, plan_hash: plan.hash, created_at: this.now(),
-        hash: digest({ task_group_id: id, plan_hash: plan.hash, ...scope, ...bindings ? { bindings } : {} }), ...scope, ...bindings ? { bindings } : {} }
-      this.records.envelopes.add(envelope)
-      group.envelope_id = envelope.id; group.version++
-      if (group.stage !== 'awaiting_plan_approval') group.stage = 'awaiting_execution_approval'
-      this.event(group, 'execution.prepared', { hash: envelope.hash })
+      this.persistEnvelope(group, this.prepareEnvelope(group, plan, request))
       return id
     })
   }
@@ -306,10 +410,24 @@ export class ClusterCommands {
         return id
       }
       const target = request.stage === 'plan' ? this.records.plans.get(group.plan_id!) : this.records.envelopes.get(group.envelope_id!)
+      if (request.decision === 'approve' && group.memory_boundary === undefined && group.mode === 'plan'
+        && this.records.legacyTransfers?.(id, group.owner).some(entry => entry.text === group.goal || entry.text === group.planning?.feedback))
+        throw new ClusterError(409, 'legacy_plan', '旧会议草稿不能直接授权，请按原始需求重新定稿。')
       if (!target || target.hash !== request.target_hash) throw new ClusterError(409, 'target_conflict', '确认对象已失效，请检查最新版本。')
       const prepared = group.envelope_id && this.records.envelopes.get(group.envelope_id)
       if (request.execution_hash && (!prepared || prepared.hash !== request.execution_hash || prepared.plan_hash !== target.hash))
         throw new ClusterError(409, 'target_conflict', '执行范围已变化，请重新审阅计划与执行范围。')
+      // A legacy plan-only decision never authorizes an envelope left over from a prior revision.
+      if (prepared && request.decision === 'approve' && (request.stage === 'execution' || !request.execution_hash && prepared.plan_hash === target.hash)) {
+        const plan = this.records.plans.get(group.plan_id!)!
+        if (plan.hash !== prepared.plan_hash) throw new ClusterError(409, 'target_conflict', '执行范围属于旧计划，请重新设置。')
+        if (plan.steps.some(step => step.reuse_artifact_ids?.length))
+          this.preparePlan(group, PlanSchema.parse({ expected_version: group.version, steps: plan.steps }))
+        const { runtime, working_directory, tools, external_data, max_workers, network_access } = prepared
+        const live = this.prepareEnvelope(group, plan, EnvelopeSchema.parse({ expected_version: group.version,
+          runtime, working_directory, tools, external_data, max_workers, network_access }))
+        if (live.hash !== prepared.hash) throw new ClusterError(409, 'target_conflict', '执行范围、环境或成员已变化，请重新审阅。')
+      }
       const approval = { id: randomUUID(), task_group_id: id, ...request, actor: identity.actor, at: this.now() }
       this.records.approvals.add(approval)
       group.version++
@@ -327,6 +445,7 @@ export class ClusterCommands {
         this.records.grants.add(grant); group.grant_id = grant.id
         // An approved scope is authority, not evidence that a provider is connected or a session is running.
         group.stage = 'waiting_input'; group.blocker = DISPATCH_PENDING
+        if (group.dispatch_pending && this.execution) group.blocker = group.draining_assignments?.length ? '等待旧版原生调用确认退出。' : '已授权，等待调度。'
         this.createTickets(group)
       }
       this.event(group, `approval.${request.decision === 'approve' ? 'approved' : 'rejected'}`, { stage: request.stage, hash: target.hash })
@@ -335,7 +454,7 @@ export class ClusterCommands {
           { actor: identity.actor, idempotency_key: `plan-execution:${approval.id}` })
       if (request.execution_hash) this.approve(id, { expected_version: group.version, stage: 'execution',
         target_hash: request.execution_hash, decision: 'approve' }, { actor: identity.actor, idempotency_key: `combined-execution:${approval.id}` })
-      if (request.stage === 'execution' && request.decision === 'approve' && this.execution) this.dispatch(group.id)
+      if (request.stage === 'execution' && request.decision === 'approve' && this.execution && !group.dispatch_pending) this.dispatch(group.id)
       return id
     })
   }
@@ -381,7 +500,7 @@ export class ClusterCommands {
       const id = randomUUID(), decisionId = randomUUID(), at = this.now()
       const mandate: Ticket['mandate'] = { strength: 'explicit', policyVersion: `local:${plan.hash}`,
         basis: { via: 'addressed', addressed: 'direct', source: 'local', sender: group.owner },
-        actor: { source: 'local', id: group.owner }, scope: `${group.goal}\n${step.title}\n验收：${step.acceptance}` }
+        actor: { source: 'local', id: group.owner }, scope: [plan.goal ?? group.goal, ...plan.constraints ?? [], step.title, '验收：' + step.acceptance].join('\n') }
       const ticket: Ticket = { id, title: step.title, decisionId, mandate, channels: [], assignments: [], inputs: [], undelivered: [],
         createdAt: at, updatedAt: at, origin: { triggerId: group.trigger_id, triggerIds: [group.trigger_id] },
         cluster: { taskGroupId: group.id, stepId: step.id, role: step.role, planHash: plan.hash, supplement } }
@@ -439,6 +558,7 @@ export class ClusterCommands {
     const local = this.repo.triggers.get(ticket.origin.triggerId)?.source === 'local'
     if (!local && !ticket.cluster) return
     const group = ticket.cluster && this.records.groups.get(ticket.cluster.taskGroupId)
+    if (group?.draining_assignments?.length) throw new ClusterError(409, 'previous_execution_pending', '旧版执行进程尚未确认退出。')
     const grant = group?.grant_id && this.records.grants.get(group.grant_id)
     if (!group || !group.ticket_ids.includes(ticket.id) || !grant || grant.revoked_at || group.stage === 'cancelled'
       || group.stage === 'cancelling' || ticket.cluster?.planHash !== grant.plan_hash) {
@@ -579,7 +699,7 @@ export class ClusterCommands {
     return true
   }
 
-  async autoResumeStalled(id: string, ticketIds: string[], reason: string, identity: CommandIdentity) {
+  async autoResumeStalled(id: string, ticketIds: string[], reason: string, identity: CommandIdentity, checkLive?: () => void) {
     const inspect = () => {
       const group = this.require(id, identity.actor)
       this.check(group, group.version, ['waiting_input', 'verifying'])
@@ -592,6 +712,7 @@ export class ClusterCommands {
           throw new ClusterError(409, 'not_stalled', '目标工作项未受阻。')
         const audit = this.recovery(ticket)
         if (audit.error_class !== 'transient') throw new ClusterError(409, 'not_transient', '非瞬时故障，请用户核查。')
+        if (audit.startup_retry_handled) throw new ClusterError(409, 'recovery_limit', '启动阶段已处理自动重试，请用户核查后手动恢复。')
         const count = counts[key] ?? 0
         if (count >= 2 || Object.values(counts).reduce((a, b) => a + b, 0) + ticketIds.length > 3)
           throw new ClusterError(409, 'recovery_limit', '自主恢复已达上限，请用户核查。')
@@ -606,6 +727,8 @@ export class ClusterCommands {
     const delay = Math.max(...snapshot.tickets.map(t => t.delay))
     const until = Date.now() + delay
     const guard = () => {
+      // Meeting and controller state may change without a task version change.
+      checkLive?.()
       const now = this.require(id, identity.actor)
       if (now.version !== snapshot.group.version || now.paused || now.grant_id !== snapshot.group.grant_id
         || snapshot.tickets.some(({ ticket }) => this.repo.tickets.get(ticket.id)?.assignments.at(-1)?.id !== ticket.assignments.at(-1)?.id))
@@ -651,6 +774,8 @@ export class ClusterCommands {
   dispatch(id: string): void {
     const group = this.records.groups.get(id)
     if (!group || group.paused || !this.execution || !['running', 'waiting_input', 'awaiting_delivery_approval'].includes(group.stage)) return
+    if (group.draining_assignments?.length) return
+    delete group.dispatch_pending
     const tickets = group.ticket_ids.map(ticketId => this.repo.tickets.get(ticketId)!)
     const stalled = tickets.find(ticket => !ticket.ended && ['blocked', 'failed'].includes(ticket.assignments.at(-1)?.report?.state ?? ''))
     if (stalled) {

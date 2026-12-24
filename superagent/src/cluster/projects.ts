@@ -1,6 +1,6 @@
 /** Explicit owner-selected project identities, stored in the original Store/KV. No model work. */
 import { randomUUID } from 'node:crypto'
-import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { win32 } from 'node:path'
 import { z } from 'zod'
@@ -9,7 +9,7 @@ import { KV } from '../kv.ts'
 import { digest } from './engine.ts'
 import { purgeProjectMemory } from './project-memory.ts'
 import { ClusterError, type CommandIdentity, type TaskProject, type ProjectFolders } from './model.ts'
-import { projectDirectory } from './paths.ts'
+import { allowsProjectChildren, documentsDirectory, localFolderPath, projectDirectory } from './paths.ts'
 import { ProjectEnvironmentSchema } from './project-environment.ts'
 import { purgeMeetings } from './meetings.ts'
 import { purgeConversations } from './conversations.ts'
@@ -18,17 +18,26 @@ import { purgeFileChanges } from './file-changes.ts'
 import { purgeTurnRecords } from './store.ts'
 import { runtimePool } from './runtime-pool.ts'
 
+function existingFolder(requested: string): string {
+  if (!localFolderPath(requested)) throw new ClusterError(400, 'invalid_directory', '请输入此电脑上的绝对文件夹路径。')
+  try {
+    const path = realpathSync(requested)
+    if (!localFolderPath(path) || !statSync(path).isDirectory()) throw new Error()
+    return path
+  } catch { throw new ClusterError(400, 'directory_unavailable', '文件夹不存在或无法访问，请选择其他位置。') }
+}
+
 /** Browse one folder at a time; selecting it never creates, scans recursively or modifies files. */
 export function projectFolders(value?: string): ProjectFolders {
-  if (value === 'computer') return { path: 'computer', selectable: false, directories: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('')
+  if (value === 'computer') return { path: 'computer', selectable: false, creatable: false, directories: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('')
     .map(letter => ({ name: `${letter}:`, path: `${letter}:\\` })).filter(item => existsSync(item.path)) }
-  const requested = value ?? homedir()
-  if (!/^[a-zA-Z]:[\\/]/.test(requested) || /[<>"|?*\x00-\x1f]/.test(requested) || requested.slice(2).includes(':'))
-    throw new ClusterError(400, 'invalid_directory', '请输入此电脑上的绝对文件夹路径。')
+  if (value === undefined) {
+    try { return projectFolders(documentsDirectory()) }
+    catch { return projectFolders(homedir()) }
+  }
+  const path = existingFolder(value), parent = win32.dirname(path)
   try {
-    const path = realpathSync(requested), parent = win32.dirname(path)
-    if (!statSync(path).isDirectory()) throw new Error()
-    return { path, parent: parent === path ? 'computer' : parent, selectable: projectDirectory(path),
+    return { path, parent: parent === path ? 'computer' : parent, selectable: projectDirectory(path), creatable: allowsProjectChildren(path),
       directories: readdirSync(path, { withFileTypes: true }).filter(entry => entry.isDirectory() && !entry.isSymbolicLink())
         .map(entry => ({ name: entry.name, path: win32.join(path, entry.name) })).sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')) }
   } catch { throw new ClusterError(400, 'directory_unavailable', '文件夹不存在或无法访问，请选择其他位置。') }
@@ -47,6 +56,32 @@ function existingProjectDirectory(value: string): string {
 export class TaskProjects {
   constructor(private readonly store: Store, private readonly hasActiveTurn?: (projectId: string) => boolean) {}
   list(actor: string, includeDeleted = false): TaskProject[] { return this.store.cluster.projects.list().filter(project => project.owner === actor && (includeDeleted || !project.deleted_at)) }
+  /** Only an explicit request may add one new child to the currently browsed directory. */
+  createFolder(input: unknown, identity: CommandIdentity): ProjectFolders {
+    if (!identity.actor || !identity.idempotency_key || identity.idempotency_key.length > 200) throw new ClusterError(400, 'idempotency_key_required', '请提供有效的 Idempotency-Key。')
+    const request = z.object({ parent: z.string().min(1).max(1024), name: z.string() }).strict().parse(input)
+    const { name, parent } = request
+    if (!name.trim() || name.length > 255 || /[<>:"/\\|?*\x00-\x1f]|[.\s]$/.test(name)
+      || /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³]) *(?:\.|$)/i.test(name))
+      throw new ClusterError(400, 'invalid_folder_name', '请输入有效的文件夹名称，不能使用路径、保留名称或以空格、句点结尾。')
+    const directory = existingFolder(parent)
+    if (directory.toLowerCase() !== win32.resolve(parent).toLowerCase())
+      throw new ClusterError(400, 'directory_changed', '文件夹位置已变化，请重新打开后再创建。')
+    const path = win32.join(directory, name)
+    if (path.length > 1024 || !projectDirectory(path)) throw new ClusterError(400, 'invalid_project_directory', '此位置无法创建项目文件夹，请选择其他位置。')
+    const key = 'cluster-project-command:' + JSON.stringify([identity.actor, identity.idempotency_key])
+    const hash = digest({ operation: 'create-folder', request }), receipt = this.store.get<{ hash: string }>(key)
+    if (receipt && receipt.hash !== hash) throw new ClusterError(409, 'idempotency_conflict', '此幂等键已用于其他项目请求。')
+    if (!receipt) {
+      try { mkdirSync(path) }
+      catch (failure) {
+        if ((failure as NodeJS.ErrnoException).code === 'EEXIST') throw new ClusterError(409, 'folder_exists', '此位置已有同名文件或文件夹，请换个名称。')
+        throw new ClusterError(400, 'folder_creation_failed', '无法创建文件夹，请检查写入权限或选择其他位置。')
+      }
+      this.store.set(key, { hash })
+    }
+    return projectFolders(path)
+  }
   /** Change future execution defaults without mutating any existing approved envelope. */
   saveEnvironment(id: string, input: unknown, identity: CommandIdentity): TaskProject {
     const request = z.object({ expected_version: z.number().int().positive(), environment: ProjectEnvironmentSchema }).strict().parse(input)

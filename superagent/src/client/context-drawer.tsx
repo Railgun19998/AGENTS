@@ -1,5 +1,5 @@
 /** Right-side Ant Design X Hybrid Context Drawer (Members / Files / Memory), Task Work Plan viewer, and per-task Member Telemetry modal. */
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { usePanel } from './provider.tsx'
 import { usePoll } from './api.ts'
 import { Button, Icon, Modal } from './controls.tsx'
@@ -8,7 +8,7 @@ import { currentDeliveryArtifacts, DeliveryResults, hasIndependentReview } from 
 import { ChatToolRecords } from './chat-tools.tsx'
 import { AttachmentProgress } from './attachments.tsx'
 import { artifactUrl } from './visuals.tsx'
-import { Scope } from './task-approvals.tsx'
+import { Scope, PlanOverview } from './task-approvals.tsx'
 import { HistoryReferences } from './task-projects.tsx'
 import { roleName, type AgentProfile } from '../cluster/configuration-model.ts'
 import { RUNTIME_PROFILES, taskStatus, taskTitle, type HistoryReference, type TaskGroupDetail, type WorkerParticipation } from '../cluster/model.ts'
@@ -228,6 +228,7 @@ function TaskPlanModal({ open, detail, scopeTitle, steps, focusStepId, onClose }
           <span className={'fc-approval-pill' + (hasVerifier ? ' is-verified' : '')}>{hasVerifier ? '已安排独立验收' : '未安排独立验收'}</span>
           {createdText && <span className="fc-approval-pill">生成于 {createdText}</span>}
         </div>
+        <PlanOverview detail={detail} />
         {reusedArtifactIds.length > 0 && <p className="fc-plan-modal-reuse">
           本轮复用成果：{reusedArtifactIds.map(id => {
             const artifact = detail.delivery?.artifacts.find(item => item.id === id)
@@ -566,10 +567,11 @@ function ContextWindowRing({ telemetry }: { telemetry?: UsageTelemetry }) {
   </span>
 }
 
-function DrawerMemberList({ members, usage, onSelect }: {
+function DrawerMemberList({ members, usage, onSelect, renderMemberExtra }: {
   members: DrawerMember[]
   usage?: Record<string, UsageTelemetry>
   onSelect: (member: DrawerMember) => void
+  renderMemberExtra?: (member: DrawerMember) => ReactNode
 }) {
   return <ul className="fc-drawer-member-list">
     {members.map(member => {
@@ -589,17 +591,20 @@ function DrawerMemberList({ members, usage, onSelect }: {
           </span>
           <ContextWindowRing telemetry={usage?.[member.id]} />
         </button>
+        {renderMemberExtra?.(member)}
       </li>
     })}
   </ul>
 }
 
-export function MemberListDrawer({ open, scopeId, scopeTitle, members, scopeLabel = '会议' }: {
+export function MemberListDrawer({ open, scopeId, scopeTitle, members, scopeLabel = '会议', renderMemberExtra, children }: {
   open: boolean
   scopeId?: string
   scopeTitle?: string
   members: DrawerMember[]
   scopeLabel?: string
+  renderMemberExtra?: (member: DrawerMember) => ReactNode
+  children?: ReactNode
 }) {
   const { call } = usePanel()
   const [selected, setSelected] = useState<DrawerMember>()
@@ -616,8 +621,9 @@ export function MemberListDrawer({ open, scopeId, scopeTitle, members, scopeLabe
         <strong>成员 ({members.length})</strong>
       </div>
       <div className="fc-drawer-body" aria-label="团队成员列表">
-        <p className="fc-drawer-hint">点击成员查看其在本次{scopeLabel}内的 Token 消耗、缓存命中率、上下文窗口与模型信息。</p>
-        <DrawerMemberList members={members} usage={scopeId ? memberUsage.data?.agents : undefined} onSelect={setSelected} />
+        <p className="fc-drawer-hint">点击成员查看用量与模型</p>
+        <DrawerMemberList members={members} usage={scopeId ? memberUsage.data?.agents : undefined} onSelect={setSelected} renderMemberExtra={renderMemberExtra} />
+        {children}
       </div>
     </aside>
     <MemberTelemetryModal

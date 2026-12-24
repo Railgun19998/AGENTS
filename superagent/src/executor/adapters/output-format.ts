@@ -9,11 +9,12 @@ import { visibleText } from './visible-output.ts'
 import { isHostEnvelope } from './host-envelope.ts'
 
 type Schema = Record<string, any>
+const meetingSchema = (schema: Schema) => isHostEnvelope(schema) ? schema.properties?.response?.anyOf?.[0] : schema
 export function meetingOutputReminder(schema: Schema): string {
   const wrapped = isHostEnvelope(schema)
-  const answer = wrapped ? schema.properties?.response?.anyOf?.[0] : schema
+  const answer = meetingSchema(schema)
   const fields = ['text', 'next', 'draft'].every(key => answer?.properties?.[key])
-    ? '发言对象须包含 text、next、draft。' : ''
+    ? `发言对象须包含 ${(answer.required ?? ['text', 'next', 'draft']).join('、')}。` : ''
   return '最终只返回符合本轮 JSON Schema 的单个纯 JSON 对象，禁止前言、围栏或额外文字。' +
     (wrapped ? '将发言或获准的动作对象放在 response 中，保留所有必填外层字段。' : '') + fields
 }
@@ -301,6 +302,11 @@ export async function formattedRun(schema: Schema, signal: AbortSignal, timeoutM
     combined.throwIfAborted()
     const original = await invoke(combined)
     let raw = typeof original.output === 'string' ? visibleText(original.output, configuration, { thread_id: original.thread_id }) : original.output, baseline: unknown, captured = false
+    // AGY and Claude synthesize a three-field notice when a permission request is declined.
+    // It carries neither a review nor a request to consult. Never infer those for model output.
+    if (configuration?.prompt_purpose === 'meeting' && original.native_output === false &&
+        raw && typeof raw === 'object' && 'next' in raw && raw.next === 'user' && meetingSchema(schema)?.required?.includes('participation'))
+      raw = { review: 'none', participation: 'auto', ...raw }
     const repairUsage = configuration?.on_token_usage
     const repairConfiguration: ReasoningConfiguration | undefined = configuration && { ...configuration, prompt_purpose: 'format_correction' as const, mode: undefined, context_protocol: undefined,
       attachments: undefined, text_session: undefined, visible_output: undefined, on_runtime_text: undefined,

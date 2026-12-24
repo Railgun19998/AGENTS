@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path'
 import { releaseTree, sealReleaseCandidate, verifyReleaseCandidate } from './release-candidate.mjs'
 
 const phase = process.argv[3] ?? 'meeting-autonomy-1218'
-assert.ok(['meeting-autonomy-1218', 'agy-permissions-1219', 'agy-resume-1219', 'meeting-members-1220'].includes(phase))
+assert.ok(['meeting-autonomy-1218', 'agy-permissions-1219', 'agy-resume-1219', 'meeting-members-1220', 'autonomy-1224', 'attachment-preview-1224'].includes(phase))
 const base = resolve('.cache/input-output-upgrade', phase)
 const app = resolve('.local-cluster/app'), candidate = join(base, 'app')
 const inputs = () => ({ ...releaseTree('src'), config: readFileSync('tsdown.local.config.ts', 'utf8') })
@@ -28,6 +28,17 @@ if (process.argv[2] === 'check') {
   }
   const ui = readFileSync(join(candidate, 'local-ui.js'), 'utf8')
   const backend = readFileSync(join(candidate, 'local-host.js'), 'utf8')
+  if (phase === 'attachment-preview-1224') {
+    for (const name of ['fc-attachment-thumb', 'fc-attachment-images', 'fc-image-dialog', '关闭图片预览'])
+      assert.ok(ui.includes(name), name)
+    for (const name of ['attachments.added', 'GET attachments/:id/preview', 'reference_attachment_ids'])
+      assert.ok(backend.includes(name), name)
+  }
+  if (phase === 'autonomy-1224') {
+    for (const name of ['pending_objections', 'response_version', 'participation', 'planner_conclusion',
+      'recovery_meeting_id', 'decision_protocol', 'resume_stalled', 'startup_retry_handled', 'execution.auto_resumed'])
+      assert.ok(backend.includes(name), name)
+  }
   if (phase === 'agy-permissions-1219' || phase === 'agy-resume-1219' || phase === 'meeting-members-1220') {
     for (const name of ['fc-room-check', 'decide_test']) assert.ok(ui.includes(name), name)
     for (const name of ['meeting_test', 'cluster-read-', 'cluster-chat-', 'AGY 权限配置未确认']) assert.ok(backend.includes(name), name)

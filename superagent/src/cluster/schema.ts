@@ -14,7 +14,7 @@ const text = (max: number) => z.string().trim().min(1).max(max)
 const version = z.number().int().positive()
 export const AgentRoleSchema = text(120).regex(/^[^\x00-\x1f\x7f]+$/, '角色不能包含换行或控制字符')
 export const CreateTaskSchema = z.object({ title: text(160), goal: text(16000), project_id: text(100).optional(), permission_mode: PermissionModeSchema.optional() }).strict()
-export const GoalSchema = z.object({ goal: text(16000), mode: z.enum(['agent', 'plan']).optional(), project_id: text(100).optional(), attachment_ids: AttachmentIds.optional(), permission_mode: PermissionModeSchema.optional() }).strict()
+export const GoalSchema = z.object({ goal: text(16000), mode: z.enum(['agent', 'plan']).optional(), project_id: text(100).optional(), attachment_ids: AttachmentIds.optional(), permission_mode: PermissionModeSchema.optional(), network_access: z.boolean().optional() }).strict()
   .refine(value => value.mode !== 'plan' || !!value.project_id, { message: '正式计划需要选择所属项目；普通对话可直接发送。', path: ['project_id'] })
 export const AssignProjectSchema = z.object({ expected_version: version, project_id: text(100) }).strict()
 export const HistoryReferenceSchema = z.object({ text: text(2000), source_task_id: text(100), source_ids: z.array(z.number().int().positive()).min(1).max(6) }).strict()
@@ -28,7 +28,16 @@ export const ExecutionProposalSchema = z.object({ runtime: z.literal('agent_prof
   tools: z.array(z.enum(['native', 'native-read-only'])).length(1), network_access: z.boolean().default(true),
   external_data: text(2000), max_workers: z.number().int().min(1).max(8),
 }).strict()
-export const PlanSchema = z.object({ expected_version: version, steps: z.array(z.object({
+const business = z.object({
+  goal: text(16000), constraints: z.array(text(2000)).max(64), deliverables: z.array(text(2000)).min(1).max(64), approach: text(8000),
+})
+// Normalize only for comparisons. Reject invalid declarations below and preserve the reviewed spelling in storage.
+function fileKey(path: string): string {
+  try { return path === '.' ? path : normalizeFilePath(path).toLowerCase() }
+  catch { return '' }
+}
+const containsPath = (parent: string, file: string) => parent === '.' || file === parent || file.startsWith(parent + '/')
+export const PlanSchema = z.object({ expected_version: version, ...business.partial().shape, steps: z.array(z.object({
   id: text(64).regex(/^[a-zA-Z0-9_-]+$/), role: AgentRoleSchema, agent_id: text(100).optional(), title: text(300), acceptance: text(4000),
   depends_on: z.array(text(64)).max(50),
   references: z.array(HistoryReferenceSchema).max(6).optional(),
@@ -36,7 +45,7 @@ export const PlanSchema = z.object({ expected_version: version, steps: z.array(z
   input_files: z.array(z.object({ path: text(1024), from_step: text(64) }).strict()).max(24).optional(),
   output_files: z.array(text(1024)).max(24).optional(),
   write_paths: z.array(text(1024)).max(64).optional(),
-}).strict()).min(1).max(50), execution: ExecutionProposalSchema.optional() }).strict().superRefine(({ steps }, ctx) => {
+}).strict()).min(1).max(50), execution: ExecutionProposalSchema.optional() }).strict().superRefine(({ steps, execution }, ctx) => {
   const byId = new Map(steps.map(step => [step.id, step]))
   if (byId.size !== steps.length) ctx.addIssue({ code: 'custom', message: '步骤编号不能重复', path: ['steps'] })
   const visiting = new Set<string>(), visited = new Set<string>()
@@ -49,7 +58,11 @@ export const PlanSchema = z.object({ expected_version: version, steps: z.array(z
     return true
   }
   if (steps.some(step => !visit(step.id))) ctx.addIssue({ code: 'custom', message: '依赖必须存在，且不能包含循环', path: ['steps'] })
+  const declared = new Map(steps.map(step => [step.id, step.output_files?.map(fileKey)]))
+  const products = [...new Set([...declared.values()].flatMap(list => list ?? []))]
   for (const [index, step] of steps.entries()) {
+    if (new Set(step.depends_on).size !== step.depends_on.length)
+      ctx.addIssue({ code: 'custom', message: '依赖编号不能重复', path: ['steps', index, 'depends_on'] })
     for (const path of [...step.output_files ?? [], ...(step.input_files ?? []).map(file => file.path)]) {
       try { normalizeFilePath(path) }
       catch { ctx.addIssue({ code: 'custom', message: '文件声明必须使用项目内安全相对路径', path: ['steps', index] }) }
@@ -57,10 +70,18 @@ export const PlanSchema = z.object({ expected_version: version, steps: z.array(z
     for (const path of step.write_paths ?? []) {
       try { if (path !== '.') normalizeFilePath(path) } catch { ctx.addIssue({ code: 'custom', message: '写入声明必须使用项目内安全相对路径', path: ['steps', index, 'write_paths'] }) }
     }
-    if (independentVerification(step) && step.write_paths?.some(write => write === '.' || step.input_files?.some(file => file.path === write || file.path.startsWith(write + '/'))))
-      ctx.addIssue({ code: 'custom', message: '独立验证角色不能声明写入被验收成果', path: ['steps', index, 'write_paths'] })
+    const writes = step.write_paths?.map(fileKey)
+    if (execution?.tools.includes('native-read-only') && (writes?.length || step.output_files?.length))
+      ctx.addIssue({ code: 'custom', message: '只读工具与文件写入或输出声明冲突，请核对交付目标与授权范围', path: ['steps', index, 'write_paths'] })
     if (independentVerification(step) && step.output_files?.length)
       ctx.addIssue({ code: 'custom', message: '独立验收步骤的 output_files 必须为空，独立报告路径仅填入 write_paths', path: ['steps', index, 'output_files'] })
+    if (independentVerification(step)) {
+      const protectedFiles = [...products, ...step.input_files?.map(file => fileKey(file.path)) ?? []]
+      if (writes?.some(write => write === '.' || protectedFiles.some(file => containsPath(write, file) || containsPath(file, write))))
+        ctx.addIssue({ code: 'custom', message: '独立验证角色不能声明写入被验收成果', path: ['steps', index, 'write_paths'] })
+    }
+    if (writes && declared.get(step.id)?.some(file => !writes.some(write => containsPath(write, file))))
+      ctx.addIssue({ code: 'custom', message: '交付文件必须位于本步骤声明的写入范围内', path: ['steps', index, 'output_files'] })
     for (const file of step.input_files ?? []) {
       const reachable = (id: string, seen = new Set<string>()): boolean => {
         if (seen.has(id)) return false
@@ -68,13 +89,17 @@ export const PlanSchema = z.object({ expected_version: version, steps: z.array(z
         return (byId.get(id)?.depends_on ?? []).some(dependency => dependency === file.from_step || reachable(dependency, seen))
       }
       if (!byId.has(file.from_step) || !reachable(step.id)) ctx.addIssue({ code: 'custom', message: '输入文件来源必须是依赖中的上游步骤', path: ['steps', index, 'input_files'] })
+      const outputs = declared.get(file.from_step)
+      // Two-stage manual plans may name a file before its producer has declared outputs. Delivery still requires actual registration.
+      if (execution && outputs && !outputs.includes(fileKey(file.path))) ctx.addIssue({ code: 'custom', message: '上游步骤未声明交付该输入文件', path: ['steps', index, 'input_files'] })
     }
   }
 })
-export const GeneratedPlanSchema = z.object({ title: text(160), steps: PlanSchema.shape.steps, execution: ExecutionProposalSchema.optional(), blocks: VisualBlocksSchema }).strict().superRefine((value, ctx) => {
-  const result = PlanSchema.safeParse({ expected_version: 1, steps: value.steps })
+function validateGenerated(value: Pick<z.infer<typeof PlanSchema>, 'steps' | 'execution'>, ctx: z.RefinementCtx) {
+  const result = PlanSchema.safeParse({ expected_version: 1, steps: value.steps, execution: value.execution })
   if (!result.success) for (const issue of result.error.issues) ctx.addIssue({ code: 'custom', message: issue.message, path: issue.path })
-})
+}
+export const GeneratedPlanSchema = z.object({ title: text(160), ...business.partial().shape, steps: PlanSchema.shape.steps, execution: ExecutionProposalSchema.optional(), blocks: VisualBlocksSchema }).strict().superRefine(validateGenerated)
 /** Native structured output requires every property; stored legacy plans keep references optional. */
 export const PlanningOutputSchema = z.object({ title: GeneratedPlanSchema.shape.title, blocks: VisualBlocksSchema, steps: z.array(PlanSchema.shape.steps.element.extend({
   agent_id: text(100),
@@ -84,6 +109,11 @@ export const PlanningOutputSchema = z.object({ title: GeneratedPlanSchema.shape.
   output_files: PlanSchema.shape.steps.element.shape.output_files.unwrap(),
   write_paths: PlanSchema.shape.steps.element.shape.write_paths.unwrap(),
 })).min(1).max(50) }).strict()
+/** New plans explicitly declare their network scope. Only ordinary planning renders visual blocks. */
+const formalOutput = PlanningOutputSchema.extend({ ...business.shape,
+  execution: ExecutionProposalSchema.extend({ network_access: z.boolean() }) })
+export const FormalOutputSchema = formalOutput.superRefine(validateGenerated)
+export const MeetingPlanSchema = formalOutput.omit({ blocks: true }).superRefine(validateGenerated)
 export const EnvelopeSchema = z.object({ expected_version: version, runtime: z.union([RuntimeIdSchema, z.literal('agent_profiles')]),
   working_directory: text(1024).refine(projectDirectory, '请使用 Windows 项目绝对路径，不能使用个人目录根、磁盘根或 AppData'),
   tools: z.array(text(120)).max(32), external_data: text(2000), max_workers: z.number().int().min(1).max(8),

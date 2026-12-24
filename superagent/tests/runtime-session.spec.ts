@@ -7,6 +7,8 @@ import { Store } from '../src/app/store.ts'
 import { appendMemory } from '../src/cluster/memory-store.ts'
 import { persistentReasoner } from '../src/cluster/runtime-session.ts'
 import { digest } from '../src/cluster/engine.ts'
+import { agentInstructions } from '../src/executor/adapters/agent-instructions.ts'
+import { PLANNER_DEFAULT_INSTRUCTIONS } from '../src/cluster/agent-defaults.ts'
 import type { ReasoningConfiguration } from '../src/cluster/configuration-model.ts'
 import type { Reasoner, LiveTurn, SteeringAck } from '../src/executor/adapters/codex-reasoner.ts'
 import type { NativeSession } from '../src/executor/adapters/native-session.ts'
@@ -420,4 +422,59 @@ it('rotates the master thread when a returned conclusion changes and reuses it o
   expect((await h.invoke(chat(1))).thread_id).toBe(first.thread_id)
   expect((await h.invoke(chat(2))).thread_id).not.toBe(first.thread_id)
   expect(h.input().conversation).toEqual(chat(2).conversation)
+})
+
+it.each(['codex_app_server', 'antigravity_cli', 'claude_cli', 'dsh'] as const)('keeps %s evidence receipts per speaker, restores failed sends and invalidates changed profiles', async runtime => {
+  const h = fixture(), cfg = { ...config(runtime), prompt_purpose: 'meeting' as const }
+  const one = { id: 'one', path: 'src/export.ts', status: 'read' }
+  const two = { id: 'two', status: 'running', exit_code: null }
+  const current = { purpose: 'meeting', phase: 'discussion', shared_evidence: [one, two],
+    current_draft_version: 1, current_draft: 'same text', draft_review: { decision: 'unresolved' },
+    available_agents: [{ id: 'executor', model: 'first' }], network_access: false }
+  const first = await h.invoke(current, cfg)
+  expect(h.input()).toEqual(current)
+  expect(h.raw.mock.calls.at(-1)![4]?.context_protocol).not.toContain('worker_bodies')
+  const next = { ...current, phase: 'review', shared_evidence: [{ ...two, status: 'passed', exit_code: 0 }] }
+  h.raw.mockRejectedValueOnce(new Error('not delivered'))
+  await expect(h.invoke(next, cfg)).rejects.toThrow('not delivered')
+  expect((await h.invoke(next, cfg)).thread_id).toBe(first.thread_id)
+  expect(h.input()).toEqual({ purpose: 'meeting', phase: 'review', shared_evidence: next.shared_evidence, current_draft_version: 1,
+    network_access: false, native_context_delta: { version: 1, removed_evidence_ids: ['one'] } })
+  const updated = { ...next, current_draft_version: 2, available_agents: [{ id: 'executor', model: 'changed' }] }
+  await h.invoke(updated, cfg)
+  expect(h.input()).toMatchObject({ shared_evidence: [], current_draft: current.current_draft, draft_review: current.draft_review,
+    available_agents: updated.available_agents })
+  expect((await h.invoke(updated, { ...cfg, agent: { ...cfg.agent, agent_md: 'new instructions' } })).thread_id).not.toBe(first.thread_id)
+  expect(h.input()).toEqual(updated)
+  const planner = { ...cfg, agent: { ...cfg.agent, id: 'planner', role: 'planner' } }
+  await persistentReasoner(h.store, 'task:planner', { run: h.raw }).run('planner', JSON.stringify(current), {}, new AbortController().signal, planner)
+  expect(h.input()).toEqual(current)
+  const saved = h.store.keys('cluster-runtime-session:').map(key => h.store.get(key))
+  expect(JSON.stringify(saved)).not.toContain(one.path)
+})
+
+it('rotates a contaminated native task thread for a new effective plan and refuses an explicit stale thread', async () => {
+  const h = fixture(), native: NativeSession = { directory: tmpdir(), read_only: true, network_access: false, event() {}, request: async () => ({}) }
+  const value = { purpose: 'task_message', goal: 'implement export', memory_context: { recent: [] } }
+  const prior = await h.invoke(value, config(), native)
+  const approved = { ...value, memory_context: { recent: [], effective_plan: 'new-plan' } }
+  const first = await h.invoke(approved, config(), { ...native, resumed_thread: prior.thread_id })
+  expect(first.thread_id).not.toBe(prior.thread_id)
+  expect(h.input().goal).toEqual(approved.goal)
+  expect((await h.invoke(approved, config(), native)).thread_id).toBe(first.thread_id)
+  const changed = await h.invoke({ ...approved, memory_context: { recent: [], effective_plan: 'different' } }, config(), native)
+  expect(changed.thread_id).not.toBe(first.thread_id)
+  expect(h.raw.mock.calls.at(-1)![4]?.context_protocol).not.toContain('transcript')
+})
+
+it('keeps meeting finalization separate from discussion and preserves custom author rules', () => {
+  for (const role of ['planner', 'orchestrator']) {
+    const cfg = { ...config(), prompt_purpose: 'meeting_plan' as const, agent: { ...config().agent, role,
+      agent_md: role === 'planner' ? PLANNER_DEFAULT_INSTRUCTIONS : 'custom rules' } }
+    const rules = agentInstructions(role, cfg)
+    expect(rules).toContain('正式计划')
+    expect(rules).not.toMatch(/meeting_test|peer|done|ready|request_team/)
+    const custom = agentInstructions(role, { ...cfg, agent: { ...cfg.agent, agent_md: 'custom agent text' } })
+    expect(custom).toContain('custom agent text')
+  }
 })

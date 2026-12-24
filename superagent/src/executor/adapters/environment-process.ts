@@ -1,12 +1,37 @@
 /** Launch native runtimes in the approved environment and own only their Docker process group. */
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import type { ProjectEnvironment } from '../../cluster/model.ts'
 import { environmentOutput } from '../../cluster/project-environment.ts'
 
 const cleanup = new WeakMap<ChildProcess, () => Promise<void>>()
+const condaLaunches = new WeakMap<ChildProcess, { path: string; token: string; launchedAt: number }>()
+
+/** Windows Conda owns the outer PID. Only its per-launch runner can identify the ACP child. */
+export function condaRuntimeIdentity(child: ChildProcess): { pid: number; startedAt: number } | undefined {
+  const launch = condaLaunches.get(child)
+  if (!launch || child.killed || child.exitCode != null || child.signalCode != null) return
+  try {
+    const { path, token, launchedAt } = launch
+    const file = lstatSync(path)
+    if (!file.isFile() || file.nlink !== 1 || file.size > 160 || realpathSync.native(path) !== path) return
+    const fd = openSync(path, 'r')
+    try {
+      const current = fstatSync(fd)
+      if (current.ino !== file.ino || current.dev !== file.dev || current.size !== file.size) return
+      const bytes = Buffer.alloc(161)
+      if (readSync(fd, bytes) !== file.size) return
+      const value = JSON.parse(bytes.toString('utf8', 0, file.size))
+      const { pid, startedAt } = value
+      if (value.token !== token || !Number.isSafeInteger(pid) || pid <= 0 || pid > 0xffffffff || pid === child.pid
+        || !Number.isSafeInteger(startedAt) || startedAt < launchedAt || startedAt > Date.now()) return
+      return { pid, startedAt }
+    } finally { closeSync(fd) }
+  } catch { return undefined }
+}
+
 export function spawnEnvironment(binary: string, args: string[], options: SpawnOptionsWithoutStdio, environment?: ProjectEnvironment): ChildProcessWithoutNullStreams {
   if (!environment || environment.kind === 'local') return spawn(binary, args, options) as ChildProcessWithoutNullStreams
   if (environment.kind === 'conda') {
@@ -16,15 +41,23 @@ export function spawnEnvironment(binary: string, args: string[], options: SpawnO
     // Activate through Conda, then let an owned Node process pass the exact argv without a shell.
     const base = resolve('.local-cluster/conda-launch'); mkdirSync(base, { recursive: true })
     const directory = mkdtempSync(join(base, 'session-')), runner = join(directory, 'run.cjs'), payload = join(directory, 'argv.json')
+    const token = args.includes('acp') ? randomUUID() : undefined
     writeFileSync(payload, JSON.stringify({ binary, args }), { encoding: 'utf8', mode: 0o600 })
     writeFileSync(runner, `const {spawn}=require('node:child_process');const {readFileSync}=require('node:fs');
 const {binary,args}=JSON.parse(readFileSync(process.argv[2],'utf8'));
+const token=${JSON.stringify(token)},startedAt=Date.now();
 const child=spawn(binary,args,{stdio:'inherit',windowsHide:true,env:process.env});
+if(token)child.once('spawn',()=>{try{
+  require('node:fs').writeFileSync(require('node:path').join(__dirname,'runtime.json'),
+    JSON.stringify({token,pid:child.pid,startedAt}),{flag:'wx',mode:0o600});
+}catch{}});
 child.once('error',()=>{process.stderr.write('Environment runtime could not start.\\n');process.exitCode=127});
 child.once('close',code=>{process.exitCode=Number.isInteger(code)?code:1});
 `, { encoding: 'utf8', mode: 0o600 })
+    const launchedAt = Date.now()
     const child = spawn(environment.executable,
       ['run', '--prefix', environment.prefix, '--no-capture-output', process.execPath, runner, payload], options)
+    if (token) condaLaunches.set(child, { path: join(directory, 'runtime.json'), token, launchedAt })
     cleanup.set(child, async () => { if (dirname(directory) === base) rmSync(directory, { recursive: true, force: true }) })
     return child as ChildProcessWithoutNullStreams
   }
@@ -38,6 +71,7 @@ child.once('close',code=>{process.exitCode=Number.isInteger(code)?code:1});
   return child as ChildProcessWithoutNullStreams
 }
 export async function cleanupEnvironmentProcess(child: ChildProcess): Promise<void> {
+  condaLaunches.delete(child)
   const stop = cleanup.get(child)
   if (stop) { cleanup.delete(child); await stop() }
 }

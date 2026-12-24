@@ -3,15 +3,15 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { execFile, execFileSync, spawn } from 'node:child_process'
 import { PassThrough } from 'node:stream'
 import { EventEmitter } from 'node:events'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { Store } from '../src/app/store.ts'
 import { clusterHost } from './fixtures/cluster.ts'
 import { TaskProjects } from '../src/cluster/projects.ts'
 import { readonlyInvestigation } from '../src/cluster/master-readonly.ts'
 import { environmentCatalog, verifyEnvironment, ProjectEnvironmentSchema } from '../src/cluster/project-environment.ts'
-import { spawnEnvironment, cleanupEnvironmentProcess } from '../src/executor/adapters/environment-process.ts'
+import { spawnEnvironment, cleanupEnvironmentProcess, condaRuntimeIdentity } from '../src/executor/adapters/environment-process.ts'
 import { HarnessTools } from '../src/executor/adapters/dsh-runtime.ts'
 import type { ProjectEnvironment } from '../src/cluster/model.ts'
 
@@ -45,7 +45,7 @@ it('saves each project environment with owner/version/idempotency checks and sur
   const reopened = new Store(String(host.store.db.prepare('PRAGMA database_list').get()!.file))
   try { expect(reopened.cluster.projects.get('fixture-project')?.environment).toEqual(docker()) } finally { reopened.close() }
 })
-it('freezes project environment in the envelope and grant and ignores later project changes', () => {
+it('rejects environment drift before approval and freezes the approved environment against later changes', () => {
   const host = clusterHost(); clean.push(host.close)
   const projects = new TaskProjects(host.store)
   const project = host.store.cluster.projects.get('fixture-project')!
@@ -57,7 +57,13 @@ it('freezes project environment in the envelope and grant and ignores later proj
   detail = host.engine.saveTaskEnvelope(detail.task.id, { expected_version: detail.task.version, working_directory: process.cwd(), runtime: 'agent_profiles', tools: ['native'], external_data: 'test only', max_workers: 1 }, identity())
   const envelope = structuredClone(detail.envelope)
   projects.saveEnvironment(project.id, { expected_version: 2, environment: { kind: 'local' } }, identity())
+  expect(() => host.engine.approveTaskStage(detail.task.id, { expected_version: detail.task.version, stage: 'execution',
+    target_hash: detail.envelope!.hash, decision: 'approve' }, identity())).toThrow('环境')
+  expect(host.engine.taskGroup(detail.task.id, 'local-owner').grant).toBeUndefined()
+  projects.saveEnvironment(project.id, { expected_version: 3, environment: docker() }, identity())
   detail = host.engine.approveTaskStage(detail.task.id, { expected_version: detail.task.version, stage: 'execution', target_hash: detail.envelope!.hash, decision: 'approve' }, identity())
+  projects.saveEnvironment(project.id, { expected_version: 4, environment: { kind: 'local' } }, identity())
+  detail = host.engine.taskGroup(detail.task.id, 'local-owner')
   expect(detail.envelope).toEqual(envelope); expect(detail.grant?.scope.environment).toEqual(docker())
   expect(host.store.cluster.projects.get(project.id)?.environment).toEqual({ kind: 'local' })
 })
@@ -112,7 +118,40 @@ it.runIf(process.platform === 'win32')('round-trips empty, quoted, Unicode and l
     const args = vi.mocked(spawn).mock.calls[0]![1]!
     const output = execFileSync(process.execPath, args.slice(5), { encoding: 'utf8', windowsHide: true, env: { ...process.env, CONDA_PREFIX: 'selected-environment' } })
     expect(JSON.parse(output)).toEqual({ args: values, prefix: 'selected-environment' })
+    expect(condaRuntimeIdentity(launched)).toBeUndefined()
+    expect(existsSync(join(dirname(args[5]!), 'runtime.json'))).toBe(false)
   } finally { await cleanupEnvironmentProcess(launched) }
+})
+it.runIf(process.platform === 'win32')('binds ACP diagnostics to the inner Windows Conda PID only for this launch', async () => {
+  vi.mocked(spawn).mockReturnValue(Object.assign(new EventEmitter(), { pid: 42 }) as any)
+  const before = Date.now()
+  const launched = spawnEnvironment(process.execPath, ['-e', 'console.log(JSON.stringify({pid:process.pid,at:Date.now()}))', '--', 'acp'],
+    { cwd: process.cwd() }, { kind: 'conda', executable: process.execPath, prefix: resolve('space prefix') })
+  const args = vi.mocked(spawn).mock.calls[0]![1]!
+  const path = join(dirname(args[5]!), 'runtime.json')
+  try {
+    expect(condaRuntimeIdentity(launched)).toBeUndefined()
+    const actual = JSON.parse(execFileSync(process.execPath, args.slice(5), { encoding: 'utf8', windowsHide: true }))
+    const identity = condaRuntimeIdentity(launched)
+    expect(identity).toEqual({ pid: actual.pid, startedAt: expect.any(Number) })
+    expect(identity!.startedAt).toBeGreaterThanOrEqual(before)
+    expect(identity!.startedAt).toBeLessThanOrEqual(actual.at)
+    const raw = readFileSync(path, 'utf8'), valid = JSON.parse(raw)
+    for (const changes of [{ token: 'wrong-launch' }, { pid: 42 }, { pid: -1 }, { pid: '123' },
+      { startedAt: before - 1 }, { startedAt: actual.at + 60_000 }]) {
+      writeFileSync(path, JSON.stringify({ ...valid, ...changes }))
+      expect(condaRuntimeIdentity(launched)).toBeUndefined()
+    }
+    for (const invalid of ['{', raw.padEnd(161)]) {
+      writeFileSync(path, invalid)
+      expect(condaRuntimeIdentity(launched)).toBeUndefined()
+    }
+    writeFileSync(path, raw)
+    linkSync(path, join(dirname(path), 'alias.json'))
+    expect(condaRuntimeIdentity(launched)).toBeUndefined()
+  } finally { await cleanupEnvironmentProcess(launched) }
+  expect(condaRuntimeIdentity(launched)).toBeUndefined()
+  expect(existsSync(path)).toBe(false)
 })
 it('launches native processes through Conda or Docker with argument boundaries and owns Docker cleanup', async () => {
   const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() })

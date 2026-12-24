@@ -1,4 +1,3 @@
-import { currentItems } from './memory-source.ts'
 /** Host-owned memory lifecycle: original retention, scoped retrieval, master compaction and explicit cross-ticket handoffs. */
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
@@ -9,7 +8,8 @@ import type { ReasoningConfiguration } from './configuration-model.ts'
 import { digest } from './engine.ts'
 import { ClusterError, type CommandIdentity, type TaskGroup } from './model.ts'
 import { appendMemory } from './memory-store.ts'
-import { memorySubject, seedConversationMemory, type MemorySubject } from './memory-source.ts'
+import { contextPlan } from './formal-plan.ts'
+import { currentItems, memorySubject, seedConversationMemory, type MemorySubject } from './memory-source.ts'
 import { callMemory, memoryError, MemoryFailure } from './memory-call.ts'
 import { MEMORY_OUTPUT_LIMIT, MEMORY_BATCH_CHARS, MEMORY_INSTRUCTIONS, MASTER_MEMORY_SCOPE, MemoryOutputSchema,
   type MemoryContext, type MemoryEntry, type MemoryJob, type MemorySummary, type MemoryView } from './memory-model.ts'
@@ -67,13 +67,14 @@ export class TaskMemory {
       if (!this.store.get('cluster-report-backfill:' + id)) {
         for (const row of this.store.db.prepare("SELECT value FROM ticket WHERE json_extract(value,'$.cluster.taskGroupId')=?").all(id)) {
           const ticket = JSON.parse(String(row.value)) as Ticket
+          if (group.memory_boundary !== undefined && !group.ticket_ids.includes(ticket.id)) continue
           for (const assignment of ticket.assignments) if (assignment.report) appendMemory(this.store.memory,
             { task_group_id: id, scope: ticket.id, key: 'historical-report:' + assignment.id, kind: 'worker.report', actor: 'runtime', role: ticket.cluster!.role,
               trust: 'context', content: JSON.stringify(assignment.report), at: assignment.report.at, source_ids: [], ticket_id: ticket.id, assignment_id: assignment.id })
         }
         this.store.set('cluster-report-backfill:' + id, true)
       }
-      if (hadOriginals) return
+      if (hadOriginals || group.memory_boundary !== undefined) return
       const record = (key: string, kind: string, content: string, at: string, trust: 'user' | 'context') => appendMemory(this.store.memory,
         { task_group_id: id, scope: '', key, kind, actor: trust === 'user' ? group.owner : 'host', trust, content, at, source_ids: [] })
       record('goal', 'user.goal', group.goal, group.created_at, 'user')
@@ -190,6 +191,8 @@ export class TaskMemory {
       }
       if (!reachable(target.cluster!.stepId)) throw new ClusterError(403, 'memory_dependency', '接收工作项必须在当前计划中依赖来源工作项。')
       const entries = this.originals(group.id, [...new Set(request.source_ids)])
+      if (entries.some(entry => entry.seq <= (group.memory_boundary ?? 0)))
+        throw new ClusterError(409, 'memory_stale', '旧计划的记忆不能交接给新工作项，请选择生效版本的资料。')
       if (entries.some(entry => entry.scope !== source.id && entry.scope !== '')) throw new ClusterError(403, 'memory_scope', '交接引用包含其他工作项的私有记录。')
       if (entries.some(entry => entry.superseded_by)) throw new ClusterError(409, 'memory_stale', '交接引用包含已被替换的会议结论，请选择当前版本。')
       const job: MemoryJob = { id: randomUUID(), task_group_id: id, kind: 'handoff', scope: target.id, state: 'queued', source_ids: entries.map(entry => entry.seq),
@@ -231,7 +234,13 @@ export class TaskMemory {
         if (source.kind === 'handoff') references.push(...source.source_ids)
       }
       const shared = granted.has(seq)
-      if (entry.scope && entry.scope !== ticketId && !shared) throw new ClusterError(403, 'memory_scope', '此工作项没有该原文的交接授权。')
+      const hiddenSource = entry.source_ids.some(id => {
+        const source = this.store.memory.entries.get(id)
+        return !source || source.seq <= (group.memory_boundary ?? 0) || source.meeting_id || source.superseded_by || source.actor === 'meeting'
+      })
+      if (entry.seq <= (group.memory_boundary ?? 0) || entry.meeting_id || entry.superseded_by ||
+        entry.actor === 'meeting' || hiddenSource || entry.scope && entry.scope !== ticketId && !shared)
+        throw new ClusterError(403, 'memory_scope', '此工作项没有该原文的交接授权。')
     }
     return entry
   }
@@ -257,18 +266,35 @@ export class TaskMemory {
     if (ticketId) this.ticket(group, ticketId)
     this.seed(id)
     const summaries: MemorySummary[] = [], pending: MemoryEntry[] = []
+    const plan = contextPlan(this.store, group)
+    // A closed meeting cannot retract old native prompts. Bind a new context to the adopted revision.
+    const floor = group.memory_boundary ?? 0
+    const visible = (entry: MemoryEntry) => entry.seq > floor && !entry.superseded_by &&
+      !(ticketId && (entry.meeting_id || entry.actor === 'meeting' || entry.kind === 'conversation.context' ||
+        plan?.generated_by && ['user.goal', 'plan'].includes(entry.kind)))
+    const validSource = (seq: number) => {
+      const entry = this.store.memory.entries.get(seq)
+      return !!entry && visible(entry) && entry.task_group_id === id
+    }
     for (const scope of ticketId ? ['', ticketId] : [MASTER_MEMORY_SCOPE]) {
       const summary = this.store.memory.summaries.latest(id, scope)
       const segments = summary ? this.segments(summary) : []
-      summaries.push(...segments)
-      pending.push(...this.store.memory.entries.pending(id, scope === MASTER_MEMORY_SCOPE ? undefined : scope, segments, Number.MAX_SAFE_INTEGER))
+      for (const segment of segments) {
+        if (!ticketId) { summaries.push(segment); continue }
+        const items = segment.items.filter(item => item.source_ids.every(validSource))
+        summaries.push(items.length === segment.items.length ? segment : { ...segment, items,
+          source_ids: [...new Set(items.flatMap(item => item.source_ids))], hash: digest({ items }) })
+      }
+      const originals = this.store.memory.entries.pending(id, scope === MASTER_MEMORY_SCOPE ? undefined : scope, segments, Number.MAX_SAFE_INTEGER)
+      pending.push(...originals.filter(entry => visible(entry) && (!entry.source_ids.length || entry.source_ids.every(validSource))))
     }
     // Native runtimes carry and compact their own transcript; never trim task history at a fixed character budget.
-    const conclusionSeq = this.store.db.prepare("SELECT MAX(seq) AS seq FROM cluster_memory_entry WHERE group_id=? AND entry_key GLOB 'meeting:*'").get(id)?.seq
+    const conclusionSeq = !ticketId && this.store.db.prepare("SELECT MAX(seq) AS seq FROM cluster_memory_entry WHERE group_id=? AND entry_key GLOB 'meeting:*' AND seq>?").get(id, floor)?.seq
     const recent = pending.sort((a, b) => a.seq - b.seq)
     const grant = group.grant_id && this.store.cluster.grants.get(group.grant_id)
     const activeScope = !ticketId || group.ticket_ids.includes(ticketId) && !this.store.tickets.get(ticketId)?.ended
-    return { schema_version: 1, task_group_id: id, ...(conclusionSeq ? { conclusion_seq: Number(conclusionSeq) } : {}), ...ticketId ? { ticket_id: ticketId } : {}, trust: 'context', goal: group.goal,
+    return { schema_version: 1, task_group_id: id, ...(conclusionSeq ? { conclusion_seq: Number(conclusionSeq) } : {}), ...ticketId ? { ticket_id: ticketId } : {}, trust: 'context',
+      goal: plan?.goal ?? group.goal, ...(group.memory_boundary !== undefined ? { effective_plan: plan?.hash ?? 'replanning:' + floor } : {}),
       authoritative_state: { version: group.version, stage: group.stage, plan_hash: this.store.cluster.plans.get(group.plan_id ?? '')?.hash,
         execution_scope_approved: !!grant && !grant.revoked_at && !ended(group) && activeScope }, summaries, recent,
       omitted: pending.length - recent.length, complete: pending.length === recent.length, read: 'task-groups/' + id + '/memory' }
@@ -291,6 +317,10 @@ export class TaskMemory {
       job.state = 'cancelled'; this.store.memory.jobs.save(job); return
     }
     const group = this.subject(job.task_group_id)
+    const floor = this.store.cluster.groups.get(group.id)?.memory_boundary ?? 0
+    if (job.source_ids.some(id => id <= floor)) {
+      job.state = 'cancelled'; this.store.memory.jobs.save(job); return
+    }
     if (ended(group) && !(group.stage === 'completed' && job.kind === 'compact')) { this.cancel(group.id); return }
     job.state = 'running'; this.store.memory.jobs.save(job)
     const entries = this.originals(group.id, job.source_ids), base = job.base_id ? this.store.memory.summaries.get(job.base_id) : undefined
@@ -333,7 +363,7 @@ export class TaskMemory {
       if (signal.aborted) return
       const receipt = this.store.memory.jobs.get(jobId)
       if (!receipt || receipt.state !== 'running') return
-      if (job.parent_job_id && generation() !== started) {
+      if (job.parent_job_id && generation() !== started || (this.store.cluster.groups.get(group.id)?.memory_boundary ?? 0) !== floor) {
         receipt.state = 'cancelled'; this.store.memory.jobs.save(receipt); return
       }
       receipt.raw_output = result.output; this.store.memory.jobs.save(receipt)

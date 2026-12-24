@@ -1,10 +1,20 @@
 /** Invocation-local projections; only fingerprints are persisted after a successful same-thread call. */
 import { digest } from './engine.ts'
-export const NATIVE_CONTEXT_DELTA_PROTOCOL = 'native_context_delta v1：省略字段沿用同线程已确认值；先清除 cleared_fields 的 JSON Pointer，再应用本次字段。removed_file_ids 删除文件索引。results 按各路径 offset 替换/追加本次数组，length 为完整结果长度，truncate_to 删除旧尾部；空增量不是撤销。reset_results 开始新的 input_id 结果账本。transcript 按条目 index 增量下发，未列出的前序发言沿用同线程已确认记录，空数组表示无新增发言；omitted_before 表示全量同步窗口前省略的更早条目，truncated_range 表示该区间因超长未内联。dependencies 与 delivery_candidates 每轮为完整身份/版本索引，report_continued、report_text_continued 或 report_projection_continued 仅沿用同一身份的已确认正文；worker_bodies.removed 撤回旧正文，不能按数组位置复用。权限、当前输入和允许控制始终以本轮宿主提供值为准。'
+const COMMON = 'native_context_delta v1：省略字段沿用同线程已确认值，先清除 cleared_fields 的 JSON Pointer，再应用本次字段。removed_file_ids 删除文件索引。results 按各路径 offset 替换/追加数组，length 为完整长度，truncate_to 删除旧尾部，空增量不是撤销。reset_results 开始新的 input_id 结果账本。权限、当前输入和允许控制始终以本轮宿主提供值为准。'
+const MEETING = 'transcript 按 index 续接，空数组表示无新增发言。resync 重置窗口，omitted_before 为更早条目，truncated_range 为超长省略区间。shared_evidence 按 id 更新，removed_evidence_ids 撤回旧证据。'
+const WORKER = 'dependencies 与 delivery_candidates 每轮为完整身份/版本索引，report_continued、report_text_continued 或 report_projection_continued 仅沿用同一身份的已确认正文。worker_bodies.removed 撤回旧正文，不能按数组位置复用。'
+export const NATIVE_CONTEXT_DELTA_PROTOCOL = COMMON + MEETING + WORKER
+/** Only host-selected data projections need their delivery instructions. This never changes tool policy. */
+export function contextDeltaProtocol(value?: Record<string, unknown>) {
+  if (value?.purpose === 'meeting') return COMMON + MEETING
+  if (value?.worker_authorization || value?.dependencies || value?.delivery_candidates) return COMMON + WORKER
+  return COMMON
+}
 export interface ContextDelivery {
   version: 1; fields: Record<string, string>; files: Record<string, string>
   input_id?: string; results: Record<string, string[]>; worker_bodies?: Record<string, string>; worker_collections?: string[]
   transcript?: { last_index: number; last_hash: string }
+  evidence?: Record<string, string>
 }
 const TRANSCRIPT_INITIAL_WINDOW = 18
 const TRANSCRIPT_MAX_DELTA_ITEMS = 64
@@ -12,7 +22,8 @@ const TRANSCRIPT_MAX_DELTA_CHARS = 120_000
 const instructions = ['instruction', 'reporting_instruction', 'title_instruction', 'delivery_instruction', 'execution_instruction',
   'history_reference_instruction', 'stopped_task_instruction', 'control_instructions']
 const blocks = ['work_items', 'work_item', 'plan_projection', 'delivery', 'project_memory', 'current_plan', 'execution_scope', 'skill_capability',
-  'project_probe_capability', 'planning_web_capability', 'working_directory', 'current_draft', 'task', 'conversation']
+  'project_probe_capability', 'planning_web_capability', 'working_directory', 'current_draft', 'draft_review', 'task', 'conversation',
+  'available_agents', 'previous_plan', 'previous_goal', 'previous_constraints', 'previous_deliverables', 'previous_approach']
 const results = ['history_results', 'skill_results', 'project_probe_results', 'planning_web_results', 'inspection_results', 'worker_original_results', 'native_file_context/results']
 const get = (value: Record<string, any>, path: string) => path.split('/').reduce((object, key) => object?.[key], value)
 function set(value: Record<string, any>, path: string, item: unknown) {
@@ -32,7 +43,8 @@ export function prepareContextDelta(value: Record<string, any>, previous: Contex
   for (const path of new Set([...paths, ...Object.keys(previous?.fields ?? {})])) {
     const item = get(value, path), pointer = '/' + path
     if (item === undefined) { if (previous?.fields[path]) cleared.push(pointer); continue }
-    const hash = digest(item); current.fields[path] = hash
+    const hash = path === 'current_draft' || path === 'draft_review' ? digest([value.current_draft_version, item]) : digest(item)
+    current.fields[path] = hash
     if (previous?.fields[path] === hash) set(value, path, undefined)
     else if (previous?.fields[path] && empty(item)) cleared.push(pointer)
   }
@@ -74,6 +86,16 @@ export function prepareContextDelta(value: Record<string, any>, previous: Contex
     set(value, path, list.slice(offset))
     delta.results ??= {}
     delta.results['/' + path] = { offset, length: hashes.length, ...(hashes.length < before.length ? { truncate_to: hashes.length } : {}) }
+  }
+  if (value.purpose === 'meeting') {
+    const evidence = value.shared_evidence
+    if (Array.isArray(evidence) && evidence.every(row => typeof row?.id === 'string' && !!row.id)
+      && new Set(evidence.map(row => row.id)).size === evidence.length) {
+      const hashes = current.evidence = Object.fromEntries(evidence.map(row => [row.id, digest(row)]))
+      value.shared_evidence = evidence.filter(row => previous?.evidence?.[row.id] !== hashes[row.id])
+    }
+    const removed = Object.keys(previous?.evidence ?? {}).filter(id => !current.evidence || !Object.hasOwn(current.evidence, id))
+    if (removed.length) delta.removed_evidence_ids = removed
   }
   if (value.purpose === 'meeting' && Array.isArray(value.transcript)) {
     const list = value.transcript

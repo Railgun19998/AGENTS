@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path'
 import { z } from 'zod'
 import * as checks from '../src/cluster/meeting-check.ts'
 import { clusterHost } from './fixtures/cluster.ts'
+import { fixtureDirectory, planFor, reviewPlan } from './fixtures/meeting-plan.ts'
 import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import { ClusterSettings } from '../src/cluster/configuration.ts'
 import { PLANNER_DEFAULT_INSTRUCTIONS } from '../src/cluster/agent-defaults.ts'
@@ -11,7 +12,7 @@ import { MEETING_PROTOCOL_INSTRUCTIONS } from '../src/cluster/meetings.ts'
 import { agentInstructions } from '../src/executor/adapters/agent-instructions.ts'
 import { codexChatSchema } from '../src/executor/adapters/codex-chat-schema.ts'
 import { extendHostEnvelope } from '../src/executor/adapters/host-envelope.ts'
-import { OutputFormat, OutputFormatError } from '../src/executor/adapters/output-format.ts'
+import { formattedRun, meetingOutputReminder, OutputFormat, OutputFormatError } from '../src/executor/adapters/output-format.ts'
 import { PlanningProbeActionSchema } from '../src/cluster/planning-probe.ts'
 import { PlanningWebActionSchema } from '../src/cluster/planning-web.ts'
 import { HistoryQuerySchema } from '../src/cluster/history.ts'
@@ -328,7 +329,137 @@ describe('meeting autonomous speaking and termination', () => {
     expect(m.draft_version).toBe(1)
     expect(m.draft_author).toBe('orchestrator')
     expect(m.draft_history).toHaveLength(1)
-    expect(m.remaining).toBe(5)
+    expect(m.budget).toBe(10)
+    expect(m.remaining).toBe(9)
+  })
+
+  it.each(['joint', 'consult'] as const)('calls the actual peer for %s even if the first speaker tries to close', async participation => {
+    const calls: string[] = []
+    host = clusterHost({ run: async (role, input, schema, _signal, config) => {
+      calls.push(role)
+      const ctx = JSON.parse(input)
+      expect(ctx.peer_available).toBe(true)
+      expect(config?.context_protocol).toContain('明确要求共同讨论选 joint')
+      const wrapped = schema as any
+      expect(wrapped.properties.response.anyOf[0].required).toEqual(['text', 'next', 'draft', 'review', 'participation'])
+      return reply({ response: role === 'orchestrator'
+        ? { text: '请规划独立核查依赖。', next: 'ready', draft: '草稿', review: 'none', participation }
+        : { text: '依赖和回滚边界已经核实。', next: 'ready', draft: '', review: 'agree', participation } })
+    } })
+    const { body } = await post('meetings', { project_id, text: participation === 'joint' ? '请你们两位一起讨论部署路线' : '设计跨系统部署与回滚方案' })
+    const m = await waitState(body.id, 'ready')
+    expect(calls).toEqual(['orchestrator', 'planner'])
+    expect(m.entries[1]).toMatchObject({ participation, next: 'peer' })
+    expect(m.remaining).toBe(8)
+  })
+
+  it('requires the planner to confirm revised scope after a joint request without mentions, even on ready + resolved', async () => {
+    const calls: string[] = []
+    let approve!: () => void
+    const confirmation = new Promise<void>(resolve => { approve = resolve })
+    host = clusterHost({ run: async (role, input) => {
+      calls.push(role)
+      if (calls.length === 1) return reply({ text: '请核对试验数据保护方案。', next: 'ready', draft: '覆盖源数据', participation: 'joint', review: 'none' })
+      if (calls.length === 2) return reply({ text: '应保留原始数据。', next: 'ready', draft: '', participation: 'auto', review: 'disagree' })
+      if (calls.length === 3) return reply({ text: '已改为副本。', next: 'ready', draft: '只写副本', participation: 'auto', review: 'resolved' })
+      expect(JSON.parse(input)).toMatchObject({ current_draft: '只写副本', current_draft_version: 2, unresolved: ['应保留原始数据。'] })
+      await confirmation
+      return reply({ text: '新版已保护原数据。', next: 'ready', draft: '', participation: 'auto', review: 'agree' })
+    } })
+    const { body } = await post('meetings', { project_id, text: '请总控和规划共同讨论试验数据处理方案，核查后再定稿。' })
+    try {
+      await vi.waitFor(() => expect(calls).toEqual(['orchestrator', 'planner', 'orchestrator', 'planner']))
+      const active = get(body.id)
+      expect(active).toMatchObject({ state: 'discussing', speaker: 'planner', draft_version: 2,
+        pending_objections: [{ author: 'planner', version: 1, response_version: 2 }] })
+      expect(active.entries.at(-1)?.next).toBe('peer')
+      expect((await post('meetings/' + body.id, { action: 'finalize', expected_version: active.version })).status).toBe(409)
+    } finally { approve() }
+    const final = await waitState(body.id, 'ready')
+    expect(final.unresolved).toBeUndefined()
+    expect(final.reviews?.map(v => [v.version, v.author, v.verdict])).toEqual([[1, 'planner', 'disagree'], [2, 'planner', 'agree']])
+    expect(final.remaining).toBe(6)
+  })
+
+  it('respects explicit solo intent and a genuine need for user input ahead of an invitation', async () => {
+    const calls: string[] = []
+    host = clusterHost({ run: async role => {
+      calls.push(role)
+      return reply(calls.length === 1
+        ? { text: '总控独立答复。', next: 'peer', draft: '', participation: 'solo', review: 'none' }
+        : { text: '请先决定预算。', next: 'user', draft: '', participation: 'joint', review: 'none' })
+    } })
+    const single = await post('meetings', { project_id, text: '只由总控回答，不要讨论。' })
+    await waitState(single.body.id, 'idle')
+    const decision = await post('meetings', { project_id, text: '请讨论预算方案' })
+    await waitState(decision.body.id, 'waiting')
+    expect(calls).toEqual(['orchestrator', 'orchestrator'])
+  })
+
+  it('accepts native permission denials without a model repair or additional invitation', async () => {
+    const correct = vi.fn()
+    const run = vi.fn<Reasoner['run']>(async (_role, _input, schema, signal, config) => {
+      expect(meetingOutputReminder(schema)).toContain('draft、review、participation')
+      return formattedRun(schema, signal, 2000, config, undefined, async () => ({
+        ...reply({ text: '工具权限未获批准。', next: 'user', draft: '' }), native_output: false,
+      }), correct)
+    })
+    host = clusterHost({ run })
+    const { body } = await post('meetings', { project_id, text: '@总控 @规划 核查方案' })
+    const room = await waitState(body.id, 'waiting')
+    expect(room.entries.at(-1)?.text).toBe('工具权限未获批准。')
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(correct).not.toHaveBeenCalled()
+  })
+
+  it('returns a material objection to its originator with no draft, without letting the respondent close it', async () => {
+    const replies = [
+      { text: '基于 A，核对风险。', next: 'peer', participation: 'joint', review: 'none' },
+      { text: 'A 会覆盖原始数据。', next: 'done', review: 'disagree' },
+      { text: '改为写入副本。', next: 'done', review: 'resolved' },
+      { text: '已核对副本路径，不会修改原始数据。', next: 'done', review: 'agree' },
+    ]
+    const calls: string[] = []
+    host = clusterHost({ run: async (role, input) => {
+      calls.push(role)
+      if (calls.length === 4) expect(JSON.parse(input).pending_objections).toEqual([
+        { author: 'planner', version: null, entry_index: 2, response_index: 3, response_version: null, unresolved_index: 0 },
+      ])
+      return reply({ ...replies.shift(), draft: '' })
+    } })
+    const { body } = await post('meetings', { project_id, text: '@总控 请与规划一起讨论，无需草稿。' })
+    const m = await waitState(body.id, 'idle')
+    expect(calls).toEqual(['orchestrator', 'planner', 'orchestrator', 'planner'])
+    expect(m.unresolved).toBeUndefined()
+    expect(m.draft).toBeUndefined()
+  })
+
+  it('keeps objections open through budget, summary and self-revision until the originator reviews the version seen', async () => {
+    const replies = [
+      { text: 'v1', next: 'ready', draft: '草稿一' },
+      { text: '写入范围过宽', next: 'ready', draft: '', review: 'disagree' },
+      { text: '修复完成', next: 'ready', draft: '草稿二', review: 'resolved' },
+      { text: '总结', next: 'ready', draft: '', review: 'resolved' },
+      { text: '调整写入范围', next: 'ready', draft: '草稿三', review: 'agree' },
+      { text: '已核对三版', next: 'ready', draft: '', review: 'resolved' },
+      { text: '写入范围符合要求', next: 'ready', draft: '', review: 'agree' },
+    ]
+    const calls: string[] = []
+    host = clusterHost({ run: async role => { calls.push(role); return reply(replies.shift()) } })
+    const { body } = await post('meetings', { project_id, text: '@总控 @规划 审查写入范围', budget: 3 })
+    const paused = await waitState(body.id, 'paused')
+    expect(paused).toMatchObject({ remaining: 0, budget: 3, end_reason: 'budget_exhausted', unresolved: ['写入范围过宽'],
+      pending_objections: [{ author: 'planner', version: 1, response_version: 2 }] })
+    expect((await post('meetings/' + body.id, { action: 'finalize', expected_version: paused.version })).status).toBe(409)
+    await post('meetings/' + body.id, { action: 'summarize', expected_version: paused.version })
+    const summary = await waitState(body.id, 'paused')
+    expect(summary.unresolved).toEqual(['写入范围过宽'])
+    await post('meetings/' + body.id, { action: 'continue', expected_version: summary.version })
+    const final = await waitState(body.id, 'ready')
+    expect(calls).toEqual(['orchestrator', 'planner', 'orchestrator', 'orchestrator', 'planner', 'orchestrator', 'planner'])
+    expect(final.pending_objections).toBeUndefined()
+    expect(final.draft_version).toBe(3)
+    expect(final.entries.at(-1)).toMatchObject({ review: 'agree', reviewed_version: 3 })
   })
 
   it('2) no @ + master returns user => planner call count is 0 and state is waiting', async () => {
@@ -520,7 +651,9 @@ describe('meeting autonomous speaking and termination', () => {
     expect(meetingCalls.includes('orchestrator')).toBe(false)
     expect(m.auto_returned).toBe(true)
     const note = host.orchestrator.conversations.page(convId, owner).messages.find(msg => msg.meeting_id === meetingId)
-    expect(note?.text).toContain('核查结论：当前架构满足性能要求。')
+    expect(note?.text).toContain('已独立核查 metrics.txt，p99=35ms 满足要求。')
+    expect(note?.text).not.toContain(m.draft!)
+    expect(m.draft).toContain('核查结论：当前架构满足性能要求。')
 
     // Also verify planner returning next=done on invite_planner auto-returns text conclusion!
     const inv2 = host.orchestrator.meetings.inviteFromMaster({
@@ -547,9 +680,7 @@ describe('meeting autonomous speaking and termination', () => {
     let releaseOld!: () => void
     const run = vi.fn<Reasoner['run']>(async (_role, input) => {
       const ctx = JSON.parse(input)
-      if (ctx.mode === 'plan' && ctx.purpose !== 'meeting') {
-        return reply({ title: '正式计划', steps: [{ id: 's1', role: 'analyst', title: '核验', acceptance: '通过', depends_on: [] }] })
-      }
+      if (ctx.purpose === 'meeting_plan') return reply(planFor('核验方案 B'))
       if (ctx.transcript.length === 1) {
         await new Promise<void>(r => { releaseOld = r })
         return reply({ text: '迟到的旧回复', next: 'ready', draft: '迟到的旧草稿' })
@@ -571,13 +702,15 @@ describe('meeting autonomous speaking and termination', () => {
     expect(afterLate.entries.some(e => e.text === '迟到的旧回复')).toBe(false)
     expect(afterLate.draft_history?.some(d => d.content === '迟到的旧草稿')).toBe(false)
 
-    // Confirm transfers into runtime and freezes confirmed_draft
-    const confirmed = await post(`meetings/${afterLate.id}`, { action: 'confirm', expected_version: afterLate.version })
+    host.store.cluster.projects.save({ ...host.store.cluster.projects.get(project_id)!, working_directory: fixtureDirectory })
+    const review = await reviewPlan(host, afterLate)
+    expect(host.store.cluster.groups.list()).toHaveLength(0)
+    const confirmed = await post(`meetings/${afterLate.id}`, review)
     expect(confirmed.status).toBe(200)
     expect(confirmed.body.state).toBe('transferred')
     expect(confirmed.body.confirmed_draft?.content).toBe('有效新草稿 B')
-    await vi.waitFor(() => expect(host!.store.cluster.groups.get(confirmed.body.task_id)?.stage).toBe('awaiting_plan_approval'))
-    expect(host.store.cluster.groups.get(confirmed.body.task_id)?.grant_id).toBeUndefined()
+    expect(host!.store.cluster.groups.get(confirmed.body.task_id)?.stage).toBe('waiting_input')
+    expect(host.store.cluster.groups.get(confirmed.body.task_id)?.grant_id).toBeTruthy()
 
     // Subsequent mutations rejected
     const mutateAfterConfirm = await post(`meetings/${afterLate.id}`, { action: 'send', expected_version: confirmed.body.version, text: '再改一下' })

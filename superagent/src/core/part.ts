@@ -15,6 +15,7 @@ export interface EngineOptions {
   prepareTicket?: (ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>) => Ticket
   authorizeExecution?: (ticket: Ticket) => void
   clusterExecution?: {
+    active?(assignmentId: string): boolean
     prepare(plan: import('../cluster/model.ts').PlanRevision, scope: import('../cluster/model.ts').ExecutionScope): import('../cluster/model.ts').ExecutionBinding[]
     validate(ticket: Ticket, envelope: import('../cluster/model.ts').ExecutionEnvelope): void
     blocked?(task: import('../cluster/model.ts').TaskGroup): void

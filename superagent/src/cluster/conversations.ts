@@ -34,6 +34,7 @@ import { saveConversationMessage } from './conversation-store.ts'
 import { getOutputInput } from './assistant-messages.ts'
 import { ConsultAgentsActionSchema, WaitConsultationsActionSchema, CONSULTATION_PROTOCOL, MAX_PARALLEL_CONSULTATIONS, MAX_TOTAL_CONSULTATIONS, purgeConsultations, type Consultation, type Consultations } from './consultations.ts'
 import type { Meetings } from './meetings.ts'
+import { executionTeam } from './formal-plan.ts'
 
 export interface Conversation {
   id: string; owner: string; title: string; project_id?: string; created_at: string; updated_at: string; next_seq: number
@@ -73,7 +74,7 @@ export interface ConversationPage { conversation: Conversation; messages: Conver
   next_revision?: number; next_tool?: number; incremental?: boolean; has_more?: boolean; reset_tools?: boolean }
 export interface ChatInput { text: string; attachment_ids?: string[]; reference_attachment_ids?: string[]; permission_mode?: PermissionMode; network_access?: boolean; delivery?: 'auto' | 'queue' | 'steer' }
 export interface StartConversation extends ChatInput { project_id?: string; mode?: 'chat' | 'plan'; permission_mode?: z.infer<typeof PermissionModeSchema> }
-export interface ConversationTaskInput extends ChatInput { project_id?: string; permission_mode?: z.infer<typeof PermissionModeSchema> }
+export interface ConversationTaskInput extends ChatInput { project_id?: string; permission_mode?: z.infer<typeof PermissionModeSchema>; source_message_id?: string }
 const TeamRequest = z.object({ action: z.literal('request_team'), reason: z.string().trim().min(1).max(1000) }).strict()
 const InvitePlannerActionSchema = z.object({
   action: z.literal('invite_planner'),
@@ -82,7 +83,7 @@ const InvitePlannerActionSchema = z.object({
   attachment_ids: AttachmentIds.optional(),
   budget: z.number().int().min(2).max(12).optional(),
 }).strict()
-const INVITE_PLANNER_PROTOCOL = '主动邀请规划协议：遇到方案取舍、技术路线权衡或重大设计分歧，且规划 Agent 可用时，可返回 action=invite_planner（填写 topic 与可选 focus、attachment_ids、budget）。宿主会在会议室创建或复用关联讨论并在原对话展示会议入口和停止按钮，不抢占用户界面；会议结论会作为非授权参考资料返回原对话，正式计划和范围变更仍由用户确认。用户明确要求“自己完成”“不要讨论”时不得发起邀请。'
+const INVITE_PLANNER_PROTOCOL = '使用 action=invite_planner 时填写 topic 和需要规划独立核查的具体 focus，按需提供 attachment_ids。用户指定发言上限时填写 budget，未指定则省略。宿主创建或复用关联会议，在原对话展示入口和停止按钮。结论仅供参考，正式计划和范围变更仍由用户确认。用户明确要求“自己完成”“不要讨论”时不得发起邀请。'
 const chats = family<Conversation>('master-chat:')
 const messages = family<ConversationMessage, [string, string]>('master-chat-message:')
 interface ChatReceipt { id: string; sent_message_id?: string }
@@ -90,7 +91,7 @@ const commands = family<ChatReceipt & { hash: string }, [string, string]>('maste
 const messageSchema = z.object({ text: z.string().trim().min(1).max(16000), attachment_ids: AttachmentIds.optional(), reference_attachment_ids: AttachmentIds.optional(),
   delivery: z.enum(['auto', 'queue', 'steer']).optional(), permission_mode: PermissionModeSchema.optional(), network_access: z.boolean().optional() }).strict()
 const startSchema = messageSchema.extend({ project_id: z.string().min(1).optional(), mode: z.enum(['chat', 'plan']).optional(), permission_mode: PermissionModeSchema.optional() })
-const taskSchema = messageSchema.extend({ project_id: z.string().min(1).optional(), permission_mode: PermissionModeSchema.optional() })
+const taskSchema = messageSchema.extend({ project_id: z.string().min(1).optional(), permission_mode: PermissionModeSchema.optional(), source_message_id: z.string().min(1).optional() })
 
 /** Project purge also owns its independent conversations; soft deletion retains them. */
 export function purgeConversations(store: Store, projectId: string, owner: string): void {
@@ -280,6 +281,11 @@ export class Conversations {
     const key = messages(id, messageId), message = this.store.get(key)
     if (!message) throw new ClusterError(404, 'message_missing', '消息不存在。')
     return this.coordinator.steer(id, message, input, identity, taskSteering(this.store), {
+      beforeSend: () => {
+        const current = this.rows(id).find(row => row.state === 'running')
+        if (current && !this.canSteer(message, current))
+          throw new ClusterError(409, 'steer_scope', '权限或联网范围不同，请保留排队，按此条消息的权限单独处理。')
+      },
       read: () => this.store.get(key)!,
       save: result => this.store.atomic(() => {
         this.saveMessage(result)
@@ -316,7 +322,7 @@ export class Conversations {
       const at = new Date().toISOString(), chat: Conversation = { id: randomUUID(), owner: identity.actor, title: request.text.slice(0, 80),
         project_id: request.project_id, created_at: at, updated_at: at, next_seq: 0 }
       this.store.set(chats(chat.id), chat)
-      if (request.mode === 'plan') this.plan(chat.id, { text: request.text, attachment_ids: request.attachment_ids, permission_mode: request.permission_mode },
+      if (request.mode === 'plan') this.plan(chat.id, { text: request.text, attachment_ids: request.attachment_ids, permission_mode: request.permission_mode, network_access: request.network_access },
         { ...identity, idempotency_key: 'chat-start-plan:' + digest(identity.idempotency_key) })
       else { this.pinRules(chat.id); return { id: chat.id, sent_message_id: this.add(chat, request) } }
       return chat.id
@@ -346,6 +352,10 @@ export class Conversations {
     }))
     return { ...this.page(id, identity.actor), sent_message_id: receipt.sent_message_id }
   }
+  private canSteer(message: ConversationMessage, running: ConversationMessage) {
+    return (message.network_access ?? true) === (running.network_access ?? true)
+      && (message.permission_mode ?? 'ask') === (running.permission_mode ?? 'ask')
+  }
   private add(chat: Conversation, input: ChatInput) {
     this.store.cluster.attachments.selected(input.reference_attachment_ids ?? [], chat.id, chat.owner)
     this.store.cluster.attachments.bind(input.attachment_ids ?? [], chat.id, chat.owner)
@@ -360,9 +370,10 @@ export class Conversations {
     chat.updated_at = message.created_at
     this.store.set(chats(chat.id), chat); this.saveMessage(message)
     this.effects.enqueue('conversation_message', message.id, { conversationId: chat.id, messageId: message.id })
-    const earlierQueued = this.rows(chat.id).some(row => row.seq < message.seq && ['queued', 'steering'].includes(row.state))
-    if (target && shouldSteer(message.delivery, target, earlierQueued)) {
-      message.steered_into = this.rows(chat.id).find(row => row.state === 'running')?.id
+    const rows = this.rows(chat.id), current = rows.find(row => row.state === 'running')
+    const earlierQueued = rows.some(row => row.seq < message.seq && ['queued', 'steering'].includes(row.state))
+    if (target && (!current || this.canSteer(message, current)) && shouldSteer(message.delivery, target, earlierQueued)) {
+      message.steered_into = current?.id
       this.saveMessage(message)
       this.store.afterCommit(() => { void this.steer(chat.id, message.id, { target_id: target.id },
         { actor: chat.owner, idempotency_key: 'auto-steer:' + message.id }).catch(() => {}) })
@@ -374,6 +385,14 @@ export class Conversations {
     const request = taskSchema.parse(input)
     this.store.atomic(() => this.command(identity, { plan: id, request }, () => {
       const chat = this.get(id, identity.actor)
+      if (request.source_message_id) {
+        const source = this.latestInvitation(chat, request.source_message_id)
+        if (!source.team_requested) throw new ClusterError(409, 'invitation_expired', '此协作请求已过期。')
+        request.text = source.text
+        request.network_access = request.network_access === false ? false : source.network_access
+        request.permission_mode = source.permission_mode
+        request.reference_attachment_ids = [...source.attachment_ids, ...source.reference_attachment_ids ?? []]
+      }
       if (chat.task_id || this.rows(id).some(message => ['queued', 'running', 'steering'].includes(message.state)))
         throw new ClusterError(409, 'conversation_busy', '请等待当前回复结束，再开启计划。')
       if (request.project_id && chat.project_id && request.project_id !== chat.project_id) throw new ClusterError(403, 'project_scope', '不能切换已有对话的项目归属。')
@@ -381,8 +400,9 @@ export class Conversations {
       if (!chat.project_id) throw new ClusterError(400, 'project_required', '开启计划前请选择所属项目。')
       this.store.cluster.attachments.selected(request.reference_attachment_ids ?? [], chat.id, chat.owner)
       this.store.cluster.attachments.bind(request.attachment_ids ?? [], chat.id, chat.owner)
-      const context = this.context(chat)
-      const result = this.engine.submitTaskGoal({ goal: request.text, mode: 'plan', project_id: chat.project_id, permission_mode: request.permission_mode },
+      request.network_access ??= this.latestNetwork(chat)
+      const context = this.context(chat).filter(row => !('meeting_id' in row && row.meeting_id))
+      const result = this.engine.submitTaskGoal({ goal: request.text, mode: 'plan', project_id: chat.project_id, permission_mode: request.permission_mode, network_access: request.network_access },
         { ...identity, idempotency_key: 'chat-plan:' + digest(identity.idempotency_key) }, this.defaultPermission?.())
       const taskId = result.task.id
       appendMemory(this.store.memory, { task_group_id: taskId, scope: MASTER_MEMORY_SCOPE, key: 'source-conversation', kind: 'conversation.context',
@@ -411,8 +431,39 @@ export class Conversations {
     }))
     return this.page(id, identity.actor)
   }
-  meetingContext(chat: Conversation) {
-    return this.context(chat).slice(-16).map(({ role, text }) => ({ role, text: text.slice(0, 3000) }))
+  latestNetwork(chat: Conversation) {
+    return this.rows(chat.id).findLast(row => !row.meeting_id && !['withdrawn', 'cancelled', 'unknown'].includes(row.state))?.network_access
+  }
+  latestInvitation(chat: Conversation, id: string) {
+    const row = this.rows(chat.id).find(row => row.id === id && row.seq === chat.next_seq && row.state === 'replied')
+    if (!row || chat.task_id) throw new ClusterError(409, 'invitation_expired', '原对话已变化，请重新核对邀请。')
+    return row
+  }
+  meetingSource(chat: Conversation) {
+    const rows = this.rows(chat.id)
+    if (rows.some(row => ['queued', 'running', 'steering', 'unknown'].includes(row.state)))
+      throw new ClusterError(409, 'conversation_busy', '原对话仍有未决消息，请先核对。')
+    return { revision: digest([chat, rows.map(row => [row.id, row.revision, row.state, row.superseded_by])]),
+      users: this.context(chat).filter(row => row.role === 'user').map(row => row.text) }
+  }
+  bindApprovedMeeting(chat: Conversation, taskId: string) {
+    if (chat.task_id) throw new ClusterError(409, 'conversation_busy', '原对话已启动其他任务。')
+    this.meetingSource(chat)
+    if (chat.history_task_id) {
+      for (const file of this.store.cluster.attachments.list(chat.id, chat.owner)) {
+        const id = randomUUID()
+        this.store.db.prepare(`INSERT INTO cluster_attachment (id,owner,group_id,value,data,text,pages,upload_key)
+          SELECT ?,owner,?,json_set(value,'$.id',?),data,text,pages,NULL FROM cluster_attachment WHERE id=? AND owner=?`)
+          .run(id, taskId, id, file.id, chat.owner)
+      }
+    } else this.store.db.prepare('UPDATE cluster_attachment SET group_id=? WHERE group_id=? AND owner=?').run(taskId, chat.id, chat.owner)
+    this.store.set(chats(chat.id), { ...chat, task_id: taskId, updated_at: new Date().toISOString() })
+    this.store.delete('cluster-memory-candidate:' + chat.id)
+  }
+  meetingContext(chat: Conversation, excludeMeeting?: string) {
+    return this.context(chat).filter(row => !('meeting_id' in row) || row.meeting_id !== excludeMeeting)
+      .slice(-16).map(row => ({ role: row.role, text: row.text.slice(0, 3000),
+        ...('meeting_id' in row && 'conclusion_version' in row ? { meeting_id: row.meeting_id, conclusion_version: row.conclusion_version } : {}) }))
   }
   addMeetingNote(chat: Conversation, meetingId: string, text: string, version: number) {
     for (const row of this.rows(chat.id)) {
@@ -516,7 +567,7 @@ export class Conversations {
           z.toJSONSchema(schema), signal, { ...reasoning(), prompt_purpose: 'permission_review' })
           const review = schema.parse(result.output)
           return review.decision === 'approve' && review.risk !== 'high'
-        } : undefined, { network_access: networkAccess })
+        } : undefined, { network_access: networkAccess, runtime: master.runtime })
       finishFiles = native.finish_files
       if (isApiRuntime(master.runtime) && JSON.stringify(context).length > 180000)
         throw new Error('模型 API 暂未实现上下文压缩，本段对话输入过长；请新建聊天并交接必要资料，原文保留。')
@@ -526,10 +577,7 @@ export class Conversations {
       const project = chat.project_id ? this.store.cluster.projects.get(chat.project_id) : undefined
       const projectEnabled = !!chat.project_id && !project?.deleted_at
       const enabled = hasProjectHistory(this.store, chat)
-      const team = (!chat.project_id || projectEnabled) && !message.qq ? settings.agents().filter(agent => agent.enabled && agent.id !== 'orchestrator')
-        .map(agent => ({ id: agent.id, role: agent.role, name: agent.name, description: agent.description,
-          runtime: agent.runtime, model: agent.model || settings.runtime(agent.runtime).model,
-          skills: settings.resolveAgentSkills(agent).skills.map(skill => ({ name: skill.name })) })) : []
+      const team = (!chat.project_id || projectEnabled) && !message.qq ? executionTeam(settings) : []
       const consultEnabled = !!this.consultations && team.length > 0
       const plannerAgent = settings.read().agents.find(agent => agent.id === 'planner')
       const plannerAvailable = !!this.meetings && !message.qq && !!plannerAgent?.enabled && (!chat.project_id || projectEnabled)
@@ -575,6 +623,7 @@ export class Conversations {
         ...(enabled ? { history_capability: { max_queries: 8 } } : {}), current_memory_capability: { task_id: id, max_queries: 8 }, history_results: historyResults,
         working_directory: native.environment?.kind === 'docker' ? native.environment.directory : native.directory,
         network_access: networkAccess,
+        ...(native.read_only ? { read_only: true } : {}),
         ...(team.length || plannerAvailable ? { collaboration_capabilities: capabilities } : {}),
         ...(existingConsultations.length || consultationNotices.length ? { consultation_results: [...existingConsultations, ...consultationNotices] } : {}),
         ...(masterNotes ? { master_parallel_notes: masterNotes } : {}),
@@ -727,7 +776,7 @@ export class Conversations {
         }
         if (message.seq === 1 && !current.custom_title) current.title = output.title
         current.updated_at = message.replied_at; this.store.set(chats(id), current)
-        if (promote && current.project_id) this.plan(id, { text: message.text, permission_mode: message.permission_mode,
+        if (promote && current.project_id) this.plan(id, { text: message.text, permission_mode: message.permission_mode, network_access: message.network_access,
           reference_attachment_ids: inputs.map(file => file.id) }, { actor: chat.owner, idempotency_key: 'team:' + message.id })
       })
     } catch (error) {

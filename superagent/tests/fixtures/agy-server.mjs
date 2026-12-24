@@ -37,10 +37,11 @@ if (!profile.includes('tools: [finish]') || !profile.includes('inheritMcp: false
   || args.includes('--dangerously-skip-permissions') || args.includes('--mode') || !args.includes('--json-schema')) process.exit(2)
 if (['default-timeout', 'long-progress'].includes(scenario) && args[args.indexOf('--print-timeout') + 1] !== '900s') process.exit(9)
 if (scenario === 'startup-hang') { setInterval(() => {}, 1000); await new Promise(() => {}) }
+if (scenario === 'slow-plan-init') await new Promise(resolve => setTimeout(resolve, 350))
 send({ event: 'init', conversation_id: 'agy-native', init: { tools: ['run_command', 'send_message'], agent: scenario === 'meeting-fallback' ? 'default' : 'cluster-text', permission_mode: scenario === 'unsafe' ? 'request-review' : 'strict' } })
 createInterface({ input: process.stdin }).on('line', line => {
   const message = JSON.parse(line)
-  writeFileSync('received.txt', message.message.content)
+  writeFileSync('received.txt', message.message.content, { flag: scenario.startsWith('stream-') ? 'a' : 'w' })
   if (scenario === 'persistent-resume') send({ event: 'step_update', step_update: {
     conversation_id: 'agy-native', step_index: 3, step_type: 'system_message', state: 'DONE' } })
   if (scenario === 'guidance') {
@@ -50,6 +51,36 @@ createInterface({ input: process.stdin }).on('line', line => {
     return
   }
   if (scenario === 'hang') { setInterval(() => {}, 1000); return }
+  if (scenario.startsWith('stream-')) {
+    const update = step => send({ event: 'step_update', step_update: { conversation_id: 'agy-native', ...step } })
+    const detail = 'stream reading error: local error: tls: bad record MAC private-diagnostic'
+    update({ step_index: 0, step_type: 'user_input', state: 'DONE' })
+    update({ step_index: 1, step_type: 'agent_response', state: 'ERROR',
+      ...(scenario === 'stream-response-only' ? { error: { message: detail } } : {}) })
+    const notice = { step_index: 2, step_type: 'error_message', state: scenario === 'stream-error-state' ? 'ERROR' : 'DONE',
+      ...(scenario === 'stream-response-only' ? {} : { text_delta: 'API error (attempt 1): ' + detail }) }
+    const invalid = {
+      'stream-tool': { tool_info: { name: 'run_command' } },
+      'stream-name': { tool_name: 'run_command' },
+      'stream-agent': { subagent_info: { subagents: [] } },
+      'stream-foreign': { conversation_id: 'foreign' },
+      'stream-index': { step_index: -1 },
+      'stream-state': { state: 'unknown' },
+      'stream-unknown': { step_type: 'unknown' },
+    }[scenario]
+    update({ ...notice, ...invalid })
+    if (scenario === 'stream-exit') return
+    if (scenario === 'stream-hang') { setInterval(() => update(notice), 100); return }
+    if (scenario === 'stream-failed' || scenario === 'stream-response-only') {
+      send({ event: 'result', result: { conversation_id: 'agy-native', status: 'ERROR', error: 'private-terminal' } })
+      return
+    }
+    update({ step_index: 3, step_type: 'agent_response', state: 'DONE' })
+    update({ step_index: 4, step_type: 'finish', state: 'DONE' })
+    send({ event: 'result', result: { conversation_id: 'agy-native', status: 'SUCCESS', num_turns: 1,
+      structured_output: { response: { title: 'recovered' } } } })
+    return
+  }
   if (scenario === 'silent-success') {
     send({ event: 'step_update', step_update: { conversation_id: 'agy-native', step_index: 0, step_type: 'user_input', state: 'DONE' } })
     setTimeout(() => {

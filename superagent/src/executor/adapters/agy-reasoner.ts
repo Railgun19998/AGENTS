@@ -14,7 +14,7 @@ import { SINGLE_AGENT_INSTRUCTIONS } from './single-agent.ts'
 import { acquireAgyRules } from './agy-rule-cache.ts'
 import { attachmentImages, attachmentText, rejectImages } from '../../cluster/attachments.ts'
 import { agyProfile } from './agy-tool-policy.ts'
-import { agyNative } from './agy-native.ts'
+import { agyNative, agyQuotaMessage, agyQuotaNotice } from './agy-native.ts'
 import { cliTokenReporter } from '../../cluster/token-usage.ts'
 import { GuidanceInbox, guidanceAccepted, type GuidanceInput } from './guidance-inbox.ts'
 import { formattedRun } from './output-format.ts'
@@ -88,32 +88,35 @@ export class AgyReasoner implements Reasoner {
     // Empty tool lists inherit defaults in the real CLI; its init inventory is not an effective permission list.
     // ACP denies every tool; stream-json permits only its internal result finalization.
     ruleFiles['output-schema.json'] = JSON.stringify(agySchema(schema))
+    const binary = runtimeEntry('antigravity_cli', configuration?.runtime.path || this.options.binary).path || (process.platform === 'win32' ? 'agy.exe' : 'agy')
+    const prefix = this.options.prefix ?? []
+    const acquire = () => acquireAgyRules(base, nativeRuleIdentity(configuration), ruleFiles, signal)
+    const settings = (profile: string) => ['--settings', JSON.stringify({ agentMode: '', toolPermission: 'strict', trustedWorkspaces: [directory, profile],
+      permissions: { deny: ['read_file(*)', 'write_file(*)', 'command(*)', 'unsandboxed(*)', 'mcp(*)', 'read_url(*)', 'execute_url(*)'] } })]
+    if (multimodal) return agyNative(`本次身份：${role}\n${input}`, schema, signal, configuration, {
+      directory, resumed_thread: configuration?.text_session?.id, environment,
+      read_only: true, permission_mode: 'ask', network_access: false,
+      request: async () => ({ decision: 'decline' }),
+      event: (type, data) => {
+        if (type === 'session.started' && typeof data.thread_id === 'string') configuration?.text_session?.started(data.thread_id)
+      },
+    }, { binary, tool_free: { acquire, prefix: profile => [...prefix, ...settings(profile), '--disable-slash-commands'] },
+      timeout_ms: this.options.timeout_ms ?? 15 * 60000, startup_timeout_ms: this.options.startup_timeout_ms,
+      idle_timeout_ms: this.options.idle_timeout_ms,
+      instructions: [HOST_ACTION_TEXT_INSTRUCTIONS, role, instructions, configuration?.context_protocol, multimodal].join('\n') }, observe)
     let transferred = false
-    const pinned = await acquireAgyRules(base, nativeRuleIdentity(configuration), ruleFiles, signal)
+    const pinned = await acquire()
     try {
       const schemaPath = resolve(pinned.directory, 'output-schema.json')
       const model = agent?.model || configuration?.runtime.model
-      const binary = runtimeEntry('antigravity_cli', configuration?.runtime.path || this.options.binary).path || (process.platform === 'win32' ? 'agy.exe' : 'agy')
-      const env = runtimeEnvironment(configuration?.proxy), prefix = this.options.prefix ?? []
-      const settings = ['--settings', JSON.stringify({ agentMode: '', toolPermission: 'strict', trustedWorkspaces: [directory, pinned.directory],
-        permissions: { deny: ['read_file(*)', 'write_file(*)', 'command(*)', 'unsandboxed(*)', 'mcp(*)', 'read_url(*)', 'execute_url(*)'] } })]
-      const policy = ['--add-dir', pinned.directory, '--agent', 'cluster-text', ...settings]
-      if (multimodal) return await agyNative(`本次身份：${role}\n${input}`, schema, signal, configuration, {
-        directory, resumed_thread: configuration?.text_session?.id, environment,
-        read_only: true, permission_mode: 'ask', network_access: false,
-        request: async () => ({ decision: 'decline' }),
-        event: (type, data) => {
-          if (type === 'session.started' && typeof data.thread_id === 'string') configuration?.text_session?.started(data.thread_id)
-        },
-      }, { binary, prefix: [...prefix, ...settings, '--disable-slash-commands'],
-        text_profile_dir: pinned.directory, text_guard: { lease: pinned, transfer: () => { transferred = true } },
-        timeout_ms: this.options.timeout_ms ?? 15 * 60000, tool_free: true, startup_timeout_ms: this.options.startup_timeout_ms,
-        idle_timeout_ms: this.options.idle_timeout_ms,
-        instructions: [HOST_ACTION_TEXT_INSTRUCTIONS, role, instructions, configuration?.context_protocol, multimodal].join('\n') }, observe)
+      const env = runtimeEnvironment(configuration?.proxy)
+      const policy = ['--add-dir', pinned.directory, '--agent', 'cluster-text', ...settings(pinned.directory)]
       const totalMs = this.options.timeout_ms ?? 15 * 60000
       // stream-json has no periodic heartbeat: native thinking can stay silent until a response step completes.
       // Default to the absolute deadline; callers may explicitly opt into a separate idle deadline.
-      const startupMs = this.options.startup_timeout_ms ?? 30000, idleMs = this.options.idle_timeout_ms
+      // Meeting finalization starts a fresh text CLI and may need to refresh the model catalog.
+      const startupMs = this.options.startup_timeout_ms ?? (configuration?.prompt_purpose === 'meeting_plan' ? 90000 : 30000)
+      const idleMs = this.options.idle_timeout_ms
       const lease = useRuntime(configuration, 'agy-stream', [binary, prefix, policy, pinned.key, directory, totalMs], () => {
         const child = spawnEnvironment(binary,
           [...prefix, ...policy, '--disable-slash-commands', '--input-format', 'stream-json', '--output-format', 'stream-json',
@@ -134,15 +137,17 @@ export class AgyReasoner implements Reasoner {
       let finishError: string | undefined, failedFinishIndex = -1
       const diagnose = agySchemaDiagnostic()
       let stderr = '', schemaError: string | undefined
-      const connectionError = (detail: unknown) => typeof detail === 'string'
-        && /bad record mac|\b(?:EOF|ECONNRESET|EAI_AGAIN|ETIMEDOUT)\b|connection reset|TLS handshake timeout/i.test(detail)
-        ? 'AGY 网络连接中断。' : undefined
+      const connectionError = (detail: unknown) => agyQuotaNotice(detail) ? agyQuotaMessage(detail)
+        : typeof detail === 'string' && /bad record mac|\b(?:EOF|ECONNRESET|EAI_AGAIN|ETIMEDOUT)\b|connection reset|TLS handshake timeout/i.test(detail)
+          ? 'AGY 网络连接中断。' : undefined
+      let streamError: string | undefined
+      const terminalError = (fallback: string) => connectionError(stderr) ?? streamError ?? fallback
       let reject!: (error: Error) => void
       const completed = new Promise<ReasoningResult>((yes, no) => {
         reject = no; finish = yes
         conn.listen(child, 'close', code => {
           if (failure) no(failure)
-          else if (code !== 0 || !result) no(new Error(finishError ?? schemaError ?? connectionError(stderr) ?? 'AGY 未成功返回结构化文本结果，请检查登录、模型与 CLI 版本。'))
+          else if (code !== 0 || !result) no(new Error(finishError ?? schemaError ?? terminalError('AGY 未成功返回结构化文本结果，请检查登录、模型与 CLI 版本。')))
           else yes(result)
         })
       })
@@ -187,9 +192,20 @@ export class AgyReasoner implements Reasoner {
             submit(event.conversation_id)
           } else if (event.event === 'step_update') {
             const step = event.step_update
-            if (!initialized || step?.conversation_id !== conversation || !['user_input', 'agent_response', 'system_message', 'checkpoint', 'finish'].includes(step?.step_type)
-              || step.tool_info || step.subagent_info || step.tool_name || step.step_type === 'finish' && !['ACTIVE', 'DONE', 'ERROR'].includes(step.state)) {
+            const notice = step?.step_type === 'error_message'
+            if (!initialized || step?.conversation_id !== conversation || step.tool_info || step.subagent_info || step.tool_name
+              || !notice && !['user_input', 'agent_response', 'system_message', 'checkpoint', 'finish'].includes(step.step_type)
+              || (notice || step.step_type === 'finish') && !['ACTIVE', 'DONE', 'ERROR'].includes(step.state)
+              || notice && (!Number.isSafeInteger(step.step_index) || step.step_index < 0)) {
               stop('AGY 返回了工具调用或无效会话事件，已终止。'); return
+            }
+            // The CLI can retry a failed response within this turn. Keep only a safe diagnostic
+            // until the terminal result; never resubmit input or count a notice as progress.
+            if (notice || step.step_type === 'agent_response' && step.state === 'ERROR') {
+              streamError = connectionError(step.error?.message ?? step.error)
+                ?? (notice ? connectionError(step.text_delta) : undefined)
+                ?? streamError ?? 'AGY 报告请求错误，本轮未成功完成。'
+              return
             }
             // A failed internal submission can be corrected by the native agent in this same turn.
             // It never permits business tools, starts another turn, or counts as a successful result.
@@ -209,13 +225,15 @@ export class AgyReasoner implements Reasoner {
               reportUsage(value.usage, undefined, { aggregate: typeof value.num_turns === 'number' && value.num_turns > 1 })
             if (!initialized || result || value?.conversation_id !== conversation) { stop('AGY 会话未成功结束。'); return }
             if (finishError) { stop(finishError); return }
-            if (value.status !== 'SUCCESS') { stop(connectionError(value.error?.message ?? value.error) ?? connectionError(stderr) ?? 'AGY 会话未成功结束。'); return }
+            if (value.status !== 'SUCCESS') { stop(connectionError(value.error?.message ?? value.error) ?? terminalError('AGY 会话未成功结束。')); return }
+            streamError = undefined
             const output = value.structured_output ?? value.response
+            if (agyQuotaNotice(output)) { stop(agyQuotaMessage(output)); return }
             for (const item of supplemental) item.confirm(guidanceAccepted)
             if (guidance.waiting) {
               if (++rounds >= 32) { stop('AGY 文本补充输入已达到本次调用上限。'); return }
               supplemental = guidance.take()
-              finishError = undefined; failedFinishIndex = -1; failedFinishes.clear(); touch()
+              stderr = ''; finishError = undefined; failedFinishIndex = -1; failedFinishes.clear(); touch()
               child.stdin.write(JSON.stringify({ event: 'user', message: { content: supplemental.map(item => attachmentText(item.text, item.attachments)).join('\n\n') } }) + '\n')
               return
             }

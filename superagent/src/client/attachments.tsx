@@ -3,6 +3,7 @@ import { useEffect, useId, useRef, useState, type ClipboardEvent, type DragEvent
 import { usePanel } from './provider.tsx'
 import { ApiError, usePoll } from './api.ts'
 import { useComposerDraft } from './composer-drafts.ts'
+import { DraftThumbnail } from './attachment-images.tsx'
 import { Button, Icon, Modal } from './controls.tsx'
 import { ChatToolRecords } from './chat-tools.tsx'
 import type { ChatToolEvent } from '../cluster/chat-tools.ts'
@@ -55,12 +56,13 @@ export function useAttachmentDraft(disabled = false, scope?: string) {
     }
   }
   const blocked = items.some(item => item.uploading || !item.ref)
+  const refs = items.flatMap(item => item.ref ?? [])
   return {
     browse: () => fileInput.current?.click(),
     addButton: <><input ref={fileInput} type="file" hidden multiple aria-label="选择附件" disabled={disabled} onChange={event => {
       const files = Array.from(event.target.files ?? []); event.target.value = ''; void add(files)
     }} /><Button className="fc-composer-add" aria-label="添加附件" title="添加图片或文件" disabled={disabled} icon={<Icon name="plus" size={20} />} onClick={() => fileInput.current?.click()} /></>,
-    ids: items.flatMap(item => item.ref ? [item.ref.id] : []), blocked, hasFiles: items.length > 0,
+    refs, ids: refs.map(file => file.id), blocked, hasFiles: items.length > 0,
     clear: () => { setItems([]); setError('') },
     onPaste: (event: ClipboardEvent) => {
       const files = Array.from(event.clipboardData?.files ?? [])
@@ -70,6 +72,7 @@ export function useAttachmentDraft(disabled = false, scope?: string) {
     onDrop: (event: DragEvent) => { if (event.dataTransfer.files.length) { event.preventDefault(); void add(Array.from(event.dataTransfer.files)) } },
     picker: items.length || error ? <div className="fc-attachment-picker">
       <ul className="fc-attachments" aria-label="待发送附件">{items.map(item => <li key={item.key}>
+        <DraftThumbnail file={item.file} saved={item.ref} />
         <span><strong>{item.file.name}</strong><small>{item.uploading ? '上传中…' : item.error ?? `原件已保存 · ${(item.file.size / 1024).toFixed(1)} KiB`}</small></span>
         {item.uploading && item.controller && <Button onClick={() => item.controller?.abort()}>取消上传</Button>}
         {item.error && <Button disabled={disabled || lock.current} onClick={() => { void upload(item) }}>重试</Button>}

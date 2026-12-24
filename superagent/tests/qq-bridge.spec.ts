@@ -907,6 +907,12 @@ it('invalidates the old combined approval card when only the execution scope cha
   const oldCode = h.bridge.delivery.list().find(row => row.approval_id)!.approval_id!
   expect(h.store.get<{ request: { body: { execution_hash?: string } } }>('qq-approval:' + oldCode)?.request.body.execution_hash).toBe(firstEnvelopeHash)
 
+  const project = h.store.cluster.projects.get('fixture-project')!
+  expect(() => h.engine.saveTaskEnvelope(detail.task.id, {
+    expected_version: detail.task.version, runtime: 'agent_profiles', working_directory: 'C:\\Projects\\scope-v2',
+    tools: ['native-read-only'], external_data: '仅当前项目', network_access: false, max_workers: 1,
+  }, identity())).toThrow('目录')
+  h.store.cluster.projects.save({ ...project, working_directory: 'C:\\Projects\\scope-v2' })
   detail = h.engine.saveTaskEnvelope(detail.task.id, {
     expected_version: detail.task.version, runtime: 'agent_profiles', working_directory: 'C:\\Projects\\scope-v2',
     tools: ['native-read-only'], external_data: '仅当前项目', network_access: false, max_workers: 1,
@@ -960,6 +966,8 @@ it('preserves two-stage fallback when envelope is missing or plan_hash mismatche
   expect(t1.task.stage).toBe('preparing_execution')
   expect(t1.grant).toBeUndefined()
 
+  const project = h.store.cluster.projects.get('fixture-project')!
+  h.store.cluster.projects.save({ ...project, working_directory: 'C:\\Projects\\two-stage' })
   t1 = h.engine.saveTaskEnvelope(t1.task.id, {
     expected_version: t1.task.version, runtime: 'agent_profiles', working_directory: 'C:\\Projects\\two-stage',
     tools: ['native'], external_data: '无', network_access: false, max_workers: 1,
@@ -971,6 +979,7 @@ it('preserves two-stage fallback when envelope is missing or plan_hash mismatche
   expect(h.engine.taskGroup(t1.task.id, 'local-owner').grant).toMatchObject({ plan_hash: t1.plan!.hash, envelope_hash: t1.envelope!.hash })
 
   // 2. Mismatched envelope.plan_hash !== plan.hash -> stays two-stage and never passes stale execution_hash
+  h.store.cluster.projects.save(project)
   let t2 = h.engine.createTaskGroup({ title: '哈希不匹配兜底', goal: '旧范围不合并', project_id: 'fixture-project' }, identity())
   t2 = h.engine.saveTaskPlan(t2.task.id, {
     expected_version: t2.task.version,
@@ -1000,4 +1009,7 @@ it('preserves two-stage fallback when envelope is missing or plan_hash mismatche
   expect(afterPlan2.approvals[0]).toMatchObject({ stage: 'plan', decision: 'approve', target_hash: t2.plan!.hash })
   expect(afterPlan2.grant).toBeUndefined()
   expect(afterPlan2.task.stage).toBe('awaiting_execution_approval')
+  expect(() => h.engine.approveTaskStage(t2.task.id, { expected_version: afterPlan2.task.version,
+    stage: 'execution', target_hash: afterPlan2.envelope!.hash, decision: 'approve' }, identity())).toThrow('旧计划')
+  expect(h.engine.taskGroup(t2.task.id, 'local-owner').grant).toBeUndefined()
 })

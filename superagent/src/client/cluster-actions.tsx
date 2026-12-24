@@ -30,7 +30,7 @@ export function useMutation(onChanged: () => Promise<unknown>) {
     } catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)); return undefined }
     finally { locked.current = false; setBusy(false) }
   }
-  return { mutate, busy, error }
+  return { mutate, busy, error, clearError: () => setError('') }
 }
 export function Message({ children, error = false }: { children: ReactNode; error?: boolean }) {
   return <div className={`fc-info${error ? ' fc-error' : ''}`} role={error ? 'alert' : 'status'}><Icon name={error ? 'alert' : 'shield'} /><div>{children}</div></div>

@@ -8,6 +8,7 @@ import { HealthBoard } from '../src/infra/health.ts'
 import { Engine } from '../src/core/engine.ts'
 import { workerParticipation } from '../src/cluster/participants.ts'
 import { NativeDispatcher } from '../src/executor/dispatcher.ts'
+import { NativeProviderFailure } from '../src/executor/adapters/native-session.ts'
 import { CodexReasoner, type Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import { NativeCli } from '../src/executor/adapters/cli-native.ts'
 import { ClusterSettings } from '../src/cluster/configuration.ts'
@@ -114,6 +115,19 @@ function host(adapter: Reasoner, reviewer?: Reasoner) {
   }
   return { directory, store, effects, dispatcher, engine, settings, create, approve, restart }
 }
+it('preflights runtime availability for formal plans before offering an approval, without launching a worker', () => {
+  const run = vi.fn<Reasoner['run']>(async () => success())
+  const h = host({ run })
+  const prior = h.create(['executor'])
+  const generated = { ...prior.plan!, generated_by: { role: 'planner' as const, runtime: 'codex_app_server' as const,
+    thread_id: 'planning', turn_id: 'final' } }
+  expect(h.dispatcher.policy.prepare(generated, prior.envelope!)).toHaveLength(1)
+  h.settings.saveRuntime('codex_app_server', { expected_version: 1, path: join(h.directory, 'missing.exe'),
+    model: 'snapshot-model', api_key_env: '' }, identity())
+  expect(() => h.dispatcher.policy.prepare(generated, prior.envelope!)).toThrow('原生可执行文件')
+  expect(h.store.tickets.list()).toHaveLength(0)
+  expect(run).not.toHaveBeenCalled()
+})
 it.each(['default', 'additional'])('dispatches the %s local interface with its approved endpoint, model and tool permissions', async kind => {
   const run = vi.fn<Reasoner['run']>(async (_role, _input, _schema, _signal, config, session) => {
     expect(config!.runtime.path).toBe('http://127.0.0.1:11434/v1')
@@ -128,8 +142,11 @@ it.each(['default', 'additional'])('dispatches the %s local interface with its a
   const { id, version, ...fields } = h.settings.agents().find(agent => agent.id === 'executor')!
   h.settings.saveAgent(id, { ...fields, runtime: local, model: 'chosen-local-model', expected_version: version }, identity())
   const prepared = h.create(['executor'], 'native-read-only')
+  const stale = h.create(['executor'], 'native-read-only')
+  const approved = h.approve(prepared)
   h.settings.saveRuntime(local, { expected_version: 1, path: 'http://127.0.0.1:1234/v1', model: 'later-model', api_key_env: '' }, identity())
-  const approved = h.approve(prepared); h.effects.start(); await h.effects.idle()
+  expect(() => h.approve(stale)).toThrow(/成员已变化/)
+  h.effects.start(); await h.effects.idle()
   const final = h.engine.taskGroup(approved.task.id, 'owner')
   expect(run).toHaveBeenCalledTimes(1)
   expect(run.mock.calls[0]![4]!.agent.model).toBe('chosen-local-model')
@@ -361,8 +378,11 @@ it('executes the explicitly selected custom-role Agent and retains its approved 
   expect(() => h.create(['verifier'], 'native', chosen.id)).toThrow(/匹配|角色/)
   const detail = h.create(['材料文献核查'], 'native', chosen.id)
   expect(detail.envelope!.bindings![0]!.configuration.agent.id).toBe(chosen.id)
+  const stale = h.create(['材料文献核查'], 'native', chosen.id)
+  h.approve(detail)
   h.settings.deleteAgent(chosen.id, { expected_version: chosen.version }, identity())
-  h.approve(detail); h.effects.start(); await h.effects.idle()
+  expect(() => h.approve(stale)).toThrow(/没有匹配/)
+  h.effects.start(); await h.effects.idle()
   expect(run).toHaveBeenCalledTimes(1); expect(h.engine.taskGroup(detail.task.id, 'owner').task.stage).toBe('completed')
   const exchanges = h.store.cluster.events.list(0, detail.task.id).filter(event => event.type.startsWith('collaboration.'))
   expect(exchanges.map(event => event.type)).toEqual(['collaboration.command', 'collaboration.reply'])
@@ -410,8 +430,10 @@ it('gives all seven roles native tools, uses immutable profiles, runs the DAG an
     return { thread_id: `thread-${role}`, turn_id: 'turn', output: { state: 'ready', summary: `${role} 实际完成` } }
   } })
   const detail = h.create(); expect(calls).toEqual([])
-  h.settings.saveRuntime('codex_app_server', { expected_version: 1, path: process.execPath, model: 'changed-after-review', api_key_env: '' }, identity())
+  const stale = h.create()
   const approval = h.approve(detail); expect(approval.task.stage).toBe('running'); expect(calls).toEqual([])
+  h.settings.saveRuntime('codex_app_server', { expected_version: 1, path: process.execPath, model: 'changed-after-review', api_key_env: '' }, identity())
+  expect(() => h.approve(stale)).toThrow(/成员已变化/)
   h.effects.start(); await h.effects.idle('launch')
   expect(calls).toEqual([...ROLES])
   const final = h.engine.taskGroup(detail.task.id, 'owner')
@@ -525,6 +547,65 @@ it('has the master relay a worker question and explain results, with owner repli
   const ticketId = final.task.ticket_ids[0]!, assignmentId = h.store.tickets.get(ticketId)!.assignments.at(-1)!.id
   h.effects.enqueue('communication', assignmentId, { ticketId, assignmentId }); await h.effects.idle()
   expect(master.run).toHaveBeenCalledTimes(2)
+})
+it.each(['notice', 'typed'] as const)('relays only the original worker questions on master quota exhaustion (%s)', async kind => {
+  const questions = [{ id: 'audience', question: '请明确听众范围。', options: [{ label: '项目组' }] },
+    { id: 'title', question: '报告标题是什么？' }]
+  const answer = vi.fn()
+  const h = host({ run: async (_role, _input, _schema, _signal, _config, session) => {
+    answer(await session!.request('item/tool/requestUserInput', { questions }))
+    return success()
+  } })
+  const master: Reasoner = { run: async (_role, input) => {
+    if (JSON.parse(input).questions?.length)
+      throw kind === 'typed' ? new NativeProviderFailure('private-provider-payload', 'quota')
+        : new Error('AGY 模型额度已用尽，本轮未完成。private-provider-payload', { cause: new Error('private-cause') })
+    return { thread_id: 'master', turn_id: 'end', output: { reply: '已完成。', questions: [] } }
+  } }
+  const orchestrator = new Orchestrator(h.store, h.engine, master, master, h.effects, undefined, h.dispatcher)
+  clean.push(() => orchestrator.close())
+  const { task } = h.approve(h.create(['executor'])); h.effects.start()
+  const detail = () => h.engine.taskGroup(task.id, 'owner')
+  await vi.waitFor(() => expect(detail().native_requests?.[0]?.communication?.state).toBe('ready'))
+  const current = detail(), request = current.native_requests![0]!
+  expect(request.communication).toEqual({ state: 'ready', reply: expect.stringContaining('额度已用尽'),
+    questions: questions.map(({ id, question }) => ({ id, question })) })
+  expect(answer).not.toHaveBeenCalled()
+  const events = h.store.cluster.events.list(0, task.id, 1000)
+  expect(events.filter(e => e.type === 'orchestrator.notice_failed').map(e => e.data))
+    .toEqual([expect.objectContaining({ request_id: request.id, reason: expect.stringContaining('额度已用尽') })])
+  expect(events.some(e => e.type === 'worker.questions_answered')).toBe(false)
+  expect(JSON.stringify([current, events, h.store.memory.entries.list(task.id)])).not.toMatch(/private-provider-payload|private-cause/)
+  const respond = (answers: Record<string, string[]>) => h.dispatcher.respond(task.id, request.id,
+    { expected_version: current.task.version, decision: 'approve', answers }, identity())
+  expect(() => respond({ audience: ['项目组'], wrong: ['伪造'] })).toThrow('完整回答')
+  expect(answer).not.toHaveBeenCalled()
+  respond({ audience: ['项目组'], title: ['阶段汇报'] })
+  await h.effects.idle()
+  expect(answer).toHaveBeenCalledExactlyOnceWith({ answers: { audience: { answers: ['项目组'] }, title: { answers: ['阶段汇报'] } } })
+  expect(detail().task.stage).toBe('completed')
+})
+
+it.each(['id', 'text', 'count', 'duplicate', 'blank', 'timeout'] as const)('rejects an invalid quota handoff (%s)', async kind => {
+  const questions = [{ id: 'one', question: '听众？' }, { id: kind === 'duplicate' ? 'one' : 'two', question: kind === 'blank' ? ' ' : '标题？' }]
+  const h = host({ run: async (_role, _input, _schema, _signal, _config, session) => {
+    await session!.request('item/tool/requestUserInput', { questions })
+    return success()
+  } })
+  const master: Reasoner = { run: async () => {
+    const ticket = h.store.tickets.get(task.ticket_ids[0]!)!
+    const persisted = ticket.assignments.at(-1)!.native!.requests![0]!.params.questions as typeof questions
+    if (kind === 'id') persisted[0]!.id = 'other'
+    if (kind === 'text') persisted[0]!.question = '替换后的问题？'
+    if (kind === 'count') persisted.pop()
+    h.store.tickets.save(ticket)
+    throw new Error(kind === 'timeout' ? 'AGY 调用超时，无法判断是否额度不足。' : 'AGY 模型额度已用尽，本轮未完成。')
+  } }
+  const orchestrator = new Orchestrator(h.store, h.engine, master, master, h.effects, undefined, h.dispatcher)
+  clean.push(() => orchestrator.close())
+  const { task } = h.approve(h.create(['executor'])); h.effects.start()
+  await vi.waitFor(() => expect(h.engine.taskGroup(task.id, 'owner').native_requests?.[0]?.communication).toEqual({ state: 'failed' }))
+  expect(h.store.cluster.events.list(0, task.id).some(e => e.type === 'worker.questions_answered')).toBe(false)
 })
 it('keeps a worker question internal when the master changes its request identity', async () => {
   const h = host({ run: async (_role, _input, _schema, _signal, _config, session) => {
@@ -696,8 +777,11 @@ it('freezes selected project Skill text into the execution package before later 
   h.settings.saveAgent(id, { ...agent, expected_version: version, skill_ids: [skill.id] }, identity())
   const detail = h.create(['executor'])
   expect(detail.envelope!.bindings![0]!.configuration.agent.skills[0]?.content).toBe('Keep zero and null distinct.')
+  const stale = h.create(['executor'])
+  h.approve(detail)
   h.settings.uninstallSkill(skill.id, { expected_version: 1 }, identity())
-  h.approve(detail); h.effects.start(); await h.effects.idle()
+  expect(() => h.approve(stale)).toThrow(/成员已变化/)
+  h.effects.start(); await h.effects.idle()
   expect(run).toHaveBeenCalledOnce()
 })
 

@@ -158,6 +158,21 @@ it('retries only a confirmed model-config disconnect before prompt and resumes t
   expect(vi.mocked(session.event).mock.calls.some(([type]) => type === 'session.turn')).toBe(false)
 })
 
+it('reuses only the recovered tool-free ACP process after a master result retry', async () => {
+  const { call, config, pool } = host('text-acp')
+  config.prompt_purpose = 'result'
+  config.runtime.model = 'intermittent'
+  const first = await call('must-resume')
+  expect(first.runs).toBe(1)
+  expect(pool.counts).toEqual({ active: 0, idle: 1 })
+  expect(await call('next')).toEqual({ ...first, runs: 2 })
+  expect(pool.usage).toEqual({ started: 2, reused: 1 })
+  config.runtime.model = 'bad'
+  await expect(call('invalid')).rejects.toMatchObject({ kind: 'model_rejected' })
+  expect(pool.usage.started).toBe(3)
+  expect(pool.counts).toEqual({ active: 0, idle: 0 })
+}, 10000)
+
 it('rejects a late idle permission frame and never replays a prompt when the peer dies', async () => {
   const { call, pool, session } = host('acp')
   const first = await call('late')

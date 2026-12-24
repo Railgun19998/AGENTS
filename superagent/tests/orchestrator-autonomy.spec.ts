@@ -2,7 +2,9 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { Store } from '../src/app/store.ts'
 import { Orchestrator } from '../src/cluster/orchestrator.ts'
 import { CodexReasoner, type Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
+import { BeforePromptFailure, BeforePromptTimeout } from '../src/executor/adapters/native-session.ts'
 import { resolve } from 'node:path'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { deliveryHost, deliveryIdentity } from './fixtures/task-delivery.ts'
 
 const close: (() => Promise<void>)[] = []
@@ -25,6 +27,172 @@ function setup(worker: Reasoner, action: (controls: string[]) => object, steps: 
     attempt: () => h.store.tickets.get(start.task.ticket_ids[0]!)!.assignments.at(-1)! }
 }
 const resume = (controls: string[]) => controls.includes('resume_stalled') ? { control: 'resume_stalled' } : {}
+
+// Use the real dispatcher, effect queue, plan and probe. Only native calls are synthetic.
+function incident(worker: Reasoner, master: Reasoner) {
+  const h = deliveryHost(worker)
+  const controller = new Orchestrator(h.store, h.engine, master, master, h.effects, undefined, h.dispatcher)
+  close.push(async () => { controller.close(); await h.close() })
+  const path = resolve(h.directory, 'validation.txt')
+  writeFileSync(path, 'missing field: local_evidence')
+  const start = h.prepare([step]), id = start.task.id
+  const group = h.store.cluster.groups.get(id)!
+  group.mode = 'plan'
+  h.store.cluster.groups.save(group)
+  h.effects.start()
+  return { ...h, id, path, controller, detail: () => h.engine.taskGroup(id, 'local-owner'),
+    events: () => h.store.cluster.events.list(0, id, 1000),
+    attempt: () => h.store.tickets.get(start.task.ticket_ids[0]!)!.assignments.at(-1)! }
+}
+
+it.each([false, true])('checks project evidence after an AGY disconnect without upgrading unknown effects (commands=%s)', async commands => {
+  const attempts: (string | undefined)[] = [], checks: string[] = []
+  const h = incident({ async run(_, _input, _schema, _signal, _config, session) {
+    attempts.push(session!.resumed_thread)
+    session!.event('session.started', { thread_id: 'worker' })
+    session!.submission!('accepted')
+    if (attempts.length > 1) return reply({ state: 'ready', summary: '已完成' }, 'worker')
+    for (let i = 0; i < 28; i++) {
+      const name = !commands || i < 21 ? 'read_file' : i === 27 ? 'update_steps' : 'run_command'
+      const data = { toolCallId: 'tool-' + i, name, kind: name === 'read_file' ? 'read' : 'execute' }
+      session!.event('native.tool', { ...data, sessionUpdate: 'tool_call', status: 'in_progress' })
+      session!.event('native.tool', { ...data, sessionUpdate: 'tool_call_update', status: 'completed' })
+    }
+    throw Object.assign(new Error('AGY 网络连接中断（上游返回网络错误），本轮未完成；请检查网络或代理连接。'), { retryAfter: '0' })
+  } }, { async run(_, input, _schema, _signal, _config, session) {
+    const ctx = JSON.parse(input)
+    if (!ctx.source_ticket_id) return reply({ reply: '已完成', questions: [] })
+    expect(session).toBeUndefined()
+    expect(ctx.recovery).toMatchObject({ tool_records_complete: true, error_class: 'transient',
+      side_effects: commands ? 'external_or_unknown' : 'none' })
+    expect(ctx.available_controls).toEqual(commands ? [] : ['resume_stalled'])
+    const seen = ctx.inspection_results
+    if (seen.length) expect(ctx.after_inspection).toContain('{"response":{"control":null,"reply"')
+    else expect(ctx.after_inspection).toBeUndefined()
+    if (!seen.length) return reply({ response: { action: 'project_read', path: '../outside', start_line: 1, lines: 2 } })
+    // The same native thread only receives the new receipt after each probe.
+    const offset = ctx.native_context_delta?.results?.['/inspection_results']?.offset ?? 0
+    if (offset === 0) {
+      expect(seen[0].result.error).toBe('project_probe_denied')
+      return reply({ response: { action: 'project_read', path: 'validation.txt', start_line: 1, lines: 2 } })
+    }
+    expect(offset).toBe(1)
+    checks.push(seen[0].result.content)
+    return reply({ response: { ...resume(ctx.available_controls), reply: '核查完成', questions: [] } })
+  } })
+  await h.effects.idle()
+  expect(checks, JSON.stringify(h.events().find(e => e.type === 'orchestrator.notice_failed'))).toEqual(['missing field: local_evidence'])
+  expect(readFileSync(h.path, 'utf8')).toBe('missing field: local_evidence')
+  expect(attempts).toEqual(commands ? [undefined] : [undefined, 'worker'])
+  expect(h.detail().task.stage).toBe(commands ? 'waiting_input' : 'completed')
+  if (commands) expect(h.detail().task.blocker).toContain('网络连接中断')
+  const progress = h.events().filter(e => e.type === 'collaboration.progress')
+  expect(progress.length).toBeGreaterThanOrEqual(2)
+  expect(JSON.stringify(progress)).not.toContain('local_evidence')
+}, 15000)
+
+it.each(['resolve', 'pause'] as const)('requests one linked planner opinion and rechecks the attempt before acting (%s)', async route => {
+  let workers = 0, planners = 0, decisions = 0
+  const h = incident({ async run(_, _input, _schema, _signal, _config, session) {
+    session!.event('session.started', { thread_id: 'worker' })
+    return reply(++workers === 1 ? { state: 'blocked', summary: '技术路线需要复核' } : { state: 'ready', summary: '已修正' }, 'worker')
+  } }, { async run(role, input) {
+    const ctx = JSON.parse(input)
+    if (role === 'planner') {
+      planners++
+      expect(ctx.network_access).toBe(false)
+      expect(ctx.meeting_test.available).toBe(false)
+      if (route === 'pause') {
+        const current = h.store.cluster.groups.get(h.id)!
+        current.paused = true
+        current.version++
+        h.store.cluster.groups.save(current)
+      }
+      return reply({ response: { text: '建议修正字段映射', next: 'done', draft: '', review: 'none', participation: 'auto' } }, 'planner')
+    }
+    if (!ctx.source_ticket_id) return reply({ reply: '已完成', questions: [] })
+    decisions++
+    if (decisions === 1) {
+      expect(ctx.planner_invite_available).toBe(true)
+      return reply({ reply: '请规划核查', questions: [], invite_planner: { topic: '核实技术路线' } })
+    }
+    expect(ctx.planner_invite_available).toBe(false)
+    expect(ctx.planner_conclusion).toBe('建议修正字段映射')
+    return reply({ reply: '按原计划修复', questions: [], control: 'rework_steps', targets: [{ step_id: 'build', instruction: '修正字段映射' }] })
+  } })
+  await h.effects.idle()
+  const events = h.events()
+  expect(events.filter(e => e.type === 'orchestrator.notice_failed')).toEqual([])
+  expect(events.filter(e => e.data.action === 'invite_planner')).toHaveLength(1)
+  const roomId = events.find(e => e.data.action === 'invite_planner')!.data.recovery_meeting_id as string
+  const room = h.controller.meetings.get(roomId, 'local-owner')
+  if (route === 'pause') {
+    expect(room.state).toBe('paused')
+    expect(room.return_result).toBeUndefined()
+    expect(room.entries.some(entry => entry.author === 'planner')).toBe(false)
+  } else expect(room.return_result).toEqual({ mode: 'auto', status: 'sent' })
+  expect(planners).toBe(1)
+  expect(decisions).toBe(route === 'pause' ? 1 : 2)
+  expect(workers).toBe(route === 'pause' ? 1 : 2)
+  expect(h.detail().task.stage).toBe(route === 'pause' ? 'waiting_input' : 'completed')
+}, 15000)
+
+it('retains the original worker failure when the controller itself exhausts quota', async () => {
+  const h = incident({ async run(_, _input, _schema, _signal, _config, session) {
+    session!.event('session.started', { thread_id: 'worker' })
+    throw new Error('原生结构化输出校验失败：格式纠正未完成。')
+  } }, { async run() { throw new Error('AGY 模型额度已用尽，本轮未完成。') } })
+  await h.effects.idle()
+  expect(h.detail().task.blocker).toContain('结构化输出校验失败')
+  expect(h.events().filter(e => e.type === 'orchestrator.notice_failed').map(e => e.data.reason)).toEqual([expect.stringContaining('额度已用尽')])
+  expect(h.events().some(e => e.type === 'execution.auto_resumed')).toBe(false)
+})
+
+it.each(['config_disconnect', 'model_rejected', 'timeout_after_retry'] as const)('keeps AGY setup failures out of task replay but permits explicit resume: %s', async kind => {
+  const attempts: (string | undefined)[] = []
+  const h = setup({ async run(_, input, schema, signal, config, session) {
+    attempts.push(session!.resumed_thread)
+    session!.submission!('starting')
+    session!.event('session.started', { thread_id: 'worker' })
+    if (attempts.length === 1) {
+      if (kind === 'timeout_after_retry') throw new BeforePromptTimeout('AGY 启动超时，未发送本轮内容。', true)
+      throw new BeforePromptFailure('原生 AGY 设置模型时被拒绝，未发送本轮内容。', kind)
+    }
+    return reply({ state: 'ready', summary: '手动恢复成功' }, 'worker')
+  } }, resume)
+  await h.effects.idle()
+  const transient = kind !== 'model_rejected'
+  expect(h.dispatcher.recovery(h.attempt().id)).toMatchObject({
+    error_class: transient ? 'transient' : 'unknown', tool_records_complete: true, submission: 'not_sent', side_effects: 'none',
+    ...(transient ? { startup_retry_handled: true } : {}),
+  })
+  expect(h.attempt().report?.summary).not.toContain('可能存在部分操作')
+  expect(h.calls).toEqual([[]])
+  await expect(h.engine.autoResumeStalled(h.id, [h.start.task.ticket_ids[0]!], 'retry', deliveryIdentity()))
+    .rejects.toMatchObject({ code: transient ? 'recovery_limit' : 'not_transient' })
+  h.engine.resumeTaskExecution(h.id, { expected_version: h.detail().task.version }, deliveryIdentity())
+  await h.effects.idle()
+  expect(attempts).toEqual([undefined, 'worker'])
+  expect(h.detail().task.stage).toBe('completed')
+}, 10000)
+
+it.each(['untyped', 'prior submission', 'tool', 'denied'])('preserves unsafe evidence across AGY setup failure: %s', async kind => {
+  const h = setup({ async run(_, input, schema, signal, config, session) {
+    if (kind === 'prior submission') session!.submission!('accepted')
+    session!.submission!('starting')
+    session!.event('session.started', { thread_id: 'worker' })
+    if (kind === 'tool') session!.event('native.tool', { id: 'read', status: 'started', name: 'read_file' })
+    if (kind === 'denied') session!.event('permission.rejected', {})
+    if (kind === 'untyped') throw Object.assign(new Error('AGY 启动超时，未发送本轮内容。'), { kind: 'config_disconnect' })
+    throw new BeforePromptFailure('AGY 获取模型配置时连接中断。', 'config_disconnect')
+  } }, resume)
+  await h.effects.idle()
+  expect(h.dispatcher.recovery(h.attempt().id)).toMatchObject({ error_class: kind === 'denied' ? 'permission' : 'transient',
+    tool_records_complete: false, submission: 'starting', side_effects: 'external_or_unknown' })
+  expect(h.calls).toEqual([[]])
+  await expect(h.engine.autoResumeStalled(h.id, [h.start.task.ticket_ids[0]!], 'retry', deliveryIdentity()))
+    .rejects.toMatchObject({ code: 'unsafe_replay' })
+}, 10000)
 
 it.each(['startup-hang', 'no-turn-ack'])('only retries confirmed pre-submit timeout: %s', async scenario => {
   const before = scenario === 'startup-hang'
@@ -151,4 +319,44 @@ it.each(['technical', '业务选择是什么？', '是否允许扩权访问目�
     await h.effects.idle()
   }
   expect(h.calls).toEqual(kind === 'technical' ? [['answer_worker_questions']] : [[]])
+}, 10000)
+
+it('cancels recovery when the user closes the review room during backoff without changing the task', async () => {
+  let workers = 0, decisions = 0
+  const h = incident({ async run(_, _input, _schema, _signal, _config, session) {
+    session!.event('session.started', { thread_id: 'worker' })
+    if (++workers > 2) return reply({ state: 'ready', summary: '不应自动执行' }, 'worker')
+    throw Object.assign(new Error('ECONNRESET'), { retryAfter: workers === 1 ? '0' : '2' })
+  } }, { async run(role, input) {
+    if (role === 'planner') return reply({ response: { text: '可在原范围重试', next: 'done', draft: '', review: 'none', participation: 'auto' } }, 'planner')
+    const ctx = JSON.parse(input)
+    if (!ctx.source_ticket_id) return reply({ reply: '完成', questions: [] })
+    if (++decisions === 2) return reply({ reply: '复核重试条件', questions: [], invite_planner: { topic: '网络恢复' } })
+    return reply({ reply: '请求恢复', questions: [], control: 'resume_stalled' })
+  } })
+  await vi.waitFor(() => expect(h.events().filter(e => e.type === 'collaboration.progress'
+    && String(e.data.text).includes('等待退避'))).toHaveLength(2), { timeout: 5000 })
+  const invitation = h.events().find(e => e.data.action === 'invite_planner')!
+  const room = h.controller.meetings.get(String(invitation.data.recovery_meeting_id), 'local-owner')
+  const version = h.detail().task.version
+  h.controller.meetings.update(room.id, { action: 'end', expected_version: room.version }, deliveryIdentity())
+  expect(h.detail().task.version).toBe(version)
+  await h.effects.idle()
+  expect(decisions).toBe(3)
+  expect(workers).toBe(2)
+  expect(h.events().filter(e => e.type === 'execution.auto_resumed')).toHaveLength(1)
+  expect(h.detail().task.stage).toBe('waiting_input')
+}, 10000)
+
+it('rechecks host liveness in the final recovery transaction even for zero delay', async () => {
+  const h = setup({ async run(_, _input, _schema, _signal, _config, session) {
+    session!.event('session.started', { thread_id: 'worker' })
+    throw Object.assign(new Error('ECONNRESET'), { retryAfter: '0' })
+  } }, () => ({}))
+  await h.effects.idle()
+  const previous = h.attempt().id
+  await expect(h.engine.autoResumeStalled(h.id, [h.start.task.ticket_ids[0]!], 'retry', deliveryIdentity(),
+    () => { throw new Error('stale host review') })).rejects.toThrow('stale host review')
+  expect(h.attempt().id).toBe(previous)
+  expect(h.detail().events.some(e => e.type === 'execution.auto_resumed')).toBe(false)
 }, 10000)

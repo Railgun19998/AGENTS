@@ -53,6 +53,15 @@ export function clusterRepository(db: DatabaseSync, release?: (scope: string) =>
   // Table identifiers below are constants owned by this module; values are always bound parameters.
   const add = (table: string, value: { id: string }) => { db.prepare(`INSERT INTO ${table} (id,value) VALUES (?,?)`).run(value.id, JSON.stringify(value)) }
   return {
+    // Reconstruct only the exact envelope written by the previous host. Never classify user prose by keywords.
+    legacyTransfers: (id, owner) => db.prepare(`SELECT value FROM kv WHERE key GLOB 'meeting:*'
+      AND value ->> '$.task_id'=? AND value ->> '$.owner'=? AND value ->> '$.state'='transferred'
+      AND value ->> '$.approved_candidate_id' IS NULL`).all(id, owner).flatMap(row => {
+      const room = JSON.parse(String(row.value)) as import('./meetings.ts').Meeting
+      const draft = room.confirmed_draft?.content ?? room.draft
+      return draft ? [{ text: '会议「' + room.title + '」已确认规划\n' + draft,
+        users: room.entries.filter(entry => entry.author === 'user').map(entry => entry.text) }] : []
+    }),
     conversations: { get: id => {
       const row = db.prepare('SELECT value FROM kv WHERE key=?').get('master-chat:' + id)
       return row ? JSON.parse(String(row.value)) : undefined

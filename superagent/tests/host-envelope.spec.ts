@@ -50,6 +50,23 @@ it.each(orders)('composes %s without confusing business response, while preservi
   expect(emit).toHaveBeenCalledTimes(1); expect(execute).toHaveBeenCalledTimes(1)
   expect(run).toHaveBeenCalledTimes(4)
 })
+it('keeps the probe receipt across an intermediate message only within the same host turn', async () => {
+  const execute = vi.fn(async () => ({ content: 'actual field name' }))
+  const probe = { capability: { enabled: true }, execute } as unknown as import('../src/cluster/planning-probe.ts').PlanningProbe
+  const inputs: any[] = []
+  const adapter = visibleReasoner(inspectionReasoner({ async run(_role, input) {
+    inputs.push(JSON.parse(input))
+    const response = inputs.length === 1 ? { action: 'project_read', path: 'validation.txt', start_line: 1, lines: 1 }
+      : inputs.length === 2 ? { action: 'emit_user_message', id: 'update', reply_to_input_id: 'input', text: '已核对文件', completes_input: false }
+      : final
+    return { output: { response }, thread_id: 'thread', turn_id: 'turn' }
+  } }, probe, undefined))
+  for (const input_id of ['input', 'next']) await adapter.run('orchestrator', '{}', business, new AbortController().signal,
+    { ...config, input_id, visible_output: { input_id, emit() {} } })
+  expect(execute).toHaveBeenCalledOnce()
+  expect(inputs.map(v => v.inspection_results.length)).toEqual([0, 1, 1, 0])
+  expect(inputs[2].inspection_results[0].result.content).toBe('actual field name')
+})
 it('treats a user-defined response object as business data in a standalone visible wrapper', async () => {
   const adapter = visibleReasoner({ run: async () => ({ thread_id: 'thread', turn_id: 'turn', output: { response: final } }) })
   const result = await adapter.run('orchestrator', '{}', business, new AbortController().signal, { ...config, visible_output: { input_id: 'input', emit() {} } })
