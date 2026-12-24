@@ -1,5 +1,5 @@
 /** Application incremental hot-update controls and restart reconnection state. */
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { AppUpdateStatus } from '../cluster/app-update.ts'
 import { usePoll } from './api.ts'
 import { Message, useMutation } from './cluster-actions.tsx'
@@ -12,30 +12,31 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`
 }
 
+interface PendingRestart { from: string; target: string; previousAt?: string; startedAt?: string }
+
 export function AppUpdateSettings() {
   const { call } = usePanel()
-  const [restartingTo, setRestartingTo] = useState<string>()
-  const previousUpdate = useRef<string>()
+  const [restart, setRestart] = useState<PendingRestart>()
+  const restartingTo = restart?.target
   const page = usePoll(() => call('GET app-update'), [], value => {
     if (restartingTo) return 1200
     return value && value.phase !== 'idle' ? 1000 : 15000
   })
 
   useEffect(() => {
-    if (!restartingTo || page.error) return
+    if (!restart || page.error) return
     const data = page.data
-    if (!data) return
-    if (data.current_version === restartingTo) {
-      setRestartingTo(undefined)
-      window.location.reload()
-      return
+    const record = data?.last_update
+    // The candidate can answer requests during verification and still be rolled back.
+    if (data?.phase !== 'idle' || !record || record.from_version !== restart.from || record.target_version !== restart.target
+      || !record.at || record.at === restart.previousAt || (restart.startedAt && !(Date.parse(record.at) >= Date.parse(restart.startedAt)))) return
+    if (record.state === 'succeeded' && data.current_version === restart.target) {
+      setRestart(undefined)
+      globalThis.location.reload()
+    } else if (record.state === 'rolled_back' || record.state === 'failed') {
+      setRestart(undefined)
     }
-    // A fast rollback can complete between two polling ticks without an offline response.
-    if (data.phase === 'idle' && data.last_update?.target_version === restartingTo
-      && data.last_update.at !== previousUpdate.current && ['rolled_back', 'failed'].includes(data.last_update.state)) {
-      setRestartingTo(undefined)
-    }
-  }, [page.data, page.error, restartingTo])
+  }, [page.data, page.error, restart])
 
   return <section id="app-update-settings" aria-label="应用更新" className="fc-card">
     <h3>应用更新</h3>
@@ -44,7 +45,7 @@ export function AppUpdateSettings() {
     {restartingTo && <Message>正在停止旧服务、应用补丁并重启至 ver{restartingTo}，服务恢复后页面将自动刷新…</Message>}
     {page.data
       ? <AppUpdateBody key={page.data.current_version} status={page.data} reload={page.reload} restartingTo={restartingTo}
-        onRestarting={version => { previousUpdate.current = page.data?.last_update?.at; setRestartingTo(version) }} />
+        onRestarting={setRestart} />
       : !page.error && <Message>正在读取版本信息…</Message>}
   </section>
 }
@@ -53,14 +54,15 @@ function AppUpdateBody({ status, reload, restartingTo, onRestarting }: {
   status: AppUpdateStatus
   reload: () => Promise<unknown>
   restartingTo?: string
-  onRestarting: (version?: string) => void
+  onRestarting: (restart: PendingRestart) => void
 }) {
   const [mirrorUrl, setMirrorUrl] = useState(status.config.mirror_url)
   useEffect(() => { setMirrorUrl(status.config.mirror_url) }, [status.config.mirror_url, status.config.version])
   const [notice, setNotice] = useState('')
   const action = useMutation(reload)
   const check = status.check
-  const busy = action.busy || status.phase !== 'idle' || !!restartingTo
+  const verifying = status.last_update?.state === 'verifying' && status.current_version === status.last_update.target_version
+  const busy = action.busy || status.phase !== 'idle' || !!restartingTo || verifying
 
   async function runCheck() {
     setNotice('')
@@ -70,8 +72,10 @@ function AppUpdateBody({ status, reload, restartingTo, onRestarting }: {
   async function runApply() {
     if (!check?.patch) return
     setNotice('')
-    const result = await action.mutate('POST app-update/apply', { body: { target_version: check.latest_version } })
-    if (result) onRestarting(check.latest_version)
+    await action.mutate('POST app-update/apply', { body: { target_version: check.latest_version } }, result => {
+      onRestarting({ from: status.current_version, target: check.latest_version,
+        previousAt: status.last_update?.at, startedAt: result.last_update?.at })
+    })
   }
 
   async function saveMirror(event: React.FormEvent) {
@@ -112,7 +116,8 @@ function AppUpdateBody({ status, reload, restartingTo, onRestarting }: {
       </Message>
     )}
 
-    {check && !check.has_update && (
+    {verifying && <Message>正在验证新版本，验证完成后将显示更新结果。</Message>}
+    {!restartingTo && !verifying && check && !check.has_update && (
       <Message>当前已是最新版本（线上最新：{check.latest_tag}）。</Message>
     )}
 
@@ -131,10 +136,10 @@ function AppUpdateBody({ status, reload, restartingTo, onRestarting }: {
       </div>
     )}
 
-    {status.last_update?.state === 'succeeded' && status.last_update.target_version === status.current_version && (
+    {!restartingTo && status.last_update?.state === 'succeeded' && status.last_update.target_version === status.current_version && (
       <Message>已成功热更新至 ver{status.current_version}。</Message>
     )}
-    {status.last_update && ['rolled_back', 'failed'].includes(status.last_update.state) && (
+    {!restartingTo && status.last_update && ['rolled_back', 'failed'].includes(status.last_update.state) && (
       <Message error>
         {status.last_update.state === 'rolled_back' ? `更新失败，已自动回滚至 ver${status.current_version}：` : '最近一次更新未完成：'}
         {status.last_update.error ?? '请核对当前版本与服务状态。'}

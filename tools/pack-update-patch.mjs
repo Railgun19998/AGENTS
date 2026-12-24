@@ -95,6 +95,10 @@ const runtimeMajor = Number.isInteger(args.runtimeMajor) && args.runtimeMajor > 
 const appDir = join(superagentDir, '.local-cluster', 'app')
 assert.ok(fs.existsSync(join(appDir, 'local-host.js')) && fs.existsSync(join(appDir, 'local-ui.js')),
   'Missing compiled app files in superagent/.local-cluster/app. Run "pnpm local:build" in superagent/ first.')
+for (const entry of ['local-host.js', 'local-ui.js']) {
+  const firstLine = fs.readFileSync(join(appDir, entry), 'utf8').split('\n', 1)[0].trim()
+  assert.equal(firstLine, `/* AGENTS build ${version} */`, `${entry} does not match ver${version}. Rebuild before packaging.`)
+}
 
 const candidates = [
   'LICENSE',

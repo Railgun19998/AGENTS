@@ -84,6 +84,14 @@ describe('app-update helpers', () => {
 })
 
 describe('AppUpdater service', () => {
+  it('rejects an invalid build version instead of using a plausible version from package.json', () => {
+    const superagentDir = join(tempRoot, 'superagent')
+    for (const runningVersion of ['', '1.3', '../1.3.1']) {
+      expect(() => new AppUpdater(store, new ClusterSettings(store), { superagentDir, runningVersion, port: 4178 }))
+        .toThrow('Invalid running AGENTS build version')
+    }
+  })
+
   it('handles asynchronous disk failure during backpressure and allows a fresh download', async () => {
     const superagentDir = join(tempRoot, 'superagent'), file = 'AGENTS-ver1.3.2-app-patch.zip'
     const lock = sha256(readFileSync(join(superagentDir, 'pnpm-lock.yaml')))
@@ -94,7 +102,7 @@ describe('AppUpdater service', () => {
       else res.end(bytes)
     })
     const spawnApply = vi.fn(), onRestartRequired = vi.fn(), hasConcurrentWork = vi.fn(() => false)
-    const updater = new AppUpdater(store, new ClusterSettings(store), { superagentDir, port: 4178, platform: 'win32',
+    const updater = new AppUpdater(store, new ClusterSettings(store), { superagentDir, runningVersion: '1.3.1', port: 4178, platform: 'win32',
       nodeVersion: '22.20.0', manifestUrl: url + '/update-manifest.json', spawnApply, onRestartRequired, hasConcurrentWork })
     await updater.check()
     const staged = join(superagentDir, '.local-cluster', 'updates', 'staging', '1.3.2', file)
@@ -118,6 +126,9 @@ describe('AppUpdater service', () => {
   })
   it('detects eligible incremental patch, downloads, verifies sha256, and hands off to the external runner', async () => {
     const superagentDir = join(tempRoot, 'superagent')
+    // Editing the release metadata before starting an older build must not hide the update.
+    const packageFile = join(superagentDir, 'package.json')
+    writeFileSync(packageFile, JSON.stringify({ version: '1.3.2' }))
     const lockHash = sha256(readFileSync(join(superagentDir, 'pnpm-lock.yaml')))
     const patchBytes = await buildZip({
       'superagent/.local-cluster/app/local-host.js': 'console.log("v1.3.2")\n',
@@ -125,7 +136,9 @@ describe('AppUpdater service', () => {
     })
     const patchHash = sha256(patchBytes)
 
+    const userAgents: (string | undefined)[] = []
     const baseUrl = await startMockServer((url, res) => {
+      userAgents.push(res.req.headers['user-agent'])
       if (url === '/update-manifest.json') {
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify({
@@ -151,6 +164,7 @@ describe('AppUpdater service', () => {
     let restartTriggered = false
     const updater = new AppUpdater(store, new ClusterSettings(store), {
       superagentDir,
+      runningVersion: '1.3.1',
       projectRoot: tempRoot,
       port: 4178,
       nodeVersion: '22.20.0',
@@ -160,17 +174,25 @@ describe('AppUpdater service', () => {
       onRestartRequired: () => { restartTriggered = true },
     })
 
+    expect(updater.status().current_version).toBe('1.3.1')
     const checked = await updater.check()
+    expect(checked.current_version).toBe('1.3.1')
     expect(checked.check?.has_update).toBe(true)
     expect(checked.check?.mode).toBe('patch')
     expect(checked.check?.latest_tag).toBe('ver1.3.2')
 
+    // Staging a new build while the old process is alive must not rewrite the rollback version.
+    writeFileSync(packageFile, JSON.stringify({ version: '1.3.3' }))
     const applied = await updater.apply({ target_version: '1.3.2' })
     expect(applied.phase).toBe('applying')
+    expect(applied.current_version).toBe('1.3.1')
+    expect(applied.last_update).toMatchObject({ state: 'applying', from_version: '1.3.1', target_version: '1.3.2' })
+    expect(userAgents).toEqual(['AGENTS/1.3.1', 'AGENTS/1.3.1'])
     expect(restartTriggered).toBe(true)
     expect(spawned).toBeDefined()
     expect(existsSync(spawned!.runner)).toBe(true)
-    const job = JSON.parse(readFileSync(spawned!.job, 'utf8')) as { patch_sha256: string; target_version: string; patch_zip: string }
+    const job = JSON.parse(readFileSync(spawned!.job, 'utf8')) as { patch_sha256: string; from_version: string; target_version: string; patch_zip: string }
+    expect(job.from_version).toBe('1.3.1')
     expect(job.target_version).toBe('1.3.2')
     expect(job.patch_sha256).toBe(patchHash)
     expect(sha256(readFileSync(job.patch_zip))).toBe(patchHash)
@@ -196,6 +218,7 @@ describe('AppUpdater service', () => {
     })
     const updater = new AppUpdater(store, new ClusterSettings(store), {
       superagentDir,
+      runningVersion: '1.3.1',
       projectRoot: tempRoot,
       port: 4178,
       nodeVersion: '22.20.0',
@@ -230,6 +253,7 @@ describe('AppUpdater service', () => {
 
     const updater = new AppUpdater(store, new ClusterSettings(store), {
       superagentDir,
+      runningVersion: '1.3.1',
       projectRoot: tempRoot,
       port: 4178,
       nodeVersion: '22.20.0',
@@ -272,6 +296,7 @@ describe('AppUpdater service', () => {
 
     const updater = new AppUpdater(store, new ClusterSettings(store), {
       superagentDir,
+      runningVersion: '1.3.1',
       projectRoot: tempRoot,
       port: 4178,
       nodeVersion: '22.20.0',
@@ -296,7 +321,7 @@ describe('AppUpdater service', () => {
     const baseUrl = await startMockServer((_url, res) => res.end(JSON.stringify({
       schema: 1, version: '1.3.2', patch: { file: 'patch.zip', url: 'https://example.org/patch.zip', sha256: 'a'.repeat(64), size: 12 },
     })))
-    const updater = new AppUpdater(store, new ClusterSettings(store), { superagentDir: join(tempRoot, 'superagent'), port: 4178, platform: 'win32' })
+    const updater = new AppUpdater(store, new ClusterSettings(store), { superagentDir: join(tempRoot, 'superagent'), runningVersion: '1.3.1', port: 4178, platform: 'win32' })
     updater.saveConfig({ mirror_url: baseUrl, expected_version: 0 })
     const stale = updater.check()
     updater.saveConfig({ mirror_url: '', expected_version: 1 })
@@ -308,8 +333,37 @@ describe('AppUpdater service', () => {
     expect((await updater.check()).check?.patch?.url).toBe(baseUrl + '/patch.zip')
   })
 
+  it.each(['redirect', 'api'])('compares the %s fallback against the running build even when package.json changes or disappears', async source => {
+    const superagentDir = join(tempRoot, 'superagent')
+    const packageFile = join(superagentDir, 'package.json')
+    const requests: string[] = []
+    const baseUrl = await startMockServer((url, res) => {
+      requests.push(url + ' ' + res.req.headers['user-agent'])
+      if (url === '/latest' && source === 'redirect') {
+        res.writeHead(302, { location: 'https://github.com/Railgun19998/AGENTS/releases/tag/ver1.3.2' }).end()
+      } else if (url === '/api') res.end(JSON.stringify({ tag_name: 'ver1.3.2' }))
+      else res.writeHead(404).end()
+    })
+    const updater = new AppUpdater(store, new ClusterSettings(store), {
+      superagentDir, runningVersion: '1.3.1', port: 4178, platform: 'win32',
+      manifestUrl: baseUrl + '/manifest', latestReleaseUrl: baseUrl + '/latest', githubApiUrl: baseUrl + '/api',
+    })
+    const expected = ['/manifest AGENTS/1.3.1', '/latest AGENTS/1.3.1']
+    if (source === 'api') expected.push('/api AGENTS/1.3.1')
+    writeFileSync(packageFile, JSON.stringify({ version: '1.3.2' }))
+    for (const missing of [false, true]) {
+      if (missing) rmSync(packageFile)
+      expect(updater.status().current_version).toBe('1.3.1')
+      expect(await updater.check()).toMatchObject({ current_version: '1.3.1',
+        check: { latest_version: '1.3.2', has_update: true, mode: 'full_required' } })
+      expect(requests.splice(0)).toEqual(expected)
+    }
+  })
+
   it('resolves latest release via github.com redirect without hitting rate-limited api.github.com', async () => {
     const superagentDir = join(tempRoot, 'superagent')
+    // A newer running build must not offer to install itself if the checkout moved backwards.
+    writeFileSync(join(superagentDir, 'package.json'), JSON.stringify({ version: '1.3.0' }))
     const baseUrl = await startMockServer((url, res) => {
       if (url === '/releases/latest') {
         res.writeHead(302, { location: 'https://github.com/Railgun19998/AGENTS/releases/tag/ver1.3.1' }).end()
@@ -324,6 +378,7 @@ describe('AppUpdater service', () => {
 
     const updater = new AppUpdater(store, new ClusterSettings(store), {
       superagentDir,
+      runningVersion: '1.3.1',
       projectRoot: tempRoot,
       port: 4178,
       nodeVersion: '22.20.0',
@@ -333,6 +388,7 @@ describe('AppUpdater service', () => {
       githubApiUrl: `${baseUrl}/api-rate-limited`,
     })
     const checked = await updater.check()
+    expect(checked.current_version).toBe('1.3.1')
     expect(checked.check?.has_update).toBe(false)
     expect(checked.check?.latest_tag).toBe('ver1.3.1')
     expect(checked.error).toBeUndefined()

@@ -21,6 +21,9 @@ import { ClusterSettings } from '../cluster/configuration.ts'
 import { AppUpdater, findActiveWork } from '../cluster/app-update.ts'
 import { taskSteering } from '../cluster/steering.ts'
 
+// Replaced by tsdown.local.config.ts before the host is packaged.
+declare const __AGENTS_BUILD_VERSION__: string
+
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const port = Number(process.env.CLUSTER_LOCAL_PORT ?? 4178)
 if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('CLUSTER_LOCAL_PORT must be an integer between 1024 and 65535')
@@ -48,6 +51,7 @@ let stopHost = () => {}
 let pendingWrites = 0
 const hasLiveTurn = () => store.cluster.groups.list().some(group => taskSteering(store).view(group.id, group.owner, true).targets.length)
 const updater = new AppUpdater(store, new ClusterSettings(store, secretsFile), {
+  runningVersion: __AGENTS_BUILD_VERSION__,
   superagentDir,
   projectRoot: resolve(superagentDir, '..'),
   port,

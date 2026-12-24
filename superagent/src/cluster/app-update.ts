@@ -146,13 +146,6 @@ function validateMirrorUrl(raw: string): string {
   return trimmed
 }
 
-function readLocalPackageVersion(superagentDir: string): string {
-  try {
-    const pkg = JSON.parse(readFileSync(join(superagentDir, 'package.json'), 'utf8')) as { version?: unknown }
-    return typeof pkg.version === 'string' && pkg.version.trim() ? normalizeVersion(pkg.version) : '0.0.0'
-  } catch { return '0.0.0' }
-}
-
 function readLocalLockfileSha256(superagentDir: string): string | null {
   try {
     const bytes = readFileSync(join(superagentDir, 'pnpm-lock.yaml'))
@@ -209,7 +202,7 @@ export function emptyAppUpdateStatus(store: Store, superagentDir?: string): AppU
     supported: false,
     unsupported_reason: '应用内热更新仅在 Windows 本机独立宿主中可用。',
     repo: DEFAULT_UPDATE_REPO,
-    current_version: superagentDir ? readLocalPackageVersion(superagentDir) : '0.0.0',
+    current_version: '0.0.0',
     runtime_major: Number.parseInt(process.versions.node.split('.')[0] ?? '0', 10) || 0,
     lockfile_sha256: superagentDir ? readLocalLockfileSha256(superagentDir) : null,
     config: saved,
@@ -218,6 +211,8 @@ export function emptyAppUpdateStatus(store: Store, superagentDir?: string): AppU
 }
 
 export interface AppUpdaterOptions {
+  /** Version embedded in the running host, independent of future edits to the checkout. */
+  runningVersion: string
   superagentDir: string
   projectRoot?: string
   port: number
@@ -235,6 +230,7 @@ export interface AppUpdaterOptions {
 
 /** Manages GitHub Release / mirror update checks, verified patch downloads, and handoff to the external update applier. */
 export class AppUpdater {
+  private readonly runningVersion: string
   private readonly projectRoot: string
   private readonly superagentDir: string
   private readonly updatesDir: string
@@ -258,6 +254,8 @@ export class AppUpdater {
   private lastError?: string
 
   constructor(private readonly store: Store, private readonly settings: ClusterSettings, options: AppUpdaterOptions) {
+    this.runningVersion = normalizeVersion(options.runningVersion)
+    if (!/^\d+\.\d+\.\d+$/.test(this.runningVersion)) throw new Error('Invalid running AGENTS build version')
     this.superagentDir = resolve(options.superagentDir)
     this.projectRoot = resolve(options.projectRoot ?? dirname(this.superagentDir))
     this.updatesDir = join(this.superagentDir, '.local-cluster', 'updates')
@@ -325,7 +323,7 @@ export class AppUpdater {
       supported,
       ...(!supported ? { unsupported_reason: '当前热更新脚本仅支持 Windows 环境。' } : {}),
       repo: this.repo,
-      current_version: readLocalPackageVersion(this.superagentDir),
+      current_version: this.runningVersion,
       runtime_major: this.runtimeMajor,
       lockfile_sha256: readLocalLockfileSha256(this.superagentDir),
       config: this.config(),
@@ -346,7 +344,7 @@ export class AppUpdater {
       method: 'GET',
       dispatcher,
       redirect: 'follow',
-      headers: { Accept: 'application/json', 'User-Agent': `AGENTS/${readLocalPackageVersion(this.superagentDir)}` },
+      headers: { Accept: 'application/json', 'User-Agent': `AGENTS/${this.runningVersion}` },
       signal: AbortSignal.timeout(timeoutMs),
     })
     const buffer = Buffer.from(await response.arrayBuffer())
@@ -367,7 +365,7 @@ export class AppUpdater {
         method: 'GET',
         dispatcher,
         redirect: 'manual',
-        headers: { 'User-Agent': `AGENTS/${readLocalPackageVersion(this.superagentDir)}` },
+        headers: { 'User-Agent': `AGENTS/${this.runningVersion}` },
         signal: AbortSignal.timeout(15000),
       })
       await response.body?.cancel().catch(() => {})
@@ -407,7 +405,7 @@ export class AppUpdater {
       const manifestUrl = mirrorUrl
         ? `${mirrorUrl}/update-manifest.json`
         : this.customManifestUrl ?? `https://github.com/${this.repo}/releases/latest/download/update-manifest.json`
-      const currentVersion = readLocalPackageVersion(this.superagentDir)
+      const currentVersion = this.runningVersion
       const localLockHash = readLocalLockfileSha256(this.superagentDir)
       const checkedAt = new Date().toISOString()
 
@@ -549,7 +547,7 @@ export class AppUpdater {
     }
 
     const patch = this.lastCheck.patch
-    const fromVersion = readLocalPackageVersion(this.superagentDir)
+    const fromVersion = this.runningVersion
     const targetVersion = this.lastCheck.latest_version
     const stagingDir = join(this.updatesDir, 'staging', targetVersion)
     const runnerDir = join(this.updatesDir, 'runner')

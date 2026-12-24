@@ -111,6 +111,51 @@ it('renders update check, patch hot-update action, and mirror config in Settings
   expect(checkBtn.disabled).toBe(false)
 })
 
+it.each(['succeeded', 'failed'] as const)('waits for this update to be verified before reloading (%s)', async outcome => {
+  const reload = vi.fn()
+  vi.stubGlobal('location', { reload })
+  const old = { state: 'succeeded' as const, from_version: '1.3.1', target_version: '1.3.2', at: '2026-12-20T07:12:34Z' }
+  let state: AppUpdateStatus = {
+    supported: true, repo: 'Railgun19998/AGENTS', current_version: old.from_version, runtime_major: 22,
+    lockfile_sha256: null, phase: 'idle', config: { mirror_url: '', version: 0 }, last_update: old,
+    check: { checked_at: old.at, source: 'GitHub', latest_tag: 'ver1.3.2', latest_version: old.target_version,
+      has_update: true, mode: 'patch', notes: '', release_url: 'https://example.org/release',
+      patch: { file: 'patch.zip', url: 'https://example.org/patch.zip', sha256: 'b'.repeat(64), size: 123 } },
+  }
+  vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+    if (input.endsWith('/app-update/apply')) {
+      state = { ...state, phase: 'applying', last_update: { ...old, state: 'applying', at: '2026-12-20T08:00:00Z' } }
+    }
+    return jsonResponse(state)
+  }))
+  await act(async () => {
+    root.render(<PanelProvider t={t} loadState={false}><AppUpdateSettings /></PanelProvider>)
+  })
+  await act(async () => { [...container.querySelectorAll('button')].find(btn => btn.textContent?.includes('下载并热更新至'))!.click() })
+  const poll = async (record: AppUpdateStatus['last_update'], version = old.target_version) => {
+    state = { ...state, phase: 'idle', current_version: version, last_update: record,
+      check: { ...state.check!, has_update: false, mode: 'up_to_date' } }
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+  }
+  const final = { ...old, at: '2026-12-20T08:00:45.1234567Z' }
+  await poll({ ...final, state: 'verifying' })
+  expect(container.textContent).toContain('正在验证新版本')
+  await poll(undefined)
+  await poll(old)
+  await poll({ ...final, at: '2026-12-20T07:59:50Z' })
+  await poll({ ...final, target_version: '1.3.3' })
+  await poll({ ...final, from_version: '1.3.0' })
+  await poll(final, old.from_version)
+  expect(reload).not.toHaveBeenCalled()
+  expect(container.textContent).toContain('正在停止旧服务')
+  expect(container.textContent).not.toMatch(/已成功热更新|已是最新版本/)
+  await poll({ ...final, state: outcome }, outcome === 'succeeded' ? old.target_version : old.from_version)
+  expect(reload).toHaveBeenCalledTimes(outcome === 'succeeded' ? 1 : 0)
+  expect(container.textContent).toContain(outcome === 'succeeded' ? '已成功热更新至 ver1.3.2' : '最近一次更新未完成')
+  expect(container.textContent).not.toContain('正在停止旧服务')
+  expect(container.querySelector('button')!.disabled).toBe(false)
+})
+
 it('shows the clickable update badge beside the local status pill in the sidebar brand header', async () => {
   const fetchMock = vi.fn(async (input: string) => {
     if (input.endsWith('/app-update')) {

@@ -1,7 +1,7 @@
 /** Windows integration check. Only a temporary copy of the built host is stopped. */
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { cpSync, mkdirSync, mkdtempSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { get } from 'node:http'
 import { once } from 'node:events'
 import { createServer } from 'node:net'
@@ -16,6 +16,9 @@ mkdirSync(cache, { recursive: true })
 const root = mkdtempSync(join(cache, 'stop local '))
 const host = join(root, 'superagent', '.local-cluster'), data = join(root, 'custom data')
 cpSync(resolve(project, process.env.CLUSTER_BUILD_DIR ?? '.local-cluster/app'), join(host, 'app'), { recursive: true })
+const metadata = join(root, 'superagent', 'package.json')
+const buildVersion = JSON.parse(readFileSync(join(project, 'package.json'), 'utf8')).version
+writeFileSync(metadata, JSON.stringify({ type: 'module', version: '99.0.0' }))
 const probe = createServer().listen(0, '127.0.0.1')
 await once(probe, 'listening')
 const port = String(probe.address().port)
@@ -68,6 +71,11 @@ try {
     db.prepare('INSERT INTO kv (key,value) VALUES (?,?)').run('app-update-config', JSON.stringify({ mirror_url: url, version: 1 }))
     const endpoint = url + '/orchestrator/api/local-instance'
     const headers = { 'x-orchestrator-request': '1' }
+    const version = () => fetch(url + '/orchestrator/api/app-update', { headers }).then(res => res.json()).then(data => data.current_version)
+    assert.equal(await version(), buildVersion)
+    writeFileSync(metadata, JSON.stringify({ type: 'module', version: '0.0.1' }))
+    assert.equal(await version(), buildVersion)
+    console.log('PASS running build ignores package version changes before and after startup')
     assert.equal((await fetch(endpoint)).status, 403)
     assert.equal((await fetch(endpoint, { headers: { ...headers, origin: url } })).status, 403)
     const instance = await fetch(endpoint, { headers }).then(res => res.json())
