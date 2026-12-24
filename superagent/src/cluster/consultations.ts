@@ -207,6 +207,8 @@ export class Consultations {
         }
         const attachmentIds = item.attachment_ids ?? [...options.allowedAttachments]
         if (attachmentIds.length) {
+          if (attachmentIds.some(id => !options.allowedAttachments.includes(id)))
+            return { dispatched: [], rejected: { error: 'invalid_attachment', message: '只能指定本轮已提供或明确引用的附件。' } }
           try { this.store.cluster.attachments.selected(attachmentIds, chat.id, chat.owner) }
           catch { return { dispatched: [], rejected: { error: 'invalid_attachment', message: '指定的附件不存在或不属于当前对话。' } } }
         }
@@ -388,6 +390,10 @@ export class Consultations {
     const progress = this.tools.progress(conversationId, messageId, agent, signal, secrets)
     try {
       live()
+      const allowed = new Set([...parentMessage.attachment_ids, ...parentMessage.reference_attachment_ids ?? []])
+      if (initial.attachment_ids.some(id => !allowed.has(id))) throw new Error('附件不属于本轮读取范围。')
+      // A new request can narrow its attachments even for the same member and message.
+      const sessionScope = `${conversationId}:consult:${agent.id}:${initial.id}`
       const native = directory ? await readonlyInvestigation(this.store, { project_id: initial.project_id, owner: initial.owner }, signal, live,
         (type, data) => {
           if (type === 'native.tool' || type === 'item/started') {
@@ -397,7 +403,7 @@ export class Consultations {
               receipts.push({ kind: 'native', tool: name.slice(0, 120), at: now() })
             }
           }
-        }, { network_access: initial.network_access, scope_id: `${conversationId}:consult:${agent.id}` }) : undefined
+        }, { network_access: initial.network_access, scope_id: sessionScope }) : undefined
       let probe: PlanningProbe | undefined
       if (directory) {
         try {
@@ -406,8 +412,8 @@ export class Consultations {
         } catch { live() }
       }
       const web = initial.network_access ? new PlanningWeb(live, signal, secrets) : undefined
-      const baseAdapter = persistentReasoner(this.store, `${conversationId}:consult:${agent.id}`, reasoner(agent.runtime, !!native))
-      const withAttachments = attachmentReasoner(this.store, conversationId, initial.owner, initial.id, baseAdapter, probe)
+      const baseAdapter = persistentReasoner(this.store, sessionScope, reasoner(agent.runtime, !!native))
+      const withAttachments = attachmentReasoner(this.store, conversationId, initial.owner, initial.id, baseAdapter, probe, new Set(initial.attachment_ids))
       const adapter = inspectionReasoner(withAttachments, probe, web, undefined, {
         instruction: CONSULTATION_READONLY_INSTRUCTIONS,
         onAction: action => receipts.push({ kind: action.kind === 'web' ? 'web' : 'probe', tool: action.action, at: now() }),

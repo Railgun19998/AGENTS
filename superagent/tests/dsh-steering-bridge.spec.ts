@@ -18,6 +18,28 @@ vi.mock('node:child_process', async original => {
 })
 import { bindRuntime, enableRuntimePool, finishRuntime } from '../src/cluster/runtime-pool.ts'
 import { DshReasoner } from '../src/executor/adapters/dsh-reasoner.ts'
+import { extendHostEnvelope } from '../src/executor/adapters/host-envelope.ts'
+import type { NativeSession } from '../src/executor/adapters/native-session.ts'
+it('binds DSH tool evidence to the matching worker IPC result and sends the host schema marker', async () => {
+  const adapter = new DshReasoner({ apiKey: () => 'fixture', timeout_ms: 3000 })
+  const session: NativeSession = { scope_id: 'dispatch', worker_tools: { scope_id: 'dispatch' }, directory: '.',
+    read_only: true, network_access: false, event() {}, request: async () => ({}) }
+  const schema = extendHostEnvelope({ type: 'object' }, []).schema
+  const run = async (matching: boolean) => {
+    const running = adapter.run('analyst', '{}', schema, new AbortController().signal, config, session)
+    const child = state.child, request = state.sent[0]!
+    expect(request.hostEnvelope).toBe(true)
+    expect(request.input).toBe('{}')
+    child.emit('message', { type: 'result', runId: matching ? request.runId : 'stale', completedTool: true,
+      result: { thread_id: 'worker-thread', turn_id: 'worker-loop', output: { response: { action: 'read_worker_originals' } } } })
+    child.exitCode = 0; child.connected = false; child.emit('close', 0)
+    await running
+  }
+  await run(false)
+  expect(session.worker_tools?.succeeded).toBeUndefined()
+  await run(true)
+  expect(session.worker_tools?.succeeded).toBe(true)
+})
 it('retains a worker but rejects stale IPC, steering and previous-turn callbacks', async () => {
   const owner = {}, pool = enableRuntimePool(owner)
   const adapter = new DshReasoner({ apiKey: () => 'fixture', timeout_ms: 2000 })

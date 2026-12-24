@@ -29,7 +29,7 @@ export function nativeFileReasoner(store: Store, scope: string, owner: string, t
             paths.set(file.id, archive.nativePath(file.id, scope, owner))
           }
           if (visual && !file.file && file.kind !== 'image' && pendingAttachments([file], delivered).length) inline.push(file)
-          if (visual && file.kind === 'image' && file.bytes <= 1024 * 1024 && (inlineImages.has(file.id) || inlineImages.size < 3)
+          if (visual && file.kind === 'image' && !file.omit_images && file.bytes <= 1024 * 1024 && (inlineImages.has(file.id) || inlineImages.size < 3)
             && configuration?.agent.runtime !== 'dsh' && pendingAttachments([file], delivered).length) {
             try { inline.push(file.file && process.platform !== 'win32' ? await archive.extract(file.id, scope, owner, signal) : file); inlineImages.add(file.id) }
             catch (error) { if (signal.aborted) throw error; failures.push({ id: file.id, error: error instanceof Error ? error.message : '小图直传失败，原件保留。' }) }

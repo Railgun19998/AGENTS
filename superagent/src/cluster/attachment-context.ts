@@ -79,7 +79,8 @@ async function steerForBatch(store: Store, scope: string, owner: string, turn: s
   } catch (error) { update('unknown'); throw error }
 }
 
-export function attachmentReasoner(store: Store, scope: string, owner: string, turn: string, adapter: Reasoner, probe?: PlanningProbe): Reasoner {
+export function attachmentReasoner(store: Store, scope: string, owner: string, turn: string, adapter: Reasoner, probe?: PlanningProbe,
+  allowedIds?: ReadonlySet<string>): Reasoner {
   const visible = new Set<string>()
   const native = nativeFileReasoner(store, scope, owner, turn, adapter, visible)
   let initialized = false
@@ -90,10 +91,12 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
     if (!initialized) {
       // A recursive handoff or manual resume sees already-bound files from later messages.
       const withheld = new Set(store.get<AttachmentRun>(attachmentRunKey(scope, turn))?.withheld_attachment_ids)
-      for (const file of originals) if (!withheld.has(file.id)) visible.add(file.id)
+      for (const file of originals) if (!withheld.has(file.id) && (!allowedIds || allowedIds.has(file.id))) visible.add(file.id)
       initialized = true
     }
     for (const id of probe?.snapshotIds ?? []) visible.add(id)
+    if (allowedIds && configuration?.attachments?.some(file => !visible.has(file.id)))
+      throw new AttachmentError('附件不属于本轮读取范围。')
     const all = originals.filter(file => visible.has(file.id))
     if (session && (configuration?.attachments?.some(file => file.file) || all.some(file => file.file)))
       return native.run(role, input, schema, signal, configuration, session, observe)
@@ -126,7 +129,7 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
         let next = input
         try { next = JSON.stringify({ ...JSON.parse(input), attachment_prelude: result.output, instruction_after_prelude: '前一阶段报告已保存；只继续已接收的补充要求和附件读取，不重跑已完成工具。批间在attachment_handoff交接已有结论、完成事项、约束与待办。' }) }
         catch { next += '\n前一阶段报告：' + JSON.stringify(result.output) }
-        return attachmentReasoner(store, scope, owner, turn, adapter, probe).run(role, next, schema, signal, { ...configuration!, attachments: archive.selected(ids, scope, owner) }, session, observe)
+        return attachmentReasoner(store, scope, owner, turn, adapter, probe, allowedIds && visible).run(role, next, schema, signal, { ...configuration!, attachments: archive.selected(ids, scope, owner) }, session, observe)
       }
       if (pending) { finishBatches(pending); saveAttachmentRun(store, pending) }
       return result

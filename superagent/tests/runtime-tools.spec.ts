@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { AgentsTools, HarnessTools, scopedPath } from '../src/executor/adapters/dsh-runtime.ts'
 import { ROLES } from '../src/cluster/model.ts'
 import { ProviderReasoner } from '../src/executor/adapters/provider-reasoner.ts'
+import { extendHostEnvelope } from '../src/executor/adapters/host-envelope.ts'
 import type { ReasoningConfiguration } from '../src/cluster/configuration-model.ts'
 import type { NativeSession } from '../src/executor/adapters/native-session.ts'
 import { z } from 'zod'
@@ -200,6 +201,28 @@ it('cancels an in-flight command and drains its owned process before returning',
 it('does not accept a text-only success as evidence that tools executed', async () => {
   const { directory } = workspace(), url = await endpoint(() => completion(0))
   await expect(new ProviderReasoner({ apiKey: () => 'key' }).run('executor', '', {}, new AbortController().signal, config(url), session(directory))).rejects.toThrow('没有成功执行')
+})
+it('requires a real API tool for wrapped ready and shares its receipt only across this dispatch', async () => {
+  const { directory } = workspace(), signal = new AbortController().signal
+  writeFileSync(join(directory, 'one.txt'), 'evidence')
+  const scope: NativeSession = { ...session(directory), scope_id: 'first', worker_tools: { scope_id: 'first' } }
+  const adapter = new ProviderReasoner({ apiKey: () => 'fixture' })
+  const schema = extendHostEnvelope({ type: 'object', required: ['state'], properties: { state: { type: 'string' } } },
+    [{ type: 'object', required: ['action'], properties: { action: { const: 'list_attachments' } } }]).schema
+  let round = 0
+  const url = await endpoint(() => {
+    if (++round === 2) return completion(round, ['read', { file_path: 'one.txt' }])
+    const result = completion(round)
+    result.choices[0]!.message.content = JSON.stringify({ response: round === 3 ? { action: 'list_attachments' } : { state: 'ready' } })
+    return result
+  })
+  const run = (target: NativeSession) => adapter.run('executor', 'test', schema, signal, config(url), target)
+  await expect(run(scope)).rejects.toThrow('没有成功执行')
+  expect((await run(scope)).output).toMatchObject({ response: { action: 'list_attachments' } })
+  expect((await run({ ...scope })).output).toMatchObject({ response: { state: 'ready' } })
+  await expect(run({ ...scope, scope_id: 'other' })).rejects.toThrow('没有成功执行')
+  await expect(run({ ...scope, worker_tools: { scope_id: 'first' } })).rejects.toThrow('没有成功执行')
+  expect((scope.event as any).mock.calls.filter(([type, data]: any[]) => type === 'native.tool' && data.status === 'completed')).toHaveLength(1)
 })
 it('removes a synthetic host credential from canonical tool values before provider receipts and public events', async () => {
   const { directory } = workspace(), secret = 'fixture-credential-never-returned', scope = session(directory)

@@ -1,5 +1,6 @@
 /** Tests for GitHub/mirror hot-update checks, verification, idle guards, and real Windows apply-update.ps1 install & rollback. */
-import { execFileSync } from 'node:child_process'
+import { execFileSync, fork } from 'node:child_process'
+import { once } from 'node:events'
 import { createHash } from 'node:crypto'
 import { copyFileSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { Writable } from 'node:stream'
@@ -92,9 +93,9 @@ describe('AppUpdater service', () => {
         patch: { file, url: url + '/' + file, sha256: sha256(bytes), size: bytes.length } }))
       else res.end(bytes)
     })
-    const spawnApply = vi.fn(), onRestartRequired = vi.fn()
+    const spawnApply = vi.fn(), onRestartRequired = vi.fn(), hasConcurrentWork = vi.fn(() => false)
     const updater = new AppUpdater(store, new ClusterSettings(store), { superagentDir, port: 4178, platform: 'win32',
-      nodeVersion: '22.20.0', manifestUrl: url + '/update-manifest.json', spawnApply, onRestartRequired })
+      nodeVersion: '22.20.0', manifestUrl: url + '/update-manifest.json', spawnApply, onRestartRequired, hasConcurrentWork })
     await updater.check()
     const staged = join(superagentDir, '.local-cluster', 'updates', 'staging', '1.3.2', file)
     vi.mocked(createWriteStream).mockImplementationOnce(() => {
@@ -106,6 +107,10 @@ describe('AppUpdater service', () => {
     await expect(updater.apply({ target_version: '1.3.2' })).rejects.toThrow('ENOSPC')
     expect(updater.status()).toMatchObject({ phase: 'idle', error: 'ENOSPC' })
     expect(existsSync(staged)).toBe(false)
+    expect(spawnApply).not.toHaveBeenCalled()
+    expect(onRestartRequired).not.toHaveBeenCalled()
+    hasConcurrentWork.mockReturnValueOnce(false).mockReturnValueOnce(true)
+    await expect(updater.apply({ target_version: '1.3.2' })).rejects.toMatchObject({ code: 'update_busy' })
     expect(spawnApply).not.toHaveBeenCalled()
     expect(onRestartRequired).not.toHaveBeenCalled()
     expect((await updater.apply({ target_version: '1.3.2' })).phase).toBe('applying')
@@ -335,6 +340,64 @@ describe('AppUpdater service', () => {
 })
 
 describe.skipIf(process.platform !== 'win32')('apply-update.ps1 real execution', () => {
+  it.each(['install', 'rollback'])('does not stop a different instance on the same port during %s', async phase => {
+    const superagentDir = join(tempRoot, 'superagent'), root = join(superagentDir, '.local-cluster')
+    const entry = join(root, 'app', 'local-host.js'), updates = join(root, 'updates'), staging = join(updates, 'staging')
+    const status = join(updates, 'status.json'), archive = join(staging, 'patch.zip'), job = join(staging, 'job.json')
+    const marker = join(tempRoot, 'start-host'), ready = join(tempRoot, 'ready'), stop = join(tempRoot, 'stop')
+    const start = join(tempRoot, 'test-start.ps1'), data = join(root, 'data')
+    mkdirSync(staging, { recursive: true })
+    const probe = createServer()
+    const port = await listenForFetch(probe)
+    await new Promise<void>(done => probe.close(() => done()))
+    const bytes = await buildZip({ 'superagent/package.json': '{"version":"1.3.2"}' })
+    writeFileSync(archive, bytes)
+    writeFileSync(job, JSON.stringify({ schema: 1, from_version: '1.3.1', target_version: '1.3.2',
+      patch_zip: archive, patch_sha256: sha256(bytes), project_root: tempRoot, superagent_dir: superagentDir,
+      port, host_pid: 0, data_dir: data, status_file: status, staging_dir: staging, updates_dir: updates,
+      backup_dir: join(updates, 'backups', 'before'), start_script: start }))
+    writeFileSync(start, `param([switch]$NoBrowser, [int]$Port, [string]$DataDirectory)
+      Set-Content -LiteralPath '${marker}' -Value 'start'
+      while (-not (Test-Path -LiteralPath '${ready}')) { Start-Sleep -Milliseconds 100 }
+      exit 1`)
+    writeFileSync(entry, `
+      const fs = require('node:fs')
+      const srv = require('node:http').createServer((req, res) => {
+        if (req.method === 'POST') fs.writeFileSync(${JSON.stringify(stop)}, 'unexpected stop')
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ pid: process.pid, port: ${port}, entrypoint: __filename, data_dir: ${JSON.stringify(data)},
+          nonce: 'test-instance', update_run: 'a-different-update' }))
+      })
+      const timer = setInterval(() => {
+        if (!fs.existsSync(${JSON.stringify(marker)})) return
+        clearInterval(timer)
+        srv.listen(${port}, '127.0.0.1', () => {
+          fs.writeFileSync(${JSON.stringify(ready)}, 'listening')
+          process.send('listening')
+        })
+      }, 50)
+    `)
+    if (phase === 'install') writeFileSync(marker, 'start')
+    const child = fork(entry, [], { execArgv: [], silent: true })
+    try {
+      if (phase === 'install') await once(child, 'message')
+      expect(() => execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', SCRIPT_SOURCE, '-JobFile', job],
+        { stdio: 'pipe', timeout: 20000 })).toThrow()
+      const result = JSON.parse(readFileSync(status, 'utf8'))
+      expect(result.state).toBe('failed')
+      expect(result.error).toContain(phase === 'install' ? 'occupied after shutdown' : 'not owned by this update')
+      expect(existsSync(stop)).toBe(false)
+      expect(child.exitCode).toBeNull()
+      expect(JSON.parse(readFileSync(join(superagentDir, 'package.json'), 'utf8')).version).toBe(phase === 'install' ? '1.3.1' : '1.3.2')
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        const exited = once(child, 'exit')
+        child.kill()
+        await exited
+      }
+    }
+  }, 30000)
+
   it('installs patch cleanly while preserving .env.local and SQLite data, removing stale app chunks', async () => {
     const superagentDir = join(tempRoot, 'superagent')
     const appDir = join(superagentDir, '.local-cluster', 'app')
@@ -458,11 +521,34 @@ describe.skipIf(process.platform !== 'win32')('apply-update.ps1 real execution',
       setTimeout(() => srv.close(), 15000).unref()
     `)
     const markerFile = join(tempRoot, 'start-attempts.txt')
+    const candidate = join(tempRoot, 'candidate.mjs'), receipt = join(tempRoot, 'candidate-stop.txt')
+    if (healthy) writeFileSync(candidate, `
+      import { createServer } from 'node:http'
+      import { writeFileSync } from 'node:fs'
+      const srv = createServer((req, res) => {
+        res.setHeader('content-type', 'application/json')
+        if (req.method === 'GET') return res.end(JSON.stringify({
+          pid: process.pid, port: ${port}, entrypoint: ${JSON.stringify(join(appDir, 'local-host.js'))},
+          data_dir: ${JSON.stringify(dataDir)}, update_run: process.env.CLUSTER_LOCAL_UPDATE_RUN, nonce: 'this-instance'
+        }))
+        if (req.headers['x-agents-instance'] !== 'this-instance' || req.headers['x-agents-action'] !== 'stop') {
+          res.writeHead(403).end()
+          return
+        }
+        writeFileSync(${JSON.stringify(receipt)}, 'stopped')
+        res.end(JSON.stringify({ idle: true, pid: process.pid }))
+        srv.close()
+      })
+      srv.listen(${port}, '127.0.0.1', () => writeFileSync(${JSON.stringify(receipt)}, 'ready'))
+      setTimeout(() => srv.close(), 15000).unref()
+    `)
     const flakyStartPs1 = join(tempRoot, 'flaky-start.ps1')
     writeFileSync(flakyStartPs1, `param([switch]$NoBrowser, [int]$Port, [string]$DataDirectory)
 if ($Port -ne ${port} -or $DataDirectory -ne '${dataDir}') { exit 8 }
 if (-not (Test-Path -LiteralPath '${markerFile}')) {
   Set-Content -LiteralPath '${markerFile}' -Value '1'
+  ${healthy ? `Start-Process -FilePath '${process.execPath}' -ArgumentList '"${candidate}"' -WindowStyle Hidden
+  while (-not (Test-Path -LiteralPath '${receipt}')) { Start-Sleep -Milliseconds 100 }` : ''}
   exit 1
 }
 Set-Content -LiteralPath '${markerFile}' -Value '2'
@@ -507,6 +593,7 @@ exit 0
     expect(status.state).toBe(healthy ? 'rolled_back' : 'failed')
     expect(status.error).toContain('New version failed to start')
     if (healthy) {
+      expect(readFileSync(receipt, 'utf8')).toBe('stopped')
       expect(status.error).toContain('rolled back')
       expect(readFileSync(checked, 'utf8')).toBe('/orchestrator/api/app-update')
     } else {

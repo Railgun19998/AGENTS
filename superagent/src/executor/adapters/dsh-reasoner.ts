@@ -13,7 +13,8 @@ import type { ReasoningConfiguration, RuntimeConfiguration, RuntimeModels } from
 import { runtimeEnvironment } from '../../cluster/network.ts'
 import { HarnessTools, dshPackagePath, dshPlugin, mountDsh } from './dsh-runtime.ts'
 import { agentInstructions, HOST_ACTION_TEXT_INSTRUCTIONS } from './agent-instructions.ts'
-import { executionInstructions, stopOwnedProcess, type NativeSession } from './native-session.ts'
+import { executionInstructions, recordWorkerTool, stopOwnedProcess, unverifiedWorkerReady, type NativeSession } from './native-session.ts'
+import { isHostEnvelope } from './host-envelope.ts'
 import { stopBackground } from '../background.ts'
 import type { Reasoner, ReasoningResult, LiveTurn, SteeringAck, SteeringDelivery } from './codex-reasoner.ts'
 import { GuidanceInbox, guidanceAccepted, type GuidanceInput } from './guidance-inbox.ts'
@@ -65,7 +66,7 @@ export class DshInProcess implements Reasoner {
     const result = await formattedRun(schema, signal, this.options.timeout_ms ?? (session ? 30 * 60000 : 90000), configuration, session,
       abort => this.runRaw(role, input, schema, abort, configuration, session, observe, proof),
       (report, abort, config) => this.runRaw(role, report, schema, abort, config))
-    if (session && (result.output as any)?.state === 'ready' && !proof.tools) throw new Error('DSH 未成功执行工具，不能将文字回复视为执行成功')
+    if (unverifiedWorkerReady(session, schema, result.output, proof.tools > 0)) throw new Error('DSH 未成功执行工具，不能将文字回复视为执行成功')
     return result
   }
   private async runRaw(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal,
@@ -231,7 +232,7 @@ export class DshReasoner implements Reasoner {
         close: () => stopOwnedProcess(child) }
     })
     const { child } = lease.resource
-    let ended = false, retain = false
+    let ended = false, retain = false, completedTool = false
     let receive!: (message: any) => void, onError!: () => void, onClose!: () => void
     let result: ReasoningResult | undefined, failure: Error | undefined, kill: ReturnType<typeof setTimeout> | undefined
     const steering = new Map<string, { reply(value: SteeringDelivery): void; confirm(value: SteeringAck): void; timer: ReturnType<typeof setTimeout> }>()
@@ -282,7 +283,11 @@ export class DshReasoner implements Reasoner {
                 if (message.type === 'steer-confirmation' || message.result.state !== 'queued') steering.delete(message.id)
               }
             }
-            else if (message.type === 'result') { result = message.result; if (lease.managed) onClose() }
+            else if (message.type === 'result') {
+              result = message.result
+              completedTool = message.runId === runId && message.completedTool === true
+              if (lease.managed) onClose()
+            }
             else if (message.type === 'error') failure ??= new Error('DSH 官方宿主调用失败；请核对模型、凭据、会话与实际工具记录，没有自动重放。')
           } catch { failure = new Error('DSH 事件无法保存，调用已停止；没有自动重放。'); stop() }
           if (failure && message.type === 'error') no(failure)
@@ -293,13 +298,15 @@ export class DshReasoner implements Reasoner {
       })
       if (signal.aborted) { stop(); onClose() }
       else if (!child.connected) onClose()
-      else child.send({ type: 'run', runId, keep: lease.managed, role, input, schema, configuration: { ...configuration, on_token_usage: undefined, on_runtime_text: undefined, on_progress: undefined,
+      else child.send({ type: 'run', runId, keep: lease.managed, role, input, schema, hostEnvelope: isHostEnvelope(schema),
+        configuration: { ...configuration, on_token_usage: undefined, on_runtime_text: undefined, on_progress: undefined,
         visible_output: configuration.visible_output ? { input_id: configuration.visible_output.input_id } : undefined,
         text_session: configuration.text_session ? { id: configuration.text_session.id, key: configuration.text_session.key } : undefined },
         key, sessionsDirectory: this.options.sessionsDirectory, timeout_ms: this.options.timeout_ms,
-        ...session ? { session: { directory: session.directory, read_only: session.read_only, network_access: session.network_access, permission_mode: session.permission_mode, resumed_thread: session.resumed_thread, environment: session.environment, no_subagents: session.no_subagents, purpose: session.purpose, read_paths: session.read_paths, scope_id: session.scope_id } } : {},
+        ...session ? { session: { directory: session.directory, read_only: session.read_only, network_access: session.network_access, permission_mode: session.permission_mode, resumed_thread: session.resumed_thread, environment: session.environment, no_subagents: session.no_subagents, purpose: session.purpose, read_paths: session.read_paths, scope_id: session.scope_id, worker_tools: session.worker_tools } } : {},
       }, error => { if (error && !ended) { failure = new Error('DSH 启动请求未确认送达，没有自动重发。'); stop() } })
       const answer = await completed
+      if (!failure && !signal.aborted && completedTool) recordWorkerTool(session, true)
       retain = !failure && !signal.aborted && !steering.size
       return answer
     } finally {

@@ -22,7 +22,7 @@ import type { ClusterSettings } from './configuration.ts'
 import type { ClusterConfiguration } from './configuration-model.ts'
 import type { Conversations } from './conversations.ts'
 import { AttachmentError, AttachmentIds } from './attachments.ts'
-import { messageAttachmentIds } from './attachment-model.ts'
+import { messageAttachmentIds, type ModelAttachment } from './attachment-model.ts'
 import { attachmentReasoner } from './attachment-context.ts'
 import { hasProjectHistory, persistentReasoner } from './runtime-session.ts'
 import { inspectionReasoner, MEETING_READONLY_INSTRUCTIONS, readonlyInvestigation } from './master-readonly.ts'
@@ -96,6 +96,8 @@ interface Entry {
   author: Speaker | 'user'; text: string; at: string; name?: string; files?: string[]
   /** Matches files by position. Older entries only stored display names. */
   attachment_ids?: string[]
+  /** Successful inline previews for this speaker. These never attest to reading a path. */
+  previewed_images?: { profile: string; hashes: string[] }
   next?: MeetingNext; draft?: string; draft_version?: number; receipts?: MeetingReceipt[]
   review?: Review; reviewed_version?: number | null
   participation?: Participation
@@ -221,6 +223,28 @@ function applyReview(m: Meeting, pending: Objection[], speaker: Speaker, verdict
 }
 const now = () => new Date().toISOString()
 const closed = (m: Meeting) => m.state === 'transferred' || m.state === 'ended'
+function topicFiles(m: Meeting) {
+  // Old rooms can lack per-entry IDs. Keep their original scope until the user starts a new topic.
+  return new Set(m.topic_start ? m.entries.slice(m.topic_start).flatMap(entry => entry.attachment_ids ?? []) : m.attachment_ids)
+}
+const imageKey = (file: ModelAttachment) => digest([file.id, file.sha256])
+function meetingImages(files: ModelAttachment[], topic: Entry[], speaker: Speaker, profile: string, native: boolean) {
+  // A later explicit reference requests another preview. Only this speaker's confirmed
+  // deliveries in the current topic count, including when the original thread has retired.
+  const keys = new Map(files.filter(file => file.kind === 'image').map(file => [file.id, imageKey(file)]))
+  if (!keys.size) return files
+  const previewed = new Set<string>()
+  for (const entry of topic) {
+    for (const id of entry.attachment_ids ?? []) if (keys.has(id)) previewed.delete(keys.get(id)!)
+    if (entry.author === speaker && entry.previewed_images?.profile === profile)
+      for (const hash of entry.previewed_images.hashes) previewed.add(hash)
+  }
+  return files.flatMap(file => {
+    if (file.kind !== 'image' || !previewed.has(imageKey(file))) return [file]
+    // Keep the guarded path or the archive read action after the first preview.
+    return native && file.file ? [{ ...file, omit_images: true }] : []
+  })
+}
 const conflict = (reason: string): never => { throw new ClusterError(409, 'meeting_conflict', reason) }
 const SAFE_MEETING_ERROR = /^(Codex|AGY|Claude|DSH|原生|模型 API|找不到|所选运行时|总控|规划|会议|讨论|查看|本段对话|任务授权|原对话|项目|当前|Conda|Docker|容器|中间消息帧|本轮中间消息)/
 function meetingErrorMessage(speaker: Speaker, error: unknown, secrets: string[]): string {
@@ -497,7 +521,7 @@ export class Meetings {
       m.owner === source.owner && m.project_id === source.project_id && !closed(m) && !m.isolated
       && (m.network_access ?? true) === source.network_access && m.permission_mode === source.permission_mode
       && m.task_id === source.task_id && (source.task_id || m.conversation_id === source.conversation_id)
-      && (m.entries[0]?.text.split('\n关注点：')[0] ?? m.title).trim().toLowerCase() === normalized
+      && (m.entries[m.topic_start ?? 0]?.text.split('\n关注点：')[0] ?? m.title).trim().toLowerCase() === normalized
     )
       .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
     return rows.find(m => m.state === 'discussing') ?? rows[0]
@@ -528,8 +552,9 @@ export class Meetings {
       const existing = input.isolated ? undefined : this.findActiveForSource(source, input.topic)
       if (existing) {
         this.source(existing)
-        const last = existing.entries.findLast(entry => entry.author === 'orchestrator' && !entry.next)
-        if (last?.text === text && files.every(id => existing.attachment_ids.includes(id))) return existing.id
+        const last = existing.entries.slice(existing.topic_start ?? 0).findLast(entry => entry.author === 'orchestrator' && !entry.next)
+        const available = topicFiles(existing)
+        if (last?.text === text && files.every(id => available.has(id))) return existing.id
         if (this.queuedRows(existing.id).some(row => row.state === 'queued' && row.invited_by === 'orchestrator'
           && row.text === text && files.every(id => row.reference_attachment_ids?.includes(id)))) return existing.id
         const invitation: MeetingQueuedMessage = {
@@ -761,6 +786,7 @@ export class Meetings {
       this.archiveLegacyDraft(m)
       m.topic_start = m.entries.length - 1
       delete m.lead; delete m.question_owner; delete m.unresolved; delete m.pending_objections
+      delete m.evidence
       delete m.draft; delete m.draft_author; delete m.draft_version
     }
     m.addressed = addressed
@@ -1110,8 +1136,23 @@ export class Meetings {
       const memoryOpt = !saved && (historyEnabled || !!task || !!chat)
         ? { history: new ProjectHistory(this.store, projectMemory, m.id), id: scope, owner: m.owner, search: historyEnabled } : undefined
       const sessionScope = m.id + ':' + m.speaker + (m.topic_start ? ':' + m.topic_start : '')
-      const base = saved ? reasoner(agent.runtime, false) : persistentReasoner(this.store, sessionScope, reasoner(agent.runtime, !!native))
-      const withAttachments = attachmentReasoner(this.store, scope, m.owner, turn, base, probe)
+      const topic = m.entries.slice(m.topic_start ?? 0), allowedFiles = topicFiles(m)
+      const profile = digest([agent, settings.runtime(agent.runtime).model])
+      const delivered = new Set<string>()
+      const files = saved ? [] : this.store.cluster.attachments.selected([...allowedFiles], scope, m.owner)
+      const api = isApiRuntime(agent.runtime)
+      const inputs = api ? files : meetingImages(files, topic, m.speaker, profile, !!native)
+      const runtime = reasoner(agent.runtime, !saved && !!native)
+      const base = saved ? runtime : persistentReasoner(this.store, sessionScope, {
+        capabilities: runtime.capabilities, supportsSteering: runtime.supportsSteering,
+        async run(...args) {
+          const result = await runtime.run(...args)
+          for (const file of args[4]?.attachments ?? [])
+            if (file.kind === 'image' && !file.omit_images && !api) delivered.add(imageKey(file))
+          return result
+        },
+      })
+      const withAttachments = attachmentReasoner(this.store, scope, m.owner, turn, base, probe, allowedFiles)
       const testScope = (detail: typeof task) => digest([detail?.task.permission_mode, detail?.task.network_access, detail?.envelope])
       const scopeHash = testScope(task)
       const checkLive = () => {
@@ -1207,7 +1248,6 @@ export class Meetings {
         ? '请独立总结共识、分歧、未验证项，不再邀请其他成员。'
         : m.both ? '双方分别发言；必要时可先询问用户。' : m.remaining === 1 ? '本轮最后一次发言，列出未决项。' : ''
       const activePlan = task && contextPlan(this.store, task.task)
-      const topic = m.entries.slice(m.topic_start ?? 0)
       const speaker = m.speaker
       const peer: Speaker = speaker === 'planner' ? 'orchestrator' : 'planner'
       const peerAvailable = agents.some(a => a.id === peer && a.enabled)
@@ -1255,7 +1295,7 @@ export class Meetings {
             if (update.text.startsWith('AGY 正在启动会话')) stage('正在启动 AGY 会话')
             else if (update.text.startsWith('AGY 正在等待本轮输出')) stage('正在等待 AGY 回复')
           },
-          attachments: saved ? [] : this.store.cluster.attachments.selected(m.attachment_ids, scope, m.owner) }, native],
+          attachments: inputs }, native],
       )
       await this.settleTurnSteering(id, turn)
       live()
@@ -1329,6 +1369,7 @@ export class Meetings {
         const rootIntermediate = assistantMessages(this.store, id, turn).filter(msg => msg.kind === 'intermediate')
         m.entries.push({
           author: speaker, name: agent.name, text: output.text, next: output.next, at,
+          ...(delivered.size ? { previewed_images: { profile, hashes: [...delivered] } } : {}),
           ...(intent ? { participation: intent } : {}),
           ...(review !== 'none' ? { review, reviewed_version: seen } : {}),
           ...(submittedDraft && entryDraftVersion ? { draft: submittedDraft, ...(entryDraftVersion ? { draft_version: entryDraftVersion } : {}) } : {}),

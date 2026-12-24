@@ -250,6 +250,49 @@ it('12) enforces offline network_access=false and unassigned-chat no-directory i
   expect(subagentInput.planning_web_capability).toBeUndefined()
 })
 
+it.each([false, true])('limits each consultation to the selected originals, including list and read (project=%s)', async assigned => {
+  let round = 0, childRound = 0
+  const child: { text: string; paths: string[]; ids: string[] }[] = []
+  const done = { title: '已核对', reply: '完成' }
+  let old: string, selected: string
+  const run = vi.fn<Reasoner['run']>(async (role, text, _schema, _signal, cfg, session) => {
+    if (role === 'orchestrator') {
+      round++
+      if (round === 1 || round >= 4) return reply({ response: done })
+      return reply({ response: { action: 'consult_agents', mode: 'wait', requests: [
+        { agent_id: 'researcher', question: '仅查选中资料', attachment_ids: [round === 2 ? old : selected] },
+      ] } })
+    }
+    child.push({ text, paths: session?.read_paths ?? [], ids: cfg?.attachments?.map(file => file.id) ?? [] })
+    childRound++
+    const response = childRound === 1 ? { action: 'list_attachments', offset: 0 }
+      : childRound === 2 ? { action: 'read_attachments', attachment_ids: [old] }
+        : { state: 'completed', reply: '已核对', evidence: [], read_scope: [] }
+    return reply({ response, attachment_notes: [] }, 'child-thread')
+  })
+  host = clusterHost({ run })
+  if (assigned) makeProjectDir({})
+  const upload = async (name: string) => assigned
+    ? (await host.store.cluster.attachments.receive(name, (async function* () { yield Buffer.from(name) })(), owner, crypto.randomUUID())).id
+    : (await post('attachments', { name, data: Buffer.from(name).toString('base64') })).body.id
+  old = await upload('old-secret.txt')
+  const { body } = await post('conversations', { project_id: assigned ? project_id : undefined,
+    text: '先前的问题', mode: 'chat', attachment_ids: [old] })
+  const id = body.conversation.id, page = () => host.orchestrator.conversations.page(id, owner)
+  await vi.waitFor(() => expect(page().messages[0]?.state).toBe('replied'))
+  selected = await upload('chosen.txt')
+  const other = await upload('other.txt')
+  await post('conversations/' + id + '/messages', { text: '部分资料授权协作', attachment_ids: [selected, other] })
+  await vi.waitFor(() => expect(page().messages[1]?.state, page().messages[1]?.error).toBe('replied'))
+  expect(page().consultations).toHaveLength(1)
+  expect(page().consultations?.[0]).toMatchObject({ attachment_ids: [selected], state: 'completed' })
+  expect(child).toHaveLength(3)
+  expect(child[1]!.text).toContain('chosen.txt')
+  expect(child[2]!.text).toContain('附件不属于当前对话或任务的本轮读取范围')
+  expect(JSON.stringify(child)).not.toMatch(/old-secret\.txt|other\.txt/)
+  expect(child.flatMap(c => c.ids).every(file => file === selected)).toBe(true)
+  if (assigned) expect(child.every(c => c.paths.length === 1)).toBe(true)
+})
 it('14) handles partial failure, user stop cancellation, restart recovery, and conversation deletion cleanup', async () => {
   // Case A: Partial success + partial failure synthesized truthfully
   const runA = vi.fn<Reasoner['run']>(async (role, input) => {

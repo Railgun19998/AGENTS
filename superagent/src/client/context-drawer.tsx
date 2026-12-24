@@ -389,9 +389,10 @@ export function MemberTelemetryModal({ member, scopeId, scopeTitle, scopeLabel =
   // Cache hit rate computation (never fabricated when runtime does not report cached_input_tokens)
   const cachedTokens = counts?.cached_input_tokens
   const inputTokens = counts?.input_tokens ?? 0
-  const cacheKnown = cachedTokens !== undefined && inputTokens > 0
-  const cacheRate = cacheKnown ? Math.min(100, Math.max(0, (cachedTokens / inputTokens) * 100)) : undefined
-  const cachePartial = coverage?.cached_input_tokens === 'partial'
+  const cachePartial = coverage?.cached_input_tokens === 'partial' || (cachedTokens !== undefined && unreported > 0)
+  const cacheKnown = !cachePartial && coverage?.cached_input_tokens === 'complete'
+    && cachedTokens !== undefined && inputTokens > 0 && cachedTokens <= inputTokens
+  const cacheRate = cacheKnown ? (cachedTokens / inputTokens) * 100 : undefined
 
   // Context window telemetry
   const contextWindow = telemetry?.context_window
@@ -477,7 +478,7 @@ export function MemberTelemetryModal({ member, scopeId, scopeTitle, scopeLabel =
             <small>{counts?.reasoning_output_tokens !== undefined ? `含推理 ${fmt(counts.reasoning_output_tokens)}` : '含正文与推理'}</small>
           </div>
         </div>
-        {unreported > 0 && <p className="fc-field-note">有 {unreported} 次调用未完整返回 Token 用量，未计入总数。</p>}
+        {unreported > 0 && <p className="fc-field-note">有 {unreported} 次调用未完整返回 Token 用量。总数包含已上报的部分，缺失的用量未估算。</p>}
       </section>
 
       {/* 2. 缓存命中率 & 3. 上下文窗口 */}
@@ -488,11 +489,12 @@ export function MemberTelemetryModal({ member, scopeId, scopeTitle, scopeLabel =
             {cachePartial && <span className="fc-badge">部分覆盖</span>}
           </header>
           <div className="fc-telemetry-big">
-            <strong>{cacheRate !== undefined ? `${cacheRate.toFixed(1)}%` : telemetry?.calls === 0 ? '暂无调用' : '运行时未上报'}</strong>
+            <strong>{cacheRate !== undefined ? `${cacheRate.toFixed(1)}%` : cachePartial ? '无法计算' : telemetry?.calls === 0 ? '暂无调用' : '运行时未上报'}</strong>
             {cacheKnown && <small>命中 {fmt(cachedTokens!)} / {fmt(inputTokens)} 输入 Token</small>}
-            {!cacheKnown && telemetry && telemetry.calls > 0 && <small>当前模型或运行时未返回缓存分项</small>}
+            {cachePartial && cachedTokens !== undefined && <small>已上报缓存输入 {fmt(cachedTokens)} Token</small>}
+            {!cacheKnown && !cachePartial && telemetry && telemetry.calls > 0 && <small>当前模型或运行时未返回缓存分项</small>}
           </div>
-          <div className="fc-telemetry-bar" role="progressbar" aria-label="缓存命中率" aria-valuenow={cacheRate !== undefined ? Math.round(cacheRate) : 0} aria-valuemin={0} aria-valuemax={100}>
+          <div className="fc-telemetry-bar" role="progressbar" aria-label="缓存命中率" aria-valuenow={cacheRate !== undefined ? Math.round(cacheRate) : undefined} aria-valuemin={0} aria-valuemax={100}>
             <span style={{ width: `${cacheRate ?? 0}%` }} />
           </div>
         </section>

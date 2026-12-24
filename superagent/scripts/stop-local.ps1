@@ -1,19 +1,20 @@
 [CmdletBinding()]
-param([switch]$CheckOnly)
+param([switch]$CheckOnly, [ValidateRange(1024, 65535)][int]$Port = 4178, [string]$DataDirectory)
 
 $ErrorActionPreference = 'Stop'
 $projectDir = Split-Path -Parent $PSScriptRoot
 $entrypoint = Join-Path $projectDir '.local-cluster\app\local-host.js'
-$mutex = New-Object System.Threading.Mutex($false, 'Local\AGENTS.LocalHost.4178')
+$dataDir = if ($DataDirectory) { [System.IO.Path]::GetFullPath($DataDirectory) } else { Join-Path $projectDir '.local-cluster\data' }
+$mutex = New-Object System.Threading.Mutex($false, "Local\AGENTS.LocalHost.$Port")
 $locked = $false
 $service = $null
 
 function Get-AgentsListener {
     # An empty CIM result is distinct from a permission error.
-    $listeners = @(Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetTCPConnection -Filter 'LocalPort = 4178 AND State = 2')
+    $listeners = @(Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetTCPConnection -Filter "LocalPort = $Port AND State = 2")
     if ($listeners.Count -eq 0) { return }
     if ($listeners.Count -ne 1 -or $listeners[0].LocalAddress -ne '127.0.0.1') {
-        throw 'Unexpected listener on port 4178. No other process will be stopped.'
+        throw "Unexpected listener on port $Port. No other process will be stopped."
     }
     return $listeners[0].OwningProcess
 }
@@ -36,29 +37,35 @@ try {
     $scriptPath = [regex]::Escape($entrypoint)
     if ($service.ProcessName -ne 'node' -or !$processInfo.CommandLine -or
         $processInfo.CommandLine.Replace('/', '\') -notmatch ('^\s*(?:"{0}"|{0})\s+(?:"{1}"|{1})\s*$' -f $nodePath, $scriptPath)) {
-        throw 'Port 4178 does not match this AGENTS launcher. For a foreground server use Ctrl+C in its terminal.'
+        throw "Port $Port does not match this AGENTS launcher. For a foreground server use Ctrl+C in its terminal."
     }
 
-    if ((Get-AgentsListener) -ne $ownerId -or $service.HasExited) { throw 'AGENTS changed during checks. Try again.' }
-    Push-Location -LiteralPath $projectDir
+    $url = "http://127.0.0.1:$Port/orchestrator/api/local-instance"
+    $headers = @{ 'x-orchestrator-request' = '1' }
     try {
-        $node = (Get-Command node.exe).Source
-        try {
-            $result = & $node --no-warnings scripts/load-input-output-upgrade.mjs idle 2>$null
-            if ($LASTEXITCODE -ne 0 -or ($result -join '') -cne '{"idle":true}') { throw 'Idle check failed.' }
-        } catch {
-            throw 'AGENTS is busy or could not be confirmed idle. Service left running. Wait for tasks and chats to finish and retry.'
-        }
-    } finally { Pop-Location }
-
-    if ($service.HasExited) { throw 'AGENTS exited during checks.' }
+        $instance = Invoke-RestMethod -UseBasicParsing -Uri $url -Headers $headers -TimeoutSec 5 -MaximumRedirection 0
+    } catch {
+        throw "Cannot confirm the AGENTS instance on port $Port. Service left running. For an older host, use its original launcher."
+    }
+    if ($instance.pid -ne $ownerId -or $instance.port -ne $Port -or !$instance.nonce -or
+        $instance.entrypoint -ne $entrypoint -or !$instance.data_dir -or $instance.data_dir.TrimEnd('\') -ne $dataDir.TrimEnd('\')) {
+        throw "Port $Port does not match the requested AGENTS installation and data directory. Service left running."
+    }
+    if ((Get-AgentsListener) -ne $ownerId -or $service.HasExited) { throw 'AGENTS changed during checks. Try again.' }
+    $headers['x-agents-instance'] = $instance.nonce
+    $headers['x-agents-action'] = if ($CheckOnly) { 'idle' } else { 'stop' }
+    try {
+        $result = Invoke-RestMethod -UseBasicParsing -Method Post -Uri $url -Headers $headers -TimeoutSec 15 -MaximumRedirection 0
+        if ($result.idle -ne $true -or $result.pid -ne $ownerId) { throw 'Unexpected idle response.' }
+    } catch {
+        throw 'AGENTS is busy or could not be confirmed idle. No forced termination was attempted. Check the service and retry.'
+    }
     if ($CheckOnly) {
         Write-Host "AGENTS is idle (PID $ownerId). Check only, service left running."
         return
     }
-    $service.Kill()
     if (!$service.WaitForExit(10000)) { throw 'Timed out waiting for AGENTS to exit.' }
-    if ($null -ne (Get-AgentsListener)) { throw 'AGENTS exited but port 4178 is in use again.' }
+    if ($null -ne (Get-AgentsListener)) { throw "AGENTS exited but port $Port is in use again." }
     Write-Host "AGENTS stopped (PID $ownerId)."
 } catch {
     Write-Host $_.Exception.Message -ForegroundColor Red

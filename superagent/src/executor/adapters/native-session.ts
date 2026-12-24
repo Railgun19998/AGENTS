@@ -1,6 +1,7 @@
 /** Shared execution scope and audit callbacks; native loops and AGENTS API tool definitions stay separate. */
 import { spawn, type ChildProcess } from 'node:child_process'
 import { meetingOutputReminder } from './output-format.ts'
+import { isHostEnvelope } from './host-envelope.ts'
 import { createHash } from 'node:crypto'
 import type { NativeRecovery, ProjectEnvironment } from '../../cluster/model.ts'
 import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
@@ -55,6 +56,8 @@ export interface NativeSession {
   submission?: (stage: 'starting' | 'sending' | 'accepted') => void
   /** Host-selected task/conversation/assignment identity for immutable native rule versions. */
   scope_id?: string
+  /** Host-only, allocated once per dispatch and shared only across its own attachment/original pages. */
+  worker_tools?: { scope_id: string; succeeded?: true }
   /** Exact immutable input files; never the host database or the entire input root. */
   read_paths?: string[]
   /** Planning/discussion cannot escalate to writes or business execution. */
@@ -72,6 +75,18 @@ export interface NativeSession {
   /** Third argument comes from the invocation's confirmed session, never the tool payload. */
   event(type: string, data: Record<string, unknown>, thread_id?: string): void
   request(method: string, params: Record<string, unknown>): Promise<unknown>
+}
+/** A resumed thread, reported state or model-supplied text is never evidence of tool execution. */
+export function recordWorkerTool(session: NativeSession | undefined, completed: boolean) {
+  const proof = session?.worker_tools
+  if (!proof || !session?.scope_id || proof.scope_id !== session.scope_id) return completed
+  if (completed) proof.succeeded = true
+  return proof.succeeded === true
+}
+export function unverifiedWorkerReady(session: NativeSession | undefined, schema: Record<string, unknown>, output: unknown, completed: boolean) {
+  if (!session || recordWorkerTool(session, completed)) return false
+  const result = output as { state?: unknown; response?: { state?: unknown } } | undefined
+  return result?.state === 'ready' || isHostEnvelope(schema) && result?.response?.state === 'ready'
 }
 /** Persist only host diagnostic enums, never native stderr, protocol payloads or credentials. */
 export function sessionDiagnostic(data: Record<string, unknown>): Record<string, unknown> {

@@ -12,6 +12,7 @@ import { attachmentDeliveryKey, inlineDelivery, pendingAttachments, trackNativeP
 import { contextDeltaProtocol, prepareContextDelta, type ContextDelivery } from './native-context-delta.ts'
 import { memorySubject } from './memory-source.ts'
 import { projectToolAudit, TOOL_AUDIT_LIMIT } from './tool-audit-projection.ts'
+import { projectRepeatedContext } from './prompt-references.ts'
 
 interface ResultHistory { input_id: string; history_results?: string[]; skill_results?: string[]; project_probe_results?: string[]; planning_web_results?: string[] }
 
@@ -120,17 +121,20 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
       configuration = { ...configuration, agent: { ...agent, agent_md: rules.agent_md, skills: rules.skills, skill_ids: rules.skill_ids } }
     }
     if (!configuration) return reasoner.run(role, input, schema, signal, configuration, session, observe)
-    if (isApiRuntime(configuration.agent.runtime)) {
-      runtimePool(store)?.invalidate(scope)
-      const config = { ...configuration }
-      bindRuntime(store, config, scope, 'http')
-      return reasoner.run(role, input, schema, signal, config, session, observe)
-    }
+    const { chat_origins: origins, ...adapterConfig } = configuration
+    configuration = adapterConfig
     let value: Record<string, unknown> | undefined
     try {
       const parsed = JSON.parse(input)
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) value = parsed
     } catch { /* Unstructured user text is never treated as a host instruction template. */ }
+    if (isApiRuntime(configuration.agent.runtime)) {
+      runtimePool(store)?.invalidate(scope)
+      const config = { ...configuration }
+      bindRuntime(store, config, scope, 'http')
+      if (value && projectRepeatedContext(value, configuration.input_id)) input = JSON.stringify(value)
+      return reasoner.run(role, input, schema, signal, config, session, observe)
+    }
     // AGY session/load can restore the old agent despite --agent. Never inherit a
     // pre-allowlist session or its context receipts. Other runtimes and workers keep their keys.
     const agyProfile = configuration.agent.runtime === 'antigravity_cli' && (!session || session.no_subagents)
@@ -163,7 +167,7 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
     store.set(generationKey, generation)
     let saved = store.get<{ thread_id: string; assignment_id?: string; memory_delivery?: MemoryDelivery; completed?: boolean; attachment_policy?: number;
       attachment_history?: boolean; input_turn?: string; input_batch?: string; attachment_requests?: string[]; result_history?: ResultHistory;
-      delivered_attachments?: AttachmentDelivery[];
+      chat_prefix?: { length: number; hash: string }; delivered_attachments?: AttachmentDelivery[];
       context_delivery?: ContextDelivery; context_scene?: string;
       prompt?: NativePromptSummary; static_context?: string; worker_context?: string; input_instructions?: Record<string, string> }>(key)
     // A late completion must never replace a newer binding or its successful delivery receipts.
@@ -196,9 +200,19 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
     const previousMemory = continued && !restoreWorker && saved?.memory_delivery?.version === 1 ? saved.memory_delivery : undefined
     let memoryDelivery = previousMemory
     let contextDelivery: ContextDelivery | undefined
+    let chatPrefix: { length: number; hash: string } | undefined
     if (value) {
       memoryDelivery = prepareMemory(store, scope.split(':')[0]!, value, previousMemory, configuration.agent.runtime, continued ? resumedThread : undefined)
-      if (continued && !session?.resumed_thread && value.conversation && !meeting && value.purpose !== 'meeting') value.conversation = []
+      if (!meeting && value.purpose === 'chat' && Array.isArray(value.conversation)) {
+        const history = value.conversation, prior = continued && saved?.chat_prefix
+        chatPrefix = { length: history.length, hash: digest(history) }
+        // A binding can be dormant while another permission mode, model or API receives new turns.
+        // Skip only the exact prefix already sent and rows confirmed by this native thread.
+        if (prior && prior.length <= history.length && digest(history.slice(0, prior.length)) === prior.hash) {
+          value.conversation = history.slice(prior.length).filter((_, i) => origins?.[prior.length + i] !== resumedThread)
+        }
+      }
+      projectRepeatedContext(value, configuration.input_id)
       contextDelivery = prepareContextDelta(value, continued && !restoreWorker && saved?.context_scene === contextScene ? saved.context_delivery : undefined, configuration.input_id)
       input = JSON.stringify(value)
     }
@@ -268,7 +282,7 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
       for (const item of [...inlineDelivery(attachments), ...pathRefs]) delivered.set(attachmentDeliveryKey(item), item)
       completedThread = result.thread_id
       mergeReceipts(completedThread)
-      const committed = saveIfCurrent({ thread_id: result.thread_id, completed: true, memory_delivery: memoryDelivery, context_delivery: contextDelivery, context_scene: contextScene,
+      const committed = saveIfCurrent({ thread_id: result.thread_id, completed: true, chat_prefix: chatPrefix, memory_delivery: memoryDelivery, context_delivery: contextDelivery, context_scene: contextScene,
         delivered_attachments: [...delivered.values()],
         attachment_policy: 1, attachment_history: attachmentHistory, input_turn: context?.turn, input_batch: context?.batch, attachment_requests: [...requests],
         prompt: promptDelivery.delivered?.thread_id === result.thread_id ? promptDelivery.delivered : undefined,

@@ -7,6 +7,7 @@ import { Effects } from '../src/app/effects.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 import { Engine } from '../src/core/engine.ts'
 import { workerParticipation } from '../src/cluster/participants.ts'
+import { tokenUsage } from '../src/cluster/token-usage.ts'
 import { NativeDispatcher } from '../src/executor/dispatcher.ts'
 import { NativeProviderFailure } from '../src/executor/adapters/native-session.ts'
 import { CodexReasoner, type Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
@@ -282,9 +283,10 @@ it('asks the owner about an external permission request and grants only that pen
   expect(h.engine.taskGroup(detail.task.id, 'owner').grant?.scope.network_access).toBe(false)
 })
 
-it('automatically approves a low-risk shared tool request after a tool-free review', async () => {
-  const review = vi.fn<Reasoner['run']>(async (_role, input, _schema, _signal, _config, session) => {
+it('attributes a tool-free review to its attempt without sending unrelated agent bindings', async () => {
+  const review = vi.fn<Reasoner['run']>(async (_role, input, _schema, _signal, config, session) => {
     expect(session).toBeUndefined(); expect(JSON.parse(input).purpose).toBe('permission_review')
+    config?.on_token_usage?.({ kind: 'request', id: 'review', counts: { input_tokens: 80, output_tokens: 5, total_tokens: 85 } })
     return { thread_id: 'review', turn_id: 'review-turn', output: { risk: 'low', decision: 'approve', reason: '范围明确且可恢复。' } }
   })
   let answer: unknown
@@ -294,6 +296,17 @@ it('automatically approves a low-risk shared tool request after a tool-free revi
   } }, { run: review })
   const detail = h.approve(h.create(['analyst'], 'native', undefined, 'auto')); h.effects.start(); await h.effects.idle()
   expect(answer).toEqual({ decision: 'accept' }); expect(review).toHaveBeenCalledTimes(1)
+  const ticket = h.store.tickets.get(detail.task.ticket_ids[0]!)!
+  const reviewInput = JSON.parse(review.mock.calls[0]![1])
+  expect(reviewInput.scope).toMatchObject({ working_directory: h.directory, tools: ['native'], external_data: '仅合成测试资料',
+    network_access: false, permission_mode: 'auto', hash: detail.envelope!.hash, plan_hash: detail.plan!.hash })
+  expect(reviewInput.scope).not.toHaveProperty('bindings')
+  expect(reviewInput.work_item).toMatchObject({ id: 's0', role: 'analyst', acceptance: '真实文件与结果' })
+  expect(reviewInput.action.arguments.command).toBe('Write-Output checked')
+  const usage = tokenUsage(h.store, new Date(), { task_id: detail.task.id, agent_id: 'orchestrator',
+    ticket_id: ticket.id, input_id: ticket.assignments[0]!.id })
+  expect(usage.telemetry?.calls).toBe(1)
+  expect(usage.cumulative.total_tokens).toBe(85)
   expect(h.engine.taskGroup(detail.task.id, 'owner').native_requests).toEqual([])
   expect(h.store.cluster.events.list(0, detail.task.id).some(event => event.type === 'permission.reviewed' && event.data.risk === 'low')).toBe(true)
 })

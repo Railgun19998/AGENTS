@@ -79,25 +79,25 @@ function Assert-RunningVersion {
     throw "Host ver$ExpectedVersion did not pass health verification on port $Port."
 }
 
-function Stop-OwnedHostOnPort {
-    param([int]$Port, [string]$Entrypoint)
-    try {
-        $listeners = @(Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_NetTCPConnection -Filter "LocalPort = $Port AND State = 2" -ErrorAction SilentlyContinue)
-        foreach ($listener in $listeners) {
-            if ($listener.LocalAddress -ne '127.0.0.1') { continue }
-            $ownerId = $listener.OwningProcess
-            $proc = Get-Process -Id $ownerId -ErrorAction SilentlyContinue
-            if (-not $proc) { continue }
-            $info = Get-CimInstance Win32_Process -Filter "ProcessId=$ownerId" -ErrorAction SilentlyContinue
-            if ($proc.ProcessName -eq 'node' -and $info -and $info.CommandLine -and
-                $info.CommandLine.Replace('/', '\').IndexOf($Entrypoint, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                try {
-                    $proc.Kill()
-                    $null = $proc.WaitForExit(10000)
-                } catch {}
-            }
-        }
-    } catch {}
+function Stop-UpdateCandidate {
+    param([int]$Port, [string]$Entrypoint, [string]$DataDirectory, [string]$LaunchId)
+    if (-not (Test-PortOpen -Port $Port)) { return }
+    # A newly occupied port may belong to another instance, even at the same install path.
+    $url = "http://127.0.0.1:$Port/orchestrator/api/local-instance"
+    $headers = @{ 'x-orchestrator-request' = '1' }
+    $instance = Invoke-RestMethod -UseBasicParsing -Uri $url -Headers $headers -TimeoutSec 5 -MaximumRedirection 0
+    if (!$LaunchId -or $instance.update_run -ne $LaunchId -or $instance.port -ne $Port -or !$instance.nonce -or
+        $instance.entrypoint -ne $Entrypoint -or !$instance.data_dir -or $instance.data_dir.TrimEnd('\') -ne $DataDirectory.TrimEnd('\')) {
+        throw "Port $Port is not owned by this update. Refusing to stop or overwrite the running host."
+    }
+    $process = Get-Process -Id $instance.pid
+    $null = $process.Handle
+    $headers['x-agents-instance'] = $instance.nonce
+    $headers['x-agents-action'] = 'stop'
+    $reply = Invoke-RestMethod -UseBasicParsing -Method Post -Uri $url -Headers $headers -TimeoutSec 15 -MaximumRedirection 0
+    if ($reply.idle -ne $true -or $reply.pid -ne $instance.pid -or !$process.WaitForExit(10000) -or (Test-PortOpen -Port $Port)) {
+        throw "Could not confirm the update candidate exited on port $Port."
+    }
 }
 
 function Write-UpdateStatus {
@@ -138,6 +138,7 @@ $appDir = Join-Path $superagentDir '.local-cluster\app'
 $mutex = New-Object System.Threading.Mutex($false, "Local\AGENTS.Updater.$port")
 $locked = $false
 $modified = $false
+$launchId = [guid]::NewGuid().ToString()
 $addedFiles = New-Object System.Collections.Generic.List[string]
 $backedUpApp = $false
 
@@ -192,7 +193,7 @@ try {
         throw 'Patch archive contains no installable files.'
     }
 
-    # Wait for graceful shutdown initiated by local-host.ts; force-stop only if it hangs.
+    # The originating host closes its own listener. Never kill a reused PID or a new owner of the port.
     $hostPid = if ($job.PSObject.Properties['host_pid'] -and $job.host_pid) { [int]$job.host_pid } else { 0 }
     if ($hostPid -gt 0) {
         $waitTimer = [System.Diagnostics.Stopwatch]::StartNew()
@@ -203,22 +204,11 @@ try {
         }
         $proc = Get-Process -Id $hostPid -ErrorAction SilentlyContinue
         if ($proc -and -not $proc.HasExited) {
-            $info = Get-CimInstance Win32_Process -Filter "ProcessId=$hostPid" -ErrorAction SilentlyContinue
-            if ($proc.ProcessName -eq 'node' -and $info -and $info.CommandLine -and
-                $info.CommandLine.Replace('/', '\').IndexOf($entrypoint, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                $proc.Kill()
-                $null = $proc.WaitForExit(10000)
-            }
+            throw "The original host did not exit. No process was stopped by the updater."
         }
     }
-    Stop-OwnedHostOnPort -Port $port -Entrypoint $entrypoint
-
-    $portTimer = [System.Diagnostics.Stopwatch]::StartNew()
-    while (Test-PortOpen -Port $port) {
-        if ($portTimer.Elapsed.TotalSeconds -ge 10) {
-            throw "Port $port remained occupied after stopping AGENTS."
-        }
-        Start-Sleep -Milliseconds 250
+    if (Test-PortOpen -Port $port) {
+        throw "Port $port is occupied after shutdown. The running host and installation were left untouched."
     }
 
     Write-UpdateStatus -StatusFile $statusFile -State 'installing' -FromVersion $fromVersion -TargetVersion $targetVersion -Message 'Backing up data and installing patch files.'
@@ -304,6 +294,7 @@ try {
     }
     $env:CLUSTER_LOCAL_PORT = [string]$port
     $env:CLUSTER_LOCAL_DATA_DIR = $dataDir
+    $env:CLUSTER_LOCAL_UPDATE_RUN = $launchId
 
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $startScript -NoBrowser -Port $port -DataDirectory $dataDir
     if ($LASTEXITCODE -ne 0) {
@@ -331,7 +322,7 @@ try {
     [Console]::Error.WriteLine($failureMessage)
     if ($modified) {
         try {
-            Stop-OwnedHostOnPort -Port $port -Entrypoint $entrypoint
+            Stop-UpdateCandidate -Port $port -Entrypoint $entrypoint -DataDirectory $dataDir -LaunchId $launchId
             foreach ($added in $addedFiles) {
                 if (Test-Path -LiteralPath $added -PathType Leaf) {
                     Remove-Item -LiteralPath $added -Force -ErrorAction SilentlyContinue
@@ -367,6 +358,7 @@ try {
             }
             $env:CLUSTER_LOCAL_PORT = [string]$port
             $env:CLUSTER_LOCAL_DATA_DIR = $dataDir
+            $env:CLUSTER_LOCAL_UPDATE_RUN = [guid]::NewGuid().ToString()
             & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $startScript -NoBrowser -Port $port -DataDirectory $dataDir | Out-Null
             if ($LASTEXITCODE -ne 0) {
                 throw "Restored version failed to start (exit code $LASTEXITCODE)."

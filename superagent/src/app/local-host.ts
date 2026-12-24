@@ -1,5 +1,6 @@
 /** Local Windows host. Text reasoning follows Agent runtime selection; native execution remains gated. */
 import { listenLocal } from './local-listener.ts'
+import { randomUUID } from 'node:crypto'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Engine } from '../core/engine.ts'
@@ -7,7 +8,7 @@ import { ClusterError } from '../cluster/model.ts'
 import { enableRuntimePool } from '../cluster/runtime-pool.ts'
 import { Store } from './store.ts'
 import { clusterRoutes } from './cluster-http.ts'
-import { managementHandler } from './http.ts'
+import { managementHandler, sameOrigin } from './http.ts'
 import { Orchestrator } from '../cluster/orchestrator.ts'
 import { CodexReasoner } from '../executor/adapters/codex-reasoner.ts'
 import { AgyReasoner } from '../executor/adapters/agy-reasoner.ts'
@@ -17,7 +18,8 @@ import { NativeDispatcher } from '../executor/dispatcher.ts'
 import { LocalAssets } from './local-assets.ts'
 import { QQBridge } from '../cluster/qq-bridge.ts'
 import { ClusterSettings } from '../cluster/configuration.ts'
-import { AppUpdater } from '../cluster/app-update.ts'
+import { AppUpdater, findActiveWork } from '../cluster/app-update.ts'
+import { taskSteering } from '../cluster/steering.ts'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const port = Number(process.env.CLUSTER_LOCAL_PORT ?? 4178)
@@ -43,22 +45,57 @@ const secretsFile = resolve(superagentDir, '.env.local')
 const orchestrator = new Orchestrator(store, engine, new CodexReasoner({ directory: resolve(root, 'planning') }), new AgyReasoner({ directory: resolve(root, 'planning') }), effects, secretsFile, native)
 const qq = new QQBridge(store, engine, orchestrator, effects, secretsFile, native)
 let stopHost = () => {}
+let pendingWrites = 0
+const hasLiveTurn = () => store.cluster.groups.list().some(group => taskSteering(store).view(group.id, group.owner, true).targets.length)
 const updater = new AppUpdater(store, new ClusterSettings(store, secretsFile), {
   superagentDir,
   projectRoot: resolve(superagentDir, '..'),
   port,
-  onRestartRequired: () => { setTimeout(() => stopHost(), 350) },
+  hasConcurrentWork: () => pendingWrites > 1 || hasLiveTurn(), // Exclude the apply request itself.
+  onRestartRequired: () => stopHost(),
 })
 const handle = managementHandler(clusterRoutes(store, engine, orchestrator, secretsFile, native, qq, updater), port)
 store.cluster.attachments.recoverUploads(); native.recover(); effects.start()
 const tick = setInterval(() => effects.kick(), 1000)
 orchestrator.recover()
 const assets = new LocalAssets(resolve(root, 'app'))
+const instance = { pid: process.pid, port, entrypoint: fileURLToPath(import.meta.url), data_dir: dataDir,
+  nonce: randomUUID(), update_run: process.env.CLUSTER_LOCAL_UPDATE_RUN }
+delete process.env.CLUSTER_LOCAL_UPDATE_RUN
 const favicon = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" rx="6" fill="#005fb8"/><svg x="4" y="4" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v14H4zM8 10l3 2-3 2M13 15h3"/></svg></svg>')
 const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>AGENTS</title><link rel="icon" type="image/svg+xml" href="${favicon}"></head><body><div id="root"></div><script type="module" src="/local-ui.js"></script></body></html>`
 server.on('request', (req, res) => {
   const path = new URL(req.url ?? '/', 'http://localhost').pathname
-  if (path.startsWith('/orchestrator/')) { void handle(req, res); return }
+  if (stopping) { res.writeHead(503); res.end(); return }
+  if (path === '/orchestrator/api/local-instance') {
+    // Script-only, never expose paths or the per-process nonce to browser requests.
+    if (!sameOrigin(req, port) || req.headers.origin !== undefined || req.headers['sec-fetch-site'] !== undefined) {
+      res.writeHead(403); res.end(); return
+    }
+    const headers = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', connection: 'close' }
+    if (req.method === 'GET') { res.writeHead(200, headers); res.end(JSON.stringify(instance)); return }
+    const action = req.headers['x-agents-action']
+    if (req.method !== 'POST' || req.headers['x-agents-instance'] !== instance.nonce || (action !== 'idle' && action !== 'stop')) {
+      res.writeHead(403); res.end(); return
+    }
+    // No await between checking the live store and closing intake. A prior idle check cannot authorize a later stop.
+    let idle = false
+    try {
+      idle = !pendingWrites && updater.status().phase === 'idle' && !findActiveWork(store) && !hasLiveTurn()
+    } catch { /* A failed check must leave the service running. */ }
+    res.writeHead(idle ? 200 : 409, headers)
+    res.end(JSON.stringify({ idle, pid: process.pid }))
+    if (idle && action === 'stop') stopHost()
+    return
+  }
+  if (path.startsWith('/orchestrator/')) {
+    if (req.method === 'GET') void handle(req, res)
+    else {
+      pendingWrites++
+      void handle(req, res).finally(() => { pendingWrites-- })
+    }
+    return
+  }
   // Protect even static responses from DNS rebinding; no directory listing or arbitrary path resolution.
   if (req.headers.host !== `127.0.0.1:${port}` && req.headers.host !== `localhost:${port}`) { res.writeHead(403); res.end(); return }
   if (req.method !== 'GET') { res.writeHead(405); res.end(); return }

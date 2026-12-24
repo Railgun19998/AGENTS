@@ -228,6 +228,7 @@ export interface AppUpdaterOptions {
   nodeVersion?: string
   platform?: NodeJS.Platform
   onRestartRequired?: () => void
+  hasConcurrentWork?: () => boolean
   fetchImpl?: typeof undiciFetch
   spawnApply?: (runnerScript: string, jobFile: string) => void
 }
@@ -244,6 +245,7 @@ export class AppUpdater {
   private readonly platform: NodeJS.Platform
   private readonly fetchImpl: typeof undiciFetch
   private readonly onRestartRequired?: () => void
+  private readonly hasConcurrentWork?: () => boolean
   private readonly spawnApply?: (runnerScript: string, jobFile: string) => void
   private readonly customManifestUrl?: string
   private readonly customLatestReleaseUrl?: string
@@ -266,6 +268,7 @@ export class AppUpdater {
     this.platform = options.platform ?? process.platform
     this.fetchImpl = options.fetchImpl ?? undiciFetch
     this.onRestartRequired = options.onRestartRequired
+    this.hasConcurrentWork = options.hasConcurrentWork
     this.spawnApply = options.spawnApply
     this.customManifestUrl = options.manifestUrl
     this.customLatestReleaseUrl = options.latestReleaseUrl
@@ -522,6 +525,10 @@ export class AppUpdater {
     }
   }
 
+  private busyReason() {
+    return findActiveWork(this.store) ?? (this.hasConcurrentWork?.() ? '存在尚未结束的请求或运行轮次' : null)
+  }
+
   async apply(input: unknown): Promise<AppUpdateStatus> {
     if (this.platform !== 'win32') {
       throw new ClusterError(503, 'update_unsupported_platform', '当前热更新脚本仅支持 Windows 环境。')
@@ -536,7 +543,7 @@ export class AppUpdater {
     if (normalizeVersion(this.lastCheck.latest_version) !== normalizeVersion(target_version)) {
       throw new ClusterError(409, 'update_version_mismatch', '目标版本与最新检查结果不一致，请重新检查更新。')
     }
-    const busyReason = findActiveWork(this.store)
+    const busyReason = this.busyReason()
     if (busyReason) {
       throw new ClusterError(409, 'update_busy', `当前${busyReason}，请等待空闲后再执行热更新。`)
     }
@@ -613,7 +620,7 @@ export class AppUpdater {
 
       // Re-check idle right before handing off to the external updater.
       if (!this.matchesSource(this.checkedConfig)) throw new ClusterError(409, 'update_source_changed', '更新源已变更，请重新检查更新。')
-      const busyAfterDownload = findActiveWork(this.store)
+      const busyAfterDownload = this.busyReason()
       if (busyAfterDownload) {
         throw new ClusterError(409, 'update_busy', `下载完成，但当前${busyAfterDownload}，请等待空闲后重试。`)
       }

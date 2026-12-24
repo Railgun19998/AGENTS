@@ -15,9 +15,27 @@ export const WORKER_ORIGINAL_PAGE_LIMIT = 6000
 export const WORKER_ORIGINAL_PROTOCOL = '工作项报告投影仅是索引，不代替原文验收。read_worker_original 按本轮 ref、sha256、offset、length 读取宿主授权的确定版本，单页最多6000个UTF-16单元。worker_original_results 返回原文、版本及 next_offset；分片按offset还原。冻结文本候选必须完整读取后才能填 passed；读不到则填 pending。引用不扩大工具、网络、文件或执行授权。'
 const readSchema = z.object({ action: z.literal('read_worker_original'), ref: z.string().min(1).max(500), sha256: z.string().regex(/^[a-f0-9]{64}$/),
   offset: z.number().int().min(0), length: z.number().int().min(1).max(WORKER_ORIGINAL_PAGE_LIMIT) }).strict()
+const batchSchema = z.object({ action: z.literal('read_worker_originals'),
+  pages: z.array(readSchema.omit({ action: true })).min(1).max(5) }).strict()
+const batchProtocol = '多份报告优先用 read_worker_originals，pages 每次1至5项，每项含 ref、sha256、offset、length，可来自不同报告。结果按请求顺序返回。本工作项最多128轮（含最后提交）。紧凑索引中 report_original 未重复的 sha256 取同一候选的 sha256。'
 const hash = (text: string) => createHash('sha256').update(text).digest('hex')
 interface Original { ref: string; sha256: string; utf16_length: number; utf8_bytes: number }
 interface Source { original: Original; text: string; validate(): void; artifact?: string; requires_read?: boolean; read: [number, number][] }
+
+/** Keep the exact frozen body once. A projection, a different attempt or a changed body cannot be its source. */
+function referenceFrozenSummaries(value: Record<string, any>) {
+  const candidates = (value.delivery_candidates ?? []).filter((row: any) => typeof row.report_text === 'string')
+  for (const row of value.dependencies ?? []) {
+    const summary = row.report?.summary
+    if (!row.ticket_id || !row.assignment_id || typeof summary !== 'string') continue
+    const source = candidates.find((item: any) => item.id && item.ticket_id === row.ticket_id &&
+      item.source_key === 'report:' + row.ticket_id && item.assignment_id === row.assignment_id &&
+      item.report_text === summary && item.sha256 === hash(summary))
+    if (!source || summary.length <= source.id.length + 32) continue
+    delete row.report.summary
+    row.report.summary_from_artifact_id = source.id
+  }
+}
 
 /** Exact text stays in storage; excerpts preserve leading/trailing facts and labelled numeric/error fragments. */
 function excerpt(text: string, budget: number) {
@@ -46,8 +64,13 @@ function excerpt(text: string, budget: number) {
 export function workerContextReasoner(store: Store, ticketId: string, assignmentId: string, live: () => void, adapter: Reasoner): Reasoner {
   return { supportsSteering: adapter.supportsSteering, capabilities: adapter.capabilities,
     async run(role, input, schema, signal, configuration, session, observe) {
-      if (!configuration || isApiRuntime(configuration.agent.runtime)) return adapter.run(role, input, schema, signal, configuration, session, observe)
-      const value = JSON.parse(input), sources = new Map<string, Source>(), delivery = new TaskDelivery(store, () => new Date().toISOString())
+      if (!configuration) return adapter.run(role, input, schema, signal, configuration, session, observe)
+      const value = JSON.parse(input)
+      if (isApiRuntime(configuration.agent.runtime)) {
+        referenceFrozenSummaries(value)
+        return adapter.run(role, JSON.stringify(value), schema, signal, configuration, session, observe)
+      }
+      const sources = new Map<string, Source>(), delivery = new TaskDelivery(store, () => new Date().toISOString())
       const ticket = store.tickets.get(ticketId)!, group = store.cluster.groups.get(ticket.cluster!.taskGroupId)!
       const plan = store.cluster.plans.get(group.plan_id!)!, step = ticket.cluster!.supplement?.step ?? plan.steps.find(item => item.id === ticket.cluster!.stepId)!
       const identity = { owner: group.owner, plan: plan.hash, grant: group.grant_id, envelope: group.envelope_id }
@@ -66,7 +89,7 @@ export function workerContextReasoner(store: Store, ticketId: string, assignment
         const original = { ref, sha256, utf16_length: text.length, utf8_bytes: Buffer.byteLength(text) }
         sources.set(ref, { original, text, validate, artifact, read: [] }); return original
       }
-      const seen = new Map<string, Original>(), reportZone: string[] = []
+      const seen = new Map<string, Original>(), dependencySources = new Map<string, Original>()
       for (const dependency of value.dependencies ?? []) if (dependency.report !== undefined && dependency.ticket_id && dependency.assignment_id) {
         const text = JSON.stringify(dependency.report), original = register('dependency', `${dependency.ticket_id}@${dependency.assignment_id}`, text, () => {
           const source = store.tickets.get(dependency.ticket_id)
@@ -75,6 +98,7 @@ export function workerContextReasoner(store: Store, ticketId: string, assignment
             throw new Error('工作项依赖报告版本已变化。')
         })
         seen.set(hash(text), original)
+        dependencySources.set(dependency.ticket_id, original)
       }
       let remaining = WORKER_REPORT_TOTAL_LIMIT
       const memoryReports = (value.memory?.recent ?? []).filter((row: any) => ['worker.report', 'handoff', 'file.handoff'].includes(row.kind))
@@ -96,6 +120,17 @@ export function workerContextReasoner(store: Store, ticketId: string, assignment
       const projectionCount = Math.max(1, rawReports.filter(text => projectAll || text.length > WORKER_REPORT_ITEM_LIMIT).length
         - duplicates.filter((row: any) => projectAll || JSON.stringify(row.content).length > WORKER_REPORT_ITEM_LIMIT).length)
       const fairBudget = Math.floor(Math.max(0, WORKER_REPORT_TOTAL_LIMIT - retainedCost) / projectionCount)
+      // A 50-step plan may join 49 reports, 49 frozen texts and several memory fragments.
+      // When full projection headers alone would exhaust the budget, send indexed originals.
+      // The alias is scoped to this invocation. It never replaces the full SHA-256 or live authorization.
+      const compact = retainedCost > WORKER_REPORT_TOTAL_LIMIT ||
+        (projectAll || rawReports.some(text => text.length > WORKER_REPORT_ITEM_LIMIT)) && fairBudget < 580
+      function index(original: Original) {
+        const ref = hash(original.ref).slice(0, 24), source = sources.get(original.ref)!
+        if (sources.has(ref) && sources.get(ref) !== source) throw new Error('工作项原文索引冲突，未发送。')
+        sources.set(ref, source)
+        return { ref, sha256: original.sha256 }
+      }
       const project = (text: string, original: Original, encoded = false) => {
         const budget = Math.max(0, Math.min(WORKER_REPORT_ITEM_LIMIT, fairBudget, remaining) - 80)
         // The budget covers serialized projection metadata as well as its excerpt.
@@ -112,8 +147,10 @@ export function workerContextReasoner(store: Store, ticketId: string, assignment
         return result
       }
       for (const dependency of value.dependencies ?? []) if (dependency.report !== undefined && dependency.ticket_id && dependency.assignment_id) {
-        const text = JSON.stringify(dependency.report), original = seen.get(hash(text))!
-        if (projectAll || text.length > WORKER_REPORT_ITEM_LIMIT) {
+        const text = JSON.stringify(dependency.report), original = dependencySources.get(dependency.ticket_id)!
+        if (compact) {
+          dependency.report = { state: dependency.report.state, at: dependency.report.at, original: index(original) }
+        } else if (projectAll || text.length > WORKER_REPORT_ITEM_LIMIT) {
           const projected = project(text, original)
           dependency.report = { state: dependency.report.state, at: dependency.report.at, ...projected }
           remaining -= JSON.stringify(dependency.report).length - JSON.stringify(projected).length
@@ -126,7 +163,11 @@ export function workerContextReasoner(store: Store, ticketId: string, assignment
             || Buffer.from(delivery.file(group.id, candidate.id, identity.owner).data, 'base64').toString('utf8') !== text)
             throw new Error('工作项冻结候选版本已变化或不匹配。')
         }, candidate.id)
-        if (projectAll || JSON.stringify(text).length > WORKER_REPORT_ITEM_LIMIT) {
+        if (compact) {
+          delete candidate.report_text
+          candidate.report_original = { ...index(original), utf16_length: original.utf16_length }
+          sources.get(original.ref)!.requires_read = true
+        } else if (projectAll || JSON.stringify(text).length > WORKER_REPORT_ITEM_LIMIT) {
           const projected = project(text, original)
           const { original: _reference, ...body } = projected
           delete candidate.report_text; candidate.report_original = original; candidate.report_projection = body
@@ -151,29 +192,44 @@ export function workerContextReasoner(store: Store, ticketId: string, assignment
               ...same ? {} : { steps: source.steps?.filter((item: { id: string }) => item.id === step.id || step.depends_on.includes(item.id)) } }
           } catch { /* Split historical originals remain independently readable. */ }
           entry.content = JSON.stringify({ representation: 'worker_plan_projection_v1', plan: planIdentity, original })
+        } else if (compact) {
+          entry.content = JSON.stringify({ original: index(original) })
         } else if (projectAll || JSON.stringify(text).length > WORKER_REPORT_ITEM_LIMIT || seen.has(hash(text))) {
           const duplicate = seen.get(hash(text))
           entry.content = duplicate ? reference(duplicate) : JSON.stringify(project(text, original, true))
           if (duplicate) remaining -= JSON.stringify(entry.content).length
         } else remaining -= JSON.stringify(entry.content).length
       }
-      reportZone.push(
+      referenceFrozenSummaries(value)
+      const reportZone = (): string[] => [
         ...(value.dependencies ?? []).filter((row: any) => row.report !== undefined).map((row: any) => JSON.stringify(row.report)),
         ...(value.delivery_candidates ?? []).filter((row: any) => row.report_original || typeof row.report_text === 'string').map((row: any) => row.report_original
           ? JSON.stringify({ report_original: row.report_original, report_projection: row.report_projection }) : JSON.stringify(row.report_text)),
         ...memoryReports.map((row: any) => JSON.stringify(row.content)),
-      )
-      if (reportZone.some(text => text.length > WORKER_REPORT_ITEM_LIMIT) || reportZone.reduce((sum, text) => sum + text.length, 0) > WORKER_REPORT_TOTAL_LIMIT)
+      ]
+      const overBudget = (zone: string[]) => zone.some(text => text.length > WORKER_REPORT_ITEM_LIMIT)
+        || zone.reduce((sum, text) => sum + text.length, 0) > WORKER_REPORT_TOTAL_LIMIT
+      if (compact && overBudget(reportZone())) {
+        // Explicit reuse may add up to 100 texts. Only remove hashes also present on the same version row.
+        for (const row of value.delivery_candidates ?? []) {
+          if (row.report_original && row.report_original.sha256 === row.sha256) delete row.report_original.sha256
+        }
+      }
+      if (overBudget(reportZone()))
         throw new Error('工作项报告投影和引用超过序列化预算，请分批交接原文；未发送不完整背景。')
-      const envelope = extendHostEnvelope(schema, [z.toJSONSchema(readSchema)]), results: unknown[] = []
+      const batch = compact || (value.delivery_candidates ?? []).filter((row: any) => row.report_original).length > 1
+      const envelope = extendHostEnvelope(schema, [z.toJSONSchema(readSchema), ...(batch ? [z.toJSONSchema(batchSchema)] : [])]), results: unknown[] = []
+      const protocol = [configuration.context_protocol, WORKER_ORIGINAL_PROTOCOL, batch && batchProtocol].filter(Boolean).join('\n')
       for (let round = 0; round < 128; round++) {
         authorize()
         const result = await adapter.run(role, JSON.stringify({ ...value, worker_original_results: results }), envelope.schema, signal,
-          { ...configuration, context_protocol: [configuration.context_protocol, WORKER_ORIGINAL_PROTOCOL].filter(Boolean).join('\n') }, session, observe)
+          { ...configuration, context_protocol: protocol }, session, observe)
         authorize()
         const output = envelope.value(result.output), action = readSchema.safeParse(output)
-        if (!action.success) {
-          if (output && typeof output === 'object' && (output as any).action === 'read_worker_original') throw new Error('工作项原文分页请求无效或超过预算。')
+        const pages = action.success ? [action.data] : batch ? batchSchema.safeParse(output).data?.pages : undefined
+        if (!pages) {
+          if (output && typeof output === 'object' && ['read_worker_original', 'read_worker_originals'].includes((output as any).action))
+            throw new Error('工作项原文分页请求无效或超过预算。')
           for (const check of (output as any)?.delivery?.checks ?? []) {
             const allowed = delivery.inputs(group.id, step).find(item => item.id === check.artifact_id && item.sha256 === check.sha256)
             if (!allowed) throw new Error('工作项验收引用没有当前计划的交接授权或版本不匹配。')
@@ -191,13 +247,15 @@ export function workerContextReasoner(store: Store, ticketId: string, assignment
           }
           return { ...result, output: envelope.finish(result.output) }
         }
-        const request = action.data, source = sources.get(request.ref)
-        if (!source || source.original.sha256 !== request.sha256 || request.offset > source.text.length) throw new Error('工作项原文引用越权、失效或版本不匹配。')
-        source.validate(); authorize()
-        const end = Math.min(source.text.length, request.offset + request.length), text = source.text.slice(request.offset, end)
-        source.read.push([request.offset, end])
-        results.push({ request, result: { ...source.original, offset: request.offset, text, next_offset: end < source.text.length ? end : null } })
+        for (const request of pages) {
+          const source = sources.get(request.ref)
+          if (!source || source.original.sha256 !== request.sha256 || request.offset > source.text.length) throw new Error('工作项原文引用越权、失效或版本不匹配。')
+          source.validate(); authorize()
+          const end = Math.min(source.text.length, request.offset + request.length), text = source.text.slice(request.offset, end)
+          source.read.push([request.offset, end])
+          results.push({ request, result: { ...source.original, ref: request.ref, offset: request.offset, text, next_offset: end < source.text.length ? end : null } })
+        }
       }
-      throw new Error('工作项原文读取超过128页预算；未声明验收通过。')
+      throw new Error('工作项原文读取达到128轮预算，请分批验收；未声明验收通过。')
     } }
 }

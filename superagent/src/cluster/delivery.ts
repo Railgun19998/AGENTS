@@ -75,12 +75,17 @@ export class TaskDelivery {
     const agent = cluster.supplement?.binding.configuration.agent ?? envelope.bindings?.find(item => item.step_id === cluster.stepId)?.configuration.agent
     if (!agent) throw new ClusterError(409, 'delivery_binding_missing', '缺少成果来源的 Agent 配置。')
     const state = this.state(group.id), structured = output.delivery === undefined ? undefined : DeliveryOutputSchema.parse(output.delivery)
-    if (independentVerification(cluster.supplement?.step ?? this.repo.cluster!.plans.get(group.plan_id)?.steps.find(step => step.id === cluster.stepId))) {
+    const step = cluster.supplement?.step ?? this.repo.cluster!.plans.get(group.plan_id)?.steps.find(step => step.id === cluster.stepId)
+    if (step && independentVerification(step)) {
       if (structured?.files.length) throw new ClusterError(400, 'verifier_changed_artifacts', '验证角色应提交验收记录，不能同时制作交付成果。')
       const candidates = this.candidates(group.id)
+      // Apply the current step's approved handoff to every adapter, including stateless API workers.
+      const allowed = new Map(this.inputs(group.id, step).map(file => [file.id, file.sha256]))
       for (const check of structured?.checks ?? []) {
         const artifact = candidates.find(item => item.id === check.artifact_id)
         if (!artifact || check.sha256 !== artifact.sha256) throw new ClusterError(409, 'verification_version_conflict', '验收记录未对应当前成果版本。')
+        if (allowed.get(check.artifact_id) !== check.sha256)
+          throw new ClusterError(409, 'verification_scope', '工作项验收引用没有当前计划的交接授权或版本不匹配。')
         if (artifact.agent_id === agent.id || artifact.ticket_id === ticket.id) throw new ClusterError(409, 'verification_not_independent', '成果制作成员不能验收自己的成果。')
         if (artifact.path && check.status === 'passed') this.assertUnchanged(group, artifact)
         state.checks.push({ ...check, id: randomUUID(), ticket_id: ticket.id, assignment_id: assignmentId, agent_id: agent.id,

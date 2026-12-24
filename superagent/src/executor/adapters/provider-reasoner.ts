@@ -8,7 +8,7 @@ import { DEFAULT_PROXY, networkDispatcher } from '../../cluster/network.ts'
 import { type Reasoner, type ReasoningResult } from './codex-reasoner.ts'
 import { agentInstructions, HOST_ACTION_TEXT_INSTRUCTIONS } from './agent-instructions.ts'
 import type { NativeSession } from './native-session.ts'
-import { executionInstructions } from './native-session.ts'
+import { executionInstructions, unverifiedWorkerReady } from './native-session.ts'
 import { AgentsTools } from './dsh-runtime.ts'
 import { attachmentImages, attachmentText, imageUrl, AttachmentError } from '../../cluster/attachments.ts'
 import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
@@ -314,7 +314,7 @@ export class ProviderReasoner implements Reasoner {
           messages.push(message, { role: 'user', content: '该中间消息已发送。继续原目标；原目标已完成时直接提交已有最终结果，不重跑工具或重复发送相同消息。' })
           continue
         }
-        if (session && output.state === 'ready' && !successfulTools) throw new ProviderError('模型 API 没有成功执行任何工具，不能将文字回复视为执行成功。')
+        if (unverifiedWorkerReady(session, schema, output, successfulTools > 0)) throw new ProviderError('模型 API 没有成功执行任何工具，不能将文字回复视为执行成功。')
         return { output: safe(output), thread_id: thread, turn_id: response.id }
       }
       throw new ProviderError('模型 API 工具循环已达到 32 轮限制；请核对已执行记录，未自动重放。')

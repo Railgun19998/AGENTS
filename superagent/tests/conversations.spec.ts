@@ -2,6 +2,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { Store } from '../src/app/store.ts'
 import { ClusterSettings } from '../src/cluster/configuration.ts'
+import { ProviderReasoner } from '../src/executor/adapters/provider-reasoner.ts'
 import { persistentReasoner } from '../src/cluster/runtime-session.ts'
 import { clusterHost } from './fixtures/cluster.ts'
 import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
@@ -134,7 +135,8 @@ it('guides an ordinary chat once, updates its confirmation and withdraws unsent 
   await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages[0]?.state).toBe('replied'))
   await host.request('POST', `conversations/${id}/messages`, { text: '下一轮' }, headers()); await settled(id)
   const context = JSON.parse(run.mock.calls[1]![1])
-  expect(context.conversation).toBeUndefined()
+  // The mock steered original-chat but resumed chat-thread. That thread never saw either row.
+  expect(context.conversation).toEqual([{ role: 'user', text: '补充要求' }, { role: 'assistant', text: '已补充。' }])
   expect(context.native_context_delta.reset_results).toBe(true)
   expect(run.mock.calls[1]![5]?.resumed_thread).toBe('chat-thread')
   expect(JSON.stringify(host.orchestrator.conversations.page(id, 'local-owner').messages)).toContain('补充要求')
@@ -187,6 +189,40 @@ async function settled(id: string) {
   await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages.at(-1)?.state).toBe('replied'))
   return host.orchestrator.conversations.page(id, 'local-owner')
 }
+it('continues an API chat past 180k and can retrieve an older original without mixing in other chats', async ({ onTestFinished }) => {
+  const run = vi.spyOn(ProviderReasoner.prototype, 'run').mockImplementation(async (_role, input) => {
+    const packet = JSON.parse(input)
+    if (packet.goal === '回查' && !packet.history_results.length) {
+      return { ...reply(), output: { action: 'read_chat_history', index: 0, offset: 0, query: '检索目标' } }
+    }
+    return reply('收到')
+  })
+  onTestFinished(() => { run.mockRestore() })
+  host = clusterHost(undefined, false)
+  const config = new ClusterSettings(host.store).read()
+  config.agents.find(a => a.id === 'orchestrator')!.runtime = 'provider_api'
+  host.store.set('cluster-configuration', config)
+  const other = await host.request('POST', 'conversations', { text: '检索目标-其他聊天' }, headers())
+  await settled(other.body.conversation.id)
+  const first = await host.request('POST', 'conversations', { text: 'a'.repeat(16000) }, headers())
+  const id = first.body.conversation.id
+  await settled(id)
+  for (let i = 1; i < 12; i++) {
+    const text = (i === 3 ? '检索目标-本聊天' : String(i)).padEnd(16000, 'x')
+    await host.request('POST', `conversations/${id}/messages`, { text }, headers())
+    await settled(id)
+  }
+  await host.request('POST', `conversations/${id}/messages`, { text: '回查' }, headers())
+  const page = await settled(id)
+  expect(page.messages[3]!.text).toHaveLength(16000)
+  const last = run.mock.calls.at(-1)!
+  expect(last[1].length).toBeLessThan(24000)
+  expect(last[1]).not.toContain('其他聊天')
+  expect(JSON.parse(last[1])).toMatchObject({ goal: '回查', conversation_archive: { count: 23 },
+    history_results: [{ result: { index: 6, offset: 0, content: expect.stringContaining('检索目标-本聊天'), next_offset: 4000 } }] })
+  expect(JSON.stringify(last[2])).toContain('read_chat_history')
+  expect(JSON.stringify(run.mock.calls[1]![2])).not.toContain('read_chat_history')
+})
 it('freezes resolved chat rules at creation across resume, SQLite reopen and permission rotation', async () => {
   const run = vi.fn<Reasoner['run']>(async () => reply())
   host = clusterHost({ run }, false)

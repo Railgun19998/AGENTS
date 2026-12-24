@@ -544,6 +544,8 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `src/cluster/participants.ts` | Per-task worker dispatch receipts, current requests, outcomes and self-check participation |
 | `src/cluster/memory-call.ts` | Memory call retries, validity checks and failure descriptions |
 | `src/cluster/conversations.ts` | Persistent master conversations, recent and legacy records, paginated originals, durable replies, plan promotion, version-checked deletion of unassigned and project chats with scoped memory cleanup, and project purge |
+| `src/cluster/chat-window.ts` | Bounded recent API chat history and a searchable, paged view of the same visible pre-turn snapshot |
+| `src/cluster/prompt-references.ts` | Exact duplicate references within one host prompt, including complete split memory entries and worker steps |
 | `src/cluster/consultations.ts` | Read-only temporary collaboration, follow-ups, activity checks and cleanup when deleting a chat |
 | `src/cluster/meetings.ts` | Speaker routing, versioned drafts, preflight, single-use review and transactional plan adoption |
 | `src/cluster/meeting-evidence.ts` | Bounded, sanitized investigation and test locators for both meeting participants |
@@ -817,6 +819,7 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `tests/steering.spec.ts`, `tests/steering-workspace.spec.tsx` | Workspace-to-controlled-Codex steering on one connection, one task/attempt/turn start and original work completion; explicit parallel recipients, master planning/replies, idempotency, ended turns, cancellation/revocation, host invalidation, lost receipts, unchanged approvals and independent New Instruction creation |
 | `tests/cluster-workspace.spec.ts` | Ordinary and plan mode isolation, continued conversation context, real proxy routing, reserved LAN port persistence and per-task activity |
 | `tests/conversations.spec.ts`, `tests/conversation-workspace.spec.tsx` | Independent chat persistence without task stages, recent/project navigation, shared group rendering, reopen/continuation, explicit plan promotion, context/attachments, history/Skill protocols, owner/idempotency and stop/recovery/purge boundaries |
+| `tests/prompt-load.spec.ts`, `tests/prompt-references.spec.ts` | Offline body and schema measurements, thread switching, complete reference matching, scoped delivery and Unicode-safe paging |
 | `tests/chat-native-tools.spec.ts` | Native ordinary-chat scopes and actual artifacts, one-message approvals and late rejection, Codex strict schemas, Claude user questions and delegation denial, AGY image capability checks and pre-tool hook enforcement |
 | `tests/file-changes.spec.ts`, `tests/file-changes-ui.spec.tsx` | Actual script/tool changes, cumulative reversions, scope and alias guards, failed-call observations, frozen results, shared hyperlinks, reply placement and on-demand safe diffs; 12000-character originals and historical 6000-character retry compatibility |
 | `tests/code-highlight.spec.tsx` | Local code highlighting, plain-text fallback and shared chat status rendering |

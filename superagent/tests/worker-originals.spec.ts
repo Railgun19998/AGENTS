@@ -1,13 +1,15 @@
 import { expect, it, vi } from 'vitest'
-import { deliveryHost } from './fixtures/task-delivery.ts'
+import { deliveryHost, deliveryIdentity } from './fixtures/task-delivery.ts'
 import { TaskDelivery } from '../src/cluster/delivery.ts'
 
 it('lets an actual dispatched verifier page the exact frozen report and keeps the saved original unchanged', async () => {
-  const original = 'status=failed; measured=0 MPa; untested=null; precision=1.2300 MPa\n' + 'synthetic verified source🙂\n'.repeat(300)
+  const original = 'status=failed; measured=0 MPa; untested=null; precision=1.2300 MPa\n' + 'synthetic verified source🙂\n'.repeat(900)
+    + 'critical failure at the end. password=[REDACTED]'
   let read = '', originalHash = '', calls = 0, groupId = ''
   const host = deliveryHost({ async run(role, input, _schema, _signal, _config, session) {
     calls++
-    if (role !== 'verifier') return { thread_id: 'producer', turn_id: 'p', output: { state: 'ready', summary: original } }
+    if (role !== 'verifier') return { thread_id: 'producer', turn_id: 'p',
+      output: { state: 'ready', summary: original.replace('[REDACTED]', 'synthetic-secret-value') } }
     const value = JSON.parse(input), candidate = value.delivery_candidates[0]
     expect(candidate.report_text).toBeUndefined()
     if (candidate.report_projection) expect(JSON.stringify({ report_original: candidate.report_original, report_projection: candidate.report_projection }).length).toBeLessThanOrEqual(3200)
@@ -25,8 +27,141 @@ it('lets an actual dispatched verifier page the exact frozen report and keeps th
     await vi.waitFor(() => expect(host.store.cluster.groups.get(groupId)?.stage).toBe('completed'), { timeout: 12000 })
     expect(read).toBe(original); expect(calls).toBeGreaterThan(3)
     const delivery = new TaskDelivery(host.store, () => ''), candidate = delivery.candidates(groupId)[0]!
+    expect(host.store.tickets.get(candidate.ticket_id)?.assignments.at(-1)?.report?.summary).toBe(original)
     expect(Buffer.from(delivery.file(groupId, candidate.id, 'local-owner').data, 'base64').toString()).toBe(original)
     expect(candidate.sha256).toBe(originalHash)
+  } finally { await host.close() }
+})
+it.each(['provider_api', 'local_api', 'codex_app_server'] as const)('restricts %s checks to the current handoff even with valid IDs and hashes', async runtime => {
+  let id = '', offered = 0, checked = 0
+  const host = deliveryHost({ async run(role, input) {
+    const value = JSON.parse(input)
+    if (role !== 'verifier') return { thread_id: value.work_item.id, turn_id: 'p', output: { state: 'ready', summary: value.work_item.title } }
+    offered = value.delivery_candidates.length
+    const checks = new TaskDelivery(host.store, () => '').candidates(id).map(file => ({
+      artifact_id: file.id, sha256: file.sha256, status: 'passed', method: 'controlled', evidence: 'controlled',
+    }))
+    checked = checks.length
+    return { thread_id: 'review', turn_id: 'v', output: { state: 'ready', summary: 'review', delivery: { checks, files: [] } } }
+  } })
+  try {
+    if (runtime !== 'codex_app_server') {
+      host.settings.saveRuntime(runtime, { expected_version: 0, path: 'http://127.0.0.1:11434/v1', model: 'mock', api_key_env: '' }, deliveryIdentity())
+      const { id, version, ...agent } = host.settings.agents().find(a => a.role === 'verifier')!
+      host.settings.saveAgent(id, { ...agent, runtime, model: 'mock', expected_version: version }, deliveryIdentity())
+    }
+    id = host.prepare([
+      { id: 'a', role: 'executor', title: 'A', acceptance: 'A', depends_on: [] },
+      { id: 'b', role: 'executor', title: 'B', acceptance: 'B', depends_on: ['a'] },
+      { id: 'v', role: 'verifier', title: 'V', acceptance: 'only B', depends_on: ['b'], input_files: [] },
+    ]).task.id
+    host.effects.start(); await host.effects.idle()
+    expect([offered, checked]).toEqual([1, 2])
+    const delivery = new TaskDelivery(host.store, () => '').state(id)
+    expect(delivery.checks).toEqual([])
+    expect(delivery.manifest).toBeUndefined()
+    expect(host.store.cluster.groups.get(id)?.stage).toBe('waiting_input')
+  } finally { await host.close() }
+})
+it('fits a 50-step plan and verifies every authorized report in bounded batches', async () => {
+  let calls = 0, zoneSize = 0, id = ''
+  const reads = new Map<string, string>()
+  const host = deliveryHost({ async run(role, input) {
+    const value = JSON.parse(input)
+    if (role !== 'verifier') return { thread_id: value.work_item.id, turn_id: 'p',
+      output: { state: 'ready', summary: value.work_item.id.padEnd(1000, 'x') } }
+    calls++
+    if (calls === 1) {
+      const zone = [...value.dependencies.map((row: any) => JSON.stringify(row.report)),
+        ...value.delivery_candidates.map((row: any) => JSON.stringify({ report_original: row.report_original, report_projection: row.report_projection })),
+        ...value.memory.recent.filter((row: any) => row.kind === 'file.handoff').map((row: any) => JSON.stringify(row.content))]
+      zoneSize = zone.reduce((sum, item) => sum + item.length, 0)
+    }
+    for (const { result } of value.worker_original_results) reads.set(result.ref, result.text)
+    const pages = value.delivery_candidates.filter((row: any) => !reads.has(row.report_original.ref)).slice(0, 5)
+      .map((row: any) => ({ ref: row.report_original.ref, sha256: row.sha256, offset: 0, length: 6000 }))
+    const response = pages.length ? { action: 'read_worker_originals', pages } : { state: 'ready', summary: 'all checked', delivery: { files: [],
+      checks: value.delivery_candidates.map((row: any) => ({ artifact_id: row.id, sha256: row.sha256, status: 'passed', method: 'mock', evidence: 'read all' })) } }
+    return { thread_id: 'review', turn_id: 'v', output: { response } }
+  } })
+  try {
+    const steps = Array.from({ length: 49 }, (_, i) => ({ id: 'p' + i, role: 'executor', title: 'P' + i, acceptance: 'text', depends_on: [] }))
+    id = host.prepare([...steps, { id: 'verify', role: 'verifier', title: 'V', acceptance: 'read frozen versions',
+      depends_on: steps.map(step => step.id), input_files: [] }]).task.id
+    host.effects.start(); await host.effects.idle()
+    expect(calls, host.store.cluster.groups.get(id)?.blocker).toBe(11)
+    expect(zoneSize).toBeGreaterThan(0)
+    expect(zoneSize).toBeLessThanOrEqual(18000)
+    expect(new Set(reads.values())).toEqual(new Set(steps.map(step => step.id.padEnd(1000, 'x'))))
+    expect(host.store.cluster.groups.get(id)?.stage).toBe('completed')
+  } finally { await host.close() }
+}, 60000)
+
+it.each(['codex_app_server', 'local_api'] as const)('sends an identical frozen summary once and keeps %s references resolvable', async runtime => {
+  const summary = 'unique short report '.repeat(35), observed: any[] = []
+  const host = deliveryHost({ async run(role, input) {
+    const value = JSON.parse(input)
+    if (role !== 'verifier') return { thread_id: value.work_item.id, turn_id: 'p',
+      output: { state: 'ready', summary: value.work_item.id === 'a' ? summary : 'B'.repeat(5000) } }
+    observed.push(value)
+    const read = value.delivery_candidates.find((row: any) => row.report_original)?.report_original
+    if (read && observed.length === 1) return { thread_id: 'review', turn_id: 'v', output: { response: {
+      action: 'read_worker_original', ref: read.ref, sha256: read.sha256, offset: 0, length: 6000 } } }
+    return { thread_id: 'review', turn_id: 'v', output: { state: 'blocked', summary: 'controlled' } }
+  } })
+  try {
+    if (runtime === 'local_api') {
+      host.settings.saveRuntime(runtime, { expected_version: 0, path: 'http://127.0.0.1:11434/v1', model: 'mock', api_key_env: '' }, deliveryIdentity())
+      const { id, version, ...agent } = host.settings.agents().find(a => a.role === 'verifier')!
+      host.settings.saveAgent(id, { ...agent, runtime, model: 'mock', expected_version: version }, deliveryIdentity())
+    }
+    host.prepare([
+      { id: 'a', role: 'executor', title: 'A', acceptance: 'A', depends_on: [] },
+      { id: 'b', role: 'executor', title: 'B', acceptance: 'B', depends_on: [] },
+      { id: 'v', role: 'verifier', title: 'V', acceptance: 'A+B', depends_on: ['a', 'b'], input_files: [] },
+    ])
+    host.effects.start(); await host.effects.idle()
+    expect(observed).toHaveLength(runtime === 'local_api' ? 1 : 2)
+    const short = observed[0].dependencies.find((row: any) => row.step_id === 'a')
+    const id = short.report.summary_from_artifact_id
+    const source = observed[0].delivery_candidates.find((row: any) => row.id === id)
+    expect(source).toMatchObject({ ticket_id: short.ticket_id, assignment_id: short.assignment_id, report_text: summary })
+    expect(JSON.stringify(observed).split(summary)).toHaveLength(2)
+    if (runtime !== 'local_api') {
+      expect(observed[1].dependencies.find((row: any) => row.step_id === 'a')).toMatchObject({
+        ticket_id: short.ticket_id, assignment_id: short.assignment_id, report_continued: true })
+      expect(observed[1].delivery_candidates.find((row: any) => row.id === id)).toMatchObject({
+        sha256: source.sha256, revision: source.revision, report_text_continued: true })
+    }
+  } finally { await host.close() }
+})
+
+it.each(['invalid-ref', 'too-many', 'gap'])('rejects %s in a batch without accepting partial reads', async scenario => {
+  let calls = 0
+  const host = deliveryHost({ async run(role, input) {
+    const value = JSON.parse(input)
+    if (role !== 'verifier') return { thread_id: value.work_item.id, turn_id: 'p',
+      output: { state: 'ready', summary: value.work_item.id.repeat(5000) } }
+    calls++
+    const pages = value.delivery_candidates.map((row: any) => ({ ref: row.report_original.ref, sha256: row.sha256, offset: 0, length: 6000 }))
+    if (scenario === 'invalid-ref') pages[1].ref = 'unapproved'
+    if (scenario === 'too-many') pages.push(...pages, ...pages)
+    if (scenario === 'gap') pages[1].offset = 1
+    return { thread_id: 'review', turn_id: 'v', output: { response: calls === 1 ? { action: 'read_worker_originals', pages } :
+      { state: 'ready', summary: 'attempt', delivery: { files: [], checks: value.delivery_candidates.map((row: any) =>
+        ({ artifact_id: row.id, sha256: row.sha256, status: 'passed', method: 'mock', evidence: 'mock' })) } } } }
+  } })
+  try {
+    const id = host.prepare([
+      { id: 'a', role: 'executor', title: 'A', acceptance: 'A', depends_on: [] },
+      { id: 'b', role: 'executor', title: 'B', acceptance: 'B', depends_on: [] },
+      { id: 'v', role: 'verifier', title: 'V', acceptance: 'A+B', depends_on: ['a', 'b'], input_files: [] },
+    ]).task.id
+    host.effects.start(); await host.effects.idle()
+    expect(calls).toBe(scenario === 'gap' ? 2 : 1)
+    expect(host.store.cluster.groups.get(id)?.blocker).toContain(scenario === 'gap' ? '原文尚未完整读取'
+      : scenario === 'too-many' ? '分页请求无效' : '原文引用越权')
+    expect(new TaskDelivery(host.store, () => '').state(id).checks).toEqual([])
   } finally { await host.close() }
 })
 

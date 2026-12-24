@@ -57,6 +57,8 @@ export type MasterPromptPurpose = 'meeting' | 'meeting_plan' | 'consultation' | 
 export interface ReasoningConfiguration { runtime: RuntimeConfiguration; agent: AgentProfile; proxy?: ProxySettings; mode?: 'agent' | 'plan'; context_protocol?: string
   /** Host-selected scene, independent of a task's persistent workflow mode. Never changes execution permissions. */
   prompt_purpose?: MasterPromptPurpose
+  /** Host-only receipts for rows appended after the last successful ordinary-chat input. */
+  chat_origins?: (string | undefined)[]
   /** Invocation-local native text history; never enables execution tools or enters approved snapshots. */
   text_session?: { id?: string; key: string; started: (id: string) => void }
   attachments?: import('./attachment-model.ts').ModelAttachment[]

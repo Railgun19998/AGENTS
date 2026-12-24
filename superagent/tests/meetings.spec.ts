@@ -34,6 +34,40 @@ it('keeps distinct image IDs in message order for same-name pastes and invitatio
   }, { actor: owner, idempotency_key: 'invite' })
   expect(get(meeting.id).entries[0]).toMatchObject({ author: 'orchestrator', files: ['image.png', 'image.png'], attachment_ids: [second, first] })
 })
+it('previews a small picture once per speaker, keeps guarded paths and isolates a new topic', async () => {
+  const calls: { role: string; images: string[]; thread?: string; text: string; paths: string[] }[] = []
+  host = clusterHost({ async run(role, text, _schema, _signal, cfg, session) {
+    calls.push({ role, images: cfg?.attachments?.map(file => file.id) ?? [], thread: session?.resumed_thread,
+      text, paths: session?.read_paths ?? [] })
+    return { ...reply({ text: '发言 ' + calls.length, next: calls.length < 6 ? 'peer' : 'done', draft: '' }),
+      thread_id: session?.resumed_thread ?? 'thread-' + calls.length }
+  } })
+  host.store.cluster.projects.save({ ...host.store.cluster.projects.get(project_id)!, working_directory: process.cwd() })
+  const picture = (await host.store.cluster.attachments.receive('topic-image.png',
+    (async function* () { yield createCanvas(12, 8).toBuffer('image/png') })(), owner, crypto.randomUUID())).id
+  const { body } = await post('meetings', { project_id, text: '对照图片', attachment_ids: [picture] })
+  const room = await wait(body.id, 'idle')
+  expect(calls.map(c => c.images)).toEqual([[picture], [picture], [], [], [], []])
+  expect(calls.map(c => c.thread)).toEqual([undefined, undefined, undefined, undefined, 'thread-3', 'thread-4'])
+  expect(calls.every(c => c.paths.length === 1)).toBe(true)
+  expect(JSON.parse(calls[2]!.text).native_file_context.files[0]).toMatchObject({ id: picture, visual: 'path_only' })
+  expect(JSON.parse(calls[4]!.text).transcript).toHaveLength(2)
+  const key = 'meeting:' + room.id
+  host.store.set(key, { ...host.store.get<object>(key), evidence: [{ id: 'previous-evidence', source: 'OLD_SOURCE' }] })
+  const send = async (text: string, extra: object) => {
+    expect((await post('meetings/' + body.id, { action: 'send', text, expected_version: get(body.id).version, ...extra })).status).toBe(200)
+    await wait(body.id, 'idle')
+  }
+  await send('请再次看图', { reference_attachment_ids: [picture] })
+  expect(calls.at(-1)?.images).toEqual([picture])
+  await send('讨论其它事项', { new_topic: true })
+  expect(calls.at(-1)?.text).not.toContain(picture)
+  expect(calls.at(-1)?.text).not.toContain('OLD_SOURCE')
+  expect(calls.at(-1)?.paths).toEqual([])
+  expect(get(body.id).entries[0]?.attachment_ids).toEqual([picture])
+  await send('重新引用这张图', { reference_attachment_ids: [picture] })
+  expect(calls.at(-1)?.images).toEqual([picture])
+}, 15000)
 it('requires repair for an exact historical transfer, preserving original user restrictions without replaying the old plan', async () => {
   const identity = () => ({ actor: owner, idempotency_key: crypto.randomUUID() })
   const draft = 'LEGACY_ONLY 当前仅为草稿，禁止执行命令。'

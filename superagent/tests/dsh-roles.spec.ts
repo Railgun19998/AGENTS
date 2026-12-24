@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { LlmAdapter, ToolCallId, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { DshInProcess } from '../src/executor/adapters/dsh-reasoner.ts'
+import { extendHostEnvelope } from '../src/executor/adapters/host-envelope.ts'
+import type { NativeSession } from '../src/executor/adapters/native-session.ts'
 import { ROLES } from '../src/cluster/model.ts'
 import type { ReasoningConfiguration } from '../src/cluster/configuration-model.ts'
 import type { LiveTurn } from '../src/executor/adapters/codex-reasoner.ts'
@@ -20,6 +22,7 @@ vi.mock('../src/executor/adapters/dsh-runtime.ts', async original => {
 })
 const observed: GenerateOptions[] = [], directories: string[] = []
 const reportOutputs: string[] = []
+let skipTools = false
 let holdFirst: (() => Promise<void>) | undefined
 
 it('emits a complete visible frame from the real DSH loop and excludes its history when resuming another input', async () => {
@@ -46,7 +49,7 @@ class FixtureAdapter extends LlmAdapter {
     observed.push(options)
     if (holdFirst && !this.round) await holdFirst()
     const calls = [['glob', { pattern: '*.ts' }], ['grep', { pattern: 'role-marker', include: '*.ts' }], ['write', { file_path: 'role.txt', content: 'native-role-result' }]] as const
-    const call = options.tools?.length ? calls[this.round++] : undefined
+    const call = options.tools?.length && !skipTools ? calls[this.round++] : undefined
     if (call) {
       const id = ToolCallId(`call-${this.round}`), arguments_ = JSON.stringify(call[1])
       yield { type: 'block-start', index: 0, blockType: 'tool-call' }
@@ -68,12 +71,32 @@ class FixtureAdapter extends LlmAdapter {
     }
   }
 }
-afterEach(() => { holdFirst = undefined; observed.length = 0; reportOutputs.length = 0; for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }) })
+afterEach(() => { skipTools = false; holdFirst = undefined; observed.length = 0; reportOutputs.length = 0; for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }) })
 function configuration(role: string): ReasoningConfiguration {
   return { runtime: { version: 0, path: '', model: 'runtime-default', api_key_env: '' }, proxy: { mode: 'direct', url: '', no_proxy: '' },
     agent: { id: 'role-agent', version: 0, name: role, role, description: 'Role-specific duty', runtime: 'dsh', model: 'selected-role-model',
       agent_md: 'Configured agent instructions', enabled: true, skills: [], prompts: [] } }
 }
+it('requires DSH tool evidence on wrapped reports and retains it across original pages only within one dispatch', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-evidence-')); directories.push(directory)
+  writeFileSync(join(directory, 'sample.ts'), 'role-marker')
+  const event = vi.fn(), signal = new AbortController().signal
+  const scope: NativeSession = { directory, scope_id: 'one', worker_tools: { scope_id: 'one' },
+    read_only: false, network_access: true, event, request: async () => ({}) }
+  const adapter = new DshInProcess({ apiKey: () => undefined, sessionsDirectory: join(directory, 'sessions'), timeout_ms: 10000 })
+  const schema = extendHostEnvelope({ type: 'object', required: ['state'], properties: { state: { type: 'string' } } },
+    [{ type: 'object', required: ['action'], properties: { action: { const: 'read_worker_originals' } } }]).schema
+  const run = (session: NativeSession, response: object) => {
+    reportOutputs.push(JSON.stringify({ response }))
+    return adapter.run('executor', 'controlled', schema, signal, configuration('executor'), session)
+  }
+  const first = await run(scope, { action: 'read_worker_originals' })
+  skipTools = true
+  const page = { ...scope, resumed_thread: first.thread_id }
+  expect((await run(page, { state: 'ready' })).output).toMatchObject({ response: { state: 'ready' } })
+  await expect(run({ ...page, worker_tools: { scope_id: 'one' } }, { state: 'ready' })).rejects.toThrow('未成功执行工具')
+  expect(event.mock.calls.filter(([type, data]) => type === 'native.tool' && data.status === 'completed')).toHaveLength(3)
+})
 it.each(['normalize', 'repair'])('uses program-first report %s in the real DSH loop without replaying tools', async mode => {
   const directory = mkdtempSync(join(tmpdir(), 'dsh-format-')); directories.push(directory)
   writeFileSync(join(directory, 'sample.ts'), 'role-marker')

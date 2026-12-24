@@ -8,6 +8,8 @@ export const NATIVE_CONTEXT_DELTA_PROTOCOL = COMMON + MEETING + WORKER
 export function contextDeltaProtocol(value?: Record<string, unknown>) {
   if (value?.purpose === 'meeting') return COMMON + MEETING
   if (value?.worker_authorization || value?.dependencies || value?.delivery_candidates) return COMMON + WORKER
+  if (['task_message', 'master_communication', 'execution_preflight_failure'].includes(String(value?.purpose)))
+    return COMMON + 'work_items 默认为完整列表，若有增量说明，按 id 更新并移除 removed，顺序以 order 为准。report_continued 沿用同一工作项同次尝试的报告和内容块，report_from 按工作项 id 引用已提供的报告和内容块。'
   return COMMON
 }
 export interface ContextDelivery {
@@ -15,6 +17,8 @@ export interface ContextDelivery {
   input_id?: string; results: Record<string, string[]>; worker_bodies?: Record<string, string>; worker_collections?: string[]
   transcript?: { last_index: number; last_hash: string }
   evidence?: Record<string, string>
+  work_items?: Record<string, string>
+  work_reports?: Record<string, string>
 }
 const TRANSCRIPT_INITIAL_WINDOW = 18
 const TRANSCRIPT_MAX_DELTA_ITEMS = 64
@@ -24,7 +28,7 @@ const instructions = ['instruction', 'reporting_instruction', 'title_instruction
 const blocks = ['work_items', 'work_item', 'plan_projection', 'delivery', 'project_memory', 'current_plan', 'execution_scope', 'skill_capability',
   'project_probe_capability', 'planning_web_capability', 'working_directory', 'current_draft', 'draft_review', 'task', 'conversation',
   'available_agents', 'previous_plan', 'previous_goal', 'previous_constraints', 'previous_deliverables', 'previous_approach']
-const results = ['history_results', 'skill_results', 'project_probe_results', 'planning_web_results', 'inspection_results', 'worker_original_results', 'native_file_context/results']
+const results = ['history_results', 'skill_results', 'project_probe_results', 'planning_web_results', 'inspection_results', 'worker_original_results', 'native_file_context/results', 'consultation_results']
 const get = (value: Record<string, any>, path: string) => path.split('/').reduce((object, key) => object?.[key], value)
 function set(value: Record<string, any>, path: string, item: unknown) {
   const names = path.split('/'), key = names.pop()!, parent = names.reduce((object, name) => object[name] ??= {}, value)
@@ -40,13 +44,40 @@ export function prepareContextDelta(value: Record<string, any>, previous: Contex
   const delta: Record<string, any> = { version: 1 }, cleared: string[] = []
   const paths = [...blocks, ...instructions.filter(name => typeof value[name] === 'string'), 'native_file_context/instruction']
   if (value.purpose === 'task_message' || value.purpose === 'meeting' || value.mode === 'plan') paths.push('goal')
+  if (value.worker_authorization?.valid) paths.push('goal', 'constraints', 'file_handoff')
+  if (value.master_parallel_notes !== undefined) paths.push('master_parallel_notes')
+  const work = value.work_items
+  if (Array.isArray(work) && work.every(row => typeof row?.id === 'string' && row.id)
+      && new Set(work.map(row => row.id)).size === work.length) {
+    current.work_items = Object.fromEntries(work.map(row => [row.id, digest(row)]))
+    current.work_reports = Object.fromEntries(work.filter(row => Number.isSafeInteger(row.attempts) && row.attempts > 0 && typeof row.report === 'string')
+      .map(row => [row.id, digest([row.attempts, row.report, row.blocks])]))
+  }
   for (const path of new Set([...paths, ...Object.keys(previous?.fields ?? {})])) {
     const item = get(value, path), pointer = '/' + path
     if (item === undefined) { if (previous?.fields[path]) cleared.push(pointer); continue }
-    const hash = path === 'current_draft' || path === 'draft_review' ? digest([value.current_draft_version, item]) : digest(item)
+    const hash = path === 'current_draft' || path === 'draft_review' ? digest([value.current_draft_version, item])
+      : path === 'file_handoff' ? digest([input_id, value.worker_authorization?.assignment_id, item])
+      : path === 'master_parallel_notes' ? digest([input_id, item])
+      : path === 'conversation' && value.purpose === 'chat' && !empty(item) ? digest([input_id, item]) : digest(item)
     current.fields[path] = hash
-    if (previous?.fields[path] === hash) set(value, path, undefined)
+    if (previous?.fields[path] === hash && (path !== 'file_handoff' || input_id && value.worker_authorization?.assignment_id)) set(value, path, undefined)
     else if (previous?.fields[path] && empty(item)) cleared.push(pointer)
+  }
+  if (current.work_items && previous?.work_items && value.work_items?.length) {
+    const hashes = current.work_items
+    const updated = work.filter((row: { id: string }) => previous.work_items![row.id] !== hashes[row.id])
+    for (const row of updated) {
+      if (!Object.hasOwn(current.work_reports!, row.id) || previous.work_reports?.[row.id] !== current.work_reports![row.id]) continue
+      delete row.report
+      delete row.blocks
+      row.report_continued = true
+    }
+    if (updated.length < work.length) {
+      value.work_items = updated
+      delta.work_items = { order: work.map((row: { id: string }) => row.id),
+        removed: Object.keys(previous.work_items).filter(id => !Object.hasOwn(hashes, id)) }
+    }
   }
   current.worker_bodies = {}
   current.worker_collections = []

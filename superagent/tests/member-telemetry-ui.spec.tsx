@@ -130,6 +130,37 @@ it('displays AGY cache hit rate and distinguishes session context occupancy from
   expect(dialog.textContent).not.toContain('700.0K')
 })
 
+it.each(['partial', 'missing'] as const)('keeps known usage without inferring a cache hit rate for %s responses', async mode => {
+  const cfg: ReasoningConfiguration = {
+    task_id: 'cache-coverage', runtime: { path: '', model: 'default', api_key_env: '', version: 1 },
+    agent: { id: 'orchestrator', name: '总控', role: 'orchestrator', description: '', runtime: 'codex_app_server',
+      model: 'default', agent_md: '', skills: [], prompts: [], enabled: true, version: 1 },
+  }
+  await meteredReasoner(host.store, {
+    async run(_role, _input, _schema, _signal, config) {
+      const counts = { input_tokens: 100, output_tokens: 0, total_tokens: 100 }
+      config?.on_token_usage?.({ id: 'one', kind: 'request', counts: { ...counts, cached_input_tokens: 80 } })
+      config?.on_token_usage?.(mode === 'partial' ? { id: 'two', kind: 'request', counts } : { id: 'two', kind: 'missing' })
+      return { output: {}, thread_id: 'thread', turn_id: 'turn' }
+    },
+  }).run('orchestrator', '{}', {}, new AbortController().signal, cfg)
+  await act(async () => root.render(
+    <PanelProvider t={((key: string) => key) as T} loadState={false}>
+      <HybridContextDrawer open scopeId="cache-coverage" profiles={[cfg.agent]} />
+    </PanelProvider>
+  ))
+  await flush()
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="查看成员用量：总控"]')!.click())
+  await flush()
+  const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
+  const cache = dialog.querySelector('section[aria-label="缓存命中率"]')!
+  expect(cache.textContent).toContain('已上报缓存输入 80 Token')
+  expect(cache.textContent).toContain('无法计算')
+  expect(cache.textContent).not.toContain('%')
+  expect(cache.querySelector('[role="progressbar"]')!.hasAttribute('aria-valuenow')).toBe(false)
+  if (mode === 'missing') expect(dialog.textContent).toContain('总数包含已上报的部分')
+})
+
 it('separates token usage and context window per work item when multiple plan steps invoke the same sub-agent', async () => {
   const detail = host.engine.createTaskGroup({ title: '多计划成员核对', goal: '分开查看同成员多个计划' }, { actor: 'local-owner', idempotency_key: crypto.randomUUID() })
   const taskId = detail.task.id

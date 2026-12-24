@@ -1,5 +1,6 @@
 /** Private owned DSH host. Credentials arrive only over IPC, never argv/environment or saved configuration. */
 import { DshInProcess } from './dsh-reasoner.ts'
+import { markHostEnvelope } from './host-envelope.ts'
 import { dshPlugin } from './dsh-runtime.ts'
 import { randomUUID } from 'node:crypto'
 import type { LiveTurn } from './codex-reasoner.ts'
@@ -53,7 +54,9 @@ if (process.send) process.on('message', async (message: any) => {
     const launch = await dshPlugin('dsh-launch-environment')
     releaseProxy = await proxy.installProxyFromEnvironment(launch.createLaunchEnvironmentSnapshot([{ source: 'process', values: process.env }]), () => {})
     const adapter = new DshInProcess({ apiKey: () => message.key, sessionsDirectory: message.sessionsDirectory, timeout_ms: message.timeout_ms })
-    const result = await adapter.run(message.role, message.input, message.schema, abort.signal,
+    // JSON IPC does not carry the host envelope symbol. Restore it only from the parent's explicit marker.
+    const schema = message.hostEnvelope === true ? markHostEnvelope(message.schema) : message.schema
+    const result = await adapter.run(message.role, message.input, schema, abort.signal,
       { ...message.configuration,
         on_progress: progress.push,
         ...(message.configuration?.visible_output ? { visible_output: { ...message.configuration.visible_output,
@@ -69,7 +72,8 @@ if (process.send) process.on('message', async (message: any) => {
           send({ type: 'turn', turn: live ? { thread_id: live.thread_id, turn_id: live.turn_id, delivery: live.delivery } : undefined })
         })
     progress.close()
-    if (!requests.size && !abort.signal.aborted) final = { type: 'result', result }
+    if (!requests.size && !abort.signal.aborted) final = { type: 'result', result,
+      completedTool: message.session?.worker_tools?.succeeded === true && message.session.worker_tools.scope_id === message.session.scope_id }
   } catch { /* Only a fixed error category crosses IPC. */ }
   finally {
     progress.close()
