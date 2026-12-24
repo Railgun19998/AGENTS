@@ -105,8 +105,9 @@ describe('AppUpdater service', () => {
     const updater = new AppUpdater(store, new ClusterSettings(store), { superagentDir, runningVersion: '1.3.1', port: 4178, platform: 'win32',
       nodeVersion: '22.20.0', manifestUrl: url + '/update-manifest.json', spawnApply, onRestartRequired, hasConcurrentWork })
     await updater.check()
-    const staged = join(superagentDir, '.local-cluster', 'updates', 'staging', '1.3.2', file)
-    vi.mocked(createWriteStream).mockImplementationOnce(() => {
+    let staged = ''
+    vi.mocked(createWriteStream).mockImplementationOnce(path => {
+      staged = String(path)
       writeFileSync(staged, 'partial')
       return new Writable({ highWaterMark: 1, write(_chunk, _encoding, done) {
         setImmediate(() => done(new Error('ENOSPC')))
@@ -114,6 +115,7 @@ describe('AppUpdater service', () => {
     })
     await expect(updater.apply({ target_version: '1.3.2' })).rejects.toThrow('ENOSPC')
     expect(updater.status()).toMatchObject({ phase: 'idle', error: 'ENOSPC' })
+    expect(staged.endsWith(file)).toBe(true)
     expect(existsSync(staged)).toBe(false)
     expect(spawnApply).not.toHaveBeenCalled()
     expect(onRestartRequired).not.toHaveBeenCalled()
@@ -123,6 +125,61 @@ describe('AppUpdater service', () => {
     expect(onRestartRequired).not.toHaveBeenCalled()
     expect((await updater.apply({ target_version: '1.3.2' })).phase).toBe('applying')
     expect(spawnApply).toHaveBeenCalledOnce()
+  })
+
+  it.each([true, false])('invalidates a successful check after a failed refresh (silent=%s)', async silent => {
+    let failure = false
+    const url = await startMockServer((_path, res) => {
+      if (failure) res.writeHead(502).end('unavailable')
+      else res.end(JSON.stringify({ version: '1.3.1' }))
+    })
+    const updater = new AppUpdater(store, new ClusterSettings(store), { superagentDir: join(tempRoot, 'superagent'),
+      runningVersion: '1.3.1', port: 4178, platform: 'win32', manifestUrl: url })
+    expect(await updater.check()).toMatchObject({ phase: 'idle', check: { mode: 'up_to_date' } })
+    failure = true
+    await expect(updater.check(silent)).rejects.toThrow('HTTP 502')
+    expect(updater.status().check).toBeUndefined()
+    expect(updater.status().error).toContain('HTTP 502')
+    failure = false
+    expect((await updater.check()).error).toBeUndefined()
+  })
+
+  it('blocks another update during verification, recovers expired receipts and accepts a late terminal record', async () => {
+    const superagentDir = join(tempRoot, 'superagent')
+    const dir = join(superagentDir, '.local-cluster', 'updates')
+    mkdirSync(dir)
+    const write = (state: string, at: string) => writeFileSync(join(dir, 'status.json'), JSON.stringify({
+      run_id: 'same-run', state, from_version: '1.3.1', target_version: '1.3.2', at,
+    }))
+    const updater = new AppUpdater(store, new ClusterSettings(store), { superagentDir,
+      runningVersion: '1.3.2', port: 4178, platform: 'win32' })
+    write('verifying', new Date().toISOString())
+    await expect(updater.check()).rejects.toMatchObject({ code: 'update_in_progress' })
+    await expect(updater.apply({ target_version: '1.3.2' })).rejects.toMatchObject({ code: 'update_in_progress' })
+    for (const at of ['invalid', new Date(Date.now() - 301_000).toISOString()]) {
+      write('verifying', at)
+      expect(updater.status().last_update).toMatchObject({ state: 'failed', error: expect.stringContaining('超时') })
+      await expect(updater.apply({ target_version: '1.3.2' })).rejects.toMatchObject({ code: 'update_patch_unavailable' })
+    }
+    write('rolled_back', new Date().toISOString())
+    expect(updater.status().last_update).toMatchObject({ run_id: 'same-run', state: 'rolled_back', from_version: '1.3.1' })
+  })
+
+  it('keeps the old host running if new work starts during the readiness handshake', async () => {
+    let busy = false
+    const url = await startMockServer((path, res) => {
+      if (path === '/patch.zip') res.end('abc')
+      else res.end(JSON.stringify({ version: '1.3.2', patch: { file: 'patch.zip', url: url + '/patch.zip',
+        sha256: sha256('abc'), size: 3 } }))
+    })
+    const onRestartRequired = vi.fn()
+    const updater = new AppUpdater(store, new ClusterSettings(store), { superagentDir: join(tempRoot, 'superagent'),
+      runningVersion: '1.3.1', port: 4178, platform: 'win32', manifestUrl: url, onRestartRequired,
+      hasConcurrentWork: () => busy, spawnApply: async () => { busy = true } })
+    await updater.check()
+    await expect(updater.apply({ target_version: '1.3.2' })).rejects.toMatchObject({ code: 'update_busy' })
+    expect(onRestartRequired).not.toHaveBeenCalled()
+    expect(updater.status()).toMatchObject({ phase: 'idle', last_update: { state: 'failed' } })
   })
   it('detects eligible incremental patch, downloads, verifies sha256, and hands off to the external runner', async () => {
     const superagentDir = join(tempRoot, 'superagent')
@@ -396,6 +453,24 @@ describe('AppUpdater service', () => {
 })
 
 describe.skipIf(process.platform !== 'win32')('apply-update.ps1 real execution', () => {
+  it.each(['exit 0', 'invalid archive'])('does not stop on preflight failure (%s)', async kind => {
+    const superagentDir = join(tempRoot, 'superagent')
+    if (kind === 'exit 0') writeFileSync(join(superagentDir, 'scripts', 'apply-update.ps1'), 'exit 0')
+    const url = await startMockServer((path, res) => {
+      if (path === '/patch.zip') res.end('abc')
+      else res.end(JSON.stringify({ version: '1.3.2', patch: { file: 'patch.zip', url: url + '/patch.zip',
+        sha256: sha256('abc'), size: 3 } }))
+    })
+    const onRestartRequired = vi.fn()
+    const updater = new AppUpdater(store, new ClusterSettings(store), { superagentDir,
+      runningVersion: '1.3.1', port: Number(new URL(url).port), manifestUrl: url, onRestartRequired })
+    await updater.check()
+    await expect(updater.apply({ target_version: '1.3.2' })).rejects.toMatchObject({ code: 'update_apply_failed' })
+    expect(onRestartRequired).not.toHaveBeenCalled()
+    expect(updater.status()).toMatchObject({ phase: 'idle', last_update: { state: 'failed', run_id: expect.any(String) } })
+    if (kind === 'exit 0') expect(updater.status().error).toContain('启动确认前已退出')
+  }, 20000)
+
   it.each(['install', 'rollback'])('does not stop a different instance on the same port during %s', async phase => {
     const superagentDir = join(tempRoot, 'superagent'), root = join(superagentDir, '.local-cluster')
     const entry = join(root, 'app', 'local-host.js'), updates = join(root, 'updates'), staging = join(updates, 'staging')
@@ -438,7 +513,7 @@ describe.skipIf(process.platform !== 'win32')('apply-update.ps1 real execution',
     try {
       if (phase === 'install') await once(child, 'message')
       expect(() => execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', SCRIPT_SOURCE, '-JobFile', job],
-        { stdio: 'pipe', timeout: 20000 })).toThrow()
+        { windowsHide: true, stdio: 'pipe', timeout: 20000 })).toThrow()
       const result = JSON.parse(readFileSync(status, 'utf8'))
       expect(result.state).toBe('failed')
       expect(result.error).toContain(phase === 'install' ? 'occupied after shutdown' : 'not owned by this update')
@@ -526,6 +601,7 @@ describe.skipIf(process.platform !== 'win32')('apply-update.ps1 real execution',
     }))
 
     execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', SCRIPT_SOURCE, '-JobFile', jobFile], {
+      windowsHide: true,
       stdio: 'pipe',
       timeout: 30000,
     })
@@ -637,6 +713,7 @@ exit 0
     store.close()
     try {
       execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', SCRIPT_SOURCE, '-JobFile', jobFile], {
+        windowsHide: true,
         stdio: 'pipe',
         timeout: 30000,
       })

@@ -7,7 +7,7 @@ import type { EngineOptions } from '../core/part.ts'
 import { appendMemory } from './memory-store.ts'
 import { MASTER_MEMORY_SCOPE, outputOrigin } from './memory-model.ts'
 import { localTrigger } from '../sources/local.ts'
-import { ApprovalSchema, AssignProjectSchema, ChatOutputSchema, CreateTaskSchema, EnvelopeSchema, GeneratedPlanSchema, GoalSchema, PlanSchema, RequestPlanSchema, VersionSchema } from './schema.ts'
+import { ApprovalSchema, AssignProjectSchema, chatOutputSchema, CreateTaskSchema, EnvelopeSchema, GeneratedPlanSchema, GoalSchema, PlanSchema, RequestPlanSchema, VersionSchema } from './schema.ts'
 import { referenceEntries } from './history.ts'
 import { permissionMode, type PermissionMode } from './workflow-permissions.ts'
 import { TaskDelivery } from './delivery.ts'
@@ -208,7 +208,7 @@ export class ClusterCommands {
     const group = this.records.groups.get(id)
     if (group?.stage !== 'planning' || group.planning?.id !== jobId || group.planning.state !== 'running') return
     if (group.planning.kind !== 'plan') {
-      const result = ChatOutputSchema.parse(output)
+      const result = chatOutputSchema(source.runtime, group.planning.kind).parse(output)
       if (group.planning.kind !== 'diagnostic') group.title = result.title
       group.reply = result.reply; group.planning.state = 'completed'; group.version++
       group.stage = group.planning.kind === 'diagnostic' ? 'planning' : group.planning.kind === 'self_check' ? 'self_checked' : 'replied'

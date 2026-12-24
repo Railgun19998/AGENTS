@@ -1,7 +1,7 @@
 /** Validate untrusted HTTP/model input before it can become a plan or an authorization scope. */
 import { z } from 'zod'
 import { independentVerification } from './model.ts'
-import { RUNTIME_IDS } from './model.ts'
+import { RUNTIME_IDS, type PlanningJob, type RuntimeId } from './model.ts'
 import { projectDirectory } from './paths.ts'
 import { AttachmentIds } from './attachments.ts'
 import { PermissionModeSchema } from './workflow-permissions.ts'
@@ -19,6 +19,13 @@ export const GoalSchema = z.object({ goal: text(16000), mode: z.enum(['agent', '
 export const AssignProjectSchema = z.object({ expected_version: version, project_id: text(100) }).strict()
 export const HistoryReferenceSchema = z.object({ text: text(2000), source_task_id: text(100), source_ids: z.array(z.number().int().positive()).min(1).max(6) }).strict()
 export const ChatOutputSchema = z.object({ title: text(160), reply: text(32000), blocks: VisualBlocksSchema }).strict()
+// Native CLI transports already enforce a 32 MiB protocol guard. Keep their ordinary replies
+// free of a separate character cap in both the model schema and host-side validation.
+const NativeChatOutputSchema = ChatOutputSchema.extend({ reply: z.string().trim().min(1) })
+export function chatOutputSchema(runtime: RuntimeId, kind: PlanningJob['kind'] = 'chat') {
+  return kind === 'chat' && (runtime === 'codex_app_server' || runtime === 'antigravity_cli' || runtime === 'claude_cli')
+    ? NativeChatOutputSchema : ChatOutputSchema
+}
 export const RequestPlanSchema = z.object({ expected_version: version, feedback: z.string().trim().max(16000), attachment_ids: AttachmentIds.optional(),
   intent: z.enum(['diagnose', 'retry']).optional() }).strict()
   .refine(value => value.intent !== 'diagnose' || !!value.feedback, { message: '请填写需要总控解释的问题。', path: ['feedback'] })

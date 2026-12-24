@@ -11,7 +11,7 @@ import STYLES from './fluent.css?raw'
 import { PermissionSelect } from './workflow-permissions.tsx'
 import { PERMISSION_MODES, permissionMode } from '../cluster/workflow-permissions.ts'
 import { QQSettings } from './qq-settings.tsx'
-import { AppUpdateSettings } from './update-settings.tsx'
+import { AppUpdateSection, AppUpdateSettings, type useAppUpdate } from './update-settings.tsx'
 
 function NetworkSettings({ initial, changed }: { initial: HarnessSettings; changed: () => Promise<unknown> }) {
   const [saved, setSaved] = useState(initial), [proxy, setProxy] = useState(initial.proxy), [port, setPort] = useState(String(initial.lan_port))
@@ -90,11 +90,11 @@ function DraftAttachments() {
     </Modal>
   </section>
 }
-export function HarnessSettingsPage() {
+export function HarnessSettingsPage({ appUpdate }: { appUpdate?: ReturnType<typeof useAppUpdate> }) {
   const { call } = usePanel(), { data, error, reload } = usePoll(() => call('GET harness-settings'), [])
   return <><style>{STYLES}</style><div className="fc-workspace"><header className="fc-page-heading"><div><p className="fc-eyebrow">SETTINGS</p><h2>设置</h2><p>管理应用更新、工作流操作权限、外观、网络代理与局域网通信端口。</p></div></header>
     <section className="fc-card"><h3>外观</h3><p>选择当前浏览器的主题，自动保存并同步同源标签页。</p><ThemeControl /></section>
-    <AppUpdateSettings />
+    {appUpdate ? <AppUpdateSection update={appUpdate} /> : <AppUpdateSettings />}
     <DraftAttachments />
     {error && <Message error>{error.message}</Message>}{!data && !error && <Message>正在读取设置…</Message>}
     {data && <NetworkSettings initial={data} changed={reload} />}

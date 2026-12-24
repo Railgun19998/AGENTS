@@ -88,6 +88,11 @@ export function serveAgy(scenario, args, auditPath) {
       send({ id: message.id, result: { configOptions: configOptions.map(o => ({ ...o, currentValue: effort })) } })
     } else if (message.method === 'session/prompt') {
       audit('prompt')
+      if (scenario === 'long-chat') {
+        promptId = message.id
+        finish(JSON.stringify({ response: { title: '长回复', reply: '中文🙂'.repeat(11000) + '末尾' } }))
+        return
+      }
       if (scenario === 'meeting-image') {
         if (mode !== 'plan' || p.prompt[1]?.type !== 'image' || p.prompt[1]?.data !== 'aW1hZ2U=') process.exit(59)
         promptId = message.id

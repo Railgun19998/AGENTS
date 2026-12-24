@@ -8,7 +8,7 @@ import { CodexReasoner, type Reasoner } from '../src/executor/adapters/codex-rea
 import type { NativeSession } from '../src/executor/adapters/native-session.ts'
 import { delegationTool } from '../src/executor/adapters/single-agent.ts'
 import { z } from 'zod'
-import { ChatOutputSchema } from '../src/cluster/schema.ts'
+import { ChatOutputSchema, chatOutputSchema } from '../src/cluster/schema.ts'
 
 let host: ReturnType<typeof clusterHost> | undefined
 const directories: string[] = []
@@ -81,6 +81,29 @@ it('transports optional chat blocks through Codex strict schemas and restores th
     .run('orchestrator', 'Use tools.', z.toJSONSchema(z.object({ response: ChatOutputSchema }).strict()), new AbortController().signal, undefined, session())
   expect(result.output).toEqual({ response: { title: '完成', reply: '原生工具已完成。' } })
   expect(ChatOutputSchema.parse((result.output as any).response).blocks).toBeUndefined()
+})
+it.each(['antigravity_cli', 'claude_cli'] as const)('accepts a long %s reply through its native protocol', async runtime => {
+  const schema = z.object({ response: chatOutputSchema(runtime) }).strict()
+  const result = await cli(runtime, 'long-chat').run('orchestrator', '长回复', z.toJSONSchema(schema),
+    new AbortController().signal, undefined, session())
+  expect(schema.parse(result.output).response.reply).toBe('中文🙂'.repeat(11000) + '末尾')
+})
+it('removes only the ordinary CLI reply cap and preserves strict validation and existing API limits', () => {
+  const long = { title: '回复', reply: 'a'.repeat(32001) }
+  for (const runtime of ['codex_app_server', 'antigravity_cli', 'claude_cli'] as const) {
+    const chat = chatOutputSchema(runtime)
+    expect(z.toJSONSchema(chat).properties?.reply).not.toHaveProperty('maxLength')
+    expect(chat.safeParse(long).success).toBe(true)
+    for (const invalid of [{ reply: ' ' }, { title: 'a'.repeat(161) }, { extra: true }, { blocks: [null] }])
+      expect(chat.safeParse({ ...long, ...invalid }).success).toBe(false)
+    for (const kind of ['diagnostic', 'self_check'] as const)
+      expect(chatOutputSchema(runtime, kind).safeParse(long).success).toBe(false)
+  }
+  for (const runtime of ['provider_api', 'local_api', 'local_api_custom', 'dsh'] as const) {
+    const bounded = chatOutputSchema(runtime)
+    expect(bounded.safeParse({ ...long, reply: long.reply.slice(1) }).success).toBe(true)
+    expect(bounded.safeParse(long).success).toBe(false)
+  }
 })
 it('keeps Claude tools enabled and refuses native Agent requests before presenting an approval', async () => {
   await expect(cli('claude_cli', 'single-agent').run('analyst', 'Use your tools.', {}, new AbortController().signal, undefined, session())).resolves.toMatchObject({ output: { state: 'ready' } })

@@ -21,6 +21,7 @@ function jsonResponse(data: unknown, status = 200) {
 
 beforeEach(() => {
   localStorage.clear()
+  sessionStorage.clear()
   vi.stubGlobal('matchMedia', vi.fn(() => Object.assign(new EventTarget(), { matches: false })))
   container = document.createElement('div')
   document.body.append(container)
@@ -31,9 +32,139 @@ afterEach(() => {
   act(() => root.unmount())
   container.remove()
   localStorage.clear()
+  sessionStorage.clear()
+  vi.useRealTimers()
   vi.unstubAllGlobals()
 })
 
+const sampleStatus = (): AppUpdateStatus => ({
+  supported: true, repo: 'Railgun19998/AGENTS', current_version: '1.3.1', runtime_major: 22,
+  lockfile_sha256: null, phase: 'idle', config: { mirror_url: '', version: 0 },
+  check: {
+    checked_at: new Date().toISOString(), source: 'GitHub', latest_tag: 'ver1.3.2', latest_version: '1.3.2',
+    has_update: true, mode: 'patch', notes: '', release_url: 'https://example.org/release',
+    patch: { file: 'patch.zip', url: 'https://example.org/patch.zip', sha256: 'b'.repeat(64), size: 123 },
+  },
+})
+const openSettings = () => act(async () => {
+  root.render(<PanelProvider t={t} loadState={false}><AppUpdateSettings /></PanelProvider>)
+})
+const click = (label: string) => act(async () => {
+  Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes(label))!.click()
+})
+const poll = () => act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+
+it('hides stale up-to-date results on failed checks, including a failed status refresh, and recovers on retry', async () => {
+  const state = sampleStatus()
+  state.check = { ...state.check!, has_update: false, mode: 'up_to_date' }
+  let fail = true, offline = false
+  vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+    if (input.endsWith('/app-update/check') && fail) {
+      offline = true
+      return jsonResponse({ error: '镜像检查失败 HTTP 403' }, 503)
+    }
+    if (offline) throw new Error('offline')
+    return jsonResponse(state)
+  }))
+  await openSettings()
+  expect(container.textContent).toContain('已是最新版本')
+  await click('检查更新')
+  expect(container.textContent).toContain('镜像检查失败 HTTP 403')
+  expect(container.textContent).not.toMatch(/已是最新版本|上次检查/)
+  fail = offline = false
+  await click('检查更新')
+  expect(container.textContent).toContain('已是最新版本')
+  expect(container.textContent).not.toContain('镜像检查失败')
+  state.error = '自动检查失败'
+  await poll()
+  expect(container.textContent).toContain('自动检查失败')
+  expect(container.textContent).not.toContain('已是最新版本')
+})
+
+it('reports the actual source version of a historical rollback independently from the running version', async () => {
+  const state = sampleStatus()
+  state.last_update = { state: 'rolled_back', from_version: '1.2.0', target_version: '1.3.0', at: new Date().toISOString() }
+  vi.stubGlobal('fetch', async () => jsonResponse(state))
+  await openSettings()
+  expect(container.textContent).toContain('当前版本：ver1.3.1')
+  expect(container.textContent).toContain('已自动回滚至 ver1.2.0')
+  expect(container.textContent).not.toContain('已自动回滚至 ver1.3.1')
+})
+
+it('resumes verification on mount, times out even while disconnected, and accepts a late rollback', async () => {
+  vi.useFakeTimers()
+  const state = sampleStatus()
+  state.current_version = '1.3.2'
+  state.last_update = { state: 'verifying', from_version: '1.3.1', target_version: '1.3.2',
+    at: new Date(Date.now() - 295_000).toISOString() }
+  let offline = false
+  vi.stubGlobal('fetch', async () => {
+    if (offline) throw new Error('offline')
+    return jsonResponse(state)
+  })
+  await openSettings()
+  expect(container.textContent).toContain('正在验证新版本')
+  offline = true
+  await act(async () => { await vi.advanceTimersByTimeAsync(6_000) })
+  expect(container.textContent).toContain('超时')
+  expect(container.textContent).not.toMatch(/正在验证新版本|正在停止旧服务|已成功热更新|已是最新版本/)
+  offline = false
+  state.current_version = '1.3.1'
+  state.last_update = { ...state.last_update, state: 'rolled_back', at: new Date().toISOString() }
+  await click('重新读取更新状态')
+  expect(container.textContent).toContain('已自动回滚至 ver1.3.1')
+  expect(container.textContent).not.toContain('超时')
+  expect(container.querySelector('button')!.disabled).toBe(false)
+})
+
+it('keeps the acknowledged restart across a full remount and ignores an unrelated completion for the same version pair', async () => {
+  const reload = vi.fn()
+  vi.stubGlobal('location', { reload })
+  const state = sampleStatus()
+  const record = { state: 'applying' as const, from_version: '1.3.1', target_version: '1.3.2',
+    at: new Date().toISOString(), run_id: 'expected' }
+  vi.stubGlobal('fetch', async (input: string) => {
+    if (input.endsWith('/app-update/apply')) Object.assign(state, { phase: 'applying', last_update: record })
+    return jsonResponse(state)
+  })
+  await openSettings()
+  await click('下载并热更新至')
+  await act(async () => { root.render(null) })
+  state.phase = 'idle'
+  state.current_version = '1.3.2'
+  const unrelated = { ...record, state: 'succeeded' as const, run_id: 'other' }
+  state.last_update = unrelated
+  await openSettings()
+  expect(container.textContent).toContain('正在停止旧服务')
+  expect(reload).not.toHaveBeenCalled()
+  state.last_update = { ...record, state: 'succeeded' }
+  await poll()
+  expect(reload).toHaveBeenCalledTimes(1)
+  await act(async () => { root.render(null) })
+  await openSettings()
+  expect(reload).toHaveBeenCalledTimes(1)
+})
+
+it('reloads when the apply response is lost and the next successful poll already has a final receipt', async () => {
+  const state = sampleStatus()
+  const reload = vi.fn()
+  vi.stubGlobal('location', { reload })
+  let offline = false
+  vi.stubGlobal('fetch', async (input: string) => {
+    if (input.endsWith('/app-update/apply')) offline = true
+    if (offline) throw new Error('disconnected')
+    return jsonResponse(state)
+  })
+  await openSettings()
+  await click('下载并热更新至')
+  expect(reload).not.toHaveBeenCalled()
+  offline = false
+  state.current_version = '1.3.2'
+  state.check = undefined
+  state.last_update = { from_version: '1.3.1', target_version: '1.3.2', state: 'succeeded', at: new Date().toISOString() }
+  await poll()
+  expect(reload).toHaveBeenCalledTimes(1)
+})
 it('renders update check, patch hot-update action, and mirror config in Settings', async () => {
   let state: AppUpdateStatus = {
     supported: true,
@@ -156,29 +287,9 @@ it.each(['succeeded', 'failed'] as const)('waits for this update to be verified 
   expect(container.querySelector('button')!.disabled).toBe(false)
 })
 
-it('shows the clickable update badge beside the local status pill in the sidebar brand header', async () => {
+async function openWorkbench(update: (input: string) => Response | Promise<Response>) {
   const fetchMock = vi.fn(async (input: string) => {
-    if (input.endsWith('/app-update')) {
-      return jsonResponse({
-        supported: true,
-        repo: 'Railgun19998/AGENTS',
-        current_version: '1.3.1',
-        runtime_major: 22,
-        lockfile_sha256: 'a'.repeat(64),
-        config: { mirror_url: '', version: 0 },
-        phase: 'idle',
-        check: {
-          checked_at: '2026-12-20T08:00:00.000Z',
-          source: 'GitHub (Railgun19998/AGENTS)',
-          latest_version: '1.3.2',
-          latest_tag: 'ver1.3.2',
-          has_update: true,
-          mode: 'patch',
-          notes: '新版本说明',
-          release_url: 'https://github.com/Railgun19998/AGENTS/releases/tag/ver1.3.2',
-        },
-      } satisfies AppUpdateStatus)
-    }
+    if (input.includes('/app-update')) return update(input)
     if (input.endsWith('/projects')) return jsonResponse([])
     if (input.endsWith('/conversations')) return jsonResponse({ items: [] })
     if (input.endsWith('/agent-profiles')) return jsonResponse([])
@@ -193,7 +304,56 @@ it('shows the clickable update badge beside the local status pill in the sidebar
   await act(async () => {
     root.render(<PanelProvider t={t} loadState={false}><ProjectWorkbench /></PanelProvider>)
   })
+}
 
+it('tracks a restart across navigation while the apply request is pending and reloads outside Settings', async () => {
+  const state = sampleStatus()
+  const reload = vi.fn()
+  vi.stubGlobal('location', { reload })
+  let confirm!: (response: Response) => void
+  const apply = new Promise<Response>(resolve => { confirm = resolve })
+  await openWorkbench(input => input.endsWith('/app-update/apply') ? apply : jsonResponse(state))
+  await click('设置')
+  await click('下载并热更新至')
+  await click('新聊天')
+  expect(container.querySelector('#app-update-settings')).toBeNull()
+  const record = { run_id: 'this-update', from_version: '1.3.1', target_version: '1.3.2', at: new Date().toISOString() }
+  state.phase = 'applying'
+  state.last_update = { ...record, state: 'stopping' }
+  await act(async () => { confirm(jsonResponse(state)) })
+  expect(container.querySelector('.fc-update-badge')).toBeNull()
+  await click('设置')
+  expect(container.textContent).toContain('正在停止旧服务')
+  state.phase = 'idle'
+  state.current_version = '1.3.2'
+  state.check = undefined
+  state.last_update = { ...record, state: 'verifying' }
+  await click('新聊天')
+  expect(reload).not.toHaveBeenCalled()
+  state.last_update = { ...record, state: 'succeeded' }
+  await poll()
+  expect(reload).toHaveBeenCalledTimes(1)
+})
+
+it('clears the workbench badge after a failed check', async () => {
+  const state = sampleStatus()
+  await openWorkbench(input => input.endsWith('/app-update/check')
+    ? jsonResponse({ error: '检查失败' }, 503) : jsonResponse(state))
+  expect(container.querySelector('.fc-update-badge')).not.toBeNull()
+  await click('设置')
+  await click('检查更新')
+  expect(container.querySelector('.fc-update-badge')).toBeNull()
+  expect(container.textContent).not.toContain('下载并热更新至')
+  expect(container.textContent).toContain('检查失败')
+  state.check = { ...state.check!, checked_at: new Date(Date.now() + 10_000).toISOString() }
+  await poll()
+  expect(container.querySelector('.fc-update-badge')).not.toBeNull()
+  expect(container.textContent).not.toContain('检查失败')
+})
+
+it('shows the clickable update badge beside the local status pill in the sidebar brand header', async () => {
+  const state = sampleStatus()
+  await openWorkbench(() => jsonResponse(state))
   const badge = container.querySelector('.fc-sider-brand .fc-update-badge') as HTMLButtonElement | null
   expect(badge).not.toBeNull()
   expect(badge?.textContent).toBe('有更新')

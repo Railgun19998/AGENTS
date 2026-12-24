@@ -66,6 +66,11 @@ createInterface({ input: process.stdin }).on('line', line => {
     if (scenario !== 'offline-no-init') send({ type: 'system', subtype: 'init', session_id: 'native-cli',
       tools: scenario === 'offline-unsafe-init' ? [...tools, 'Bash'] : tools,
       permissionMode: offline ? 'dontAsk' : args[args.indexOf('--permission-mode') + 1], mcp_servers: scenario === 'offline-mcp' ? [{ name: 'unexpected' }] : [] })
+    if (scenario === 'long-chat') {
+      send({ type: 'result', session_id: 'native-cli', subtype: 'success',
+        structured_output: { response: { title: '长回复', reply: '中文🙂'.repeat(11000) + '末尾' } } })
+      return
+    }
     if (scenario === 'control') { send({ type: 'control_request', request_id: 'permission-control', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'controlled' } } }); return }
     if (scenario === 'intermediate') {
       const text = '<agents-message>' + JSON.stringify({ action: 'emit_user_message', id: 'hello', reply_to_input_id: 'root', text: '你好。', completes_input: false }) + '</agents-message>'

@@ -1,5 +1,11 @@
 # 007 Architecture
 
+## Windows update and native chat reliability, 2026-12-25
+
+The local build writes a SHA-256 manifest from both tsdown outputs and checks the exact disk tree and source inputs. The release packer verifies every file before writing either archive. The outgoing host starts Windows PowerShell via `CreateProcessW` with `CREATE_NO_WINDOW`. A per-run acknowledgement follows locking, archive verification and extraction. The host checks the runner PID and idle state before allowing shutdown. Both installation and rollback wait only for the launcher handle and verify the running version and run ID. The workbench owns restart tracking across routes. An expired intermediate record is reported as a timeout without overwriting a late final result. Run `node scripts/verify-app-update.mjs <package-directory>` on Windows with trusted local release artifacts to rehearse both paths in a fresh installation.
+
+Worker read coverage now survives attachment calls within one dispatch. Only frozen-version ranges are shared. Every page and acceptance still checks current authority and candidate identity. Both ordinary chat entry points select the same output schema for generation and validation. Codex, AGY and Claude ordinary replies use the native output budget, with protocol guards and structural validation retained. API pagination, DSH limits and work reports are unchanged.
+
 ## Rectification stages 1-4 (not loaded to port 4178), 2026-12-22
 
 Stages 1-3 completed implementation and independent read-only verification; stage 4 (`MessageSteeringCoordinator`, cross-entry UI copy alignment, `kv_prefix_like` SQLite index, rework regression fixes, full Windows suite and isolated `tsdown` build) completed implementation and executor self-checks, awaiting final independent verification. No candidate has been loaded onto the running local port 4178 host.

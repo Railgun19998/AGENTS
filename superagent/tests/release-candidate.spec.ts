@@ -4,6 +4,8 @@ import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { join, relative, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import JSZip from 'jszip'
+import { inputDigest, manifestName, readVerifiedBuild, writeBuildManifest } from '../scripts/build-manifest.ts'
 
 const temporaryRoot = resolve('.cache/rc'), directories: string[] = []
 afterEach(() => {
@@ -127,3 +129,82 @@ it('allows only schema 14 to 15 in the M1 preservation check and rejects other b
   const refused = h.run('verify-data'); expect(refused.code).not.toBe(0); expect(refused.output).toContain('Original KV changed: business-setting')
   db.close()
 })
+
+function buildFixture() {
+  mkdirSync(temporaryRoot, { recursive: true })
+  const root = mkdtempSync(join(temporaryRoot, 'build-')); directories.push(root)
+  const project = join(root, 'superagent'), app = join(root, 'isolated build')
+  for (const folder of [app, join(project, 'scripts'), join(project, 'src'), join(root, 'tools')]) mkdirSync(folder, { recursive: true })
+  cpSync(resolve('scripts/build-manifest.ts'), join(project, 'scripts/build-manifest.ts'))
+  for (const file of ['tsconfig.json', 'tsdown.local.config.ts', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'src/index.ts',
+    'scripts/start-local.ps1', 'scripts/stop-local.ps1', 'scripts/apply-update.ps1', 'scripts/load-input-output-upgrade.mjs',
+    'scripts/release-candidate.mjs', 'LICENSE', 'cordis.patch.yml']) writeFileSync(join(project, file), file)
+  writeFileSync(join(project, 'package.json'), JSON.stringify({ type: 'module', version: '1.2.3' }))
+  for (const file of ['启动AGENTS.cmd', '终止AGENTS.cmd', 'LICENSE']) writeFileSync(join(root, file), 'setlocal\n')
+  const files = new Map(['local-host.js', 'local-ui.js', 'document-worker.js', 'dsh-worker.js', 'pdf-worker.js',
+    'visual-chart-12345678.js', 'shared-12345678.js', 'styles.css'].map(name => [name, `/* AGENTS build 1.2.3 */\n// ${name}`]))
+  for (const [name, bytes] of files) writeFileSync(join(app, name), bytes)
+  writeBuildManifest(app, '1.2.3', inputDigest(project), files)
+  return { root, project, app, files, verify: () => readVerifiedBuild(project, app, '1.2.3') }
+}
+
+it('binds every worker, chunk and asset to the build outputs, including same-version replacements', () => {
+  const h = buildFixture()
+  expect(h.verify().size).toBe(h.files.size + 1)
+  for (const [name, bytes] of h.files) {
+    writeFileSync(join(h.app, name), bytes + '\n// another build')
+    expect(h.verify).toThrow(/SHA-256 mismatch/)
+    writeFileSync(join(h.app, name), bytes)
+  }
+  writeFileSync(join(h.app, 'stale.js'), 'old chunk')
+  expect(h.verify).toThrow(/file set/)
+  rmSync(join(h.app, 'stale.js'))
+  rmSync(join(h.app, 'visual-chart-12345678.js'))
+  expect(h.verify).toThrow(/file set/)
+})
+
+it('refuses stale source inputs, incomplete manifests and missing required build workers', () => {
+  const h = buildFixture()
+  expect(() => readVerifiedBuild(h.project, h.app, '1.2.4')).toThrow(/version mismatch/)
+  writeFileSync(join(h.project, 'src/index.ts'), 'changed source')
+  expect(h.verify).toThrow(/inputs changed/)
+  rmSync(join(h.app, manifestName))
+  expect(h.verify).toThrow(/Missing build-manifest/)
+  h.files.delete('pdf-worker.js')
+  rmSync(join(h.app, 'pdf-worker.js'))
+  expect(() => writeBuildManifest(h.app, '1.2.3', inputDigest(h.project), h.files)).toThrow(/Missing required build entry/)
+})
+
+it('builds matching complete and patch archives, rejects corrupt baselines and mixed full archives', async () => {
+  const { root, app, verify } = buildFixture()
+  cpSync(resolve('../tools/pack-update-patch.mjs'), join(root, 'tools/pack-update-patch.mjs'))
+  const base = new JSZip(), basePath = join(root, 'base.zip')
+  for (const name of ['runtime/node.exe', 'superagent/node_modules/test/index.js', 'superagent/package.json',
+    'superagent/pnpm-lock.yaml', 'superagent/.local-cluster/app/stale.js']) base.file('old/' + name, name.split('/').at(-1)!)
+  const bytes = await base.generateAsync({ type: 'nodebuffer' })
+  writeFileSync(basePath, bytes)
+  const run = (out: string, ...args: string[]) => {
+    const result = spawnSync(process.execPath, ['tools/pack-update-patch.mjs', '--app-dir', app, '--out', out, ...args],
+      { cwd: root, windowsHide: true, encoding: 'utf8', timeout: 10000 })
+    if (result.error) throw result.error
+    return { code: result.status, output: result.stderr + result.stdout }
+  }
+  writeFileSync(basePath + '.sha256', '0'.repeat(64))
+  expect(run('release', '--base-zip', basePath).output).toContain('SHA-256 mismatch')
+  writeFileSync(basePath + '.sha256', createHash('sha256').update(bytes).digest('hex'))
+  const packed = run('release', '--base-zip', basePath)
+  expect(packed.code, packed.output).toBe(0)
+  const prefix = 'AGENTS-ver1.2.3-windows-x64/', appPrefix = 'superagent/.local-cluster/app/'
+  const fullPath = join(root, 'release/AGENTS-ver1.2.3-windows-x64.zip')
+  const full = await JSZip.loadAsync(readFileSync(fullPath))
+  const patch = await JSZip.loadAsync(readFileSync(join(root, 'release/AGENTS-ver1.2.3-app-patch.zip')))
+  expect(full.file(prefix + appPrefix + 'stale.js')).toBeNull()
+  for (const [name, content] of verify()) expect(await patch.file(appPrefix + name)!.async('nodebuffer')).toEqual(content)
+  for (const [name, entry] of Object.entries(patch.files))
+    expect(await full.file(prefix + name)!.async('nodebuffer')).toEqual(await entry.async('nodebuffer'))
+  expect(run('validated', '--full-zip', fullPath).code).toBe(0)
+  full.file(prefix + appPrefix + 'pdf-worker.js', 'mixed build')
+  writeFileSync(fullPath, await full.generateAsync({ type: 'nodebuffer' }))
+  expect(run('invalid', '--full-zip', fullPath).output).toContain('Hash mismatch inside zip')
+  expect(existsSync(join(root, 'invalid/update-manifest.json'))).toBe(false)
+}, 20000)

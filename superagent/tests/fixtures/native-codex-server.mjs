@@ -55,6 +55,14 @@ createInterface({ input: process.stdin }).on('line', line => {
     responseEnvelope = !!params.outputSchema?.properties?.response
     const response = params.outputSchema?.properties?.response
     const report = response?.anyOf?.find(branch => branch.properties?.blocks) ?? response ?? params.outputSchema
+    if (scenario === 'long-chat') {
+      if (report?.properties?.reply?.type !== 'string' || !report.required.includes('reply')) process.exit(36)
+      const answer = { response: { title: '长回复', reply: '中文🙂'.repeat(11000) + '末尾', blocks: null } }
+      send({ id, result: { turn: { id: 'native-turn' } } })
+      send({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'native-turn', status: 'completed',
+        items: [{ id: 'reply', type: 'agentMessage', phase: 'final_answer', text: JSON.stringify(answer) }] } } })
+      return
+    }
     if (workerSchema && (!strictSchema(params.outputSchema) || !report.properties.blocks.anyOf?.some(item => item.type === 'null'))) process.exit(36)
     if (scenario === 'single-agent-schema') {
       const output = params.outputSchema.properties.response

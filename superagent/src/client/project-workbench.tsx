@@ -9,6 +9,7 @@ import { MeetingNavigation, MeetingsPage } from './meetings.tsx'
 import { WorkspacePage } from './workspace.tsx'
 import { AgentsPage } from './agents.tsx'
 import { HarnessSettingsPage } from './harness-settings.tsx'
+import { useAppUpdate } from './update-settings.tsx'
 import { ThemeControl } from './theme.tsx'
 import { CreateProjectDialog } from './task-projects.tsx'
 import { ProviderUsageControl } from './provider-usage.tsx'
@@ -25,8 +26,8 @@ export function ProjectWorkbench() {
   const { call } = usePanel(), { data: projects, error, reload } = usePoll(() => call('GET projects'), [])
   const [selection, setSelection] = useState<{ projectId?: string; page: string; conversationId?: string; meetingId?: string }>({ page: 'chat' })
   const conversations = usePoll(() => call('GET conversations'), [], 15000)
-  const appUpdate = usePoll(() => call('GET app-update'), [], 60000)
-  const updateCheck = appUpdate.data?.check
+  const appUpdate = useAppUpdate(selection.page === 'settings')
+  const updateCheck = appUpdate.check
   const updateAvailable = !!updateCheck?.has_update
   const openUpdateSettings = () => {
     go('settings')
@@ -131,7 +132,7 @@ export function ProjectWorkbench() {
         room: (projectId, meetingId, conversationId) => { setMenu(false); setSelection({ projectId, page: 'meetings', meetingId, conversationId }) },
         runtime: (projectId, conversationId) => { setSelection({ projectId, page: 'runtimes', conversationId }); void conversations.reload() }
       }}>
-      <div key={`${projectId}:${page}`}>{page === 'settings' ? <HarnessSettingsPage /> : page === 'agents' ? <RuntimeProfilesPage asAgents />
+      <div key={`${projectId}:${page}`}>{page === 'settings' ? <HarnessSettingsPage appUpdate={appUpdate} /> : page === 'agents' ? <RuntimeProfilesPage asAgents />
         : page === 'deleted' ? <DeletedProjects refreshProjects={async restored => {
           if (restored) setProjectsOpen(true)
           await Promise.all([reload(), conversations.reload()])

@@ -1,6 +1,88 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { deliveryHost, deliveryIdentity } from './fixtures/task-delivery.ts'
+import { TaskAttachments } from '../src/cluster/attachments.ts'
 import { TaskDelivery } from '../src/cluster/delivery.ts'
+
+it.each(['complete', 'native-file', 'gap', 'changed-version', 'revoked'])('keeps only authorized frozen page receipts across attachment calls (%s)', async scenario => {
+  const original = 'verified '.repeat(1000)
+  const inputRoot = mkdtempSync(join(tmpdir(), 'worker-input-'))
+  let task = '', attachment = '', round = 0
+  const pages: number[] = []
+  const host = deliveryHost({ async run(role, input, _schema, _signal, config) {
+    if (role !== 'verifier') return { thread_id: 'producer', turn_id: 'p', output: { state: 'ready', summary: original } }
+    const value = JSON.parse(input), candidate = value.delivery_candidates[0]
+    const result = (response: unknown) => ({ thread_id: 'review', turn_id: String(round),
+      output: { response, ...scenario === 'native-file' ? {} : { attachment_notes: [] } } })
+    for (const { result } of value.worker_original_results) pages.push(result.offset)
+    round++
+    if (round === 1 || round === 3) return result({ action: 'read_worker_original', ref: candidate.report_original.ref,
+      sha256: candidate.sha256, offset: round === 1 ? 0 : scenario === 'gap' ? 6001 : 6000, length: 6000 })
+    if (round === 2) return result({ action: 'list_attachments', offset: 0 })
+    if (round === 4) return result({ action: 'read_attachments', attachment_ids: [attachment] })
+    if (scenario === 'native-file') expect(value.native_file_context.files[0].id).toBe(attachment)
+    else expect(config?.attachments?.[0]?.id).toBe(attachment)
+    if (scenario === 'changed-version') {
+      const saved = host.store.cluster.deliveries.get(task)!
+      saved.artifacts[0]!.revision++
+      host.store.cluster.deliveries.save(task, saved)
+    }
+    if (scenario === 'revoked') host.store.cluster.grants.revoke(host.store.cluster.groups.get(task)!.grant_id!, new Date().toISOString())
+    return result({ state: 'ready', summary: 'verified', delivery: { files: [], checks: [{
+      artifact_id: candidate.id, sha256: candidate.sha256, status: 'passed', method: 'frozen report', evidence: 'read pages' }] } })
+  } })
+  try {
+    task = host.prepare().task.id
+    const archive = host.store.cluster.attachments = new TaskAttachments(host.store.db, inputRoot)
+    const data = Buffer.from('source')
+    attachment = (scenario === 'native-file'
+      ? await archive.receive('detail.txt', (async function* () { yield data })(), 'local-owner', crypto.randomUUID())
+      : await archive.save({ name: 'detail.txt', data: data.toString('base64') }, 'local-owner')).id
+    archive.bind([attachment], task, 'local-owner')
+    host.effects.start(); await host.effects.idle()
+    const group = host.store.cluster.groups.get(task)!
+    expect(round, group.blocker).toBe(5)
+    expect(pages).toEqual([0, scenario === 'gap' ? 6001 : 6000])
+    const checks = new TaskDelivery(host.store, () => '').state(task).checks
+    if (scenario === 'complete' || scenario === 'native-file') {
+      expect(group.stage, group.blocker).toBe('completed')
+      expect(checks.map(row => row.status)).toEqual(['passed'])
+    } else {
+      expect(checks).toEqual([])
+      if (scenario === 'gap') expect(group.blocker).toContain('原文尚未完整读取')
+      if (scenario === 'changed-version') expect(group.blocker).toContain('工作项冻结候选版本已变化')
+      if (scenario === 'revoked') expect(host.store.cluster.grants.get(group.grant_id!)?.revoked_at).toBeTruthy()
+    }
+  } finally { await host.close(); rmSync(inputRoot, { recursive: true, force: true, maxRetries: 4 }) }
+})
+
+it('does not carry a complete read to another verification step for the same artifact', async () => {
+  const seen: string[] = []
+  const host = deliveryHost({ async run(role, input) {
+    if (role !== 'verifier') return { thread_id: 'p', turn_id: 'p', output: { state: 'ready', summary: 'x'.repeat(5000) } }
+    const value = JSON.parse(input), candidate = value.delivery_candidates[0]
+    const output = (response: unknown) => ({ thread_id: 'v', turn_id: 'v', output: { response } })
+    if (!seen.length && !value.worker_original_results.length) return output({
+      action: 'read_worker_original', ref: candidate.report_original.ref, sha256: candidate.sha256, offset: 0, length: 6000 })
+    seen.push(candidate.id)
+    return output({ state: 'ready', summary: 'verified', delivery: { files: [], checks: [{
+      artifact_id: candidate.id, sha256: candidate.sha256, status: 'passed', method: 'frozen report', evidence: 'read pages' }] } })
+  } })
+  try {
+    const task = host.prepare([
+      { id: 'build', role: 'executor', title: 'build', acceptance: 'build', depends_on: [] },
+      { id: 'first', role: 'verifier', title: 'first', acceptance: 'read', depends_on: ['build'], input_files: [] },
+      { id: 'second', role: 'verifier', title: 'second', acceptance: 'read again', depends_on: ['build', 'first'], input_files: [] },
+    ]).task.id
+    host.effects.start(); await host.effects.idle()
+    const state = new TaskDelivery(host.store, () => '').state(task)
+    expect(seen).toEqual([state.artifacts[0]!.id, state.artifacts[0]!.id])
+    expect(state.checks).toHaveLength(1)
+    expect(host.store.cluster.groups.get(task)?.blocker).toContain('原文尚未完整读取')
+  } finally { await host.close() }
+})
 
 it('lets an actual dispatched verifier page the exact frozen report and keeps the saved original unchanged', async () => {
   const original = 'status=failed; measured=0 MPa; untested=null; precision=1.2300 MPa\n' + 'synthetic verified source🙂\n'.repeat(900)

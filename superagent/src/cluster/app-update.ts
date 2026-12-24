@@ -1,9 +1,10 @@
 /** GitHub Release / mirror incremental patch checks, verified downloads, and external applier handoff. */
-import { createHash } from 'node:crypto'
-import { spawn } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
+import koffi from 'koffi'
+import { setTimeout as delay } from 'node:timers/promises'
 import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
-import { copyFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fetch as undiciFetch, type Dispatcher } from 'undici'
 import { z } from 'zod'
@@ -17,6 +18,7 @@ const CONFIG_KEY = 'app-update-config'
 const MAX_MANIFEST_BYTES = 256 * 1024
 const MAX_PATCH_BYTES = 100 * 1024 * 1024
 const SHA256_RE = /^[a-f0-9]{64}$/i
+const UPDATE_TIMEOUT_MS = 5 * 60_000
 
 export interface AppUpdateConfig {
   mirror_url: string
@@ -47,6 +49,7 @@ export interface UpdateCheckResult {
   full?: UpdateAssetInfo
 }
 export interface LastUpdateRecord {
+  run_id?: string
   state: 'applying' | 'stopping' | 'installing' | 'verifying' | 'succeeded' | 'rolled_back' | 'failed'
   from_version: string
   target_version: string
@@ -71,7 +74,7 @@ export interface AppUpdateStatus {
 }
 
 const assetSchema = z.object({
-  file: z.string().min(1).max(200).regex(/^[A-Za-z0-9._-]+$/),
+  file: z.string().min(1).max(200).regex(/^[A-Za-z0-9_-][A-Za-z0-9._-]*\.zip$/i),
   url: z.string().url().max(2048),
   sha256: z.string().regex(SHA256_RE),
   size: z.number().int().positive().max(2 * 1024 * 1024 * 1024),
@@ -79,7 +82,7 @@ const assetSchema = z.object({
 
 const manifestSchema = z.object({
   schema: z.literal(1).optional(),
-  version: z.string().min(1).max(64),
+  version: z.string().max(64).regex(/^(?:ver|v)?\d+\.\d+\.\d+$/i),
   tag: z.string().min(1).max(64).optional(),
   lockfile_sha256: z.string().regex(SHA256_RE).optional(),
   runtime_major: z.number().int().positive().optional(),
@@ -225,7 +228,73 @@ export interface AppUpdaterOptions {
   onRestartRequired?: () => void
   hasConcurrentWork?: () => boolean
   fetchImpl?: typeof undiciFetch
-  spawnApply?: (runnerScript: string, jobFile: string) => void
+  /** Test seam replacing the entire launch and readiness check. */
+  spawnApply?: (runnerScript: string, jobFile: string) => void | Promise<void>
+}
+
+function inProgress(record?: LastUpdateRecord) {
+  return !!record && ['applying', 'stopping', 'installing', 'verifying'].includes(record.state)
+}
+
+function writeJson(path: string, data: unknown) {
+  const temp = path + '.' + randomUUID() + '.tmp'
+  writeFileSync(temp, JSON.stringify(data, null, 2), { flag: 'wx' })
+  renameSync(temp, path)
+}
+
+/** Windows PowerShell can skip -File under DETACHED_PROCESS. A normal Node child is
+ * killed with the host's libuv job. Create a hidden independent process without a shell. */
+function startPowerShell(cwd: string, runner: string, job: string) {
+  const kernel = koffi.load('kernel32.dll')
+  const create = kernel.func('int __stdcall CreateProcessW(str16, void *, void *, void *, int, uint32_t, void *, str16, void *, void *)')
+  const wait = kernel.func('uint32_t __stdcall WaitForSingleObject(void *, uint32_t)')
+  const close = kernel.func('int __stdcall CloseHandle(void *)')
+  const terminate = kernel.func('int __stdcall TerminateProcess(void *, uint32_t)')
+  const lastError = kernel.func('uint32_t __stdcall GetLastError()')
+  const startupInfo = koffi.struct({
+    cb: 'uint32_t', reserved: 'void *', desktop: 'void *', title: 'void *',
+    x: 'uint32_t', y: 'uint32_t', width: 'uint32_t', height: 'uint32_t', columns: 'uint32_t', rows: 'uint32_t',
+    fill: 'uint32_t', flags: 'uint32_t', show: 'uint16_t', reservedSize: 'uint16_t', reserved2: 'void *',
+    input: 'void *', output: 'void *', error: 'void *',
+  })
+  const processInfo = koffi.struct({ process: 'void *', thread: 'void *', pid: 'uint32_t', tid: 'uint32_t' })
+  const startup = Buffer.alloc(koffi.sizeof(startupInfo)), result = Buffer.alloc(koffi.sizeof(processInfo))
+  startup.writeUInt32LE(startup.length)
+  const exe = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  if ([exe, runner, job].some(path => /["\0]/.test(path))) throw new Error('更新程序路径无效。')
+  const args = Buffer.from(`"${exe}" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${runner}" -JobFile "${job}"\0`, 'utf16le')
+  const CREATE_NO_WINDOW = 0x08000000
+  if (!create(exe, args, null, null, 0, CREATE_NO_WINDOW, null, cwd, startup, result)) {
+    throw new Error(`启动更新程序失败（Windows 错误 ${lastError()}）。`)
+  }
+  const info = koffi.decode(result, processInfo)
+  close(info.thread)
+  return { pid: info.pid, running: () => wait(info.process, 0) === 258, // WAIT_TIMEOUT
+    cancel: () => terminate(info.process, 1), close: () => close(info.process) }
+}
+
+/** A live child must acknowledge this exact job after locking and validating the archive. */
+async function launchApplier(cwd: string, runner: string, job: string, runId: string) {
+  const ready = join(dirname(job), 'ready.json')
+  const child = startPowerShell(cwd, runner, job)
+  const deadline = performance.now() + 60_000
+  try {
+    while (performance.now() < deadline) {
+      if (existsSync(ready)) {
+        const receipt = JSON.parse(readFileSync(ready, 'utf8'))
+        if (receipt.run_id !== runId || receipt.pid !== child.pid) throw new Error('更新程序启动确认与本次任务不符。')
+        if (receipt.state !== 'ready') throw new Error(receipt.error || '更新程序未通过启动检查。')
+        if (child.running()) return child
+      }
+      if (!child.running()) throw new Error('更新程序在启动确认前已退出。')
+      await delay(80)
+    }
+    throw new Error('等待更新程序启动确认超时。')
+  } catch (error) {
+    child.cancel()
+    child.close()
+    throw error
+  }
 }
 
 /** Manages GitHub Release / mirror update checks, verified patch downloads, and handoff to the external update applier. */
@@ -242,7 +311,7 @@ export class AppUpdater {
   private readonly fetchImpl: typeof undiciFetch
   private readonly onRestartRequired?: () => void
   private readonly hasConcurrentWork?: () => boolean
-  private readonly spawnApply?: (runnerScript: string, jobFile: string) => void
+  private readonly spawnApply?: AppUpdaterOptions['spawnApply']
   private readonly customManifestUrl?: string
   private readonly customLatestReleaseUrl?: string
   private readonly customGithubApiUrl?: string
@@ -278,7 +347,7 @@ export class AppUpdater {
   }
 
   saveConfig(input: unknown): AppUpdateStatus {
-    if (this.phase === 'downloading' || this.phase === 'applying')
+    if (this.phase === 'downloading' || this.phase === 'applying' || inProgress(this.readLastUpdate()))
       throw new ClusterError(409, 'update_in_progress', '更新执行期间不能切换更新源。')
     const parsed = saveConfigSchema.parse(input)
     const mirrorUrl = validateMirrorUrl(parsed.mirror_url)
@@ -305,7 +374,8 @@ export class AppUpdater {
       if (!existsSync(this.statusFile)) return undefined
       const raw = JSON.parse(readFileSync(this.statusFile, 'utf8')) as Partial<LastUpdateRecord>
       if (!raw || typeof raw.state !== 'string' || typeof raw.target_version !== 'string') return undefined
-      return {
+      const record: LastUpdateRecord = {
+        ...(typeof raw.run_id === 'string' ? { run_id: raw.run_id } : {}),
         state: raw.state as LastUpdateRecord['state'],
         from_version: typeof raw.from_version === 'string' ? raw.from_version : '',
         target_version: raw.target_version,
@@ -314,11 +384,18 @@ export class AppUpdater {
         ...(typeof raw.error === 'string' ? { error: raw.error } : {}),
         ...(typeof raw.backup_dir === 'string' ? { backup_dir: raw.backup_dir } : {}),
       }
+      const age = Date.now() - Date.parse(record.at)
+      // Never overwrite a late final receipt racing this read. A subsequent poll sees the real result.
+      if (inProgress(record) && (!Number.isFinite(age) || Math.abs(age) > UPDATE_TIMEOUT_MS)) {
+        return { ...record, state: 'failed', error: '更新状态确认超时，请核对运行版本和备份后重试。' }
+      }
+      return record
     } catch { return undefined }
   }
 
   status(): AppUpdateStatus {
     const supported = this.platform === 'win32'
+    const lastUpdate = this.readLastUpdate()
     return {
       supported,
       ...(!supported ? { unsupported_reason: '当前热更新脚本仅支持 Windows 环境。' } : {}),
@@ -330,7 +407,7 @@ export class AppUpdater {
       phase: this.phase,
       ...(this.progress ? { progress: this.progress } : {}),
       ...(this.lastCheck && this.matchesSource(this.checkedConfig) ? { check: this.lastCheck } : {}),
-      ...(this.readLastUpdate() ? { last_update: this.readLastUpdate() } : {}),
+      ...(lastUpdate ? { last_update: lastUpdate } : {}),
       ...(this.lastError ? { error: this.lastError } : {}),
     }
   }
@@ -392,15 +469,18 @@ export class AppUpdater {
     return asset.url
   }
 
-  async check(silent = false): Promise<AppUpdateStatus> {
-    if (this.phase !== 'idle') {
+  async check(_silent = false): Promise<AppUpdateStatus> {
+    if (this.phase !== 'idle' || inProgress(this.readLastUpdate())) {
       throw new ClusterError(409, 'update_in_progress', '当前正在执行更新，请稍候。')
     }
     const config = this.config()
-    const dispatcher = this.createDispatcher()
     this.phase = 'checking'
-    if (!silent) this.lastError = undefined
+    this.lastError = undefined
+    this.lastCheck = undefined
+    this.checkedConfig = undefined
+    let dispatcher: Dispatcher | undefined
     try {
+      dispatcher = this.createDispatcher()
       const mirrorUrl = config.mirror_url
       const manifestUrl = mirrorUrl
         ? `${mirrorUrl}/update-manifest.json`
@@ -511,15 +591,15 @@ export class AppUpdater {
       this.lastCheck = result
       this.checkedConfig = config
       this.lastError = undefined
-      return this.status()
+      return { ...this.status(), phase: 'idle' }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      if (!silent && this.matchesSource(config)) this.lastError = message
+      if (this.matchesSource(config)) this.lastError = message
       if (error instanceof ClusterError) throw error
       throw new ClusterError(503, 'update_check_failed', `检查更新失败：${message}`)
     } finally {
       this.phase = 'idle'
-      await dispatcher.close().catch(() => {})
+      await dispatcher?.close().catch(() => {})
     }
   }
 
@@ -532,7 +612,7 @@ export class AppUpdater {
       throw new ClusterError(503, 'update_unsupported_platform', '当前热更新脚本仅支持 Windows 环境。')
     }
     const { target_version } = applySchema.parse(input)
-    if (this.phase !== 'idle') {
+    if (this.phase !== 'idle' || inProgress(this.readLastUpdate())) {
       throw new ClusterError(409, 'update_in_progress', '当前正在执行更新操作，请勿重复提交。')
     }
     if (!this.matchesSource(this.checkedConfig) || !this.lastCheck || !this.lastCheck.has_update || this.lastCheck.mode !== 'patch' || !this.lastCheck.patch) {
@@ -549,13 +629,13 @@ export class AppUpdater {
     const patch = this.lastCheck.patch
     const fromVersion = this.runningVersion
     const targetVersion = this.lastCheck.latest_version
-    const stagingDir = join(this.updatesDir, 'staging', targetVersion)
-    const runnerDir = join(this.updatesDir, 'runner')
+    const runId = randomUUID()
+    const stagingDir = join(this.updatesDir, 'staging', targetVersion + '-' + runId)
     const backupDir = join(this.updatesDir, 'backups', `${fromVersion}-${Date.now()}`)
     const patchZip = join(stagingDir, patch.file)
     const jobFile = join(stagingDir, 'job.json')
     const sourceScript = join(this.superagentDir, 'scripts', 'apply-update.ps1')
-    const runnerScript = join(runnerDir, 'apply-update.ps1')
+    const runnerScript = join(stagingDir, 'apply-update.ps1')
 
     if (!existsSync(sourceScript)) {
       throw new ClusterError(503, 'update_script_missing', '缺少热更新执行脚本 superagent/scripts/apply-update.ps1。')
@@ -566,9 +646,7 @@ export class AppUpdater {
     this.progress = { downloaded: 0, total: patch.size || null }
     this.lastError = undefined
     try {
-      rmSync(stagingDir, { recursive: true, force: true })
       mkdirSync(stagingDir, { recursive: true })
-      mkdirSync(runnerDir, { recursive: true })
 
       const response = await this.fetchImpl(patch.url, {
         method: 'GET',
@@ -625,16 +703,18 @@ export class AppUpdater {
 
       this.phase = 'applying'
       const initialStatus: LastUpdateRecord = {
+        run_id: runId,
         state: 'applying',
         from_version: fromVersion,
         target_version: targetVersion,
         at: new Date().toISOString(),
-        message: '已校验补丁完整性，正在停止服务并切换新版本…',
+        message: '已校验补丁完整性，正在等待更新程序确认…',
       }
-      writeFileSync(this.statusFile, JSON.stringify(initialStatus, null, 2))
+      writeJson(this.statusFile, initialStatus)
 
       const job = {
-        schema: 1,
+        schema: 2,
+        run_id: runId,
         from_version: fromVersion,
         target_version: targetVersion,
         patch_zip: patchZip,
@@ -652,24 +732,33 @@ export class AppUpdater {
       writeFileSync(jobFile, JSON.stringify(job, null, 2))
       copyFileSync(sourceScript, runnerScript)
 
-      if (this.spawnApply) {
-        this.spawnApply(runnerScript, jobFile)
-      } else {
-        const child = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', runnerScript, '-JobFile', jobFile], {
-          cwd: this.projectRoot,
-          detached: true,
-          windowsHide: true,
-          stdio: 'ignore',
-        })
-        child.unref()
+      const child = this.spawnApply ? await this.spawnApply(runnerScript, jobFile)
+        : await launchApplier(this.projectRoot, runnerScript, jobFile, runId)
+      try {
+        // Do not yield between this final idle check, granting the handoff, and closing intake.
+        const busy = this.busyReason()
+        if (busy) throw new ClusterError(409, 'update_busy', `更新程序已就绪，但当前${busy}，旧服务将继续运行。`)
+        const result = this.status()
+        writeJson(join(stagingDir, 'proceed.json'), { run_id: runId })
+        this.onRestartRequired?.()
+        return result
+      } catch (error) {
+        child?.cancel()
+        throw error
+      } finally {
+        child?.close()
       }
-
-      this.onRestartRequired?.()
-      return this.status()
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (this.phase === 'applying') {
+        try {
+          writeJson(this.statusFile, { run_id: runId, state: 'failed', from_version: fromVersion,
+            target_version: targetVersion, at: new Date().toISOString(), error: message })
+        } catch { /* Keep the original error even if the status directory is unavailable. */ }
+      }
+      try { rmSync(stagingDir, { recursive: true, force: true }) } catch { /* An exiting runner may hold files. */ }
       this.phase = 'idle'
       this.progress = undefined
-      const message = error instanceof Error ? error.message : String(error)
       this.lastError = message
       if (error instanceof ClusterError) throw error
       throw new ClusterError(503, 'update_apply_failed', `执行热更新失败：${message}`)

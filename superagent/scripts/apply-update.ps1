@@ -17,7 +17,22 @@ function Write-JsonFile {
         New-Item -ItemType Directory -Path $parent -Force | Out-Null
     }
     $json = $Data | ConvertTo-Json -Depth 8
-    [System.IO.File]::WriteAllText($Path, $json, $utf8NoBom)
+    $temp = $Path + '.' + [guid]::NewGuid().ToString() + '.tmp'
+    [System.IO.File]::WriteAllText($temp, $json, $utf8NoBom)
+    for ($attempt = 0; ; $attempt++) {
+        try {
+            if ([System.IO.File]::Exists($Path)) {
+                # Windows PowerShell converts ordinary $null into an empty path here.
+                [System.IO.File]::Replace($temp, $Path, [System.Management.Automation.Language.NullString]::Value)
+            } else {
+                [System.IO.File]::Move($temp, $Path)
+            }
+            return
+        } catch {
+            if ($attempt -ge 5) { throw }
+            Start-Sleep -Milliseconds 80
+        }
+    }
 }
 
 function Normalize-Version {
@@ -62,16 +77,40 @@ function Test-PortOpen {
     }
 }
 
+function Start-UpdateHost {
+    param([string]$Label, [string]$LaunchId)
+    $env:CLUSTER_LOCAL_PORT = [string]$port
+    $env:CLUSTER_LOCAL_DATA_DIR = $dataDir
+    $env:CLUSTER_LOCAL_UPDATE_RUN = $LaunchId
+    # A pipeline or Start-Process -Wait can wait for the long-lived Node descendant.
+    # Start in a separate window and wait only for the launcher process handle.
+    $arguments = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $startScript +
+        '" -NoBrowser -Port ' + $port + ' -DataDirectory "' + $dataDir.TrimEnd('\') + '"'
+    $launcher = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $arguments -WindowStyle Hidden -PassThru
+    try {
+        if (-not $launcher.WaitForExit(70000)) {
+            $launcher.Kill()
+            throw "$Label failed to start (launcher timed out)."
+        }
+        if ($launcher.ExitCode -ne 0) {
+            throw "$Label failed to start (exit code $($launcher.ExitCode))."
+        }
+    } finally {
+        $launcher.Dispose()
+    }
+}
+
 function Assert-RunningVersion {
     param([int]$Port, [string]$ExpectedVersion)
     $timer = [System.Diagnostics.Stopwatch]::StartNew()
     $url = "http://127.0.0.1:$Port/orchestrator/api/app-update"
     while ($timer.Elapsed.TotalSeconds -lt 25) {
         try {
-            $resp = Invoke-WebRequest -UseBasicParsing -Uri $url -Headers @{ 'x-orchestrator-request' = '1' } -TimeoutSec 3
+            $resp = Invoke-WebRequest -UseBasicParsing -Uri $url -Headers @{ 'x-orchestrator-request' = '1' } -TimeoutSec 3 -MaximumRedirection 0
             if ($resp.StatusCode -eq 200) {
                 $body = $resp.Content | ConvertFrom-Json
-                if ((Normalize-Version ([string]$body.current_version)) -eq $ExpectedVersion) { return }
+                if ((Normalize-Version ([string]$body.current_version)) -eq $ExpectedVersion -and
+                    (!$runId -or $body.last_update.run_id -eq $runId)) { return }
             }
         } catch {}
         Start-Sleep -Milliseconds 500
@@ -111,6 +150,7 @@ function Write-UpdateStatus {
     if ($Message) { $payload.message = $Message }
     if ($ErrorText) { $payload.error = $ErrorText }
     if ($BackupDir) { $payload.backup_dir = $BackupDir }
+    if ($runId) { $payload.run_id = $runId }
     Write-JsonFile -Path $StatusFile -Data $payload
 }
 
@@ -134,6 +174,10 @@ $updatesDir = [System.IO.Path]::GetFullPath([string]$job.updates_dir)
 $startScript = if ($job.PSObject.Properties['start_script'] -and $job.start_script) { [string]$job.start_script } else { Join-Path $superagentDir 'scripts\start-local.ps1' }
 $entrypoint = Join-Path $superagentDir '.local-cluster\app\local-host.js'
 $appDir = Join-Path $superagentDir '.local-cluster\app'
+$runId = [string]$job.run_id
+$readyFile = Join-Path $stagingDir 'ready.json'
+$proceedFile = Join-Path $stagingDir 'proceed.json'
+$handedOff = $false
 
 $mutex = New-Object System.Threading.Mutex($false, "Local\AGENTS.Updater.$port")
 $locked = $false
@@ -149,8 +193,7 @@ try {
         throw 'Another AGENTS update is already running.'
     }
 
-    Write-UpdateStatus -StatusFile $statusFile -State 'stopping' -FromVersion $fromVersion -TargetVersion $targetVersion -Message 'Verifying patch and waiting for host exit.'
-
+    if ($job.schema -ge 2 -and !$runId) { throw 'Missing update run ID.' }
     if (-not (Test-Path -LiteralPath $patchZip -PathType Leaf)) {
         throw "Patch archive missing: $patchZip"
     }
@@ -192,6 +235,20 @@ try {
     if ($extractedEntries.Count -eq 0) {
         throw 'Patch archive contains no installable files.'
     }
+
+    if ($runId) {
+        if (-not (Test-Path -LiteralPath $startScript -PathType Leaf)) { throw 'Missing host launcher.' }
+        Write-JsonFile -Path $readyFile -Data @{ run_id = $runId; pid = $PID; state = 'ready' }
+        $ackTimer = [System.Diagnostics.Stopwatch]::StartNew()
+        while (-not [System.IO.File]::Exists($proceedFile)) {
+            if ($ackTimer.Elapsed.TotalSeconds -ge 15) { throw 'Missing host handoff confirmation.' }
+            Start-Sleep -Milliseconds 80
+        }
+        $ack = [System.IO.File]::ReadAllText($proceedFile, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+        if ($ack.run_id -ne $runId) { throw 'Invalid host handoff confirmation.' }
+    }
+    $handedOff = $true
+    Write-UpdateStatus -StatusFile $statusFile -State 'stopping' -FromVersion $fromVersion -TargetVersion $targetVersion -Message 'Waiting for host exit.'
 
     # The originating host closes its own listener. Never kill a reused PID or a new owner of the port.
     $hostPid = if ($job.PSObject.Properties['host_pid'] -and $job.host_pid) { [int]$job.host_pid } else { 0 }
@@ -287,20 +344,12 @@ try {
         }
     }
 
-    Write-UpdateStatus -StatusFile $statusFile -State 'verifying' -FromVersion $fromVersion -TargetVersion $targetVersion -Message 'Starting updated host and verifying health.'
+    Write-UpdateStatus -StatusFile $statusFile -State 'verifying' -FromVersion $fromVersion -TargetVersion $targetVersion -Message 'Starting updated host and verifying health.' -BackupDir $backupDir
 
     if ($hasBundledRuntime) {
         $env:PATH = (Join-Path $projectRoot 'runtime') + ';' + $env:PATH
     }
-    $env:CLUSTER_LOCAL_PORT = [string]$port
-    $env:CLUSTER_LOCAL_DATA_DIR = $dataDir
-    $env:CLUSTER_LOCAL_UPDATE_RUN = $launchId
-
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $startScript -NoBrowser -Port $port -DataDirectory $dataDir
-    if ($LASTEXITCODE -ne 0) {
-        throw "New version failed to start (exit code $LASTEXITCODE)."
-    }
-
+    Start-UpdateHost -Label 'New version' -LaunchId $launchId
     Assert-RunningVersion -Port $port -ExpectedVersion $targetVersion
 
     Write-UpdateStatus -StatusFile $statusFile -State 'succeeded' -FromVersion $fromVersion -TargetVersion $targetVersion -Message "Updated to ver$targetVersion" -BackupDir $backupDir
@@ -320,7 +369,10 @@ try {
 } catch {
     $failureMessage = $_.Exception.Message
     [Console]::Error.WriteLine($failureMessage)
-    if ($modified) {
+    if ($runId -and -not $handedOff) {
+        # The host still owns status.json until it explicitly hands off this run.
+        Write-JsonFile -Path $readyFile -Data @{ run_id = $runId; pid = $PID; state = 'failed'; error = $failureMessage }
+    } elseif ($modified) {
         try {
             Stop-UpdateCandidate -Port $port -Entrypoint $entrypoint -DataDirectory $dataDir -LaunchId $launchId
             foreach ($added in $addedFiles) {
@@ -356,13 +408,8 @@ try {
             if (Test-Path -LiteralPath (Join-Path $projectRoot 'runtime\node.exe') -PathType Leaf) {
                 $env:PATH = (Join-Path $projectRoot 'runtime') + ';' + $env:PATH
             }
-            $env:CLUSTER_LOCAL_PORT = [string]$port
-            $env:CLUSTER_LOCAL_DATA_DIR = $dataDir
-            $env:CLUSTER_LOCAL_UPDATE_RUN = [guid]::NewGuid().ToString()
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $startScript -NoBrowser -Port $port -DataDirectory $dataDir | Out-Null
-            if ($LASTEXITCODE -ne 0) {
-                throw "Restored version failed to start (exit code $LASTEXITCODE)."
-            }
+            Write-UpdateStatus -StatusFile $statusFile -State 'verifying' -FromVersion $fromVersion -TargetVersion $targetVersion -Message 'Verifying restored host.' -ErrorText $failureMessage -BackupDir $backupDir
+            Start-UpdateHost -Label 'Restored version' -LaunchId ([guid]::NewGuid().ToString())
             Assert-RunningVersion -Port $port -ExpectedVersion $fromVersion
             Write-UpdateStatus -StatusFile $statusFile -State 'rolled_back' -FromVersion $fromVersion -TargetVersion $targetVersion -ErrorText "Update failed and rolled back to ver$($fromVersion): $failureMessage" -BackupDir $backupDir
         } catch {

@@ -1,7 +1,8 @@
+import { resolve } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { clusterHost } from './fixtures/cluster.ts'
 import { CHILD_ROLES, Orchestrator } from '../src/cluster/orchestrator.ts'
-import type { Reasoner, ReasoningResult } from '../src/executor/adapters/codex-reasoner.ts'
+import { CodexReasoner, type Reasoner, type ReasoningResult } from '../src/executor/adapters/codex-reasoner.ts'
 import { EnvelopeSchema, ExecutionProposalSchema } from '../src/cluster/schema.ts'
 import { planningError } from '../src/cluster/planning-error.ts'
 import { ClusterSettings } from '../src/cluster/configuration.ts'
@@ -24,6 +25,29 @@ async function settled(id: string) {
   await vi.waitFor(() => expect(['completed', 'failed']).toContain(host!.store.cluster.groups.get(id)?.planning?.state))
   return host!.engine.taskGroup(id, 'local-owner')
 }
+
+it('persists long native chat replies through the Codex protocol, both chat entry points and SQLite', async () => {
+  const reply = '中文🙂'.repeat(11000) + '末尾'
+  host = clusterHost(new CodexReasoner({ prefix: [resolve('tests/fixtures/native-codex-server.mjs'), 'long-chat'], timeout_ms: 10000 }))
+  new ClusterSettings(host.store).saveRuntime('codex_app_server',
+    { expected_version: 0, path: process.execPath, model: 'fixture', api_key_env: '' }, owner('long-codex'))
+  const options = { project_id: 'fixture-project', permission_mode: 'ask', network_access: false }
+  host.store.cluster.projects.save({ ...host.store.cluster.projects.get(options.project_id)!,
+    working_directory: resolve(host.store.cluster.attachments.inputRoot, '../workspace') })
+  const chat = await host.request('POST', 'conversations', { ...options, text: '长回复' }, headers('long-chat'))
+  const id = chat.body.conversation.id
+  await vi.waitFor(() => expect(['replied', 'failed']).toContain(host!.orchestrator.conversations.page(id, 'local-owner').messages[0]?.state), { timeout: 12000 })
+  const message = (await host.request('GET', 'conversations/' + id)).body.messages[0]
+  expect(message.state, message.error).toBe('replied')
+  expect(message.reply).toBe(reply)
+  const task = await host.request('POST', 'task-groups', { ...options, goal: '长回复', mode: 'agent' }, headers('long-task'))
+  const saved = () => host!.store.cluster.groups.get(task.body.task.id)!
+  await vi.waitFor(() => expect(['completed', 'failed']).toContain(saved().planning?.state), { timeout: 12000 })
+  expect(saved().stage, saved().planning?.error).toBe('replied')
+  expect(saved().reply).toBe(reply)
+  expect(host.store.memory.entries.list(task.body.task.id).filter(entry => entry.kind === 'agent.reply')
+    .map(entry => entry.content).join('')).toBe(reply)
+}, 30000)
 
 it('keeps an offline agent goal offline in the native tool session and environment preflight', async () => {
   const run = vi.fn<Reasoner['run']>(async () => result({ title: '检查', reply: '完成' }))

@@ -8,7 +8,7 @@ import { CodexReasoner, type Reasoner } from '../executor/adapters/codex-reasone
 import { ROLES, ClusterError, isApiRuntime, type CommandIdentity, type TaskMessage, type RuntimeId, type AgentRole, type TaskGroup, type Reachability } from './model.ts'
 import { digest } from './engine.ts'
 import { AttachmentIds } from './attachments.ts'
-import { ChatOutputSchema, FormalOutputSchema, PlanningOutputSchema } from './schema.ts'
+import { chatOutputSchema, FormalOutputSchema, PlanningOutputSchema } from './schema.ts'
 import { contextPlan, executionTeam, formalPlan, PLAN_BUSINESS_INSTRUCTIONS } from './formal-plan.ts'
 import { redactValue } from './redaction.ts'
 import { ClusterSettings } from './configuration.ts'
@@ -51,7 +51,6 @@ import { progressReasoner } from './progress-broadcast.ts'
 
 const PLAN_OUTPUT = z.toJSONSchema(PlanningOutputSchema)
 const FORMAL_OUTPUT = z.toJSONSchema(FormalOutputSchema)
-const CHAT_OUTPUT = z.toJSONSchema(ChatOutputSchema)
 const MESSAGE_INPUT = z.object({ delivery: z.enum(['auto', 'queue', 'steer']).optional(), text: z.string().trim().min(1).max(16000), attachment_ids: AttachmentIds.optional(), reference_attachment_ids: AttachmentIds.optional() }).strict()
 const PLANNER_INVITE = z.object({ topic: z.string().trim().min(1).max(16000), focus: z.string().trim().max(4000).optional(), budget: z.number().int().min(2).max(12).optional() }).strict()
 const MESSAGE_OUTPUT = z.object({ reply: z.string().trim().min(1).max(16000), blocks: VisualBlocksSchema, forward: z.object({
@@ -1233,13 +1232,15 @@ export class Orchestrator {
       const enabled = !['self_check', 'diagnostic'].includes(job.kind) && hasProjectHistory(this.store, group)
       const manageSkills = !formal && !['self_check', 'diagnostic'].includes(job.kind)
       const wrapped = formal || manageSkills
+      const chatOutput = chatOutputSchema(master.runtime, job.kind)
+      const responseSchema = formal ? planOutput : z.toJSONSchema(chatOutput)
       // App Server structured outputs require an object at the root; the action/final union lives inside it.
       const schema = wrapped ? markHostEnvelope({ type: 'object', additionalProperties: false, properties: {
-        response: { anyOf: [formal ? planOutput : CHAT_OUTPUT, ...(enabled ? HistoryQuerySchema.options.map(option => z.toJSONSchema(option)) : [z.toJSONSchema(currentReadSchema(group.id)), z.toJSONSchema(currentIndexSchema(group.id))]),
+        response: { anyOf: [responseSchema, ...(enabled ? HistoryQuerySchema.options.map(option => z.toJSONSchema(option)) : [z.toJSONSchema(currentReadSchema(group.id)), z.toJSONSchema(currentIndexSchema(group.id))]),
           ...(probe ? PlanningProbeActionSchema.options.map(option => z.toJSONSchema(option)) : []),
           ...(web ? [z.toJSONSchema(PlanningWebActionSchema)] : []),
           ...(manageSkills ? SkillActionSchema.options.map(option => z.toJSONSchema(option)) : [])] },
-      }, required: ['response'] }) : formal ? planOutput : CHAT_OUTPUT
+      }, required: ['response'] }) : responseSchema
       const history_results: { request: unknown; result: unknown }[] = [], read = new Set<number>()
       const skill_results: { request: unknown; result: unknown }[] = []
       const project_probe_results: { request: unknown; result: unknown }[] = []
@@ -1361,7 +1362,7 @@ export class Orchestrator {
         }
         return
       }
-      const output = ChatOutputSchema.parse(result.output)
+      const output = chatOutput.parse(result.output)
       if (job.kind === 'self_check') {
         // Every child role gets a fresh real session. One failure never skips the remaining roles.
         for (const agent of children) {
@@ -1383,7 +1384,7 @@ export class Orchestrator {
           this.engine.recordTaskCheck(group.id, job.id, { ...check, agent_id: agent.id, agent_name: agent.name, checked_at: new Date().toISOString(), duration_ms: Date.now() - start })
         }
       }
-      if (job.kind === 'self_check') (output as z.infer<typeof ChatOutputSchema>).reply = '子 Agent 可达性检查已结束，请查看各 Agent 的实际回执。'
+      if (job.kind === 'self_check') output.reply = '子 Agent 可达性检查已结束，请查看各 Agent 的实际回执。'
       phase = 'save'
       if (!signal.aborted) this.engine.finishTaskPlanning(group.id, job.id, output,
         { role: 'orchestrator', runtime: master.runtime, thread_id: result.thread_id, turn_id: result.turn_id,

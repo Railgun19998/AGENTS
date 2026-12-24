@@ -12,7 +12,7 @@ import { digest } from './engine.ts'
 import { ClusterError, isApiRuntime, type CommandIdentity, type RuntimeId, type WorkerParticipation } from './model.ts'
 import { ClusterSettings } from './configuration.ts'
 import { AttachmentError, AttachmentIds } from './attachments.ts'
-import { ChatOutputSchema } from './schema.ts'
+import { chatOutputSchema } from './schema.ts'
 import { chatWindow, ReadChatHistory } from './chat-window.ts'
 import { appendMemory } from './memory-store.ts'
 import { MASTER_MEMORY_SCOPE, outputOrigin } from './memory-model.ts'
@@ -599,8 +599,9 @@ export class Conversations {
         native.event(type, data, thread)
         agyImages.event(type, data, thread)
       } } : native
+      const chatOutput = chatOutputSchema(master.runtime)
       const schema = markHostEnvelope({ type: 'object', additionalProperties: false, properties: { response: { anyOf: [
-        z.toJSONSchema(ChatOutputSchema),
+        z.toJSONSchema(chatOutput),
         ...(team.length ? [z.toJSONSchema(TeamRequest)] : []),
         ...(consultEnabled ? [z.toJSONSchema(ConsultAgentsActionSchema), z.toJSONSchema(WaitConsultationsActionSchema)] : []),
         ...(plannerAvailable ? [z.toJSONSchema(InvitePlannerActionSchema)] : []),
@@ -730,7 +731,7 @@ export class Conversations {
         ? { title: chat.title, reply: requestTeam.data.reason, blocks: undefined }
         : invitePlanner && invitePlanner.success
           ? { title: chat.title, reply: invitePlanner.data.topic, blocks: undefined }
-          : ChatOutputSchema.parse(result.output)
+          : chatOutput.parse(result.output)
       if (this.consultations?.hasActive(id, message.id)) {
         this.consultations.cancelMessage(id, message.id, '总控已完成本轮答复，未完成的临时协作已停止。')
       }

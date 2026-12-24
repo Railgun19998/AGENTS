@@ -1,4 +1,4 @@
-/** Worker-only, invocation-scoped original reads. No database/file capability is exposed to the model. */
+/** Worker-only, assignment-scoped original reads. No database/file capability is exposed to the model. */
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import type { Store } from '../app/store.ts'
@@ -7,6 +7,7 @@ import { extendHostEnvelope } from '../executor/adapters/host-envelope.ts'
 import { isApiRuntime } from './model.ts'
 import { TaskMemory } from './memory.ts'
 import { TaskDelivery } from './delivery.ts'
+import type { DeliveryArtifact } from './delivery-model.ts'
 import { digest } from './engine.ts'
 
 export const WORKER_REPORT_ITEM_LIMIT = 3200
@@ -62,6 +63,9 @@ function excerpt(text: string, budget: number) {
 
 /** The dispatcher supplies live authorization; each page rechecks task, attempt, plan and exact source identity. */
 export function workerContextReasoner(store: Store, ticketId: string, assignmentId: string, live: () => void, adapter: Reasoner): Reasoner {
+  // One wrapper per dispatch. Attachment tools re-enter run() and rebuild the authorized sources.
+  // Retain only page ranges for the same frozen version, never its body or an authorization decision.
+  const receipts = new Map<string, Source['read']>()
   return { supportsSteering: adapter.supportsSteering, capabilities: adapter.capabilities,
     async run(role, input, schema, signal, configuration, session, observe) {
       if (!configuration) return adapter.run(role, input, schema, signal, configuration, session, observe)
@@ -83,11 +87,14 @@ export function workerContextReasoner(store: Store, ticketId: string, assignment
           throw new Error('工作项原文读取授权或版本已失效。')
       }
       authorize()
-      function register(kind: string, id: string, text: string, validate: () => void, artifact?: string): Original {
+      function register(kind: string, id: string, text: string, validate: () => void, artifact?: DeliveryArtifact): Original {
         authorize(); validate()
         const sha256 = hash(text), ref = `${kind}:${id}:${sha256}`
         const original = { ref, sha256, utf16_length: text.length, utf8_bytes: Buffer.byteLength(text) }
-        sources.set(ref, { original, text, validate, artifact, read: [] }); return original
+        const version = artifact && digest([group.id, identity, artifact.assignment_id, artifact.revision, ref])
+        const read: Source['read'] = version && receipts.get(version) || []
+        if (version) receipts.set(version, read)
+        sources.set(ref, { original, text, validate, artifact: artifact?.id, read }); return original
       }
       const seen = new Map<string, Original>(), dependencySources = new Map<string, Original>()
       for (const dependency of value.dependencies ?? []) if (dependency.report !== undefined && dependency.ticket_id && dependency.assignment_id) {
@@ -159,10 +166,10 @@ export function workerContextReasoner(store: Store, ticketId: string, assignment
       for (const candidate of value.delivery_candidates ?? []) if (typeof candidate.report_text === 'string') {
         const text = candidate.report_text, original = register('candidate', candidate.id, text, () => {
           const current = delivery.inputs(group.id, step).find(item => item.id === candidate.id)
-          if (!current || current.sha256 !== candidate.sha256 || current.revision !== candidate.revision || hash(text) !== current.sha256
+          if (!current || current.assignment_id !== candidate.assignment_id || current.sha256 !== candidate.sha256 || current.revision !== candidate.revision || hash(text) !== current.sha256
             || Buffer.from(delivery.file(group.id, candidate.id, identity.owner).data, 'base64').toString('utf8') !== text)
             throw new Error('工作项冻结候选版本已变化或不匹配。')
-        }, candidate.id)
+        }, candidate)
         if (compact) {
           delete candidate.report_text
           candidate.report_original = { ...index(original), utf16_length: original.utf16_length }
