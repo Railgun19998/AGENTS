@@ -26,11 +26,11 @@ export interface FileClaim { path: string; write: boolean }
 export class FileWriteCoordinator {
   private readonly active = new Map<string, FileClaim[]>()
   conflict(claims: FileClaim[]): boolean {
-    return [...this.active.values()].some(held => held.some(a => claims.some(b => (a.write || b.write) && pathsOverlap(a.path, b.path))))
+    return [...this.active.values()].some(held => held.some(a => a.write && claims.some(b => b.write && pathsOverlap(a.path, b.path))))
   }
   acquire(id: string, claims: FileClaim[]): void {
     if (this.conflict(claims)) throw new ClusterError(409, 'write_conflict', '文件或目录与其他工作项重叠，正在排队。')
-    this.active.set(id, claims)
+    this.active.set(id, claims.filter(claim => claim.write))
   }
   release(id: string): void { this.active.delete(id) }
   ownedByOther(id: string, path: string): boolean {

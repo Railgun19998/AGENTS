@@ -28,6 +28,19 @@ function setup(worker: Reasoner, action: (controls: string[]) => object, steps: 
 }
 const resume = (controls: string[]) => controls.includes('resume_stalled') ? { control: 'resume_stalled' } : {}
 
+it.each([{ ready_step_id: 'build' }, { targets: [{ step_id: 'build', instruction: 'redo' }] },
+  { answers: [{ id: 'technical', answer: 'yes' }] }])('rejects unrelated arguments on an otherwise safe recovery %j', async extra => {
+  const h = setup({ async run(_, _input, _schema, _signal, _config, session) {
+    session!.event('session.started', { thread_id: 'worker' })
+    throw Object.assign(new Error('network timeout'), { retryAfter: '0' })
+  } }, controls => ({ ...resume(controls), ...extra }))
+  await h.effects.idle()
+  expect(h.calls).toEqual([['resume_stalled']])
+  expect(h.detail().task.stage).toBe('waiting_input')
+  expect(h.store.tickets.get(h.start.task.ticket_ids[0]!)!.assignments).toHaveLength(1)
+  expect(h.detail().events.some(e => e.type === 'orchestrator.notice_failed')).toBe(true)
+})
+
 // Use the real dispatcher, effect queue, plan and probe. Only native calls are synthetic.
 function incident(worker: Reasoner, master: Reasoner) {
   const h = deliveryHost(worker)

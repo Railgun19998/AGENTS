@@ -301,6 +301,7 @@ export async function formattedRun(schema: Schema, signal: AbortSignal, timeoutM
   try {
     combined.throwIfAborted()
     const original = await invoke(combined)
+    session?.activity?.('report')
     let raw = typeof original.output === 'string' ? visibleText(original.output, configuration, { thread_id: original.thread_id }) : original.output, baseline: unknown, captured = false
     // AGY and Claude synthesize a three-field notice when a permission request is declined.
     // It carries neither a review nor a request to consult. Never infer those for model output.

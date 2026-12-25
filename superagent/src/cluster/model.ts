@@ -24,12 +24,22 @@ export function independentVerification(step?: PlanStep): boolean {
   return step?.role === 'verifier' && ((step.depends_on?.length ?? 0) > 0 || (step.reuse_artifact_ids?.length ?? 0) > 0)
 }
 
+export interface AcceptanceItem {
+  id: string
+  outcome: string
+  required_environment?: 'real' | 'device'
+  /** No deferral without explicitly reviewed conditions, owner and milestone. */
+  defer?: { condition: string; owner: string; due_step: string }
+}
 export interface PlanStep {
   id: string
   role: AgentRole
   agent_id?: string
   title: string
   acceptance: string
+  acceptance_items?: AcceptanceItem[]
+  /** Additional gates for capabilities needed by this particular dependent step. */
+  requires_acceptance?: string[]
   depends_on: string[]
   references?: HistoryReference[]
   /** Exact historical versions explicitly included in this plan; acceptance must be repeated. */
@@ -38,6 +48,18 @@ export interface PlanStep {
   output_files?: string[]
   /** Project-relative files or directory prefixes; absent means unknown/exclusive. */
   write_paths?: string[]
+}
+/** Use the same approved terms in previews, revision comparisons and work item summaries. */
+export function acceptanceText(step: Pick<PlanStep, 'acceptance' | 'acceptance_items' | 'requires_acceptance'>): string {
+  const lines = [step.acceptance]
+  for (const item of step.acceptance_items ?? []) {
+    const environment = item.required_environment === 'device' ? ' · 真机' : item.required_environment === 'real' ? ' · 真实环境' : ''
+    const defer = item.defer
+    const timing = defer ? `可后补 · ${defer.condition} · 负责人 ${defer.owner} · 截至 ${defer.due_step}` : '必要'
+    lines.push(`${item.id} · ${item.outcome}${environment}（${timing}）`)
+  }
+  if (step.requires_acceptance?.length) lines.push('启动前须实测通过 ' + step.requires_acceptance.join('、'))
+  return lines.join('\n')
 }
 export function writePaths(step: PlanStep, readOnly = false): string[] {
   return readOnly ? [] : step.write_paths ?? (independentVerification(step) ? [] : step.output_files ?? ['.'])
@@ -89,14 +111,30 @@ export interface ExecutionGrant {
   id: string; task_group_id: string; approval_id: string; plan_hash: string; envelope_hash: string; scope: ExecutionScope
   created_at: string; revoked_at?: string
 }
+/** Latest local holds. Historical reasons stay in execution events after a branch resumes. */
+export interface BlockedWorkItem {
+  kind: 'worker' | 'acceptance' | 'preflight'
+  ticket_id: string
+  step_id: string
+  assignment_id?: string
+  reason: string
+  affected_steps: string[]
+  paths: string[]
+  resume_when: string
+}
+export interface ReworkRound {
+  plan_hash: string; feedback: string; processed: string[]; before: string[]; reviewers: string[]; invalidated: string[]
+}
 export interface TaskGroup {
+  blocked_items?: BlockedWorkItem[]
   network_access?: boolean
   draining_assignments?: string[]
   dispatch_pending?: boolean
   memory_boundary?: number
   previous_envelope_id?: string
   automation?: Record<string, { reworks: number; recoveries: Record<string, number> }>
-  rework?: { plan_hash: string; feedback: string; processed: string[]; before: string[]; reviewers: string[]; invalidated: string[] }
+  rework?: ReworkRound
+  parallel_reworks?: ReworkRound[]
   permission_mode?: import('./workflow-permissions.ts').PermissionMode
   id: string; title: string; goal: string; owner: string; version: number; stage: GroupStage
   created_at: string; updated_at: string; trigger_id: string; plan_id?: string; envelope_id?: string; grant_id?: string
@@ -117,6 +155,16 @@ export interface WorkerParticipation {
   agent_id: string; agent_name: string; role: AgentRole; ticket_id: string; index: number; title: string
   runtime?: RuntimeId; state: 'checking' | 'reachable' | 'unreachable' | 'running' | 'approval' | 'input' | 'blocked' | 'failed' | 'stopped' | 'completed' | 'paused' | 'queued' | 'unknown'
 }
+export type NativeResumption = 'requested' | 'confirmed' | 'unconfirmed' | 'fresh'
+export function resumptionLabel(state: unknown): string {
+  switch (state) {
+    case 'requested': return '已请求续接原会话，等待回执'
+    case 'confirmed': return '已确认续接原会话'
+    case 'unconfirmed': return '未确认续接原会话'
+    case 'fresh': return '本次为新调用，未续接原会话'
+    default: return ''
+  }
+}
 export interface TaskGroupDetail {
   previous_plan?: PlanRevision
   previous_envelope?: ExecutionEnvelope
@@ -125,10 +173,11 @@ export interface TaskGroupDetail {
   attachments?: import('./attachment-model.ts').AttachmentRef[]
   task: TaskGroup; plan?: PlanRevision; envelope?: ExecutionEnvelope; grant?: ExecutionGrant; approvals: StageApproval[]
   events: ClusterEvent[]; last_seq: number
-  work_items: { id: string; title: string; role: AgentRole; agent_id?: string; agent_name?: string; attempts: number; outcome?: string; report?: string; file_wait?: string; blocks?: import('./visual-model.ts').VisualBlock[]; runtime?: RuntimeId }[]
+  work_items: { id: string; title: string; role: AgentRole; agent_id?: string; agent_name?: string; attempts: number; outcome?: string; report?: string; file_wait?: string; blocks?: import('./visual-model.ts').VisualBlock[]; runtime?: RuntimeId; resumption?: NativeResumption }[]
   native_requests?: NativeRequest[]
 }
 export interface NativeRecovery {
+  audit?: { readonly: number; local: number; unknown: number; pending: number; verified_files: number }
   submission?: 'starting' | 'sending' | 'accepted' | 'not_sent'
   tool_records_complete: boolean
   side_effects: 'none' | 'local_verifiable' | 'external_or_unknown'

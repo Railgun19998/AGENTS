@@ -1,6 +1,10 @@
 /** Windows FileShare.Read protects one handle throughout verification and consumption. */
 import { createHash } from 'node:crypto'
+import { type BigIntStats, lstatSync, realpathSync } from 'node:fs'
+import { open } from 'node:fs/promises'
 import { Readable } from 'node:stream'
+import { setTimeout as delay } from 'node:timers/promises'
+import { canonical, fileError, fileIdentity } from './file-storage.ts'
 import { ClusterError } from './model.ts'
 async function windowsFiles() {
   const { default: koffi } = await import('koffi')
@@ -17,6 +21,58 @@ let windows: ReturnType<typeof windowsFiles> | undefined
 
 const unavailable = () => new ClusterError(409, 'verified_read_unavailable', '当前环境无法保证稳定读取已验收版本。')
 const mismatch = () => new ClusterError(409, 'hash_mismatch', '磁盘文件已变更，当前内容未沿用旧验收。')
+const changed = () => new ClusterError(409, 'changed_during_read', '交接读取期间文件发生变化，请重试该输入。')
+const objectId = (meta: BigIntStats) => [meta.dev, meta.ino, meta.birthtimeNs].join(':')
+
+/** Ordinary handoff shares writes/deletes on Windows and closes before work begins.
+ * Check both the open handle and the path, since a rename need not change the old handle. */
+async function readShared(path: string, expected: { sha256: string; bytes: number }, signal?: AbortSignal) {
+  signal?.throwIfAborted()
+  const start = lstatSync(path, { bigint: true })
+  function check(meta: BigIntStats) {
+    if (!meta.isFile() || meta.nlink !== 1n || meta.isSymbolicLink())
+      throw new ClusterError(403, 'denied', '只允许无别名的普通文件。')
+    if (objectId(meta) !== objectId(start) || meta.size !== start.size || meta.mtimeNs !== start.mtimeNs || meta.ctimeNs !== start.ctimeNs)
+      throw changed()
+  }
+  function checkPath() {
+    check(lstatSync(path, { bigint: true }))
+    if (canonical(realpathSync(path)) !== canonical(path)) throw changed()
+  }
+  checkPath()
+  const handle = await open(path, 'r')
+  try {
+    check(await handle.stat({ bigint: true }))
+    if (start.size !== BigInt(expected.bytes)) throw mismatch()
+    const hash = createHash('sha256'), buffer = Buffer.allocUnsafe(128 * 1024)
+    let bytes = 0
+    while (true) {
+      signal?.throwIfAborted()
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null)
+      if (!bytesRead) break
+      if ((bytes += bytesRead) > expected.bytes) throw mismatch()
+      hash.update(buffer.subarray(0, bytesRead))
+    }
+    check(await handle.stat({ bigint: true }))
+    signal?.throwIfAborted()
+    const identity = fileIdentity(path), sha256 = hash.digest('hex')
+    checkPath()
+    if (bytes !== expected.bytes || sha256 !== expected.sha256) throw mismatch()
+    return { identity, object_id: objectId(start), bytes, sha256 }
+  } finally { await handle.close() }
+}
+export async function readHandoff(path: string, expected: { sha256: string; bytes: number }, signal?: AbortSignal) {
+  // Only reread the affected path. No new ticket, external operation or autonomous retry is issued.
+  for (let attempt = 0; ; attempt++) {
+    try { return await readShared(path, expected, signal) }
+    catch (error) {
+      const failure = fileError(error)
+      if (attempt >= 2 || !['changed_during_read', 'file_locked', 'not_found', 'hash_mismatch'].includes(failure.code)) throw failure
+      try { await delay(25 * (attempt + 1), undefined, { signal }) }
+      catch (cause) { throw fileError(cause) }
+    }
+  }
+}
 export async function verifiedHandle(path: string, expected: { sha256: string; bytes: number }, signal?: AbortSignal, inline = false) {
   if (process.platform !== 'win32') throw unavailable()
   signal?.throwIfAborted()

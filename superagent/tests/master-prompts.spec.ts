@@ -3,7 +3,7 @@ import { expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { agentInstructions } from '../src/executor/adapters/agent-instructions.ts'
 import { defaultAgentMd, masterAgentMd, roleInstructions, COMMUNICATION_INSTRUCTIONS } from '../src/cluster/agent-defaults.ts'
-import { MASTER_BASE_INSTRUCTIONS, MASTER_CHAT_INSTRUCTIONS, MASTER_PLAN_DELIVERY_INSTRUCTIONS, masterControlInstructions } from '../src/cluster/master-prompts.ts'
+import { MASTER_BASE_INSTRUCTIONS, MASTER_CHAT_INSTRUCTIONS, MASTER_DELIVERY_STATUS_INSTRUCTIONS, MASTER_PLAN_DELIVERY_INSTRUCTIONS, masterControlInstructions } from '../src/cluster/master-prompts.ts'
 import { SINGLE_AGENT_INSTRUCTIONS } from '../src/executor/adapters/single-agent.ts'
 import { ROLE_DESCRIPTIONS, type ReasoningConfiguration } from '../src/cluster/configuration-model.ts'
 
@@ -14,6 +14,15 @@ const configuration = (): ReasoningConfiguration => ({ runtime: { version: 0, pa
 
 it('leaves verifier selection to the master in a single short planning rule', () => {
   expect(MASTER_PLAN_DELIVERY_INSTRUCTIONS).toBe('根据任务需要决定是否安排独立 verifier，并在计划中体现。')
+})
+
+it('describes both verification gates and keeps the timeout limits in the offered controls', () => {
+  for (const text of [MASTER_DELIVERY_STATUS_INSTRUCTIONS, masterControlInstructions(['dispatch_verification'])!]) {
+    for (const term of ['verifying', 'waiting_input', '验收阻塞', 'available_controls', '每个计划哈希最多一次']) expect(text).toContain(term)
+  }
+  const resume = masterControlInstructions(['resume_stalled'])!
+  expect(resume).toContain('单项2次、计划3次')
+  expect(resume).toContain('总时限到达或启动重试已处理时不得自主恢复')
 })
 
 it('recognizes the complete old generated default without mutating the profile or copying model metadata into instructions', () => {

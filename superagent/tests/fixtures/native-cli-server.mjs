@@ -17,6 +17,11 @@ if (scenario.endsWith('-model') && args[args.indexOf('--model') + 1] !== (scenar
 if (scenario === 'effort' && args[args.indexOf('--effort') + 1] !== 'high') process.exit(5)
 createInterface({ input: process.stdin }).on('line', line => {
   const input = JSON.parse(line)
+  if (scenario === 'resume-echo') {
+    send(input)
+    send({ type: 'result', subtype: 'success', structured_output: { state: 'ready', summary: 'echoed' } })
+    return
+  }
   if (input.type === 'control_response') {
     if (scenario === 'single-agent-question') {
       if (input.response.response.updatedInput?.answers?.['Which fixture?'] !== 'First') process.exit(34)

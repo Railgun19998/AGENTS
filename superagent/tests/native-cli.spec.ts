@@ -46,6 +46,14 @@ it('keeps Claude planning tool-free without an execution session', async () => {
   const adapter = new NativeCli('claude_cli', { binary: process.execPath, prefix: [resolve('tests/fixtures/native-cli-server.mjs'), 'claude', 'text-only'], timeout_ms: 4000 })
   expect((await adapter.run('orchestrator', 'plan', {}, new AbortController().signal)).output).toEqual({ reply: 'tool-free text' })
 })
+it('does not treat a Claude user-message echo as proof of a resumed native session', async () => {
+  const adapter = new NativeCli('claude_cli', { binary: process.execPath, prefix: [resolve('tests/fixtures/native-cli-server.mjs'), 'claude', 'resume-echo'] })
+  const events: string[] = []
+  await expect(adapter.run('executor', 'continue', {}, new AbortController().signal, undefined,
+    { directory: resolve('.'), read_only: false, network_access: true, resumed_thread: 'requested',
+      event: name => { events.push(name) }, request: async () => ({}) })).rejects.toThrow(/回执|会话/)
+  expect(events).not.toContain('session.started')
+})
 it.each([false, true])('executes Claude file tools with network disabled, read_only=%s', async read_only => {
   const events: { type: string; data: Record<string, unknown> }[] = []
   const adapter = new NativeCli('claude_cli', { binary: process.execPath, prefix: [resolve('tests/fixtures/native-cli-server.mjs'), 'claude', 'offline-resume'] })

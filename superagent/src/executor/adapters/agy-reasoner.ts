@@ -18,6 +18,7 @@ import { agyNative, agyQuotaMessage, agyQuotaNotice } from './agy-native.ts'
 import { cliTokenReporter } from '../../cluster/token-usage.ts'
 import { GuidanceInbox, guidanceAccepted, type GuidanceInput } from './guidance-inbox.ts'
 import { formattedRun } from './output-format.ts'
+import { runtimeTimeout } from '../execution-clock.ts'
 import { spawnEnvironment } from './environment-process.ts'
 import type { ProjectEnvironment } from '../../cluster/model.ts'
 
@@ -54,7 +55,7 @@ export class AgyReasoner implements Reasoner {
   async run(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal, configuration?: ReasoningConfiguration,
     _session?: import('./native-session.ts').NativeSession, observe?: Parameters<Reasoner['run']>[6]): Promise<ReasoningResult> {
     if (signal.aborted) throw new Error('总控请求已取消。')
-    if (_session) return formattedRun(schema, signal, this.options.timeout_ms ?? 15 * 60000, configuration, _session,
+    if (_session) return formattedRun(schema, signal, runtimeTimeout(_session, this.options.timeout_ms, 15 * 60000), configuration, _session,
       abort => agyNative(attachmentText(input, configuration?.attachments), schema, abort, configuration, _session,
         { ...this.options, instructions: [executionInstructions(_session), `本次身份：${role}`, agentInstructions(role, configuration),
           _session.no_subagents ? SINGLE_AGENT_INSTRUCTIONS : '', configuration?.context_protocol].filter(Boolean).join('\n\n') }, observe),

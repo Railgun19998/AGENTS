@@ -1,4 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
+import { z } from 'zod'
+import { codexChatSchema } from '../src/executor/adapters/codex-chat-schema.ts'
+import { OutputFormat } from '../src/executor/adapters/output-format.ts'
 import { clusterHost } from './fixtures/cluster.ts'
 import { ClusterSettings } from '../src/cluster/configuration.ts'
 import { contextPlan, formalPlan, executionTeam } from '../src/cluster/formal-plan.ts'
@@ -16,6 +19,53 @@ const plan = { title: '导出', goal: '实现导出按钮', constraints: ['禁�
 let host: ReturnType<typeof clusterHost> | undefined
 afterEach(() => { host?.close(); host = undefined })
 const result = (output: unknown) => ({ thread_id: 'schema-master', turn_id: crypto.randomUUID(), output })
+
+const offline = { id: 'offline', outcome: '断网提交后重启仍可核对分数' }
+const live = { id: 'live', outcome: '真实服务仅生成一次记录', required_environment: 'real' as const,
+  defer: { condition: '补齐测试授权并核对原始请求', owner: 'verifier', due_step: 'ship' } }
+const gate = { ...review, acceptance_items: [offline, live] }
+const after = { ...build, id: 'after', depends_on: [review.id], output_files: [], write_paths: [] }
+const ship = { ...after, id: 'ship', depends_on: [after.id], requires_acceptance: ['live'] }
+const staged = { ...plan, steps: [build, gate, after, ship] }
+
+it('A5 keeps necessary, deferred and dependent checks in both planning routes and the approved snapshot', () => {
+  for (const schema of [MeetingPlanSchema, FormalOutputSchema, GeneratedPlanSchema])
+    expect(schema.parse(staged)).toEqual(staged)
+  const wire = z.toJSONSchema(MeetingPlanSchema)
+  const properties = codexChatSchema(wire).properties.steps.items
+  expect(properties.required).toEqual(Object.keys(properties.properties))
+  const raw = { ...staged, steps: [{ ...build, requires_acceptance: null, acceptance_items: null },
+    { ...gate, acceptance_items: [{ ...offline, required_environment: null, defer: null }, live] }, after, ship] }
+  expect(new OutputFormat(wire).read(raw)).toEqual(staged)
+  host = clusterHost()
+  const owner = () => ({ actor: 'local-owner', idempotency_key: crypto.randomUUID() })
+  const task = host.engine.createTaskGroup({ title: '阶段验收', goal: plan.goal }, owner()).task
+  const saved = host.engine.saveTaskPlan(task.id, { expected_version: task.version, steps: staged.steps }, owner())
+  const approved = host.engine.approveTaskStage(task.id, { expected_version: saved.task.version, stage: 'plan',
+    target_hash: saved.plan!.hash, decision: 'approve' }, owner())
+  expect(approved.plan?.steps).toEqual(staged.steps)
+  expect(approved.approvals[0]?.target_hash).toBe(saved.plan!.hash)
+})
+
+it.each([
+  [{ ...build, acceptance_items: [offline] }, review],
+  [build, { ...gate, role: 'verifier-copy' }, after, ship],
+  [build, { ...gate, acceptance_items: [live] }, after, ship],
+  [build, { ...gate, acceptance_items: [offline, offline] }],
+  [build, gate, { ...review, id: 'another', acceptance_items: [offline] }, after, ship],
+  [build, gate, after],
+  [build, { ...gate, acceptance_items: [offline, { ...live, defer: { ...live.defer, due_step: 'make' } }] }, after, ship],
+  [build, { ...gate, acceptance_items: [offline, { ...live, defer: { ...live.defer, owner: 'not-in-plan' } }] }, after, ship],
+  [build, { ...gate, acceptance_items: [offline, { ...live, defer: { ...live.defer, condition: ' ' } }] }, after, ship],
+  [build, gate, { ...after, depends_on: [build.id] }, ship],
+  [build, gate, after, { ...ship, requires_acceptance: ['missing'] }],
+  [build, gate, after, { ...ship, requires_acceptance: ['live', 'live'] }],
+  [build, gate, after, ship, { ...after, id: 'sibling', depends_on: [build.id], requires_acceptance: ['live'] }],
+])('A5 rejects false deferrals and invalid dependency targets (%#)', (...steps) => {
+  for (const schema of [GeneratedPlanSchema, MeetingPlanSchema, FormalOutputSchema])
+    expect(schema.safeParse({ ...plan, steps }).success).toBe(false)
+  expect(PlanSchema.safeParse({ expected_version: 1, steps }).success).toBe(false)
+})
 
 it('requires a complete structured meeting plan, with a backward-compatible ordinary plan reader', () => {
   expect(MeetingPlanSchema.parse(plan)).toEqual(plan)

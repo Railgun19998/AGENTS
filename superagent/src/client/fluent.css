@@ -1768,6 +1768,11 @@
 .fc-result-file small { display: block; color: var(--fc-muted); font-size: 12px; }
 .fc-delivery-results.is-compact > .fc-card { padding: 12px; margin: 8px 0 0; border: 1px solid var(--fc-stroke); border-radius: 12px; background: var(--fc-base); box-shadow: none; }
 .fc-delivery-results.is-compact > p { font-size: 12px; }
+.fc-acceptance { min-width: 0; overflow-wrap: anywhere; line-height: 1.6; }
+.fc-acceptance summary { cursor: pointer; }
+.fc-acceptance section { margin-block-start: 10px; padding-block-start: 10px; border-top: 1px solid var(--fc-stroke); }
+.fc-acceptance p { margin: 3px 0; }
+.fc-conversation-scroll > .fc-acceptance { max-width: 780px; margin: 12px auto; padding: 10px 14px; font-size: 13px; box-shadow: none; }
 .fc-delivery-results.is-compact .fc-actions { flex-shrink: 0; gap: 8px; }
 .fc-delivery-results.is-compact .fc-actions > button { border: 0; background: transparent; padding-inline: 4px; color: var(--fc-accent); }
 .fc-delivery-results.is-compact details { margin-top: 6px; font-size: 12px; overflow-wrap: anywhere; }

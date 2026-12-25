@@ -11,7 +11,7 @@ import { runtimeEnvironment } from '../../cluster/network.ts'
 import { runtimeEntry } from '../../cluster/runtime-entry.ts'
 import { type Reasoner, type ReasoningResult } from './codex-reasoner.ts'
 import { agentInstructions, HOST_ACTION_TEXT_INSTRUCTIONS } from './agent-instructions.ts'
-import { executionInstructions, nativePrompt, type NativeSession } from './native-session.ts'
+import { executionInstructions, nativePrompt, NativeSessionMismatch, type NativeSession } from './native-session.ts'
 import { attachmentImages, attachmentText } from '../../cluster/attachments.ts'
 import { cliTokenReporter } from '../../cluster/token-usage.ts'
 import { claudeOfflineEnvironment, claudeOfflinePolicy } from './claude-offline.ts'
@@ -19,6 +19,7 @@ import { agyNative } from './agy-native.ts'
 import { SINGLE_AGENT_INSTRUCTIONS, CLAUDE_DELEGATION_TOOLS, delegationTool } from './single-agent.ts'
 import { GuidanceInbox, guidanceAccepted, type GuidanceInput } from './guidance-inbox.ts'
 import { formattedRun } from './output-format.ts'
+import { runtimeTimeout } from '../execution-clock.ts'
 import { visibleText } from './visible-output.ts'
 import { AgyReasoner } from './agy-reasoner.ts'
 import { reportAssistantText, reportProgress, type ProgressUpdate } from '../../cluster/progress-broadcast.ts'
@@ -42,7 +43,7 @@ export class NativeCli implements Reasoner {
     private readonly options: { directory?: string; binary?: string; prefix?: string[]; timeout_ms?: number; startup_timeout_ms?: number; idle_timeout_ms?: number } = {}) {}
   async run(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal,
     configuration?: ReasoningConfiguration, session?: NativeSession, observe?: Parameters<Reasoner['run']>[6]): Promise<ReasoningResult> {
-    return formattedRun(schema, signal, this.options.timeout_ms ?? 30 * 60000, configuration, session,
+    return formattedRun(schema, signal, runtimeTimeout(session, this.options.timeout_ms, 30 * 60000), configuration, session,
       abort => this.runRaw(role, input, schema, abort, configuration, session, observe),
       (report, abort, config) => this.runtime === 'antigravity_cli'
         ? new AgyReasoner({ ...this.options, environment: session?.environment }).runRaw(role, report, schema, abort, config)
@@ -104,10 +105,10 @@ export class NativeCli implements Reasoner {
       const guidance = new GuidanceInbox(), guided = new Map<string, GuidanceInput>()
       let inputClosed = false, guidanceCount = 0, pendingGuidanceReplies = 0
       const shownMessages = new Set<string>()
-      const fail = (message: string) => { failure ??= new Error(message); finish(null) }
+      const fail = (message: string | Error) => { failure ??= typeof message === 'string' ? new Error(message) : message; finish(null) }
       const onAbort = () => fail('原生调用已取消。')
       signal.addEventListener('abort', onAbort, { once: true }); if (signal.aborted) onAbort()
-      const timeout = setTimeout(() => fail('原生调用超时，未自动重试。'), this.options.timeout_ms ?? 30 * 60_000)
+      const timeout = setTimeout(() => fail('原生调用超时，未自动重试。'), runtimeTimeout(session, this.options.timeout_ms, 30 * 60_000))
       conn.listen(child, 'error', () => fail('原生 CLI 无法启动，请检查路径与登录。'))
       conn.listen(child.stdin, 'error', () => fail('原生 CLI 输入连接断开。'))
       child.stderr.resume()
@@ -150,12 +151,16 @@ export class NativeCli implements Reasoner {
             fail('Claude 返回了禁网范围外的工具调用，已终止。'); return
           }
           const sessionId = event.session_id
-          if (sessionId) {
-            if (session.resumed_thread && sessionId !== session.resumed_thread) { fail('原生会话编号不匹配。'); return }
-            if (thread && thread !== sessionId) { fail('原生会话编号不匹配。'); return }
-            if (!thread) {
+          if (sessionId !== undefined) {
+            if (typeof sessionId !== 'string' || !sessionId.trim() || session.resumed_thread && sessionId !== session.resumed_thread ||
+              thread && thread !== sessionId) { fail(new NativeSessionMismatch()); return }
+            // --replay-user-messages can echo our own session_id before Claude
+            // has loaded anything. Only a runtime-generated receipt can attest it.
+            if (!thread && (event.type === 'system' && event.subtype === 'init' || event.type === 'assistant' ||
+              event.type === 'result' && !event.is_error && event.subtype === 'success')) {
               thread = sessionId; session.event('session.started', { thread_id: thread })
               session.submission?.('accepted')
+              session.activity?.('running')
               observe?.({ thread_id: thread, turn_id: `${thread}:${randomUUID()}`, delivery: 'native', steer: async (text, attachments) => {
                 if (failure || signal.aborted || inputClosed) return { state: 'rejected', code: 'turn_ended', message: '原 Claude 输入轮次已结束。' }
                 const delivery = guidance.enqueue(text, attachments)
@@ -190,6 +195,13 @@ export class NativeCli implements Reasoner {
             // Process text has its own channel and must not enter native-tool memory/audit receipts.
             const content = Array.isArray(event.message?.content) ? event.message.content.filter((block: any) =>
               event.type === 'assistant' && block.type === 'tool_use' || event.type === 'user' && block.type === 'tool_result') : []
+            if (thread && event.session_id === thread && session.activity) {
+              if (event.type === 'assistant' && event.message?.id && event.message?.content?.some((block: any) =>
+                typeof block.text === 'string' && block.text.trim() || typeof block.thinking === 'string' && block.thinking.trim()))
+                session.activity('progress', 'message:' + event.message.id)
+              for (const block of content) if (block.id || block.tool_use_id)
+                session.activity(block.name === 'StructuredOutput' ? 'report' : 'progress', block.type + ':' + (block.id ?? block.tool_use_id))
+            }
             if (content.length) session.event('native.tool', { ...event, message: { ...event.message, content } }, thread)
           }
           else if (event.type === 'result') {
@@ -202,6 +214,7 @@ export class NativeCli implements Reasoner {
               aggregate: typeof value.num_turns === 'number' && value.num_turns > 1,
             })
             if (result && !guidanceCount || offline && !initialized || value.is_error || value.subtype !== 'success') { fail('原生 CLI 未成功结束。'); return }
+            session.activity?.('report')
             const output = value.structured_output ?? value.result
             const refused = 'Claude 原生权限策略拒绝了部分工具；被拒绝的操作未执行，请核对工具记录。'
             result = { output: value.permission_denials?.length
@@ -216,7 +229,7 @@ export class NativeCli implements Reasoner {
               else child.stdin.end()
             }
           } else if (event.type === 'control_request') {
-            if (inputClosed || event.session_id && event.session_id !== thread) { fail('Claude 权限请求不属于当前轮次。'); return }
+            if (inputClosed || session.resumed_thread && !thread || event.session_id && event.session_id !== thread) { fail('Claude 权限请求不属于当前轮次。'); return }
             if (event.request?.subtype !== 'can_use_tool' || typeof event.request_id !== 'string') { fail('CLI 请求了未支持的交互协议。'); return }
             const request = event.request
             if (session.no_subagents && delegationTool(request.tool_name ?? '')) {

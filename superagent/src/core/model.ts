@@ -235,6 +235,7 @@ export interface Assignment {
   deferred?: boolean
   resumeThreadId?: string
   native?: { runtime: import('../cluster/model.ts').RuntimeId; configuration_hash: string; state: 'starting' | 'running' | 'completed' | 'failed' | 'interrupted' | 'stopped';
+    resumption?: import('../cluster/model.ts').NativeResumption;
     thread_id?: string; turn_id?: string; error?: string; requests?: import('../cluster/model.ts').NativeRequest[] }
 }
 

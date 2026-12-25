@@ -15,6 +15,7 @@ import { codexTokens } from '../../cluster/token-usage.ts'
 import { SINGLE_AGENT_INSTRUCTIONS } from './single-agent.ts'
 import { codexChatSchema } from './codex-chat-schema.ts'
 import { formattedRun } from './output-format.ts'
+import { runtimeTimeout } from '../execution-clock.ts'
 import { outputParser, visibleText, type VisibleOutputParser } from './visible-output.ts'
 import { reportAssistantText, reportProgress, type ProgressUpdate } from '../../cluster/progress-broadcast.ts'
 export { ROLE_INSTRUCTIONS, COMMUNICATION_INSTRUCTIONS } from '../../cluster/agent-defaults.ts'
@@ -85,7 +86,7 @@ export class CodexReasoner implements Reasoner {
     startup_timeout_ms?: number; idle_timeout_ms?: number } = {}) {}
   async run(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal, configuration?: ReasoningConfiguration, session?: NativeSession,
     observe?: (turn?: LiveTurn) => void): Promise<ReasoningResult> {
-    return formattedRun(schema, signal, this.options.timeout_ms ?? 15 * 60000, configuration, session,
+    return formattedRun(schema, signal, runtimeTimeout(session, this.options.timeout_ms, 15 * 60000), configuration, session,
       abort => this.runRaw(role, input, schema, abort, configuration, session, observe),
       (report, abort, config) => this.runRaw(role, report, schema, abort, config, undefined, undefined, session))
   }
@@ -112,6 +113,7 @@ export class CodexReasoner implements Reasoner {
     let turnSubmitted = false
     const pendingUsage = new Map<string, any>()
     const messages = new Map<string, string>()
+    const finalMessages = new Set<string>()
     const visible = new Map<string, VisibleOutputParser>()
     const reasoningStreamed = new Map<string, Set<'summary' | 'text'>>()
     const progressMessages = new Set<string>()
@@ -143,7 +145,7 @@ export class CodexReasoner implements Reasoner {
         ...(ctxWindow ? { context_window: ctxWindow } : {}), ...(lastCtx ? { last_context_tokens: lastCtx } : {}) }) }
       catch { failure('Token 用量无法保存，调用已停止。') }
     }
-    const totalMs = this.options.timeout_ms ?? 15 * 60000
+    const totalMs = runtimeTimeout(session, this.options.timeout_ms, 15 * 60000)
     const startupMs = this.options.startup_timeout_ms ?? 30000, idleMs = this.options.idle_timeout_ms ?? (session ? totalMs : 180000)
     let idleTimeout: ReturnType<typeof setTimeout> | undefined, nativeRequests = 0, lastError = ''
     const withCause = (message: string) => `${message}${lastError ? ` 最近运行时错误：${lastError}。` : ''}`
@@ -199,6 +201,23 @@ export class CodexReasoner implements Reasoner {
       // Never let a previous turn finish the new one before turn/start is acknowledged.
       if (lease.warm && !turnId && (params.turnId || params.turn?.id) && message.method !== 'error') return
       if (turnId && (params.turnId ?? params.turn?.id) && (params.turnId ?? params.turn?.id) !== turnId) return
+      if (message.method === 'turn/completed' && !params.turn?.id) {
+        failure('Codex 未提供有效的轮次结束回执。')
+        return
+      }
+      if (session?.activity && turnId && (params.turnId ?? params.turn?.id) === turnId) {
+        // Thread metadata, usage reports and server heartbeats are not work.
+        if (['item/agentMessage/delta', 'item/reasoning/textDelta', 'item/reasoning/summaryTextDelta',
+          'item/commandExecution/outputDelta', 'item/fileChange/outputDelta'].includes(message.method)
+          && typeof params.delta === 'string' && params.delta.trim()) session.activity(finalMessages.has(params.itemId) ? 'report' : 'progress')
+        if (message.method === 'item/started' && params.item?.type === 'agentMessage' && params.item.phase === 'final_answer'
+          && typeof params.item.id === 'string')
+          finalMessages.add(params.item.id)
+        if (['item/started', 'item/completed'].includes(message.method) && typeof params.item?.id === 'string' &&
+          !['userMessage', 'contextCompaction'].includes(params.item.type))
+          session.activity(params.item.phase === 'final_answer' ? 'report' : 'progress', turnId + ':' + message.method + ':' + params.item.id)
+        if (message.method === 'turn/completed' && params.turn.status === 'completed') session.activity('report')
+      }
       touch()
       if (message.method === 'error') {
         lastError = errorReason(params.error?.codexErrorInfo, params.error?.message) ?? '运行时未提供可识别的错误类别'
@@ -312,7 +331,7 @@ export class CodexReasoner implements Reasoner {
         ...images.map(file => ({ type: 'image', url: imageUrl(file) }))], outputSchema: codexChatSchema(schema),
         approvalPolicy: policy, approvalsReviewer: reviewer, sandboxPolicy: nativePolicy, ...(agent?.reasoning_effort ? { effort: agent.reasoning_effort } : {}) })
       turnId = turn.turn.id
-      if (turnId) session?.submission?.('accepted')
+      if (turnId) { session?.submission?.('accepted'); session?.activity?.('running') }
       if (pendingUsage.has(turnId)) recordUsage(pendingUsage.get(turnId))
       pendingUsage.clear()
       clearTimeout(startupTimeout); touch()

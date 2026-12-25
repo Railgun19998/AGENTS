@@ -22,6 +22,7 @@ import { attachmentText, rejectImages } from '../../cluster/attachments.ts'
 import { disjointTokens } from '../../cluster/token-usage.ts'
 import { SINGLE_AGENT_INSTRUCTIONS } from './single-agent.ts'
 import { formattedRun } from './output-format.ts'
+import { runtimeTimeout } from '../execution-clock.ts'
 import { visibleText } from './visible-output.ts'
 import { redactValue } from '../../cluster/redaction.ts'
 import { createProgressBroadcast, reportAssistantText, reportProgress } from '../../cluster/progress-broadcast.ts'
@@ -63,7 +64,7 @@ export class DshInProcess implements Reasoner {
   async run(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal,
     configuration?: ReasoningConfiguration, session?: NativeSession, observe?: Parameters<Reasoner['run']>[6]): Promise<ReasoningResult> {
     const proof = { tools: 0 }
-    const result = await formattedRun(schema, signal, this.options.timeout_ms ?? (session ? 30 * 60000 : 90000), configuration, session,
+    const result = await formattedRun(schema, signal, runtimeTimeout(session, this.options.timeout_ms, session ? 30 * 60000 : 90000), configuration, session,
       abort => this.runRaw(role, input, schema, abort, configuration, session, observe, proof),
       (report, abort, config) => this.runRaw(role, report, schema, abort, config))
     if (unverifiedWorkerReady(session, schema, result.output, proof.tools > 0)) throw new Error('DSH 未成功执行工具，不能将文字回复视为执行成功')
@@ -76,7 +77,7 @@ export class DshInProcess implements Reasoner {
     input = attachmentText(input, configuration?.attachments)
     if (!runtime || !model) throw new Error('DSH 请先为 Agent 或该接入设置默认模型，未猜测其他模型。')
     checkHost(runtime); signal.throwIfAborted()
-    const combined = AbortSignal.any([signal, AbortSignal.timeout(this.options.timeout_ms ?? (session ? 30 * 60_000 : 90000))])
+    const combined = AbortSignal.any([signal, AbortSignal.timeout(runtimeTimeout(session, this.options.timeout_ms, session ? 30 * 60_000 : 90000))])
     const key = this.options.apiKey(runtime)
     const safe = (value: unknown): any => redactValue(value, { secrets: [key], maxLength: Infinity, maxArrayItems: Infinity })
     const progress = createProgressBroadcast(update => reportProgress(configuration, update), { secrets: [key] })
@@ -104,6 +105,8 @@ export class DshInProcess implements Reasoner {
       const streamedReasoning = new Set<number>()
       ctx.on('agent/assistant-stream', ({ agent, frame }) => {
         if (!prompting || agent.id !== activeThread) return
+        if (frame.type === 'chunk' && (frame.chunk.type === 'text-delta' || frame.chunk.type === 'reasoning-delta')
+          && frame.chunk.text.trim()) session?.activity?.('progress')
         if (frame.type === 'start') streamedReasoning.clear()
         if (frame.type === 'chunk' && frame.chunk.type === 'reasoning-delta') {
           streamedReasoning.add(frame.chunk.index)
@@ -115,6 +118,7 @@ export class DshInProcess implements Reasoner {
       ctx.on('session/event', (_session, event) => {
         if (!prompting || _session.id !== activeThread) return
         if (event.type === 'assistant/message') {
+          session?.activity?.(event.data.message.content.some(block => block.type === 'tool-call') ? 'progress' : 'report')
           event.data.message.content.forEach((block, index) => {
             if (block.type === 'reasoning' && !streamedReasoning.has(index)) progress.push({ kind: 'thinking', text: block.text,
               state: 'completed', thread_id: _session.id, message_id: String(event.seq) })
@@ -142,10 +146,12 @@ export class DshInProcess implements Reasoner {
         if (event.type === 'turn/end' && (event.data as any).reason?.kind !== 'completed') failure ??= new Error('DSH 原生轮次未正常完成')
       })
       ctx.on('tools/pre-execute', (exec, next) => {
+        session?.activity?.('progress')
         session?.event('native.tool', safe({ call_id: exec.callId, name: exec.name, status: 'started', arguments: exec.arguments }), handle?.agent.id)
         return next()
       })
       ctx.on('tools/result', (exec, result) => {
+        session?.activity?.('progress')
         bytes += JSON.stringify(result).length
         if (bytes > 2 * 1024 * 1024) { failure = new Error('DSH 工具结果超过限制'); stop() }
         const value = (result as any).value
@@ -165,6 +171,7 @@ export class DshInProcess implements Reasoner {
       if (!session) configuration?.text_session?.started?.(native.id)
       const beforeSequence = native.session.snapshotEvents().at(-1)?.seq ?? 0
       activeThread = native.id; prompting = true
+      session?.activity?.('running')
       native.followup({ id: MessageId(randomUUID()), role: 'user', content: [{ type: 'text', text: input }], source: { kind: 'dsh-superagent', form: 'relay' } })
       ctx.on('agent/inbox/claimed', ({ agent, message }) => {
         if (agent.id !== native.id) return
@@ -242,13 +249,15 @@ export class DshReasoner implements Reasoner {
       kill ??= setTimeout(() => { void stopOwnedProcess(child) }, 8000)
     }
     signal.addEventListener('abort', stop, { once: true })
-    const timer = setTimeout(stop, this.options.timeout_ms ?? (session ? 30 * 60_000 : 90000))
+    const timer = setTimeout(stop, runtimeTimeout(session, this.options.timeout_ms, session ? 30 * 60_000 : 90000))
     try {
       const completed = new Promise<ReasoningResult>((yes, no) => {
         receive = (message: any) => {
           if (ended || lease.managed && message.runId !== runId) return
           try {
             if (message.type === 'event') session?.event(message.event, message.data, message.thread_id)
+            else if (message.type === 'activity' && message.runId === runId && ['running', 'progress', 'report'].includes(message.kind))
+              session?.activity?.(message.kind)
             else if (message.type === 'request' && session) {
               void session.request(message.method, message.params).then(value => {
                 if (!ended && child.connected) child.send({ type: 'request-response', runId, id: message.id, value }, () => {})
@@ -302,7 +311,7 @@ export class DshReasoner implements Reasoner {
         configuration: { ...configuration, on_token_usage: undefined, on_runtime_text: undefined, on_progress: undefined,
         visible_output: configuration.visible_output ? { input_id: configuration.visible_output.input_id } : undefined,
         text_session: configuration.text_session ? { id: configuration.text_session.id, key: configuration.text_session.key } : undefined },
-        key, sessionsDirectory: this.options.sessionsDirectory, timeout_ms: this.options.timeout_ms,
+        key, sessionsDirectory: this.options.sessionsDirectory, timeout_ms: this.options.timeout_ms, timedWorker: !!session?.activity,
         ...session ? { session: { directory: session.directory, read_only: session.read_only, network_access: session.network_access, permission_mode: session.permission_mode, resumed_thread: session.resumed_thread, environment: session.environment, no_subagents: session.no_subagents, purpose: session.purpose, read_paths: session.read_paths, scope_id: session.scope_id, worker_tools: session.worker_tools } } : {},
       }, error => { if (error && !ended) { failure = new Error('DSH 启动请求未确认送达，没有自动重发。'); stop() } })
       const answer = await completed

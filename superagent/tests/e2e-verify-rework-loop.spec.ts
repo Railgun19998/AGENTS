@@ -41,14 +41,19 @@ it('finds the empty-array defect missed by the existing test and retests the rep
     if (probe.status) expect(probe.stderr).toContain('TypeError: Reduce of empty array')
     expect(hash()).toBe(candidate.sha256)
     results.push(probe.status!)
+    const status = probe.status === 0 ? 'passed' : 'failed'
     return reply({ files: [], checks: [{ artifact_id: candidate.id, sha256: hash(), method: 'Node 3 cases',
-      status: probe.status === 0 ? 'passed' : 'failed', evidence: probe.status === 0 ? '3/3 passed' : evidence }] })
+      status, evidence: probe.status === 0 ? '3/3 passed' : evidence }],
+      scenarios: [{ item_id: 'sum-boundary', artifact_ids: [candidate.id], method: 'Node assert.strictEqual', status,
+        environment: 'real', cases: 3, input: probe.stdout.trim(), expected: '3, 0, 0', actual: probe.status ? evidence : '3, 0, 0',
+        reproduce: '加载 sum.cjs 后运行 sum([])', untested: '非整数输入' }] })
   } })
   try {
     writeFileSync(join(host.directory, 'existing.cjs'), "require('node:assert/strict').equal(require('./sum.cjs')([2,3]),5)")
     const start = host.prepare([
       { id: 'sum', title: '求和', role: 'executor', acceptance: 'sum.cjs 数组求和', depends_on: [], output_files: ['sum.cjs'], write_paths: ['sum.cjs'] },
-      { id: 'verify', title: '验证求和', role: 'verifier', acceptance: '返回所有整数之和，空数组返回零', depends_on: ['sum'] },
+      { id: 'verify', title: '验证求和', role: 'verifier', acceptance: '返回所有整数之和，空数组返回零', depends_on: ['sum'],
+        acceptance_items: [{ id: 'sum-boundary', outcome: '数组、负数和空数组均正确', required_environment: 'real' }] },
     ])
     host.effects.start()
     await host.effects.idle()
@@ -57,6 +62,13 @@ it('finds the empty-array defect missed by the existing test and retests the rep
     expect(attempts.size).toBe(4)
     expect(end.plan!.hash).toBe(start.plan!.hash)
     expect(end.delivery!.checks.map(c => c.status)).toEqual(['failed', 'passed'])
+    expect(end.delivery!.scenarios!.map(c => c.status)).toEqual(['failed', 'passed'])
+    const fixed = end.delivery!.artifacts.at(-1)!, reviewed = end.delivery!.checks.at(-1)!
+    expect(fixed.revision).toBe(2)
+    expect(fixed.agent_id).not.toBe(reviewed.agent_id)
+    expect(reviewed).toMatchObject({ artifact_id: fixed.id, sha256: fixed.sha256 })
+    expect(end.delivery!.manifest).toMatchObject({ scope: 'full', check_ids: [reviewed.id], artifact_ids: [fixed.id],
+      scenario_ids: [end.delivery!.scenarios!.at(-1)!.id] })
     expect(end.delivery!.manifest!.verification).toBe('passed')
     expect(end.task.stage).toBe('completed')
     expect(existsSync(join(host.directory, '.agents-verify'))).toBe(false)

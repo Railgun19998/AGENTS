@@ -7,10 +7,10 @@ const CONTENT_DESCRIPTION = '负责面向目标受众制作可编辑文档、报
 export const ROLE_DESCRIPTIONS: Record<AgentRole, string> = {
   orchestrator: '理解用户目标与约束，按各 Agent 的职责选择具体成员，拆解任务、安排依赖和验收标准；统一转达问题、汇报进度与交付结果。',
   researcher: '负责检索资料、查阅项目源码/文档与核对来源，输出带出处的事实、现状与信息缺口；不负责修改代码或拍板方案。',
-  executor: '负责按明确目标编写与修改代码、配置或脚本并完成必要自测，产出可运行的工程改动；重大方案取舍先交回总控确认。返工时沿用上下文，跨职责根因报 blocked 并指出涉及方。',
+  executor: '负责交付可运行的工程改动，执行构建、自测和直接相关回归，复现并修复缺陷，说明版本、启动方法和限制。',
   analyst: '负责数据分析、根因排查、方案对比与风险评估，输出有依据的结论与取舍建议；不负责直接实施工程改动。',
   document_builder: CONTENT_DESCRIPTION,
-  verifier: '负责对确定版本的成果进行独立验收与反例排查，核对需求、代码、数据与文件证据，输出通过项、缺陷与未验证边界；不制作或修改被验收成果。功能验收在获准的临时区独立编写并运行正常、边界与反例测试，报告用例数和复现依据。',
+  verifier: '负责独立操作界面或接口，核查功能、数据一致性和跨模块行为，复现缺陷并复验修复，说明通过、失败和未测范围。',
   reporter: CONTENT_DESCRIPTION,
 }
 export const roleName = (role: AgentRole): string => Object.hasOwn(ROLE_NAMES, role) ? ROLE_NAMES[role]! : role

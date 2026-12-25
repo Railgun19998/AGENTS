@@ -7,12 +7,13 @@ import { Message, useConversationDeletion } from './cluster-actions.tsx'
 import { GuidanceComposer } from './task-steering.tsx'
 import { DEFAULT_CHAT_REPLIES, DEFAULT_CHAT_DISPATCH, roleName, type AgentProfile, type ChatReplies } from '../cluster/configuration-model.ts'
 import { AttachmentImages, imageIndex, messageImages } from './attachment-images.tsx'
-import { taskTitle, taskStatus, type AgentRole, type ClusterEvent, type TaskMessage } from '../cluster/model.ts'
+import { acceptanceText, resumptionLabel, taskTitle, taskStatus, type ClusterEvent, type PlanStep, type TaskMessage } from '../cluster/model.ts'
 import type { SteeringReceipt } from '../cluster/steering.ts'
 import type { ClusterApi } from '../app/cluster-http.ts'
 import STYLES from './fluent.css?raw'
 import type { ChatToolEvent } from '../cluster/chat-tools.ts'
 import { ChatApprovals } from './task-approvals.tsx'
+import { AcceptanceSummary } from './task-delivery.tsx'
 import { MessageContent } from './message-content.tsx'
 import type { VisualBlock } from '../cluster/visual-model.ts'
 import { MessageStatus } from './chat-status.tsx'
@@ -62,8 +63,8 @@ function original(entry: MemoryEntry, profiles: readonly AgentProfile[], content
     text = '计划详情暂不可用，可展开原始文本查看已保存的记录。'
     try {
       const plan = JSON.parse(content)
-      if (Array.isArray(plan.steps)) text = plan.steps.map((step: { title: string; role: AgentRole; depends_on: string[]; acceptance: string }, index: number) =>
-        (index + 1) + '. ' + roleName(step.role) + '：' + step.title + '\n验收：' + step.acceptance + (step.depends_on?.length ? '\n依赖：' + step.depends_on.join('、') : '')).join('\n\n')
+      if (Array.isArray(plan.steps)) text = plan.steps.map((step: PlanStep, index: number) =>
+        (index + 1) + '. ' + roleName(step.role) + '：' + step.title + '\n验收：' + acceptanceText(step) + (step.depends_on?.length ? '\n依赖：' + step.depends_on.join('、') : '')).join('\n\n')
     } catch { /* Unreadable plan data stays behind the explicit raw-text disclosure. */ }
   }
   const user = entry.kind.startsWith('user.')
@@ -196,8 +197,10 @@ function eventMessages(event: ClusterEvent, profiles: AgentProfile[], images: Re
     const workerAgentId = typeof data.agent_id === 'string' ? data.agent_id : undefined
     const replies = profiles.find(profile => profile.id === data.agent_id)?.chat_replies ?? saved ?? DEFAULT_CHAT_REPLIES
     const agent = typeof data.agent_name === 'string' && data.agent_name.trim() ? data.agent_name : profileName(profiles, workerAgentId) ?? (typeof data.role === 'string' ? roleName(data.role) : '子 Agent')
-    const displayText = command ? `${master?.chat_dispatch ?? DEFAULT_CHAT_DISPATCH} @${agent}` : started ? '收到' : question ? `有问题需要${masterName}确认。`
+    const status = command ? `${master?.chat_dispatch ?? DEFAULT_CHAT_DISPATCH} @${agent}` : started ? '收到' : question ? `有问题需要${masterName}确认。`
       : data.state === 'ready' ? replies.success : ['blocked', 'failed'].includes(String(data.state)) ? replies.failure : `已向${masterName}提交回复。`
+    const resume = question ? '' : resumptionLabel(data.resumption)
+    const displayText = resume ? status + ' · ' + resume : status
     return [{ ...base, key: 'event:' + event.seq, workItem, author: command ? masterName : agent, agentId: command ? 'orchestrator' : workerAgentId, recipient: command ? agent : masterName, recipientAgentId: command ? workerAgentId : 'orchestrator', text: data.text, blocks: Array.isArray(data.blocks) ? data.blocks as VisualBlock[] : undefined, displayText, receipt: started || data.host_receipt === true,
       kind: command ? '任务指令' : started ? '开始执行' : question ? '工作项提问'
         : data.state === 'ready' ? '工作项完成' : data.state === 'blocked' ? '工作项受阻' : data.state === 'failed' ? '工作项失败' : '工作项回复',
@@ -415,6 +418,7 @@ function TaskConversationContent({ id, chatOnly = false, compose = false, approv
         {(error || failure) && <Message error>{failure || error?.message}</Message>}{!data && !error && <p>正在读取消息…</p>}
         <GroupChatMessages id={id} messages={ordered} active={!!planning || !!communication || task?.stage === 'running'} onResend={resend} resending={resending} />
         {resendError && <Message error>{resendError}</Message>}
+        {detail && <AcceptanceSummary detail={detail} compact />}
         {task?.stage === 'completed' && manifest && failureSeq && <div className="fc-actions">
           {!!manifest.artifact_ids.length && <Button size="sm" onClick={() => { setDrawerOpen(true); setDrawerTabRequest(current => ({ tab: 'files', seq: (current?.seq ?? 0) + 1 })) }}>查看交付文件</Button>}
           <Button size="sm" disabled={retrying || !!data?.communication} onClick={() => { void retrySummary() }}>重新生成总结</Button>

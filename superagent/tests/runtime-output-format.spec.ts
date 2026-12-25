@@ -14,12 +14,14 @@ function setup(runtime: string, scenario: string, visible = false) {
   const directory = mkdtempSync(join(tmpdir(), 'output-format-')); directories.push(directory)
   const log = join(directory, 'submissions.jsonl'), options = { binary: process.execPath, prefix: [resolve('tests/fixtures/output-format-server.mjs'), runtime, scenario, log], directory, timeout_ms: 8000 }
   const reasoner = runtime === 'codex' ? new CodexReasoner(options) : new NativeCli(runtime === 'agy' ? 'antigravity_cli' : 'claude_cli', options)
+  const phases: string[] = []
   const run = () => (visible ? visibleReasoner(reasoner) : reasoner).run('executor', 'Run exactly once.', schema, new AbortController().signal, visible ? {
     runtime: { version: 0, path: '', model: '', api_key_env: '' }, agent: { id: 'executor', version: 0, role: 'executor', name: 'Executor',
       description: '', runtime: 'antigravity_cli', model: '', enabled: true, agent_md: '', skills: [], prompts: [] }, visible_output: { input_id: 'original', emit() {} },
   } : undefined,
-    { directory, read_only: false, network_access: true, permission_mode: 'ask', event: () => {}, request: async () => ({ decision: 'accept' }) })
-  return { run, directory, submissions: () => readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line)) }
+    { directory, read_only: false, network_access: true, permission_mode: 'ask', event: () => {}, activity: phase => phases.push(phase),
+      request: async () => ({ decision: 'accept' }) })
+  return { run, directory, phases, submissions: () => readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line)) }
 }
 it('repairs an AGY report with visible actions through an object-root schema without repeating execution', async () => {
   const h = setup('agy', 'repair', true), result = await h.run()
@@ -35,6 +37,8 @@ it.each(['codex', 'claude', 'agy'])('%s normalizes a visual report without anoth
 })
 it.each(['codex', 'claude', 'agy'])('%s repairs only an invalid report with tools disabled', async runtime => {
   const h = setup(runtime, 'repair'), result = await h.run()
+  expect(h.phases).toContain('running')
+  expect(h.phases.at(-1)).toBe('report')
   expect(result.thread_id).toBe('execution')
   expect(result.output).toMatchObject({ state: 'blocked', summary: '原记录为受阻。', blocks: [{ series: [{ values: [0, null] }] }] })
   expect(h.submissions()).toEqual([{ correction: false, toolsDisabled: false }, { correction: true, toolsDisabled: true }])

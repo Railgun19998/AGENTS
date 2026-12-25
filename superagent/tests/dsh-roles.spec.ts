@@ -25,6 +25,17 @@ const reportOutputs: string[] = []
 let skipTools = false
 let holdFirst: (() => Promise<void>) | undefined
 
+it('does not open a replacement DSH session or run a model when the interrupted session has expired', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-expired-')); directories.push(directory)
+  const event = vi.fn()
+  const adapter = new DshInProcess({ apiKey: () => undefined, sessionsDirectory: join(directory, 'sessions'), timeout_ms: 10000 })
+  await expect(adapter.run('executor', 'continue', {}, new AbortController().signal, configuration('executor'), {
+    directory, resumed_thread: 'workbench-' + crypto.randomUUID(), read_only: true, network_access: true, event, request: async () => ({}),
+  })).rejects.toThrow()
+  expect(event.mock.calls.map(args => args[0])).not.toContain('session.started')
+  expect(observed).toHaveLength(0)
+})
+
 it('emits a complete visible frame from the real DSH loop and excludes its history when resuming another input', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'dsh-visible-')); directories.push(directory)
   const emit = vi.fn(), nextEmit = vi.fn()

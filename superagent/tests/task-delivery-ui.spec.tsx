@@ -51,6 +51,22 @@ beforeEach(() => {
   })
 })
 afterEach(() => { act(() => root.unmount()); container.remove(); h.close(); vi.unstubAllGlobals() })
+it('shows the same conditional release, scope and missing evidence in chat and file details', async () => {
+  detail.task.stage = 'completed'
+  detail.delivery!.manifest!.scope = 'engineering_candidate'
+  detail.delivery!.manifest!.completed_at = new Date().toISOString()
+  detail.delivery!.manifest!.stages = [{ ticket_id: 'checker', step_id: 'stage', title: '离线测验', conclusion: 'conditional',
+    reason: '必要项已通过', next: '补验真实教学', check_ids: ['check'], scenario_ids: [], affected: ['真实教学'],
+    gaps: [{ item_id: 'live', outcome: '真实教学', reason: '缺少凭据', owner: '王老师', condition: '具备凭据', due_step: 'P5' }] }]
+  h.store.cluster.deliveries.save(detail.task.id, detail.delivery!)
+  const expected = ['工程候选版本', '有条件通过', '真实教学', '缺少凭据', '王老师', 'P5', '补验真实教学']
+  await act(async () => root.render(<View />))
+  for (const label of expected) expect(container.textContent).toContain(label)
+  expect(container.textContent).not.toContain('以下成果已通过独立验收')
+  await act(async () => root.render(<PanelProvider loadState={false} t={((key: string) => key) as T}><TaskConversation id={detail.task.id} chatOnly compose /></PanelProvider>))
+  await flush()
+  for (const label of expected) expect(container.textContent).toContain(label)
+})
 it('shows completed files and evidence without a delivery confirmation action', async () => {
   detail.task.stage = 'completed'; detail.delivery!.manifest!.completed_at = new Date().toISOString()
   await act(async () => root.render(<View />))

@@ -84,6 +84,23 @@ afterEach(async () => {
   container.remove(); vi.unstubAllGlobals()
 })
 
+it('distinguishes requested, acknowledged, unconfirmed and fresh native retries in the task feed', async () => {
+  events = [
+    event(1, 'collaboration.command', { ...worker(1, 2), resumption: 'requested', text: 'dispatch' }),
+    event(2, 'collaboration.started', { ...worker(1, 2), resumption: 'confirmed', text: 'started' }),
+    event(3, 'collaboration.reply', { ...worker(1, 2), resumption: 'unconfirmed', text: 'conflict', state: 'blocked' }),
+    event(4, 'collaboration.started', { ...worker(2, 2), resumption: 'fresh', text: 'started' }),
+    event(5, 'collaboration.started', { ...worker(3, 2), thread_id: 'legacy', text: 'started' }),
+  ]
+  await task()
+  const visible = rows().map(row => row.textContent)
+  expect(visible[0]).toContain('已请求续接原会话，等待回执')
+  expect(visible[1]).toContain('已确认续接原会话')
+  expect(visible[2]).toContain('未确认续接原会话')
+  expect(visible[3]).toContain('本次为新调用，未续接原会话')
+  expect(visible[4]).not.toContain('续接')
+})
+
 it('links legacy intermediate replies to the exact worker and assignment, including steered inputs', async () => {
   const analysis = { ...worker(2), agent_id: 'analyst', agent_name: '分析', role: 'analyst', step_title: '汇总量化数据与M1归因' }
   const reply = { id: 'a', agent_id: 'analyst', parent_input_id: analysis.assignment_id, input_id: 'guide', created_at: at(3), text: '开始核对' }

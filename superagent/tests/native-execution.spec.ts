@@ -819,7 +819,86 @@ it('resumes an existing native thread only after an explicit owner command, keep
   expect(calls).toBe(2)
   const final = h.engine.taskGroup(detail.task.id, 'owner')
   expect(final.work_items[0]!.attempts).toBe(2); expect(final.task.stage).toBe('completed')
+  expect(final.work_items[0]!.resumption).toBe('confirmed')
+  expect(final.events.filter(e => e.type === 'collaboration.reply').at(-1)?.data.resumption).toBe('confirmed')
 })
+it.each(['lost-binding', 'no-receipt', 'foreign-start', 'foreign-turn', 'foreign-result-event', 'foreign-result', 'after-load', 'success'])(
+  'uses a verified native receipt after worker timeout and restart: %s', async scenario => {
+    const run = vi.fn<Reasoner['run']>(async (_role, input, _schema, _signal, _config, session) => {
+      if (run.mock.calls.length === 1) {
+        session!.event('session.started', { thread_id: 'original' })
+        throw new Error('stream timeout')
+      }
+      expect(session!.resumed_thread).toBe('original')
+      expect(JSON.parse(input).require_resume).toBe(true)
+      if (scenario === 'no-receipt') throw new Error('startup timeout')
+      session!.event('session.started', { thread_id: scenario === 'foreign-start' ? 'wrong' : 'original' })
+      if (scenario === 'foreign-turn') session!.event('session.turn', { thread_id: 'wrong', turn_id: 'turn' })
+      if (scenario === 'foreign-result-event') session!.event('native.result', { thread_id: 'original' }, 'wrong')
+      if (scenario === 'after-load') throw new Error('stream timeout after loading the original session')
+      return { thread_id: scenario === 'foreign-result' ? 'wrong' : 'original', turn_id: 'next',
+        output: { state: 'ready', summary: 'resumed' } }
+    })
+    const h = host({ run }), { task } = h.approve(h.create(['executor']))
+    h.effects.start(); await h.effects.idle()
+    const keys = h.store.keys('cluster-runtime-session:' + task.id + ':worker:')
+    expect(keys).toHaveLength(1)
+    if (scenario === 'lost-binding') h.store.delete(keys[0]!)
+    const next = await h.restart()
+    const blocked = next.engine.taskGroup(task.id, 'owner')
+    expect(blocked.task.stage).toBe('waiting_input')
+    next.engine.resumeTaskExecution(task.id, { expected_version: blocked.task.version }, identity())
+    await next.effects.idle()
+    const final = next.engine.taskGroup(task.id, 'owner')
+    expect(run).toHaveBeenCalledTimes(scenario === 'lost-binding' ? 1 : 2)
+    const actual = h.store.tickets.get(task.ticket_ids[0]!)!.assignments.at(-1)!
+    const confirmed = ['success', 'after-load'].includes(scenario)
+    const expected = confirmed ? 'confirmed' : 'unconfirmed'
+    expect(actual.resumeThreadId).toBe('original')
+    expect(actual.native?.thread_id).toBe(confirmed ? 'original' : undefined)
+    expect(final.work_items[0]?.resumption).toBe(expected)
+    expect(final.task.stage).toBe(scenario === 'success' ? 'completed' : 'waiting_input')
+    const events = final.events.filter(e => e.data.assignment_id === actual.id)
+    expect(events.find(e => e.type === 'collaboration.command')?.data.resumption).toBe('requested')
+    expect(events.find(e => e.type === 'collaboration.reply')?.data.resumption).toBe(expected)
+    if (confirmed) expect(events.find(e => e.type === 'native.session.started')?.data.resumption).toBe('confirmed')
+    else {
+      expect(actual.report?.summary).toContain('未确认续接原会话')
+      expect(next.dispatcher.recovery(actual.id)?.side_effects).toBe('external_or_unknown')
+    }
+  })
+it('records a stateless API retry as a fresh call even if the same host id is reported', async () => {
+  let calls = 0
+  const h = host({ run: async (_role, input, _schema, _signal, _config, session) => {
+    expect(session!.resumed_thread).toBeUndefined()
+    session!.event('session.started', { thread_id: 'local-id' })
+    if (++calls === 1) throw new Error('timeout')
+    expect(JSON.parse(input).require_resume).toBeUndefined()
+    expect(input).toContain('未续接原会话')
+    return { thread_id: 'local-id', turn_id: 'second', output: { state: 'ready', summary: 'checked' } }
+  } })
+  h.settings.saveRuntime('local_api', { expected_version: 0, path: 'http://127.0.0.1:11434/v1', model: 'local-snapshot', api_key_env: '' }, identity())
+  const { id, version, ...fields } = h.settings.agents().find(agent => agent.id === 'executor')!
+  h.settings.saveAgent(id, { ...fields, runtime: 'local_api', model: 'chosen-local-model', expected_version: version }, identity())
+  const { task } = h.approve(h.create(['executor'], 'native-read-only'))
+  h.effects.start(); await h.effects.idle()
+  const blocked = h.engine.taskGroup(task.id, 'owner')
+  h.engine.resumeTaskExecution(task.id, { expected_version: blocked.task.version }, identity())
+  await h.effects.idle()
+  const final = h.engine.taskGroup(task.id, 'owner')
+  expect(final.work_items[0]).toMatchObject({ attempts: 2, resumption: 'fresh', outcome: 'completed' })
+  expect(final.events.filter(e => e.type === 'collaboration.started').at(-1)?.data.resumption).toBe('fresh')
+})
+it('rejects a different Codex thread before sending the resumed turn or starting any tools', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'native-resume-')); clean.push(() => rmSync(directory, { recursive: true, force: true }))
+  const adapter = new CodexReasoner({ binary: process.execPath, prefix: [resolve('tests/fixtures/native-codex-server.mjs'), 'approval'] })
+  const event = vi.fn(), request = vi.fn(async () => ({}))
+  await expect(adapter.run('executor', 'continue', {}, new AbortController().signal, undefined,
+    { directory, resumed_thread: 'old', read_only: false, network_access: false, event, request })).rejects.toThrow('未恢复指定的原生会话')
+  expect(event.mock.calls.map(args => args[0])).not.toContain('session.started')
+  expect(request).not.toHaveBeenCalled()
+})
+
 it('retains native file and command tools under an offline grant, records events and answers native approvals', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'native-codex-')); clean.push(() => rmSync(directory, { recursive: true, force: true }))
   const adapter = new CodexReasoner({ binary: process.execPath, prefix: [resolve('tests/fixtures/native-codex-server.mjs'), 'approval'] })

@@ -1268,7 +1268,8 @@ export class Meetings {
         budget_limit: m.round_limit ?? m.budget, remaining: m.remaining,
         project: this.project(m.project_id, m.owner).name, conversation: chat ? this.chats.meetingContext(chat, m.id) : undefined,
         task: task ? { goal: activePlan?.goal ?? task.task.goal, constraints: activePlan?.constraints, stage: task.task.stage,
-          current_plan: activePlan?.steps.map(({ title, acceptance }) => ({ title, acceptance })),
+          current_plan: activePlan?.steps.map(({ title, acceptance, acceptance_items, requires_acceptance }) =>
+            ({ title, acceptance, acceptance_items, requires_acceptance })),
           execution_scope: task.envelope ? { working_directory: task.envelope.working_directory, tools: task.envelope.tools, network_access: task.envelope.network_access } : undefined,
           work: task.work_items.map(w => ({ title: w.title, outcome: w.outcome, report: w.report?.slice(0, 1500) })) } : undefined,
         transcript: isApiRuntime(agent.runtime)

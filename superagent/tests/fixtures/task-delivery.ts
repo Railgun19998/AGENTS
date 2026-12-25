@@ -11,9 +11,7 @@ import { ClusterSettings } from '../../src/cluster/configuration.ts'
 import type { PlanStep, TaskGroupDetail } from '../../src/cluster/model.ts'
 
 export const deliveryIdentity = () => ({ actor: 'local-owner', idempotency_key: crypto.randomUUID() })
-export function deliveryHost(adapter: Reasoner, live?: { path: string; model: string }) {
-  const base = resolve('.cache/delivery-workspaces'); mkdirSync(base, { recursive: true })
-  const directory = mkdtempSync(join(base, 'acceptance-')), filename = join(directory, 'orchestrator.sqlite'), store = new Store(filename)
+export function deliveryRuntime(store: Store, adapter: Reasoner) {
   const effects = new Effects(store, new HealthBoard()), dispatcher = new NativeDispatcher(store, effects,
     { codex_app_server: adapter, claude_cli: adapter, antigravity_cli: adapter, provider_api: adapter, dsh: adapter })
   const deny = () => { throw new Error('Not authorized in this test') }
@@ -21,6 +19,13 @@ export function deliveryHost(adapter: Reasoner, live?: { path: string; model: st
     policy: () => ({ version: 'test', paused: true, evalTimeoutMs: 1000, gate: () => ({ admissible: false, reason: 'local' }), revalidate: () => true, admitsInferred: () => false }),
     scope: { scope: () => ({ listened: false, reason: 'local' }) }, assessor: { request: deny }, outbox: { send: deny, status: () => undefined, withdraw: () => {} } })
   dispatcher.attach(engine)
+  return { effects, dispatcher, engine }
+}
+
+export function deliveryHost(adapter: Reasoner, live?: { path: string; model: string }) {
+  const base = resolve('.cache/delivery-workspaces'); mkdirSync(base, { recursive: true })
+  const directory = mkdtempSync(join(base, 'acceptance-')), filename = join(directory, 'orchestrator.sqlite'), store = new Store(filename)
+  const { effects, dispatcher, engine } = deliveryRuntime(store, adapter)
   const settings = new ClusterSettings(store)
   settings.saveRuntime('codex_app_server', { expected_version: 0, path: live?.path ?? process.execPath, model: live?.model ?? 'controlled', api_key_env: '' }, deliveryIdentity())
   store.cluster.projects.add({ id: 'delivery-project', name: '交付测试', owner: 'local-owner', created_at: new Date().toISOString(), working_directory: directory })

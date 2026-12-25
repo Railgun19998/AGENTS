@@ -7,7 +7,7 @@ import { extendHostEnvelope } from '../executor/adapters/host-envelope.ts'
 import { isApiRuntime } from './model.ts'
 import { TaskMemory } from './memory.ts'
 import { TaskDelivery } from './delivery.ts'
-import type { DeliveryArtifact } from './delivery-model.ts'
+import type { DeliveryArtifact, DeliveryOutput } from './delivery-model.ts'
 import { digest } from './engine.ts'
 
 export const WORKER_REPORT_ITEM_LIMIT = 3200
@@ -62,12 +62,14 @@ function excerpt(text: string, budget: number) {
 }
 
 /** The dispatcher supplies live authorization; each page rechecks task, attempt, plan and exact source identity. */
-export function workerContextReasoner(store: Store, ticketId: string, assignmentId: string, live: () => void, adapter: Reasoner): Reasoner {
+export function workerContextReasoner(store: Store, ticketId: string, assignmentId: string, live: () => void, adapter: Reasoner, inputs: DeliveryArtifact[]): Reasoner {
   // One wrapper per dispatch. Attachment tools re-enter run() and rebuild the authorized sources.
   // Retain only page ranges for the same frozen version, never its body or an authorization decision.
   const receipts = new Map<string, Source['read']>()
+  const assigned = new Map(inputs.map(file => [file.id, file]))
   return { supportsSteering: adapter.supportsSteering, capabilities: adapter.capabilities,
     async run(role, input, schema, signal, configuration, session, observe) {
+      session?.assertWork?.()
       if (!configuration) return adapter.run(role, input, schema, signal, configuration, session, observe)
       const value = JSON.parse(input)
       if (isApiRuntime(configuration.agent.runtime)) {
@@ -165,8 +167,8 @@ export function workerContextReasoner(store: Store, ticketId: string, assignment
       }
       for (const candidate of value.delivery_candidates ?? []) if (typeof candidate.report_text === 'string') {
         const text = candidate.report_text, original = register('candidate', candidate.id, text, () => {
-          const current = delivery.inputs(group.id, step).find(item => item.id === candidate.id)
-          if (!current || current.assignment_id !== candidate.assignment_id || current.sha256 !== candidate.sha256 || current.revision !== candidate.revision || hash(text) !== current.sha256
+          const current = delivery.state(group.id).artifacts.find(item => item.id === candidate.id)
+          if (!current || assigned.get(candidate.id)?.sha256 !== current.sha256 || current.assignment_id !== candidate.assignment_id || current.sha256 !== candidate.sha256 || current.revision !== candidate.revision || hash(text) !== current.sha256
             || Buffer.from(delivery.file(group.id, candidate.id, identity.owner).data, 'base64').toString('utf8') !== text)
             throw new Error('工作项冻结候选版本已变化或不匹配。')
         }, candidate)
@@ -229,6 +231,7 @@ export function workerContextReasoner(store: Store, ticketId: string, assignment
       const protocol = [configuration.context_protocol, WORKER_ORIGINAL_PROTOCOL, batch && batchProtocol].filter(Boolean).join('\n')
       for (let round = 0; round < 128; round++) {
         authorize()
+        if (round) session?.assertWork?.()
         const result = await adapter.run(role, JSON.stringify({ ...value, worker_original_results: results }), envelope.schema, signal,
           { ...configuration, context_protocol: protocol }, session, observe)
         authorize()
@@ -237,14 +240,22 @@ export function workerContextReasoner(store: Store, ticketId: string, assignment
         if (!pages) {
           if (output && typeof output === 'object' && ['read_worker_original', 'read_worker_originals'].includes((output as any).action))
             throw new Error('工作项原文分页请求无效或超过预算。')
-          for (const check of (output as any)?.delivery?.checks ?? []) {
-            const allowed = delivery.inputs(group.id, step).find(item => item.id === check.artifact_id && item.sha256 === check.sha256)
-            if (!allowed) throw new Error('工作项验收引用没有当前计划的交接授权或版本不匹配。')
-            if (check.status !== 'passed') continue
-            const source = [...sources.values()].find(source => source.artifact === check.artifact_id)
+          const submission = (output as { delivery?: DeliveryOutput } | undefined)?.delivery
+          const passed = new Set<string>()
+          for (const check of submission?.checks ?? []) {
+            const allowed = assigned.get(check.artifact_id)
+            if (!allowed || allowed.sha256 !== check.sha256) throw new Error('工作项验收引用没有当前计划的交接授权或版本不匹配。')
+            if (check.status === 'passed') passed.add(check.artifact_id)
+          }
+          for (const scenario of submission?.scenarios ?? []) for (const id of scenario.artifact_ids) {
+            if (!assigned.has(id)) throw new Error('工作项场景没有当前计划的交接授权。')
+            if (scenario.status === 'passed') passed.add(id)
+          }
+          for (const id of passed) {
+            const source = [...sources.values()].find(source => source.artifact === id)
             if (!source) continue
             source.validate()
-            if (check.sha256 !== source.original.sha256) throw new Error('工作项验收未对应冻结原文版本。')
+            if (assigned.get(id)?.sha256 !== source.original.sha256) throw new Error('工作项验收未对应冻结原文版本。')
             // Only compressed candidates require host page receipts; short originals were supplied verbatim.
             if (!source.requires_read) continue
             const intervals = [...source.read].sort(([a], [b]) => a - b)

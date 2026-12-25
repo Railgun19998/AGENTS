@@ -117,6 +117,13 @@ it('cancels a pending approval without accepting its late answer', async () => {
   controller.abort(); answer({ decision: 'accept' })
   await rejected
 })
+it('rejects an empty explicit ACP load id before recording a resume receipt', async () => {
+  const event = vi.fn(), submission = vi.fn()
+  await expect(run('resume-invalid-id', session({ resumed_thread: 'old-session', event, submission }))).rejects.toThrow('会话编号不匹配')
+  expect(event.mock.calls.map(args => args[0])).not.toContain('session.started')
+  expect(submission.mock.calls.map(args => args[0])).not.toContain('sending')
+})
+
 it('discards resumed history and returns only this turn', async () => {
   await expect(run('resume', session({ resumed_thread: 'old-session' }))).resolves.toMatchObject({ thread_id: 'old-session', output: { summary: 'native CLI verified' } })
 })

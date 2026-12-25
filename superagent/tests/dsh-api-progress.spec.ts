@@ -123,14 +123,21 @@ describe('DSH reasoning and child-process boundary', () => {
   }, 15000)
 
   it('forwards display-only IPC to on_progress without serializing its callback or changing the result', async () => {
-    const updates: any[] = [], visible = vi.fn()
+    const updates: any[] = [], visible = vi.fn(), activity = vi.fn()
     const running = new DshReasoner({ apiKey: () => key, timeout_ms: 3000 }).run('analyst', 'Check', schema,
       new AbortController().signal, { ...configuration('', 'dsh'), on_progress: update => { updates.push(update); throw new Error('display failure') },
-        visible_output: { input_id: 'root', emit: visible } })
+        visible_output: { input_id: 'root', emit: visible } },
+      { directory: process.cwd(), read_only: true, network_access: false, event() {}, activity, request: async () => ({}) })
     await vi.waitFor(() => expect(fixture.sent).toHaveLength(1))
     expect(fixture.sent[0].configuration.on_progress).toBeUndefined()
+    expect(fixture.sent[0].timedWorker).toBe(true)
+    expect(fixture.sent[0].session.activity).toBeUndefined()
+    fixture.child.emit('message', { type: 'activity', runId: 'stale', kind: 'progress' })
     const progress = createDshWorkerProgress(value => fixture.child.emit('message', value), key)
     progress.push({ kind: 'thinking', text: key + ' safe summary' }); progress.close()
+    expect(activity).not.toHaveBeenCalled()
+    fixture.child.emit('message', { type: 'activity', runId: fixture.sent[0].runId, kind: 'progress' })
+    expect(activity).toHaveBeenCalledExactlyOnceWith('progress')
     fixture.child.emit('message', { type: 'result', result: { output: { reply: 'done' }, thread_id: 'native-thread' } })
     fixture.child.exitCode = 0; fixture.child.connected = false; fixture.child.emit('close', 0)
     expect((await running).output).toEqual({ reply: 'done' }); noSecrets(updates)
@@ -189,7 +196,7 @@ describe('OpenAI compatible API, Ollama and LM Studio', () => {
   })
 
   it('retains original reasoning, content and assembled call IDs for the next tool round', async () => {
-    const requests: any[] = [], updates: any[] = [], eventLog = vi.fn()
+    const requests: any[] = [], updates: any[] = [], eventLog = vi.fn(), activity = vi.fn()
     const execute = vi.fn(async () => ({ isError: false, value: { checked: true } })), close = vi.fn()
     vi.spyOn(AgentsTools, 'create').mockResolvedValue({ schemas: () => [{ name: 'inspect', description: 'inspect',
       parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } }], execute, close } as any)
@@ -202,7 +209,10 @@ describe('OpenAI compatible API, Ollama and LM Studio', () => {
     })
     const result = await new ProviderReasoner({ apiKey: () => key }).run('analyst', 'Check', schema, new AbortController().signal,
       { ...configuration(url), on_progress: update => updates.push(update) },
-      { directory: process.cwd(), read_only: true, network_access: false, event: eventLog, request: async () => ({}) })
+      { directory: process.cwd(), read_only: true, network_access: false, event: eventLog, activity, request: async () => ({}) })
+    expect(activity).toHaveBeenCalledWith('progress')
+    expect(activity).toHaveBeenLastCalledWith('report')
+    expect(JSON.stringify(activity.mock.calls)).not.toContain('thought')
     expect(result.output).toEqual({ reply: 'done' }); expect(execute).toHaveBeenCalledExactlyOnceWith('call-one', 'inspect', { path: 'sample' })
     expect(requests[1].messages[2]).toEqual({ role: 'assistant', content: '<think>inline original</think>', reasoning_content: 'original thought', reasoning: 'original reasoning',
       tool_calls: [{ id: 'call-one', type: 'function', function: { name: 'inspect', arguments: '{"path":"sample"}' } }] })

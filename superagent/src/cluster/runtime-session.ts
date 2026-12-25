@@ -8,7 +8,7 @@ import { digest } from './engine.ts'
 import { agyTools } from '../executor/adapters/agy-tool-policy.ts'
 import { isApiRuntime, type RuntimeId } from './model.ts'
 import type { MemoryEntry, MemorySummary } from './memory-model.ts'
-import { attachmentDeliveryKey, inlineDelivery, pendingAttachments, trackNativePrompt, trackNativeRuleScope, type AttachmentDelivery, type NativePromptDelivery, type NativePromptSummary } from '../executor/adapters/native-session.ts'
+import { attachmentDeliveryKey, inlineDelivery, NativeSessionMismatch, pendingAttachments, trackNativePrompt, trackNativeRuleScope, type AttachmentDelivery, type NativePromptDelivery, type NativePromptSummary } from '../executor/adapters/native-session.ts'
 import { contextDeltaProtocol, prepareContextDelta, type ContextDelivery } from './native-context-delta.ts'
 import { memorySubject } from './memory-source.ts'
 import { projectToolAudit, TOOL_AUDIT_LIMIT } from './tool-audit-projection.ts'
@@ -129,6 +129,8 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) value = parsed
     } catch { /* Unstructured user text is never treated as a host instruction template. */ }
     if (isApiRuntime(configuration.agent.runtime)) {
+      if (session?.resumed_thread !== undefined || configuration.ticket_id && value?.require_resume)
+        throw new Error('模型 API 不支持续接原生会话，未执行替代调用。')
       runtimePool(store)?.invalidate(scope)
       const config = { ...configuration }
       bindRuntime(store, config, scope, 'http')
@@ -164,7 +166,6 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
       worker_authorization: worker ? { ...authorization, assignment_id: undefined } : authorization })
     const key = 'cluster-runtime-session:' + scope + ':' + binding
     const generationKey = 'cluster-runtime-generation:' + scope, generation = randomUUID()
-    store.set(generationKey, generation)
     let saved = store.get<{ thread_id: string; assignment_id?: string; memory_delivery?: MemoryDelivery; completed?: boolean; attachment_policy?: number;
       attachment_history?: boolean; input_turn?: string; input_batch?: string; attachment_requests?: string[]; result_history?: ResultHistory;
       chat_prefix?: { length: number; hash: string }; delivered_attachments?: AttachmentDelivery[];
@@ -189,7 +190,12 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
     const requested = worker ? sameAttempt ? saved?.thread_id : session?.resumed_thread
       : session?.resumed_thread ?? saved?.thread_id
     const resumedThread = retired || (worker || effectivePlan || meeting) && saved?.thread_id !== requested ? undefined : requested
-    if (worker && value?.require_resume && !resumedThread) throw new Error('原生会话绑定已变化，请核对已有文件后再恢复。')
+    // An explicit worker resume is tied to the original authorization and runtime.
+    // Never replace it with a new thread or displace a currently active generation.
+    if ((worker || configuration.ticket_id) && (value?.require_resume || session?.resumed_thread !== undefined) &&
+      (!worker || !resumedThread?.trim() || resumedThread !== session?.resumed_thread))
+      throw new Error('原生会话绑定已变化，未创建替代会话，请核对已有文件后再恢复。')
+    store.set(generationKey, generation)
     const staticContext = digest({ role, purpose: configuration.prompt_purpose, mode: configuration.mode, agent: configuration.agent,
       protocol: configuration.context_protocol, schema, binding, visible: !!configuration.visible_output })
     const continued = saved?.completed && saved.thread_id === resumedThread
@@ -223,15 +229,24 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
     const attachments = pendingAttachments(configuration.attachments, delivered)
     attachmentHistory ||= !!attachments?.length
     const remember = (thread_id: string) => {
-      if (!thread_id.trim() || (started || resumedThread) && thread_id !== (started || resumedThread)) throw new Error('原生会话编号不匹配。')
+      if (typeof thread_id !== 'string' || !thread_id.trim() || (started || resumedThread) && thread_id !== (started || resumedThread)) throw new NativeSessionMismatch()
       started = thread_id
       if (!signal.aborted && saved?.thread_id !== thread_id) saveIfCurrent({ thread_id })
     }
     const native = session ? { ...session, resumed_thread: resumedThread,
       event(type: string, data: Record<string, unknown>, sourceThread?: string) {
         if (attempt && store.get(generationKey) !== generation) return
-        if (type === 'session.started' && typeof data.thread_id === 'string') remember(data.thread_id)
+        if (type === 'session.started') {
+          if (signal.aborted) return
+          if (typeof data.thread_id !== 'string' || sourceThread !== undefined && sourceThread !== data.thread_id) throw new NativeSessionMismatch()
+          remember(data.thread_id)
+        }
         const expected = started || resumedThread
+        // Some transports report the turn and final result separately. A
+        // conflicting receipt invalidates an earlier successful load.
+        if (worker && expected && (type === 'session.turn' || type === 'native.result') &&
+          (data.thread_id !== undefined && data.thread_id !== expected || sourceThread !== undefined && sourceThread !== expected))
+          throw new NativeSessionMismatch()
         session.event(type, data, sourceThread && (!expected || expected === sourceThread) ? sourceThread : undefined)
       } } : undefined
     const base = { ...configuration, attachments, context_protocol: [configuration.context_protocol, contextDeltaProtocol(value)].filter(Boolean).join('\n') }
@@ -272,9 +287,10 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
           return receipt
         },
       }))
+      if (signal.aborted && !worker) return result
+      if (typeof result.thread_id !== 'string' || !result.thread_id.trim() || (started || resumedThread) && result.thread_id !== (started || resumedThread))
+        throw new NativeSessionMismatch()
       if (signal.aborted) return result
-      if (!result.thread_id?.trim() || (started || resumedThread) && result.thread_id !== (started || resumedThread))
-        throw new Error('原生会话编号不匹配。')
       if (request && attachments?.length) requests.add(request)
       const files = (value?.native_file_context as { files?: { id: string; sha256: string; path?: string }[] } | undefined)?.files
       const pathRefs: AttachmentDelivery[] = Array.isArray(files) ? files.filter(file => file.path && file.id && file.sha256)

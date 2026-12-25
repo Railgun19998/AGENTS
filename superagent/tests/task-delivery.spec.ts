@@ -299,7 +299,12 @@ it('invalidates acceptance when a verifier changes the reviewed file, while pres
     if (args[0] === 'verifier') writeFileSync(join(args[5]!.directory, 'result.csv'), 'unexpected change')
     return result
   } })
-  expect(h.final.task.stage).toBe('waiting_input'); expect(h.final.delivery!.checks).toEqual([])
+  expect(h.final.task.stage).toBe('verifying')
+  const [changed, unaffected] = h.final.delivery!.checks
+  expect(changed?.review_reason).toContain('变化')
+  expect(unaffected?.review_reason).toBeUndefined()
+  const service = new TaskDelivery(h.store, () => '')
+  expect(service.selectedChecks(h.final.task, service.candidates(h.id)).map(c => c.id)).toEqual([unaffected!.id])
   expect(h.final.delivery!.manifest).toBeUndefined()
   expect(h.final.task.blocker).toContain('已变化')
   const artifact = h.final.delivery!.artifacts[0]!
@@ -507,7 +512,8 @@ it('keeps a failed independent reviewer from being masked by a later passed revi
   const started = h.prepare([
     { id: 'build', role: 'executor', title: '制作', acceptance: '文件', depends_on: [] },
     { id: 'first', role: 'verifier', title: '检查数据', acceptance: '独立核对', depends_on: ['build'] },
-    { id: 'second', role: 'verifier', title: '检查排版', acceptance: '独立核对', depends_on: ['first'] },
+    // The second review is independent of the failed review. A dependent one must never start (A6).
+    { id: 'second', role: 'verifier', title: '检查排版', acceptance: '独立核对', depends_on: ['build'] },
   ]); h.effects.start(); await h.effects.idle()
   const final = h.engine.taskGroup(started.task.id, 'local-owner')
   expect(final.delivery!.checks.filter(c => c.status === 'failed')).toHaveLength(8)

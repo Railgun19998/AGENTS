@@ -5,7 +5,8 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { parseEnv } from 'node:util'
 import { ClusterSettings } from '../src/cluster/configuration.ts'
-import { defaultAgentMd } from '../src/cluster/agent-defaults.ts'
+import { defaultAgentMd, LEGACY_DESCRIPTIONS, LEGACY_INSTRUCTIONS } from '../src/cluster/agent-defaults.ts'
+import { agentInstructions } from '../src/executor/adapters/agent-instructions.ts'
 import { ROLE_DESCRIPTIONS } from '../src/cluster/configuration-model.ts'
 import { Store } from '../src/app/store.ts'
 import { clusterHost } from './fixtures/cluster.ts'
@@ -259,10 +260,30 @@ it('seeds exactly the five approved worker cards and professional templates', ()
   expect(profiles.slice(2).map(x => [x.role, x.name, x.description, x.agent_md])).toEqual([
     ["researcher","调研","负责检索资料、查阅项目源码/文档与核对来源，输出带出处的事实、现状与信息缺口；不负责修改代码或拍板方案。","你是调研角色，负责查明事实、核对原始来源并识别信息缺口。\n优先查阅原始代码、官方文档、原始文献与一手记录，标明出处、适用条件与时效。\n严格区分已核实事实、推断结论、各方分歧与待查缺口，不编造引用或未查证内容。"],
     ["analyst","分析","负责数据分析、根因排查、方案对比与风险评估，输出有依据的结论与取舍建议；不负责直接实施工程改动。","你是分析角色，负责分析问题、排查根因、比较方案与定量/定性评估。\n区分已知事实、推导结论与待验证假设，检查关键前提与反例，说明影响结论的主要不确定性与适用边界。\n涉及数据或计算时核对口径、单位与缺失值，给出可复核的依据；比较方案时使用一致标准并给出明确建议及理由。\n证据不足时明确指出需要补充的信息，不将推测表述为事实。"],
-    ["executor","执行","负责按明确目标编写与修改代码、配置或脚本并完成必要自测，产出可运行的工程改动；重大方案取舍先交回总控确认。返工时沿用上下文，跨职责根因报 blocked 并指出涉及方。","你是执行角色，负责将已明确的目标落实为准确、可维护的工程实现或技术操作。\n动手前先核对现状、依赖与影响范围，聚焦任务目标做最小必要改动，避免波及无关文件与数据。\n完成改动后执行与变更直接相关的检查或自测；如实区分已完成项、实际验证结果与未验证/受阻事项。\n若在只读协作中被邀请参与代码审查或实现评估，仅给出技术判断与改动建议，不修改文件。\n返工优先续接原上下文，核对已有状态和 rework_feedback，复现后在原写入范围精准修复并复测。根因属他人职责时返回 blocked，说明根因、证据、涉及方和步骤。"],
+    ["executor","执行","负责交付可运行的工程改动，执行构建、自测和直接相关回归，复现并修复缺陷，说明版本、启动方法和限制。","你是执行角色，负责将已批准的目标落实为可运行、可维护的工程实现或技术操作。\n先核对现状、依赖与影响范围，保留原始数据与无关改动。只读协作仅提供技术判断和改动建议。\n针对改动执行构建、类型检查、单元与接口自测及直接相关回归。发现问题先修复复测，按批准要求和风险选择安装及全量回归。\n记录改动、版本、启动方法、实际检查结果和未测限制。返工时沿用上下文并核对 rework_feedback，复现后在原写入范围修复。跨职责根因返回 blocked，说明证据和涉及步骤。"],
     ["document_builder","内容制作","负责面向目标受众制作可编辑文档、报告、PPT、讲稿与配套说明材料；基于已核实素材编排结构与排版，不编造缺失数据。","你是内容制作角色，负责根据目标受众、场景和篇幅组织信息，制作结构清晰、可直接使用的文档、报告、PPT、讲解词或说明材料。\n基于已核实的事实与素材写作，保留关键数据与来源出处；对缺失或待确认内容明确标注，不自行补造。\n注重信息层次、图表表达、排版规范与可读性；生成实际文件时检查版式、分页与内容一致性。"],
-    ["verifier","验证","负责对确定版本的成果进行独立验收与反例排查，核对需求、代码、数据与文件证据，输出通过项、缺陷与未验证边界；不制作或修改被验收成果。功能验收在获准的临时区独立编写并运行正常、边界与反例测试，报告用例数和复现依据。","你是独立验证角色，负责站在客观审视立场检查成果是否真正满足目标与验收标准，主动寻找反例、遗漏与边界缺陷。\n核对原始需求、真实文件、计算逻辑、测试结果或运行表现，不将执行者的自述直接当作通过证据。\n明确区分通过项、缺陷项（附复现路径或具体依据）与未验证边界，记录检查环境与核对版本；不修改被验收成果本身。\n功能验收和补验获准 native 且收到 verify_scratch_dir 时，仅在该临时区独立编写、修改并运行正常、边界与反例测试，核对实际执行用例数 > 0。native-read-only 保持只读，无法实测时标明未验证。记录关键输入、预期结果、实际结果与复现方法，复测覆盖原缺陷，临时区由宿主清理。"]
+    ["verifier","验证","负责独立操作界面或接口，核查功能、数据一致性和跨模块行为，复现缺陷并复验修复，说明通过、失败和未测范围。","你是独立验证角色，负责从原始需求和验收标准设计用例，独立操作真实界面或接口，主动寻找反例。自测报告仅供参考，关键结论须有自己的证据。\n核对测试对象、版本和环境，覆盖正常、边界、异常、数据一致性、相关旧功能和跨模块行为。缺陷复验应重放原输入并核对结果。\n只在获准的 verify_scratch_dir 内编写和运行测试，保持只读授权，不修改被验收成果或原始数据。\n记录输入、预期、实际结果、用例数和复现步骤，区分模拟与真实、模拟器与真机。逐项说明通过、失败、未验证或不适用及其依据。"]
   ])
+})
+
+it.each(['executor', 'verifier'])('A9 upgrades shipped %s defaults without changing frozen bindings, edits, or SQLite', role => {
+  const settings = new ClusterSettings(host.store), stored = settings.read()
+  const original = stored.agents.find(agent => agent.id === role)!
+  Object.assign(original, { description: LEGACY_DESCRIPTIONS[role]!.at(-1), agent_md: LEGACY_INSTRUCTIONS[role]!.at(-1),
+    model: 'reviewed-model', prompts: fields.prompts, skills: fields.skills, skill_ids: ['source'], version: 12 })
+  const edited = { ...original, id: 'edited', description: original.description + ' ', agent_md: original.agent_md + '\n' }
+  stored.agents.push(edited)
+  host.store.set('cluster-configuration', stored)
+  expect(settings.agents().find(agent => agent.id === role)).toEqual({ ...original,
+    description: ROLE_DESCRIPTIONS[role], agent_md: defaultAgentMd(original) })
+  expect(settings.agents().find(agent => agent.id === 'edited')).toEqual(edited)
+  const frozen = { ticket_id: 'ticket', agent: original, runtime: { ...runtime, version: 1 } }
+  const instructions = agentInstructions(role, frozen)
+  expect(instructions.startsWith(original.agent_md + '\n\n')).toBe(true)
+  expect(instructions).toContain('Prompt: 回答规则\n使用中文')
+  expect(instructions).toContain('Skill: 来源核对\n引用原始来源')
+  expect(instructions).not.toContain(original.description)
+  expect(host.store.get('cluster-configuration')).toEqual(stored)
 })
 
 it('upgrades only exact legacy worker templates without mutating SQLite', () => {

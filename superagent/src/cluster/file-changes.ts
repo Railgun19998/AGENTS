@@ -17,6 +17,8 @@ export interface FileChange {
 }
 export interface FileChangeSummary {
   scope_id: string; files: FileChange[]; partial: boolean; updated_at?: string; reply_id?: string
+  /** Attempt-local hints only. A tool path alone does not prove a successful write. */
+  verification?: { hints: string[]; unreadable: string[] }
 }
 interface Version { hash: string; bytes: number; text?: string }
 interface Meta { mtimeNs: bigint; ctimeNs: bigint; size: number }
@@ -251,7 +253,11 @@ export function observeFileChanges(store: Store, id: string, owner: string, sess
   } catch { return noop }
   let limited = false, finished = false, sawLifecycle = false, sawMutation = false
   let completed: FileChangeSummary | undefined
-  const hints = new Set<string>(), beforeVersions = new Map<string, Version>()
+  const hints = new Set<string>(), unreadable = new Set<string>(), beforeVersions = new Map<string, Version>()
+  const markUnreadable = (path: string) => {
+    limited = true
+    if (verify && unreadable.size < MAX_TRACKED) unreadable.add(path || '.')
+  }
   const database = resolve(store.path)
   // Consult the live set on both scans and on tool hints, including newly started peers.
   const scratch = (path: string) => {
@@ -291,7 +297,7 @@ export function observeFileChanges(store: Store, id: string, owner: string, sess
       const fd = openSync(actual, 'r')
       try {
         const stat = fstatSync(fd)
-        if (!stat.isFile() || realpathSync(actual) !== actual) return
+        if (!stat.isFile() || stat.nlink !== 1 || realpathSync(actual) !== actual) return
         const hash = createHash('sha256')
         const buf = Buffer.allocUnsafe(128 * 1024)
         const chunks: Buffer[] | undefined = stat.size <= TEXT_DIFF_LIMIT ? [] : undefined
@@ -302,6 +308,9 @@ export function observeFileChanges(store: Store, id: string, owner: string, sess
           bytes += n
           if (chunks && bytes <= TEXT_DIFF_LIMIT) chunks.push(Buffer.from(slice))
         }
+        const end = fstatSync(fd), located = lstatSync(actual)
+        if (end.size !== bytes || end.size !== stat.size || end.ctimeMs !== stat.ctimeMs || end.mtimeMs !== stat.mtimeMs ||
+          located.isSymbolicLink() || located.dev !== stat.dev || located.ino !== stat.ino || located.nlink !== 1) return
         let text: string | undefined
         if (chunks && bytes <= TEXT_DIFF_LIMIT) {
           const full = Buffer.concat(chunks, bytes)
@@ -319,7 +328,8 @@ export function observeFileChanges(store: Store, id: string, owner: string, sess
     let count = 0
     const walk = (directory: string) => {
       let entries
-      try { if (!inside(root, realpathSync(directory))) return; entries = readdirSync(directory, { withFileTypes: true }) } catch { limited = true; return }
+      try { if (!inside(root, realpathSync(directory))) return; entries = readdirSync(directory, { withFileTypes: true }) }
+      catch { markUnreadable(relative(root, directory).replaceAll('\\', '/')); return }
       for (const entry of entries) {
         if (entry.isSymbolicLink() || ignored.test(entry.name)) continue
         const full = resolve(directory, entry.name)
@@ -336,7 +346,7 @@ export function observeFileChanges(store: Store, id: string, owner: string, sess
           const stat = lstatSync(full, { bigint: true })
           if (stat.isSymbolicLink() || !stat.isFile()) continue
           files.set(path, { mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs, size: Number(stat.size) })
-        } catch { unknown.add(path); limited = true }
+        } catch { unknown.add(path); markUnreadable(path) }
       }
     }
     walk(root)
@@ -399,11 +409,11 @@ export function observeFileChanges(store: Store, id: string, owner: string, sess
         if (scratch(path)) continue
         const oldMeta = before.files.get(path), newMeta = after.files.get(path)
         if (!oldMeta && !newMeta) continue
-        if (before.unknown.has(path) || after.unknown.has(path) || limited && (!oldMeta || !newMeta) && !hints.has(path)) continue
+        if (before.unknown.has(path) || after.unknown.has(path) || !verify && limited && (!oldMeta || !newMeta) && !hints.has(path)) continue
         const metaSame = !!oldMeta && !!newMeta && oldMeta.mtimeNs === newMeta.mtimeNs && oldMeta.ctimeNs === newMeta.ctimeNs && oldMeta.size === newMeta.size
         if (metaSame && (verify || !hints.has(path) && !Object.hasOwn(value.files, path))) continue
         const current = newMeta ? readVersion(path) : undefined
-        if (newMeta && !current) { limited = true; continue }
+        if (newMeta && !current) { markUnreadable(path); continue }
         const oldVersion = verify ? undefined : beforeVersions.get(path) ?? (value.last && Object.hasOwn(value.last, path) ? value.last[path] : undefined)
         if (oldMeta && newMeta && oldVersion && oldVersion.hash === current?.hash) continue
         if (metaSame && !oldVersion) continue
@@ -424,6 +434,7 @@ export function observeFileChanges(store: Store, id: string, owner: string, sess
       value.partial ||= limited; value.updated_at = new Date().toISOString()
       if (Object.keys(value.files).length || value.partial || previous) store.set(prefix + id, value)
       completed = { scope_id: id, files: changed.sort((a, b) => a.path.localeCompare(b.path)), partial: limited, updated_at: value.updated_at }
+      if (verify) completed.verification = { hints: [...hints], unreadable: [...unreadable] }
       return completed
     },
   }

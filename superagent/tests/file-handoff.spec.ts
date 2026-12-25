@@ -38,11 +38,12 @@ it('coordinates file and directory overlap, readers and legacy unknown ranges in
   const h = host({ run: async () => summary('unused') }), locks = new FileWriteCoordinator(), path = (name: string) => projectFileScope(h.directory, name)
   locks.acquire('writer', [{ path: path('outputs'), write: true }])
   expect(locks.conflict([{ path: path('outputs/a.txt'), write: true }])).toBe(true)
-  expect(locks.conflict([{ path: path('outputs/a.txt'), write: false }])).toBe(true)
+  expect(locks.conflict([{ path: path('outputs/a.txt'), write: false }])).toBe(false)
   expect(locks.conflict([{ path: path('other.txt'), write: true }])).toBe(false)
   expect(locks.conflict([{ path: path('.'), write: true }])).toBe(true)
   locks.release('writer'); locks.acquire('reader', [{ path: path('outputs/a.txt'), write: false }])
   expect(locks.conflict([{ path: path('outputs/a.txt'), write: false }])).toBe(false)
+  expect(locks.conflict([{ path: path('outputs/a.txt'), write: true }])).toBe(false)
 })
 it('validates dependency provenance and safe relative declarations without changing legacy plans', () => {
   const a = step('a', 'a.txt'), b = { ...step('b', 'a.txt', ['a']), input_files: [{ path: 'a.txt', from_step: 'a' }] }
@@ -221,11 +222,16 @@ it('transfers one path across two runtime bindings using host receipts rather th
   expect(final.task.stage).toBe('completed'); expect(final.delivery!.artifacts.map(file => file.revision)).toEqual([1, 2])
   expect(final.delivery!.artifacts.every(file => h.store.cluster.deliveries.file(file.id)!.data === '')).toBe(true)
 })
-it.runIf(process.platform === 'win32')('reports a Windows writer during handoff and permits a clean retry after it closes', async () => {
+it.runIf(process.platform === 'win32')('shares an idle Windows writer during ordinary handoff but preserves strict download protection', async () => {
   const { h, id, path } = await completed(), delivery = new TaskDelivery(h.store, () => new Date().toISOString())
   const target: PlanStep = { ...step('target', 'later.txt', ['build']), input_files: [{ path: 'result.txt', from_step: 'build' }] }
   const writer = openSync(path, 'r+')
-  try { await expect(delivery.handoff(id, target)).rejects.toMatchObject({ code: 'file_locked' }) }
+  const artifact = delivery.state(id).artifacts[0]!
+  try {
+    await expect(delivery.handoff(id, target)).resolves.toMatchObject([{ revision: 1, state: 'ready', sha256: artifact.sha256,
+      source_assignment_id: artifact.assignment_id, plan_hash: artifact.plan_hash, object_id: expect.any(String) }])
+    await expect(delivery.content(id, artifact.id, 'local-owner')).rejects.toMatchObject({ code: 'file_locked' })
+  }
   finally { closeSync(writer) }
   expect(delivery.state(id).artifacts[0]!.file).toMatchObject({ error_code: 'file_locked' })
   expect(delivery.state(id).artifacts[0]!.file!.invalidated_at).toBeUndefined()
@@ -266,7 +272,7 @@ it('completes a production step when an unrelated external file changes and reco
   expect(notice!.data.paths).toContain('external-fix.ts')
   expect(String(notice!.data.reason)).toContain('external-fix.ts')
 })
-it('requires revalidation for unrelated and reviewed byte changes during verification', async () => {
+it('retains independent receipts, flags an unknown source and suspends only affected input checks', async () => {
   const build = step('build', 'shared.txt')
   const verify: PlanStep = { id: 'verify', role: 'verifier', title: 'verify', acceptance: '核对交付文件', depends_on: ['build'], input_files: [{ path: 'shared.txt', from_step: 'build' }], write_paths: [], output_files: [] }
   for (const mutateReviewed of [false, true]) {
@@ -283,17 +289,19 @@ it('requires revalidation for unrelated and reviewed byte changes during verific
     const detail = h.prepare([build, verify])
     h.effects.start(); await h.effects.idle()
     const final = current(h, detail.task.id)
+    expect(final.delivery!.manifest).toBeUndefined()
+    expect(final.delivery!.checks).toMatchObject([{ status: 'passed', evidence: '检查完成' }])
+    expect(final.delivery!.incidents).toMatchObject([{ kind: 'unresolved', path: mutateReviewed ? 'shared.txt' : 'external-fix.ts' }])
     if (!mutateReviewed) {
-      expect(final.task.stage).toBe('waiting_input')
-      expect(final.delivery!.checks).toEqual([])
+      expect(final.delivery!.checks[0]!.review_reason).toBeUndefined()
       const notice = final.events.find(event => event.type === 'verification.scope_violation')
       expect(notice).toBeTruthy()
       expect(notice!.data.paths).toContain('external-fix.ts')
       expect(String(notice!.data.reason)).toContain('external-fix.ts')
     } else {
-      expect(final.task.stage).toBe('waiting_input')
-      expect(final.task.blocker).toContain('已变化')
-      expect(final.delivery!.checks).toEqual([])
+      expect(final.delivery!.checks[0]!.review_reason).toBeTruthy()
+      expect(final.delivery!.artifacts[0]!.file!.invalidated_at).toBeTruthy()
+      expect(final.events.some(event => event.type === 'verification.version_conflict')).toBe(true)
     }
   }
 })

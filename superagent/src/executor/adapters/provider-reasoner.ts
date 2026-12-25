@@ -19,6 +19,7 @@ import { GuidanceInbox, guidanceAccepted } from './guidance-inbox.ts'
 import { visibleText, VisibleMessageSchema } from './visible-output.ts'
 import { redactValue } from '../../cluster/redaction.ts'
 import { createProgressBroadcast, reportProgress } from '../../cluster/progress-broadcast.ts'
+import { runtimeTimeout } from '../execution-clock.ts'
 
 /** Public diagnostics deliberately omit provider bodies and credentials. */
 class ProviderError extends Error {}
@@ -45,7 +46,7 @@ function thinkingText(emit: (text: string) => void) {
 }
 
 /** Assemble one choice without redacting the protocol fields needed by the next tool round. */
-function completionStream(emit: (text: string, id?: string) => void) {
+function completionStream(emit: (text: string, id?: string) => void, activity?: NativeSession['activity']) {
   const response: any = { choices: [{ message: { role: 'assistant', content: null }, finish_reason: null }] }
   const message = response.choices[0].message, calls = new Map<number, any>()
   const text = thinkingText(value => emit(value, response.id))
@@ -59,6 +60,8 @@ function completionStream(emit: (text: string, id?: string) => void) {
       if (choice.finish_reason != null) response.choices[0].finish_reason = choice.finish_reason
       const delta = choice.delta
       if (!delta) return
+      if ([delta.content, delta.reasoning_content, delta.reasoning].some(field => typeof field === 'string' && field.trim()))
+        activity?.('progress')
       if (typeof delta.role === 'string') message.role = delta.role
       for (const field of ['content', 'reasoning_content', 'reasoning', 'refusal']) {
         if (typeof delta[field] !== 'string') continue
@@ -72,6 +75,7 @@ function completionStream(emit: (text: string, id?: string) => void) {
         if (!Array.isArray(delta.tool_calls)) throw new ProviderError('模型 API 工具流无效，未执行。')
         for (const part of delta.tool_calls) {
           if (!Number.isInteger(part.index) || part.index < 0 || part.index >= 16) throw new ProviderError('模型 API 工具流编号无效，未执行。')
+          if (typeof part.function?.arguments === 'string' && part.function.arguments.trim()) activity?.('progress')
           let call = calls.get(part.index)
           if (!call) { call = { id: '', type: '', function: { name: '', arguments: '' } }; calls.set(part.index, call) }
           if (typeof part.id === 'string') call.id += part.id
@@ -89,7 +93,7 @@ function completionStream(emit: (text: string, id?: string) => void) {
 
 async function request(runtime: RuntimeConfiguration, proxy: ProxySettings | undefined, key: string | undefined,
   path: string, signal: AbortSignal, body?: unknown, thinking?: (text: string, id?: string) => void,
-  transport?: ReturnType<typeof networkDispatcher>): Promise<any> {
+  transport?: ReturnType<typeof networkDispatcher>, activity?: NativeSession['activity']): Promise<any> {
   const url = new URL(`${runtime.path.replace(/\/+$/, '')}/${path}`)
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash)
     throw new ProviderError('模型 API 基础地址无效，请检查接入配置。')
@@ -109,7 +113,7 @@ async function request(runtime: RuntimeConfiguration, proxy: ProxySettings | und
         : response.status === 429 ? '请求受限，请稍后手动重试。' : `请求失败（HTTP ${response.status}），请检查地址、模型和供应商状态。`
       throw new ProviderError(`模型 API ${detail}`)
     }
-    const chunks: Buffer[] = [], decoder = new TextDecoder(), completion = thinking && completionStream(thinking)
+    const chunks: Buffer[] = [], decoder = new TextDecoder(), completion = thinking && completionStream(thinking, activity)
     const declaredSse = response.headers.get('content-type')?.toLowerCase().includes('text/event-stream')
     let sse: boolean | undefined = completion ? undefined : false
     let pending = '', data: string[] = [], done = false
@@ -199,7 +203,7 @@ export class ProviderReasoner implements Reasoner {
       session?.no_subagents ? SINGLE_AGENT_INSTRUCTIONS : '',
       configuration?.context_protocol, `只输出符合以下 JSON Schema 的 JSON 对象，不要输出 Markdown。对象和数组字段必须保留原类型，不得 JSON.stringify 成字符串；所有必需字段都要提供：\n${JSON.stringify(schema)}`].filter(Boolean).join('\n\n')
     let tools: Awaited<ReturnType<typeof AgentsTools.create>> | undefined
-    const timeout = AbortSignal.timeout(this.options.timeout_ms ?? (session ? 30 * 60_000 : 90000))
+    const timeout = AbortSignal.timeout(runtimeTimeout(session, this.options.timeout_ms, session ? 30 * 60_000 : 90000))
     const combined = AbortSignal.any([signal, timeout]), thread = `api-${randomUUID()}`
     // Keep schema payload sizes intact; the transport and tool loop enforce their own budgets.
     const key = this.options.apiKey(runtime), safe = (value: unknown): any => redactValue(value, { secrets: [key], maxLength: Infinity, maxArrayItems: Infinity })
@@ -223,7 +227,9 @@ export class ProviderReasoner implements Reasoner {
       observe?.({ thread_id: thread, turn_id: `${thread}:loop`, delivery: 'next_step',
         steer: async (text, attachments) => combined.aborted ? { state: 'rejected', code: 'turn_ended', message: '原调用已取消。' } : guidance.enqueue(text, attachments) })
       let successfulTools = 0, corrections = 0, correcting = false, baseline: unknown
+      session?.activity?.('running')
       for (let round = 0; round < (session || observe ? 32 : 3); round++) {
+        if (!correcting) session?.assertWork?.()
         combined.throwIfAborted()
         const supplemental = guidance.take()
         for (const item of supplemental) {
@@ -236,7 +242,8 @@ export class ProviderReasoner implements Reasoner {
           model, messages, ...agent?.reasoning_effort ? { reasoning_effort: agent.reasoning_effort } : {},
           ...definitions && !correcting ? { tools: definitions.map(tool => ({ type: 'function', function: tool })), tool_choice: 'auto' } : {},
           ...session ? {} : { response_format: { type: 'json_object' } }, stream: true, stream_options: { include_usage: true }, max_tokens: 16384,
-        }, (text, id) => progress.push({ kind: 'thinking', text, thread_id: thread, message_id: id }), transport)
+        }, (text, id) => progress.push({ kind: 'thinking', text, thread_id: thread, message_id: id }), transport,
+        correcting ? undefined : session?.activity)
         progress.flush()
         configuration?.on_token_usage?.({ id: `${thread}:${round}`, kind: 'request', counts: apiTokens(response?.usage) })
         combined.throwIfAborted()
@@ -267,9 +274,11 @@ export class ProviderReasoner implements Reasoner {
           messages.push(message)
           const pageImages: { page: number; image: { media_type: string; data: string } }[] = []
           for (const call of calls) {
+            session!.activity?.('progress')
             combined.throwIfAborted()
             session!.event('native.tool', safe({ call_id: call.id, name: call.name, status: 'started', arguments: call.args }))
             const result = await tools.execute(call.id, call.name, call.args)
+            session!.activity?.('progress')
             const value = result as any
             if (!result.isError && !value.value?.timedOut && !value.value?.aborted && (!('exitCode' in (value.value ?? {})) || value.value.exitCode === 0)) successfulTools++
             let documentValue = value.value
@@ -299,6 +308,7 @@ export class ProviderReasoner implements Reasoner {
         try { output = format.read(visibleContent); if (correcting) format.preserve(baseline, output) }
         catch (error) { if (!(error instanceof OutputFormatError)) throw error; formatError = error }
         if (formatError) {
+          session?.activity?.('report')
           const detail = String(safe(formatError.detail)).slice(0, 2000)
           if (corrections++ >= 2) throw new ProviderError(`模型 API 结构化输出校验失败：${detail} 本轮已达到 3 次提交上限，未重放已执行工具或原任务。`)
           if (!correcting) baseline = formatError.value
@@ -310,10 +320,12 @@ export class ProviderReasoner implements Reasoner {
         }
         const visible = VisibleMessageSchema.safeParse(output?.response ?? output)
         if (!correcting && configuration?.visible_output && visible.success) {
+          session?.activity?.('progress')
           configuration.visible_output.emit(safe(visible.data), { thread_id: thread, message_id: response.id })
           messages.push(message, { role: 'user', content: '该中间消息已发送。继续原目标；原目标已完成时直接提交已有最终结果，不重跑工具或重复发送相同消息。' })
           continue
         }
+        session?.activity?.('report')
         if (unverifiedWorkerReady(session, schema, output, successfulTools > 0)) throw new ProviderError('模型 API 没有成功执行任何工具，不能将文字回复视为执行成功。')
         return { output: safe(output), thread_id: thread, turn_id: response.id }
       }

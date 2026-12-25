@@ -1,5 +1,15 @@
 # 007 Architecture
 
+## Stage acceptance, concurrent work and interrupted execution, 2026-12-25
+
+One host-resolved input list feeds the handoff, paged context, worker candidates and verification receipt. Ordinary readers share paths with writers. Overlapping writers still serialize. Accepted downloads retain strict stable reads. A verification window records writer provenance, explained runtime additions and unresolved changes separately. An observed replacement invalidates the affected evidence even after the original bytes return.
+
+Approved verification steps may specify mandatory and deferred scenarios. The host derives stage decisions from independent, version-bound checks, scenario results and outstanding incidents. A real failure always requires repair. A conditional stage can produce an engineering candidate only. Both chat and task details render the same result. Queue admission and actual launch recheck dependencies, authorization and required capabilities. Eligible branches can continue during a local hold.
+
+One execution clock spans the whole formal assignment across runtime calls. Startup, idle and total timeouts are distinct. Formal workers and standalone AGY ACP calls share a 15-minute default idle timeout. A productive worker can extend an initial 30-minute window to 120 minutes in total. Final reporting has a bounded tail of at most three minutes. Recovery validates native thread receipts against the persisted worker binding and pairs tool events with approvals and observed files. Recheck the latest evidence for every affected local path before continuing a thread. Unknown external effects, stale receipts or exhausted budgets prevent automatic replay.
+
+Use the isolated Windows build with `scripts/verify-stage-acceptance-ui.mjs` for browser checks. The root development guide records A1–A13, the opt-in local model test and the distinction between a candidate build and a running installation.
+
 ## Windows update and native chat reliability, 2026-12-25
 
 The local build writes a SHA-256 manifest from both tsdown outputs and checks the exact disk tree and source inputs. The release packer verifies every file before writing either archive. The outgoing host starts Windows PowerShell via `CreateProcessW` with `CREATE_NO_WINDOW`. A per-run acknowledgement follows locking, archive verification and extraction. The host checks the runner PID and idle state before allowing shutdown. Both installation and rollback wait only for the launcher handle and verify the running version and run ID. The workbench owns restart tracking across routes. An expired intermediate record is reported as a timeout without overwriting a late final result. Run `node scripts/verify-app-update.mjs <package-directory>` on Windows with trusted local release artifacts to rehearse both paths in a fresh installation.
@@ -504,6 +514,12 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 
 | Path | Responsibility |
 | --- | --- |
+| `src/cluster/acceptance.ts` | Plan-bound stage decisions, retained check IDs, joint scenarios, independent supplements and unresolved incidents |
+| `src/cluster/branch-scheduling.ts` | Dependency and capability checks at dispatch and launch, branch holds, proof of safe recovery and concurrent rework rounds |
+| `src/cluster/verification-window.ts` | Input identity and change observation, peer evidence, runtime claims and separately audited out-of-scope changes |
+| `src/cluster/verification-protocol.ts` | Host verification instructions for scratch isolation, functional evidence and individual version reviews |
+| `src/executor/tool-audit.ts` | Tool start/end pairing, read and local write classification, file identity and content checks before replay |
+| `src/executor/execution-clock.ts` | Assignment startup, progress, inactivity, bounded rolling deadline and report grace |
 | `src/executor/adapters/host-envelope.ts` | Host-only symbol identity, owner-paired unwrapping and separate reference namespaces; business response and literal constraint values remain data |
 | `src/executor/adapters/agy-rule-cache.ts` | Immutable rule publication, ownership and real-path verification, per-version cross-process locks/leases, local dead-process collection and conservative remote retention |
 | `src/cluster/native-context-delta.ts` | Per-field fingerprints, explicit field/file removal and input-scoped result replacement offsets, append and truncation |
@@ -525,7 +541,7 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `src/cluster/file-links.ts` | User-clicked local file links constrained to the owned conversation project or frozen execution directory; safe preview/download responses |
 | `src/cluster/delivery-model.ts`, `delivery.ts` | Path result metadata and version checks, current-plan candidates with explicit historical version reuse, independent acceptance, exact manifests, retained historical evidence and compatible legacy snapshots |
 | `src/cluster/file-storage.ts`, `stable-read.ts` | Host-generated root identities, canonical path guards, bounded fingerprinting, pinned current-work reads and Windows sharing-protected hash/stream transfer |
-| `src/cluster/file-handoff.ts` | Canonical project declarations, overlapping reader/writer coordination and approved project-path mapping between host, Conda and Docker surfaces |
+| `src/cluster/file-handoff.ts` | Canonical project declarations, overlapping writer exclusion and approved project-path mapping between host, Conda and Docker surfaces |
 | `src/cluster/planning-error.ts` | Bounded planning failure metadata with secret redaction, phase and source runtime |
 | `src/cluster/redaction.ts` | Shared text/object secret redaction, encrypted-field removal, control cleanup and bounded strings, arrays and depth |
 | `src/cluster/progress-broadcast.ts` | Runtime-only progress payloads, paragraph/time-window merging, complete-span redaction, per-invocation budgets and summary previews; display callbacks cannot alter results |
@@ -754,6 +770,11 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 
 | Test | Covers |
 | --- | --- |
+| `tests/verification-window.spec.ts`, `verification-reuse.spec.ts` | P1 replay, parallel provenance, single-version review, replacement and restoration, retained checks and joint scenarios |
+| `tests/stage-acceptance.spec.ts` | Explicit deferral, required real evidence, conditional capability gates and supplements |
+| `tests/branch-scheduling.spec.ts` | Local holds, read-only investigation, target selection, ordering, stale controls, recovery quotas and SQLite restart |
+| `tests/recovery-audit.spec.ts` | Tool receipt pairs, checked local writes, unknown effects and interrupted work across runtime protocols |
+| `tests/execution-clock.spec.ts` | Startup, idle and bounded execution, effective progress and final report time |
 | `tests/native-legacy-history.spec.ts` | Empty/master scope output evidence, exact delivered guidance joins, chunk reconstruction, late conflicts, SQLite reopen and unchanged saved JSON |
 | `tests/host-envelope.spec.ts` | Six wrapper orders, business response fields, reference/definition collisions, literal constraints, identity copies and required/extra-field rejection |
 | `tests/current-memory-read.spec.ts` | Exact current-master original paging, hashes, owner/task/project/deletion/scope checks and bounded current tool indexes |

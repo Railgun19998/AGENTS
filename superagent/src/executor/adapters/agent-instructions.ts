@@ -32,7 +32,9 @@ export function agentInstructions(role: AgentRole, configuration?: ReasoningConf
       ...agent?.skills.map(item => `Skill: ${item.name}\n${item.content}`) ?? [],
       ...agent?.prompts.map(item => `Prompt: ${item.name}\n${item.content}`) ?? []].filter(Boolean).join('\n\n')
   }
-  const md = agent ? workerAgentMd(agent, configuration?.runtime.model) : roleInstructions(role)
+  // A dispatched ticket carries the reviewed binding, which can predate a default template upgrade.
+  const md = configuration?.ticket_id && agent?.agent_md?.trim() ? agent.agent_md
+    : agent ? workerAgentMd(agent, configuration?.runtime.model) : roleInstructions(role)
   return [md, ...agent?.skills.map(item => `Skill: ${item.name}\n${item.content}`) ?? [],
     ...agent?.prompts.map(item => `Prompt: ${item.name}\n${item.content}`) ?? [],
     purpose === 'consultation' ? CONSULTATION_READONLY_INSTRUCTIONS : COMMUNICATION_INSTRUCTIONS].filter(Boolean).join('\n\n')

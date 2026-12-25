@@ -3,8 +3,8 @@ import { useRef, useState, type FormEvent } from 'react'
 import { usePoll } from './api.ts'
 import { usePanel } from './provider.tsx'
 import { Button, Icon, Input, Modal, Select } from './controls.tsx'
-import { taskTitle, type ApprovalStage, type GroupStage, type TaskGroup, type TaskGroupDetail } from '../cluster/model.ts'
-import { hasIndependentReview } from './task-delivery.tsx'
+import { acceptanceText, resumptionLabel, taskTitle, type ApprovalStage, type GroupStage, type TaskGroup, type TaskGroupDetail } from '../cluster/model.ts'
+import { AcceptanceSummary, hasIndependentReview } from './task-delivery.tsx'
 import { roleName } from '../cluster/configuration-model.ts'
 import { Message, StopTaskButton, useMutation } from './cluster-actions.tsx'
 import { AgentProfilesSection, RuntimeCard, AddLocalRuntime } from './cluster-profiles.tsx'
@@ -139,6 +139,7 @@ function TaskDetailContent({ id, back, showGuidance, chatApprovals }: { id: stri
       <span className="fc-stage-number">{approved(stage) ? <Icon name="decision" /> : index + 1}</span><span>{STAGE_NAMES[stage]}<small>{approved(stage) ? '已确认当前版本' : currentStage === stage ? '等待你的确认' : '尚未放行'}</small></span>
     </li>)}</ol>}
     {task.planning?.kind !== 'chat' && <section className="fc-card"><h3>任务目标</h3><p className="fc-preserve">{task.goal}</p></section>}
+    {!chatApprovals && <AcceptanceSummary detail={data} />}
     {chatApprovals && <section className="fc-card"><TaskConversation key={id} id={id} chatOnly approvals /></section>}
     {task.planning?.kind !== 'chat' && <MemoryPanel key={`memory:${id}`} detail={data} />}
     {task.blocker && <Message>{task.stage === 'waiting_input' && data.work_items.some(item => item.attempts) && !task.blocker.startsWith('总控') ? '任务等待处理，请查看总控说明或提交反馈。' : task.blocker}</Message>}
@@ -156,7 +157,7 @@ function TaskDetailContent({ id, back, showGuidance, chatApprovals }: { id: stri
         return artifact ? `${artifact.name}（版本 ${artifact.revision}）` : '成果版本不可用'
       }).join('、')}</p>}
       <div className="fc-section-heading"><p>{plan.generated_by ? (plan.generated_by.role === 'planner' ? '规划 Agent' : '总控') + '定稿' : '历史人工计划，可反馈调整。'}</p>{['awaiting_plan_approval', 'preparing_execution', 'awaiting_execution_approval', 'waiting_input'].includes(task.stage) && <Button variant="outline" size="sm" disabled={action.busy} onClick={() => setEditing(true)}>反馈调整</Button>}</div>
-      <ol className="fc-plan">{plan.steps.map(step => <li key={step.id}><div className="fc-role-icon"><Icon name={step.role === 'verifier' ? 'shield' : step.role === 'document_builder' || step.role === 'reporter' ? 'message' : 'session'} /></div><div><strong>{step.title}</strong><p>{roleName(step.role)}{step.agent_id ? ` · ${envelope?.bindings?.find(binding => binding.step_id === step.id)?.configuration.agent.name ?? agents.data?.find(agent => agent.id === step.agent_id)?.name ?? '已移除的成员'}` : ''} · {step.id}{step.depends_on.length ? ` · 依赖 ${step.depends_on.join('、')}` : ' · 无前置依赖'}</p><p className="fc-preserve">验收：{step.acceptance}</p></div></li>)}</ol>
+      <ol className="fc-plan">{plan.steps.map(step => <li key={step.id}><div className="fc-role-icon"><Icon name={step.role === 'verifier' ? 'shield' : step.role === 'document_builder' || step.role === 'reporter' ? 'message' : 'session'} /></div><div><strong>{step.title}</strong><p>{roleName(step.role)}{step.agent_id ? ` · ${envelope?.bindings?.find(binding => binding.step_id === step.id)?.configuration.agent.name ?? agents.data?.find(agent => agent.id === step.agent_id)?.name ?? '已移除的成员'}` : ''} · {step.id}{step.depends_on.length ? ` · 依赖 ${step.depends_on.join('、')}` : ' · 无前置依赖'}</p><p className="fc-preserve">验收：{acceptanceText(step)}</p></div></li>)}</ol>
       <HistoryReferences taskId={id} steps={plan.steps} />
       {plan.execution && !envelope && <><h4>总控建议的执行设定</h4><Scope detail={data} /></>}
       <details className="fc-hash"><summary>查看计划版本指纹</summary><code>{plan.hash}</code></details>
@@ -166,7 +167,7 @@ function TaskDetailContent({ id, back, showGuidance, chatApprovals }: { id: stri
       <details className="fc-hash"><summary>查看执行包指纹</summary><code>{envelope.hash}</code></details></section>}
     {!chatApprovals && data.native_requests?.filter(request => request.state === 'pending').map(request => <NativeRequestCard key={request.id} request={request} detail={data} changed={reload} />)}
     {task.stage === 'waiting_input' && data.work_items.some(item => item.attempts) && <section className="fc-card"><p>恢复会沿用已确认的范围并核对原生会话。已撤销的授权不能恢复。</p><Button variant="outline" disabled={action.busy} onClick={() => { void action.mutate('POST task-groups/:id/resume', { id, body: { expected_version: task.version } }) }}>核对并恢复原生会话</Button>{action.error && <Message error>{action.error}</Message>}</section>}
-    {!!data.work_items.length && <section className="fc-card"><h3>工作项执行</h3>{data.work_items.map(item => <div key={item.id}><strong>{item.title} · {roleName(item.role)}</strong><p>{item.runtime ?? '尚未启动'} · 执行尝试 {item.attempts} · {item.outcome ?? '处理中'}</p>{item.file_wait && <p role="status">{item.file_wait}</p>}{item.report && <details><summary>查看内部执行报告</summary><p style={{ whiteSpace: 'pre-wrap' }}>{item.report}</p></details>}</div>)}</section>}
+    {!!data.work_items.length && <section className="fc-card"><h3>工作项执行</h3>{data.work_items.map(item => <div key={item.id}><strong>{item.title} · {roleName(item.role)}</strong><p>{item.runtime ?? '尚未启动'} · 执行尝试 {item.attempts} · {item.outcome ?? '处理中'}{item.resumption && ' · ' + resumptionLabel(item.resumption)}</p>{item.file_wait && <p role="status">{item.file_wait}</p>}{item.report && <details><summary>查看内部执行报告</summary><p style={{ whiteSpace: 'pre-wrap' }}>{item.report}</p></details>}</div>)}</section>}
     {!chatApprovals && currentStage && envelope && !editing && <section className="fc-approval-bar"><div><strong>{currentStage === 'plan' ? '计划与执行确认' : STAGE_NAMES[currentStage]} · 任务版本 {task.version}</strong><p>审阅当前计划、执行范围和 Agent 配置后，一次确认开始执行。范围变更需要重新确认。</p></div>
       <div className="fc-actions"><Button variant="outline" disabled={action.busy} onClick={() => { void decision('reject') }}>退回修改</Button><Button variant="primary" disabled={action.busy || !!error} onClick={() => { review.current = data; setConfirm(currentStage) }}>审阅并确认</Button></div></section>}
     <TaskWorkRecords key={`records:${id}`} detail={data} agents={agents.data} />

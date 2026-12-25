@@ -33,7 +33,7 @@ function approve(id: string) {
 it('runs the complete master search/read/plan/worker handoff with same-title tasks isolated by project', async () => {
   const history: any[] = [] // A native runtime retains the prior query responses in its transcript.
   const run = vi.fn(async (_role: string, input: string, schema: Record<string, unknown>) => {
-    // Required plan/history fields remain strict; visual blocks are optional.
+    // The host accepts historical plans without stage contracts. Existing required keys stay strict.
     expect(schema.type).toBe('object')
     const check = (value: unknown): void => {
       if (!value || typeof value !== 'object') return
@@ -41,6 +41,8 @@ it('runs the complete master search/read/plan/worker handoff with same-title tas
       expect(node.oneOf).toBeUndefined()
       if (node.properties) {
         const optional = node.properties.action?.const === 'emit_user_message' ? ['blocks', 'revision', 'state']
+          : node.properties.depends_on ? ['acceptance_items', 'requires_acceptance']
+          : node.properties.outcome && node.properties.id ? ['required_environment', 'defer']
           : node.properties.action?.const === 'read_history' ? ['blocks', 'offset', 'limit'] : ['blocks']
         expect(node.required).toEqual(Object.keys(node.properties).filter(key => !optional.includes(key)))
       }

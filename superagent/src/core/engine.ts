@@ -44,7 +44,9 @@ export class Engine {
       id => { for (const listener of this.taskSettled) listener(id) },
       (...args) => this.tickets.reopenLocal(...args))
     const executor = options.executor
-    options = { ...options, authorizeExecution: ticket => { this.cluster.assertExecution(ticket); this.options.authorizeExecution?.(ticket) },
+    // A repair can reserve a deferred attempt while an upstream repair is running.
+    // Its executor still checks the full dependency gate here at start, and again at actual launch.
+    options = { ...options, authorizeExecution: ticket => { this.cluster.authorizeAssignment(ticket); this.options.authorizeExecution?.(ticket) },
       executor: { start: (ticket, assignment) => { this.cluster.assertExecution(ticket); executor.start(ticket, assignment) },
         deliver: (ticket, assignment) => { this.cluster.assertExecution(ticket); executor.deliver(ticket, assignment) },
         stop: (ticket, assignment, reason) => executor.stop(ticket, assignment, reason) } }
@@ -74,13 +76,14 @@ export class Engine {
   authorizeTicketExecution(ticket: Ticket) { this.cluster.assertExecution(ticket) }
   deferTaskLaunch(ticketId: string, assignmentId: string, failure?: { error: unknown }) { this.repo.atomic(() => this.cluster.deferLaunch(ticketId, assignmentId, failure)) }
   dispatchTaskGroup(id: string) { this.repo.atomic(() => this.cluster.dispatch(id)) }
-  reworkSteps(id: string, targets: import('../cluster/engine.ts').ReworkTarget[], identity: CommandIdentity) {
-    return this.repo.atomic(() => this.cluster.reworkSteps(id, targets, identity))
+  reworkSteps(id: string, targets: import('../cluster/engine.ts').ReworkTarget[], identity: CommandIdentity, sourceTicketId?: string) {
+    return this.repo.atomic(() => this.cluster.reworkSteps(id, targets, identity, sourceTicketId))
   }
   autoResumeStalled(...args: Parameters<ClusterCommands['autoResumeStalled']>) {
     return this.cluster.autoResumeStalled(...args)
   }
-  recordTaskOutput(ticketId: string, assignmentId: string, output: { summary: string; delivery?: unknown; blocks?: import('../cluster/visual-model.ts').VisualBlock[] }) {
+  recordTaskOutput(ticketId: string, assignmentId: string, output: { summary: string; delivery?: unknown; blocks?: import('../cluster/visual-model.ts').VisualBlock[]
+    verification?: import('../cluster/verification-window.ts').VerificationWindow }) {
     this.repo.atomic(() => this.cluster.recordOutput(ticketId, assignmentId, output))
   }
   taskGroupCancelled(id: string) { this.repo.atomic(() => this.cluster.cancelled(id)) }

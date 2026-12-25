@@ -25,7 +25,7 @@ export interface EffectPayloads {
   /** Run one durable master-memory operation; job originals and result provenance stay in the same Store. */
   memory: { jobId: string }
   /** Let the master explain a native result or relay a worker question using a tool-free session. */
-  communication: { ticketId: string; assignmentId: string; requestId?: string
+  communication: { ticketId: string; assignmentId: string; requestId?: string; reconsider?: number
     review?: { meetingId: string; taskVersion: number; conclusion: number } }
     | { taskId: string; version: number; planId: string; grantId: string; reason: string }
     | { taskId: string; planId: string; manifestHash: string; retryOf?: number }
@@ -103,6 +103,24 @@ export class Effects {
   }
   /** Live execution state; unlike a persisted start marker, it cannot remain running after restart. */
   running(kind: EffectKind, key: string): boolean { return [...this.tasks].some(task => task.kind === kind && task.key === key) }
+  /** Move an already queued launch ahead of its ready siblings. Preserve other scopes,
+   * due times, retry state and the exact assignments. Never mint an execution effect. */
+  prioritizeLaunch(key: string, siblings: string[]) {
+    const rows = siblings.flatMap(id => {
+      if (this.running('launch', id)) return []
+      const row = this.store.db.prepare("SELECT seq FROM effect WHERE kind='launch' AND key=? AND due<=?").get(id, this.now())
+      return row ? [{ id, seq: Number(row.seq) }] : []
+    }).sort((a, b) => a.seq - b.seq)
+    const target = rows.findIndex(row => row.id === key)
+    if (target < 0 || rows.length < 2) return false
+    this.store.atomic(() => {
+      const move = this.store.db.prepare("UPDATE effect SET seq=? WHERE kind='launch' AND key=?")
+      for (let i = 0; i < target; i++) move.run(rows[i + 1]!.seq, rows[i]!.id)
+      move.run(rows[0]!.seq, key)
+    })
+    this.kick()
+    return true
+  }
   /** Drops a queued row by kind and key; if it is already running, that attempt finishes normally. */
   cancel(kind: EffectKind, key: string): void {
     this.store.db.prepare('DELETE FROM effect WHERE kind = ? AND key = ?').run(kind, key)

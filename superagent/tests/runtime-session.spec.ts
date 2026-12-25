@@ -453,6 +453,28 @@ it.each(['codex_app_server', 'antigravity_cli', 'claude_cli', 'dsh'] as const)('
   expect(JSON.stringify(saved)).not.toContain(one.path)
 })
 
+it.each(['codex_app_server', 'antigravity_cli', 'claude_cli', 'dsh'] as const)(
+  'preserves a %s worker start across timeout but never falls back on a stale resume request', async runtime => {
+    const h = fixture(), cfg = config(runtime)
+    const native: NativeSession = { directory: tmpdir(), read_only: true, network_access: false, event() {}, request: async () => ({}) }
+    const first = { work_item: { id: 'A' }, worker_authorization: { valid: true, task_id: 'task', ticket_id: 'A',
+      assignment_id: 'first', grant_id: 'grant', plan_hash: 'plan', envelope_hash: 'scope' } }
+    h.raw.mockImplementationOnce(async (_r, _i, _s, _a, _config, session) => {
+      session!.event('session.started', { thread_id: 'saved' })
+      throw new Error('stream timeout')
+    })
+    await expect(h.invoke(first, cfg, native)).rejects.toThrow('stream timeout')
+    const next = { ...first, worker_authorization: { ...first.worker_authorization, assignment_id: 'second' } }
+    const resume = { ...native, resumed_thread: 'saved' }
+    await expect(h.invoke(next, cfg, { ...resume, resumed_thread: 'other' })).rejects.toThrow('原生会话绑定')
+    await expect(h.invoke(next, cfg, { ...resume, network_access: true })).rejects.toThrow('原生会话绑定')
+    await expect(h.invoke({ ...next, worker_authorization: { ...next.worker_authorization, grant_id: 'other' } }, cfg, resume)).rejects.toThrow('原生会话绑定')
+    expect(h.raw).toHaveBeenCalledTimes(1)
+    expect((await h.invoke(next, cfg, resume)).thread_id).toBe('saved')
+    expect(h.input()).toMatchObject(next)
+    expect(h.input().memory?.continued_session).toBeUndefined()
+  })
+
 it('rotates a contaminated native task thread for a new effective plan and refuses an explicit stale thread', async () => {
   const h = fixture(), native: NativeSession = { directory: tmpdir(), read_only: true, network_access: false, event() {}, request: async () => ({}) }
   const value = { purpose: 'task_message', goal: 'implement export', memory_context: { recent: [] } }

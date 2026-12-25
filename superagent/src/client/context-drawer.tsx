@@ -11,7 +11,7 @@ import { artifactUrl } from './visuals.tsx'
 import { Scope, PlanOverview } from './task-approvals.tsx'
 import { HistoryReferences } from './task-projects.tsx'
 import { roleName, type AgentProfile } from '../cluster/configuration-model.ts'
-import { RUNTIME_PROFILES, taskStatus, taskTitle, type HistoryReference, type TaskGroupDetail, type WorkerParticipation } from '../cluster/model.ts'
+import { acceptanceText, resumptionLabel, RUNTIME_PROFILES, taskStatus, taskTitle, type HistoryReference, type TaskGroupDetail, type WorkerParticipation } from '../cluster/model.ts'
 import type { TokenUsageReport, UsageTelemetry } from '../cluster/token-usage.ts'
 import type { AttachmentRef } from '../cluster/attachment-model.ts'
 import type { ChatToolEvent } from '../cluster/chat-tools.ts'
@@ -93,6 +93,7 @@ export interface DrawerPlanStep {
   status: string
   tone: PlanStepTone
   attempts: number
+  resumption?: string
   fileWait?: string
   report?: string
   supplement?: boolean
@@ -142,7 +143,7 @@ export function buildDrawerPlanSteps(detail?: TaskGroupDetail, profiles?: AgentP
       title: step.title,
       role: step.role,
       assignee,
-      acceptance: step.acceptance,
+      acceptance: acceptanceText(step),
       dependsOn: step.depends_on,
       dependsOnLabels: step.depends_on.map(depId => idToIndex.has(depId) ? `#${idToIndex.get(depId)}` : depId),
       inputFiles: step.input_files,
@@ -153,6 +154,7 @@ export function buildDrawerPlanSteps(detail?: TaskGroupDetail, profiles?: AgentP
       status,
       tone,
       attempts: workItem?.attempts ?? 0,
+      resumption: resumptionLabel(workItem?.resumption),
       fileWait: workItem?.file_wait,
       report: workItem?.report,
     }
@@ -176,6 +178,7 @@ export function buildDrawerPlanSteps(detail?: TaskGroupDetail, profiles?: AgentP
       status,
       tone,
       attempts: workItem.attempts,
+      resumption: resumptionLabel(workItem.resumption),
       fileWait: workItem.file_wait,
       report: workItem.report,
       supplement: true,
@@ -254,6 +257,7 @@ function TaskPlanModal({ open, detail, scopeTitle, steps, focusStepId, onClose }
             {!step.supplement && ` · ${step.id}`}
             {step.dependsOnLabels.length > 0 ? ` · 依赖 ${step.dependsOnLabels.join('、')}` : ' · 无前置依赖'}
             {step.attempts > 0 && ` · 第 ${step.attempts} 次执行`}
+            {step.resumption && ' · ' + step.resumption}
           </p>
           <p className="fc-plan-modal-acceptance fc-preserve"><span>验收标准：</span>{step.acceptance}</p>
           {step.inputFiles && step.inputFiles.length > 0 && <p className="fc-plan-modal-io">

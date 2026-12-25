@@ -283,8 +283,10 @@ export class ProjectMemory {
   }
   private render(group: MemorySubject, summary: MemorySummary, items: ProjectItem[], base: ProjectSnapshot | undefined, segment: number): Pick<ProjectSnapshot, 'files' | 'rollouts'> {
     const projectId = group.project_id!, source = (ids: number[]) => this.sources(ids, projectId, group.owner)
-    const verification = !group.conversation && this.store.cluster.deliveries.get(group.id)?.manifest?.verification
-    const header = `task_id: ${group.id}\nupdated_at: ${group.updated_at}\nstage: ${group.stage}\n${verification ? `verification: ${verification}\n` : ''}source_summary: ${summary.id}\n\n`
+    const manifest = group.conversation ? undefined : this.store.cluster.deliveries.get(group.id)?.manifest
+    const verification = manifest?.verification
+    const scope = manifest?.scope ? `delivery_scope: ${manifest.scope}\n` : ''
+    const header = `task_id: ${group.id}\nupdated_at: ${group.updated_at}\nstage: ${group.stage}\n${verification ? `verification: ${verification}\n` : ''}${scope}source_summary: ${summary.id}\n\n`
     const content = this.redact(header + `# ${group.title}\n\n` + summary.items.map(item => `## ${item.category}\n${item.text}\n\nSources: ${source(item.source_ids)}\n`).join('\n'))
     if (bytes(content) > PROJECT_MEMORY_LIMITS.rollout) throw new MemoryFailure('单份任务回顾超过 64 KiB')
     const path = `rollout_summaries/${digest(segment ? [group.id, segment] : group.id).slice(7)}.md`

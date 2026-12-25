@@ -44,9 +44,16 @@ function fileKey(path: string): string {
   catch { return '' }
 }
 const containsPath = (parent: string, file: string) => parent === '.' || file === parent || file.startsWith(parent + '/')
+const acceptanceId = text(64).regex(/^[a-zA-Z0-9_.-]+$/)
+const acceptanceItem = z.object({
+  id: acceptanceId, outcome: text(2000), required_environment: z.enum(['real', 'device']).optional(),
+  defer: z.object({ condition: text(1000), owner: text(100), due_step: text(64) }).strict().optional(),
+}).strict()
 export const PlanSchema = z.object({ expected_version: version, ...business.partial().shape, steps: z.array(z.object({
   id: text(64).regex(/^[a-zA-Z0-9_-]+$/), role: AgentRoleSchema, agent_id: text(100).optional(), title: text(300), acceptance: text(4000),
   depends_on: z.array(text(64)).max(50),
+  acceptance_items: z.array(acceptanceItem).max(100).optional(),
+  requires_acceptance: z.array(acceptanceId).max(100).optional(),
   references: z.array(HistoryReferenceSchema).max(6).optional(),
   reuse_artifact_ids: z.array(text(100)).max(100).refine(ids => new Set(ids).size === ids.length, '复用成果编号不能重复').optional(),
   input_files: z.array(z.object({ path: text(1024), from_step: text(64) }).strict()).max(24).optional(),
@@ -67,9 +74,51 @@ export const PlanSchema = z.object({ expected_version: version, ...business.part
   if (steps.some(step => !visit(step.id))) ctx.addIssue({ code: 'custom', message: '依赖必须存在，且不能包含循环', path: ['steps'] })
   const declared = new Map(steps.map(step => [step.id, step.output_files?.map(fileKey)]))
   const products = [...new Set([...declared.values()].flatMap(list => list ?? []))]
+  const owners = new Set(steps.map(step => step.agent_id ?? step.role))
+  const itemSources = new Map<string, string>()
+  for (const [index, step] of steps.entries()) {
+    const items = step.acceptance_items ?? []
+    const path = ['steps', index, 'acceptance_items']
+    if (items.length && !independentVerification(step))
+      ctx.addIssue({ code: 'custom', message: '只有独立验收步骤可声明验收场景', path })
+    if (items.length && items.every(item => item.defer))
+      ctx.addIssue({ code: 'custom', message: '每组验收场景至少保留一个必要项', path })
+    for (const [i, item] of items.entries()) {
+      if (itemSources.has(item.id))
+        ctx.addIssue({ code: 'custom', message: '验收场景编号须在整个计划内唯一', path: [...path, i, 'id'] })
+      itemSources.set(item.id, step.id)
+    }
+  }
+  // All upstream references use the same transitive dependency graph, even for out-of-order steps.
+  const upstream = new Map<string, Set<string>>()
+  const dependsOn = (id: string, source: string) => {
+    if (!upstream.has(id)) {
+      const seen = new Set<string>()
+      const collect = (current: string) => {
+        for (const prior of byId.get(current)?.depends_on ?? []) {
+          if (seen.has(prior)) continue
+          seen.add(prior)
+          collect(prior)
+        }
+      }
+      collect(id)
+      upstream.set(id, seen)
+    }
+    return id !== source && upstream.get(id)!.has(source)
+  }
   for (const [index, step] of steps.entries()) {
     if (new Set(step.depends_on).size !== step.depends_on.length)
       ctx.addIssue({ code: 'custom', message: '依赖编号不能重复', path: ['steps', index, 'depends_on'] })
+    for (const [i, { defer }] of (step.acceptance_items ?? []).entries()) {
+      if (!defer) continue
+      const path = ['steps', index, 'acceptance_items', i, 'defer']
+      if (!owners.has(defer.owner)) ctx.addIssue({ code: 'custom', message: '补验负责人须为本计划成员', path: [...path, 'owner'] })
+      if (defer.due_step !== step.id && !dependsOn(defer.due_step, step.id))
+        ctx.addIssue({ code: 'custom', message: '补验节点须为当前验收步骤或其下游步骤', path: [...path, 'due_step'] })
+    }
+    const required = step.requires_acceptance ?? []
+    if (new Set(required).size !== required.length || required.some(id => !itemSources.has(id) || !dependsOn(step.id, itemSources.get(id)!)))
+      ctx.addIssue({ code: 'custom', message: '所需验收场景必须来自上游步骤，且不能重复', path: ['steps', index, 'requires_acceptance'] })
     for (const path of [...step.output_files ?? [], ...(step.input_files ?? []).map(file => file.path)]) {
       try { normalizeFilePath(path) }
       catch { ctx.addIssue({ code: 'custom', message: '文件声明必须使用项目内安全相对路径', path: ['steps', index] }) }
@@ -90,12 +139,7 @@ export const PlanSchema = z.object({ expected_version: version, ...business.part
     if (writes && declared.get(step.id)?.some(file => !writes.some(write => containsPath(write, file))))
       ctx.addIssue({ code: 'custom', message: '交付文件必须位于本步骤声明的写入范围内', path: ['steps', index, 'output_files'] })
     for (const file of step.input_files ?? []) {
-      const reachable = (id: string, seen = new Set<string>()): boolean => {
-        if (seen.has(id)) return false
-        seen.add(id)
-        return (byId.get(id)?.depends_on ?? []).some(dependency => dependency === file.from_step || reachable(dependency, seen))
-      }
-      if (!byId.has(file.from_step) || !reachable(step.id)) ctx.addIssue({ code: 'custom', message: '输入文件来源必须是依赖中的上游步骤', path: ['steps', index, 'input_files'] })
+      if (!byId.has(file.from_step) || !dependsOn(step.id, file.from_step)) ctx.addIssue({ code: 'custom', message: '输入文件来源必须是依赖中的上游步骤', path: ['steps', index, 'input_files'] })
       const outputs = declared.get(file.from_step)
       // Two-stage manual plans may name a file before its producer has declared outputs. Delivery still requires actual registration.
       if (execution && outputs && !outputs.includes(fileKey(file.path))) ctx.addIssue({ code: 'custom', message: '上游步骤未声明交付该输入文件', path: ['steps', index, 'input_files'] })
@@ -107,7 +151,7 @@ function validateGenerated(value: Pick<z.infer<typeof PlanSchema>, 'steps' | 'ex
   if (!result.success) for (const issue of result.error.issues) ctx.addIssue({ code: 'custom', message: issue.message, path: issue.path })
 }
 export const GeneratedPlanSchema = z.object({ title: text(160), ...business.partial().shape, steps: PlanSchema.shape.steps, execution: ExecutionProposalSchema.optional(), blocks: VisualBlocksSchema }).strict().superRefine(validateGenerated)
-/** Native structured output requires every property; stored legacy plans keep references optional. */
+/** Required legacy fields remain strict. The Codex adapter encodes optional stage contracts as nullable. */
 export const PlanningOutputSchema = z.object({ title: GeneratedPlanSchema.shape.title, blocks: VisualBlocksSchema, steps: z.array(PlanSchema.shape.steps.element.extend({
   agent_id: text(100),
   references: z.array(HistoryReferenceSchema).max(6),

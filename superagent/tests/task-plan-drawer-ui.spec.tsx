@@ -108,6 +108,7 @@ it.each([false, true])('uses actual verifier inputs in the drawer and full plan 
 
 it('renders the task work plan below members in the context drawer and opens full plan details on click', async () => {
   const detail = sampleDetail()
+  Object.assign(detail.work_items[1]!, { resumption: 'confirmed', attempts: 2 })
   const projected = buildDrawerPlanSteps(detail, profiles)
   expect(projected).toMatchObject([
     { id: 'step-gate', index: 1, assignee: '琴纱月', status: '已完成', tone: 'done', dependsOnLabels: [] },
@@ -143,6 +144,7 @@ it('renders the task work plan below members in the context drawer and opens ful
   expect(dialog.textContent).toContain('reports/gate.md')
   expect(dialog.textContent).toContain('sha256:plan-hash-demo')
   expect(dialog.textContent).toContain('门禁实测已完成，无残留进程。')
+  expect(dialog.textContent).toContain('第 2 次执行 · 已确认续接原会话')
   expect(dialog.querySelector('[data-plan-step="step-archive"]')?.getAttribute('data-focused')).toBe('true')
 })
 

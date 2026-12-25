@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import { agyNative, agyQuotaMessage, agyQuotaNotice } from '../src/executor/adapters/agy-native.ts'
+import { executionClock } from '../src/executor/execution-clock.ts'
 import { cleanupEnvironmentProcess, spawnEnvironment } from '../src/executor/adapters/environment-process.ts'
 import type { LiveTurn } from '../src/executor/adapters/codex-reasoner.ts'
 import type { ReasoningConfiguration } from '../src/cluster/configuration-model.ts'
@@ -41,13 +42,15 @@ async function fixture(stallFirst = false, request = vi.fn(), noClose = false, d
     return child as unknown as ReturnType<typeof spawnEnvironment>
   })
   const config = { agent: { id: 'analyst', runtime: 'antigravity_cli' }, runtime: {}, on_progress: progress } as unknown as ReasoningConfiguration
-  const running = agyNative('synthetic task', {}, controller.signal, config, {
+  const clock = managed && defaultTimeouts ? executionClock('antigravity_cli') : undefined
+  const running = agyNative('synthetic task', {}, clock ? AbortSignal.any([clock.signal, controller.signal]) : controller.signal, config, {
+    activity: clock?.activity,
     directory: process.cwd(), read_only: false, network_access: false, event, request, submission: managed ? vi.fn() : undefined,
   }, { binary: 'synthetic', ...defaultTimeouts ? {} : {
     startup_timeout_ms: 50, idle_timeout_ms: 100, heartbeat_ms: 25, timeout_ms: 2000, steering_timeout_ms: 60,
   } },
   turn => { if (turn) live = turn })
-  const outcome = running.catch((error: Error) => error.message)
+  const outcome = running.catch((error: Error) => error.message).finally(() => clock?.close())
   await vi.advanceTimersByTimeAsync(stallFirst ? 51 : 1)
   const update = (text: string) => write({ method: 'session/update', params: { sessionId: 'original',
     update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } })
@@ -67,13 +70,56 @@ it('recovers a disconnected config load even with cached models and keeps raw di
   expect(JSON.stringify([h.progress.mock.calls, h.event.mock.calls])).not.toContain('private.invalid')
   expect(h.stop).toHaveBeenCalledTimes(2)
 })
-it('expires default AGY generation after 360 seconds without progress', async () => {
+it('expires default AGY generation after 15 minutes without progress', async () => {
   const h = await fixture(false, vi.fn(), false, false, true)
   h.update('progress')
-  await vi.advanceTimersByTimeAsync(359_999)
+  await vi.advanceTimersByTimeAsync(899_999)
   expect(h.stop).not.toHaveBeenCalled()
   await vi.advanceTimersByTimeAsync(1)
-  expect(await h.outcome).toContain('生成空闲超时，360000ms')
+  expect(await h.outcome).toContain('生成空闲超时，900000ms')
+})
+it('allows a formal AGY turn to continue through minute 30, reaping the original process after its report', async () => {
+  const h = await fixture(false, vi.fn(), false, false, true, true)
+  for (let index = 0; index < 8; index++) {
+    await vi.advanceTimersByTimeAsync(4 * 60_000)
+    h.update(String(index))
+  }
+  expect(h.stop).not.toHaveBeenCalled()
+  h.finish(0)
+  expect(await h.outcome).toMatchObject({ output: '01234567' })
+  expect(h.prompts).toHaveLength(1)
+  expect(h.stop).toHaveBeenCalledOnce()
+  expect(vi.getTimerCount()).toBe(0)
+})
+it('does not treat formal AGY heartbeat or usage frames as activity and closes without another prompt', async () => {
+  const h = await fixture(false, vi.fn(), false, false, true, true)
+  for (let i = 0; i < 15; i++) {
+    expect(h.stop).not.toHaveBeenCalled()
+    h.write({ method: 'session/update', params: { sessionId: 'original', update: { sessionUpdate: 'usage_update', used: i + 1 } } })
+    await vi.advanceTimersByTimeAsync(60_000)
+  }
+  expect(await h.outcome).toContain('取消')
+  expect(h.prompts).toHaveLength(1)
+  expect(h.progress).toHaveBeenCalled()
+  expect(h.stop).toHaveBeenCalledOnce()
+  expect(vi.getTimerCount()).toBe(0)
+})
+it('counts fresh tool output with the same shape but ignores repeated snapshots of that output', async () => {
+  const h = await fixture(false, vi.fn(), false, false, true, true)
+  const snapshot = (text: string) => h.write({ method: 'session/update', params: { sessionId: 'original', update: {
+    sessionUpdate: 'tool_call_update', toolCallId: 'T', status: 'in_progress', content: [{ type: 'content', content: { type: 'text', text } }],
+  } } })
+  snapshot('1')
+  await vi.advanceTimersByTimeAsync(10 * 60_000)
+  expect(h.stop).not.toHaveBeenCalled()
+  snapshot('2')
+  await vi.advanceTimersByTimeAsync(10 * 60_000)
+  expect(h.stop).not.toHaveBeenCalled()
+  snapshot('2')
+  await vi.advanceTimersByTimeAsync(5 * 60_000)
+  expect(await h.outcome).toContain('取消')
+  expect(h.stop).toHaveBeenCalledOnce()
+  expect(vi.getTimerCount()).toBe(0)
 })
 it('expires silent generation despite local heartbeats, metadata and stderr, reaping without replay', async () => {
   const h = await fixture()

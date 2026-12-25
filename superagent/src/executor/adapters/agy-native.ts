@@ -1,6 +1,7 @@
 /** ACP keeps AGY permission requests interactive; headless stream-json soft-denies them. */
 import { channel } from 'node:diagnostics_channel'
 import { setTimeout as delay } from 'node:timers/promises'
+import { executionLimits, runtimeTimeout } from '../execution-clock.ts'
 import { useRuntime } from '../../cluster/runtime-pool.ts'
 import { ResidentCli } from './resident-cli.ts'
 import { createHash, randomUUID } from 'node:crypto'
@@ -11,7 +12,7 @@ import { agyTokens } from '../../cluster/token-usage.ts'
 import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
 import type { ReasoningResult, SteeringAck } from './codex-reasoner.ts'
 import { condaRuntimeIdentity, spawnEnvironment } from './environment-process.ts'
-import { BeforePromptFailure, BeforePromptTimeout, NativeProviderFailure, NATIVE_SAFETY_INSTRUCTIONS, inlineDelivery, nativePrompt, nativeRuleIdentity, type NativeSession } from './native-session.ts'
+import { BeforePromptFailure, BeforePromptTimeout, NativeProviderFailure, NativeSessionMismatch, NATIVE_SAFETY_INSTRUCTIONS, inlineDelivery, nativePrompt, nativeRuleIdentity, type NativeSession } from './native-session.ts'
 import { agyStartupLogDisconnected, isAgyConfigDisconnect } from './agy-startup-log.ts'
 import { acquireAgyRules, type RuleLease } from './agy-rule-cache.ts'
 import { AgyProfileError, agyProfile, agyTools } from './agy-tool-policy.ts'
@@ -111,7 +112,7 @@ export async function agyNative(input: string, schema: Record<string, unknown>, 
     heartbeat_ms?: number; steering_timeout_ms?: number;
     tool_free?: { acquire(): Promise<RuleLease>; prefix(directory: string): string[] };
     instructions?: string; directory?: string; on_guard_violation?: () => void }, observe?: Parameters<import('./codex-reasoner.ts').Reasoner['run']>[6]): Promise<ReasoningResult> {
-  const deadline = performance.now() + (options.timeout_ms ?? 30 * 60000)
+  const deadline = performance.now() + runtimeTimeout(session, options.timeout_ms, 30 * 60000)
   session.submission?.('starting')
   for (let attempt = 1; ; attempt++) {
     signal.throwIfAborted()
@@ -222,7 +223,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
   }
   const guiding = new Set<Promise<SteeringAck>>()
   const permissions = new Set<string | number>(), tools = new Map<string, Record<string, any>>()
-  const idleMs = options.idle_timeout_ms ?? 360_000
+  const idleMs = runtimeTimeout(session, options.idle_timeout_ms, executionLimits.idle)
   let idle: NodeJS.Timeout | undefined, heartbeat: NodeJS.Timeout | undefined, lastActivity = started, approvals = 0
   // Keep only a bounded prefix in memory. Only fixed categories can cross the diagnostic boundary.
   let stderr = '', stderrTruncated = false, configFailure = false, tail = ''
@@ -304,7 +305,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
         fail('AGY 无工具推理请求了业务工具，已终止。'); return
       }
       const params = message.params
-      if (!thread || params?.sessionId !== thread) { fail('原生会话编号不匹配。'); return }
+      if (!thread || params?.sessionId !== thread) { fail(new NativeSessionMismatch()); return }
       if (!prompting || !params.toolCall?.toolCallId || !Array.isArray(params.options)) { fail('原生 AGY 权限请求无效。'); return }
       if (permissions.has(message.id)) return
       permissions.add(message.id)
@@ -348,6 +349,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
       pending.delete(message.id)
       if (message.id === primaryPromptId) {
         acceptingGuidance = false; primaryEnded = true; clearTimeout(idle); clearInterval(heartbeat)
+        if (!message.error && message.result?.stopReason === 'end_turn') session.activity?.('report')
       }
       if (message.error) {
         const reason = typeof message.error.message === 'string' ? message.error.message : ''
@@ -383,7 +385,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
     if (message.method !== 'session/update') return
     // Slash commands describe UI shortcuts, not the agent's tool permissions.
     if (!thread) return // New-session metadata may precede its acknowledgement.
-    if (message.params?.sessionId !== thread) { fail('原生会话编号不匹配。'); return }
+    if (message.params?.sessionId !== thread) { fail(new NativeSessionMismatch()); return }
     const update = message.params.update
     if (update?.sessionUpdate === 'config_option_update') {
       configOptions = update.configOptions ?? []
@@ -409,7 +411,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
     }
     if (['agent_thought_chunk', 'agent_message_chunk'].includes(update?.sessionUpdate) && update.content?.type === 'text') {
       if (typeof update.content.text !== 'string') { fail('原生 AGY 文本块无效。'); return }
-      if (update.content.text.trim()) { progressSeq++; activity() }
+      if (update.content.text.trim()) { progressSeq++; activity(); session.activity?.('progress') }
     }
     if (update?.sessionUpdate === 'agent_thought_chunk' && update.content?.type === 'text') {
       reportProgress(configuration, { kind: 'thinking', text: update.content.text, thread_id: thread, message_id: update.messageId })
@@ -441,7 +443,14 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
         answer = ''; messageId = ''
       }
       if (typeof update.toolCallId === 'string' && update.toolCallId && (!tools.has(update.toolCallId)
-        || update.status && tools.get(update.toolCallId)?.status !== update.status || update.content?.length || update.rawOutput != null)) activity()
+        || update.status && tools.get(update.toolCallId)?.status !== update.status || update.content?.length || update.rawOutput != null)) {
+        activity()
+        // ACP can replace a single output block repeatedly. Compare its payload, not
+        // the length of the blocks array. Keep just the digest in the host clock.
+        session.activity?.('progress', createHash('sha256').update(JSON.stringify([
+          update.toolCallId, update.status ?? tools.get(update.toolCallId)?.status, update.content, update.rawOutput,
+        ])).digest('hex'))
+      }
       const merged = typeof update.toolCallId === 'string' && update.toolCallId
         ? { ...tools.get(update.toolCallId), ...update } : update
       if ((investigation && merged.kind && !investigationKinds.has(merged.kind))
@@ -505,9 +514,13 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
         ? session.environment.directory : session.directory, mcpServers: [],
         ...append ? { _meta: { antigravity: { systemPrompt: { append: instructions } } } } : {},
         ...session.resumed_thread ? { sessionId: session.resumed_thread } : {} })
-      if (session.resumed_thread && setup?.sessionId && setup.sessionId !== thread) throw new Error('原生会话编号不匹配。')
+      // The targeted ACP session/load result may omit sessionId. An explicit
+      // conflicting or empty id never confirms a load, even after replay events.
+      if (failure) throw failure
+      if (session.resumed_thread && (!setup || typeof setup !== 'object' || Array.isArray(setup) ||
+        setup.sessionId !== undefined && setup.sessionId !== thread)) throw new NativeSessionMismatch()
       if (!session.resumed_thread) thread = setup?.sessionId
-      if (typeof thread !== 'string' || !thread) throw new Error('原生 AGY 未返回有效会话编号。')
+      if (typeof thread !== 'string' || !thread.trim()) throw new Error('原生 AGY 未返回有效会话编号。')
       record('session.started', { thread_id: thread })
       if (failure) throw failure
       configOptions = setup?.configOptions ?? configOptions
@@ -554,6 +567,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
     // https://antigravity.google/docs/ide/extensions/acp/#work-with-the-agent
     primaryPromptId = conn.sequence + 1; acceptingGuidance = true
     session.submission?.('sending')
+    session.activity?.('running')
     const running = rpc('session/prompt', { sessionId: thread, prompt })
     // The dispatcher gates follow-up inputs on session.turn. Publish before waiting for the primary response.
     void running.catch(() => {}) // An observer can throw before we reach await running below.
@@ -600,7 +614,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
     const result = await running
     acceptingGuidance = false
     if (failure) throw failure
-    if (result?.sessionId !== undefined && result.sessionId !== thread) throw new Error('原生会话编号不匹配。')
+    if (result?.sessionId !== undefined && result.sessionId !== thread) throw new NativeSessionMismatch()
     if (result?.stopReason !== 'end_turn') throw new Error('原生 AGY 本轮未成功结束，未自动重试。')
     await Promise.all([...guiding])
     if (failure) throw failure

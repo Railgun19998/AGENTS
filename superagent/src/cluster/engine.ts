@@ -11,8 +11,9 @@ import { ApprovalSchema, AssignProjectSchema, chatOutputSchema, CreateTaskSchema
 import { referenceEntries } from './history.ts'
 import { permissionMode, type PermissionMode } from './workflow-permissions.ts'
 import { TaskDelivery } from './delivery.ts'
+import { hold, mergeHolds, readiness, repairTargets, replayProof, rounds, stalled, upstream } from './branch-scheduling.ts'
 import { fileRootId, fingerprint, locateFile } from './file-storage.ts'
-import { independentVerification, isApiRuntime, type NativeRecovery } from './model.ts'
+import { acceptanceText, independentVerification, isApiRuntime, type BlockedWorkItem, type PlanStep, type NativeRecovery } from './model.ts'
 export const MAX_AUTO_REWORK = 3
 export type ReworkTarget = { step_id: string; instruction: string }
 type Reopen = (id: string, feedback: string, thread?: string, defer?: boolean) => void
@@ -46,7 +47,7 @@ export class ClusterCommands {
     return { task, ...(plan ? { plan } : {}),
       ...(plan?.previous_plan_id ? { previous_plan: r.plans.get(plan.previous_plan_id) } : {}),
       ...(plan?.previous_envelope_id ? { previous_envelope: r.envelopes.get(plan.previous_envelope_id) } : {}),
-      attachments: r.attachments.list(id, actor), delivery: this.delivery.state(id),
+      attachments: r.attachments.list(id, actor), delivery: this.delivery.detail(task),
       ...(task.envelope_id ? { envelope: r.envelopes.get(task.envelope_id) } : {}),
       ...(task.grant_id ? { grant: r.grants.get(task.grant_id) } : {}), approvals: r.approvals.list(id),
       events: includeEvents ? r.events.recent(id) : [], last_seq: r.events.lastSeq(includeEvents ? undefined : id),
@@ -55,6 +56,7 @@ export class ClusterCommands {
         const ticket = this.repo.tickets.get(ticketId)
         const agent = ticket?.cluster?.supplement?.binding.configuration.agent || task.envelope_id && r.envelopes.get(task.envelope_id)?.bindings?.find(binding => binding.step_id === ticket?.cluster?.stepId)?.configuration.agent
         return ticket?.cluster ? [{ id: ticket.id, title: ticket.title, role: ticket.cluster.role, attempts: ticket.assignments.length,
+          resumption: ticket.assignments.at(-1)?.native?.resumption,
           ...(agent ? { agent_id: agent.id, agent_name: agent.name } : {}),
           report: ticket.assignments.at(-1)?.report?.summary, blocks: ticket.assignments.at(-1)?.report?.blocks, runtime: ticket.assignments.at(-1)?.native?.runtime,
           ...(() => {
@@ -181,6 +183,8 @@ export class ClusterCommands {
       if (group.grant_id) this.records.grants.revoke(group.grant_id, this.now())
       for (const ticketId of group.ticket_ids) this.stopTicket(ticketId)
       delete group.rework
+      delete group.parallel_reworks
+      delete group.blocked_items
       group.ticket_ids = []; group.version++; group.stage = 'planning'
       delete group.paused
       group.previous_envelope_id = group.envelope_id ?? group.previous_envelope_id
@@ -315,6 +319,8 @@ export class ClusterCommands {
     this.delivery.invalidate(id, true, reused)
     delete group.previous_envelope_id
     delete group.rework
+    delete group.parallel_reworks
+    delete group.blocked_items
     group.ticket_ids = []; group.plan_id = plan.id; group.version++; group.stage = 'awaiting_plan_approval'
     delete group.envelope_id; delete group.grant_id; delete group.blocker
     this.event(group, 'plan.revised', { revision: plan.revision, hash: plan.hash })
@@ -459,7 +465,8 @@ export class ClusterCommands {
     })
   }
   private supplement(group: TaskGroup): NonNullable<Ticket['cluster']>['supplement'] {
-    if (!this.execution || group.stage !== 'verifying' || group.paused || group.mode === 'agent'
+    if (!this.execution || !(group.stage === 'verifying' || group.stage === 'waiting_input' &&
+      group.blocked_items?.some(item => item.kind === 'acceptance')) || group.paused || group.mode === 'agent'
       || !group.plan_id || !group.envelope_id || !group.grant_id) return
     const plan = this.records.plans.get(group.plan_id), envelope = this.records.envelopes.get(group.envelope_id)
     const grant = this.records.grants.get(group.grant_id)
@@ -467,8 +474,15 @@ export class ClusterCommands {
       || grant.plan_hash !== plan.hash || envelope.hash !== grant.envelope_hash || envelope.plan_hash !== plan.hash
       || this.repo.tickets.list().some(t => t.cluster?.taskGroupId === group.id && t.cluster.planHash === plan.hash && t.cluster.supplement)
       || !this.delivery.needsVerification(group)) return
-    const step: import('./model.ts').PlanStep = { id: randomUUID(), role: 'verifier', title: '独立补验',
-      acceptance: '核对全部候选成果的确定版本，逐项提交 checks。仅在宿主分配的 verify_scratch_dir 内独立编写运行测试，无临时区时保持只读。记录输入、预期、实际与复现方法。', depends_on: plan.steps.map(s => s.id), write_paths: [] }
+    const completed = new Set(group.ticket_ids.flatMap(id => {
+      const ticket = this.repo.tickets.get(id)
+      return ticket?.cluster?.planHash === plan.hash && ticket.ended?.outcome === 'completed' ? [ticket.cluster.stepId] : []
+    }))
+    const step: PlanStep = { id: randomUUID(), role: 'verifier', title: '独立补验',
+      acceptance: '核对当前候选成果的确定版本，逐项提交 checks。仅在宿主分配的 verify_scratch_dir 内独立编写运行测试，无临时区时保持只读。记录输入、预期、实际与复现方法。',
+      depends_on: plan.steps.filter(s => completed.has(s.id)).map(s => s.id),
+      acceptance_items: this.delivery.supplementItems(group), write_paths: [] }
+    if (!independentVerification(step)) return
     const reviewers = envelope.bindings?.filter(b => b.configuration.agent.role === 'verifier') ?? []
     if (new Set(reviewers.map(b => b.configuration.agent.id)).size > 1) return
     const binding = reviewers.length ? { ...reviewers[0]!, step_id: step.id } : this.execution.prepare({ ...plan, steps: [step] }, grant.scope)[0]
@@ -483,7 +497,7 @@ export class ClusterCommands {
     const request = VersionSchema.parse(input)
     return this.command(identity, 'verify:' + id, request, () => {
       const group = this.require(id, identity.actor)
-      this.check(group, request.expected_version, ['verifying'])
+      this.check(group, request.expected_version, ['verifying', 'waiting_input'])
       const supplement = this.supplement(group)
       if (!supplement) throw new ClusterError(409, 'verification_unavailable', '当前无法补验，请核查授权、成果、缺陷和补验次数。')
       this.createTickets(group, supplement)
@@ -500,7 +514,7 @@ export class ClusterCommands {
       const id = randomUUID(), decisionId = randomUUID(), at = this.now()
       const mandate: Ticket['mandate'] = { strength: 'explicit', policyVersion: `local:${plan.hash}`,
         basis: { via: 'addressed', addressed: 'direct', source: 'local', sender: group.owner },
-        actor: { source: 'local', id: group.owner }, scope: [plan.goal ?? group.goal, ...plan.constraints ?? [], step.title, '验收：' + step.acceptance].join('\n') }
+        actor: { source: 'local', id: group.owner }, scope: [plan.goal ?? group.goal, ...plan.constraints ?? [], step.title, '验收：' + acceptanceText(step)].join('\n') }
       const ticket: Ticket = { id, title: step.title, decisionId, mandate, channels: [], assignments: [], inputs: [], undelivered: [],
         createdAt: at, updatedAt: at, origin: { triggerId: group.trigger_id, triggerIds: [group.trigger_id] },
         cluster: { taskGroupId: group.id, stepId: step.id, role: step.role, planHash: plan.hash, supplement } }
@@ -526,6 +540,7 @@ export class ClusterCommands {
       const hadWork = group.ticket_ids.some(ticketId => this.repo.tickets.get(ticketId)?.assignments.some(assignment => assignment.state !== 'ended'))
       for (const ticketId of group.ticket_ids) this.stopTicket(ticketId)
       group.stage = this.execution && hadWork ? 'cancelling' : 'cancelled'
+      delete group.blocked_items
       if (group.planning && ['queued', 'running'].includes(group.planning.state)) group.planning.state = 'cancelled'
       group.version++; delete group.blocker
       delete group.paused
@@ -553,23 +568,49 @@ export class ClusterCommands {
     this.records.commands.add(actor, key, hash, { ...result, task: group, events: this.records.events.recent(id), last_seq: this.records.events.lastSeq() })
     return { deleted: id }
   }
-  /** Rechecked at every native Assignment creation, launch and follow-up delivery. Fail closed until M2 is verified. */
-  assertExecution(ticket: Ticket): void {
+  /** A deferred assignment also needs the current execution grant and pinned configuration. */
+  authorizeAssignment(ticket: Ticket) {
     const local = this.repo.triggers.get(ticket.origin.triggerId)?.source === 'local'
     if (!local && !ticket.cluster) return
     const group = ticket.cluster && this.records.groups.get(ticket.cluster.taskGroupId)
     if (group?.draining_assignments?.length) throw new ClusterError(409, 'previous_execution_pending', '旧版执行进程尚未确认退出。')
     const grant = group?.grant_id && this.records.grants.get(group.grant_id)
-    if (!group || !group.ticket_ids.includes(ticket.id) || !grant || grant.revoked_at || group.stage === 'cancelled'
+    if (!group || !group.ticket_ids.includes(ticket.id) || !grant || grant.revoked_at || grant.task_group_id !== group.id || group.stage === 'cancelled'
       || group.stage === 'cancelling' || ticket.cluster?.planHash !== grant.plan_hash) {
       throw new ClusterError(409, 'execution_not_authorized', '工作项没有有效的阶段确认与执行授权。')
     }
     const envelope = group.envelope_id && this.records.envelopes.get(group.envelope_id)
-    if (!envelope || envelope.hash !== grant.envelope_hash || envelope.plan_hash !== grant.plan_hash
+    const plan = group.plan_id && this.records.plans.get(group.plan_id)
+    if (!plan || plan.task_group_id !== group.id || plan.hash !== grant.plan_hash
+      || !envelope || envelope.task_group_id !== group.id || envelope.hash !== grant.envelope_hash || envelope.plan_hash !== grant.plan_hash
       || ticket.mandate.strength !== 'explicit' || ticket.mandate.policyVersion !== `local:${grant.plan_hash}`
       || !['waiting_input', 'running'].includes(group.stage)) throw new ClusterError(409, 'execution_not_authorized', '执行范围或工作项授权已经失效。')
     if (!this.execution) throw new ClusterError(409, 'runtime_unverified', DISPATCH_PENDING)
     this.execution.validate(ticket, envelope)
+    return { group, plan }
+  }
+
+  assertExecution(ticket: Ticket): void {
+    const scope = this.authorizeAssignment(ticket)
+    if (!scope) return
+    const { group, plan } = scope
+    if (group.paused) throw new ClusterError(409, 'execution_paused', '任务已暂停。')
+    const latest = this.repo.tickets.get(ticket.id)
+    if (ticket.ended || !latest || latest.ended || latest.assignments.at(-1)?.deferred ||
+      latest.assignments.at(-1)?.id !== ticket.assignments.at(-1)?.id)
+      throw new ClusterError(409, 'execution_not_authorized', '工作项执行尝试已失效。')
+    const current = latest.assignments.at(-1), previous = latest.assignments.at(-2)
+    if (current?.reworkFeedback && (!current.native || current.native.state === 'starting') &&
+      ['blocked', 'failed'].includes(previous?.report?.state ?? '')) {
+      const proof = replayProof(latest, id => this.execution?.recovery?.(id), latest.assignments.length - 2)
+      if (!proof || current.resumeThreadId !== proof.thread)
+        throw new ClusterError(409, 'unsafe_replay', '恢复前的文件或会话依据已变化，请核对后再决定。')
+    }
+    const step = ticket.cluster!.supplement?.step ?? plan.steps.find(s => s.id === ticket.cluster!.stepId)
+    if (!step) throw new ClusterError(409, 'execution_not_authorized', '计划中没有该工作项。')
+    if (!step.depends_on.length && !step.requires_acceptance?.length) return
+    const gate = readiness(group, plan, group.ticket_ids.map(id => this.repo.tickets.get(id)!), this.delivery, ticket)
+    if (!gate.ready) throw new ClusterError(409, 'dependency_pending', gate.holds[0]?.reason ?? '上游工作项尚未完成。')
   }
 
   private budget(group: TaskGroup) {
@@ -578,99 +619,113 @@ export class ClusterCommands {
   }
 
   private recovery(ticket: Ticket) {
-    const attempt = ticket.assignments.at(-1)!
-    const audit = this.execution?.recovery?.(attempt.id)
-    if (!audit?.tool_records_complete || !['none', 'local_verifiable'].includes(audit.side_effects)
-      || (audit.side_effects === 'local_verifiable' && (!attempt.native?.thread_id || isApiRuntime(attempt.native.runtime))))
+    const proof = replayProof(ticket, id => this.execution?.recovery?.(id))
+    if (!proof)
       throw new ClusterError(409, 'unsafe_replay', '工具记录不完整或操作结果不确定，请用户核对后决定。')
-    return audit
+    return proof.audit
   }
 
   private queue(ticket: Ticket, feedback: string, defer = true) {
     const attempt = ticket.assignments.at(-1), native = attempt?.native
-    const thread = native && !isApiRuntime(native.runtime) ? native.thread_id ??
-      (attempt && this.execution?.recovery?.(attempt.id)?.submission === 'not_sent' ? attempt.resumeThreadId : undefined) : undefined
+    const thread = stalled(ticket) ? replayProof(ticket, id => this.execution?.recovery?.(id))?.thread
+      : native && !isApiRuntime(native.runtime) ? native.thread_id : undefined
     this.reopen!(ticket.id, '先核对磁盘、已有状态和历史，跳过已完成操作。仅按原授权和写入范围执行。\n' + feedback, thread, defer)
   }
 
   private failures(group: TaskGroup) {
     const files = this.delivery.candidates(group.id)
-    return this.delivery.selectedChecks(group, files).filter(c => c.status === 'failed').map(check => ({
+    const checks = this.delivery.selectedChecks(group, files).filter(c => c.status === 'failed').map(check => ({
       check, file: files.find(file => file.id === check.artifact_id)!,
     }))
+    return [...new Map([...checks, ...this.delivery.failedScenarios(group)].map(item => [
+      JSON.stringify([item.file.id, item.check.ticket_id, item.check.method, item.check.evidence]), item,
+    ])).values()]
   }
 
-  reworkSteps(id: string, targets: ReworkTarget[], identity: CommandIdentity) {
-    return this.command(identity, 'rework:' + id, targets, () => {
+  reworkSteps(id: string, targets: ReworkTarget[], identity: CommandIdentity, sourceTicketId?: string) {
+    return this.command(identity, 'rework:' + id, sourceTicketId ? { targets, sourceTicketId } : targets, () => {
       const group = this.require(id, identity.actor)
       this.check(group, group.version, ['verifying', 'waiting_input'])
-      this.startRework(group, targets, false)
+      this.startRework(group, targets, false, sourceTicketId)
       return id
     })
   }
 
-  private startRework(group: TaskGroup, targets: ReworkTarget[], automatic: boolean) {
+  private startRework(group: TaskGroup, targets: ReworkTarget[], automatic: boolean, sourceTicketId?: string) {
     const plan = this.records.plans.get(group.plan_id!)!, budget = this.budget(group)
     if (budget.reworks >= MAX_AUTO_REWORK) throw new ClusterError(409, 'rework_limit', '已返工 3 轮，请用户决定后续处理。')
     const tickets = group.ticket_ids.map(id => this.repo.tickets.get(id)!)
-    const stalled = tickets.filter(t => !t.ended && t.assignments.length)
-    const failures = this.failures(group)
-    if (group.paused || !this.reopen || !targets.length || (!failures.length && !stalled.length)
+    const source = sourceTicketId && tickets.find(t => t.id === sourceTicketId)
+    const requested = new Set(targets.map(t => t.step_id))
+    const blocked = tickets.filter(t => stalled(t) && (sourceTicketId ? t.id === sourceTicketId : requested.has(t.cluster!.stepId)))
+    const failures = this.failures(group).filter(({ file }) =>
+      tickets.some(t => file.ticket_id === t.id && requested.has(t.cluster!.stepId)))
+    if (group.paused || !this.reopen || !targets.length || (!failures.length && !blocked.length)
+      || (sourceTicketId && !source)
       || new Set(targets.map(t => t.step_id)).size !== targets.length)
       throw new ClusterError(409, 'rework_unavailable', '当前没有可安全返工的工作项。')
-    for (const ticket of stalled) {
+    for (const ticket of blocked) {
       const a = ticket.assignments.at(-1)!
-      if (a.deferred) continue
-      if (a.report?.state !== 'blocked' || a.native?.state !== 'failed' || this.recovery(ticket).error_class !== 'unknown')
+      if (a.deferred || a.report?.state !== 'blocked' || a.native?.state !== 'failed' || this.recovery(ticket).error_class !== 'unknown')
         throw new ClusterError(409, 'rework_unavailable', '运行中或运行时故障不能通过返工重放。')
     }
+    const allowed = new Set(blocked.flatMap(ticket => repairTargets(plan, tickets, ticket)))
+    if (!blocked.length) for (const { file } of failures) allowed.add(this.repo.tickets.get(file.ticket_id)!.cluster!.stepId)
     const selected = targets.map(target => {
       const step = plan.steps.find(s => s.id === target.step_id)
       const ticket = tickets.find(t => t.cluster?.stepId === target.step_id)
-      if (!step || independentVerification(step) || !ticket?.assignments.length || ticket.cluster?.supplement
+      if (!step || !allowed.has(step.id) || independentVerification(step) || !ticket?.assignments.length || ticket.cluster?.supplement
+        || !(ticket.ended?.outcome === 'completed' || blocked.includes(ticket))
         || ticket.cluster?.planHash !== plan.hash || ticket.assignments.at(-1)?.deferred
         || typeof target.instruction !== 'string' || !target.instruction.trim()
         || Object.keys(target).some(key => !['step_id', 'instruction'].includes(key)))
         throw new ClusterError(409, 'invalid_rework_target', '仅能指挥当前计划内已执行的制作步骤。')
       return ticket
     })
-    const feedback = [group.rework?.feedback ?? '修复及复测均须覆盖以下缺陷，记录关键输入、预期结果、实际结果与复现方法。',
-      ...stalled.map(t => t.assignments.at(-1)?.report?.summary ?? ''),
+    const reopening = new Set([...selected, ...blocked])
+    const active = rounds(group)
+    const prior = active.find(r => [...reopening].some(t => r.processed.includes(t.id)))
+    const feedback = [prior?.feedback ?? '修复及复测均须覆盖以下缺陷，记录关键输入、预期结果、实际结果与复现方法。',
+      ...blocked.map(t => t.assignments.at(-1)?.report?.summary ?? ''),
       ...failures.map(({ file, check }) => JSON.stringify({ file: file.path ?? file.name, method: check.method, evidence: check.evidence,
         summary: this.repo.tickets.get(check.ticket_id)?.assignments.at(-1)?.report?.summary })),
       ...targets.map(t => t.step_id + '：' + t.instruction)].join('\n')
     group.stage = 'running'
     delete group.blocker
-    const prior = group.rework
     const candidates = this.delivery.candidates(group.id)
-    group.rework = { plan_hash: plan.hash, feedback, before: prior?.before ?? candidates.map(f => f.id),
+    const round = { plan_hash: plan.hash, feedback, before: prior?.before ?? candidates.map(f => f.id),
       invalidated: prior?.invalidated ?? candidates.filter(f => f.file?.invalidated_at).map(f => f.id),
-      processed: [...new Set([...selected, ...stalled].map(t => t.id))],
-      reviewers: prior?.reviewers ?? failures.map(f => f.check.ticket_id) }
+      processed: [...reopening].map(t => t.id),
+      reviewers: [...new Set([...(prior?.reviewers ?? []), ...failures.map(f => f.check.ticket_id)])] }
+    group.rework = round
+    group.parallel_reworks = active.filter(r => r !== prior)
+    if (!group.parallel_reworks.length) delete group.parallel_reworks
     budget.reworks++
     group.version++
-    this.event(group, 'execution.rework', { automatic, round: budget.reworks, steps: targets.map(t => t.step_id) })
+    this.event(group, 'execution.rework', { automatic, round: budget.reworks, steps: targets.map(t => t.step_id),
+      source_ticket_id: sourceTicketId, reviewers: round.reviewers, artifact_ids: failures.map(f => f.file.id) })
     this.delivery.invalidate(group.id)
-    for (const ticket of new Set([...selected, ...stalled])) {
+    for (const ticket of reopening) {
       if (!ticket.assignments.at(-1)?.deferred) this.queue(ticket, feedback)
     }
     this.dispatch(group.id)
   }
 
   // Compare each completed frontier with its pre-repair versions before invalidating descendants.
-  private advanceRework(group: TaskGroup, tickets: Ticket[]) {
-    const round = group.rework!
-    if (tickets.some(t => round.processed.includes(t.id) && !t.ended)) return false
+  private advanceRework(group: TaskGroup, tickets: Ticket[]): boolean {
+    const active = rounds(group)
+    const round = active.find(r => !tickets.some(t => r.processed.includes(t.id) && !t.ended))
+    if (!round) return false
     const plan = this.records.plans.get(group.plan_id!)!
     const state = this.delivery.state(group.id)
     const before = state.artifacts.filter(f => round.before.includes(f.id))
     const current = this.delivery.candidates(group.id)
-    const changed = current.filter(f => !before.some(b => b.source_key === f.source_key && b.sha256 === f.sha256))
+    const changed = current.filter(f => round.processed.includes(f.ticket_id) && !before.some(b => b.source_key === f.source_key && b.sha256 === f.sha256))
     const affected = tickets.filter(t => {
-      if (!t.ended || round.processed.includes(t.id)) return false
+      if (!t.ended || active.some(r => r.processed.includes(t.id))) return false
       const step = t.cluster!.supplement?.step ?? plan.steps.find(s => s.id === t.cluster!.stepId)!
       if (independentVerification(step) && (round.reviewers.includes(t.id) || state.checks.some(c =>
-        c.assignment_id === t.assignments.at(-1)?.id && before.some(b => b.id === c.artifact_id && !current.some(f => f.id === b.id))))) return true
+        c.assignment_id === t.assignments.at(-1)?.id && before.some(b => round.processed.includes(b.ticket_id) && b.id === c.artifact_id && !current.some(f => f.id === b.id))))) return true
       return changed.some(file => {
         const source = tickets.find(other => other.id === file.ticket_id)?.cluster?.stepId
         if (!source) return false
@@ -679,18 +734,23 @@ export class ClusterCommands {
           : step.depends_on.includes(source)
       })
     })
-    const producers = affected.filter(t => !t.cluster?.supplement && !independentVerification(plan.steps.find(s => s.id === t.cluster?.stepId)))
-    const pending = new Set(producers.map(t => t.cluster!.stepId))
-    const visited = new Set<string>()
-    const hasPendingAncestor = (id: string): boolean => {
-      if (visited.has(id)) return false
-      const blocked = plan.steps.find(s => s.id === id)!.depends_on.some(dep => pending.has(dep) || hasPendingAncestor(dep))
-      if (!blocked) visited.add(id)
-      return blocked
+    if (!affected.length) {
+      const remaining = active.filter(r => r !== round)
+      group.rework = remaining.shift()
+      if (!group.rework) delete group.rework
+      if (remaining.length) group.parallel_reworks = remaining
+      else delete group.parallel_reworks
+      return !!group.rework && this.advanceRework(group, tickets)
     }
-    const producer = producers.find(t => !hasPendingAncestor(t.cluster!.stepId))
-    if (!affected.length) { delete group.rework; return false }
-    for (const ticket of producer ? [producer] : affected) {
+    // Re-verify an upstream stage before a downstream producer that requires
+    // both that stage and the changed file. Otherwise it would wait on itself.
+    const pending = new Set(affected.map(t => t.cluster!.stepId))
+    const frontier = affected.filter(ticket => {
+      const step = ticket.cluster!.supplement?.step ?? plan.steps.find(s => s.id === ticket.cluster!.stepId)!
+      return ![...upstream(plan, step)].some(id => pending.has(id))
+    })
+    const producers = frontier.filter(t => !t.cluster?.supplement && !independentVerification(plan.steps.find(s => s.id === t.cluster?.stepId)))
+    for (const ticket of producers.length ? producers : frontier) {
       this.queue(ticket, round.feedback)
       round.processed.push(ticket.id)
     }
@@ -705,11 +765,19 @@ export class ClusterCommands {
       this.check(group, group.version, ['waiting_input', 'verifying'])
       if (group.paused || !ticketIds.length || new Set(ticketIds).size !== ticketIds.length || !this.reopen)
         throw new ClusterError(409, 'resume_unavailable', '任务已暂停或恢复目标无效。')
+      const grant = group.grant_id && this.records.grants.get(group.grant_id)
+      if (!grant || grant.revoked_at || grant.task_group_id !== group.id ||
+        this.records.plans.get(group.plan_id!)?.hash !== grant.plan_hash ||
+        this.records.envelopes.get(group.envelope_id!)?.hash !== grant.envelope_hash)
+        throw new ClusterError(409, 'execution_not_authorized', '当前执行授权已失效，不能恢复。')
       const counts = this.budget(group).recoveries
       const tickets = ticketIds.map(key => {
         const ticket = group.ticket_ids.includes(key) && this.repo.tickets.get(key)
-        if (!ticket || ticket.ended || !['blocked', 'failed'].includes(ticket.assignments.at(-1)?.report?.state ?? ''))
+        if (!ticket || ticket.cluster?.planHash !== grant.plan_hash || !stalled(ticket))
           throw new ClusterError(409, 'not_stalled', '目标工作项未受阻。')
+        const gate = readiness(group, this.records.plans.get(group.plan_id!)!,
+          group.ticket_ids.map(id => this.repo.tickets.get(id)!), this.delivery, ticket)
+        if (!gate.ready) throw new ClusterError(409, 'dependency_pending', '依赖未恢复，暂不能恢复此工作项。')
         const audit = this.recovery(ticket)
         if (audit.error_class !== 'transient') throw new ClusterError(409, 'not_transient', '非瞬时故障，请用户核查。')
         if (audit.startup_retry_handled) throw new ClusterError(409, 'recovery_limit', '启动阶段已处理自动重试，请用户核查后手动恢复。')
@@ -731,6 +799,7 @@ export class ClusterCommands {
       checkLive?.()
       const now = this.require(id, identity.actor)
       if (now.version !== snapshot.group.version || now.paused || now.grant_id !== snapshot.group.grant_id
+        || this.records.grants.get(now.grant_id!)?.revoked_at
         || snapshot.tickets.some(({ ticket }) => this.repo.tickets.get(ticket.id)?.assignments.at(-1)?.id !== ticket.assignments.at(-1)?.id))
         throw new ClusterError(409, 'recovery_interrupted', '任务已变化，取消自动恢复。')
     }
@@ -744,16 +813,19 @@ export class ClusterCommands {
       group.stage = 'running'; delete group.blocker; group.version++
       for (const { ticket } of tickets) counts[ticket.id] = (counts[ticket.id] ?? 0) + 1
       this.event(group, 'execution.auto_resumed', { ticketIds, reason, delay })
-      for (const { ticket } of tickets) this.queue(ticket, [group.rework?.feedback, '瞬时故障恢复：' + reason].filter(Boolean).join('\n'), false)
+      for (const { ticket } of tickets) this.queue(ticket, [rounds(group).find(r => r.processed.includes(ticket.id))?.feedback,
+        '瞬时故障恢复：' + reason].filter(Boolean).join('\n'), false)
       this.dispatch(id)
       return id
     }))
   }
 
-  private blockPreflight(group: TaskGroup, error: unknown) {
+  private blockPreflight(group: TaskGroup, error: unknown, ticket: Ticket) {
     group.stage = 'waiting_input'; group.blocker = error instanceof ClusterError ? error.message : '原生运行时预检失败，请检查已确认配置。'
+    const plan = this.records.plans.get(group.plan_id!)!
+    group.blocked_items = mergeHolds([...(group.blocked_items ?? []), hold(plan, ticket, 'preflight', group.blocker)])
     group.version++; this.event(group, 'execution.blocked', { reason: group.blocker, code: error instanceof ClusterError ? error.code : 'preflight_failed',
-      plan_id: group.plan_id, grant_id: group.grant_id, phase: 'preflight' })
+      plan_id: group.plan_id, grant_id: group.grant_id, ticket_id: ticket.id, phase: 'preflight' })
     this.execution?.blocked?.(group)
   }
 
@@ -767,7 +839,8 @@ export class ClusterCommands {
     if (!group || !group.ticket_ids.includes(ticketId) || group.paused || !['running', 'waiting_input'].includes(group.stage)) return
     assignment.deferred = true
     this.repo.tickets.save(ticket)
-    if (failure) this.blockPreflight(group, failure.error)
+    if (failure?.error instanceof ClusterError && failure.error.code === 'dependency_pending') this.dispatch(group.id)
+    else if (failure) this.blockPreflight(group, failure.error, ticket)
   }
 
   /** Dispatch dependencies only after their native work items have ended successfully. */
@@ -777,30 +850,40 @@ export class ClusterCommands {
     if (group.draining_assignments?.length) return
     delete group.dispatch_pending
     const tickets = group.ticket_ids.map(ticketId => this.repo.tickets.get(ticketId)!)
-    const stalled = tickets.find(ticket => !ticket.ended && ['blocked', 'failed'].includes(ticket.assignments.at(-1)?.report?.state ?? ''))
-    if (stalled) {
-      group.stage = stalled.cluster?.supplement ? 'verifying' : 'waiting_input'; group.blocker = stalled.assignments.at(-1)!.report!.summary
-      this.records.groups.save(group); return
-    }
+    const plan = this.records.plans.get(group.plan_id!)!
     const done = tickets.every(ticket => ticket.ended?.outcome === 'completed')
-    const failures = done ? this.failures(group) : []
-    const mayReopen = !!group.rework || (failures.length > 0 && this.budget(group).reworks < MAX_AUTO_REWORK)
-    try { for (const ticket of tickets.filter(ticket => !ticket.ended || mayReopen)) this.assertExecution(ticket) }
-    catch (error) { this.blockPreflight(group, error); return }
-    if (group.rework && this.advanceRework(group, tickets)) return
-    if (done) {
-      if (failures.length && this.budget(group).reworks < MAX_AUTO_REWORK && failures.every(({ file }) => {
+    const grant = group.grant_id && this.records.grants.get(group.grant_id)
+    const legacyDelivery = done && group.stage === 'awaiting_delivery_approval'
+    if (!legacyDelivery && (!grant || grant.revoked_at || grant.task_group_id !== group.id ||
+      plan.hash !== grant.plan_hash || this.records.envelopes.get(group.envelope_id!)?.hash !== grant.envelope_hash)) {
+      if (tickets.length) this.blockPreflight(group, new ClusterError(409, 'execution_not_authorized',
+        '执行授权失效，不能派工、返工或自动交付。'), tickets.find(t => !t.ended) ?? tickets[0]!)
+      return
+    }
+    const failures = this.failures(group)
+    if (!legacyDelivery && group.rework && this.advanceRework(group, tickets)) return
+    // A failed verifier may itself gate a downstream ticket. Waiting for every ticket
+    // before repairing that verifier's input would deadlock the plan.
+    if (!legacyDelivery && failures.length && this.budget(group).reworks < MAX_AUTO_REWORK) {
+      const active = rounds(group)
+      const safe = failures.filter(({ file, check }) => {
         const source = tickets.find(t => t.id === file.ticket_id)
         if (!source?.cluster || source.cluster.supplement || source.cluster.planHash !== file.plan_hash
           || !this.delivery.completedSource(source, file)) return false
-        const steps = this.records.plans.get(group.plan_id!)!.steps
-        const owners = steps.filter(s => file.path && s.output_files?.some(p => win32.normalize(p).toLowerCase() === win32.normalize(file.path!).toLowerCase()))
+        if (active.some(r => r.processed.includes(source.id) || r.reviewers.includes(check.ticket_id))) return false
+        if (tickets.some(t => !t.ended && !stalled(t) && t.assignments.length && !t.assignments.at(-1)?.deferred &&
+          upstream(plan, t.cluster!.supplement?.step ?? plan.steps.find(s => s.id === t.cluster!.stepId)!).has(source.cluster!.stepId))) return false
+        const owners = plan.steps.filter(s => file.path && s.output_files?.some(p => win32.normalize(p).toLowerCase() === win32.normalize(file.path!).toLowerCase()))
         return !owners.length || owners.length === 1 && owners[0]!.id === source.cluster.stepId
-      })) {
-        const steps = new Set(failures.map(f => this.repo.tickets.get(f.file.ticket_id)!.cluster!.stepId))
+      })
+      if (safe.length) {
+        const steps = new Set(safe.map(f => this.repo.tickets.get(f.file.ticket_id)!.cluster!.stepId))
         this.startRework(group, [...steps].map(step_id => ({ step_id, instruction: '修复本步骤的验收缺陷。' })), true)
         return
       }
+    }
+    if (done) {
+      delete group.blocked_items
       group.stage = 'verifying'; group.version++
       try {
         group.blocker = failures.length && this.budget(group).reworks >= MAX_AUTO_REWORK
@@ -815,22 +898,42 @@ export class ClusterCommands {
         appendMemory(this.repo.memory, { task_group_id: id, scope: '', key: 'delivery-status:' + manifest.hash,
           kind: 'delivery.status', actor: 'host', trust: 'context', at: this.now(), source_ids: [],
           content: JSON.stringify({ stage: 'completed', verification: manifest.verification ?? 'passed', manifest }) })
-        this.event(group, 'delivery.completed', { hash: manifest.hash, verification: manifest.verification ?? 'passed', automatic: true })
+        this.event(group, 'delivery.completed', { hash: manifest.hash, verification: manifest.verification ?? 'passed', scope: manifest.scope, automatic: true })
       }
       this.event(group, 'execution.finished'); return
     }
-    group.stage = 'running'; delete group.blocker
-    const plan = this.records.plans.get(group.plan_id!)!
-    this.records.groups.save(group)
+    const holds: BlockedWorkItem[] = (group.blocked_items ?? []).filter(b => b.kind === 'preflight')
+    const ready: Ticket[] = []
+    const refusals: { ticket: Ticket; error: unknown }[] = []
     for (const ticket of tickets) {
-      const step = ticket.cluster?.supplement?.step ?? plan.steps.find(step => step.id === ticket.cluster?.stepId)!
-      if (!ticket.ended && (!ticket.assignments.length || ticket.assignments.at(-1)?.deferred) && step.depends_on.every(dependency =>
-        tickets.find(item => item.cluster?.stepId === dependency)?.ended?.outcome === 'completed')) this.launchTicket?.(ticket.id)
+      if (ticket.ended || holds.some(b => b.kind === 'preflight' && b.ticket_id === ticket.id)) continue
+      if (stalled(ticket)) {
+        holds.push(hold(plan, ticket, 'worker', ticket.assignments.at(-1)!.report!.summary))
+        continue
+      }
+      if (ticket.assignments.length && !ticket.assignments.at(-1)?.deferred) continue
+      const gate = readiness(group, plan, tickets, this.delivery, ticket)
+      holds.push(...gate.holds)
+      if (!gate.ready) continue
+      try { this.authorizeAssignment(ticket); ready.push(ticket) }
+      catch (error) { refusals.push({ ticket, error }) }
     }
-    group.version++; this.event(group, 'execution.scheduled')
+    const blockers = mergeHolds(holds)
+    if (blockers.length) {
+      group.blocked_items = blockers
+      group.stage = tickets.every(t => t.ended || t.cluster?.supplement && stalled(t)) ? 'verifying' : 'waiting_input'
+      group.blocker = failures.length && this.budget(group).reworks >= MAX_AUTO_REWORK
+        ? '已返工 3 轮，独立验收仍未通过，请用户决定后续处理。' : blockers[0]!.reason
+    } else {
+      group.stage = 'running'; delete group.blocker; delete group.blocked_items
+    }
+    group.version++
+    this.event(group, 'execution.scheduled', { ready: ready.map(t => t.cluster!.stepId), blocked_items: blockers })
+    for (const { ticket, error } of refusals) this.blockPreflight(group, error, ticket)
+    for (const ticket of ready) this.launchTicket?.(ticket.id)
   }
   /** Called only by the native dispatcher while this exact assignment is authorized. */
-  recordOutput(ticketId: string, assignmentId: string, output: { summary: string; delivery?: unknown; blocks?: import('./visual-model.ts').VisualBlock[] }): void {
+  recordOutput(ticketId: string, assignmentId: string, output: { summary: string; delivery?: unknown; blocks?: import('./visual-model.ts').VisualBlock[]; verification?: import('./verification-window.ts').VerificationWindow }): void {
     const ticket = this.repo.tickets.get(ticketId)
     if (!ticket?.cluster || ticket.assignments.at(-1)?.id !== assignmentId || ticket.assignments.at(-1)?.deferred || ticket.ended) throw new ClusterError(409, 'delivery_source_expired', '成果来源工作项已失效。')
     this.assertExecution(ticket)
@@ -854,6 +957,7 @@ export class ClusterCommands {
         const native = assignment.native
         if (!native || !['starting', 'running'].includes(native.state)) continue
         native.state = 'interrupted'
+        if (native.resumption === 'requested') native.resumption = 'unconfirmed'
         native.error = '停止期间未能确认原生会话退出，请核对原生会话和文件。未自动重发。'
         interrupted.push(assignment.id)
       }
@@ -870,16 +974,18 @@ export class ClusterCommands {
       this.check(group, request.expected_version, ['waiting_input'])
       if (!this.execution) throw new ClusterError(409, 'runtime_unverified', DISPATCH_PENDING)
       const tickets = group.ticket_ids.map(ticketId => this.repo.tickets.get(ticketId)!)
-      for (const ticket of tickets.filter(ticket => !ticket.ended)) this.assertExecution(ticket)
-      const stalled = tickets.filter(ticket => !ticket.ended && ['blocked', 'failed'].includes(ticket.assignments.at(-1)?.report?.state ?? ''))
-      for (const ticket of stalled) if (!ticket.assignments.at(-1)?.native?.thread_id && !(group.paused && !ticket.assignments.at(-1)?.native))
+      for (const ticket of tickets.filter(ticket => !ticket.ended)) this.authorizeAssignment(ticket)
+      const blocked = tickets.filter(stalled)
+      for (const ticket of blocked) if (!ticket.assignments.at(-1)?.native?.thread_id && !(group.paused && !ticket.assignments.at(-1)?.native))
         throw new ClusterError(409, 'native_reference_missing', '缺少可核对的原生会话编号；请检查已有操作后交给总控重新规划。')
       delete group.paused
+      delete group.blocked_items
       group.stage = 'running'; group.version++; delete group.blocker; this.event(group, 'execution.resuming')
-      for (const ticket of stalled) {
+      for (const ticket of blocked) {
         const thread = ticket.assignments.at(-1)!.native?.thread_id
         const retried = this.retryTicket!(ticket.id)
-        if (group.rework) retried.assignments.at(-1)!.reworkFeedback = group.rework.feedback
+        const repair = rounds(group).find(r => r.processed.includes(ticket.id))
+        if (repair) retried.assignments.at(-1)!.reworkFeedback = repair.feedback
         if (thread && !isApiRuntime(ticket.assignments.at(-1)!.native!.runtime)) retried.assignments.at(-1)!.resumeThreadId = thread
         this.repo.tickets.save(retried)
       }

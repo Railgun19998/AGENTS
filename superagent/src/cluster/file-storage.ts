@@ -12,6 +12,7 @@ export interface FileMetadata extends FileLocator {
   /** Once invalidated, historical checks cannot be revived by restoring old bytes. */
   invalidated_at?: string
   observed_identity?: string
+  object_id?: string
 }
 const blocked = /^(?:\.env(?:\..*)?|\.git|\.ssh|\.aws|\.codex|\.agents|\.npmrc|\.pypirc)$/i
 export const fileRootId = (directory: string, kind: FileRoot['kind']) => `${kind}:${createHash('sha256').update(canonical(directory)).digest('hex')}`
@@ -80,4 +81,9 @@ export function fileError(error: unknown): ClusterError {
 export const fileIdentity = (path: string): string => {
   const stat = lstatSync(path)
   return [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(':')
+}
+/** Object identity is deliberately independent of timestamps that a metadata-only touch can change. */
+export const fileObjectId = (path: string): string => {
+  const stat = lstatSync(path, { bigint: true })
+  return [stat.dev, stat.ino, stat.birthtimeNs].join(':')
 }

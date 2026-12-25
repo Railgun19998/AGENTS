@@ -74,7 +74,7 @@ export function serveAgy(scenario, args, auditPath) {
       const incomplete = scenario === 'partial-always' || scenario === 'partial-once' && message.method === 'session/new'
       if (scenario.startsWith('partial-') && sessionId !== 'native-cli') process.exit(51)
       const modes = incomplete || scenario === 'missing-auto' ? ['default', 'plan'] : ['default', 'auto', 'plan']
-      send({ id: message.id, result: { ...message.method === 'session/new' ? { sessionId } : {},
+      send({ id: message.id, result: { ...message.method === 'session/new' ? { sessionId } : scenario === 'resume-invalid-id' ? { sessionId: '' } : {},
         ...scenario === 'empty-modes' ? {} : { modes: { currentModeId: 'default', availableModes: modes.map(id => ({ id, name: id })) } },
         models: { availableModels: incomplete ? [] : [{ modelId: 'fixture' }] }, configOptions } })
     } else if (message.method === 'session/set_mode') {

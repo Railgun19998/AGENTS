@@ -242,6 +242,21 @@ it('shows the exact business intent, revision impact, bindings and effective per
     expect(container.textContent).toContain(text)
   expect(container.textContent).not.toContain('private-instructions')
 })
+it('A5 identifies changes to real-world gates and deferrals in the approval comparison before dispatch', async () => {
+  const plan: PlanRevision = { id: 'plan', task_group_id: 'task', revision: 2, hash: 'new-plan', created_at: '2026-12-25',
+    steps: [{ id: 'make', title: '制作', role: 'executor', acceptance: '导出', depends_on: [] },
+      { id: 'check', title: '验收', role: 'verifier', acceptance: '核对导出', depends_on: ['make'],
+        acceptance_items: [{ id: 'offline', outcome: '离线核对' }, { id: 'device', outcome: '导出一致', required_environment: 'device',
+          defer: { condition: '借到真机后复验', owner: 'verifier', due_step: 'ship' } }] },
+      { id: 'ship', title: '交付', role: 'executor', acceptance: '发布包', depends_on: ['check'], requires_acceptance: ['device'] }] }
+  const envelope: ExecutionEnvelope = { id: 'scope', task_group_id: 'task', plan_hash: plan.hash, hash: 'scope', created_at: plan.created_at,
+    runtime: 'agent_profiles', working_directory: 'C:\\Projects\\exports', tools: ['native'], max_workers: 2, external_data: '仅脱敏样例' }
+  const prior = { ...plan, revision: 1, hash: 'old-plan', steps: plan.steps.map(({ acceptance_items, requires_acceptance, ...step }) => step) }
+  await act(async () => root.render(<PlanReview detail={{ plan, envelope, previous_plan: prior, previous_envelope: envelope }} />))
+  for (const text of ['调整 check（验收场景）', '调整 ship（启动条件）', '离线核对（必要）', '导出一致 · 真机（可后补',
+    '借到真机后复验', '负责人 verifier', '截至 ship', '启动前须实测通过 device'])
+    expect(container.textContent).toContain(text)
+})
 it('freezes the reviewed hash and disables approval when another client changes the version', async () => {
   const identity = (key: string) => ({ actor: LOCAL_OWNER, idempotency_key: key })
   const created = host.engine.createTaskGroup({ title: '并发确认', goal: '版本必须确定' }, identity('create'))

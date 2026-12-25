@@ -56,6 +56,7 @@ if (process.send) process.on('message', async (message: any) => {
     const adapter = new DshInProcess({ apiKey: () => message.key, sessionsDirectory: message.sessionsDirectory, timeout_ms: message.timeout_ms })
     // JSON IPC does not carry the host envelope symbol. Restore it only from the parent's explicit marker.
     const schema = message.hostEnvelope === true ? markHostEnvelope(message.schema) : message.schema
+    let lastProgress = -Infinity
     const result = await adapter.run(message.role, message.input, schema, abort.signal,
       { ...message.configuration,
         on_progress: progress.push,
@@ -64,6 +65,13 @@ if (process.send) process.on('message', async (message: any) => {
         ...(message.configuration?.text_session ? { text_session: { ...message.configuration.text_session, started: (id: string) => send({ type: 'text-session', id }) } } : {}),
         on_token_usage: (usage: unknown) => send({ type: 'usage', usage }) },
       message.session ? { ...message.session, event: (event: string, data: unknown, thread_id?: string) => send({ type: 'event', event, data, thread_id }),
+        activity: message.timedWorker ? (kind: string) => {
+          if (kind === 'progress') {
+            if (performance.now() - lastProgress < 1000) return
+            lastProgress = performance.now()
+          }
+          send({ type: 'activity', kind })
+        } : undefined,
         request: (method: string, params: Record<string, unknown>) => new Promise((resolve, reject) => {
           if (abort.signal.aborted) { reject(new Error('权限请求已取消')); return }
           const id = randomUUID(); requests.set(id, { resolve, reject }); send({ type: 'request', id, method, params })

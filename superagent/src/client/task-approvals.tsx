@@ -5,7 +5,7 @@ import { usePanel } from './provider.tsx'
 import { Button, Icon, Input, Modal, Select } from './controls.tsx'
 import { Message, useMutation } from './cluster-actions.tsx'
 import { roleName } from '../cluster/configuration-model.ts'
-import { independentVerification, taskTitle, writePaths, type ExecutionScope, type NativeRequest, type PlanRevision, type TaskGroupDetail } from '../cluster/model.ts'
+import { acceptanceText, independentVerification, taskTitle, writePaths, type ExecutionScope, type NativeRequest, type PlanRevision, type TaskGroupDetail } from '../cluster/model.ts'
 import { hasIndependentReview } from './task-delivery.tsx'
 import { projectEnvironmentLabel } from './project-environment.tsx'
 import { permissionLabel } from '../cluster/workflow-permissions.ts'
@@ -105,6 +105,7 @@ function PlanChanges({ detail, plan }: { detail: ReviewData; plan: PlanRevision 
     else if (diff(step, old)) {
       const fields = []
       for (const [key, name] of [['title', '步骤'], ['role', '角色'], ['agent_id', '成员'], ['depends_on', '依赖'], ['acceptance', '验收'],
+        ['acceptance_items', '验收场景'], ['requires_acceptance', '启动条件'],
         ['input_files', '输入'], ['output_files', '输出'], ['write_paths', '写入'], ['reuse_artifact_ids', '复用'], ['references', '历史引用']] as const)
         if (diff(step[key], old[key])) fields.push(name)
       if (fields.length) changed.push(`调整 ${step.id}（${fields.join('、')}）`)
@@ -118,7 +119,7 @@ function PlanChanges({ detail, plan }: { detail: ReviewData; plan: PlanRevision 
     <details><summary>对照上一版</summary>
       <PlanOverview detail={{ plan: prior, envelope: previous }} />
       {prior.steps.map(step => <div key={step.id}>
-        <p>{step.id} · {step.title} · {step.agent_id ?? roleName(step.role)} · {step.acceptance}</p>
+        <p className="fc-preserve">{step.id} · {step.title} · {step.agent_id ?? roleName(step.role)} · {acceptanceText(step)}</p>
         {!!step.depends_on.length && <p>依赖 · {step.depends_on.join('、')}</p>}
         {!!step.input_files?.length && <p>输入 · {step.input_files.map(file => file.path + '（' + file.from_step + '）').join('、')}</p>}
         {!!step.output_files?.length && <p>输出 · {step.output_files.join('、')}</p>}
@@ -163,7 +164,7 @@ export function PlanReview({ detail }: { detail: ReviewData }) {
           return artifact ? `${artifact.name}（版本 ${artifact.revision}）` : id
         }).join('、')}</p>}
         {!!step.references?.length && <details><summary>历史引用</summary>{step.references.map((ref, i) => <p key={i}>{ref.source_task_id} · #{ref.source_ids.join('、')} · {ref.text}</p>)}</details>}
-        <p className="fc-plan-modal-acceptance fc-preserve"><span>验收标准 · </span>{step.acceptance}</p>
+        <p className="fc-plan-modal-acceptance fc-preserve"><span>验收标准 · </span>{acceptanceText(step)}</p>
       </li>
     })}</ol>
     <details className="fc-hash"><summary>计划与执行范围指纹</summary><code>{plan.hash}{'\n'}{envelope.hash}</code></details>

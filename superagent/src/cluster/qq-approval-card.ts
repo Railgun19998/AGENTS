@@ -1,6 +1,6 @@
 /** Deterministic approval presentation. Frozen domain objects remain authoritative. */
 import type { TaskGroupDetail, ExecutionScope } from './model.ts'
-import { independentVerification } from './model.ts'
+import { acceptanceText, independentVerification } from './model.ts'
 import { roleName } from './configuration-model.ts'
 import { permissionLabel } from './workflow-permissions.ts'
 
@@ -32,7 +32,7 @@ export function stageApprovalCard(detail: TaskGroupDetail, stage: 'plan' | 'exec
     for (const [i, step] of plan.steps.entries()) {
       const binding = envelope?.bindings?.find(binding => binding.step_id === step.id)?.configuration.agent
       blocks.push([`步骤 ${i + 1}：${step.title}`, `执行者：${binding?.name ?? ((step.agent_id && agentName(step.agent_id)) || roleName(step.role))}`,
-        `依赖：${step.depends_on.map(index).join('、') || '无'}`, `验收标准：${step.acceptance}`].join('\n'))
+        `依赖：${step.depends_on.map(index).join('、') || '无'}`, `验收标准：${acceptanceText(step)}`].join('\n'))
       for (const reference of step.references ?? []) blocks.push(`步骤 ${i + 1} 的参考要求：${reference.text}`)
     }
   }

@@ -38,6 +38,10 @@ export function inlineDelivery(files: ModelAttachment[] = []): AttachmentDeliver
   return delivered
 }
 
+/** Stops a requested continuation when a native event points at a different session. */
+export class NativeSessionMismatch extends Error {
+  constructor() { super('原生会话编号不匹配。') }
+}
 /** Only a host-side setup check can attest that the prompt has not been submitted. */
 export class BeforePromptTimeout extends Error {
   constructor(message: string, readonly startupRetryHandled = false) { super(message) }
@@ -52,6 +56,9 @@ export class NativeProviderFailure extends Error {
 }
 
 export interface NativeSession {
+  /** Host-managed formal work only. Transport heartbeats, diagnostics and display text cannot call this. */
+  activity?: (kind: import('../execution-clock.ts').ExecutionActivity, key?: string) => void
+  assertWork?: () => void
   /** Host-only lifecycle signal, never inferred from CLI text or tool output. */
   submission?: (stage: 'starting' | 'sending' | 'accepted') => void
   /** Host-selected task/conversation/assignment identity for immutable native rule versions. */
