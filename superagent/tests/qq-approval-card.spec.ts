@@ -59,6 +59,19 @@ it('shows omitted independent acceptance in both the plan overview and its full 
   expect(card.summary).toContain('本轮未安排独立验收。')
   expect(approvalPages(card).pages.join('\n')).toContain('本轮未安排独立验收。')
 })
+it('describes the controller-approved revision and strict session requirement without assigning downstream work', () => {
+  const current = detail()
+  const plan = current.plan!
+  plan.revision = 2
+  plan.baseline = plan.steps.map(s => ({ step_id: s.id, ticket_id: 'private-ticket-' + s.id, attempts: 1 }))
+  plan.changes = { base_hash: 'v1', reason: '复查一项', changed: ['internal-two'], removed: [], preserved: ['internal-one'],
+    links: [], downstream: [], actions: [{ step_id: 'internal-two', action: 'reverify', session: 'resume' }] }
+  const text = approvalPages(stageApprovalCard(current, 'plan', () => undefined)).pages.join('\n')
+  expect(text).toContain('保留　internal-one')
+  expect(text).toContain('复验　internal-two')
+  expect(text).toContain('必须接续原会话')
+  expect(text).not.toContain('private-ticket-')
+})
 it('keeps complete semantic blocks together rather than splitting in the middle of a field', () => {
   const blocks = [1, 2, 3].map(index => `步骤 ${index}\n验收标准：${'核对原始记录。'.repeat(100)}`)
   const result = approvalPages({ title: '长计划', blocks })

@@ -27,6 +27,7 @@ it('binds DSH tool evidence to the matching worker IPC result and sends the host
   const schema = extendHostEnvelope({ type: 'object' }, []).schema
   const run = async (matching: boolean) => {
     const running = adapter.run('analyst', '{}', schema, new AbortController().signal, config, session)
+    await Promise.resolve() // Wait for the asynchronous native lease.
     const child = state.child, request = state.sent[0]!
     expect(request.hostEnvelope).toBe(true)
     expect(request.input).toBe('{}')
@@ -44,10 +45,11 @@ it('retains a worker but rejects stale IPC, steering and previous-turn callbacks
   const owner = {}, pool = enableRuntimePool(owner)
   const adapter = new DshReasoner({ apiKey: () => 'fixture', timeout_ms: 2000 })
   const run = async (id?: string) => {
-    const usage = vi.fn(), settings = { ...config, on_token_usage: usage }
+    const usage = vi.fn(), settings = { ...config, on_token_usage: usage, text_session: { id, key: 'binding', started: vi.fn() } }
     bindRuntime(owner, settings, 'scope', 'binding', id)
     let live: LiveTurn | undefined
     const active = adapter.run('analyst', 'question', {}, new AbortController().signal, settings, undefined, current => { if (current) live = current })
+    await Promise.resolve()
     const child = state.child, request = state.sent.at(-1)
     child.emit('message', { type: 'turn', runId: request.runId, turn: { thread_id: 'thread', turn_id: 'first' } })
     child.emit('message', { type: 'usage', runId: 'stale', usage: {} })
@@ -65,6 +67,7 @@ it('retains a worker but rejects stale IPC, steering and previous-turn callbacks
   expect(a.request.runId).not.toEqual(b.request.runId)
   expect(b.request.keep).toBe(true)
   b.child.exitCode = 0
+  b.child.emit('close', 0)
   await pool.close()
 })
 

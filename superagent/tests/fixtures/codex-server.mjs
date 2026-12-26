@@ -2,24 +2,32 @@
 import { createInterface } from 'node:readline'
 const scenario = process.argv[2]
 const send = value => process.stdout.write(`${JSON.stringify(value)}\n`)
+const tier = scenario === 'configured' || scenario === 'tier-ignored' ? 'priority' : scenario === 'standard-resume' ? 'default' : undefined
+const cliDefault = scenario === 'inherit-fast' ? 'priority' : scenario === 'inherit-standard' ? null : undefined
 createInterface({ input: process.stdin }).on('line', line => {
   const { id, method, params } = JSON.parse(line)
+  const expectedTier = method === 'thread/resume' && cliDefault !== undefined ? cliDefault : tier
+  if (['thread/start', 'thread/resume', 'turn/start'].includes(method) && (params.serviceTier !== expectedTier || 'serviceTierForTurn' in params)) {
+    send({ id, error: { code: -32032 } }); return
+  }
   if (scenario === 'startup-hang') return
   if (method === 'initialize') send({ id, result: {} })
   if (method === 'model/list') send({ id, result: { data: [{ model: 'test', isDefault: true, inputModalities: scenario === 'text-model' ? ['text'] : ['text', 'image'] }] } })
-  if (method === 'config/read') send({ id, result: { config: { mcp_servers: { inherited: {} }, plugins: { inherited: { enabled: true } } } } })
+  if (method === 'config/read') send({ id, result: { config: { service_tier: cliDefault, mcp_servers: { inherited: {} }, plugins: { inherited: { enabled: true } } } } })
   if (method === 'thread/start' || method === 'thread/resume') {
     if (scenario === 'planning-host-action' && (!params.baseInstructions.includes('宿主结构化动作') || !params.baseInstructions.includes('规划联网搜索')
       || params.model !== 'selected-vision-model')) { send({ id, error: { code: -32030 } }); return }
     if (scenario === 'vision-pages' && params.model !== 'selected-vision-model') { send({ id, error: { code: -32002 } }); return }
     if (scenario === 'persistent-start' && (method !== 'thread/start' || params.ephemeral !== false)
-      || scenario === 'persistent-resume' && (method !== 'thread/resume' || params.threadId !== 'thread-test')) { send({ id, error: { code: -32020 } }); return }
+      || ['persistent-resume', 'standard-resume', 'inherit-fast', 'inherit-standard'].includes(scenario)
+      && (method !== 'thread/resume' || params.threadId !== 'thread-test')) { send({ id, error: { code: -32020 } }); return }
     if (scenario === 'agent-network' && (process.env.HTTP_PROXY !== 'http://127.0.0.1:7890' || process.env.https_proxy !== process.env.HTTP_PROXY
       || process.env.NO_PROXY !== 'localhost' || !params.baseInstructions.includes('普通 Agent 模式'))) { send({ id, error: { code: -32003 } }); return }
     if (scenario === 'configured' && (params.model !== 'configured-native-model' || !['custom-agent-md', 'custom-skill', 'custom-prompt'].every(text => params.baseInstructions.includes(text)))) { send({ id, error: { code: -32002 } }); return }
     if (params.config.mcp_servers.inherited.enabled !== false || params.config.plugins.inherited.enabled !== false
       || params.config.features.shell_tool !== false || params.config.web_search !== 'disabled') { send({ id, error: { code: -32001 } }); return }
-    send({ id, result: { thread: { id: 'thread-test' }, approvalPolicy: scenario === 'unsafe-policy' ? 'on-request' : 'never', sandbox: { type: 'readOnly', networkAccess: false } } })
+    send({ id, result: { thread: { id: 'thread-test' }, serviceTier: scenario === 'tier-ignored' ? null : expectedTier,
+      approvalPolicy: scenario === 'unsafe-policy' ? 'on-request' : 'never', sandbox: { type: 'readOnly', networkAccess: false } } })
   }
   if (method === 'turn/start') {
     if (scenario === 'planning-host-action') {

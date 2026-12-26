@@ -158,7 +158,7 @@ it.each(['startup', 'idle', 'total', 'active'])('accounts for %s in the real dis
     const detail = host.engine.taskGroup(initial.task.id, 'local-owner')
     expect(run).toHaveBeenCalledTimes(1)
     if (mode === 'active') {
-      expect(detail.task.stage, detail.task.blocker).toBe('completed')
+      expect(detail.task.stage, detail.task.blocker).toBe('verifying')
       expect(detail.delivery!.artifacts).toHaveLength(1)
     } else {
       expect(detail.events.filter(e => e.type === 'native.execution_timeout').map(e => e.data.phase)).toEqual([mode])

@@ -1,6 +1,7 @@
 /** Browser-persisted usage snapshots; reopening a view must not discard readings or cooldowns. */
 import type { ProviderUsage } from '../cluster/usage-model.ts'
 import type { TokenUsageReport } from '../cluster/token-usage.ts'
+import { AUXILIARY_FEATURES } from '../cluster/auxiliary-model.ts'
 
 interface Snapshot<T> { data?: T; failed: boolean; nextQuery: number }
 function usageCache<T>(name: string, valid: (value: unknown) => boolean, interval: number) {
@@ -37,6 +38,7 @@ const numeric = (value: unknown) => typeof value === 'number' && Number.isFinite
 function providers(value: unknown): boolean {
   return Array.isArray(value) && value.every(row => object(row)
     && ['id', 'label', 'source', 'detail', 'checked_at'].every(key => typeof row[key] === 'string')
+    && (row.configured === undefined || typeof row.configured === 'boolean')
     && strings(row.runtimes) && strings(row.models) && ['quota', 'balance'].includes(String(row.kind))
     && ['available', 'unavailable', 'unsupported'].includes(String(row.status))
     && Array.isArray(row.limits) && row.limits.every(limit => object(limit) && typeof limit.id === 'string'
@@ -48,6 +50,12 @@ function providers(value: unknown): boolean {
 const counts = (value: unknown) => object(value) && numeric(value.total_tokens)
 function tokens(value: unknown): boolean {
   return object(value) && typeof value.date === 'string' && value.timezone === 'Asia/Hong_Kong' && optionalString(value.started_at)
+    && (value.auxiliary === undefined || Array.isArray(value.auxiliary) && value.auxiliary.every(row => object(row)
+      && AUXILIARY_FEATURES.some(feature => feature === row.feature)
+      && ['runtime', 'model', 'label'].every(key => typeof row[key] === 'string')
+      && (row.unreported_cache_calls === undefined || numeric(row.unreported_cache_calls))
+      && ['calls', 'successes', 'failures', 'duration_ms', 'cache_hits', 'unreported_calls'].every(key => numeric(row[key]))
+      && ['input_tokens', 'output_tokens', 'cached_input_tokens'].every(key => row[key] === null || numeric(row[key]))))
     && counts(value.today) && counts(value.cumulative) && Array.isArray(value.providers)
     && value.providers.every(row => object(row) && typeof row.id === 'string' && typeof row.label === 'string'
       && numeric(row.unreported_calls) && counts(row.today) && counts(row.cumulative))

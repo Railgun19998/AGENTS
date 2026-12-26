@@ -41,18 +41,20 @@ export class QQApprovals {
       }
     }
     const waiting = this.store.db.prepare(`SELECT id FROM cluster_task_group WHERE json_extract(value,'$.owner')=?
-      AND json_extract(value,'$.stage') IN ('awaiting_plan_approval','awaiting_execution_approval') ORDER BY rowid DESC`).all(this.owner)
+      AND (json_extract(value,'$.stage') IN ('awaiting_plan_approval','awaiting_execution_approval') OR json_extract(value,'$.pending_revision') IS NOT NULL) ORDER BY rowid DESC`).all(this.owner)
     const tasks = new Set(waiting.map(row => String(row.id)))
     for (const id of this.native?.liveRequestTasks() ?? []) tasks.add(id)
     for (const id of tasks) {
       const task = this.store.cluster.groups.get(id)
       if (!task || task.owner !== this.owner || task.deleted_at) continue
-      const detail = this.engine.taskGroup(task.id, this.owner), target = this.target('task', task.id, task.title, task.project_id)
-      const stage = task.stage === 'awaiting_plan_approval' ? 'plan' : task.stage === 'awaiting_execution_approval' ? 'execution' : undefined
+      const active = this.engine.taskGroup(task.id, this.owner), target = this.target('task', task.id, task.title, task.project_id)
+      const detail = task.pending_revision ? { ...active, previous_plan: active.plan, previous_envelope: active.envelope,
+        plan: active.pending_plan, envelope: active.pending_envelope } : active
+      const stage = task.pending_revision?.stage ?? (task.stage === 'awaiting_plan_approval' ? 'plan' : task.stage === 'awaiting_execution_approval' ? 'execution' : undefined)
       if (stage && (stage === 'plan' ? detail.plan : detail.envelope)) {
         const matchedEnvelope = stage === 'plan' && Boolean(detail.plan?.hash) && detail.envelope?.plan_hash === detail.plan?.hash ? detail.envelope : undefined
         const bindingSource = stage === 'execution' ? detail.envelope : matchedEnvelope
-        const body: Omit<ApproveStage, 'decision'> = { expected_version: task.version, stage,
+        const body: Omit<ApproveStage, 'decision'> = { expected_version: task.pending_revision?.version ?? task.version, stage,
           target_hash: (stage === 'plan' ? detail.plan! : detail.envelope!).hash,
           ...(matchedEnvelope ? { execution_hash: matchedEnvelope.hash } : {}) }
         requests.push({ kind: 'stage', key: 'stage:' + task.id, target, body,

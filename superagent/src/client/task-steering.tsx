@@ -412,7 +412,7 @@ export function GuidanceComposer({ id, changed, outbox, beforeSend, masterName =
   const task = detail.data?.task, processing = task?.stage === 'planning' && ['queued', 'running'].includes(task.planning?.state ?? '')
   const restarting = task?.stage === 'cancelled'
   const diagnostic = !restarting && (task?.planning?.state === 'failed' || task?.planning?.kind === 'diagnostic')
-  const canRetry = task && !processing && diagnostic
+  const canRetry = task && !processing && diagnostic && !task.planning?.base_hash
   const continueChat = task?.mode === 'agent' && task.planning?.kind === 'chat' && task.stage === 'replied' && !diagnostic
   const available = task && task.stage !== 'cancelling' && (!target || !restarting && current?.available)
   const effectiveText = matchedWorker
@@ -513,6 +513,7 @@ export function GuidanceComposer({ id, changed, outbox, beforeSend, masterName =
         })}
       </div>
     </div>}
+    {attachments.picker}
     <textarea ref={input} aria-label={target ? '给子 Agent 的消息' : '给总控的消息'} onPaste={attachments.onPaste} rows={2} maxLength={16000}
       aria-controls={mentionOpen ? mentionListId : undefined}
       aria-activedescendant={mentionOpen && activeMentionIndex >= 0 && mentionCandidates[activeMentionIndex] ? `${mentionListId}-${mentionCandidates[activeMentionIndex]!.id}` : undefined}
@@ -534,7 +535,6 @@ export function GuidanceComposer({ id, changed, outbox, beforeSend, masterName =
         }
         if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.preventDefault(); event.currentTarget.form?.requestSubmit() }
       }} />
-    {attachments.picker}
     <div className="fc-composer-tools">{attachments.addButton}<WorkflowPermissionBadge mode={task?.permission_mode} /><div className="fc-composer-actions">
       {!target && !continueChat && !(restarting && task?.mode === 'agent') && data?.targets.some(item => item.agent_id === 'orchestrator') &&
         <FollowupMenu value={delivery} onChange={setDelivery} disabled={busy || !!pending.current} />}

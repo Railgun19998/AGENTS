@@ -5,6 +5,8 @@ import { inlineDelivery } from './native-session.ts'
 
 export interface GuidanceInput {
   text: string; attachments?: ModelAttachment[]
+  /** Internal member questions never use the user-facing intermediate reply channel. */
+  peer_question?: true
   confirm(result: SteeringAck): void
 }
 /** Tracks accepted, claimed and confirmed input for one original live call. */

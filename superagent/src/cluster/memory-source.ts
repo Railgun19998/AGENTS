@@ -36,7 +36,7 @@ export function indexConversationMessage(store: Store, message: ConversationMess
   appendMemory(store.memory, { ...source, key: 'chat-user:' + message.id, kind: 'user.message', actor: chat.owner,
     trust: 'user', content: message.text, at: message.created_at, thread_id: target?.thread_id, turn_id: target?.turn_id,
     native_history: target && nativeHistory(target.runtime, 'steering', target.thread_id) })
-  if (message.reply) appendMemory(store.memory, { ...source, key: 'chat-reply:' + message.id, kind: 'agent.reply', actor: 'orchestrator',
+  if (message.reply && !message.team_requested) appendMemory(store.memory, { ...source, key: 'chat-reply:' + message.id, kind: 'agent.reply', actor: 'orchestrator',
     role: 'orchestrator', trust: 'context', content: message.reply, at: message.replied_at ?? message.created_at,
     blocks: message.blocks, file_changes_ref: message.file_changes_ref, ...message.reply_origin })
 }

@@ -309,7 +309,7 @@ it.each(['master', 'worker', 'forwarded'])('animates only the in-progress %s rec
 })
 
 it.each([
-  ['plan', '总控正在规划'], ['chat', '总控正在回复'], ['self_check', '总控正在自检'], ['diagnostic', '总控正在分析故障'],
+  ['plan', '正在生成主计划'], ['chat', '总控正在回复'], ['self_check', '总控正在自检'], ['diagnostic', '总控正在分析故障'],
 ] as const)('shows current %s progress in project chat and removes it when the call ends', async (kind, label) => {
   const id = await chat(), task = host.store.cluster.groups.get(id)!
   task.stage = 'planning'; task.planning!.kind = kind; task.planning!.state = 'queued'
@@ -319,7 +319,7 @@ it.each([
   const refresh = async () => {
     await act(async () => document.dispatchEvent(new Event('visibilitychange'))); await flush()
   }
-  expect(document.querySelector('.fc-task-progress')?.textContent).toBe('总控已接收 · 等待处理')
+  expect(document.querySelector('.fc-task-progress')?.textContent).toBe(kind === 'plan' ? '正在生成主计划…' : '总控已接收 · 等待处理')
   expect(document.querySelector('.fc-task-progress .fc-status-dots')).toBeNull()
   task.planning!.state = 'running'; host.store.cluster.groups.save(task); await refresh()
   expect(document.querySelector('.fc-task-progress')?.textContent).toBe(label)
@@ -375,7 +375,7 @@ it.each([false, true])('renders master and original-dialog Markdown while preser
   const goal = '用户**原文**\n保留 `字符`', id = await chat(goal), task = host.store.cluster.groups.get(id)!
   const code = 'const html = "<img src=x onerror=alert(1)>"\n\n**literal**\n![raw](https://example.com/image.png)'
   const text = ['现在**可以继续**，状态为 `waiting_input`。', '', '### 当前真实状态', '- **已完成**：研究', '- 验证待处理', '',
-    '3. 检查记录', '4. 继续汇报', '', '> 保留原始数据', '', '| Agent | 状态 |', '| :--- | ---: |', '| 研究 | `ready` |', '',
+    '3. 检查记录', '4. 继续汇报', '', '> 保留原始数据', '', '| Agent | 状态 |', '| :--- | ---: |', '| 研究 | **状态 `ready`** |', '',
     '```ts', code, '```', '', '[说明](https://example.com/docs)', '[危险](javascript:alert(1))', '<script>alert(1)</script>'].join('\n')
   const saved = host.orchestrator.memory.record(id, { scope: '', key: 'markdown-master', kind: 'agent.reply', actor: 'model', role: 'orchestrator', trust: 'context', content: text })
   const at = new Date(Date.now() + 1000).toISOString()
@@ -398,12 +398,15 @@ it.each([false, true])('renders master and original-dialog Markdown while preser
     expect(body.querySelector('pre > code')!.textContent).toBe(code)
     expect(body.querySelector('pre > code')!.getAttribute('data-language')).toBe('ts')
     expect(body.querySelectorAll('table th')).toHaveLength(2)
+    expect(body.querySelector('td strong code.dt-code')?.textContent).toBe('ready')
     expect((body.querySelector('td:last-child') as HTMLElement).style.textAlign).toBe('right')
     expect(body.querySelectorAll('a')).toHaveLength(1)
     expect(body.querySelector('a')!.getAttribute('rel')).toBe('noopener noreferrer')
     expect(body.querySelector('script, img')).toBeNull()
     expect(body.textContent).toContain('[危险](javascript:alert(1))')
     expect(getComputedStyle(body.querySelector('p')!).borderTopWidth).not.toBe('1px')
+    expect(getComputedStyle(body).fontSize).toBe('16px')
+    expect(getComputedStyle(body.querySelector('p > code')!).borderTopStyle).toBe('solid')
     expect(getComputedStyle(body.querySelector('pre')!).overflowX).toBe('auto')
     expect(getComputedStyle(body.querySelector('.dt-md-table')!).overflowX).toBe('auto')
   }
@@ -420,6 +423,7 @@ it.each([false, true])('renders master and original-dialog Markdown while preser
   expect(preview.querySelectorAll('a')).toHaveLength(1)
   expect(preview.textContent).toContain('[危险](javascript:alert(1))')
   expect(getComputedStyle(preview).display).toBe('block')
+  expect(getComputedStyle(preview).fontSize).toBe('16px')
   expect(getComputedStyle(preview.querySelector('pre')!).overflowX).toBe('auto')
   expect(getComputedStyle(preview.querySelector('.dt-md-table')!).overflowX).toBe('auto')
   const source = document.querySelector<HTMLDetailsElement>('[role="dialog"] .fc-message-raw')!
@@ -909,9 +913,10 @@ it('submits a skip request through the group chat and shows one message with the
   await act(async () => document.dispatchEvent(new Event('visibilitychange'))); await flush()
   const rows = [...document.querySelectorAll('.fc-chat-log .fc-message-body')]
   expect(rows.filter(row => row.textContent === '跳过报错的子 Agent，保留成果继续验证')).toHaveLength(1)
-  expect(document.querySelector('.fc-chat-log')?.textContent).toContain('已提交本任务计划调整，新计划需确认')
+  expect(document.querySelector('.fc-chat-log')?.textContent).toContain('已提交计划调整请求')
+  expect(document.querySelector('.fc-chat-log')?.textContent).not.toContain('等待新计划确认')
   expect(document.querySelector('.fc-chat-log')?.textContent).not.toContain('核查已有成果，记录报错步骤跳过')
-  const plans = document.querySelectorAll<HTMLButtonElement>('.fc-message-mask')
+  const plans = [...document.querySelectorAll<HTMLButtonElement>('.fc-message-mask')].filter(button => button.textContent?.includes('已保存工作计划'))
   expect(plans).toHaveLength(2)
   await act(async () => plans[1]!.click())
   expect(document.querySelector('.fc-message-preview')?.textContent).toContain('核查已有成果，记录报错步骤跳过')

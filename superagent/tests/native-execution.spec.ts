@@ -1,3 +1,4 @@
+import { decideDelivery } from './fixtures/task-delivery.ts'
 import { afterEach, expect, it, vi } from 'vitest'
 import { mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -31,7 +32,7 @@ it.each(['null', 'visual'])('transports Codex worker %s blocks through strict sc
       expect(blocks[0]).toMatchObject({ type: 'file', artifact_id: expect.any(String) })
       expect(blocks[1].series[0].values).toEqual([0, null])
     } else expect(blocks).toBeUndefined()
-    return { thread_id: 'master', turn_id: 'reply', output: { reply: '成果已生成，等待验收。', questions: [], ...kind === 'visual' ? {
+    return { thread_id: 'master', turn_id: 'reply', output: { control: 'deliver', reply: '成果已生成，等待验收。', questions: [], ...kind === 'visual' ? {
       blocks: [{ type: 'file', source: `artifact:${blocks[0].artifact_id}`, name: blocks[0].name }, blocks[1]],
     } : {} } }
   }) } satisfies Reasoner
@@ -184,7 +185,7 @@ it.each([
   expect(request.params.arguments).toMatchObject({ CommandLine: 'Write-Output fixture' })
   h.dispatcher.respond(detail.task.id, request.id, { expected_version: waiting.task.version, decision }, identity())
   await h.effects.idle()
-  const completed = h.engine.taskGroup(detail.task.id, 'owner')
+  const completed = decision === 'approve' ? decideDelivery(h, detail.task.id) : h.engine.taskGroup(detail.task.id, 'owner')
   expect(completed.task.stage).toBe(decision === 'approve' ? 'completed' : 'waiting_input')
   if (decision === 'approve') expect(completed.delivery!.manifest!.verification).toBe('not_requested')
   expect(completed.grant!.scope.permission_mode).toBe('ask')
@@ -236,8 +237,16 @@ it.each(['cancel', 'replan'] as const)('discards late preflight explanations aft
   const h = agyPreflightHost(master), detail = h.approve(h.create(['analyst']))
   h.effects.start(); await vi.waitFor(() => expect(release).toBeDefined())
   if (change === 'cancel') h.engine.stopTaskGroup(detail.task.id, { expected_version: detail.task.version }, identity())
-  else h.engine.saveTaskPlan(detail.task.id, { expected_version: detail.task.version,
-    steps: [{ id: 'replacement', role: 'analyst', title: '新计划', acceptance: '新范围另行审阅', depends_on: [] }] }, identity())
+  else {
+    try {
+      const paused = h.engine.pauseTaskExecution(detail.task.id, { expected_version: detail.task.version }, identity())
+      const revised = h.engine.saveTaskPlan(detail.task.id, { expected_version: paused.task.version,
+        revision_request: { base_hash: detail.plan!.hash, reason: '替换受阻成员', links: [{ from: [detail.plan!.steps[0]!.id], to: ['replacement'] }] },
+        steps: [{ id: 'replacement', role: 'executor', title: '新计划', acceptance: '新范围另行审阅', depends_on: [] }] }, identity())
+      h.engine.approveTaskStage(detail.task.id, { expected_version: revised.task.version, stage: 'plan', decision: 'approve',
+        target_hash: revised.pending_plan!.hash, execution_hash: revised.pending_envelope!.hash }, identity())
+    } finally { release() }
+  }
   release(); await h.effects.idle('communication')
   expect(h.store.memory.entries.list(detail.task.id).some(entry => entry.content.includes('迟到的旧错误说明'))).toBe(false)
   expect(h.store.cluster.grants.get(detail.grant!.id)?.revoked_at).toBeTruthy()
@@ -374,7 +383,7 @@ it('dispatches an approved offline Claude work item without expanding its networ
   const detail = h.approve(h.create(['verifier'])); h.effects.start(); await h.effects.idle()
   expect(run).toHaveBeenCalledTimes(1)
   const completed = h.engine.taskGroup(detail.task.id, 'owner')
-  expect(completed.task.stage).toBe('completed')
+  expect(completed.task.stage).toBe('verifying')
   expect(completed.delivery!.artifacts).toHaveLength(1)
   expect(completed.envelope!.network_access).toBe(false)
 })
@@ -396,7 +405,7 @@ it('executes the explicitly selected custom-role Agent and retains its approved 
   h.settings.deleteAgent(chosen.id, { expected_version: chosen.version }, identity())
   expect(() => h.approve(stale)).toThrow(/没有匹配/)
   h.effects.start(); await h.effects.idle()
-  expect(run).toHaveBeenCalledTimes(1); expect(h.engine.taskGroup(detail.task.id, 'owner').task.stage).toBe('completed')
+  expect(run).toHaveBeenCalledTimes(1); expect(h.engine.taskGroup(detail.task.id, 'owner').task.stage).toBe('verifying')
   const exchanges = h.store.cluster.events.list(0, detail.task.id).filter(event => event.type.startsWith('collaboration.'))
   expect(exchanges.map(event => event.type)).toEqual(['collaboration.command', 'collaboration.reply'])
   expect(exchanges.every(event => event.data.agent_name === '第二位核查员' && event.data.agent_id === chosen.id)).toBe(true)
@@ -494,7 +503,7 @@ it('records one receipt on actual startup without putting display replies into m
   const detail = h.approve(h.create(['analyst'])); h.effects.start()
   const exchanges = () => h.store.cluster.events.list(0, detail.task.id).filter(event => event.type.startsWith('collaboration.'))
   await vi.waitFor(() => expect(exchanges().map(event => event.type)).toEqual(['collaboration.command', 'collaboration.started']))
-  expect(JSON.parse(String(exchanges()[1]!.data.text))).toEqual({ type: 'session.started', thread_id: 'started-thread' })
+  expect(JSON.parse(String(exchanges()[1]!.data.text))).toMatchObject({ type: 'session.started', thread_id: 'started-thread' })
   release(); await h.effects.idle()
   expect(exchanges().map(event => event.type)).toEqual(['collaboration.command', 'collaboration.started', 'collaboration.reply'])
   expect(exchanges()[2]!.data).toMatchObject({ state: 'blocked', host_receipt: true, chat_replies: { success: '自定义答复1', failure: '自定义答复2' } })
@@ -535,7 +544,7 @@ it('has the master relay a worker question and explain results, with owner repli
       await gate
       return { thread_id: 'master-question', turn_id: 'q', output: { reply: '我需要确认汇报听众。', questions: [{ id: 'audience', question: '这次演讲面向哪些人？' }] } }
     }
-    return { thread_id: 'master-question', turn_id: 'r', output: { reply: '演讲稿已生成于 speech.md，未独立验收。', questions: [] } }
+    return { thread_id: 'master-question', turn_id: 'r', output: { control: 'deliver', reply: '演讲稿已生成于 speech.md，未独立验收。', questions: [] } }
   }) } satisfies Reasoner
   const orchestrator = new Orchestrator(h.store, h.engine, master, master, h.effects); clean.push(() => orchestrator.close())
   const detail = h.approve(h.create(['document_builder'])); h.effects.start()
@@ -573,7 +582,7 @@ it.each(['notice', 'typed'] as const)('relays only the original worker questions
     if (JSON.parse(input).questions?.length)
       throw kind === 'typed' ? new NativeProviderFailure('private-provider-payload', 'quota')
         : new Error('AGY 模型额度已用尽，本轮未完成。private-provider-payload', { cause: new Error('private-cause') })
-    return { thread_id: 'master', turn_id: 'end', output: { reply: '已完成。', questions: [] } }
+    return { thread_id: 'master', turn_id: 'end', output: { control: 'deliver', reply: '已完成。', questions: [] } }
   } }
   const orchestrator = new Orchestrator(h.store, h.engine, master, master, h.effects, undefined, h.dispatcher)
   clean.push(() => orchestrator.close())
@@ -704,7 +713,7 @@ it('retains an unstarted assignment when its approved directory disappears in th
   next.engine.resumeTaskExecution(task.id, { expected_version: blocked.task.version }, identity())
   await next.effects.idle()
   expect(run).toHaveBeenCalledOnce()
-  expect(next.engine.taskGroup(task.id, 'owner').task.stage).toBe('completed')
+  expect(next.engine.taskGroup(task.id, 'owner').task.stage).toBe('verifying')
   expect(h.store.tickets.get(ticketId)!.assignments.map(a => a.id)).toEqual([original.id])
 })
 it('recovers a lost launch row only for an unstarted assignment with current authorization', async () => {
@@ -716,7 +725,7 @@ it('recovers a lost launch row only for an unstarted assignment with current aut
   }
   h.store.cluster.grants.revoke(revoked.task.grant_id!, new Date().toISOString())
   const next = await h.restart()
-  expect(next.engine.taskGroup(approved.task.id, 'owner').task.stage).toBe('completed')
+  expect(next.engine.taskGroup(approved.task.id, 'owner').task.stage).toBe('verifying')
   expect(next.engine.taskGroup(revoked.task.id, 'owner').task.stage).toBe('waiting_input')
   expect(run).toHaveBeenCalledOnce()
 })
@@ -818,11 +827,11 @@ it('resumes an existing native thread only after an explicit owner command, keep
   await h.effects.idle()
   expect(calls).toBe(2)
   const final = h.engine.taskGroup(detail.task.id, 'owner')
-  expect(final.work_items[0]!.attempts).toBe(2); expect(final.task.stage).toBe('completed')
+  expect(final.work_items[0]!.attempts).toBe(2); expect(final.task.stage).toBe('verifying')
   expect(final.work_items[0]!.resumption).toBe('confirmed')
   expect(final.events.filter(e => e.type === 'collaboration.reply').at(-1)?.data.resumption).toBe('confirmed')
 })
-it.each(['lost-binding', 'no-receipt', 'foreign-start', 'foreign-turn', 'foreign-result-event', 'foreign-result', 'after-load', 'success'])(
+it.each(['lost-binding', 'no-receipt', 'foreign-start', 'foreign-turn', 'foreign-result-event', 'foreign-result', 'after-load', 'after-turn', 'success'])(
   'uses a verified native receipt after worker timeout and restart: %s', async scenario => {
     const run = vi.fn<Reasoner['run']>(async (_role, input, _schema, _signal, _config, session) => {
       if (run.mock.calls.length === 1) {
@@ -836,6 +845,10 @@ it.each(['lost-binding', 'no-receipt', 'foreign-start', 'foreign-turn', 'foreign
       if (scenario === 'foreign-turn') session!.event('session.turn', { thread_id: 'wrong', turn_id: 'turn' })
       if (scenario === 'foreign-result-event') session!.event('native.result', { thread_id: 'original' }, 'wrong')
       if (scenario === 'after-load') throw new Error('stream timeout after loading the original session')
+      if (scenario === 'after-turn') {
+        session!.event('session.turn', { thread_id: 'original', turn_id: 'next' })
+        throw new Error('stream timeout after receiving the turn receipt')
+      }
       return { thread_id: scenario === 'foreign-result' ? 'wrong' : 'original', turn_id: 'next',
         output: { state: 'ready', summary: 'resumed' } }
     })
@@ -847,26 +860,87 @@ it.each(['lost-binding', 'no-receipt', 'foreign-start', 'foreign-turn', 'foreign
     const next = await h.restart()
     const blocked = next.engine.taskGroup(task.id, 'owner')
     expect(blocked.task.stage).toBe('waiting_input')
+    if (scenario === 'lost-binding') {
+      expect(next.engine.taskResumeEligibility(task.id, 'owner')).toMatchObject({ ok: false, code: 'native_binding_changed' })
+      expect(() => next.engine.resumeTaskExecution(task.id, { expected_version: blocked.task.version }, identity())).toThrow('原生会话绑定')
+      const after = next.engine.taskGroup(task.id, 'owner')
+      expect(after.task).toEqual(blocked.task)
+      expect(after.last_seq).toBe(blocked.last_seq)
+      expect(after.work_items[0]?.attempts).toBe(1)
+      expect(run).toHaveBeenCalledOnce()
+      return
+    }
+    expect(next.engine.taskResumeEligibility(task.id, 'owner')).toEqual({ ok: true })
     next.engine.resumeTaskExecution(task.id, { expected_version: blocked.task.version }, identity())
     await next.effects.idle()
     const final = next.engine.taskGroup(task.id, 'owner')
-    expect(run).toHaveBeenCalledTimes(scenario === 'lost-binding' ? 1 : 2)
+    expect(run).toHaveBeenCalledTimes(2)
     const actual = h.store.tickets.get(task.ticket_ids[0]!)!.assignments.at(-1)!
-    const confirmed = ['success', 'after-load'].includes(scenario)
+    const confirmed = ['success', 'after-turn'].includes(scenario)
     const expected = confirmed ? 'confirmed' : 'unconfirmed'
     expect(actual.resumeThreadId).toBe('original')
-    expect(actual.native?.thread_id).toBe(confirmed ? 'original' : undefined)
+    expect(actual.native?.thread_id).toBe(confirmed || scenario === 'after-load' ? 'original' : undefined)
+    expect(actual.native?.turn_id).toBe(confirmed ? 'next' : undefined)
     expect(final.work_items[0]?.resumption).toBe(expected)
-    expect(final.task.stage).toBe(scenario === 'success' ? 'completed' : 'waiting_input')
+    expect(final.task.stage).toBe(scenario === 'success' ? 'verifying' : 'waiting_input')
     const events = final.events.filter(e => e.data.assignment_id === actual.id)
     expect(events.find(e => e.type === 'collaboration.command')?.data.resumption).toBe('requested')
     expect(events.find(e => e.type === 'collaboration.reply')?.data.resumption).toBe(expected)
-    if (confirmed) expect(events.find(e => e.type === 'native.session.started')?.data.resumption).toBe('confirmed')
-    else {
+    if (confirmed || scenario === 'after-load') expect(events.find(e => e.type === 'native.session.started')?.data.resumption).toBe('requested')
+    if (scenario === 'after-turn') expect(events.find(e => e.type === 'native.session.turn')?.data.resumption).toBe('confirmed')
+    if (!confirmed) {
       expect(actual.report?.summary).toContain('未确认续接原会话')
       expect(next.dispatcher.recovery(actual.id)?.side_effects).toBe('external_or_unknown')
+      expect(next.engine.taskResumeEligibility(task.id, 'owner')).toMatchObject({ ok: false, code: 'native_reference_missing' })
     }
   })
+it('preserves a verified source through a rejected pre-submit load, but never infers it from a request or an empty tool count', async () => {
+  const run = vi.fn<Reasoner['run']>(async (_role, _input, _schema, _signal, _config, session) => {
+    if (run.mock.calls.length === 1) {
+      session!.event('session.started', { thread_id: 'original' })
+      throw new Error('stream timeout')
+    }
+    expect(session!.resumed_thread).toBe('original')
+    return { thread_id: 'original', turn_id: 'second', output: { state: 'ready', summary: 'verified' } }
+  })
+  const h = host({ run }), { task } = h.approve(h.create(['executor'])), id = task.id
+  h.effects.start(); await h.effects.idle()
+  const key = h.store.keys('cluster-runtime-session:' + id + ':worker:')[0]!, saved = h.store.get(key)!
+  const eligibility = () => h.engine.taskResumeEligibility(id, 'owner')
+  const resume = () => h.engine.resumeTaskExecution(id, { expected_version: h.store.cluster.groups.get(id)!.version }, identity())
+  const attempts = () => h.store.tickets.get(task.ticket_ids[0]!)!.assignments
+  expect(eligibility()).toEqual({ ok: true })
+  resume()
+  h.store.delete(key) // binding changed after command acceptance but before the queued launch
+  await h.effects.idle()
+  const second = attempts().at(-1)!
+  expect(attempts()).toHaveLength(2)
+  expect(second.resumeThreadId).toBe('original')
+  expect(second.native?.resumption).toBe('unconfirmed')
+  expect(second.native?.thread_id).toBeUndefined()
+  const audit = h.dispatcher.recovery(second.id)!
+  expect(audit).toMatchObject({ submission: 'not_sent', side_effects: 'none', tool_records_complete: true, error_class: 'unknown' })
+  expect(eligibility()).toMatchObject({ ok: false, code: 'native_binding_changed' })
+  h.store.set(key, saved)
+  const auditKey = 'native-recovery:' + second.id
+  for (const unsafe of [{ submission: undefined, side_effects: 'external_or_unknown', tool_records_complete: false },
+    { submission: 'sending' }, { side_effects: 'external_or_unknown' }, { tool_records_complete: false },
+    { audit: {} }, { audit: { ...audit.audit, pending: 1 } }]) {
+    h.store.set(auditKey, { ...audit, ...unsafe })
+    expect(eligibility()).toMatchObject({ ok: false, code: 'native_reference_missing' })
+    expect(resume).toThrow('缺少可核对')
+  }
+  expect(attempts()).toHaveLength(2)
+  expect(run).toHaveBeenCalledOnce()
+  h.store.set(auditKey, audit)
+  const next = await h.restart()
+  expect(next.engine.taskResumeEligibility(id, 'owner')).toEqual({ ok: true })
+  next.engine.resumeTaskExecution(id, { expected_version: h.store.cluster.groups.get(id)!.version }, identity())
+  await next.effects.idle()
+  expect(attempts().at(-1)?.native).toMatchObject({ thread_id: 'original', resumption: 'confirmed' })
+  expect(attempts()[1]?.native?.thread_id).toBeUndefined()
+  expect(run).toHaveBeenCalledTimes(2)
+})
 it('records a stateless API retry as a fresh call even if the same host id is reported', async () => {
   let calls = 0
   const h = host({ run: async (_role, input, _schema, _signal, _config, session) => {
@@ -889,12 +963,83 @@ it('records a stateless API retry as a fresh call even if the same host id is re
   expect(final.work_items[0]).toMatchObject({ attempts: 2, resumption: 'fresh', outcome: 'completed' })
   expect(final.events.filter(e => e.type === 'collaboration.started').at(-1)?.data.resumption).toBe('fresh')
 })
+it.each(['agy', 'codex', 'unverified-effect', 'foreign', 'stale-file'] as const)(
+  'replaces only an explicitly missing native session after a second owner request (%s)', async scenario => {
+    const agy = scenario === 'agy' || scenario === 'foreign'
+    const adapter = agy ? new NativeCli('antigravity_cli', { binary: process.execPath, timeout_ms: 6000,
+      prefix: [resolve('tests/fixtures/native-cli-server.mjs'), 'agy', scenario === 'foreign' ? 'missing-other' : 'missing-load'] })
+      : new CodexReasoner({ binary: process.execPath, prefix: [resolve('tests/fixtures/native-codex-server.mjs'), 'missing-thread'], timeout_ms: 6000 })
+    let originalStarted = false
+    const run = vi.fn<Reasoner['run']>(async (...args) => {
+      const session = args[5]!
+      if (session.resumed_thread) return adapter.run(...args)
+      const first = !originalStarted
+      originalStarted = true
+      const thread_id = first ? 'original' : 'replacement'
+      session.event('session.started', { thread_id })
+      session.submission?.('accepted')
+      if (!first) return { thread_id, turn_id: 'new-turn', output: { state: 'ready', summary: '已按原要求核对完成' } }
+      if (scenario === 'unverified-effect') {
+        for (const status of ['started', 'completed']) session.event('native.tool', { call_id: 'cmd', name: 'run_command', status })
+      } else {
+        const item = { id: 'edit', type: 'fileChange', changes: [{ path: 'progress.txt', kind: { type: 'update' } }] }
+        session.event('item/started', { item })
+        writeFileSync(join(session.directory, 'progress.txt'), 'preserved')
+        session.event('item/completed', { item: { ...item, status: 'completed' } })
+      }
+      throw new Error('stream interrupted')
+    })
+    const h = host({ run })
+    if (agy) {
+      h.settings.saveRuntime('antigravity_cli', { expected_version: 0, path: process.execPath, model: 'fixture', api_key_env: '' }, identity())
+      const { id, version, ...agent } = h.settings.agents().find(agent => agent.id === 'executor')!
+      h.settings.saveAgent(id, { ...agent, runtime: 'antigravity_cli', expected_version: version }, identity())
+    }
+    let plan = h.create(['executor'])
+    if (agy) plan = h.engine.saveTaskEnvelope(plan.task.id, { expected_version: plan.task.version, runtime: 'agent_profiles', working_directory: h.directory,
+      tools: ['native'], external_data: '仅合成协议测试资料', max_workers: 1, network_access: true }, identity())
+    const { task } = h.approve(plan), ticket = task.ticket_ids[0]!
+    const resume = () => h.engine.resumeTaskExecution(task.id, { expected_version: h.store.cluster.groups.get(task.id)!.version }, identity())
+    const eligibility = () => h.engine.taskResumeEligibility(task.id, 'owner')
+    h.effects.start(); await h.effects.idle()
+    expect(eligibility()).toEqual({ ok: true })
+    resume(); await h.effects.idle()
+    expect(run).toHaveBeenCalledTimes(2)
+    const failed = h.store.tickets.get(ticket)!.assignments.at(-1)!
+    const audit = h.dispatcher.recovery(failed.id)
+    if (scenario === 'foreign') {
+      expect(audit?.session_unavailable).toBeUndefined()
+      expect(eligibility().ok).toBe(false)
+      return
+    }
+    expect(audit).toMatchObject({ session_unavailable: true, submission: 'not_sent', side_effects: 'none' })
+    if (scenario === 'stale-file') writeFileSync(join(h.directory, 'progress.txt'), 'changed')
+    if (scenario === 'unverified-effect' || scenario === 'stale-file') {
+      expect(eligibility()).toMatchObject({ ok: false, code: 'unsafe_replay' })
+      expect(resume).toThrow()
+      expect(run).toHaveBeenCalledTimes(2)
+      return
+    }
+    expect(eligibility()).toEqual({ ok: true, fresh_ticket_ids: [ticket] })
+    resume(); await h.effects.idle()
+    expect(run).toHaveBeenCalledTimes(3)
+    expect(run.mock.calls[2]![5]?.resumed_thread).toBeUndefined()
+    expect(JSON.parse(run.mock.calls[2]![1])).not.toHaveProperty('recovery_context')
+    expect(JSON.parse(run.mock.calls[2]![1])).toMatchObject({
+      worker_authorization: { ticket_id: ticket, grant_id: task.grant_id },
+    })
+    expect(h.engine.taskGroup(task.id, 'owner')).toMatchObject({
+      task: { plan_id: task.plan_id, grant_id: task.grant_id, stage: 'verifying' },
+      work_items: [{ id: ticket, attempts: 3, resumption: 'fresh' }],
+    })
+  })
+
 it('rejects a different Codex thread before sending the resumed turn or starting any tools', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'native-resume-')); clean.push(() => rmSync(directory, { recursive: true, force: true }))
   const adapter = new CodexReasoner({ binary: process.execPath, prefix: [resolve('tests/fixtures/native-codex-server.mjs'), 'approval'] })
   const event = vi.fn(), request = vi.fn(async () => ({}))
   await expect(adapter.run('executor', 'continue', {}, new AbortController().signal, undefined,
-    { directory, resumed_thread: 'old', read_only: false, network_access: false, event, request })).rejects.toThrow('未恢复指定的原生会话')
+    { directory, resumed_thread: 'old', read_only: false, network_access: false, event, request })).rejects.toThrow('原生会话编号不匹配')
   expect(event.mock.calls.map(args => args[0])).not.toContain('session.started')
   expect(request).not.toHaveBeenCalled()
 })
@@ -939,7 +1084,7 @@ it.each(['ask', 'auto', 'full'] as const)('passes %s permissions through the rea
   const adapter = new CodexReasoner({ binary: process.execPath, prefix: [resolve('tests/fixtures/native-codex-server.mjs'), `permission-${mode}`], timeout_ms: 5000 })
   const h = host(adapter), detail = h.approve(h.create(['analyst'], 'native', undefined, mode))
   h.effects.start(); await h.effects.idle()
-  expect(h.engine.taskGroup(detail.task.id, 'owner').task.stage).toBe('completed')
+  expect(h.engine.taskGroup(detail.task.id, 'owner').task.stage).toBe('verifying')
   expect(readFileSync(join(h.directory, 'native-result.txt'), 'utf8')).toBe('native tool output')
 })
 

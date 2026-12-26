@@ -42,13 +42,14 @@ function MeetingReview({ project, id, candidateId, close, changed, current, erro
   }, [snapshot, live, candidateId])
   const action = useMutation(changed), candidate = snapshot?.candidate
   const replaced = live && (live.candidate?.id !== candidateId || snapshot && live.version !== snapshot.version)
-  const stale = replaced || live?.candidate?.stale || !!live?.unresolved?.length || snapshot && (live?.task_version !== snapshot.task_version ||
+  // A revision is pinned to its reviewed inputs. The host rechecks those and the source hash at confirmation.
+  const stale = replaced || live?.candidate?.stale || !!live?.unresolved?.length || snapshot && (!candidate?.plan.changes && live?.task_version !== snapshot.task_version ||
     live?.candidate?.plan.hash !== candidate?.plan.hash || live?.candidate?.envelope.hash !== candidate?.envelope.hash)
   const disabled = !candidate || !live || !!failure || action.busy || !!replaced
   async function decide(start: boolean) {
     if (!snapshot || !candidate || disabled || start && stale) return
     const result = await action.mutate('POST meetings/:id', { id, body: start
-      ? { action: 'confirm', expected_version: snapshot.version, task_version: snapshot.task_version,
+      ? { action: 'confirm', expected_version: snapshot.version, task_version: candidate.plan.changes ? candidate.task_version : snapshot.task_version,
           candidate_id: candidate.id, target_hash: candidate.plan.hash, execution_hash: candidate.envelope.hash }
       : { action: 'back', expected_version: snapshot.version } })
     if (!result) { void (current ? changed() : page.reload()); return }
@@ -148,9 +149,10 @@ function DraftReviews({ meeting, version }: { meeting: Meeting; version: number 
   const verdict = { agree: '认可', disagree: '有分歧', question: '待核查' }
   return <div className="fc-room-reviews" aria-label={`草稿 v${version} 互审意见`}>
     <strong>草稿 v{version} 互审意见</strong>
-    {reviews?.length ? reviews.map((item, i) => <p key={i}>
-      <span>{item.author === 'planner' ? '规划 Agent' : '总控'} · {verdict[item.verdict]}</span>　{item.text}
-    </p>) : <p>此版本暂无互审意见。</p>}
+    {reviews?.length ? reviews.map((item, i) => <div key={i} className="fc-room-review">
+      <span>{item.author === 'planner' ? '规划 Agent' : '总控'} · {verdict[item.verdict]}</span>
+      <MessageContent text={item.text} scopeId={meeting.id} />
+    </div>) : <p>此版本暂无互审意见。</p>}
   </div>
 }
 
@@ -249,6 +251,7 @@ export function buildMeetingMembers(profiles: AgentProfile[] | undefined, meetin
       runtime: profile?.runtime ?? '',
       model: profile?.model,
       reasoning_effort: profile?.reasoning_effort,
+      service_tier: profile?.service_tier,
       version: profile?.version,
       enabled: profile?.enabled ?? true,
       workItems: [],
@@ -703,6 +706,7 @@ function Room({ project, id, source, open, toggle, membersOpen, toggleMembers, p
             </div>
           </div>}
           <form className="fc-composer fc-chat-composer" onSubmit={e => { e.preventDefault(); void send() }} onDragOver={files.onDragOver} onDrop={files.onDrop}>
+            {files.picker}
             <textarea ref={inputRef} rows={2} aria-label="会议发言" disabled={action.busy} value={text}
               aria-controls={mentionOpen ? mentionListId : undefined}
               aria-activedescendant={mentionOpen && mentionCandidates[activeMentionIndex] ? `${mentionListId}-${mentionCandidates[activeMentionIndex]!.id}` : undefined}
@@ -725,7 +729,6 @@ function Room({ project, id, source, open, toggle, membersOpen, toggleMembers, p
                 }
                 if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void send() }
               }} />
-            {files.picker}
           </form>
           <div className="fc-composer-context">
             {files.addButton}

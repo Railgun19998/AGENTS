@@ -1,0 +1,174 @@
+/* Settings directory and its portaled editors share the workbench's theme tokens. */
+.fc-workspace.fc-settings {
+  width: min(100%, 860px);
+  margin-inline: auto;
+  padding: 16px 4px 28px;
+  box-sizing: border-box;
+  gap: 24px;
+  container-type: inline-size;
+}
+.fc-settings-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.fc-settings-heading .dt-input { width: min(60%, 260px); }
+.fc-settings-heading .dt-input-icon { display: flex; }
+.fc-settings-heading .dt-input input { height: 36px; border-radius: 10px; }
+.fc-settings-heading .dt-input input::placeholder { color: var(--fc-muted); }
+.fc-settings h3 { margin: 0 0 10px 2px; font-size: 14px; }
+.fc-settings-list { border: 1px solid var(--fc-stroke); border-radius: 14px; overflow: hidden; background: var(--fc-surface); }
+.fc-setting {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  gap: 14px;
+  padding: 12px 18px;
+  text-align: start;
+  font: inherit;
+  color: var(--fc-text);
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  transition: background 150ms;
+}
+.fc-setting + .fc-setting::before { content: ''; position: absolute; inset: 0 18px auto 66px; height: 1px; background: var(--fc-stroke); }
+.fc-setting:is(:hover, :focus-visible, [aria-expanded="true"]) { background: var(--fc-hover); }
+.fc-settings .fc-setting:focus-visible { outline-offset: -2px; }
+.fc-setting-icon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 34px;
+  height: 34px;
+  border-radius: 10px;
+  color: var(--fc-link);
+  background: var(--fc-accent-bg);
+}
+.fc-setting:is([data-setting="auxiliary"], [data-setting="theme"]) .fc-setting-icon {
+  color: #7654d1;
+  background: rgba(119, 86, 212, 0.1);
+}
+.fc-setting:is([data-setting="permissions"], [data-setting="lan"]) .fc-setting-icon {
+  color: #09827e;
+  background: rgba(13, 173, 159, 0.1);
+}
+:root[data-cluster-theme='dark'] .fc-setting:is([data-setting="auxiliary"], [data-setting="theme"]) .fc-setting-icon { color: #b39aff; }
+:root[data-cluster-theme='dark'] .fc-setting:is([data-setting="permissions"], [data-setting="lan"]) .fc-setting-icon { color: #53d4c9; }
+.fc-setting-copy { flex: 1; min-width: 0; display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 2px 12px; }
+.fc-setting-copy strong { font-size: 14px; line-height: 21px; font-weight: 500; }
+.fc-setting-description { display: contents; }
+.fc-setting-description small { grid-column: 1; color: var(--fc-muted); font-size: 12px; line-height: 18px; }
+.fc-setting-value { grid-area: 1 / 2 / 3; font-size: 13px; color: var(--fc-muted); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.fc-setting-value[data-highlight="true"] { color: var(--fc-link); font-weight: 500; }
+.fc-setting > svg { flex-shrink: 0; color: var(--fc-muted); opacity: 0.75; }
+.fc-setting:is(:hover, :focus-visible) > svg { color: var(--fc-link); opacity: 1; }
+.fc-settings-empty { padding: 64px 0; display: grid; justify-items: center; gap: 14px; color: var(--fc-muted); }
+@container (max-width: 530px) {
+  .fc-setting { padding: 12px; gap: 10px; }
+  .fc-setting + .fc-setting::before { inset-inline: 56px 12px; }
+  .fc-setting-copy { grid-template-columns: minmax(0, 1fr); gap: 3px; }
+  .fc-setting-value { grid-area: auto; font-size: 12px; line-height: 18px; }
+  .fc-setting-copy:has(.fc-setting-value) small { display: none; }
+  .fc-setting-description small { text-wrap: pretty; }
+}
+@media (max-height: 820px), (max-width: 620px) {
+  .fc-workspace.fc-settings { gap: 16px; padding-block: 4px 16px; }
+  .fc-settings h3 { margin-bottom: 6px; }
+  .fc-setting { padding-block: 10px; }
+}
+
+.dt-modal-root:has(> :is(.fc-settings-dialog, .fc-settings-confirm)) { padding: max(12px, var(--dsh-frame-top-clearance, 0px)) 12px 12px; }
+.dt-modal-root:has(> :is(.fc-settings-dialog, .fc-settings-confirm)) > .dt-modal-mask { background: rgba(15, 23, 42, 0.34); }
+.fc-dialog.fc-settings-dialog, .fc-dialog.fc-settings-confirm {
+  box-sizing: border-box;
+  width: min(520px, 100%);
+  max-height: min(88dvh, 100%);
+  border-radius: 16px;
+  border: 1px solid var(--fc-stroke);
+  box-shadow: 0 18px 54px rgba(0, 0, 0, 0.15), var(--fc-shadow-md);
+  overflow-wrap: anywhere;
+}
+.fc-dialog.fc-settings-dialog { gap: 0; padding: 0; }
+.fc-dialog.fc-settings-dialog:is(.is-auxiliary, .is-qq, .is-update, .is-attachments) { width: min(660px, 100%); }
+.fc-dialog.fc-settings-confirm { width: min(408px, 100%); padding-bottom: 0; }
+.fc-settings-dialog .dt-modal-header { padding: 16px 16px 14px 24px; border-bottom: 1px solid var(--fc-stroke); }
+.fc-settings-dialog .dt-modal-body { padding: 20px 24px 24px; overscroll-behavior: contain; scroll-padding-block: 12px 80px; }
+.fc-settings-dialog .dt-modal-close:hover { background: var(--fc-hover); color: var(--fc-text); }
+.fc-settings-editor, .fc-settings-attachments, .fc-update-settings { display: flex; flex-direction: column; gap: 16px; }
+.fc-settings-dialog p, .fc-settings-confirm p { margin: 0; color: var(--fc-muted); font-size: 13px; line-height: 21px; }
+.fc-settings-dialog strong { font-weight: 600; }
+.fc-settings-dialog a { color: var(--fc-link); text-decoration: none; }
+.fc-settings-dialog a:hover { text-decoration: underline; }
+.fc-settings-dialog .fc-settings-actions {
+  position: sticky;
+  bottom: -24px;
+  padding: 14px 0 20px;
+  margin-bottom: -20px;
+  border-top: 1px solid var(--fc-stroke);
+  background: var(--fc-surface);
+  z-index: 1;
+}
+.fc-settings-actions .dt-btn { min-width: 96px; }
+.fc-settings-dialog .fc-auxiliary .fc-section-heading { flex-wrap: wrap; gap: 8px; }
+.fc-settings-dialog .fc-auxiliary .fc-editor-fields { gap: 14px; }
+.fc-settings-dialog .fc-aux-toggle, .fc-settings-dialog .fc-aux-fields label { min-width: 0; }
+.fc-settings-dialog .fc-auxiliary .fc-info { margin-top: 8px; }
+.fc-settings-dialog .fc-auxiliary .fc-settings-actions .fc-field-note { flex: 1 1 160px; }
+.fc-settings-dialog .fc-settings-attachments .fc-section-heading { flex-wrap: wrap; gap: 8px; }
+.fc-settings-attachments .fc-attachments:empty { display: none; }
+.fc-settings-attachments .fc-attachments .dt-btn { color: #d9363e; }
+:root[data-cluster-theme="dark"] .fc-settings-attachments .fc-attachments .dt-btn { color: #ff7875; }
+.fc-update-settings > [role="status"]:is(p) { color: var(--fc-text); padding: 12px 14px; background: var(--fc-base); border-radius: 10px; }
+.fc-update-settings > .fc-actions { justify-content: flex-end; }
+.fc-update-settings > details { border-top: 1px solid var(--fc-stroke); padding-top: 14px; }
+.fc-update-settings summary { cursor: pointer; font-weight: 500; }
+.fc-update-settings details .fc-form { margin-top: 16px; }
+.fc-settings-dialog .dt-btn { max-width: 100%; height: auto; white-space: normal; overflow-wrap: anywhere; }
+
+.fc-theme-choices, .fc-permission-choices { display: grid; gap: 10px; }
+.fc-theme-choices { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.fc-theme-choices label, .fc-editor-fields .fc-permission-choices label {
+  display: flex;
+  gap: 10px;
+  padding: 12px;
+  cursor: pointer;
+  border: 1px solid var(--fc-stroke-strong);
+  border-radius: 10px;
+  transition: background 150ms, border-color 150ms;
+}
+.fc-theme-choices label { flex-direction: column; font-size: 13px; }
+.fc-theme-choices label > span:last-child { display: flex; justify-content: center; align-items: center; gap: 6px; }
+.fc-editor-fields .fc-permission-choices label { flex-direction: row; align-items: flex-start; }
+.fc-settings-dialog :is(.fc-permission-choices, .fc-theme-choices) label:hover { border-color: var(--fc-accent-border); }
+.fc-settings-dialog :is(.fc-permission-choices, .fc-theme-choices) label:has(:checked) { background: var(--fc-hover); border-color: var(--fc-accent); }
+.fc-settings-dialog input[type="radio"] { margin: 0; padding: 0; width: 15px; height: 15px; min-height: 0; flex-shrink: 0; accent-color: var(--fc-accent); }
+.fc-permission-choices input[type="radio"] { margin-top: 3px; }
+.fc-permission-choices small { display: block; margin-top: 3px; color: var(--fc-muted); font-size: 12px; line-height: 19px; font-weight: 400; }
+.fc-theme-sample {
+  display: grid;
+  grid-template-columns: 26% 1fr;
+  grid-template-rows: 1fr 1fr;
+  gap: 8px;
+  height: 68px;
+  background: #fff;
+  border-radius: 6px;
+  border: 1px solid #dce3ec;
+  overflow: hidden;
+  --sample-sidebar: #edf1f7;
+  --sample-chat: #d7e9ff;
+}
+.fc-theme-sample[data-theme="dark"] { background: #191d26; border-color: #364053; --sample-sidebar: #293140; --sample-chat: #254c80; }
+.fc-theme-sample[data-theme="system"] { background: linear-gradient(125deg, #fff 50%, #191d26 50%); --sample-chat: #4573b0; }
+.fc-theme-sample i { background: var(--sample-sidebar); }
+.fc-theme-sample i:first-child { grid-row: span 2; }
+.fc-theme-sample i:not(:first-child) { width: 58%; height: 44%; border-radius: 4px; align-self: end; }
+.fc-theme-sample i:last-child { background: var(--sample-chat); align-self: start; justify-self: end; margin-right: 8px; }
+@media (max-width: 540px) {
+  .fc-dialog.fc-settings-dialog { max-height: 100%; }
+  .fc-settings-dialog .dt-modal-body { padding: 16px; }
+  .fc-settings-dialog .dt-modal-header { padding: 12px 10px 12px 16px; }
+  .fc-settings-dialog .fc-settings-actions { bottom: -16px; margin-bottom: -16px; padding-bottom: 16px; }
+  .fc-theme-choices { gap: 6px; }
+  .fc-theme-choices label { padding: 8px 4px; gap: 6px; font-size: 12px; }
+  .fc-theme-choices label > span:last-child { gap: 4px; }
+  .fc-theme-sample { height: 48px; gap: 5px; }
+  .fc-settings-attachments .fc-attachments > li > span { flex-basis: 100%; }
+  .fc-settings-attachments .fc-attachments .dt-btn { margin-left: auto; }
+}

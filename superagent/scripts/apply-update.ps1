@@ -182,6 +182,7 @@ $handedOff = $false
 $mutex = New-Object System.Threading.Mutex($false, "Local\AGENTS.Updater.$port")
 $locked = $false
 $modified = $false
+$canRestartOriginal = $false
 $launchId = [guid]::NewGuid().ToString()
 $addedFiles = New-Object System.Collections.Generic.List[string]
 $backedUpApp = $false
@@ -253,16 +254,21 @@ try {
     # The originating host closes its own listener. Never kill a reused PID or a new owner of the port.
     $hostPid = if ($job.PSObject.Properties['host_pid'] -and $job.host_pid) { [int]$job.host_pid } else { 0 }
     if ($hostPid -gt 0) {
-        $waitTimer = [System.Diagnostics.Stopwatch]::StartNew()
-        while ($waitTimer.Elapsed.TotalSeconds -lt 15) {
-            $proc = Get-Process -Id $hostPid -ErrorAction SilentlyContinue
-            if (-not $proc -or $proc.HasExited) { break }
-            Start-Sleep -Milliseconds 250
-        }
         $proc = Get-Process -Id $hostPid -ErrorAction SilentlyContinue
-        if ($proc -and -not $proc.HasExited) {
-            throw "The original host did not exit. No process was stopped by the updater."
+        if ($proc) {
+            try {
+                # Keep one process handle. Never stop a PID or install after the grace period.
+                if (!$proc.WaitForExit(60000)) {
+                    Write-UpdateStatus -StatusFile $statusFile -State 'stopping' -FromVersion $fromVersion -TargetVersion $targetVersion -Message 'Installation cancelled. Waiting for the original host to exit before recovery.'
+                    if (!$proc.WaitForExit(60000)) {
+                        throw "The original host did not exit within 120 seconds. No process was stopped. Check the host before restarting."
+                    }
+                    $canRestartOriginal = $true
+                    throw "The original host exceeded the 60 second installation deadline."
+                }
+            } finally { $proc.Dispose() }
         }
+        $canRestartOriginal = $true
     }
     if (Test-PortOpen -Port $port) {
         throw "Port $port is occupied after shutdown. The running host and installation were left untouched."
@@ -415,6 +421,20 @@ try {
         } catch {
             Write-UpdateStatus -StatusFile $statusFile -State 'failed' -FromVersion $fromVersion -TargetVersion $targetVersion -ErrorText "Update failed and rollback errored: $failureMessage / $($_.Exception.Message)" -BackupDir $backupDir
         }
+    } elseif ($canRestartOriginal -and !(Test-PortOpen -Port $port)) {
+        # No file was changed. Only restart when this job waited for a real host.
+        try {
+            Write-UpdateStatus -StatusFile $statusFile -State 'verifying' -FromVersion $fromVersion -TargetVersion $targetVersion -Message 'Restarting unchanged host.' -ErrorText $failureMessage
+            if (Test-Path -LiteralPath (Join-Path $projectRoot 'runtime\node.exe') -PathType Leaf) {
+                $env:PATH = (Join-Path $projectRoot 'runtime') + ';' + $env:PATH
+            }
+            Start-UpdateHost -Label 'Original version' -LaunchId ([guid]::NewGuid().ToString())
+            Assert-RunningVersion -Port $port -ExpectedVersion $fromVersion
+            $detail = "Original host ver$fromVersion restarted and verified."
+        } catch {
+            $detail = "Original host recovery failed: $($_.Exception.Message)"
+        }
+        Write-UpdateStatus -StatusFile $statusFile -State 'failed' -FromVersion $fromVersion -TargetVersion $targetVersion -ErrorText "Update aborted before install: $failureMessage / $detail"
     } else {
         Write-UpdateStatus -StatusFile $statusFile -State 'failed' -FromVersion $fromVersion -TargetVersion $targetVersion -ErrorText "Update aborted before install: $failureMessage"
     }

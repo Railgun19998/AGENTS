@@ -9,7 +9,7 @@ import { Evals, type Outcome } from './evals.ts'
 import { Intake, type ReceiveResult } from './intake.ts'
 import { Replies, type Reply, type ReplyRequest } from './replies.ts'
 import { Tickets } from './tickets.ts'
-import { ClusterCommands } from '../cluster/engine.ts'
+import { ClusterCommands, ExpiredRevision } from '../cluster/engine.ts'
 import type { ApproveStage, CommandIdentity, CreateTask, SaveEnvelope, SavePlan, Versioned, SubmitGoal, RequestPlan, PlanRevision, Reachability } from '../cluster/model.ts'
 
 export type { EngineOptions } from './part.ts'
@@ -42,7 +42,8 @@ export class Engine {
     this.cluster = new ClusterCommands(this.repo, () => options.now?.() ?? new Date().toISOString(), id => this.tickets.stop(id), options.clusterExecution,
       id => this.tickets.launchLocal(id), id => this.tickets.retry(id), id => this.tickets.pause(id),
       id => { for (const listener of this.taskSettled) listener(id) },
-      (...args) => this.tickets.reopenLocal(...args))
+      (...args) => this.tickets.reopenLocal(...args),
+      id => this.tickets.end(id, 'executor', 'closed', undefined, '已按补验发现的缺陷返工，由原验收工单独立复验。'))
     const executor = options.executor
     // A repair can reserve a deferred attempt while an upstream repair is running.
     // Its executor still checks the full dependency gate here at start, and again at actual launch.
@@ -62,11 +63,19 @@ export class Engine {
   adoptMeetingPlan(...args: Parameters<ClusterCommands['adoptMeetingPlan']>) { return this.repo.atomic(() => this.cluster.adoptMeetingPlan(...args)) }
   saveTaskPlan(id: string, input: SavePlan, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.savePlan(id, input, identity)) }
   saveTaskEnvelope(id: string, input: SaveEnvelope, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.saveEnvelope(id, input, identity)) }
-  approveTaskStage(id: string, input: ApproveStage, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.approve(id, input, identity)) }
+  approveTaskStage(id: string, input: ApproveStage, identity: CommandIdentity) {
+    try { return this.repo.atomic(() => this.cluster.approve(id, input, identity)) }
+    catch (error) {
+      if (error instanceof ExpiredRevision)
+        this.repo.atomic(() => this.cluster.expireRevision(id, error.planId, identity.actor))
+      throw error
+    }
+  }
   stopTaskGroup(id: string, input: Versioned, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.stop(id, input, identity)) }
   deleteTaskGroup(id: string, input: Versioned, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.remove(id, input, identity)) }
   taskGroup(id: string, actor: string, includeEvents = true) { return this.repo.atomic(() => this.cluster.detail(id, actor, includeEvents)) }
   submitTaskGoal(input: SubmitGoal, identity: CommandIdentity, defaultPermission?: import('../cluster/workflow-permissions.ts').PermissionMode) { return this.repo.atomic(() => this.cluster.submitGoal(input, identity, defaultPermission)) }
+  cancelRevision(id: string, input: Versioned, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.cancelRevision(id, input, identity)) }
   requestTaskPlan(id: string, input: RequestPlan, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.requestPlan(id, input, identity)) }
   assignTaskProject(id: string, input: unknown, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.assignProject(id, input, identity)) }
   beginTaskPlanning(id: string, jobId: string) { return this.repo.atomic(() => this.cluster.beginPlanning(id, jobId)) }
@@ -74,11 +83,17 @@ export class Engine {
   failTaskPlanning(id: string, jobId: string, message: string, diagnostic?: import('../cluster/planning-error.ts').PlanningDiagnostic) { return this.repo.atomic(() => this.cluster.planningFailure(id, jobId, message, diagnostic)) }
   recordTaskCheck(id: string, jobId: string, check: Reachability) { return this.repo.atomic(() => this.cluster.recordCheck(id, jobId, check)) }
   authorizeTicketExecution(ticket: Ticket) { this.cluster.assertExecution(ticket) }
+  /** Check the approved binding even for a finished producer. This never starts an assignment. */
+  authorizePeerQuestion(ticket: Ticket) { return this.cluster.authorizeAssignment(ticket) }
   deferTaskLaunch(ticketId: string, assignmentId: string, failure?: { error: unknown }) { this.repo.atomic(() => this.cluster.deferLaunch(ticketId, assignmentId, failure)) }
   dispatchTaskGroup(id: string) { this.repo.atomic(() => this.cluster.dispatch(id)) }
+  deliverTask(...args: Parameters<ClusterCommands['deliver']>) {
+    return this.repo.atomic(() => this.cluster.deliver(...args))
+  }
   reworkSteps(id: string, targets: import('../cluster/engine.ts').ReworkTarget[], identity: CommandIdentity, sourceTicketId?: string) {
     return this.repo.atomic(() => this.cluster.reworkSteps(id, targets, identity, sourceTicketId))
   }
+  canAutoResumeStalled(id: string, ticketIds: string[], actor: string) { return this.cluster.canAutoResumeStalled(id, ticketIds, actor) }
   autoResumeStalled(...args: Parameters<ClusterCommands['autoResumeStalled']>) {
     return this.cluster.autoResumeStalled(...args)
   }
@@ -88,7 +103,9 @@ export class Engine {
   }
   taskGroupCancelled(id: string) { this.repo.atomic(() => this.cluster.cancelled(id)) }
   canVerify(id: string) { return this.cluster.canVerify(id) }
-  dispatchVerification(id: string, input: Versioned, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.verify(id, input, identity)) }
+  decisionOptions(...args: Parameters<ClusterCommands['decisionOptions']>) { return this.cluster.decisionOptions(...args) }
+  taskResumeEligibility(id: string, actor: string) { return this.cluster.resumeEligibility(id, actor) }
+  dispatchVerification(id: string, input: Parameters<ClusterCommands['verify']>[1], identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.verify(id, input, identity)) }
   resumeTaskExecution(id: string, input: Versioned, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.resume(id, input, identity)) }
   pauseTaskExecution(id: string, input: Versioned, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.pause(id, input, identity)) }
 
@@ -319,8 +336,8 @@ export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivere
 /** What people ask of the Engine, through the panel or the main Session. */
 export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
 export type EngineForCluster = Pick<Engine, 'onTaskSettled' | 'createTaskGroup' | 'saveTaskPlan' | 'saveTaskEnvelope' | 'approveTaskStage' | 'stopTaskGroup' | 'deleteTaskGroup' | 'taskGroup' | 'assignTaskProject'
-  | 'reworkSteps' | 'autoResumeStalled' | 'previewMeetingPlan' | 'adoptMeetingPlan'
-  | 'submitTaskGoal' | 'requestTaskPlan' | 'beginTaskPlanning' | 'finishTaskPlanning' | 'failTaskPlanning' | 'recordTaskCheck' | 'dispatchVerification' | 'canVerify' | 'resumeTaskExecution' | 'pauseTaskExecution' | 'dispatchTaskGroup'>
+  | 'deliverTask' | 'reworkSteps' | 'decisionOptions' | 'autoResumeStalled' | 'canAutoResumeStalled' | 'taskResumeEligibility' | 'previewMeetingPlan' | 'adoptMeetingPlan'
+  | 'submitTaskGoal' | 'cancelRevision' | 'requestTaskPlan' | 'beginTaskPlanning' | 'finishTaskPlanning' | 'failTaskPlanning' | 'recordTaskCheck' | 'dispatchVerification' | 'canVerify' | 'resumeTaskExecution' | 'pauseTaskExecution' | 'dispatchTaskGroup'>
 /** What Settings tells the Engine. */
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */

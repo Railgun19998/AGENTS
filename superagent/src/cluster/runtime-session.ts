@@ -1,18 +1,19 @@
 /** Reuse native history within one task/work item. The current invocation still owns its permissions. */
-import { bindRuntime, finishRuntime, runtimePool } from './runtime-pool.ts'
+import { bindRuntime, finishRuntime, observeWorkerExit, runtimePool } from './runtime-pool.ts'
 import type { Store } from '../app/store.ts'
-import type { AgentProfile } from './configuration-model.ts'
+import type { AgentProfile, ReasoningConfiguration } from './configuration-model.ts'
 import { randomUUID } from 'node:crypto'
 import type { Reasoner } from '../executor/adapters/codex-reasoner.ts'
 import { digest } from './engine.ts'
 import { agyTools } from '../executor/adapters/agy-tool-policy.ts'
 import { isApiRuntime, type RuntimeId } from './model.ts'
 import type { MemoryEntry, MemorySummary } from './memory-model.ts'
-import { attachmentDeliveryKey, inlineDelivery, NativeSessionMismatch, pendingAttachments, trackNativePrompt, trackNativeRuleScope, type AttachmentDelivery, type NativePromptDelivery, type NativePromptSummary } from '../executor/adapters/native-session.ts'
+import { attachmentDeliveryKey, inlineDelivery, NativeSessionUnavailable, NativeSessionMismatch, pendingAttachments, trackNativePrompt, trackNativeRuleScope, type AttachmentDelivery, type NativePromptDelivery, type NativePromptSummary, type NativeSession } from '../executor/adapters/native-session.ts'
 import { contextDeltaProtocol, prepareContextDelta, type ContextDelivery } from './native-context-delta.ts'
 import { memorySubject } from './memory-source.ts'
 import { projectToolAudit, TOOL_AUDIT_LIMIT } from './tool-audit-projection.ts'
 import { projectRepeatedContext } from './prompt-references.ts'
+import { previousWorkerBinding } from './worker-continuation.ts'
 
 interface ResultHistory { input_id: string; history_results?: string[]; skill_results?: string[]; project_probe_results?: string[]; planning_web_results?: string[] }
 
@@ -105,8 +106,152 @@ export function pinChatRules(store: Store, scope: string, agent: ChatRules): Cha
   store.set(key, rules)
   return rules
 }
+
+type BindingSession = Pick<NativeSession, 'directory' | 'environment' | 'read_only' | 'network_access' | 'no_subagents' | 'permission_mode' | 'purpose' | 'read_paths' | 'resumed_thread' | 'effective_plan' | 'peer_answer'>
+type SavedSession = { thread_id: string; assignment_id?: string; memory_delivery?: MemoryDelivery; completed?: boolean; attachment_policy?: number;
+  attachment_history?: boolean; input_turn?: string; input_batch?: string; attachment_requests?: string[]; result_history?: ResultHistory;
+  chat_prefix?: { length: number; hash: string }; delivered_attachments?: AttachmentDelivery[]; unconfirmed_attachments?: AttachmentDelivery[];
+  context_delivery?: ContextDelivery; context_scene?: string;
+  prompt?: NativePromptSummary; static_context?: string; worker_context?: string; input_instructions?: Record<string, string>
+  /** Transport identity only. Never used for authorization or prompt deduplication. */
+  transport_binding?: string }
+
+const bindingFailures = {
+  authorization: '授权信息不完整或运行时不支持续接',
+  conflict: '存在冲突的历史记录',
+  incomplete: '原会话的完成回执不完整',
+  missing: '当前执行范围没有匹配的记录',
+  mismatch: '原会话编号不匹配',
+}
+
+/** A failed host binding check before a worker session can be resumed. */
+export class WorkerResumeBindingError extends Error {
+  constructor(readonly reason: keyof typeof bindingFailures) {
+    super(`原生会话绑定校验失败，${bindingFailures[reason]}。未创建替代会话，请核对已有文件后再恢复。`)
+  }
+}
+
+/** Side-effect-free. Preflight and dispatch must agree on every authorization and history boundary. */
+function resolveSessionBinding(store: Store, scope: string, role: Parameters<Reasoner['run']>[0], configuration: ReasoningConfiguration,
+  session: BindingSession | undefined, value: Record<string, unknown> | undefined) {
+  // AGY session/load can restore the old agent despite --agent. Never inherit a
+  // pre-allowlist session or its context receipts. Other runtimes and workers keep their keys.
+  const agyProfile = configuration.agent.runtime === 'antigravity_cli' && (!session || session.no_subagents)
+    ? { version: 1, tools: session ? agyTools(session) : ['finish'] } : undefined
+  // Reused native transcripts cannot retract notes and normally skip chat history.
+  const conclusions = Array.isArray(value?.conversation)
+    ? value.conversation.filter(row => row?.meeting_id).map(row => [row.meeting_id, row.conclusion_version])
+    : []
+  const memory = (value?.memory_context ?? value?.memory) as { conclusion_seq?: number; effective_plan?: string } | undefined
+  const taskConclusion = memory?.conclusion_seq
+  const effectivePlan = memory?.effective_plan ?? session?.effective_plan
+  const meeting = configuration.prompt_purpose === 'meeting' || configuration.prompt_purpose === 'meeting_plan'
+  // Only the persistence key omits the attempt. The actual input retains its full authorization.
+  const authorization = value?.worker_authorization as Record<string, unknown> | undefined
+  const worker = !!(authorization?.valid === true && authorization.ticket_id && authorization.task_id
+    && authorization.plan_hash && authorization.envelope_hash && authorization.grant_id)
+  const attempt = worker && typeof authorization?.assignment_id === 'string' ? authorization.assignment_id : undefined
+  const explicit = (worker || configuration.ticket_id) && (value?.require_resume || session?.resumed_thread !== undefined)
+  const retainedAnswer = session?.peer_answer && configuration.ticket_id &&
+    store.tickets.get(configuration.ticket_id)?.assignments.at(-1)?.native?.execution?.grant_id !== authorization?.grant_id
+  // Worker CLI adapters treat missing and empty read_paths as no extra access. Adding a file
+  // to the task archive changes the attachment wrapper even when this worker selected none.
+  const emptyPaths = worker && session && (session.read_paths === undefined || session.read_paths.length === 0)
+  const fields = { role,
+    ...(conclusions.length ? { conclusions } : {}), ...(taskConclusion ? { taskConclusion } : {}),
+    ...(effectivePlan ? { effectivePlan } : {}),
+    ...(meeting ? { meeting: configuration.prompt_purpose, profile: configuration.agent } : {}),
+    runtime: configuration.agent.runtime, path: configuration.runtime.path, agent: configuration.agent.id,
+    ...(agyProfile ? { agyProfile } : {}),
+    model: configuration.agent.model || configuration.runtime.model, directory: session?.directory, environment: session?.environment,
+    read_only: session?.read_only, network_access: session?.network_access, no_subagents: session?.no_subagents, permission_mode: session?.permission_mode,
+    purpose: session?.purpose, read_paths: emptyPaths ? undefined : session?.read_paths, text: !session,
+    worker_authorization: worker ? { ...authorization, assignment_id: undefined } : authorization }
+  const prefix = 'cluster-runtime-session:' + scope + ':'
+  let binding = digest(fields)
+  let saved = store.get<SavedSession>(prefix + binding)
+  if (emptyPaths) {
+    // Keep using the older key in place. Never splice history or receipts from two generations.
+    const legacyBinding = digest({ ...fields, read_paths: [] })
+    const legacy = store.get<SavedSession>(prefix + legacyBinding)
+    if (legacy && saved && explicit) throw new WorkerResumeBindingError('conflict')
+    if (!saved && legacy) { binding = legacyBinding; saved = legacy }
+  }
+  const expectedState = JSON.stringify(saved)
+  // A new grant gets its own key. An earlier receipt may seed an explicit continuation,
+  // but it never suppresses the current work item, failure evidence or scope.
+  let rebound = false
+  if (worker && explicit && (!saved || retainedAnswer) && session?.resumed_thread && authorization &&
+      configuration.ticket_id === authorization.ticket_id && (!configuration.task_id || configuration.task_id === authorization.task_id)) {
+    const old = previousWorkerBinding(store, scope, role, configuration.agent.id, session.resumed_thread, authorization, session.peer_answer)
+    if (retainedAnswer && !old) throw new WorkerResumeBindingError('authorization')
+    if (old) {
+      const priorFields = { ...fields, effectivePlan: old.effectivePlan, worker_authorization: old.authorization }
+      const priorPrefix = 'cluster-runtime-session:' + old.scope + ':'
+      const prior = store.get<SavedSession>(priorPrefix + digest(priorFields))
+      const legacy = emptyPaths && store.get<SavedSession>(priorPrefix + digest({ ...priorFields, read_paths: [] }))
+      if (prior && legacy) throw new WorkerResumeBindingError('conflict')
+      const original = prior || legacy || undefined
+      if (!original) throw new WorkerResumeBindingError('missing')
+      if (original.assignment_id !== old.attempt) throw new WorkerResumeBindingError('conflict')
+      if (original.thread_id !== session.resumed_thread) throw new WorkerResumeBindingError('mismatch')
+      if (old.completed && !original.completed || retainedAnswer && original.unconfirmed_attachments?.length)
+        throw new WorkerResumeBindingError('incomplete')
+      // Every question still depends on the original completed receipt.
+      // The current key holds only updates made under the new grant.
+      if (!saved) { saved = original; rebound = true }
+    }
+  }
+  const context = configuration.attachment_context
+  // Ordinary turns rotate away from old attachments. An explicit worker continuation
+  // must instead revalidate the exact thread and discard untrusted context optimizations.
+  const rotate = !!(context && saved && (saved.attachment_history && (saved.input_turn !== context.turn || !!context.batch && saved.input_batch !== context.batch)
+    || context.archived && saved.attachment_policy !== 1))
+  const retired = rotate && !(worker && explicit)
+  if (retired) saved = undefined
+  const sameAttempt = attempt && saved?.assignment_id === attempt
+  const requested = worker ? sameAttempt ? saved?.thread_id : session?.resumed_thread
+    : session?.resumed_thread ?? saved?.thread_id
+  const resumedThread = retired || (worker || effectivePlan || meeting) && saved?.thread_id !== requested ? undefined : requested
+  if (explicit) {
+    if (!worker) throw new WorkerResumeBindingError('authorization')
+    if (!saved) throw new WorkerResumeBindingError('missing')
+    if (!resumedThread?.trim() || resumedThread !== session?.resumed_thread) throw new WorkerResumeBindingError('mismatch')
+  }
+  const refresh = worker && (rebound || rotate || saved?.attachment_policy !== 1 || !!saved.unconfirmed_attachments?.length)
+  return { binding, key: prefix + binding, saved, expectedState, worker, attempt, resumedThread, meeting, refresh }
+}
+
+/** Check the first dispatch of a new attempt without advancing the active generation. */
+export function assertWorkerResumeBinding(store: Store, scope: string, role: Parameters<Reasoner['run']>[0], configuration: ReasoningConfiguration,
+  session: BindingSession, authorization: Record<string, unknown>, effectivePlan?: string, forkSource?: string): void {
+  if (isApiRuntime(configuration.agent.runtime) || typeof authorization.ticket_id !== 'string' || !authorization.ticket_id ||
+    configuration.ticket_id && configuration.ticket_id !== authorization.ticket_id) throw new WorkerResumeBindingError('authorization')
+  const binding = resolveSessionBinding(store, scope, role, { ...configuration, ticket_id: authorization.ticket_id,
+    attachment_context: configuration.attachment_context ?? { turn: 'resume', request: 'resume', archived: false } }, session,
+    { worker_authorization: authorization, memory: { effective_plan: effectivePlan }, require_resume: true })
+  if (forkSource && (!binding.saved?.completed || binding.saved.assignment_id !== forkSource ||
+    binding.saved.attachment_history || binding.saved.unconfirmed_attachments?.length))
+    throw new WorkerResumeBindingError('mismatch')
+}
+
+// Keep only the verified IDs, never a live session, prompt, account or child process handle.
+function workerRelease(store: Store, scope: string, taskId: string, ticketId: string, assignmentId: string,
+  thread: string, runtime: RuntimeId, agentId: string) {
+  return (instance: string) => {
+    const group = store.cluster.groups.get(taskId), ticket = store.tickets.get(ticketId)
+    const native = ticket?.assignments.find(item => item.id === assignmentId)?.native
+    if (!group || group.deleted_at || ticket?.cluster?.taskGroupId !== group.id ||
+        scope !== group.id + ':worker:' + agentId + ':' + ticket.cluster.stepId ||
+        !native || native.runtime !== runtime || native.thread_id !== thread || native.exit_unknown) return
+    store.cluster.events.add({ task_group_id: group.id, at: new Date().toISOString(), version: group.version,
+      type: 'native.session.released', data: { ticket_id: ticketId, assignment_id: assignmentId, step_id: ticket.cluster.stepId,
+        thread_id: thread, runtime, process_instance: instance, exit_confirmed: true } })
+  }
+}
+
 export function persistentReasoner(store: Store, scope: string, reasoner: Reasoner): Reasoner {
-  return { supportsSteering: reasoner.supportsSteering, capabilities: reasoner.capabilities, async run(role, input, schema, signal, configuration, session, observe) {
+  const bound: Reasoner = { supportsSteering: reasoner.supportsSteering, capabilities: reasoner.capabilities, async run(role, input, schema, signal, configuration, session, observe) {
     const scopeTaskId = scope.split(':')[0]
     if (configuration && scopeTaskId && !configuration.task_id) configuration = { ...configuration, task_id: scopeTaskId }
     if (role === 'orchestrator' && configuration?.prompt_purpose === 'chat') {
@@ -129,76 +274,58 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) value = parsed
     } catch { /* Unstructured user text is never treated as a host instruction template. */ }
     if (isApiRuntime(configuration.agent.runtime)) {
-      if (session?.resumed_thread !== undefined || configuration.ticket_id && value?.require_resume)
-        throw new Error('模型 API 不支持续接原生会话，未执行替代调用。')
-      runtimePool(store)?.invalidate(scope)
       const config = { ...configuration }
+      runtimePool(store)?.invalidate(scope)
       bindRuntime(store, config, scope, 'http')
       if (value && projectRepeatedContext(value, configuration.input_id)) input = JSON.stringify(value)
+      const auth = value?.worker_authorization as Record<string, unknown> | undefined
+      if (session && auth?.valid === true && auth.assignment_id && configuration.ticket_id === auth.ticket_id &&
+        auth.task_id === configuration.task_id && auth.grant_id && auth.envelope_hash && auth.plan_hash) {
+        const key = 'cluster-runtime-session:' + scope + ':api:' + digest([auth, role, configuration.agent.id, configuration.agent.runtime])
+        const previous = store.get<NonNullable<NativeSession['api_history']>>(key)
+        if (session.peer_answer) {
+          if (!previous?.thread || !previous.messages.length) throw new NativeSessionUnavailable(session.resumed_thread ?? '')
+          if (session.resumed_thread !== previous.thread) throw new NativeSessionMismatch()
+        } else if (session.resumed_thread || value?.require_resume) throw new WorkerResumeBindingError('authorization')
+        const api_history = previous ?? { messages: [] }
+        const result = await reasoner.run(role, input, schema, signal, config, { ...session, api_history }, observe)
+        if (api_history.thread && api_history.thread !== result.thread_id) throw new NativeSessionMismatch()
+        if (!signal.aborted && api_history.messages.length && result.turn_id?.trim()) store.set(key, api_history)
+        return result
+      }
+      if (session?.resumed_thread !== undefined || configuration.ticket_id && value?.require_resume)
+        throw new Error('模型 API 不支持续接原生会话，未执行替代调用。')
       return reasoner.run(role, input, schema, signal, config, session, observe)
     }
-    // AGY session/load can restore the old agent despite --agent. Never inherit a
-    // pre-allowlist session or its context receipts. Other runtimes and workers keep their keys.
-    const agyProfile = configuration.agent.runtime === 'antigravity_cli' && (!session || session.no_subagents)
-      ? { version: 1, tools: session ? agyTools(session) : ['finish'] } : undefined
-    // Reused native transcripts cannot retract notes and normally skip chat history.
-    const conclusions = Array.isArray(value?.conversation)
-      ? value.conversation.filter(row => row?.meeting_id).map(row => [row.meeting_id, row.conclusion_version])
-      : []
-    const memory = (value?.memory_context ?? value?.memory) as { conclusion_seq?: number; effective_plan?: string } | undefined
-    const taskConclusion = memory?.conclusion_seq
-    const effectivePlan = memory?.effective_plan
-    const meeting = configuration.prompt_purpose === 'meeting' || configuration.prompt_purpose === 'meeting_plan'
-    // Only the persistence key omits the attempt. The actual input retains its full authorization.
-    const authorization = value?.worker_authorization as Record<string, unknown> | undefined
-    const worker = authorization?.valid === true && authorization.ticket_id && authorization.task_id
-      && authorization.plan_hash && authorization.envelope_hash && authorization.grant_id
-    const attempt = worker && typeof authorization?.assignment_id === 'string' ? authorization.assignment_id : undefined
-    const binding = digest({ role,
-      ...(conclusions.length ? { conclusions } : {}), ...(taskConclusion ? { taskConclusion } : {}),
-      ...(effectivePlan ? { effectivePlan } : {}),
-      ...(meeting ? { meeting: configuration.prompt_purpose, profile: configuration.agent } : {}),
-      runtime: configuration.agent.runtime, path: configuration.runtime.path, agent: configuration.agent.id,
-      ...(agyProfile ? { agyProfile } : {}),
-      model: configuration.agent.model || configuration.runtime.model, directory: session?.directory, environment: session?.environment,
-      read_only: session?.read_only, network_access: session?.network_access, no_subagents: session?.no_subagents, permission_mode: session?.permission_mode,
-      purpose: session?.purpose, read_paths: session?.read_paths, text: !session,
-      worker_authorization: worker ? { ...authorization, assignment_id: undefined } : authorization })
-    const key = 'cluster-runtime-session:' + scope + ':' + binding
+    if (session?.peer_answer && value?.memory) {
+      const auth = value.worker_authorization as Record<string, unknown> | undefined
+      if (typeof auth?.plan_hash === 'string') value.memory = { effective_plan: auth.plan_hash }
+    }
+    const resolved = resolveSessionBinding(store, scope, role, configuration, session, value)
+    const { binding, key, saved, worker, attempt, resumedThread, meeting } = resolved
+    const answering = session?.peer_answer
+    if (answering && (!worker || !attempt || !resumedThread || !saved?.completed || saved.assignment_id !== attempt ||
+      saved.unconfirmed_attachments?.length)) throw new WorkerResumeBindingError('mismatch')
+    const excludedThread = session?.fresh_from_thread
+    if (excludedThread && resumedThread === excludedThread) throw new NativeSessionMismatch()
+    const context = configuration.attachment_context
     const generationKey = 'cluster-runtime-generation:' + scope, generation = randomUUID()
-    let saved = store.get<{ thread_id: string; assignment_id?: string; memory_delivery?: MemoryDelivery; completed?: boolean; attachment_policy?: number;
-      attachment_history?: boolean; input_turn?: string; input_batch?: string; attachment_requests?: string[]; result_history?: ResultHistory;
-      chat_prefix?: { length: number; hash: string }; delivered_attachments?: AttachmentDelivery[];
-      context_delivery?: ContextDelivery; context_scene?: string;
-      prompt?: NativePromptSummary; static_context?: string; worker_context?: string; input_instructions?: Record<string, string> }>(key)
     // A late completion must never replace a newer binding or its successful delivery receipts.
-    let expectedState = JSON.stringify(saved)
-    const saveIfCurrent = (next: NonNullable<typeof saved>) => store.atomic(() => {
+    let expectedState = resolved.expectedState
+    const saveIfCurrent = (next: NonNullable<typeof saved>, bindAttempt = true) => store.atomic(() => {
       if (store.get(generationKey) !== generation || JSON.stringify(store.get(key)) !== expectedState) return
-      if (attempt) next.assignment_id = attempt
+      if (attempt && bindAttempt) next.assignment_id = attempt
       store.set(key, next)
       expectedState = JSON.stringify(next)
       return true
     })
-    const context = configuration.attachment_context
-    // A new logical input must not keep billing archived images, PDF pages or document bodies.
-    // Rotate only here, after the previous call has ended; live steering keeps its original turn.
-    const retired = !!(context && saved && (saved.attachment_history && (saved.input_turn !== context.turn || !!context.batch && saved.input_batch !== context.batch)
-      || context.archived && saved.attachment_policy !== 1))
-    if (retired) saved = undefined
-    const sameAttempt = attempt && saved?.assignment_id === attempt
-    const requested = worker ? sameAttempt ? saved?.thread_id : session?.resumed_thread
-      : session?.resumed_thread ?? saved?.thread_id
-    const resumedThread = retired || (worker || effectivePlan || meeting) && saved?.thread_id !== requested ? undefined : requested
-    // An explicit worker resume is tied to the original authorization and runtime.
-    // Never replace it with a new thread or displace a currently active generation.
-    if ((worker || configuration.ticket_id) && (value?.require_resume || session?.resumed_thread !== undefined) &&
-      (!worker || !resumedThread?.trim() || resumedThread !== session?.resumed_thread))
-      throw new Error('原生会话绑定已变化，未创建替代会话，请核对已有文件后再恢复。')
     store.set(generationKey, generation)
+    // A successful rebind may take the old resident process, but still uses a new authorization
+    // key and a complete prompt. The pool also checks its native thread, runtime and static rules.
+    const transportBinding = worker && resumedThread && saved?.transport_binding || binding
     const staticContext = digest({ role, purpose: configuration.prompt_purpose, mode: configuration.mode, agent: configuration.agent,
-      protocol: configuration.context_protocol, schema, binding, visible: !!configuration.visible_output })
-    const continued = saved?.completed && saved.thread_id === resumedThread
+      protocol: configuration.context_protocol, schema, binding: transportBinding, visible: !!configuration.visible_output })
+    const continued = !resolved.refresh && saved?.completed && saved.thread_id === resumedThread
     const workerContext = value?.worker_authorization ? staticContext : undefined
     const restoreWorker = !!workerContext && saved?.worker_context !== workerContext
     const contextScene = digest({ role, purpose: configuration.prompt_purpose, mode: configuration.mode })
@@ -222,16 +349,58 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
       contextDelivery = prepareContextDelta(value, continued && !restoreWorker && saved?.context_scene === contextScene ? saved.context_delivery : undefined, configuration.input_id)
       input = JSON.stringify(value)
     }
-    let started: string | undefined, attachmentHistory = !!(continued && saved?.attachment_history)
+    // Receipts belong to a particular thread, independently of whether we can still
+    // omit the previous context. A missing policy cannot prove delivery.
+    const previous = (worker ? !!resumedThread && saved?.thread_id === resumedThread : continued) ? saved : undefined
+    const trusted = !worker || previous?.attachment_policy === 1
+    let started: string | undefined, completedThread: string | undefined, attachmentHistory = !!previous?.attachment_history
+    let expectedTurn: string | undefined
+    // DSH emits per-step sequence numbers, whereas these two adapters emit the final native turn ID.
+    const singleTurn = ['codex_app_server', 'antigravity_cli'].includes(configuration.agent.runtime)
     const requests = new Set(continued && saved?.input_turn === context?.turn ? saved?.attachment_requests ?? [] : [])
     const request = context && digest([context.request, inlineDelivery(configuration.attachments)])
-    const delivered = new Map((continued ? saved?.delivered_attachments ?? [] : []).map(item => [attachmentDeliveryKey(item), item]))
-    const attachments = pendingAttachments(configuration.attachments, delivered)
-    attachmentHistory ||= !!attachments?.length
+    const priorReceipts = previous?.delivered_attachments ?? []
+    const delivered = new Map((trusted ? priorReceipts : []).map(item => [attachmentDeliveryKey(item), item]))
+    const unconfirmed = new Map([...(worker ? previous?.unconfirmed_attachments ?? [] : []), ...(!trusted ? priorReceipts : [])]
+      .map(item => [attachmentDeliveryKey(item), item] as const))
+    // Never replay uncertain bytes automatically. New live guidance is sent explicitly
+    // and may confirm the same representation without inferring a previous delivery.
+    const attachments = pendingAttachments(configuration.attachments, unconfirmed.size ? new Map([...delivered, ...unconfirmed]) : delivered)
+    const files = (value?.native_file_context as { files?: { id: string; sha256: string; path?: string }[] } | undefined)?.files
+    const pathRefs: AttachmentDelivery[] = Array.isArray(files) ? files.filter(file => file.path && file.id && file.sha256 && (!worker || session?.read_paths?.includes(file.path)))
+      .map(file => ({ id: file.id, sha256: file.sha256, representation: 'path_index' })) : []
+    const offered = [...inlineDelivery(attachments), ...pathRefs]
+    const stage = (items: AttachmentDelivery[]) => {
+      for (const item of items) {
+        const id = attachmentDeliveryKey(item)
+        if (!delivered.has(id)) unconfirmed.set(id, item)
+      }
+    }
+    const confirm = (items: AttachmentDelivery[]) => {
+      for (const item of items) {
+        const id = attachmentDeliveryKey(item)
+        unconfirmed.delete(id)
+        delivered.set(id, item)
+      }
+    }
+    if (worker) stage(offered)
+    attachmentHistory ||= !!attachments.length || worker && !!(unconfirmed.size || delivered.size)
+    const attachmentSnapshot = () => ({
+      attachment_policy: 1, attachment_history: attachmentHistory, input_turn: context?.turn, input_batch: context?.batch,
+      delivered_attachments: [...delivered.values()], unconfirmed_attachments: unconfirmed.size ? [...unconfirmed.values()] : undefined,
+    })
+    // Write the conservative state before submission. If a transport throws, aborts
+    // or the host exits, no completion or successful input delivery is fabricated.
+    const checkpoint = (thread_id: string) => saveIfCurrent({ thread_id, assignment_id: saved?.assignment_id, completed: false,
+      ...attachmentSnapshot() }, !!started)
     const remember = (thread_id: string) => {
-      if (typeof thread_id !== 'string' || !thread_id.trim() || (started || resumedThread) && thread_id !== (started || resumedThread)) throw new NativeSessionMismatch()
+      if (typeof thread_id !== 'string' || !thread_id.trim() || thread_id === excludedThread ||
+        (started || resumedThread) && thread_id !== (started || resumedThread)) throw new NativeSessionMismatch()
+      if (worker && (started || completedThread)) return
       started = thread_id
-      if (!signal.aborted && saved?.thread_id !== thread_id) saveIfCurrent({ thread_id })
+      if (signal.aborted) return
+      if (worker && !answering) checkpoint(thread_id)
+      else if (saved?.thread_id !== thread_id) saveIfCurrent({ thread_id })
     }
     const native = session ? { ...session, resumed_thread: resumedThread,
       event(type: string, data: Record<string, unknown>, sourceThread?: string) {
@@ -244,67 +413,113 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
         const expected = started || resumedThread
         // Some transports report the turn and final result separately. A
         // conflicting receipt invalidates an earlier successful load.
-        if (worker && expected && (type === 'session.turn' || type === 'native.result') &&
-          (data.thread_id !== undefined && data.thread_id !== expected || sourceThread !== undefined && sourceThread !== expected))
-          throw new NativeSessionMismatch()
+        if (worker && (type === 'session.turn' || type === 'native.result')) {
+          if (excludedThread && (data.thread_id === excludedThread || sourceThread === excludedThread)) throw new NativeSessionMismatch()
+          if (expected && (data.thread_id !== undefined && data.thread_id !== expected || sourceThread !== undefined && sourceThread !== expected))
+            throw new NativeSessionMismatch()
+          if (singleTurn && data.turn_id !== undefined) {
+            if (typeof data.turn_id !== 'string' || !data.turn_id.trim() || expectedTurn && data.turn_id !== expectedTurn)
+              throw new NativeSessionMismatch()
+            expectedTurn = data.turn_id
+          }
+        }
         session.event(type, data, sourceThread && (!expected || expected === sourceThread) ? sourceThread : undefined)
+        if (type === 'session.started' && worker && attempt && started && config.task_id && config.ticket_id) {
+          const auth = value?.worker_authorization as Record<string, unknown>
+          if (auth.task_id === config.task_id && auth.ticket_id === config.ticket_id)
+            observeWorkerExit(config, started, workerRelease(store, scope, config.task_id, config.ticket_id,
+              attempt, started, config.agent.runtime, config.agent.id))
+        }
       } } : undefined
     const base = { ...configuration, attachments, context_protocol: [configuration.context_protocol, contextDeltaProtocol(value)].filter(Boolean).join('\n') }
     const config = session ? base : { ...base,
       text_session: { id: resumedThread, key: digest([scope, binding]).slice(7), started: remember } }
     trackNativePrompt(config, promptDelivery)
-    trackNativeRuleScope(config, scope, binding)
-    let completedThread: string | undefined
+    trackNativeRuleScope(config, scope, transportBinding)
     const receipts: { thread: string; items: AttachmentDelivery[] }[] = []
     const mergeReceipts = (thread: string) => {
-      for (const receipt of receipts) if (receipt.thread === thread)
-        for (const item of receipt.items) delivered.set(attachmentDeliveryKey(item), item)
+      for (const receipt of receipts) if (receipt.thread === thread) confirm(receipt.items)
     }
-    if (!scope.endsWith(':attachment-reader') && !['format_correction', 'project_memory', 'self_check', 'memory', 'permission_review', 'attachment_read'].includes(config.prompt_purpose ?? ''))
-      bindRuntime(store, config, scope, digest([binding, staticContext]), resumedThread)
+    const retain = !scope.endsWith(':attachment-reader') &&
+      !['format_correction', 'project_memory', 'self_check', 'memory', 'permission_review', 'attachment_read'].includes(config.prompt_purpose ?? '')
+    bindRuntime(store, config, scope, digest([transportBinding, answering && saved?.static_context || staticContext]), resumedThread, retain)
     let reusable = false
     try {
+      if (worker && resumedThread && offered.length && !signal.aborted && !checkpoint(resumedThread)) throw new NativeSessionMismatch()
       const result = await reasoner.run(role, input, schema, signal, config, native, turn => observe?.(turn && {
-        ...turn, steer: async (text, files) => {
+        ...turn, steer: async (text, files, context) => {
+          const proposed = inlineDelivery(files)
+          const newOffers = proposed.filter(item => !unconfirmed.has(attachmentDeliveryKey(item)))
           if (files?.length) attachmentHistory = true
-          const receipt = await (files?.length ? turn.steer(text, files) : turn.steer(text))
+          if (worker && proposed.length) {
+            if (signal.aborted || !started || turn.thread_id !== started || completedThread) throw new NativeSessionMismatch()
+            stage(proposed)
+            if (!checkpoint(started)) throw new NativeSessionMismatch()
+          }
+          const receipt = await (context?.peer_question ? turn.steer(text, files, context) : files?.length ? turn.steer(text, files) : turn.steer(text))
           const accept = (ack: import('../executor/adapters/codex-reasoner.ts').SteeringDelivery) => {
-            if (ack.state !== 'delivered' || signal.aborted) return
+            if (signal.aborted) return
             // Accept only representations of the exact files supplied to this live turn.
-            const offered = new Set(inlineDelivery(files).map(attachmentDeliveryKey))
-            const items = (ack.delivered_attachments ?? []).filter(item => offered.has(attachmentDeliveryKey(item)))
-            receipts.push({ thread: turn.thread_id, items })
+            if (ack.state === 'delivered') {
+              const confirmed = new Set((ack.delivered_attachments ?? []).map(attachmentDeliveryKey))
+              const items = proposed.filter(item => confirmed.has(attachmentDeliveryKey(item)))
+              if (!items.length) return
+              receipts.push({ thread: turn.thread_id, items })
+            } else if (worker && ack.state === 'rejected' && newOffers.length) {
+              // A refusal rules out only this send, never an earlier uncertain one.
+              for (const item of newOffers) {
+                const id = attachmentDeliveryKey(item)
+                if (unconfirmed.get(id) === item) unconfirmed.delete(id)
+              }
+            } else return
             if (completedThread === turn.thread_id) {
               mergeReceipts(completedThread)
               const current = store.get<NonNullable<typeof saved>>(key)
               if (current?.thread_id === completedThread && current.completed)
-                saveIfCurrent({ ...current, delivered_attachments: [...delivered.values()] })
+                saveIfCurrent({ ...current, ...attachmentSnapshot() })
+            } else if (worker && started === turn.thread_id) {
+              mergeReceipts(started)
+              checkpoint(started)
             }
           }
-          if (receipt.state === 'delivered') accept(receipt)
+          accept(receipt)
           // Observe without awaiting or changing the original promise's rejection semantics.
           if (receipt.confirmation) void receipt.confirmation.then(accept, () => {}).catch(() => {})
           return receipt
         },
       }))
       if (signal.aborted && !worker) return result
-      if (typeof result.thread_id !== 'string' || !result.thread_id.trim() || (started || resumedThread) && result.thread_id !== (started || resumedThread))
+      if (typeof result.thread_id !== 'string' || !result.thread_id.trim() || result.thread_id === excludedThread ||
+        (started || resumedThread) && result.thread_id !== (started || resumedThread) || worker && resumedThread && !result.turn_id?.trim() ||
+        expectedTurn && result.turn_id !== expectedTurn)
         throw new NativeSessionMismatch()
       if (signal.aborted) return result
       if (request && attachments?.length) requests.add(request)
-      const files = (value?.native_file_context as { files?: { id: string; sha256: string; path?: string }[] } | undefined)?.files
-      const pathRefs: AttachmentDelivery[] = Array.isArray(files) ? files.filter(file => file.path && file.id && file.sha256)
-        .map(file => ({ id: file.id, sha256: file.sha256, representation: 'path_index' })) : []
-      for (const item of [...inlineDelivery(attachments), ...pathRefs]) delivered.set(attachmentDeliveryKey(item), item)
+      confirm(offered)
       completedThread = result.thread_id
       mergeReceipts(completedThread)
+      if (answering && saved) {
+        session.assertWork?.()
+        // Keep formal delivery and attachment receipts. The next turn must restore the formal schema.
+        reusable = !!saveIfCurrent({ ...saved, prompt: promptDelivery.delivered }) &&
+          result.native_output !== false && !attachmentHistory
+        return result
+      }
       const committed = saveIfCurrent({ thread_id: result.thread_id, completed: true, chat_prefix: chatPrefix, memory_delivery: memoryDelivery, context_delivery: contextDelivery, context_scene: contextScene,
-        delivered_attachments: [...delivered.values()],
-        attachment_policy: 1, attachment_history: attachmentHistory, input_turn: context?.turn, input_batch: context?.batch, attachment_requests: [...requests],
+        ...attachmentSnapshot(), attachment_requests: [...requests],
         prompt: promptDelivery.delivered?.thread_id === result.thread_id ? promptDelivery.delivered : undefined,
-        static_context: staticContext, worker_context: workerContext })
+        ...(worker ? { transport_binding: transportBinding } : {}), static_context: staticContext, worker_context: workerContext })
       reusable = !!committed && result.native_output !== false && !attachmentHistory && !pathRefs.length
       return result
     } finally { await finishRuntime(config, reusable && !signal.aborted) }
+  } }
+  return { ...bound, run(...args) {
+    const [, , , signal, config, session] = args
+    const pool = runtimePool(store)
+    if (!pool || !config || isApiRuntime(config.agent.runtime)) return bound.run(...args)
+    return pool.turn(scope, config.input_id ?? session?.scope_id, signal, () => {
+      session?.assertWork?.()
+      return bound.run(...args)
+    })
   } }
 }

@@ -26,19 +26,27 @@ export function agyCommandData(value: any, command: 'usage' | 'credits'): any {
   return value.command.data
 }
 export async function agyMetadataCommand(binary: string, command: 'usage' | 'credits', proxy: ProxySettings, options: Options = {}): Promise<any> {
+  const read = await agyMetadataReader(binary, proxy, options)
+  return read(command)
+}
+
+/** Verify the configured CLI once per refresh, before starting any metadata commands. */
+export async function agyMetadataReader(binary: string, proxy: ProxySettings, options: Options = {}) {
   const config = { windowsHide: true, timeout: options.timeout_ms ?? 20000, maxBuffer: 1024 * 1024, cwd: directoryFor(options), env: runtimeEnvironment(proxy) }
   const { stdout: version } = await execute(binary, [...options.prefix ?? [], '--version'], config)
   const match = /^(\d+)\.(\d+)\.(\d+)\s*$/.exec(version.trim())
   // 1.5.20 is the locally verified baseline for structured native command output.
   if (!match || !(Number(match[1]) > 1 || Number(match[1]) === 1 && (Number(match[2]) > 5 || Number(match[2]) === 5 && Number(match[3]) >= 20)))
     throw new AgyMetadataError('unsupported', 'AGY 元数据读取需要 CLI 1.5.20 或更新版本。')
-  try {
-    const { stdout } = await execute(binary, [...options.prefix ?? [], '--print', `/${command}`, '--output-format', 'json', '--settings', JSON.stringify({ disableSlashCommands: false })], config)
-    return agyCommandData(JSON.parse(stdout), command)
-  } catch (error) {
-    const diagnostic = `${(error as { stdout?: string }).stdout ?? ''}\n${(error as { stderr?: string }).stderr ?? ''}`
-    if (/authentication required|not signed in|not logged in/i.test(diagnostic)) throw new AgyMetadataError('logged_out', '当前 Antigravity CLI 未登录账号，请先在终端登录。')
-    throw error
+  return async (command: 'usage' | 'credits') => {
+    try {
+      const { stdout } = await execute(binary, [...options.prefix ?? [], '--print', `/${command}`, '--output-format', 'json', '--settings', JSON.stringify({ disableSlashCommands: false })], config)
+      return agyCommandData(JSON.parse(stdout), command)
+    } catch (error) {
+      const diagnostic = `${(error as { stdout?: string }).stdout ?? ''}\n${(error as { stderr?: string }).stderr ?? ''}`
+      if (/authentication required|not signed in|not logged in/i.test(diagnostic)) throw new AgyMetadataError('logged_out', '当前 Antigravity CLI 未登录账号，请先在终端登录。')
+      throw error
+    }
   }
 }
 

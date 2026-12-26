@@ -3,7 +3,7 @@ import { z } from 'zod'
 import type { Store } from '../app/store.ts'
 import type { Reasoner, LiveTurn } from '../executor/adapters/codex-reasoner.ts'
 import { getOutputInput } from './assistant-messages.ts'
-import { nativeFileReasoner } from './native-file-context.ts'
+import { nativeFileReasoner, workerOriginal } from './native-file-context.ts'
 import { extendHostEnvelope } from '../executor/adapters/host-envelope.ts'
 import type { ModelAttachment } from './attachment-model.ts'
 import type { PlanningProbe } from './planning-probe.ts'
@@ -40,7 +40,8 @@ function appendBatches(run: AttachmentRun, files: ModelAttachment[], budget: Att
 }
 
 async function steerForBatch(store: Store, scope: string, owner: string, turn: string, input: string, visible: Set<string>,
-  budget: ReturnType<typeof attachmentBudget>, live: LiveTurn, text: string, files: ModelAttachment[] = [], context?: Parameters<LiveTurn['steer']>[2]) {
+  budget: ReturnType<typeof attachmentBudget>, live: LiveTurn, resumePaths: readonly string[] | undefined,
+  text: string, files: ModelAttachment[] = [], context?: Parameters<LiveTurn['steer']>[2]) {
   let run = store.get<AttachmentRun>(attachmentRunKey(scope, turn))
   if (!run) {
     let goal = input; try { goal = String(JSON.parse(input).goal ?? input) } catch { /* Plain role probes. */ }
@@ -49,6 +50,16 @@ async function steerForBatch(store: Store, scope: string, owner: string, turn: s
   const withheld = new Set(run.withheld_attachment_ids)
   for (const file of files) if (!visible.has(file.id)) withheld.add(file.id)
   if (withheld.size) run.withheld_attachment_ids = [...withheld]
+  // A path-backed original can arrive after a legacy or empty archive selected this
+  // wrapper. Do not let later batch extraction bypass the original native read scope.
+  const denied: { id: string; error: string }[] = []
+  if (resumePaths) files = files.filter(file => {
+    if (!file.file) return true
+    const { error } = workerOriginal(store.cluster.attachments, scope, owner, file.id, resumePaths)
+    if (!error) return true
+    denied.push({ id: file.id, error })
+    return false
+  })
   const id = (run.guidance?.length ?? 0) + 1
   run.guidance = [...(run.guidance ?? []), { id, input_id: context?.input_id, text: context?.original ?? text, state: 'pending', at: new Date().toISOString() }]
   saveAttachmentRun(store, run)
@@ -72,6 +83,7 @@ async function steerForBatch(store: Store, scope: string, owner: string, turn: s
     saveAttachmentRun(store, current)
   }
   try {
+    if (denied.length) text += '\n本轮未读取以下附件：' + JSON.stringify(denied)
     const delivered = await live.steer(files.length ? `${text}\n附件已保存并进入安全边界读取队列，尚未读入；不能宣称完成附件问题。无需重发原件，后续由宿主分批传入：${JSON.stringify(files.map(({ id, name }) => ({ id, name })))}` : text)
     update(delivered.state)
     if (delivered.confirmation) void delivered.confirmation.then(ack => update(ack.state), () => update('unknown'))
@@ -100,11 +112,17 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
     const all = originals.filter(file => visible.has(file.id))
     if (session && (configuration?.attachments?.some(file => file.file) || all.some(file => file.file)))
       return native.run(role, input, schema, signal, configuration, session, observe)
+    const resumePaths = configuration?.ticket_id && session?.resumed_thread !== undefined ? session.read_paths ?? [] : undefined
     const submittedCount = configuration?.attachments?.length ?? 0
     const extractionFailures: AttachmentRun['failures'] = []
     const resolveFiles = async (files: ModelAttachment[]) => {
       const resolved: ModelAttachment[] = []
       for (const file of files) {
+        if (resumePaths && file.file) {
+          signal.throwIfAborted()
+          const { error } = workerOriginal(archive, scope, owner, file.id, resumePaths)
+          if (error) { extractionFailures.push({ id: file.id, name: file.name, error }); continue }
+        }
         if (!file.file || file.text !== undefined || file.pages !== undefined || file.data) { resolved.push(file); continue }
         try { resolved.push(await archive.extract(file.id, scope, owner, signal)) }
         catch (error) { if (signal.aborted) throw error; extractionFailures.push({ id: file.id, name: file.name, error: error instanceof Error ? error.message : '原件未读取。' }) }
@@ -116,7 +134,7 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
     if (!configuration?.attachments?.length && !all.length) {
       let result
       try { result = await adapter.run(role, input, schema, signal, { ...configuration!, attachment_context: { turn, request: `${turn}:input`, archived: false } }, session,
-        live => observe?.(live && { ...live, steer: (...args) => steerForBatch(store, scope, owner, turn, input, visible, budget, live, ...args) })) }
+        live => observe?.(live && { ...live, steer: (...args) => steerForBatch(store, scope, owner, turn, input, visible, budget, live, resumePaths, ...args) })) }
       catch (error) {
         const pending = store.get<AttachmentRun>(attachmentRunKey(scope, turn))
         if (pending) { pending.state = signal.aborted ? 'cancelled' : 'paused'; saveAttachmentRun(store, pending) }
@@ -190,7 +208,7 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
         result = await adapter.run(role, prompt, transport, signal, { ...configuration!, attachments: files,
           attachment_context: { turn, request, archived: all.length > 0, batch: request },
           context_protocol: [configuration?.context_protocol, protocol].filter(Boolean).join('\n') }, session, live => observe?.(live && {
-            ...live, steer: (...args) => steerForBatch(store, scope, owner, turn, input, visible, budget, live, ...args),
+            ...live, steer: (...args) => steerForBatch(store, scope, owner, turn, input, visible, budget, live, resumePaths, ...args),
           }))
         signal.throwIfAborted()
         const activeId = active?.id

@@ -1,9 +1,9 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Store } from '../src/app/store.ts'
 import { LEGACY_INSTRUCTIONS, workerAgentMd } from '../src/cluster/agent-defaults.ts'
-import { deliveryHost, deliveryIdentity } from './fixtures/task-delivery.ts'
+import { decideDelivery, deliveryHost, deliveryIdentity } from './fixtures/task-delivery.ts'
 import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
 
 const fault = vi.hoisted(() => ({ collide: false, collision: '', busy: '', attempts: 0 }))
@@ -69,7 +69,7 @@ it('retries exclusive creation, waits for turn exit and preserves preexisting pa
   })
   mkdirSync(join(h.directory, '.agents-verify'))
   fault.collide = true
-  const end = await run(h)
+  const end = decideDelivery(h, (await run(h)).task.id)
   expect(end.task.stage, end.task.blocker).toBe('completed')
   expect(present).toBe(true)
   expect(path).not.toBe(fault.collision)
@@ -87,6 +87,72 @@ it('rejects a junction parent without touching its target', async () => {
   expect(existsSync(target)).toBe(true)
 })
 
+it.each([false, true])('recognizes an already removed assignment directory with stable parent (preexisting=%s)', async existing => {
+  let instruction = '', rel = ''
+  const h = fixture((ctx, root) => {
+    instruction = ctx.instruction
+    rel = ctx.verify_scratch_dir
+    const path = join(root, rel)
+    writeFileSync(join(path, 'probe.ts'), 'test')
+    unlinkSync(join(path, 'probe.ts'))
+    rmdirSync(path) // Older verifiers sometimes remove the empty host allocation too.
+    return 'ready'
+  })
+  const parent = join(h.directory, '.agents-verify')
+  if (existing) mkdirSync(parent)
+  const end = decideDelivery(h, (await run(h)).task.id)
+  expect(end.task.stage, end.task.blocker).toBe('completed')
+  expect(end.events.find(e => e.type === 'verification.scratch_absent')?.data.path).toBe(rel)
+  expect(end.events.filter(e => ['verification.scope_violation', 'verification.scratch_retained'].includes(e.type))).toEqual([])
+  expect(existsSync(parent)).toBe(existing)
+  expect(h.store.keys('verify-scratch:')).toEqual([])
+  expect(instruction).toContain('关闭文件和数据库连接')
+  expect(instruction).toContain('由宿主在进程退出后清理 verify_scratch_dir')
+  expect(instruction).toContain('不得删除、移动或替换临时区本身及其父目录')
+})
+
+it.each(['directory', 'junction', 'parent', 'renamed'])('does not clean up or trust a %s replacement', async mode => {
+  let retained = '', rel = ''
+  const h = fixture((ctx, root) => {
+    rel = ctx.verify_scratch_dir
+    const path = join(root, rel), parent = join(root, '.agents-verify')
+    retained = join(parent, 'moved')
+    if (mode === 'parent') {
+      renameSync(parent, join(root, 'moved-parent'))
+      mkdirSync(parent)
+      retained = parent
+    } else {
+      renameSync(path, retained)
+      if (mode === 'directory') { mkdirSync(path); retained = path }
+      if (mode === 'junction') symlinkSync(retained, path, 'junction')
+    }
+    return 'ready'
+  })
+  const end = await run(h)
+  expect(end.events.find(e => e.type === 'verification.scope_violation')?.data.paths).toContain(rel)
+  expect(end.events.some(e => e.type === 'verification.scratch_retained')).toBe(true)
+  expect(end.delivery!.manifest).toBeUndefined()
+  expect(existsSync(retained)).toBe(true)
+  expect(h.store.keys('verify-scratch:')).toHaveLength(1)
+})
+
+it.each(['worker timeout', '进程清理超时'])('does not infer replay eligibility from an absent scratch directory (%s)', async message => {
+  const h = host({ async run(role, input, _schema, _signal, _config, session) {
+    if (role !== 'verifier') return reply('make')
+    session!.event('session.started', { thread_id: 'test' })
+    session!.submission?.('accepted')
+    rmdirSync(join(session!.directory, JSON.parse(input).verify_scratch_dir))
+    throw new Error(message)
+  } })
+  const end = await run(h)
+  expect(end.task.stage).toBe('waiting_input')
+  expect(end.events.find(e => e.type === 'native.recovery')?.data)
+    .toMatchObject({ error_class: 'transient', tool_records_complete: true, side_effects: 'external_or_unknown' })
+  const unknownExit = message === '进程清理超时'
+  expect(end.events.some(e => e.type === 'verification.scratch_retained')).toBe(unknownExit)
+  expect(h.store.keys('verify-scratch:')).toHaveLength(Number(unknownExit))
+})
+
 it('retains occupied scratch after retries and warns on recovery without deleting', async () => {
   const h = fixture((ctx, root) => { fault.busy = join(root, ctx.verify_scratch_dir); return 'ready' })
   const end = await run(h)
@@ -102,6 +168,7 @@ it('retains occupied scratch after retries and warns on recovery without deletin
 it.each(['ready', 'blocked', 'failed', 'throw', 'cancel'])('audits user-owned paths at %s exit without rollback', async state => {
   const h = fixture((ctx, root) => {
     writeFileSync(join(root, '.agents-verify', 'user.ts'), 'changed')
+    if (state === 'ready') rmdirSync(join(root, ctx.verify_scratch_dir))
     if (state === 'throw') throw new Error('disconnected')
     if (state === 'cancel') {
       const id = ctx.worker_authorization.task_id
@@ -114,7 +181,13 @@ it.each(['ready', 'blocked', 'failed', 'throw', 'cancel'])('audits user-owned pa
   writeFileSync(join(parent, 'user.ts'), 'original')
   const end = await run(h)
   expect(end.events.find(e => e.type === 'verification.scope_violation')?.data.paths).toContain('.agents-verify/user.ts')
-  expect(end.delivery!.checks).toHaveLength(state === 'ready' ? 1 : 0)
+  expect(end.delivery!.checks).toHaveLength(['throw', 'cancel'].includes(state) ? 0 : 1)
+  if (state === 'blocked' || state === 'failed') {
+    expect(end.delivery!.checks[0]!.review_reason).toContain('尚未核实')
+    expect(end.delivery!.receipts?.[0]?.report_state).toBe(state)
+    expect(end.delivery!.stages?.[0]?.conclusion).toBe('blocked')
+    expect(end.task.automation?.[end.plan!.hash]?.reworks ?? 0).toBe(0)
+  }
   if (state === 'ready') expect(end.delivery!.incidents).toMatchObject([{ path: '.agents-verify/user.ts', kind: 'unresolved' }])
   expect(end.delivery!.manifest).toBeUndefined()
   expect(readFileSync(join(parent, 'user.ts'), 'utf8')).toBe('changed')
@@ -129,7 +202,8 @@ it.each([false, true])('isolates simultaneous scratch writes and flags shared so
     if (conflict) writeFileSync(join(root, 'source.ts'), ctx.verify_scratch_dir)
     return 'ready'
   })
-  const end = await run(h, true)
+  const original = await run(h, true)
+  const end = conflict ? original : decideDelivery(h, original.task.id)
   expect(paths.size).toBe(2)
   expect(end.task.stage === 'completed', end.task.blocker).toBe(!conflict)
   expect(end.events.some(e => e.type === 'verification.scope_violation')).toBe(conflict)
@@ -148,7 +222,7 @@ it.each(['native', 'native-read-only'])('preserves %s on supplement and leaves t
   h.engine.dispatchVerification(end.task.id, { expected_version: end.task.version }, deliveryIdentity())
   await h.effects.idle()
   expect(scopes).toEqual([tool === 'native', tool === 'native'])
-  expect(h.store.cluster.groups.get(end.task.id)!.stage).toBe('completed')
+  expect(decideDelivery(h, end.task.id).task.stage).toBe('completed')
   expect(existsSync(parent)).toBe(true)
 })
 
@@ -186,7 +260,10 @@ it('batches failed files, retains unchanged input, and rejects the superseded pr
     { ...verify, depends_on: ['build', 'a', 'stable'] }])
   h.effects.start()
   await h.effects.idle()
-  const end = h.engine.taskGroup(start.task.id, 'local-owner')
+  const instruction = '输入 0 预期 1 实际 2，复现 a.txt、复现 b.txt'
+  h.engine.reworkSteps(start.task.id, ['build', 'a', 'verify'].map(step_id => ({ step_id, instruction })), deliveryIdentity())
+  await h.effects.idle()
+  const end = decideDelivery(h, start.task.id)
   expect(end.task.stage, end.task.blocker + calls.join(',')).toBe('completed')
   expect(rejected).toBe(true)
   expect(calls.slice(4)).toEqual(['build', 'a', 'verify'])
@@ -204,8 +281,13 @@ it('persists the three-round cap and refuses controller reassignment after exhau
     for (const check of delivery.checks) check.status = 'failed'
     return reply(id, delivery)
   } })
-  const end = await run(h)
-  expect(end.task.blocker).toContain('已返工 3 轮')
+  const initial = await run(h)
+  for (let round = 0; round < 3; round++) {
+    h.engine.reworkSteps(initial.task.id, ['build', 'verify'].map(step_id => ({ step_id, instruction: '修复并复验' })), deliveryIdentity())
+    await h.effects.idle()
+  }
+  const end = h.engine.taskGroup(initial.task.id, 'local-owner')
+  expect(end.task.stage).toBe('verifying')
   const reopened = new Store(h.filename)
   try { expect(reopened.cluster.groups.get(end.task.id)!.automation![end.plan!.hash]!.reworks).toBe(3) }
   finally { reopened.close() }

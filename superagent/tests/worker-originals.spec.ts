@@ -47,7 +47,7 @@ it.each(['complete', 'native-file', 'gap', 'changed-version', 'revoked'])('keeps
     expect(pages).toEqual([0, scenario === 'gap' ? 6001 : 6000])
     const checks = new TaskDelivery(host.store, () => '').state(task).checks
     if (scenario === 'complete' || scenario === 'native-file') {
-      expect(group.stage, group.blocker).toBe('completed')
+      expect(group.stage, group.blocker).toBe('verifying')
       expect(checks.map(row => row.status)).toEqual(['passed'])
     } else {
       expect(checks).toEqual([])
@@ -63,7 +63,7 @@ it('does not carry a complete read to another verification step for the same art
   const host = deliveryHost({ async run(role, input) {
     if (role !== 'verifier') return { thread_id: 'p', turn_id: 'p', output: { state: 'ready', summary: 'x'.repeat(5000) } }
     const value = JSON.parse(input), candidate = value.delivery_candidates[0]
-    const output = (response: unknown) => ({ thread_id: 'v', turn_id: 'v', output: { response } })
+    const output = (response: unknown) => ({ thread_id: value.work_item?.id ?? 'first', turn_id: crypto.randomUUID(), output: { response } })
     if (!seen.length && !value.worker_original_results.length) return output({
       action: 'read_worker_original', ref: candidate.report_original.ref, sha256: candidate.sha256, offset: 0, length: 6000 })
     seen.push(candidate.id)
@@ -106,7 +106,7 @@ it('lets an actual dispatched verifier page the exact frozen report and keeps th
   } })
   try {
     const detail = host.prepare(); groupId = detail.task.id; host.effects.start()
-    await vi.waitFor(() => expect(host.store.cluster.groups.get(groupId)?.stage).toBe('completed'), { timeout: 12000 })
+    await vi.waitFor(() => expect(host.store.cluster.groups.get(groupId)?.stage).toBe('verifying'), { timeout: 12000 })
     expect(read).toBe(original); expect(calls).toBeGreaterThan(3)
     const delivery = new TaskDelivery(host.store, () => ''), candidate = delivery.candidates(groupId)[0]!
     expect(host.store.tickets.get(candidate.ticket_id)?.assignments.at(-1)?.report?.summary).toBe(original)
@@ -175,7 +175,7 @@ it('fits a 50-step plan and verifies every authorized report in bounded batches'
     expect(zoneSize).toBeGreaterThan(0)
     expect(zoneSize).toBeLessThanOrEqual(18000)
     expect(new Set(reads.values())).toEqual(new Set(steps.map(step => step.id.padEnd(1000, 'x'))))
-    expect(host.store.cluster.groups.get(id)?.stage).toBe('completed')
+    expect(host.store.cluster.groups.get(id)?.stage).toBe('verifying')
   } finally { await host.close() }
 }, 60000)
 

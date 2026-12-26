@@ -17,9 +17,15 @@ import type { VisualArtifact } from '../cluster/visual-model.ts'
 import type { FileResponse, StreamFileResponse } from './file-response.ts'
 import type { Store } from './store.ts'
 import { workerParticipation } from '../cluster/participants.ts'
+import { planIndex, planProgress, planSnapshot, type PlanProgress } from '../cluster/plan-history.ts'
 import { Orchestrator } from '../cluster/orchestrator.ts'
 import type { ProjectMemoryView } from '../cluster/project-memory.ts'
 import { ClusterSettings } from '../cluster/configuration.ts'
+import { workerSessionStatus } from '../cluster/worker-session-status.ts'
+import type { RuntimeResidency, SaveResidency } from '../cluster/configuration-model.ts'
+import { auxiliaryService } from '../cluster/auxiliary.ts'
+import { readTranslations } from '../cluster/translation.ts'
+import type { AuxiliarySettings, SaveAuxiliary } from '../cluster/auxiliary-model.ts'
 import type { ProviderUsage } from '../cluster/usage-model.ts'
 import { tokenUsage, type TokenUsageReport, type UsageFilter } from '../cluster/token-usage.ts'
 import type { RuntimeAccount } from '../cluster/runtime-account.ts'
@@ -73,6 +79,7 @@ export interface ClusterApi {
   'POST conversations': Mutation & { body: StartConversation; response: ConversationPage }
   'GET conversations/:id': { query?: { before_seq?: number; after_revision?: number; after_tool?: number; guidance?: 'targets' }; response: ConversationPage }
   'DELETE conversations/:id': Mutation & { body: { expected_token: string }; response: { deleted: string } }
+  'PUT conversations/:id/title': Mutation & { body: { title: string }; response: Conversation }
   'POST conversations/:id/messages': Mutation & { body: ChatInput; response: ConversationPage }
   'POST conversations/:id/memory/retry': Mutation & { body: { expected_revision: number }; response: { job: MemoryJob } }
   'POST conversations/:id/messages/:messageId/steer': Mutation & { body: { target_id: string }; response: ConversationMessage }
@@ -105,9 +112,16 @@ export interface ClusterApi {
   'DELETE task-groups/:id': Mutation & { body: Versioned; response: { deleted: string } }
   'PUT task-groups/:id/project': Mutation & { body: Versioned & { project_id: string }; response: TaskGroupDetail }
   'POST task-groups/:id/history/query': Mutation & { body: HistoryQuery; response: HistoryResult }
+  'GET auxiliary-settings': { response: AuxiliarySettings }
+  'PUT auxiliary-settings': Mutation & { body: SaveAuxiliary; response: AuxiliarySettings }
+  'GET progress-translations': { query: { ids: string }; response: Record<string, string | null> }
   'GET harness-settings': { response: HarnessSettings }
+  'GET runtime-residency': { response: RuntimeResidency }
+  'PUT runtime-residency': Mutation & { body: SaveResidency; response: RuntimeResidency }
   'PUT harness-settings': Mutation & { body: SaveHarness; response: HarnessSettings }
-  'GET task-groups': { query?: { project_id?: string; unassigned?: '1' }; response: { items: TaskGroup[]; last_seq: number } }
+  'GET task-groups': { query?: { project_id?: string; unassigned?: '1' }; response: { items: (TaskGroup & { progress?: PlanProgress })[]; last_seq: number } }
+  'GET task-groups/:id/plans': { response: ReturnType<typeof planIndex> }
+  'GET task-groups/:id/plans/:plan': { response: ReturnType<typeof planSnapshot> }
   'POST task-groups': Mutation & { body: SubmitGoal; response: TaskGroupDetail }
   'GET task-groups/:id': { query?: { view?: 'live' }; response: TaskGroupDetail }
   'GET task-groups/:id/steering': { response: { targets: SteeringTarget[]; receipts: SteeringReceipt[] } }
@@ -126,6 +140,7 @@ export interface ClusterApi {
     before_event: number; before_entry: number; has_older: boolean
   } }
   'POST task-groups/:id/plan-requests': Mutation & { body: RequestPlan; response: TaskGroupDetail }
+  'POST task-groups/:id/revision-cancel': Mutation & { body: Versioned; response: TaskGroupDetail }
   'PUT task-groups/:id/execution': Mutation & { body: SaveEnvelope; response: TaskGroupDetail }
   'POST task-groups/:id/approvals': Mutation & { body: ApproveStage; response: TaskGroupDetail }
   'POST task-groups/:id/stop': Mutation & { body: Versioned; response: TaskGroupDetail }
@@ -226,6 +241,7 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
       query.before_seq === undefined ? undefined : Number(query.before_seq), query.after_revision === undefined ? undefined : Number(query.after_revision),
       query.after_tool === undefined ? undefined : Number(query.after_tool), query.guidance === 'targets'),
     'DELETE conversations/:id': async ({ params, body, headers }) => orchestrator.deleteConversation(params.id!, await body(), identity(headers)),
+    'PUT conversations/:id/title': async ({ params, body, headers }) => orchestrator.conversations.rename(params.id!, await body(), identity(headers)),
     'POST conversations/:id/messages': async ({ params, body, headers }) => orchestrator.conversations.send(params.id!, await body() as ChatInput, identity(headers)),
     'POST conversations/:id/memory/retry': async ({ params, body, headers }) => ({ job: orchestrator.projectMemory.retryConversation(params.id!, await body(), identity(headers)) }),
     'POST conversations/:id/messages/:messageId/steer': async ({ params, body, headers }) => orchestrator.conversations.steer(params.id!, params.messageId!, await body(), identity(headers)),
@@ -279,7 +295,12 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
     'DELETE projects/:id/permanent': async ({ params, body, headers }) => projects.purge(params.id!, await body(), identity(headers)),
     'PUT task-groups/:id/project': async ({ params, body, headers }) => engine.assignTaskProject(params.id!, await body(), identity(headers)),
     'POST task-groups/:id/history/query': async ({ params, body }) => orchestrator.history.query(params.id!, LOCAL_OWNER, await body()),
+    'GET auxiliary-settings': () => auxiliaryService(store, settings).view(),
+    'PUT auxiliary-settings': async ({ body, headers }) => auxiliaryService(store, settings).view(settings.saveAuxiliary(await body(), identity(headers))),
+    'GET progress-translations': ({ query }) => readTranslations(store, LOCAL_OWNER, query.ids ?? ''),
     'GET harness-settings': () => settings.harness(),
+    'GET runtime-residency': () => settings.residency(),
+    'PUT runtime-residency': async ({ body, headers }) => settings.saveResidency(await body(), identity(headers)),
     'PUT harness-settings': async ({ body, headers }) => settings.saveHarness(await body(), identity(headers)),
     'GET task-groups/:id/memory': ({ params, query }) => orchestrator.memory.view(params.id!, LOCAL_OWNER,
       z.coerce.number().int().nonnegative().default(0).parse(query.after_seq), query.ticket_id),
@@ -294,7 +315,7 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
     },
     'POST task-groups/:id/memory/compact': async ({ params, body, headers }) => {
       const job = orchestrator.memory.compact(params.id!, await body(), identity(headers))
-      orchestrator.projectMemory.queue(params.id!, true)
+      orchestrator.projectMemory.queue(params.id!, true, job)
       orchestrator.wake()
       return { job: job ?? null }
     },
@@ -304,7 +325,10 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
       return result
     },
     'GET task-groups': ({ query }) => store.atomic(() => ({ items: store.cluster.groups.list().filter(task => task.owner === LOCAL_OWNER && !task.deleted_at
-      && (!query.project_id || task.project_id === query.project_id) && (query.unassigned !== '1' || !task.project_id)), last_seq: store.cluster.events.lastSeq() })),
+      && (!query.project_id || task.project_id === query.project_id) && (query.unassigned !== '1' || !task.project_id))
+      .map(task => ({ ...task, progress: planProgress(store, task) })), last_seq: store.cluster.events.lastSeq() })),
+    'GET task-groups/:id/plans': ({ params }) => store.atomic(() => planIndex(store, params.id!, LOCAL_OWNER)),
+    'GET task-groups/:id/plans/:plan': ({ params }) => store.atomic(() => planSnapshot(store, params.id!, LOCAL_OWNER, params.plan!)),
     'POST task-groups': async ({ body, headers }) => {
       const result = engine.submitTaskGoal(await body() as SubmitGoal, identity(headers), settings.harness().permission_mode)
       orchestrator.wake()
@@ -313,7 +337,10 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
     'GET task-groups/:id': ({ params, query }) => {
       const detail = engine.taskGroup(params.id!, LOCAL_OWNER, query.view !== 'live')
       const job = detail.task.planning
-      return { ...detail, participants: workerParticipation(store, detail.task, job?.state === 'running' ? orchestrator.checkingAgent(job.id) : undefined) }
+      return { ...detail, progress: planProgress(store, detail.task, detail.plan, detail.work_items),
+        worker_sessions: workerSessionStatus(store, detail, detail.work_items.length
+          ? taskSteering(store).view(detail.task.id, LOCAL_OWNER, true).targets : []),
+        participants: workerParticipation(store, detail.task, job?.state === 'running' ? orchestrator.checkingAgent(job.id) : undefined) }
     },
     'DELETE task-groups/:id': async ({ params, body, headers }) => engine.deleteTaskGroup(params.id!, await body() as Versioned, identity(headers)),
     'GET task-groups/:id/steering': ({ params }) => taskSteering(store).view(params.id!, LOCAL_OWNER),
@@ -337,8 +364,9 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
       const chat = query.view === 'chat'
       const filter = (table: string) => !chat ? '' : table === 'cluster_event'
         ? `AND (json_extract(value,'$.type') LIKE 'conversation.%' OR json_extract(value,'$.type') LIKE 'steering.%' OR json_extract(value,'$.type') LIKE 'assistant.%'
+          OR json_extract(value,'$.type') LIKE 'revision.%' OR json_extract(value,'$.type')='execution.rework'
           OR json_extract(value,'$.type') LIKE 'collaboration.%' OR json_extract(value,'$.type') LIKE 'delivery.%' OR json_extract(value,'$.type') IN
-           ('planning.queued','self_check.queued','self_check.result','planning.started','planning.failed','plan.revised','execution.prepared','execution.blocked','orchestrator.notice_failed','approval.approved','approval.rejected','task.cancelling','task.cancelled'))`
+           ('native.session.paused','native.rework_session_unavailable','planning.queued','self_check.queued','self_check.result','planning.started','planning.failed','plan.revised','execution.prepared','execution.blocked','orchestrator.notice_failed','approval.approved','approval.rejected','task.cancelling','task.cancelled'))`
         : `AND scope='' AND (json_extract(value,'$.kind') LIKE 'user.%' OR json_extract(value,'$.kind')='plan'
           OR (json_extract(value,'$.kind')='agent.reply' AND (json_extract(value,'$.role')='orchestrator' OR json_extract(value,'$.actor')='meeting')))`
       const tail = <T,>(table: string, before: number | undefined): T[] => store.db.prepare(`SELECT seq,value FROM ${table} WHERE group_id=? ${filter(table)}
@@ -378,6 +406,11 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
     'POST task-groups/:id/plan-requests': async ({ params, body, headers }) => {
       const result = engine.requestTaskPlan(params.id!, await body() as RequestPlan, identity(headers))
       orchestrator.wake()
+      return result
+    },
+    'POST task-groups/:id/revision-cancel': async ({ params, body, headers }) => {
+      const result = engine.cancelRevision(params.id!, await body() as Versioned, identity(headers))
+      orchestrator.stopCancelledRevision(result.task)
       return result
     },
     'PUT task-groups/:id/execution': async ({ params, body, headers }) => engine.saveTaskEnvelope(params.id!, await body() as SaveEnvelope, identity(headers)),

@@ -17,7 +17,7 @@ import { NATIVE_INTERMEDIATE_INSTRUCTIONS } from '../executor/adapters/native-se
 
 export interface SteeringTarget {
   id: string; agent_id: string; label: string; runtime: RuntimeId; ticket_id?: string; assignment_id?: string
-  step_index?: number; step_title?: string; attempt?: number
+  step_id?: string; step_index?: number; step_title?: string; attempt?: number
   thread_id?: string; turn_id?: string; available: boolean; reason: string
   delivery?: LiveTurn['delivery']
   capabilities?: Reasoner['capabilities']
@@ -62,11 +62,11 @@ export class TaskSteering {
     const target: SteeringTarget = { ...recipient, id: `${this.host}:${randomUUID()}`, capabilities: adapter.capabilities, available: false,
       reason: adapter.supportsSteering ? '活动轮次正在启动。' : '此运行时尚未验证运行中引导能力。' }
     const root = args[4]?.input_id ?? recipient.assignment_id ?? randomUUID()
-    const { ticket_id, assignment_id, step_index, step_title, attempt } = recipient
+    const { ticket_id, assignment_id, step_id, step_index, step_title, attempt } = recipient
     const agent = args[4]?.agent
     const output = createVisibleRun(this.store, taskId, root, recipient.agent_id, args[3], validate, recipient.runtime, {
       role: args[0], agent_name: agent?.id === recipient.agent_id ? agent.name : undefined,
-      ticket_id, assignment_id, step_index, step_title, attempt,
+      ticket_id, assignment_id, step_id, step_index, step_title, attempt,
     })
     const entry = { taskId, target, validate, output, turn: undefined as LiveTurn | undefined }
     this.active.set(target.id, entry)

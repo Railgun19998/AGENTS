@@ -148,10 +148,11 @@ it('keeps custom routing descriptions out of model instructions', async () => {
 })
 it('uses the chosen endpoint, key and arbitrary Agent model with instructions, JSON mode and no native tools', async () => {
   let request: any, authorization: string | undefined, path: string | undefined
+  const reply = '## 核查进度\n\n**验收通过**，正式交付暂缓。\n\n- 已核验 `demo.md`'
   const url = await endpoint(async (req, res) => {
     const chunks = []; for await (const chunk of req) chunks.push(chunk)
     request = JSON.parse(Buffer.concat(chunks).toString()); authorization = req.headers.authorization; path = req.url
-    res.end(JSON.stringify(completion({ reply: '已收到' })))
+    res.end(JSON.stringify(completion({ reply })))
   })
   const config = configuration(url), adapter = new ProviderReasoner({ apiKey: () => 'fixture-secret' }); config.agent.reasoning_effort = 'high'
   const result = await adapter.run('orchestrator', '用户原文', schema, new AbortController().signal, config)
@@ -159,8 +160,10 @@ it('uses the chosen endpoint, key and arbitrary Agent model with instructions, J
   expect(request).toMatchObject({ model: 'user-selected-model', reasoning_effort: 'high', response_format: { type: 'json_object' }, stream: true })
   expect(request.tools).toBeUndefined(); expect(request.messages[1]).toEqual({ role: 'user', content: '用户原文' })
   for (const text of ['自定义总控说明', '保留证据', '使用中文', '保留历史引用', 'JSON Schema', '普通 Agent 模式']) expect(request.messages[0].content).toContain(text)
+  expect(request.messages[0].content).toContain('不在 JSON 外添加 Markdown 围栏')
+  expect(request.messages[0].content).toContain('正文字符串可按需使用 Markdown')
   expect(JSON.stringify([request, config, result])).not.toContain('fixture-secret')
-  expect(result).toMatchObject({ output: { reply: '已收到' }, turn_id: 'supplier-completion-id' })
+  expect(result).toMatchObject({ output: { reply }, turn_id: 'supplier-completion-id' })
   expect(result.thread_id).toMatch(/^api-/); expect(adapter.supportsSteering).toBe(true)
 })
 it('inherits the runtime model only when the Agent model is blank, without inventing a provider default', async () => {
@@ -298,4 +301,36 @@ it('does not send queued API guidance after the original call is cancelled', asy
   await failed
   await expect(delivery.confirmation).resolves.toMatchObject({ state: 'rejected' })
   expect(requests).toBe(1)
+})
+
+it('waits for the technical answer before making a follow-up API call', async () => {
+  const requests: any[] = []
+  const url = await endpoint(async (req, res) => {
+    const chunks = []; for await (const chunk of req) chunks.push(chunk)
+    requests.push(JSON.parse(Buffer.concat(chunks).toString()))
+    const response = completion({ reply: '已收到' })
+    response.id += '-' + requests.length
+    if (requests.length === 1) response.choices[0]!.message.content = '@Android 调试地址？'
+    Object.assign(response.choices[0]!.message, { reasoning_content: 'hidden-trace' })
+    res.end(JSON.stringify(response))
+  })
+  const config = configuration(url), adapter = new ProviderReasoner({ apiKey: () => 'fixture-secret' })
+  let handle: LiveTurn | undefined, answer: Promise<void> | undefined
+  const controller = new AbortController()
+  config.on_peer_text = (text, thread) => {
+    expect(text).toBe('@Android 调试地址？')
+    expect(thread).toBe(handle?.thread_id)
+    answer = (async () => {
+      await new Promise(resolve => setTimeout(resolve, 80))
+      expect(requests).toHaveLength(1)
+      const receipt = await handle!.steer('答复正文 example.test')
+      expect(receipt.state).toBe('queued')
+    })()
+    return true
+  }
+  config.wait_for_peer = async () => { await answer }
+  const report = await adapter.run('document_builder', '先核实', schema, controller.signal, config, undefined, turn => { handle = turn })
+  expect(report.output).toEqual({ reply: '已收到' })
+  expect(requests).toHaveLength(2)
+  expect(requests[1].messages.at(-1)).toEqual({ role: 'user', content: '答复正文 example.test' })
 })

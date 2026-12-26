@@ -51,7 +51,39 @@ beforeEach(() => {
   })
 })
 afterEach(() => { act(() => root.unmount()); container.remove(); h.close(); vi.unstubAllGlobals() })
-it('shows the same conditional release, scope and missing evidence in chat and file details', async () => {
+it('keeps the registration error, observed paths, declared scope and recovery conditions separate', async () => {
+  detail.task.stage = 'waiting_input'
+  delete detail.delivery!.manifest
+  detail.task.blocked_items = [{
+    kind: 'worker', ticket_id: 'checker', step_id: 'review', assignment_id: 'check-attempt',
+    reason: '制作成员不能验收自己的成果。', affected_steps: ['publish'], paths: ['deploy/start.ps1'],
+    diagnostic: { phase: 'registration', code: 'verification_not_independent', message: '制作成员不能验收自己的成果。',
+      changed_paths: ['docs/chart.svg', 'docs/page.html'], affected_ids: ['result-file'], partial: true, review: [],
+      resume_when: '核对验收对象及独立成员。' },
+    resume_when: '核对验收对象及独立成员。',
+  }, {
+    kind: 'worker', ticket_id: 'old', step_id: 'legacy', reason: '旧记录缺少回执', affected_steps: [],
+    paths: ['legacy.md'], resume_when: '核查旧回执。',
+  }]
+  await act(async () => root.render(<View />))
+  const [row, old] = container.querySelectorAll('.fc-acceptance > section')
+  expect(row?.textContent?.split('制作成员不能验收自己的成果。')).toHaveLength(2)
+  expect(row?.querySelector('code')?.textContent).toBe('verification_not_independent')
+  expect(row?.textContent).toContain('验收登记')
+  expect(row?.textContent).toContain('涉及成果 核查结果.txt（版本 1）')
+  expect(row?.textContent).toContain('文件变化记录不完整')
+  const [observed, declared] = row!.querySelectorAll('details')
+  expect(observed?.textContent).toContain('实际变化路径 · 2 项')
+  expect([...observed!.querySelectorAll('p')].map(p => p.textContent)).toEqual(['docs/chart.svg', 'docs/page.html'])
+  expect(declared?.textContent).toContain('计划声明路径 · 1 项')
+  expect(declared?.querySelector('p')?.textContent).toBe('deploy/start.ps1')
+  expect(row?.textContent).toContain('影响 publish')
+  expect(row?.textContent).toContain('恢复条件 核对验收对象及独立成员。')
+  expect(old?.textContent).toContain('旧记录缺少回执')
+  expect(old?.textContent).not.toMatch(/实际变化路径|错误代码/)
+  expect(posts).toEqual([])
+})
+it('shows one collapsed stage summary in Results with the same conditional release and evidence as file details', async () => {
   detail.task.stage = 'completed'
   detail.delivery!.manifest!.scope = 'engineering_candidate'
   detail.delivery!.manifest!.completed_at = new Date().toISOString()
@@ -65,7 +97,43 @@ it('shows the same conditional release, scope and missing evidence in chat and f
   expect(container.textContent).not.toContain('以下成果已通过独立验收')
   await act(async () => root.render(<PanelProvider loadState={false} t={((key: string) => key) as T}><TaskConversation id={detail.task.id} chatOnly compose /></PanelProvider>))
   await flush()
-  for (const label of expected) expect(container.textContent).toContain(label)
+  expect(container.querySelector('.fc-acceptance')).toBeNull()
+  await click('概览')
+  expect(container.querySelector('.fc-acceptance')).toBeNull()
+  await click('成果 (1)')
+  expect(container.querySelectorAll('.fc-acceptance')).toHaveLength(1)
+  const summary = container.querySelector<HTMLDetailsElement>('[aria-label="成果与工具记录"] > .fc-acceptance')!
+  expect(summary.open).toBe(false)
+  await act(async () => summary.querySelector('summary')!.click())
+  expect(summary.open).toBe(true)
+  for (const label of expected) expect(summary.textContent).toContain(label)
+  expect(container.querySelector('.fc-conversation-scroll .fc-acceptance')).toBeNull()
+  await click('记忆')
+  await click('成果 (1)')
+  expect(container.querySelector<HTMLDetailsElement>('.fc-acceptance')!.open).toBe(false)
+})
+it('shows pending verification in the collapsed Results header even without files and resets on reopen', async () => {
+  h.store.cluster.deliveries.save(detail.task.id, { artifacts: [], checks: [], incidents: [{
+    id: 'incident', ticket_id: 'checker', assignment_id: 'check-attempt', agent_id: 'verifier', plan_hash: detail.plan!.hash,
+    created_at: '', kind: 'unresolved', path: 'data/input.csv', reason: '验收期间输入文件变更',
+  }] })
+  await act(async () => root.render(<PanelProvider loadState={false} t={((key: string) => key) as T}><TaskConversation id={detail.task.id} chatOnly compose /></PanelProvider>))
+  await flush()
+  expect(container.textContent).not.toContain('阶段验收')
+  await click('概览')
+  expect(container.textContent).not.toContain('阶段验收')
+  await click('成果 (0)')
+  const summary = container.querySelector<HTMLDetailsElement>('.fc-context-drawer .fc-acceptance')!
+  expect(summary.querySelector('summary')?.textContent).toBe('阶段验收 · 尚未交付 · 1 处待核查')
+  expect(summary.open).toBe(false)
+  await act(async () => summary.querySelector('summary')!.click())
+  expect(summary.open).toBe(true)
+  expect(summary.textContent).toContain('待核查 · data/input.csv · 验收期间输入文件变更')
+  await click('概览')
+  expect(container.querySelector('.fc-acceptance')).toBeNull()
+  await click('概览')
+  expect(container.querySelector<HTMLDetailsElement>('.fc-acceptance')!.open).toBe(false)
+  expect(posts).toEqual([])
 })
 it('shows completed files and evidence without a delivery confirmation action', async () => {
   detail.task.stage = 'completed'; detail.delivery!.manifest!.completed_at = new Date().toISOString()
@@ -74,6 +142,76 @@ it('shows completed files and evidence without a delivery confirmation action', 
   expect(container.querySelector('a')!.getAttribute('href')).toContain('/results/result-file/download')
   expect(container.textContent).not.toContain('确认交付'); expect(document.querySelector('[role="dialog"]')).toBeNull()
   expect(posts).toEqual([])
+})
+
+it('keeps the original failing report and the controller decision distinct without labelling the delivery as verified', async () => {
+  detail.task.stage = 'completed'
+  const state = detail.delivery!, file = state.artifacts[0]!, check = state.checks[0]!
+  file.file = { root_id: 'project:test', relative_path: file.name, state: 'ready' }
+  check.status = 'failed'; check.evidence = '新会话完成修改，未能接续'
+  state.receipts = [{ ...check, id: 'receipt', report_state: 'ready', raw_report: { summary: '功能正常，会话测试未通过' },
+    inputs: [{ ...file, artifact_id: file.id }] }]
+  state.stages = [{ step_id: 'verify', ticket_id: 'checker', title: '会话测试', conclusion: 'failed', reason: '新会话', next: '待总控决定',
+    check_ids: [check.id], scenario_ids: [], affected: [], gaps: [] }]
+  const at = new Date().toISOString()
+  state.manifest = { ...state.manifest!, completed_at: at, verification: 'reported', scope: 'declared', receipt_ids: ['receipt'],
+    master_decision: { action: 'deliver_with_issues', explanation: '交付结算器并说明协作问题', thread_id: 'master', turn_id: 'close', basis: 'reviewed', at } }
+  await act(async () => root.render(<View />))
+  expect(container.querySelector('[aria-label="总控交付决定"]')?.textContent).toContain('带已知问题交付')
+  for (const text of ['原始验收报告', '功能正常，会话测试未通过', '会话测试 · 未通过', '新会话完成修改，未能接续', '交付结算器并说明协作问题', '下载交付版本'])
+    expect(container.textContent).toContain(text)
+  expect(container.textContent).not.toMatch(/已通过独立验收|待总控决定|需返工|下载验收版本/)
+  expect(container.querySelector('a')!.href).not.toContain('accepted=1')
+  await click('预览')
+  expect(document.querySelector('iframe')!.src).not.toContain('accepted=1')
+  expect(posts).toEqual([])
+})
+
+it('separates scenario outcomes, check results and unaccepted downloads in the output drawer', async () => {
+  const state = detail.delivery!, file = state.artifacts[0]!, item = 'p4.android_and_web_full_prod_regression'
+  delete state.manifest
+  file.file = { root_id: 'project:test', relative_path: file.name, state: 'ready' }
+  detail.plan!.steps = [{ id: 'review', title: '回归', role: 'verifier', depends_on: ['build'], acceptance: '验证回归',
+    acceptance_items: [{ id: item, outcome: '安卓与网页端联合回归' }] }]
+  const scenario = { ...state.checks[0]!, id: 'selected', item_id: item, artifact_ids: [file.id], environment: 'emulator' as const,
+    input: '课堂', expected: '打开成功', actual: '通过', cases: 8, reproduce: '重新打开', untested: '真机' }
+  state.scenarios = [scenario, { ...scenario, id: 'older', status: 'failed', method: '旧版验证', item_id: 'older-scenario' }]
+  state.stages = [{ step_id: 'review', ticket_id: 'checker', title: '验证', conclusion: 'passed', reason: '已复测', next: '继续',
+    check_ids: ['check'], scenario_ids: ['selected'], affected: [], gaps: [] }]
+  await act(async () => root.render(<PanelProvider loadState={false} t={((key: string) => key) as T}>
+    <DeliveryResults compact detail={detail} showAcceptance={false} />
+  </PanelProvider>))
+  const [selected, prior] = container.querySelectorAll('.fc-result-scenarios summary')
+  expect(selected!.textContent).toContain('安卓与网页端联合回归')
+  expect(selected!.textContent).toContain('模拟器 · 8 个用例 · 通过')
+  expect(selected!.textContent).not.toContain(item)
+  expect(selected!.closest('details')!.textContent).toContain(item)
+  expect(prior!.textContent).toContain('旧版验证')
+  expect(prior!.textContent).toContain('未通过')
+  expect(prior!.textContent).toContain('未用于当前结论')
+  expect(container.querySelector('.fc-result-file small')!.textContent).toContain('检查通过')
+  const [registered, working] = container.querySelectorAll<HTMLAnchorElement>('.fc-result-file a')
+  expect(registered!.textContent).toBe('下载登记版本（未验收）')
+  expect(registered!.href).toMatch(/\/download\?revision=1$/)
+  expect(working!.textContent).toBe('下载当前工作版（未验收）')
+  expect(working!.href).toMatch(/\/working$/)
+})
+it('keeps partial failed evidence separate from the selected retest under an inherited work item', async () => {
+  const state = detail.delivery!, passed = state.checks[0]!, base = passed.plan_hash
+  detail.task.continuity = { checker: { plan_hash: base, step_id: 'review', grant_id: 'old', envelope_id: 'old' } }
+  detail.plan!.hash = 'next'
+  const failed = { ...passed, id: 'prior', status: 'failed' as const, assignment_id: 'prior-try', evidence: '旧脚本解析失败' }
+  state.checks.unshift(failed)
+  state.receipts = [{ ...failed, report_state: 'blocked', inputs: [] }]
+  passed.resolves = [failed.id]; passed.resolution = '原反例已复验'
+  state.artifacts[0]!.replaces = 'prior-file'
+  await act(async () => root.render(<View />))
+  expect(container.textContent).toContain('验收工单受阻')
+  expect(container.textContent).toContain('旧脚本解析失败')
+  expect(container.textContent).toContain('原反例已复验')
+  expect(container.textContent).toContain('替代版本')
+  expect(container.querySelector('.fc-result-file')?.textContent).toContain('通过')
+  expect(container.querySelector('.fc-result-file')?.textContent).not.toContain('未通过')
 })
 it.each(['checking', 'dirty', 'missing'] as const)('shows %s without an accepted download or silently selecting the working copy', async state => {
   detail.task.stage = 'completed'; detail.delivery!.manifest!.completed_at = new Date().toISOString()
@@ -139,8 +277,8 @@ it('keeps completed output files in the chat toolbar with preview, download and 
   const drawerToggle = container.querySelector<HTMLButtonElement>('[aria-label="概览面板"]')!
   expect(drawerToggle.textContent?.trim()).toBe('概览')
   if (drawerToggle.getAttribute('aria-expanded') !== 'true') { await act(async () => drawerToggle.click()); await flush() }
-  const filesTab = [...container.querySelectorAll<HTMLButtonElement>('.fc-drawer-tabs [role="tab"]')].find(item => item.textContent?.startsWith('文件'))!
-  await vi.waitFor(() => expect(filesTab.textContent).toBe('文件 (2)'))
+  const filesTab = [...container.querySelectorAll<HTMLButtonElement>('.fc-drawer-tabs [role="tab"]')].find(item => item.textContent?.startsWith('成果'))!
+  await vi.waitFor(() => expect(filesTab.textContent).toBe('成果 (2)'))
   await act(async () => filesTab.click()); await flush()
   const drawer = container.querySelector('.fc-context-drawer')!
   expect(drawer.textContent).toContain('输入文件（1）'); expect(drawer.textContent).toContain('输出文件（1）')
@@ -175,6 +313,35 @@ it.each(['success', 'failure'] as const)('shows only animated running completion
   expect(container.textContent).toContain(outcome === 'success' ? '正式交付已完成。' : '总控收尾回复合成失败')
   expect(h.engine.taskGroup(detail.task.id, 'local-owner').task.stage).toBe('completed')
   status.mockRestore()
+})
+it.each([false, true])('shows a refused resume in the original exchange without success or resend (host receipt: %s)', async host => {
+  const id = detail.task.id, mid = crypto.randomUUID(), at = new Date().toISOString()
+  const reason = '本次续接缺少原生会话回执。'
+  const reply = host ? reason : '验收仍在等待处理。'
+  h.store.cluster.events.add({ task_group_id: id, at, version: detail.task.version, type: 'conversation.replied',
+    data: { id: mid, task_id: id, actor: 'local-owner', text: '？', created_at: at, state: 'replied', reply,
+      control_rejection: { action: 'resume', code: 'native_reference_missing', reason, version: detail.task.version, host_receipt: host } } })
+  await act(async () => root.render(<PanelProvider loadState={false} t={((key: string) => key) as T}><TaskConversation id={id} chatOnly /></PanelProvider>))
+  await flush()
+  const answer = container.querySelector('[data-message-key="message-reply:' + mid + '"]')!
+  expect(answer.textContent).toContain(reply)
+  expect(answer.textContent?.split(reason)).toHaveLength(2)
+  expect(answer.querySelector('.fc-message-status')?.textContent).toContain('未恢复执行')
+  expect(answer.querySelector('header strong')?.textContent === '宿主').toBe(host)
+  expect(container.textContent).not.toMatch(/已通过原授权校验并提交恢复|总控回复失败|重新发送/)
+  expect(posts).toEqual([])
+})
+it('distinguishes a fresh same-plan session request from a confirmed native continuation', async () => {
+  const id = detail.task.id, mid = crypto.randomUUID(), at = new Date().toISOString()
+  h.store.cluster.events.add({ task_group_id: id, at, version: detail.task.version, type: 'conversation.replied',
+    data: { id: mid, task_id: id, actor: 'local-owner', text: '按原计划恢复', created_at: at, state: 'replied',
+      reply: '申请继续原工作项。', control: { action: 'resume', version: detail.task.version, fresh_ticket_ids: ['blocked-worker'] } } })
+  await act(async () => root.render(<PanelProvider loadState={false} t={((key: string) => key) as T}><TaskConversation id={id} chatOnly /></PanelProvider>))
+  await flush()
+  const status = container.querySelector('[data-message-key="message-reply:' + mid + '"] .fc-message-status')?.textContent
+  expect(status).toContain('已申请在原计划内为原工作项新建会话')
+  expect(status).not.toMatch(/已确认续接|已启动|已通过原授权校验并提交恢复/)
+  expect(posts).toEqual([])
 })
 it('retires only settled AGY notices and resends the failed task message once', async () => {
   const id = detail.task.id, messageId = crypto.randomUUID()

@@ -29,7 +29,7 @@ export function steeringHost(scenario = 'steer', worker?: Reasoner, master?: Rea
   const settings = new ClusterSettings(store)
   settings.saveRuntime('codex_app_server', { expected_version: 0, path: process.execPath, model: '', api_key_env: '' }, identity())
   const orchestrator = new Orchestrator(store, engine, master ?? { run: async (_role, text) => ({ thread_id: 'master', turn_id: 'master-turn',
-    output: JSON.parse(text).purpose === 'task_message' ? { reply: '总控已阅读执行记录。', forward: null } : { title: '新指令', reply: '新任务回复' } }) }, undefined, effects)
+    output: JSON.parse(text).source === 'delivery.decision' ? { control: 'deliver', reply: '完成', questions: [] } : JSON.parse(text).purpose === 'task_message' ? { reply: '总控已阅读执行记录。', forward: null } : { title: '新指令', reply: '新任务回复' } }) }, undefined, effects)
   const handler = managementHandler(clusterRoutes(store, engine, orchestrator, undefined, native), 4178)
   function start(roles: AgentRole[] = ['executor'], parallel = false, projectId?: string) {
     let d = engine.createTaskGroup({ title: '长任务', goal: '继续原任务并检查文件', project_id: projectId }, identity())

@@ -1,0 +1,24 @@
+.fc-qq-settings { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; overflow-wrap: anywhere; }
+.fc-qq-settings p { margin: 0; color: var(--fc-muted); font-size: 13px; }
+.fc-qq-line { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; justify-content: space-between; }
+.fc-qq-settings .dt-switch[aria-checked="false"] { background: var(--fc-stroke-strong); }
+.fc-qq-settings .dt-switch-thumb { background: var(--dsw-alias-label-primary-foreground, #fff); }
+.fc-qq-fields { display: grid; gap: 10px 20px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 215px), 1fr)); }
+.fc-qq-fields > * { min-width: 0; }
+.fc-qq-binding { display: flex; flex-direction: column; gap: 10px; padding-top: 16px; border-top: 1px solid var(--fc-stroke); }
+.fc-qq-status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--fc-muted); }
+.fc-qq-status::before { content: ''; width: 6px; height: 6px; flex-shrink: 0; border-radius: 50%; background: var(--fc-stroke-strong); }
+.fc-qq-status[data-connection="connected"]::before { background: #52c41a; }
+.fc-qq-status[data-connection="error"]::before { background: #ff4d4f; }
+.fc-qq-status:is([data-connection="connecting"], [data-connection="reconnecting"])::before { background: var(--fc-accent); }
+.fc-qq-details { font-size: 13px; }
+.fc-qq-details > details { border-top: 1px solid var(--fc-stroke); }
+.fc-qq-details > details > summary { padding-block: 10px; font-weight: 500; }
+.fc-qq-details > details[open] { padding-bottom: 12px; }
+.fc-qq-details summary { cursor: pointer; }
+.fc-qq-details summary::marker { color: var(--fc-muted); }
+.fc-qq-details ul { list-style: none; padding: 0; margin: 0; }
+.fc-qq-details ul:not(.fc-qq-fields) > li + li { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--fc-stroke); }
+.fc-qq-ledger summary { color: var(--fc-accent); }
+.fc-qq-ledger pre { white-space: pre-wrap; padding: 10px 12px; border-radius: 8px; background: var(--fc-base); font: inherit; }
+.fc-qq-ledger .dt-btn { margin-top: 6px; }

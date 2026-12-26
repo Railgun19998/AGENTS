@@ -20,7 +20,9 @@ function task(project: string, goal: string) {
 }
 function approve(id: string) {
   let d = host.engine.taskGroup(id, 'local-owner')
-  d = host.engine.saveTaskPlan(id, { expected_version: d.task.version, steps: [{ id: 'one', role: 'analyst', title: d.task.title, acceptance: '核对', depends_on: [] }] }, owner())
+  d = host.engine.saveTaskPlan(id, { expected_version: d.task.version, steps: [{ id: 'one', role: 'analyst', title: d.task.title, acceptance: d.grant ? '修订后再次核对' : '核对', depends_on: [] }] }, owner())
+  if (d.pending_plan) return host.engine.approveTaskStage(id, { expected_version: d.task.version, stage: 'plan',
+    target_hash: d.pending_plan.hash, execution_hash: d.pending_envelope!.hash, decision: 'approve' }, owner())
   d = host.engine.approveTaskStage(id, { expected_version: d.task.version, stage: 'plan', target_hash: d.plan!.hash, decision: 'approve' }, owner())
   d = host.engine.saveTaskEnvelope(id, { expected_version: d.task.version, runtime: 'codex_app_server', working_directory: 'C:\\Projects\\purge-test', tools: [], external_data: '仅隔离文本', max_workers: 1 }, owner())
   return host.engine.approveTaskStage(id, { expected_version: d.task.version, stage: 'execution', target_hash: d.envelope!.hash, decision: 'approve' }, owner())

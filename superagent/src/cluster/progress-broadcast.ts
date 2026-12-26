@@ -13,12 +13,20 @@ export interface ProgressUpdate {
   message_id?: string | null
 }
 export interface ProgressBroadcast extends ProgressUpdate {
+  /** Opaque display link assigned by the host, never accepted from a runtime. */
+  translation_id?: string
   summary: string
   state: 'streaming' | 'completed'
   truncated: boolean
   thread_id: string | null
   message_id: string | null
 }
+export interface ProgressTranslation {
+  enabled(): boolean
+  identify(model: string): void
+  submit(text: string, recorded: () => boolean): string | undefined
+}
+type ProgressOptions = Partial<ProgressLimits> & { secrets?: readonly (string | undefined)[]; translation?: ProgressTranslation }
 export interface ProgressLimits {
   window_ms: number; message_chars: number; round_chars: number; round_messages: number; summary_chars: number; summary_lines: number
 }
@@ -34,6 +42,10 @@ export function reportProgress(configuration: ReasoningConfiguration | undefined
     thread_id: update.thread_id ?? null, message_id: update.message_id ?? null }) } catch { /* Display failures cannot change execution. */ }
 }
 
+export function reportThoughtBoundary(configuration?: ReasoningConfiguration, model?: string) {
+  try { configuration?.on_thought_boundary?.(model) } catch { /* An observer cannot interrupt a native turn. */ }
+}
+
 /** A completed assistant text segment belongs to the turn, never implicitly to the last user input. */
 export function nativeMessageText(text: string): boolean {
   return typeof text === 'string' && !!text.trim()
@@ -43,6 +55,8 @@ export function nativeMessageText(text: string): boolean {
 export function reportAssistantText(configuration: ReasoningConfiguration | undefined, guided: boolean,
   text: string, thread_id: string, message_id?: string): 'native_message' | 'progress' | undefined {
   if (!text || (!configuration?.visible_output && !nativeMessageText(text))) return undefined
+  if (configuration?.on_peer_text && text.trimStart().startsWith('@') &&
+      configuration.on_peer_text(text, thread_id, message_id)) return undefined
   const kind = guided && !configuration?.visible_output ? 'native_message' : 'progress'
   reportProgress(configuration, { kind, text, state: 'completed', thread_id, message_id })
   return kind
@@ -66,8 +80,19 @@ function stablePrefix(text: string): number {
   return end
 }
 
-export function createProgressBroadcast(emit: (update: ProgressBroadcast) => void,
-  options: Partial<ProgressLimits> & { secrets?: readonly (string | undefined)[] } = {}) {
+/** Leave unfinished words and credential spans together until the next chunk or an explicit boundary. */
+function thoughtPrefix(text: string): number {
+  // Defer fenced paragraphs until a real boundary. Never break inside a fenced code sample.
+  if (/^[ \t]*(?:```|~~~)/m.test(text)) return 0
+  // A trailing dot may still be inside a split credential. Only consider real token boundaries.
+  const safe = text.slice(0, stablePrefix(text))
+  let boundary = 0
+  for (const match of safe.matchAll(/(?:[.!?。！？]["')\]]*(?=\s|$)|\n\s*\n)/g))
+    boundary = match.index + match[0].length
+  return boundary
+}
+
+export function createProgressBroadcast(emit: (update: ProgressBroadcast) => unknown, options: ProgressOptions = {}) {
   const limits = { ...PROGRESS_LIMITS, ...options }
   const pending: ProgressUpdate[] = []
   let timer: ReturnType<typeof setTimeout> | undefined, count = 0, chars = 0, closed = false
@@ -80,12 +105,14 @@ export function createProgressBroadcast(emit: (update: ProgressBroadcast) => voi
       const native = update.kind === 'native_message'
       const remaining = limits.round_chars - (native ? nativeChars : chars)
       if ((native ? nativeCount : count) >= limits.round_messages || remaining <= 0) continue
-      const end = !final && update.state !== 'completed' ? stablePrefix(update.text) : update.text.length
+      const translated = update.kind === 'thinking' && options.translation?.enabled()
+      const end = !final && update.state !== 'completed'
+        ? translated ? thoughtPrefix(update.text) : stablePrefix(update.text) : update.text.length
       if (end < update.text.length) retained.push({ ...update, text: update.text.slice(end) })
       // Redact the whole merged paragraph before either length limit. Never copy native objects.
       const safe = redactText(update.text.slice(0, end), { secrets: options.secrets, maxLength: Number.MAX_SAFE_INTEGER })
       const budget = Math.min(limits.message_chars, remaining)
-      const text = safe.slice(0, budget).trim()
+      const segment = safe.slice(0, budget), text = segment.trim()
       if (!text) continue
       const summary = text.split('\n').slice(0, limits.summary_lines).join('\n').slice(0, limits.summary_chars)
       const value: ProgressBroadcast = { kind: update.kind, text, summary,
@@ -94,12 +121,23 @@ export function createProgressBroadcast(emit: (update: ProgressBroadcast) => voi
         message_id: typeof update.message_id === 'string' ? redactText(update.message_id, { secrets: options.secrets, maxLength: 200 }) : null }
       if (native) { nativeCount++; nativeChars += text.length }
       else { count++; chars += text.length }
-      try { emit(value) } catch { /* Observability must not alter the result or acceptance state. */ }
+      let recorded = false
+      if (translated && !value.truncated) try {
+        // Preserve leading indentation for Markdown code detection before trimming the displayed event.
+        const id = options.translation!.submit(segment, () => recorded)
+        if (id) value.translation_id = id
+      } catch { /* Keep the original event if the display service is unavailable. */ }
+      try { recorded = emit(value) !== false } catch { /* Observability must not alter the result or acceptance state. */ }
     }
     pending.length = 0
     pending.push(...retained)
   }
   return {
+    boundary(model?: string) {
+      if (closed || !options.translation) return
+      if (model) options.translation.identify(model)
+      else if (pending.at(-1)?.kind === 'thinking' && options.translation.enabled()) flush()
+    },
     push(update: ProgressUpdate) {
       // Keep individual native messages separate, even when several arrive within the debounce window.
       if (update?.kind === 'native_message' && update.state === 'completed' && typeof update.text === 'string') {
@@ -111,6 +149,13 @@ export function createProgressBroadcast(emit: (update: ProgressBroadcast) => voi
       }
       if (closed || count >= limits.round_messages || chars >= limits.round_chars || !update
         || !['progress', 'thinking'].includes(update.kind) || typeof update.text !== 'string' || !update.text) return
+      const last = pending.at(-1)
+      if (last?.kind === 'thinking' && options.translation?.enabled() && (update.kind !== 'thinking'
+        || last.message_id && update.message_id && last.message_id !== update.message_id
+        || last.thread_id && update.thread_id && last.thread_id !== update.thread_id)) {
+        flush()
+        if (count >= limits.round_messages || chars >= limits.round_chars) return
+      }
       if (pending.at(-1) && pending.at(-1)!.kind !== update.kind) pending.at(-1)!.state = 'completed'
       const previous = pending.at(-1)?.kind === update.kind ? pending.at(-1) : undefined
       if (!previous && pending.length >= limits.round_messages - count) { pending.at(-1)!.truncated = true; return }
@@ -125,6 +170,7 @@ export function createProgressBroadcast(emit: (update: ProgressBroadcast) => voi
         thread_id: update.thread_id, message_id: update.message_id }
       if (previous) pending[pending.length - 1] = value
       else pending.push(value)
+      if (value.kind === 'thinking' && value.state === 'completed' && options.translation?.enabled()) { flush(); return }
       timer ??= setTimeout(() => flush(false), limits.window_ms)
       timer.unref?.()
     },
@@ -134,8 +180,8 @@ export function createProgressBroadcast(emit: (update: ProgressBroadcast) => voi
 }
 
 /** One budget per logical invocation, including host action/tool continuation calls. */
-export function progressReasoner(reasoner: Reasoner, emit: (update: ProgressBroadcast, configuration?: ReasoningConfiguration) => void,
-  options: Partial<ProgressLimits> & { secrets?: readonly (string | undefined)[] } = {}): Reasoner {
+export function progressReasoner(reasoner: Reasoner, emit: (update: ProgressBroadcast, configuration?: ReasoningConfiguration) => unknown,
+  options: ProgressOptions = {}): Reasoner {
   let current: ReasoningConfiguration | undefined
   const broadcast = createProgressBroadcast(update => emit(update, current), options)
   return { supportsSteering: reasoner.supportsSteering, capabilities: reasoner.capabilities,
@@ -143,6 +189,7 @@ export function progressReasoner(reasoner: Reasoner, emit: (update: ProgressBroa
       current = configuration
       let active = true
       try { return await reasoner.run(role, input, schema, signal, configuration && { ...configuration,
+        ...(options.translation && { on_thought_boundary: broadcast.boundary }),
         on_progress: update => { if (active && !signal.aborted) broadcast.push(update) } }, session, observe) }
       finally { active = false; broadcast.flush(); current = undefined }
     } }

@@ -32,7 +32,7 @@ const { server, lease } = await listenLocal(port, dataDir)
 const store = new Store(resolve(dataDir, 'orchestrator.sqlite'))
 const runtimes = enableRuntimePool(store)
 const drain = async () => {
-  try { await effects.drain(); await runtimes.close() }
+  try { await effects.drain(); await orchestrator.closeAndDrain(); await runtimes.close() }
   finally { try { store.close() } finally { lease.close() } }
 }
 const effects = new Effects(store, new HealthBoard())
@@ -56,7 +56,7 @@ const updater = new AppUpdater(store, new ClusterSettings(store, secretsFile), {
   projectRoot: resolve(superagentDir, '..'),
   port,
   hasConcurrentWork: () => pendingWrites > 1 || hasLiveTurn(), // Exclude the apply request itself.
-  onRestartRequired: () => stopHost(),
+  onRestartRequired: () => stop(true),
 })
 const handle = managementHandler(clusterRoutes(store, engine, orchestrator, secretsFile, native, qq, updater), port)
 store.cluster.attachments.recoverUploads(); native.recover(); effects.start()
@@ -115,15 +115,31 @@ const clearUpdateTimers = () => {
   if (updateIntervalTimer) { clearInterval(updateIntervalTimer); updateIntervalTimer = undefined }
 }
 let stopping = false
-const stop = () => {
+const stop = (updating = false) => {
   if (stopping) return
   stopping = true
   clearInterval(tick); clearUpdateTimers(); qq.close(); native.close(); orchestrator.close()
-  server.close(() => { void drain() })
+  let stage = 'HTTP'
+  const slow = setTimeout(() => console.warn('Shutdown still waiting for', stage), 10000).unref()
+  // Update handoff already checked for competing writes and live work.
+  const grace = updating ? setTimeout(() => server.closeAllConnections(), 5000).unref() : undefined
+  server.close(() => {
+    clearTimeout(grace)
+    stage = 'effects and runtimes'
+    void drain().then(() => {
+      clearTimeout(slow)
+      // The response, background work, database and lease have all closed.
+      if (updating) process.exit(0)
+    }, error => {
+      clearTimeout(slow)
+      console.error('Host shutdown failed', error)
+      process.exitCode = 1
+    })
+  })
 }
 stopHost = stop
 server.on('error', error => { console.error(error.message); process.exitCode = 1; stop() })
-process.once('SIGINT', stop); process.once('SIGTERM', stop)
+process.once('SIGINT', () => stop()); process.once('SIGTERM', () => stop())
 qq.start()
 updateStartupTimer = setTimeout(() => { void updater.check(true).catch(() => {}) }, 5000)
 updateStartupTimer.unref()

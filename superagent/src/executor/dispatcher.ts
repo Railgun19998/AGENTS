@@ -1,10 +1,12 @@
 /** Local native execution: existing Engine/Assignment/Effects remain the authority. */
 import { randomUUID } from 'node:crypto'
 import { observeTools, unchangedProof, type RecoveryProof } from './tool-audit.ts'
-import { acceptanceText, independentVerification, type NativeRecovery } from '../cluster/model.ts'
-import { lstatSync, mkdirSync, realpathSync, rmdirSync, rmSync, statSync } from 'node:fs'
+import { workerDelegationTool } from './adapters/single-agent.ts'
+import { acceptanceText, independentVerification, type ExecutionDiagnostic, type NativeRecovery, type PlanStep, type TaskGroup } from '../cluster/model.ts'
+import { scratchArea } from './verify-scratch.ts'
+import { realpathSync, statSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
-import { finishRuntime } from '../cluster/runtime-pool.ts'
+import { finishRuntime, NativeExitUnconfirmed } from '../cluster/runtime-pool.ts'
 import { dirname, isAbsolute, join, relative, resolve, posix } from 'node:path'
 import { z } from 'zod'
 import type { Engine, EngineOptions } from '../core/engine.ts'
@@ -12,27 +14,33 @@ import type { Ticket } from '../core/model.ts'
 import type { Store } from '../app/store.ts'
 import { Effects, Later } from '../app/effects.ts'
 import { ClusterSettings } from '../cluster/configuration.ts'
-import { ClusterError, isApiRuntime, isLocalRuntime, type CommandIdentity, type ExecutionEnvelope, type NativeRequest, type RuntimeId } from '../cluster/model.ts'
-import { digest } from '../cluster/engine.ts'
+import { ClusterError, isApiRuntime, isLocalRuntime, MAX_PLAN_WORKERS, type CommandIdentity, type ExecutionEnvelope, type NativeRequest, type RuntimeId } from '../cluster/model.ts'
+import { digest, workerInputHash } from '../cluster/engine.ts'
 import { projectDirectory } from '../cluster/paths.ts'
 import { runtimeEntry } from '../cluster/runtime-entry.ts'
 import { TaskMemory } from '../cluster/memory.ts'
-import { persistentReasoner } from '../cluster/runtime-session.ts'
+import { assertWorkerResumeBinding, persistentReasoner, WorkerResumeBindingError } from '../cluster/runtime-session.ts'
 import { workerContextReasoner } from '../cluster/worker-context.ts'
+import { WorkerPeers } from '../cluster/worker-peers.ts'
+import { answerFromWorker } from '../cluster/peer-answer.ts'
+import { replayProof } from '../cluster/branch-scheduling.ts'
+import { priorWorker, workerExecution } from '../cluster/worker-continuation.ts'
+import { sameWorkItem, ticketPlan } from '../cluster/continuity.ts'
 import { attachmentReasoner } from '../cluster/attachment-context.ts'
 import { CodexReasoner, type Reasoner } from './adapters/codex-reasoner.ts'
-import { BeforePromptFailure, BeforePromptTimeout, NativeProviderFailure, NativeSessionMismatch, sessionDiagnostic, type NativeSession } from './adapters/native-session.ts'
+import { BeforePromptFailure, BeforePromptTimeout, NativeProviderFailure, NativeSessionMismatch, NativeSessionUnavailable, sessionDiagnostic, type NativeSession } from './adapters/native-session.ts'
 import { NativeCli } from './adapters/cli-native.ts'
 import { taskSteering } from '../cluster/steering.ts'
 import { DshExecutor } from './dsh.ts'
 import { ProviderReasoner } from './adapters/provider-reasoner.ts'
 import { verifyEnvironment } from '../cluster/project-environment.ts'
 import { meteredReasoner } from '../cluster/token-usage.ts'
-import { VISUAL_PROTOCOL, VisualBlocksSchema, type VisualBlock } from '../cluster/visual-model.ts'
+import { VISUAL_PROTOCOL, type VisualBlock } from '../cluster/visual-model.ts'
 import { prepareVisuals } from '../cluster/visuals.ts'
 import { AgyNativeImageCapture } from './adapters/agy-native-images.ts'
 import { TaskDelivery } from '../cluster/delivery.ts'
-import { DeliveryOutputSchema, type DeliveryOutput } from '../cluster/delivery-model.ts'
+import { WorkerOutput as OUTPUT, workerSchema, parseWorkerResult } from '../cluster/worker-output.ts'
+import type { DeliveryOutput } from '../cluster/delivery-model.ts'
 import { classifyChanges, monitorInputs, type VerificationWindow, type Writer } from '../cluster/verification-window.ts'
 import { verificationProtocol } from '../cluster/verification-protocol.ts'
 import { executionClock, ExecutionTimeout } from './execution-clock.ts'
@@ -41,64 +49,40 @@ import { FileWriteCoordinator, projectFileScope, projectHostPath, writePaths, pa
 import { canonical, fingerprint } from '../cluster/file-storage.ts'
 import { redactValue } from '../cluster/redaction.ts'
 import { progressReasoner, type ProgressBroadcast } from '../cluster/progress-broadcast.ts'
+import { progressTranslation } from '../cluster/translation.ts'
 
-const OUTPUT = z.object({ state: z.enum(['ready', 'blocked', 'failed']), summary: z.string().min(1).max(32000), blocks: VisualBlocksSchema, delivery: DeliveryOutputSchema.optional() }).strict()
 const RESPONSE = z.object({ expected_version: z.number().int().positive(), decision: z.enum(['approve', 'reject']),
   answers: z.record(z.string(), z.array(z.string().max(4000))).optional() }).strict()
 const RISK_REVIEW = z.object({ risk: z.enum(['low', 'medium', 'high']), decision: z.enum(['approve', 'ask', 'reject']), reason: z.string().trim().min(1).max(2000) }).strict()
-function directoryIdentity(path: string) {
-  const stat = lstatSync(path, { bigint: true })
-  if (!stat.isDirectory() || stat.isSymbolicLink() || relative(path, realpathSync(path)))
-    throw new ClusterError(409, 'unsafe_scratch', '验证临时目录存在链接或路径已变化。')
-  return [stat.dev, stat.ino, stat.birthtimeNs].join(':')
-}
-function exclusiveDirectory(path: string) {
-  try { mkdirSync(path, { mode: 0o700 }); return true }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false; throw error }
-}
-function scratchArea(root: string, assignment: string, parents: Map<string, string>) {
-  const rootId = directoryIdentity(root), parent = join(root, '.agents-verify')
-  const createdParent = exclusiveDirectory(parent), parentId = directoryIdentity(parent)
-  if (createdParent) parents.set(parent, parentId)
-  for (let i = 0; i < 10; i++) {
-    const name = assignment.replace(/[^a-z0-9_-]/gi, '_') + '-' + randomUUID()
-    const path = join(parent, name)
-    if (!exclusiveDirectory(path)) continue
-    const id = directoryIdentity(path)
-    const intact = () => {
-      try { return directoryIdentity(root) === rootId && directoryIdentity(parent) === parentId && directoryIdentity(path) === id }
-      catch { return false }
-    }
-    return { path, createdParent, relative: '.agents-verify/' + name, intact, async cleanup() {
-      for (let attempt = 0; ; attempt++) {
-        try {
-          if (!intact()) throw new Error('目录身份已变化')
-          rmSync(path, { recursive: true })
-          if (lstatSync(path, { throwIfNoEntry: false })) throw new Error('目录仍存在')
-          break
-        } catch (error) {
-          if (attempt >= 4 || !['EBUSY', 'EPERM', 'ENOTEMPTY', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error
-          await delay(50 * 2 ** attempt)
-        }
-      }
-      if (parents.get(parent) === parentId && directoryIdentity(parent) === parentId) {
-        try { rmdirSync(parent); parents.delete(parent) }
-        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOTEMPTY') throw error }
-      }
-    } }
+function workerBinding(group: TaskGroup, ticketId: string, step: PlanStep, agentId: string, envelope: ExecutionEnvelope) {
+  const read_only = envelope.tools.includes('native-read-only')
+  return {
+    scope: `${group.id}:worker:${agentId}:${step.id}`,
+    authorization: { task_id: group.id, ticket_id: ticketId, plan_hash: envelope.plan_hash, envelope_hash: envelope.hash,
+      grant_id: group.grant_id, valid: true },
+    session: { directory: envelope.working_directory, environment: envelope.environment, read_only, formal_worker: true as const,
+      network_access: envelope.network_access ?? false,
+      permission_mode: independentVerification(step) && read_only && envelope.permission_mode === 'full' ? 'ask' as const : envelope.permission_mode },
   }
-  throw new ClusterError(409, 'scratch_collision', '无法排他创建验证临时目录。')
 }
 
-// Retire this turn's process even when a transport pool is enabled. Thread history remains resumable.
-function isolatedTurn(adapter: Reasoner): Reasoner {
+// A failed binding check can only attest to non-submission before the very first adapter call.
+function workerAdapter(adapter: Reasoner, isolated: boolean, entered: () => void,
+  receipt: (result: Awaited<ReturnType<Reasoner['run']>>) => void): Reasoner {
   return { supportsSteering: adapter.supportsSteering, capabilities: adapter.capabilities, async run(...args) {
-    try { return await adapter.run(...args) }
-    finally { if (args[4]) await finishRuntime(args[4], false) }
+    entered()
+    try {
+      const result = await adapter.run(...args)
+      receipt(result)
+      return result
+    }
+    finally { if (isolated && args[4]) await finishRuntime(args[4], false) }
   } }
 }
 
 export function nativeFailure(error: unknown, workerReport = false): Pick<NativeRecovery, 'error_class' | 'retry_after_ms'> {
+  if (error instanceof NativeSessionUnavailable) return { error_class: 'missing' }
+  if (error instanceof WorkerResumeBindingError) return { error_class: 'unknown' }
   if (error instanceof ExecutionTimeout) return { error_class: error.phase === 'idle' ? 'transient' : 'unknown' }
   // The localized set_model rejection also contains "拒绝". It cannot establish a permission denial.
   if (error instanceof BeforePromptFailure) return { error_class: error.kind === 'config_disconnect' ? 'transient' : 'unknown' }
@@ -123,11 +107,12 @@ export function nativeFailure(error: unknown, workerReport = false): Pick<Native
   return Number.isSafeInteger(Math.ceil(ms)) ? { error_class: 'transient', retry_after_ms: Math.max(0, Math.ceil(ms)) } : { error_class: 'unknown' }
 }
 
-function toolAudit() {
+function toolAudit(requestedThread?: string) {
   const tools = observeTools()
   let submission: NativeRecovery['submission']
-  let started = false, submissionAttempted = false
+  let started = false, submissionAttempted = false, adapterCalls = 0
   return {
+    entered() { adapterCalls++ },
     submission(stage: Parameters<NonNullable<NativeSession['submission']>>[0]) {
       submission = stage
       submissionAttempted ||= stage !== 'starting'
@@ -137,15 +122,20 @@ function toolAudit() {
       tools.event(type, data)
     },
     result(error: unknown, workerReport: boolean, facts: ReturnType<typeof tools.finish>): NativeRecovery {
-      const before = error instanceof BeforePromptTimeout || error instanceof BeforePromptFailure
+      const unavailable = error instanceof NativeSessionUnavailable && !!requestedThread && error.thread === requestedThread &&
+        adapterCalls === 1 && !started && !workerReport && submission === 'starting'
+      const before = error instanceof BeforePromptTimeout || error instanceof BeforePromptFailure || unavailable
+      const preflight = error instanceof WorkerResumeBindingError && !adapterCalls && !started && !submission
       const retryHandled = error instanceof BeforePromptTimeout ? error.startupRetryHandled
         : error instanceof BeforePromptFailure && error.kind === 'config_disconnect'
-      const tool_records_complete = !(error instanceof NativeSessionMismatch) && facts.complete && (before
-        ? submission === 'starting' && !submissionAttempted && !facts.seen && !facts.unsafe
+      const tool_records_complete = !(error instanceof NativeSessionMismatch) && facts.complete && (before || preflight
+        ? (preflight || submission === 'starting') && !submissionAttempted && !facts.seen && !facts.unsafe
         : started && (!submission || submission === 'accepted'))
       return { ...nativeFailure(error, workerReport), ...(facts.denied ? { error_class: 'permission' as const } : {}),
+        ...(unavailable && tool_records_complete && !facts.denied ? { session_unavailable: true as const } : {}),
+        ...(preflight && tool_records_complete && !facts.denied ? { binding_refusal: error.reason } : {}),
         tool_records_complete, audit: facts.audit, ...(retryHandled ? { startup_retry_handled: true } : {}),
-        submission: before && tool_records_complete ? 'not_sent' : submission,
+        submission: (before || preflight) && tool_records_complete ? 'not_sent' : submission,
         side_effects: !tool_records_complete || facts.unsafe ? 'external_or_unknown' : facts.proof ? 'local_verifiable' : 'none' }
     },
     finish: tools.finish,
@@ -161,9 +151,10 @@ export class NativeDispatcher {
   readonly port: EngineOptions['executor']
   private engine!: Engine
   private readonly settings: ClusterSettings
+  private readonly peers: WorkerPeers
   private readonly adapters: Partial<Record<string, Reasoner>>
-  private readonly active = new Map<string, { taskId: string; abort: AbortController }>()
-  private readonly requests = new Map<string, { taskId: string; resolve(value: unknown): void; reject(error: Error): void }>()
+  private readonly active = new Map<string, { taskId: string; abort: AbortController; thread?: string; resources?: string[] }>()
+  private readonly requests = new Map<string, { taskId: string; peerCheck?: () => void; resolve(value: unknown): void; reject(error: Error): void }>()
   private closed = false
   private readonly writes = new FileWriteCoordinator()
   private readonly fileWaits = new Set<string>()
@@ -199,9 +190,57 @@ export class NativeDispatcher {
       dsh: DshExecutor.approved({ apiKey: runtime => this.settings.providerKey(runtime),
         sessionsDirectory: join(dirname(String(store.db.prepare('PRAGMA database_list').get()!.file)), 'dsh-sessions') }) }
     this.adapters = Object.fromEntries(Object.entries(this.adapters).map(([id, adapter]) => [id, adapter && meteredReasoner(store, adapter)]))
+    this.peers = new WorkerPeers(store, {
+      authorize: ticket => this.engine.authorizePeerQuestion(ticket),
+      clean: text => String(this.visible(text)),
+      enabled: () => new Set(this.settings.agents().filter(agent => agent.enabled && agent.id !== 'orchestrator').map(agent => agent.id)),
+      answer: async (member, id, prompt, signal, validate) => {
+        const { group, envelope, config, step, ticket, attempt } = member
+        const adapter = this.adapter(config.agent.runtime)
+        if (!adapter || this.closed) throw new Error('答疑运行时不可用。')
+        const binding = workerBinding(group, ticket.id, step, config.agent.id, envelope)
+        const original = attempt.native!.execution!
+        if (!member.rebound && original.grant_id !== group.grant_id) {
+          // member() checks the retained link on each event. Use its hashes to find the saved session.
+          const prior = store.cluster.envelopes.get(original.envelope_id)
+          if (!prior || prior.task_group_id !== group.id) throw new Error('原会话执行包已失效。')
+          Object.assign(binding.authorization, { grant_id: original.grant_id, envelope_hash: prior.hash, plan_hash: prior.plan_hash })
+        }
+        const check = () => { if (this.closed) throw new Error('服务已关闭。'); validate() }
+        try {
+          return await answerFromWorker(store, member, id, prompt, signal, check, adapter, binding,
+            (method, params) => this.request(ticket.id, attempt.id, method, params, signal, check), this.activeScratchDirs)
+        } finally { this.expire(ticket.id, attempt.id) }
+      },
+    })
     this.policy = {
       active: assignmentId => this.active.has(assignmentId),
+      canReplaceUnsent: ticket => this.canReplaceUnsent(ticket),
       recovery: id => this.recovery(id),
+      validateResume: (ticket, envelope, thread, freshAfter) => {
+        const group = ticket.cluster && store.cluster.groups.get(ticket.cluster.taskGroupId)
+        if (!group || group.deleted_at || !group.ticket_ids.includes(ticket.id) || group.envelope_id !== envelope.id ||
+          !group.plan_id || !group.grant_id || store.cluster.grants.get(group.grant_id)?.revoked_at)
+          throw new ClusterError(409, 'native_binding_changed', '原生会话的任务或授权已失效，未申请恢复。')
+        const configuration = this.binding(ticket, envelope)
+        const step = ticket.cluster!.supplement?.step ?? store.cluster.plans.get(group.plan_id!)!.steps.find(s => s.id === ticket.cluster!.stepId)
+        const last = ticket.assignments.at(-1)
+        const source = freshAfter && last?.freshAfter === freshAfter ? ticket.assignments.at(-2) : last
+        if (!step || source?.native?.exit_unknown || (freshAfter && (source?.id !== freshAfter || source.resumeThreadId !== thread)) ||
+          source?.native?.configuration_hash !== digest(configuration))
+          throw new ClusterError(409, 'native_binding_changed', '原生会话的工作项或配置已变化，未申请恢复。')
+        if (freshAfter) this.recoveryFiles(ticket, envelope)
+        const binding = workerBinding(group, ticket.id, step, configuration.agent.id, envelope)
+        const archived = store.cluster.attachments.list(group.id, group.owner).length > 0
+        try {
+          assertWorkerResumeBinding(store, binding.scope, ticket.cluster!.role,
+            { ...configuration, attachment_context: { turn: 'resume', request: 'resume', archived } },
+            { ...binding.session, resumed_thread: thread }, binding.authorization, group.memory_boundary !== undefined ? envelope.plan_hash : undefined)
+        } catch (error) {
+          if (error instanceof WorkerResumeBindingError) throw new ClusterError(409, 'native_binding_changed', error.message)
+          throw error
+        }
+      },
       blocked: group => effects.enqueue('communication', `preflight:${group.id}:${group.version}`, {
         taskId: group.id, version: group.version, planId: group.plan_id!, grantId: group.grant_id!, reason: group.blocker! }),
       prepare: (plan, scope) => {
@@ -250,27 +289,32 @@ export class NativeDispatcher {
       }),
     }
     effects.handle('launch', payload => this.launch(payload.ticketId, payload.assignmentId), {
-      limit: () => this.closed ? 0 : 3, quiet: true, ready: payload => this.fileReady(payload.ticketId, payload.assignmentId) })
+      limit: () => this.closed ? 0 : MAX_PLAN_WORKERS, quiet: true, ready: payload => this.fileReady(payload.ticketId, payload.assignmentId) })
   }
   attach(engine: Engine): void { this.engine = engine }
-  private fileClaims(ticketId: string): FileClaim[] {
-    const ticket = this.store.tickets.get(ticketId), group = ticket?.cluster && this.store.cluster.groups.get(ticket.cluster.taskGroupId)
-    if (!ticket?.cluster || !group?.envelope_id) return []
-    const envelope = this.store.cluster.envelopes.get(group.envelope_id)!, step = ticket.cluster.supplement?.step ?? this.store.cluster.plans.get(group.plan_id!)!.steps.find(step => step.id === ticket.cluster!.stepId)!
+  private resourceConflict(step: PlanStep) {
+    return step.exclusive_resources?.find(key => [...this.active.values()].some(item => item.resources?.includes(key)))
+  }
+  private fileClaims(step: PlanStep, envelope: ExecutionEnvelope): FileClaim[] {
     return writePaths(step, envelope.tools.includes('native-read-only')).map(path => ({ path: projectFileScope(envelope.working_directory, path), write: true }))
   }
   private fileReady(ticketId: string, assignmentId: string): boolean {
     const ticket = this.current(ticketId, assignmentId)
     if (!ticket?.cluster || this.closed) return true
     const task = this.store.cluster.groups.get(ticket.cluster.taskGroupId)!, envelope = this.store.cluster.envelopes.get(task.envelope_id!)!
+    const latest = ticket.assignments.at(-1)!, source = ticket.assignments.find(a => a.id === latest.resumeSourceId) ?? ticket.assignments.at(-2)
+    if (source?.native && this.peers.busy(task.id, source.native.runtime, latest.resumeThreadId)) return false
     if ([...this.active.values()].filter(item => item.taskId === task.id).length >= envelope.max_workers) return false
     try {
-      if (!this.writes.conflict(this.fileClaims(ticketId))) return true
+      const step = ticket.cluster.supplement?.step ?? this.store.cluster.plans.get(task.plan_id!)!.steps.find(s => s.id === ticket.cluster!.stepId)!
+      const resource = this.resourceConflict(step)
+      if (!resource && !this.writes.conflict(this.fileClaims(step, envelope))) return true
       if (!this.fileWaits.has(assignmentId)) {
         this.fileWaits.add(assignmentId)
         const group = this.store.cluster.groups.get(ticket.cluster.taskGroupId)!
         this.store.cluster.events.add({ task_group_id: group.id, at: new Date().toISOString(), version: group.version, type: 'file.write_waiting',
-          data: { ticket_id: ticketId, assignment_id: assignmentId, code: 'write_conflict', reason: '文件或目录与正在执行的工作项重叠，已排队；未声明写入范围的步骤保守串行。' } })
+          data: { ticket_id: ticketId, assignment_id: assignmentId, code: resource ? 'resource_conflict' : 'write_conflict',
+            reason: resource ? `独占资源 ${resource} 正在使用，已排队。` : '文件或目录与正在执行的工作项重叠，已排队；未声明写入范围的步骤保守串行。' } })
       }
       return false
     } catch { return true } // Invalid declarations are surfaced by launch without stalling unrelated queue rows.
@@ -312,14 +356,14 @@ export class NativeDispatcher {
   private stepContext(ticket: Ticket, assignmentId: string) {
     const group = this.store.cluster.groups.get(ticket.cluster!.taskGroupId)!
     const plan = this.store.cluster.plans.get(group.plan_id!)!
-    if (ticket.cluster?.supplement) return { step_index: plan.steps.length + 1, step_title: ticket.title, attempt: ticket.assignments.findIndex(a => a.id === assignmentId) + 1 }
+    if (ticket.cluster?.supplement) return { step_id: ticket.cluster.stepId, step_index: plan.steps.length + 1, step_title: ticket.title, attempt: ticket.assignments.findIndex(a => a.id === assignmentId) + 1 }
     const index = plan.steps.findIndex(step => step.id === ticket.cluster!.stepId)
-    return { step_index: index + 1, step_title: plan.steps[index]!.title,
+    return { step_id: ticket.cluster!.stepId, step_index: index + 1, step_title: plan.steps[index]!.title,
       attempt: ticket.assignments.findIndex(assignment => assignment.id === assignmentId) + 1 }
   }
-  private progress(ticketId: string, assignmentId: string, progress: ProgressBroadcast): void {
+  private progress(ticketId: string, assignmentId: string, progress: ProgressBroadcast): false | void {
     const ticket = this.current(ticketId, assignmentId)
-    if (!ticket?.cluster || this.closed) return
+    if (!ticket?.cluster || this.closed) return false
     const group = this.store.cluster.groups.get(ticket.cluster.taskGroupId)!
     const configuration = this.binding(ticket, this.store.cluster.envelopes.get(group.envelope_id!)!)
     this.store.cluster.events.add({ task_group_id: group.id, at: new Date().toISOString(), version: group.version,
@@ -338,6 +382,7 @@ export class NativeDispatcher {
         ...this.stepContext(ticket, assignmentId),
         agent_id: configuration.agent.id, agent_name: configuration.agent.name, role: ticket.cluster.role,
         text: this.visible(text), state, ...(blocks ? { blocks } : {}), chat_replies: configuration.agent.chat_replies, ...(type === 'started' || hostReceipt ? { host_receipt: true } : {}),
+        ...(type === 'started' && native?.session_action ? { session_action: native.session_action } : {}),
         thread_id: native?.thread_id, turn_id: native?.turn_id, resumption: native?.resumption } })
   }
   private event(ticketId: string, assignmentId: string, type: string, data: Record<string, unknown>): void {
@@ -347,15 +392,28 @@ export class NativeDispatcher {
       const ticket = receipt ? this.store.tickets.get(ticketId) : this.current(ticketId, assignmentId), assignment = ticket?.assignments.find(item => item.id === assignmentId)
       if (!ticket?.cluster || !assignment?.native) return
       const started = type === 'session.started' && !assignment.native.thread_id
+      assignment.native.last_activity = new Date().toISOString()
       if (type === 'session.started') {
         if (typeof data.thread_id !== 'string' || !data.thread_id.trim() ||
           assignment.resumeThreadId && assignment.resumeThreadId !== data.thread_id) throw new NativeSessionMismatch()
+        if (assignment.replacedThread) {
+          if (assignment.replacedThread === data.thread_id) throw new NativeSessionMismatch()
+          assignment.native.switched ??= { from: assignment.replacedThread, at: new Date().toISOString() }
+        }
         assignment.native.thread_id = data.thread_id
+        if (started && !isApiRuntime(assignment.native.runtime)) {
+          assignment.native.session_action = assignment.replacedThread || assignment.freshAfter ? 'switched'
+            : !assignment.resumeThreadId ? 'new' : data.resident === true ? 'continued' : 'restored'
+          data = { ...data, session_action: assignment.native.session_action }
+        }
         assignment.native.state = 'running'
-        if (assignment.resumeThreadId) assignment.native.resumption = 'confirmed'
-        else if (ticket.assignments.length > 1) assignment.native.resumption = 'fresh'
+        if (!assignment.resumeThreadId && ticket.assignments.length > 1) assignment.native.resumption = 'fresh'
       }
-      if (type === 'session.turn') assignment.native.turn_id = String(data.turn_id)
+      if (type === 'session.turn' && typeof data.turn_id === 'string' && data.turn_id.trim()) {
+        assignment.native.turn_id = data.turn_id
+        if (assignment.resumeThreadId && assignment.native.thread_id === assignment.resumeThreadId)
+          assignment.native.resumption = 'confirmed'
+      }
       if (type === 'serverRequest/resolved') for (const request of assignment.native.requests ?? []) {
         if (request.state === 'pending' && request.params.native_request_id === String(data.requestId)) {
           request.state = 'expired'; this.requests.get(request.id)?.resolve(undefined); this.requests.delete(request.id)
@@ -371,17 +429,25 @@ export class NativeDispatcher {
         // Full reasoning and host/account configuration are deliberately not copied to the public task record.
         if ((data.item as { type?: string } | undefined)?.type === 'reasoning') return
         this.store.cluster.events.add({ task_group_id: group.id, at: new Date().toISOString(), version: group.version, type: `native.${type}`,
-          data: { ticket_id: ticketId, assignment_id: assignmentId, ...safe,
-            ...(type === 'session.started' ? { resumption: assignment.native.resumption } : {}) } })
+          data: { ...safe, ticket_id: ticketId, assignment_id: assignmentId, step_id: ticket.cluster.stepId,
+            ...(['session.started', 'session.turn'].includes(type) ? { resumption: assignment.native.resumption } : {}) } })
       }
     })
   }
-  private async request(ticketId: string, assignmentId: string, method: string, params: Record<string, unknown>, execution: AbortSignal): Promise<unknown> {
+  private async request(ticketId: string, assignmentId: string, method: string, params: Record<string, unknown>, execution: AbortSignal, peerCheck?: () => void): Promise<unknown> {
+    const current = () => {
+      if (!peerCheck) return this.current(ticketId, assignmentId)
+      peerCheck()
+      const t = this.store.tickets.get(ticketId)
+      if (t?.ended?.outcome === 'completed' && t.assignments.at(-1)?.id === assignmentId) return t
+    }
     execution.throwIfAborted()
     if (!['item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'item/tool/requestUserInput', 'item/permissions/requestApproval'].includes(method))
       throw new Error('此原生请求类型尚未接入，未自动批准。')
-    const ticket = this.current(ticketId, assignmentId)
+    const ticket = current()
     if (!ticket) throw new Error('执行授权已失效。')
+    if (method !== 'item/tool/requestUserInput' && [params.tool, params.tool_name].some(workerDelegationTool))
+      return method === 'item/permissions/requestApproval' ? { permissions: {}, scope: 'turn' } : { decision: 'decline' }
     const group = this.store.cluster.groups.get(ticket.cluster!.taskGroupId)!, envelope = this.store.cluster.envelopes.get(group.envelope_id!)!
     if (envelope.tools.includes('native-read-only') && independentVerification(ticket.cluster?.supplement?.step ?? this.store.cluster.plans.get(group.plan_id!)?.steps.find(step => step.id === ticket.cluster?.stepId)) && method !== 'item/tool/requestUserInput')
       return method === 'item/permissions/requestApproval' ? { permissions: {}, scope: 'turn' } : { decision: 'decline' }
@@ -424,7 +490,7 @@ export class NativeDispatcher {
         review = RISK_REVIEW.parse(result.output)
       } catch { /* Reviewer failure remains a visible manual request. */ }
       execution.throwIfAborted()
-      if (!this.current(ticketId, assignmentId)) throw new Error('权限审查期间执行授权已失效。')
+      if (!current()) throw new Error('权限审查期间执行授权已失效。')
       this.store.cluster.events.add({ task_group_id: group.id, at: new Date().toISOString(), version: group.version, type: 'permission.reviewed',
         data: { ticket_id: ticketId, assignment_id: assignmentId, mode, method, action_hash: digest(params),
           risk: review?.risk ?? 'unknown', decision: review?.decision ?? 'ask', reason: this.visible(review?.reason ?? '自动风险审查不可用，请人工确认。') } })
@@ -434,9 +500,9 @@ export class NativeDispatcher {
     const request: NativeRequest = { id: randomUUID(), ticket_id: ticketId, assignment_id: assignmentId, method,
       params: this.visible(params) as Record<string, unknown>, state: 'pending', created_at: new Date().toISOString(),
       ...method === 'item/tool/requestUserInput' ? { communication: { state: 'pending' as const } } : {} }
-    const response = new Promise<unknown>((resolve, reject) => { this.requests.set(request.id, { taskId: group.id, resolve, reject }) })
+    const response = new Promise<unknown>((resolve, reject) => { this.requests.set(request.id, { taskId: group.id, peerCheck, resolve, reject }) })
     this.store.atomic(() => {
-      const fresh = this.current(ticketId, assignmentId)
+      const fresh = current()
       if (!fresh) throw new Error('执行授权已失效。')
       fresh.assignments.at(-1)!.native!.requests = [...fresh.assignments.at(-1)!.native!.requests ?? [], request]
       this.store.tickets.save(fresh)
@@ -477,7 +543,9 @@ export class NativeDispatcher {
         const hash = digest(internal ? { actor: 'orchestrator', request } : request)
         if (pending.response_key === identity.idempotency_key && pending.response_hash === hash) return { answered: requestId }
         if (group.version !== request.expected_version) throw new ClusterError(409, 'version_conflict', '任务版本已变化，请刷新。')
-        if (!this.current(ticket.id, assignment!.id) || pending.state !== 'pending' || !this.requests.has(requestId))
+        const peer = this.requests.get(requestId)?.peerCheck
+        peer?.()
+        if ((!peer && !this.current(ticket.id, assignment!.id)) || pending.state !== 'pending' || !this.requests.has(requestId))
           throw new ClusterError(409, 'request_expired', '原生请求已结束或失效，不能再次回应。')
         if (internal && (pending.method !== 'item/tool/requestUserInput' || pending.communication?.state !== 'pending' ||
           pending.assignment_id !== assignment!.id || pending.ticket_id !== ticketId))
@@ -532,6 +600,106 @@ export class NativeDispatcher {
       audit.side_effects = 'external_or_unknown'
     return audit
   }
+  /** Separate permission to start a new operation from eligibility to retry an interrupted one. */
+  private canReplaceUnsent(ticket: Ticket): boolean {
+    const last = ticket.assignments.at(-1), native = last?.native
+    if (!ticket.cluster || ticket.ended || !last || this.active.has(last.id)) return false
+    const group = this.store.cluster.groups.get(ticket.cluster.taskGroupId)
+    const plan = group?.plan_id ? this.store.cluster.plans.get(group.plan_id) : undefined
+    const envelope = group?.envelope_id ? this.store.cluster.envelopes.get(group.envelope_id) : undefined
+    const step = plan?.steps.find(s => s.id === ticket.cluster!.stepId)
+    if (!group || !plan || !step || !envelope || group.deleted_at || ticket.cluster.supplement) return false
+    const origin = ticketPlan(plan, ticket, key => this.store.cluster.plans.get(key))
+    if (!origin) return false
+    // The host can pause before writing a native marker. A later revision must not hide an unresolved source operation.
+    if (!native) {
+      if (last.state !== 'pending' || last.startedAt || last.deliveredAt || last.report || !last.deferred) return false
+      const id = origin.prior_tickets?.[step.id]
+      if (!id) return true
+      const prior = this.store.tickets.get(id), source = prior?.assignments.at(-1)
+      return !!prior && sameWorkItem(origin, step.id, prior, key => this.store.cluster.plans.get(key)) &&
+        (!source || source.state === 'ended' && source.native?.state === 'completed' && !source.native.exit_unknown &&
+          !source.native.requests?.some(r => r.state === 'pending') && !this.store.get('native-peer-pending:' + source.id))
+    }
+    if (!last.resumeThreadId || native.state !== 'interrupted' ||
+        native.resumption !== 'unconfirmed' || native.thread_id || native.turn_id || native.late_receipt ||
+        native.exit_unknown || native.requests?.length) return false
+    const load = this.recovery(last.id), tools = load?.audit
+    if (load?.submission !== 'not_sent' || !load.tool_records_complete || load.side_effects !== 'none' ||
+        !tools || tools.readonly !== 0 || tools.local !== 0 || tools.pending !== 0 || tools.unknown !== 0 || tools.verified_files !== 0 ||
+        !load.session_unavailable && (load.error_class !== 'unknown' ||
+          load.binding_refusal && !['missing', 'incomplete'].includes(load.binding_refusal))) return false
+    // Older host preflights have no binding_refusal field. Require the same correlated attempt and safe original report.
+    const source = ticket.assignments.length === 1
+      ? priorWorker(this.store, group, plan, envelope, step, origin)?.attempt : ticket.assignments.at(-2)
+    return !!source && (last.resumeSourceId ? last.resumeSourceId === source.id : !!last.reworkFeedback) &&
+      source.state === 'ended' && source.report?.state === 'ready' && source.native?.state === 'completed' &&
+      source.native.thread_id === last.resumeThreadId && !!source.native.turn_id?.trim() &&
+      source.native.configuration_hash === native.configuration_hash && source.native.runtime === native.runtime &&
+      !source.native.exit_unknown && !source.native.requests?.some(r => r.state === 'pending') &&
+      !this.active.has(source.id) && !this.store.get('native-peer-pending:' + source.id)
+  }
+  private recoveryFiles(ticket: Ticket, envelope: ExecutionEnvelope) {
+    for (let i = ticket.assignments.length - 2; i >= 0; i--) {
+      const previous = ticket.assignments[i]!
+      if (previous.report?.state === 'ready') break
+      const prior = this.store.get<NativeRecovery & { proof?: RecoveryProof }>('native-recovery:' + previous.id)
+      if (prior?.side_effects === 'local_verifiable') {
+        if (!prior.proof || !unchangedProof(prior.proof, envelope))
+          throw new ClusterError(409, 'unsafe_replay', '原会话的文件核验依据已变化。')
+        return prior.proof.files.map(({ path, bytes, sha256 }) => ({ path, bytes, sha256 }))
+      }
+      if (!previous.resumeThreadId && !previous.freshAfter) break
+    }
+    return []
+  }
+  /** Validate before a receipt reaches native history or an interactive steering handle. */
+  private branchAdapter(adapter: Reasoner, runtime: RuntimeId, ticketId: string, assignmentId: string): Reasoner {
+    const claim = (thread: unknown, resumed = false) => {
+      if (!thread || typeof thread !== 'string' || !thread.trim()) throw new NativeSessionMismatch()
+      const active = this.active.get(assignmentId), key = JSON.stringify([runtime, thread])
+      if (!active || active.thread === key) return
+      if ([...this.active.values()].some(other => other.thread === key)) throw new NativeSessionMismatch()
+      // A provider may return a stale ID even for a fresh request. Include retired tickets, before turn/start.
+      const current = this.store.tickets.get(ticketId)
+      const allowed = resumed ? current?.cluster?.stepId : undefined
+      const collision = this.store.db.prepare(`SELECT 1 FROM ticket t, json_each(t.value, '$.assignments') a
+        WHERE t.value ->> '$.cluster.taskGroupId'=? AND t.id<>?
+        AND t.value ->> '$.cluster.stepId' IS NOT ?
+        AND a.value ->> '$.native.runtime'=? AND a.value ->> '$.native.thread_id'=? LIMIT 1`)
+        .get(active.taskId, ticketId, allowed ?? null, runtime, thread)
+      if (collision) throw new NativeSessionMismatch()
+      active.thread = key
+    }
+    return { supportsSteering: adapter.supportsSteering, capabilities: adapter.capabilities, async run(...args) {
+      const session = args[5], observe = args[6]
+      let expected = session?.resumed_thread, turn: string | undefined
+      const bind = (thread: unknown) => {
+        if (expected && expected !== thread) throw new NativeSessionMismatch()
+        claim(thread)
+        expected = thread as string
+      }
+      if (expected) claim(expected, true)
+      if (session) args[5] = { ...session, event(type, data, source) {
+        if (!args[3].aborted) {
+          if (type === 'session.started') bind(data.thread_id)
+          if (type === 'session.turn' && typeof data.turn_id === 'string') turn = data.turn_id
+        }
+        session.event(type, data, source)
+      } }
+      if (observe) args[6] = live => {
+        if (live && !args[3].aborted) {
+          bind(live.thread_id)
+          if (!live.turn_id?.trim() || turn && (runtime === 'codex_app_server' || runtime === 'antigravity_cli') &&
+              turn !== live.turn_id) throw new NativeSessionMismatch()
+        }
+        observe(live)
+      }
+      const result = await adapter.run(...args)
+      if (!args[3].aborted) bind(result.thread_id)
+      return result
+    } }
+  }
   private async launch(ticketId: string, assignmentId: string): Promise<void> {
     if (this.closed) throw new Later()
     const defer = (error: unknown) => {
@@ -544,14 +712,58 @@ export class NativeDispatcher {
     if ([...this.active.values()].filter(item => item.taskId === group.id).length >= envelope.max_workers) throw new Later()
     // A persisted starting/running marker means the previous request may have had side effects. Never replay it.
     if (assignment.native) { this.block(ticketId, assignmentId, '上次原生调用结果待核对，没有自动重发；请明确恢复。'); return }
+    const plan = this.store.cluster.plans.get(group.plan_id!)!, step = ticket.cluster.supplement?.step ?? plan.steps.find(step => step.id === ticket.cluster!.stepId)!
+    const origin = ticketPlan(plan, ticket, id => this.store.cluster.plans.get(id))
+    if (!origin) return defer(new ClusterError(409, 'native_binding_changed', '无法确认原工单的会话指令，请核对修订来源。'))
+    const predecessor = ticket.assignments.length === 1 && !assignment.resumeThreadId && !assignment.freshAfter &&
+      !ticket.cluster.supplement && origin.prior_tickets?.[step.id]
+    const action = origin.changes?.actions?.find(item => item.step_id === step.id)
+    const strict = (assignment.reworkSession ?? action?.session) === 'resume'
+    const sourceAttempt = predecessor ? this.store.tickets.get(predecessor)?.assignments.at(-1) : undefined
+    const prior = predecessor && priorWorker(this.store, group, plan, envelope, step, origin)
+    if (prior) {
+      assignment.resumeSourceId = prior.attempt.id
+      assignment.resumeThreadId = prior.binding.native.thread_id
+    }
+    const earlier = ticket.assignments.slice(0, -1)
+    if (sourceAttempt) earlier.push(sourceAttempt)
+    const unsafeHistory = sourceAttempt?.native?.exit_unknown || sourceAttempt?.native?.requests?.some(r => r.state === 'pending') ||
+      earlier.some(a => this.store.get('native-peer-pending:' + a.id))
+    const config = this.binding(ticket, envelope)
+    const unsupported = config.agent.runtime === 'claude_cli'
+    const previous = sourceAttempt?.native?.execution
+    const oldMember = previous && this.store.cluster.envelopes.get(previous.envelope_id)?.bindings
+      ?.find(row => row.step_id === step.id)?.configuration.agent.id
+    // No implicit downgrade when the same member's runtime, model or configuration has changed.
+    const incompatible = sourceAttempt?.native && action?.session !== 'new' && oldMember === config.agent.id &&
+      sourceAttempt.native.configuration_hash !== digest(config)
+    if (unsafeHistory || incompatible || strict && (!assignment.resumeThreadId || unsupported) ||
+        predecessor && action?.session === 'prefer_resume' && !prior && sourceAttempt?.native) {
+      const reason = unsafeHistory ? '原工作项或成员答疑的操作终态待核实。'
+        : unsupported ? '当前运行时不支持发送前确认原生会话。'
+        : !sourceAttempt?.native?.thread_id || !sourceAttempt.native.turn_id ? '原工作项缺少可核对的原生会话或轮次回执。'
+        : '原会话不符合当前授权，请核对成员配置、工作目录、文件权限和历史可见范围。'
+      const message = reason + '已暂停，未创建替代会话。'
+      this.store.cluster.events.add({ task_group_id: group.id, at: new Date().toISOString(), version: group.version,
+        type: 'native.session.paused', data: { ticket_id: ticketId, assignment_id: assignmentId, step_id: step.id,
+          source_ticket_id: predecessor || undefined, plan_id: plan.id, grant_id: group.grant_id, reason: 'incompatible', message } })
+      defer(new ClusterError(409, 'native_binding_changed', message))
+      return
+    }
+    if (assignment.resumeThreadId && this.peers.busy(group.id, this.binding(ticket, envelope).agent.runtime, assignment.resumeThreadId))
+      throw new Later()
     const stillAuthorized = () => this.current(ticketId, assignmentId, error => {
       const reason = error instanceof ClusterError && error.code === 'workspace_missing' ? '无法访问已批准的工作目录' : '执行条件检查未通过'
       this.block(ticketId, assignmentId, `工作项启动后${reason}，请核对原生会话和文件。没有自动重发。`)
     })
-    const abort = new AbortController(); this.active.set(assignmentId, { taskId: group.id, abort })
+    if (this.resourceConflict(step)) throw new Later()
+    const abort = new AbortController(); this.active.set(assignmentId, { taskId: group.id, abort, resources: step.exclusive_resources })
     let files: ReturnType<typeof observeFileChanges> | undefined
     let scratch: ReturnType<typeof scratchArea> | undefined
-    const audit = toolAudit(), peers: Writer[] = []
+    let audit = toolAudit(assignment.resumeThreadId)
+    const peers: Writer[] = []
+    const priorLoad = assignment.freshAfter ? ticket.assignments.at(-2) : undefined
+    let freshFrom = priorLoad?.resumeThreadId ?? assignment.replacedThread
     let verification: VerificationWindow | undefined, monitor: ReturnType<typeof monitorInputs> | undefined
     let clock: ReturnType<typeof executionClock> | undefined
     const scratchKey = 'verify-scratch:' + assignmentId
@@ -561,6 +773,23 @@ export class NativeDispatcher {
     })
     let check: (output?: DeliveryOutput) => string = () => ''
     let violation = '', exitUnknown = false, started = false
+    let phase: ExecutionDiagnostic['phase'] = 'handoff'
+    let submission: ExecutionDiagnostic['rejected_submission']
+    let observationError: string | undefined
+    const diagnostic = (error: unknown, resume_when: string, report = false): ExecutionDiagnostic => {
+      const observed = files?.finish()
+      const incidents = verification?.incidents ?? [], review = verification?.review ?? []
+      const code = report ? 'worker_report' : error instanceof ClusterError ? error.code : error instanceof z.ZodError ? 'invalid_output'
+        : error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : phase + '_failed'
+      // Never serialize raw provider objects, validation payloads, stack traces or tool arguments.
+      const message = error instanceof z.ZodError ? error.issues.slice(0, 12).map(i => i.path.join('.') + ' ' + i.message).join('；')
+        : error instanceof Error ? error.message : typeof error === 'string' ? error : '异常未提供可读原因'
+      return redactValue({ phase, code, message, resume_when, observation_error: observationError,
+        changed_paths: [...new Set([...(observed?.files ?? []).map(f => f.path), ...incidents.map(i => i.path)])],
+        review, affected_ids: [...new Set([...review.map(r => r.artifact_id), ...incidents.flatMap(i => i.affected_ids ?? [])])],
+        partial: !!observationError || (observed?.partial ?? phase !== 'handoff'), rejected_submission: submission,
+      }, { secrets: this.settings.providerSecrets(), maxLength: 12000, maxArrayItems: Infinity, omitKeys: ['reasoning'] }) as ExecutionDiagnostic
+    }
     const writes: (() => void)[] = []
     const finishWrites = () => {
       for (const finish of writes.splice(0)) finish()
@@ -569,15 +798,29 @@ export class NativeDispatcher {
       const observed = files?.finish()
       const facts = audit.finish(envelope, this.concurrentWrites.get(assignmentId)?.writer.own ?? [], observed)
       const recovery = audit.result(error, workerReport, facts)
-      if (!observed || observed.partial || violation || exitUnknown) recovery.side_effects = 'external_or_unknown'
+      if (assignment.resumeThreadId && !workerReport && recovery.submission !== 'not_sent' &&
+        this.store.tickets.get(ticketId)?.assignments.find(item => item.id === assignmentId)?.native?.resumption !== 'confirmed')
+        recovery.side_effects = 'external_or_unknown'
+      // Registration and contract errors are not transport interruptions, even if a path contains "timeout".
+      if (recovery.error_class === 'transient' && (phase === 'registration' || phase === 'report' || phase === 'scheduling' || error instanceof ClusterError || error instanceof z.ZodError))
+        recovery.error_class = 'unknown'
+      if (!observed || observed.partial || violation || observationError || exitUnknown || scratch && scratch.status() !== 'present') recovery.side_effects = 'external_or_unknown'
       // A second interrupted edit can supersede the same path, never an unrelated earlier write.
-      if (recovery.side_effects === 'local_verifiable' && facts.proof && assignment.resumeThreadId) {
-        for (const previous of ticket.assignments.slice(0, -1).reverse()) {
+      let sourceThread = assignment.resumeThreadId ?? freshFrom
+      if (recovery.side_effects === 'local_verifiable' && facts.proof && sourceThread) {
+        for (let i = ticket.assignments.length - 2; i >= 0; i--) {
+          const previous = ticket.assignments[i]!
           if (previous.report?.state === 'ready') break
           const prior = this.store.get<NativeRecovery & { proof?: RecoveryProof }>('native-recovery:' + previous.id)
-          if (prior?.side_effects === 'none' && previous.resumeThreadId === assignment.resumeThreadId) continue
+          if (prior?.side_effects === 'none' && previous.resumeThreadId === sourceThread) continue
+          if (prior?.side_effects === 'none' && previous.freshAfter && previous.native?.thread_id === sourceThread) {
+            const load = ticket.assignments[i - 1]
+            if (load?.id !== previous.freshAfter || !load.resumeThreadId) { recovery.side_effects = 'external_or_unknown'; break }
+            sourceThread = load.resumeThreadId
+            continue
+          }
           if (prior?.side_effects !== 'local_verifiable') break
-          if (previous.native?.thread_id !== assignment.resumeThreadId || prior.proof?.envelope_id !== envelope.id) {
+          if (previous.native?.thread_id !== sourceThread || prior.proof?.envelope_id !== envelope.id) {
             recovery.side_effects = 'external_or_unknown'
             break
           }
@@ -594,18 +837,34 @@ export class NativeDispatcher {
       return recovery
     }
     try {
-      const configuration = this.binding(ticket, envelope), adapter = this.adapter(configuration.agent.runtime)!
+      const configuration = this.binding(ticket, envelope)
+      const adapter = this.branchAdapter(this.adapter(configuration.agent.runtime)!, configuration.agent.runtime, ticketId, assignmentId)
+      const translation = progressTranslation(this.store, this.settings, {
+        kind: 'task', owner: group.owner, project_id: group.project_id, scope: group.id,
+        agent_id: configuration.agent.id, model: configuration.agent.model || configuration.runtime.model,
+        signal: abort.signal, valid: () => {
+          const current = this.store.tickets.get(ticketId)
+          const source = current?.assignments.find(item => item.id === assignmentId)
+          return !this.closed && current?.cluster?.taskGroupId === group.id && !!source
+            && current.ended?.outcome !== 'stopped' && source.native?.state !== 'stopped'
+        },
+      })
       this.store.atomic(() => {
         assignment.native = { runtime: configuration.agent.runtime, configuration_hash: digest(configuration), state: 'starting',
-          resumption: assignment.resumeThreadId ? 'requested' : undefined }
+          execution: workerExecution(group, envelope, step),
+          resumption: assignment.resumeThreadId ? 'requested' : predecessor ? 'fresh' : undefined }
         this.store.tickets.save(ticket); this.engine.assignmentStarted(ticketId, assignmentId)
+        if (predecessor) record('native.revision_session', { source_ticket_id: predecessor,
+          source_assignment_id: assignment.resumeSourceId, resumption: assignment.native.resumption,
+          reason: action?.session === 'new' ? '按已批准的修订新建会话。' : prior ? '已核实原执行、人员、可见范围和策略，按当前授权请求续接。' :
+            '原执行回执不完整或人员、职责、可见范围、策略已变化，仅按新批准的工作项执行。' })
       })
       started = true
-      const claims = this.fileClaims(ticketId)
+      const claims = this.fileClaims(step, envelope)
       this.writes.acquire(assignmentId, claims)
       const own = claims.filter(c => c.write).map(c => c.path)
-      const plan = this.store.cluster.plans.get(group.plan_id!)!, step = ticket.cluster.supplement?.step ?? plan.steps.find(step => step.id === ticket.cluster!.stepId)!
-      const verifying = independentVerification(step), readOnly = envelope.tools.includes('native-read-only')
+      const binding = workerBinding(group, ticketId, step, configuration.agent.id, envelope)
+      const verifying = independentVerification(step), readOnly = binding.session.read_only
       const root = canonical(envelope.working_directory), writer = { group: group.id, ticket: ticketId, assignment: assignmentId, own }
       for (const other of this.concurrentWrites.values()) {
         if (other.root !== root || other.owner !== group.owner) continue
@@ -616,38 +875,62 @@ export class NativeDispatcher {
       this.concurrentWrites.set(assignmentId, { writer, peers, root, owner: group.owner })
       this.fileWaits.delete(assignmentId)
       this.store.cluster.events.add({ task_group_id: group.id, at: new Date().toISOString(), version: group.version, type: 'file.write_acquired', data: { ticket_id: ticketId, assignment_id: assignmentId } })
-      const permissionMode = verifying && readOnly && envelope.permission_mode === 'full' ? 'ask' : envelope.permission_mode
-      await verifyEnvironment(envelope.environment, envelope.working_directory, envelope.tools.includes('native-read-only'), envelope.network_access ?? false, abort.signal)
-      abort.signal.throwIfAborted()
+      const permissionMode = binding.session.permission_mode
+      // Capture one version before the first await. A revision may replace an upstream ticket
+      // while the environment and file hashes are being checked.
       const delivery = new TaskDelivery(this.store, () => new Date().toISOString())
-      const inputs = delivery.inputs(group.id, step)
-      const handoff = (await delivery.handoff(group.id, step, abort.signal, inputs)).map(file => ({ ...file,
-        ...(isApiRuntime(configuration.agent.runtime) || configuration.agent.runtime === 'dsh' ? { path: file.host_path } : {}) }))
-      abort.signal.throwIfAborted()
-      if (!stillAuthorized()) return
-      const writing = writePaths(step, readOnly)
-      if (independentVerification(step) && writing.some(path => delivery.candidates(group.id).some(file => file.path && pathsOverlap(projectFileScope(envelope.working_directory, path), projectFileScope(envelope.working_directory, file.path)))))
-        throw new ClusterError(409, 'verifier_changed_artifacts', '验证步骤的写入声明与被验收成果重叠，请仅声明独立报告路径。')
-      if (writing.length) for (const target of this.store.cluster.groups.list()) {
-        const scope = target.envelope_id && this.store.cluster.envelopes.get(target.envelope_id)
-        if (scope && canonical(scope.working_directory) === canonical(envelope.working_directory))
-          writes.push(delivery.beginWrite(target.id, writing, assignment.reworkFeedback ? ticketId : undefined))
-      }
-      new TaskMemory(this.store).recordWorker(ticketId, assignmentId, 'file-handoff', 'file.handoff', JSON.stringify({ inputs: handoff, write_paths: writing }))
+      const inputs = verifying ? delivery.reviewInputs(group, ticket, step, envelope) : delivery.inputs(group.id, step)
+      const references = delivery.references(group.id, step)
       const dependencies = group.ticket_ids.flatMap(id => {
         const dependency = this.store.tickets.get(id)!
         const source = dependency.assignments.at(-1)
         return step.depends_on.includes(dependency.cluster!.stepId) ? [{ step: dependency.title, step_id: dependency.cluster!.stepId,
           ticket_id: dependency.id, assignment_id: source?.id, report: source?.report }] : []
       })
-      const memory = new TaskMemory(this.store).context(group.id, group.owner, ticket.id)
-      if (!memory.complete) throw new Error('工作项记忆需要先整理，未使用截断上下文执行。')
+      await verifyEnvironment(envelope.environment, envelope.working_directory, envelope.tools.includes('native-read-only'), envelope.network_access ?? false, abort.signal)
+      abort.signal.throwIfAborted()
+      const handoff = (await delivery.handoff(group.id, step, abort.signal, [...inputs, ...references])).map(file => ({ ...file,
+        ...(references.length ? { purpose: step.reference_artifact_ids!.includes(file.artifact_id) ? 'reference' : 'input' } : {}),
+        ...(isApiRuntime(configuration.agent.runtime) || configuration.agent.runtime === 'dsh' ? { path: file.host_path } : {}) }))
+      abort.signal.throwIfAborted()
+      if (!stillAuthorized()) return
+      const writing = writePaths(step, readOnly)
+      if (independentVerification(step) && writing.some(path => [...delivery.candidates(group.id), ...references].some(file => file.path && pathsOverlap(projectFileScope(envelope.working_directory, path), projectFileScope(envelope.working_directory, file.path)))))
+        throw new ClusterError(409, 'verifier_changed_artifacts', '验证步骤的写入声明与被验收成果重叠，请仅声明独立报告路径。')
+      if (writing.length) for (const target of this.store.cluster.groups.list()) {
+        const scope = target.envelope_id && this.store.cluster.envelopes.get(target.envelope_id)
+        if (scope && canonical(scope.working_directory) === canonical(envelope.working_directory))
+          writes.push(delivery.beginWrite(target.id, writing, assignment.reworkFeedback ? ticketId : undefined))
+      }
+      const repairing = !verifying && !!assignment.reworkFeedback &&
+        [group.rework, ...group.parallel_reworks ?? []].some(round => round?.processed.includes(ticketId))
+      const snapshotInputs = (attempt: typeof assignment, includeReports: boolean) => {
+        const reports = includeReports ? dependencies : []
+        attempt.input_snapshot = workerInputHash(inputs, reports)
+        attempt.input_artifact_ids = inputs.map(file => file.id)
+        attempt.input_reports = reports.flatMap(({ ticket_id, assignment_id, report }) =>
+          assignment_id && report ? [{ ticket_id, assignment_id }] : [])
+      }
+      this.store.atomic(() => {
+        new TaskMemory(this.store).recordWorker(ticketId, assignmentId, 'file-handoff', 'file.handoff', JSON.stringify({ inputs: handoff, write_paths: writing }))
+        const current = this.store.tickets.get(ticketId)!
+        const last = current.assignments.at(-1)!
+        if (last.id !== assignmentId || current.ended) return
+        snapshotInputs(last, !repairing || !assignment.resumeThreadId)
+        this.store.tickets.save(current)
+      })
+      const memory = repairing ? undefined : new TaskMemory(this.store).context(group.id, group.owner, ticket.id)
+      if (memory && !memory.complete) throw new Error('工作项记忆需要先整理，未使用截断上下文执行。')
       const directory = envelope.environment?.kind === 'docker' && !isApiRuntime(configuration.agent.runtime) && configuration.agent.runtime !== 'dsh' ? envelope.environment.directory : envelope.working_directory
-      const instruction = `${assignment.resumeThreadId ? '宿主请求续接原会话，以运行时回执为准。先核对已有文件与原生历史，不要重复已完成的外部操作。' : ticket.assignments.length > 1 ? '本次为新调用，未续接原会话，先核对已有文件与历史，不要重复已完成的外部操作。' : ''}完成本工作项并实际验证；结果与问题交给总控，最终返回 state 和 summary，需可视化时另加 blocks。summary 列出本工作项实际创建或修改的文件路径、变更类型及用途，说明已完成事项、实际检查结果和未完成或未验证事项；文件清单包括代码、配置、文档等实际改动，不限于最终交付文件，无文件变更或无遗留事项时明确说明，不编造路径和完成状态。ready 仅表示此工作项结束，不代表正式交付已完成。本步骤为${independentVerification(step) ? '独立验收' : '普通工作项（即使成员是 verifier，也按制作角色登记回执）'}。` +
+      const evidence = verifying ? delivery.evidenceFor(group, step, inputs) : undefined
+      const recheck = !!(evidence?.prior_failures || evidence?.checks.some(c => c.status === 'failed') ||
+        evidence?.scenarios?.some(c => c.status === 'failed') || verifying && assignment.reworkFeedback)
+      const supplement = !!ticket.cluster.supplement
+      const instruction = `${assignment.resumeThreadId ? '宿主请求续接原会话，以运行时回执为准。先核对已有文件与原生历史，不要重复已完成的外部操作。' : ticket.assignments.length > 1 ? '本次为新调用，未续接原会话，先核对已有文件与历史，不要重复已完成的外部操作。' : ''}按批准分工完成本工作项并实际验证，不自行拆分、创建执行员或改派。结果、阻塞、求助和变更建议交给总控，最终返回 state 和 summary，需可视化时另加 blocks。summary 列出本工作项实际创建或修改的文件路径、变更类型及用途，说明已完成事项、实际检查结果和未完成或未验证事项。程序交接列出实际入口、工作目录及已验证的启动方法。文件清单包括代码、配置、文档等实际改动，不限于最终交付文件，无文件变更或无遗留事项时明确说明，不编造路径和完成状态。ready 仅表示此工作项结束，不代表正式交付已完成。本步骤为${independentVerification(step) ? '独立验收' : '普通工作项（即使成员是 verifier，也按制作角色登记回执）'}。` +
         (verifying
           ? ' 独立验收不得制作或修改被验收成果。delivery.files 返回空数组，逐项独立检查 delivery_candidates 的确定版本，在 delivery.checks 原样填写 artifact_id、sha256，以及 status、method、evidence。只有实际检查通过才能填写 passed；证据须包含检查方法、实际结果与未验证边界。发现缺陷填 failed，未完成填 pending，不适用填 not_applicable；后两者不会自动通过。报告类成果可核查 report_text，文件成果使用获准工具读取 path 并核对摘要。'
-          : ' 制作步骤在原路径继续编辑。delivery.files 列出 output_files 和最终交付文件的项目内相对路径与 name，delivery.checks 返回空数组；纯文本成果将保存 summary 快照。')
-      const deliveryCandidates = inputs.map(artifact => ({ ...artifact,
+          : ' 制作步骤在原路径继续编辑。delivery.files 列出 output_files 和最终交付文件的项目内相对路径与 name。纯文本成果将保存 summary 快照。')
+      const describe = (artifacts: typeof inputs) => artifacts.map(artifact => ({ ...artifact,
         ...(!artifact.path && /^(?:text\/|application\/json$)/.test(artifact.media_type)
           ? { report_text: Buffer.from(delivery.file(group.id, artifact.id, group.owner).data, 'base64').toString('utf8') }
           : !artifact.path ? { snapshot_source: `已冻结的内联文件“${artifact.name}”，原始编码在制作步骤的 dependencies.report.blocks 中；无能力检查时标记 pending。` } : {}) }))
@@ -656,20 +939,27 @@ export class NativeDispatcher {
         this.activeScratchDirs.add(scratch.path)
         this.store.set(scratchKey, { taskId: group.id, ticketId, assignmentId, path: scratch.relative, createdParent: scratch.createdParent })
       }
-      const input = JSON.stringify({ goal: plan.goal ?? group.goal, constraints: plan.constraints, work_item: step, verify_scratch_dir: scratch?.relative,
-        verification_evidence: verifying ? delivery.evidenceFor(group, step) : undefined,
+      // Only an actual continuation may rely on its prior prompt. A new thread
+      // needs the approved reports and references even when the ticket is unchanged.
+      const handoffContext = () => ({
+        dependencies, delivery_candidates: describe(inputs),
+        ...(references.length ? { reference_artifacts: describe(references) } : {}),
+      })
+      const input = JSON.stringify({ goal: repairing ? step.title : plan.goal ?? group.goal, constraints: plan.constraints, work_item: step, verify_scratch_dir: scratch?.relative,
+        plan_projection: repairing ? undefined : { id: plan.id, revision: plan.revision, hash: plan.hash,
+          steps: [...(ticket.cluster.supplement ? [step] : []), ...plan.steps].filter(item => item.id === step.id || step.depends_on.includes(item.id)) },
+        memory, ...(!repairing || !assignment.resumeThreadId ? handoffContext() : {}),
+        verification_evidence: evidence,
         rework_feedback: assignment.reworkFeedback,
         require_resume: assignment.resumeThreadId ? true : undefined,
-        previous_summary: assignment.reworkFeedback ? ticket.assignments.at(-2)?.report?.summary.slice(0, 2000) : undefined,
-        plan_projection: { id: plan.id, revision: plan.revision, hash: plan.hash, steps: [...(ticket.cluster.supplement ? [step] : []), ...plan.steps].filter(item => item.id === step.id || step.depends_on.includes(item.id)) },
-        worker_authorization: { task_id: group.id, ticket_id: ticketId, assignment_id: assignmentId, plan_hash: plan.hash, envelope_hash: envelope.hash, grant_id: group.grant_id, valid: true },
+        worker_authorization: { ...binding.authorization, assignment_id: assignmentId },
         approved_scope: { directory, tools: envelope.tools,
         permission_mode: permissionMode ?? 'ask',
         ...(envelope.environment?.kind === 'docker' ? { command_directory: envelope.environment.directory } : {}),
         environment: envelope.environment ?? { kind: 'local' },
-        network_access: envelope.network_access ?? false, external_data: envelope.external_data }, dependencies, memory,
-        file_handoff: handoff, file_writes: scratch ? [...writing, scratch.relative] : writing, delivery_candidates: deliveryCandidates,
-        instruction: instruction + (verifying ? verificationProtocol(step) : '') + (scratch ? ' 在项目相对路径 verify_scratch_dir 内独立编写、修改并运行正常、边界和反例测试，确认实际用例数大于零，记录输入、预期、实际与复现方法。仅此临时区允许测试写入，退出后自动清理，不提交临时文件，不启动后台进程。' : '') +
+        network_access: envelope.network_access ?? false, external_data: envelope.external_data },
+        file_handoff: handoff, file_writes: scratch ? [...writing, scratch.relative] : writing,
+        instruction: instruction + (references.length ? ' reference_artifacts 为只读历史参考，不在本步验收或交付，不得用于 checks、scenarios 或沿用通过结论。' : '') + (verifying ? verificationProtocol(step, recheck, supplement) : '') + (scratch ? ' 在项目相对路径 verify_scratch_dir 内独立编写、修改并运行正常、边界和反例测试，确认实际用例数大于零，记录输入、预期、实际与复现方法。仅此临时区允许测试写入，由宿主在进程退出后清理 verify_scratch_dir，验证者不得删除、移动或替换临时区本身及其父目录，不提交临时文件，不启动后台进程。' : '') +
           ' 文件交接以 file_handoff 的路径、revision 和摘要为准。文件工具使用 path，容器命令使用 command_path。只写 file_writes 范围，发现其他改动应报告并补登记。' +
           (verifying ? '独立报告仅在计划批准的 write_paths 路径生成，在 summary 中说明，未授权写入时直接回报。' : '') })
       const agyImages = !readOnly && configuration.agent.runtime === 'antigravity_cli' && (envelope.network_access ?? false)
@@ -677,40 +967,58 @@ export class NativeDispatcher {
       const scope_id = group.id + ':' + assignmentId
       const budget = clock = executionClock(configuration.agent.runtime)
       const execution = AbortSignal.any([abort.signal, budget.signal])
-      const session: NativeSession = { scope_id, directory: envelope.working_directory, read_only: readOnly,
+      const session: NativeSession = { scope_id, ...binding.session,
         activity: budget.activity, assertWork: budget.assertWork,
         ...(isApiRuntime(configuration.agent.runtime) || configuration.agent.runtime === 'dsh' ? { worker_tools: { scope_id } } : {}),
-        submission: audit.submission,
-        permission_mode: permissionMode,
-        environment: envelope.environment,
+        submission: stage => audit.submission(stage),
+        effective_plan: group.memory_boundary === undefined ? undefined : envelope.plan_hash,
         resumed_thread: assignment.resumeThreadId,
-        network_access: envelope.network_access ?? false, event: (type, data, thread) => { audit.event(type, data); files?.event(type, data); this.event(ticketId, assignmentId, type, data); agyImages?.event(type, data, thread) },
+        fresh_from_thread: freshFrom ?? (action?.session === 'new' ? sourceAttempt?.native?.thread_id ?? sourceAttempt?.resumeThreadId : undefined),
+        event: (type, data, thread) => { audit.event(type, data); files?.event(type, data); this.event(ticketId, assignmentId, type, data); agyImages?.event(type, data, thread) },
         request: async (method, params) => {
           if (method !== 'item/tool/requestUserInput') audit.event('permission.requested', { method })
           const answer = await budget.request(() => this.request(ticketId, assignmentId, method, params, execution))
           execution.throwIfAborted()
-          if (method !== 'item/tool/requestUserInput')
-            audit.event((answer as { decision?: string } | undefined)?.decision === 'accept' ? 'tool.approval' : 'permission.rejected',
-              { method, itemId: params.itemId })
+          if (method !== 'item/tool/requestUserInput') {
+            const response = answer as { decision?: string; permissions?: Record<string, unknown>; scope?: string } | undefined
+            const approved = method === 'item/permissions/requestApproval'
+              ? response?.scope === 'turn' && Object.keys(response.permissions ?? {}).length > 0
+              : response?.decision === 'accept'
+            audit.event(approved ? 'tool.approval' : 'permission.rejected', { method, itemId: params.itemId })
+          }
           if ((answer as { decision?: string } | undefined)?.decision === 'accept') files?.event('tool.approval', { method, ...params })
           return answer
         } }
       files = observeFileChanges(this.store, group.id, group.owner, session, this.activeScratchDirs, verifying)
       if (verifying) {
-        monitor = monitorInputs(envelope.working_directory, inputs, handoff)
+        monitor = monitorInputs(envelope.working_directory, [...references, ...inputs], handoff)
         check = output => {
           check = () => violation
           const observed = files!.finish()
-          verification = { inputs, review: monitor!.finish(observed), incidents: [] }
+          const findings = monitor!.finish(observed)
+          verification = { inputs, review: findings.filter(row => !step.reference_artifact_ids?.includes(row.artifact_id)), incidents: [] }
+          const status = scratch?.status()
+          if (status === 'absent') record('verification.scratch_absent', { path: scratch!.relative })
           classifyChanges(this.store, delivery, envelope.working_directory, verification, own, peers, observed,
-            output?.runtime_changes, scratch && !scratch.intact() ? scratch.relative : undefined)
+            output?.runtime_changes, status === 'unsafe' ? scratch!.relative : undefined)
           const { incidents, review } = verification
+          // A reference can be overwritten even in an ignored directory. Keep that incident
+          // separate from version conflicts on the actual acceptance targets.
+          for (const ref of references) {
+            const finding = findings.find(row => row.artifact_id === ref.id)
+            if (!finding || !ref.path || incidents.some(i => i.path === ref.path && i.kind === 'unresolved')) continue
+            incidents.push({ path: ref.path, kind: 'unresolved', reason: '历史参考资料须核查原件与影响。' + finding.reason })
+          }
           if (!incidents.length && !review.length) return ''
-          for (const incident of incidents) incident.reason = String(this.visible(incident.reason))
+          for (const incident of incidents) {
+            incident.reason = String(this.visible(incident.reason))
+            incident.path = String(this.visible(incident.path))
+          }
           record('verification.changes', { incidents, review, partial: !observed || observed.partial })
           const paths = incidents.filter(row => row.kind === 'unresolved').map(row => row.path)
           if (paths.length) record('verification.scope_violation', { paths, reason: '来源或影响待核查，未自动回滚：' + paths.join('、') })
           if (review.length) record('verification.version_conflict', { review, reason: '仅复核受影响版本和依赖它们的场景。' })
+          this.store.atomic(() => delivery.recordIncidents(ticketId, assignmentId, verification!))
           this.store.atomic(() => delivery.refresh(group.id))
           return paths.length || review.length ? `有 ${review.length} 项成果待复核，${paths.length} 处变化待核查，未自动回滚。` : ''
         }
@@ -718,7 +1026,8 @@ export class NativeDispatcher {
       this.store.atomic(() => this.collaboration(ticketId, assignmentId, 'command',
         [`任务：${step.title}`, `验收：${acceptanceText(step)}`, ...(dependencies.length ? [`依赖：${dependencies.map(item => item.step).join('、')}`] : []), instruction].join('\n\n')))
       const context = this.stepContext(ticket, assignmentId)
-      const result = await taskSteering(this.store).run(group.id, { agent_id: configuration.agent.id,
+      phase = 'runtime'
+      const invoke = (body: string, clean = false) => taskSteering(this.store).run(group.id, { agent_id: configuration.agent.id,
         label: `${configuration.agent.name} · #${context.step_index} ${context.step_title}${context.attempt > 1 ? ` · 第 ${context.attempt} 次` : ''}`,
         runtime: configuration.agent.runtime, ticket_id: ticketId, assignment_id: assignmentId, ...context }, () => {
         if (this.closed || execution.aborted) throw new Error('活动连接已关闭或取消。')
@@ -729,9 +1038,90 @@ export class NativeDispatcher {
          workerContextReasoner(this.store, ticketId, assignmentId, () => {
            if (this.closed || execution.aborted || !this.current(ticketId, assignmentId)) throw new Error('工作项原文读取授权已失效。')
            this.engine.authorizeTicketExecution(this.store.tickets.get(ticketId)!)
-         }, persistentReasoner(this.store, `${group.id}:worker:${configuration.agent.id}:${step.id}`, verifying ? isolatedTurn(adapter) : adapter), inputs)),
-         progress => this.progress(ticketId, assignmentId, progress), { secrets: this.settings.providerSecrets() }), [ticket.cluster.role, input, z.toJSONSchema(OUTPUT), execution,
+         }, this.peers.wrap(ticketId, assignmentId, persistentReasoner(this.store, binding.scope, workerAdapter(adapter, verifying, () => {
+           if (execution.aborted || !this.current(ticketId, assignmentId)) throw new Error('工作项执行授权已失效。')
+           if (assignment.freshAfter && freshFrom && !this.store.tickets.get(ticketId)?.assignments.at(-1)?.native?.thread_id) {
+             const fresh = this.current(ticketId, assignmentId)
+             if (!fresh) throw new Error('工作项恢复授权已失效。')
+             this.policy.validateResume!(fresh, envelope, freshFrom, assignment.freshAfter)
+           }
+           audit.entered()
+         }, result => {
+           if (!execution.aborted && !this.closed && this.current(ticketId, assignmentId)) return
+           // Store a late reply only with the attempt which submitted it. It cannot complete a ticket,
+           // create evidence or advance the current runtime binding.
+           this.store.atomic(() => {
+             const stale = this.store.tickets.get(ticketId), original = stale?.assignments.find(a => a.id === assignmentId)
+             if (!stale || !original?.native || original.native.late_receipt) return
+             const output = OUTPUT.safeParse(result.output)
+             original.native.late_receipt = { at: new Date().toISOString(), thread_id: String(this.visible(result.thread_id)),
+               turn_id: String(this.visible(result.turn_id)), ...(output.success ? { state: output.data.state, summary: String(this.visible(output.data.summary)) } : {}) }
+             this.store.tickets.save(stale)
+             record('native.late_result', { state: original.native.late_receipt.state, reason: '原尝试的迟到回执，未登记为当前执行结果。' })
+           })
+           throw new Error('原执行已关闭，迟到回执仅保留在原尝试。')
+         }))), inputs, references, verifying ? { groupId: group.id, owner: group.owner, secrets: this.settings.providerSecrets() } : undefined),
+         undefined, clean ? new Set<string>() : undefined),
+         progress => this.progress(ticketId, assignmentId, progress), { secrets: this.settings.providerSecrets(), translation }), [ticket.cluster!.role, body, workerSchema(step, recheck, supplement), execution,
         { ...configuration, task_id: group.id, ticket_id: ticketId, context_protocol: [configuration.context_protocol, VISUAL_PROTOCOL].filter(Boolean).join('\n'), attachments: [] }, session])
+      let result: Awaited<ReturnType<typeof invoke>>
+      try {
+        result = await invoke(input)
+      } catch (error) {
+        const original = assignment.resumeThreadId
+        const allowSwitch = repairing || assignment.reworkSession === 'prefer_resume' || prior && action?.session === 'prefer_resume'
+        if (!(error instanceof NativeSessionUnavailable) || strict || !allowSwitch || !original || error.thread !== original ||
+            execution.aborted || this.closed) throw error
+        // Only a single, provably unsent load can be replaced. Do not re-run ambiguous work.
+        const current = this.current(ticketId, assignmentId), last = current?.assignments.at(-1)
+        const verified = prior && priorWorker(this.store, group, plan, envelope, step, origin)
+        const before = verified ? verified.attempt : current?.assignments.at(-2)
+        const source = verified ? verified.attempt : last?.resumeSourceId ? current?.assignments.find(a => a.id === last.resumeSourceId) : before
+        if (!current || !source?.native || !last?.native || !before || last.native.state !== 'starting' ||
+            last.native.thread_id || last.native.turn_id || last.native.requests?.length || last.resumeThreadId !== original ||
+            last.native.configuration_hash !== source.native.configuration_hash || source.native.exit_unknown ||
+            this.store.get('native-peer-pending:' + source.id) ||
+            source.native.requests?.some(r => r.state === 'pending') || this.peers.busy(group.id, source.native.runtime, original) ||
+            (verified ? source.id !== last.resumeSourceId : source.native.execution?.visibility !== last.native.execution?.visibility) ||
+            last.native.execution?.visibility !== workerExecution(group, envelope, step).visibility ||
+            this.store.cluster.groups.get(group.id)?.grant_id !== group.grant_id) throw error
+        if (source.report?.state === 'ready') {
+          if (source.native.state !== 'completed' || source.native.thread_id !== original || !source.native.turn_id ||
+              before.report?.state !== 'ready' || before.native?.exit_unknown || before.native?.state !== 'completed') throw error
+        } else {
+          const proof = replayProof(current, id => this.recovery(id), current.assignments.length - 2)
+          if (proof?.thread !== original || proof.audit.side_effects === 'external_or_unknown') throw error
+        }
+        const observed = files.finish()
+        const load = audit.result(error, false, audit.finish(envelope, own, observed))
+        if (!load.session_unavailable || load.submission !== 'not_sent' || load.side_effects !== 'none' ||
+            !observed || observed.partial || observed.files.length) throw error
+        // The same assignment owns both the failed load and the new turn. No retry/budget mutation.
+        this.store.atomic(() => {
+          this.engine.authorizeTicketExecution(current)
+          record('native.rework_session_unavailable', { thread_id: original, source_assignment_id: source.id, ...load })
+          last.replacedThread = original
+          if (repairing) snapshotInputs(last, true)
+          delete last.resumeThreadId
+          delete last.native!.resumption
+          this.store.tickets.save(current)
+        })
+        delete assignment.resumeThreadId
+        freshFrom = original
+        assignment.replacedThread = original
+        session.resumed_thread = undefined
+        session.fresh_from_thread = original
+        audit = toolAudit()
+        files = observeFileChanges(this.store, group.id, group.owner, session, this.activeScratchDirs, verifying)
+        const clean = JSON.parse(input)
+        if (repairing) Object.assign(clean, handoffContext())
+        delete clean.require_resume
+        clean.instruction = clean.instruction.replace(/^宿主请求续接原会话[^。]*。[^。]*。/, '')
+        clean.rework_feedback = clean.rework_feedback?.replace(/^先核对磁盘、已有状态和历史，跳过已完成操作。/, '先核对项目现状，跳过已完成操作。')
+        this.peers.close(assignmentId)
+        result = await invoke(JSON.stringify(clean), true)
+        if (result.thread_id === original || !result.turn_id?.trim()) throw new NativeSessionMismatch()
+      }
       budget.finish()
       budget.close()
       // An adapter may return its first authoritative receipt with the result.
@@ -740,12 +1130,26 @@ export class NativeDispatcher {
         throw new NativeSessionMismatch()
       // Flush pending rename notifications from the last tool call, including an immediate restore.
       if (monitor?.changed()) await delay(30)
-      const output = OUTPUT.parse(result.output)
+      phase = 'report'
+      const output = parseWorkerResult(result.output, step)
       const changes = files.finish()
       violation = check(output.delivery)
       finishWrites()
       if (abort.signal.aborted || this.closed || !stillAuthorized()) return
-      if (output.state !== 'ready') saveRecovery(output.summary, true)
+      let reportDiagnostic: ExecutionDiagnostic | undefined
+      const interruption = output.state !== 'ready' ? saveRecovery(output.summary, true) : undefined
+      if (verification) {
+        verification.report_state = output.state
+        const receipts = audit.finish(envelope, own, changes)
+        if (!result.thread_id?.trim() || !result.turn_id?.trim() || !receipts.complete || receipts.denied ||
+          interruption && (!interruption.tool_records_complete || interruption.error_class !== 'unknown'
+            || interruption.side_effects === 'external_or_unknown'))
+          verification.review_reason = '会话、操作终态或副作用尚未核实，已保留原始检查，不放行或自动重试。'
+      }
+      if (output.state !== 'ready') {
+        reportDiagnostic = diagnostic(output.summary, '先核实报告、相关路径和已有操作，仅按当前授权和恢复资格处置。', true)
+        record('execution.diagnostic', { ...reportDiagnostic })
+      }
       let undeclared: NonNullable<typeof changes>['files'] = []
       if (output.state === 'ready') {
         const submitted = output.delivery?.files.map(file => projectFileScope(envelope.working_directory, projectHostPath(envelope.working_directory, file.path, envelope.environment))) ?? []
@@ -769,15 +1173,17 @@ export class NativeDispatcher {
           ? agyImages.prepareBlocks(this.store, visualScope, display, output.summary)
           : { blocks: prepareVisuals(this.store, visualScope, display, output.summary), text: output.summary }
         const blocks = prepared.blocks
-        const summary = violation ? violation + '\n' + prepared.text : prepared.text
+        const summary = violation ? prepared.text + '\n' + violation : prepared.text
         const fresh = this.current(ticketId, assignmentId)!
         // Only the event preview is bounded to 12,000. Preserve the complete redacted report for verification and handoff.
         const savedSummary = String(redactValue(summary, { secrets: this.settings.providerSecrets(), maxLength: Infinity,
           maxArrayItems: Infinity, omitKeys: ['reasoning'] }))
-        if (output.state === 'ready') {
+        if (output.state === 'ready' || verifying && output.delivery) {
           // Scrub free-form evidence without rewriting the IDs, path references or hashes used for authorization.
           if (verifying && output.delivery) {
             const evidence = output.delivery, secrets = this.settings.providerSecrets()
+            for (const activity of evidence.runtime_changes ?? [])
+              activity.paths = activity.paths.map(path => String(redactValue(path, { secrets })))
             const fields = new Set(['method', 'evidence', 'input', 'expected', 'actual', 'reproduce', 'untested',
               'difference', 'rationale', 'activity', 'ownership', 'stopped', 'resolution'])
             const rows = [...evidence.checks, ...evidence.checks.flatMap(c => c.review_of ? [c.review_of] : []),
@@ -788,10 +1194,19 @@ export class NativeDispatcher {
               Object.assign(row, Object.fromEntries(entries.map(([key], i) => [key, cleaned[i]])))
             }
           }
+          phase = 'registration'
+          submission = { summary: prepared.text, artifact_ids: output.delivery?.checks.map(c => c.artifact_id) ?? [],
+            item_ids: output.delivery?.scenarios?.map(s => s.item_id) ?? [] }
           this.engine.recordTaskOutput(ticketId, assignmentId, { summary: savedSummary, delivery: output.delivery, blocks, verification })
         }
+        if (reportDiagnostic) fresh.assignments.at(-1)!.native!.diagnostic = reportDiagnostic
         Object.assign(fresh.assignments.at(-1)!.native!, { state: output.state === 'ready' ? 'completed' : 'failed', thread_id: result.thread_id, turn_id: result.turn_id,
-          resumption: assignment.resumeThreadId ? 'confirmed' : ticket.assignments.length > 1 ? 'fresh' : undefined })
+          resumption: assignment.resumeThreadId ? 'confirmed' : ticket.assignments.length > 1 || predecessor ? 'fresh' : undefined })
+        if (freshFrom && (repairing || prior) && freshFrom !== result.thread_id) {
+          const switched = fresh.assignments.at(-1)!.native!.switched ?? { from: freshFrom, at: new Date().toISOString() }
+          fresh.assignments.at(-1)!.native!.switched = switched
+          record('native.rework_switched', { ...switched, to: result.thread_id, turn_id: result.turn_id })
+        }
         this.store.tickets.save(fresh)
         this.collaboration(ticketId, assignmentId, 'reply', summary, output.state, false, blocks)
         this.engine.turnEnded(ticketId, assignmentId)
@@ -805,31 +1220,44 @@ export class NativeDispatcher {
               reason: '观察到工作区存在声明范围外的文件变化（可能来自并行运行的外部工具或其他修复），未阻断当前交接：' + paths.join('、') } })
         }
       })
+      phase = 'scheduling'
+      submission = undefined
       this.fileReview.sync()
       if (output.state === 'ready') this.engine.dispatchTaskGroup(group.id)
       const scheduled = this.store.cluster.groups.get(group.id)
-      if (output.state !== 'ready' || ['verifying', 'awaiting_delivery_approval'].includes(scheduled?.stage ?? '')
-        || scheduled?.blocked_items?.some(b => b.kind === 'acceptance' && b.ticket_id === ticketId))
+      if (output.state !== 'ready' || scheduled && scheduled.stage !== 'verifying' && delivery.needsResult(scheduled, ticketId))
         this.effects.enqueue('communication', assignmentId, { ticketId, assignmentId })
     } catch (error) {
       if (!started) { defer(error); return }
-      exitUnknown = /无法确认退出|进程清理超时/.test(String(error))
+      exitUnknown = error instanceof NativeExitUnconfirmed || /无法确认退出|进程清理超时|原生进程退出未确认/.test(String(error))
       if (clock?.signal.aborted) {
         const timeout = clock.signal.reason as ExecutionTimeout
         record('native.execution_timeout', { phase: timeout.phase })
         if (!exitUnknown && !(error instanceof NativeSessionMismatch)) error = timeout
       }
-      violation ||= check()
+      if (phase === 'runtime' && error instanceof ClusterError && error.code.startsWith('verification_')) phase = 'report'
+      try { violation ||= check() }
+      catch (secondary) { observationError = String(this.visible(secondary instanceof Error ? secondary.message : '文件变化核对失败')) }
       const recovery = saveRecovery(error)
+      const unconfirmed = assignment.resumeThreadId &&
+        this.store.tickets.get(ticketId)?.assignments.find(a => a.id === assignmentId)?.native?.resumption !== 'confirmed'
+      const action = strict && unconfirmed ? '严格接续未完成，已暂停。不得切换会话，请核对原生回执或修订计划。'
+        : recovery.session_unavailable ? '尚未创建新会话。只有核对历史操作和文件通过后，才能手动申请在原计划内另开会话。'
+        : submission ? '本次登记未提交。核对交接范围、成员、版本及副作用，保留有效证据，仅补齐缺口。未决操作不得重放。'
+        : recovery.submission === 'not_sent' && recovery.side_effects === 'none' ? '已确认未发送。核对启动条件后按恢复资格处理。'
+        : '先核对原生会话、文件和副作用，仅按当前恢复资格继续，未确认的操作不得重发。'
+      const failure = diagnostic(error, action)
+      if (unconfirmed && (strict || error instanceof WorkerResumeBindingError || recovery.session_unavailable))
+        record('native.session.paused', { step_id: step.id, reason: recovery.session_unavailable ? 'unavailable' :
+          error instanceof WorkerResumeBindingError ? 'incompatible' : 'unconfirmed', message: failure.message })
+      record('execution.diagnostic', { ...failure })
       if (!abort.signal.aborted && !this.closed && stillAuthorized()) {
-        const unsent = (error instanceof BeforePromptFailure || recovery.startup_retry_handled) &&
-          recovery.submission === 'not_sent' && recovery.side_effects === 'none'
-        const detail = error instanceof ClusterError || error instanceof Error && /^(Codex|AGY|DSH|模型 API|原生|工作项)/.test(error.message) ? (error as Error).message + ' ' : ''
-        this.block(ticketId, assignmentId, violation || detail + (unsent ? '请在检查后手动恢复工作项。' : '原生调用未确认成功，可能存在部分操作；请检查原生会话与文件后明确恢复或重新规划。'),
-          error instanceof NativeSessionMismatch)
+        const message = [failure.message, violation, failure.observation_error, action].filter(Boolean).join('\n')
+        this.block(ticketId, assignmentId, message, error instanceof NativeSessionMismatch, failure)
       }
     } finally {
       // On an unknown exit keep acceptance suspended. An ordinary failure still releases untouched files.
+      this.peers.close(assignmentId)
       clock?.close()
       monitor?.close()
       if (!exitUnknown) finishWrites()
@@ -847,8 +1275,16 @@ export class NativeDispatcher {
       }
       this.concurrentWrites.delete(assignmentId)
       this.active.delete(assignmentId); this.writes.release(assignmentId); this.fileWaits.delete(assignmentId); this.effects.kick(); this.expire(ticketId, assignmentId)
-      if (abort.signal.aborted && !exitUnknown) this.store.atomic(() => {
-        const fresh = this.store.tickets.get(ticketId), native = fresh?.assignments.find(item => item.id === assignmentId)?.native
+      if (abort.signal.aborted || exitUnknown) this.store.atomic(() => {
+        const fresh = this.store.tickets.get(ticketId), previous = fresh?.assignments.find(item => item.id === assignmentId)
+        const native = previous?.native
+        if (exitUnknown) {
+          if (fresh && native) { native.exit_unknown = true; this.store.tickets.save(fresh) }
+          return
+        }
+        // Reopening a reported defect releases the old execution handle. Its terminal
+        // worker report and the corresponding native acknowledgement remain immutable.
+        if (native?.state === 'failed' && previous?.endedReason === 'retried' && previous.report && native.turn_id) return
         if (fresh && native && (!this.closed || fresh.ended?.outcome === 'stopped')) {
           if (native.resumption === 'requested') native.resumption = 'unconfirmed'
           native.state = 'stopped'; this.store.tickets.save(fresh)
@@ -860,11 +1296,14 @@ export class NativeDispatcher {
         if (!current?.draining_assignments?.includes(assignmentId)) return
         if (exitUnknown) current.blocker = '旧版进程退出结果未知，请核对原生会话和文件。新版未自动派发。'
         else {
+          const scoped = !!current.draining_steps
+          if (scoped) delete current.draining_steps![assignmentId]
           current.draining_assignments = current.draining_assignments.filter(id => id !== assignmentId)
           if (!current.draining_assignments.length) {
             delete current.draining_assignments
-            if (current.dispatch_pending && !this.closed) this.store.afterCommit(() => this.engine.dispatchTaskGroup(group.id))
+            delete current.draining_steps
           }
+          if ((scoped || current.dispatch_pending) && !this.closed) this.store.afterCommit(() => this.engine.dispatchTaskGroup(group.id))
         }
         this.store.cluster.groups.save(current)
       })
@@ -876,7 +1315,7 @@ export class NativeDispatcher {
     group.stage = 'waiting_input'; group.blocker = String(this.visible(message)); group.version++; this.store.cluster.groups.save(group)
     this.engine.dispatchTaskGroup(taskId)
   }
-  private block(ticketId: string, assignmentId: string, message: string, mismatch = false): void {
+  private block(ticketId: string, assignmentId: string, message: string, mismatch = false, diagnostic?: ExecutionDiagnostic): void {
     this.store.atomic(() => {
       const ticket = this.store.tickets.get(ticketId), assignment = ticket?.assignments.find(item => item.id === assignmentId)
       if (!ticket?.cluster || ticket.assignments.at(-1)?.id !== assignmentId || !assignment?.native || ticket.ended) return
@@ -889,6 +1328,7 @@ export class NativeDispatcher {
         assignment.native.resumption = 'unconfirmed'
         message = '未确认续接原会话。' + message
       }
+      if (diagnostic) assignment.native.diagnostic = diagnostic
       assignment.native.state = 'interrupted'; assignment.native.error = message; assignment.report = { state: 'blocked', summary: message, at: new Date().toISOString() }
       this.store.tickets.save(ticket)
       if (!interrupted) this.collaboration(ticketId, assignmentId, 'reply', message, 'blocked', true)

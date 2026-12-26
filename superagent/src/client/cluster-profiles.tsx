@@ -1,5 +1,5 @@
 /** Inline runtime and agent configuration editors shared by both management hosts. */
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { usePoll, type Call } from './api.ts'
 import { usePanel } from './provider.tsx'
 import { Button, Icon, Input, Select } from './controls.tsx'
@@ -10,7 +10,8 @@ import { defaultAgentMd } from '../cluster/agent-defaults.ts'
 import { AgentSkillSelection } from './cluster-skills.tsx'
 import { AgentAvatar } from './agent-avatar.tsx'
 import { AgentAvatarEditor } from './agent-avatar-editor.tsx'
-import type { RuntimeCatalog, RuntimeModel } from '../cluster/configuration-model.ts'
+import { CodexSpeed } from './codex-speed.tsx'
+import type { RuntimeCatalog, RuntimeModel, ServiceTier } from '../cluster/configuration-model.ts'
 import type { RuntimeAccount } from '../cluster/runtime-account.ts'
 import { readRuntimeAccount, saveRuntimeAccount } from './runtime-account-cache.ts'
 
@@ -128,20 +129,21 @@ function TextEntries({ kind, entries, setEntries, disabled }: { kind: 'Prompt'; 
 }
 const EFFORT_NAMES: Record<string, string> = { none: '不启用', off: '关闭', minimal: '极低', low: '低', medium: '中', high: '高', xhigh: '超高', max: '最高', ultra: '极高' }
 const effortName = (id: string) => Object.hasOwn(EFFORT_NAMES, id) ? `${EFFORT_NAMES[id]}（${id}）` : id
-export function AgentReasoningEffort({ model, defaultEffort, value, onChange, disabled, label = '模型思考强度', compact = false }: {
+export function AgentReasoningEffort({ model, defaultEffort, value, onChange, disabled, label = '模型思考强度', compact = false, ariaLabel, modelDefault = false }: {
   model?: RuntimeModel; defaultEffort?: string; value: string; onChange: (value: string) => void; disabled?: boolean; label?: string; compact?: boolean
+  ariaLabel?: string; modelDefault?: boolean
 }) {
   const efforts = model?.reasoning_efforts ?? [], inherited = defaultEffort || model?.default_reasoning_effort
   const name = (id: string) => compact ? EFFORT_NAMES[id] ?? id : effortName(id)
   const defaultLabel = efforts.length ? compact ? inherited ? name(inherited) : '默认' : `默认${inherited ? ` · ${name(inherited)}` : ''}`
     : compact ? model?.reasoning_status === 'unsupported' ? '固定' : '未读取' : model?.reasoning_status === 'unsupported' ? '当前模型不支持调节' : model ? '尚未查询到可选强度' : '思考强度未读取'
   const options = [
-    { value: '', label: defaultLabel },
+    { value: '', label: modelDefault ? `模型默认${inherited ? ` · ${name(inherited)}` : ''}` : defaultLabel },
     ...(value && !efforts.some(item => item.id === value) ? [{ value, label: `${name(value)} · 当前配置不可用`, disabled: true }] : []),
     ...efforts.map(item => ({ value: item.id, label: name(item.id), title: item.label })),
   ]
   return <label className={`fc-effort-control${compact ? ' is-compact' : ''}`} title={compact ? '选择思考强度' : model?.reasoning_detail}>
-    {!compact && label}<Select variant={compact ? 'compact' : 'default'} ariaLabel={label} value={value}
+    {!compact && label}<Select variant={compact ? 'compact' : 'default'} ariaLabel={ariaLabel ?? label} value={value}
       displayValue={compact ? (value ? name(value) : defaultLabel) : undefined}
       disabled={disabled || !efforts.length && !value} options={options} onChange={onChange} /></label>
 }
@@ -168,14 +170,14 @@ function readFormCatalog(call: Call, entry: CatalogEntry, runtime: AgentFields['
   entry.pending = pending
   return pending
 }
-export function AgentRuntimeModel({ runtime, model, onChange, reasoningEffort = '', onReasoningEffortChange = () => {} }: {
-  runtime: AgentFields['runtime']; model: string; onChange: (model: string) => void; reasoningEffort?: string; onReasoningEffortChange?: (value: string) => void
-}) {
+/** Auxiliary and Agent selectors share the same cache, in-flight requests and stale-response guard. */
+export function useRuntimeCatalog(runtime: AgentFields['runtime'] | undefined, model: string, scope = '') {
   const { call } = usePanel()
-  const selectedModel = runtime === 'antigravity_cli' ? model : '', key = `${runtime}:${selectedModel}`
+  const selectedModel = runtime === 'antigravity_cli' ? model : '', key = JSON.stringify([runtime, selectedModel, scope])
   const entry = formCatalog(call, key), generation = useRef(0), previous = useRef({ runtime, selectedModel })
   const [result, setResult] = useState<{ entry: CatalogEntry; data?: RuntimeCatalog; error?: string; loading: boolean }>(() => ({ entry, data: entry.data, loading: true }))
   const load = useCallback(async (fresh = false) => {
+    if (!runtime) return
     const current = ++generation.current
     setResult({ entry, data: entry.data, loading: true })
     try {
@@ -195,19 +197,47 @@ export function AgentRuntimeModel({ runtime, model, onChange, reasoningEffort = 
   }, [load, runtime, selectedModel])
   // A different runtime/model must never render the preceding request's catalog.
   const state = result.entry === entry ? result : { entry, data: entry.data, loading: true }, data = state.data
-  const missing = !!model && !data?.models.some(item => item.id === model)
+  const currentModel = data?.models.find(item => item.id === (model || data.default_model))
+  return { ...state, currentModel, load }
+}
+
+export function RuntimeModelSelect({ model, catalog, onChange, explicit, label = 'Agent 模型', disabled }: {
+  model: string; catalog: ReturnType<typeof useRuntimeCatalog>; onChange: (model: string) => void
+  explicit?: { configured?: string }; label?: string; disabled?: boolean
+}) {
+  const { data, currentModel, load } = catalog
+  const missing = !!model && !currentModel
+  const configured = explicit && !data?.models.length ? data?.default_model || explicit.configured : undefined
   const modelOptions = [
-    { value: '', label: `继承默认 · ${data?.default_model || (data?.status === 'available' ? '接入未提供默认模型' : '运行时默认值未读取')}` },
-    ...(missing ? [{ value: model, label: `${model} · ${data ? '未在当前目录中' : '保留当前配置'}` }] : []),
+    { value: '', label: explicit ? '请选择模型' : `继承默认 · ${data?.default_model || (data?.status === 'available' ? '接入未提供默认模型' : '运行时默认值未读取')}` },
+    ...(configured && !data?.models.some(item => item.id === configured) ? [{ value: configured, label: `${configured} · 接口默认` }] : []),
+    ...(missing && model !== configured ? [{ value: model, label: `${model} · ${data ? '未在当前目录中' : '保留当前配置'}` }] : []),
     ...(data?.models.map(item => ({ value: item.id, label: item.label })) ?? []),
   ]
-  return <div><label>模型<Select ariaLabel="Agent 模型" value={model} options={modelOptions}
-    onOpen={() => { if (!data?.models.length) void load(true) }}
-    onChange={next => { onChange(next); if (runtime !== 'antigravity_cli') void load(true) }} /></label>
-    <AgentReasoningEffort model={data?.models.find(item => item.id === (model || data.default_model))} defaultEffort={data?.default_reasoning_effort}
-      value={reasoningEffort} onChange={onReasoningEffortChange} disabled={data?.status !== 'available' || !!state.error} />
-    <small role="status">{state.loading ? data ? '正在更新模型列表…' : '正在加载模型列表…' : state.error || data?.detail}</small>
-    <Button variant="outline" onClick={() => { void load(true) }} disabled={state.loading}>重试模型目录</Button>
+  return <Select ariaLabel={label} value={model} options={modelOptions} disabled={disabled}
+    onOpen={() => { if (!data?.models.length) void load(true) }} onChange={onChange} />
+}
+
+export function AgentRuntimeModel({ runtime, model, onChange, reasoningEffort = '', onReasoningEffortChange = () => {}, serviceTier, onServiceTierChange = () => {}, children }: {
+  runtime: AgentFields['runtime']; model: string; onChange: (model: string) => void; reasoningEffort?: string; onReasoningEffortChange?: (value: string) => void
+  serviceTier?: ServiceTier; onServiceTierChange?: (value: ServiceTier) => void; children?: ReactNode
+}) {
+  const state = useRuntimeCatalog(runtime, model)
+  const { data, currentModel, load } = state
+  return <div className="fc-form-grid fc-runtime-fields">
+    <div>{children}
+      {runtime === 'codex_app_server' && <CodexSpeed model={state.error || state.loading ? undefined : currentModel}
+        defaultTier={data?.default_service_tier} value={serviceTier} onChange={onServiceTierChange} />}
+    </div>
+    <div><label>模型<RuntimeModelSelect model={model} catalog={state}
+      onChange={next => { onChange(next); if (runtime !== 'antigravity_cli') void load(true) }} /></label>
+      <AgentReasoningEffort model={currentModel} defaultEffort={data?.default_reasoning_effort}
+        value={reasoningEffort} onChange={onReasoningEffortChange} disabled={data?.status !== 'available' || !!state.error} />
+      <div className="fc-catalog-actions">
+        <small role="status">{state.loading ? data ? '正在更新模型列表…' : '正在加载模型列表…' : state.error || data?.detail}</small>
+        <Button variant="outline" onClick={() => { void load(true) }} disabled={state.loading}>重试模型目录</Button>
+      </div>
+    </div>
   </div>
 }
 function AgentEditor({ profile, changed, close }: { profile?: AgentProfile; changed: () => Promise<unknown>; close: (createdId?: string) => void }) {
@@ -224,6 +254,10 @@ function AgentEditor({ profile, changed, close }: { profile?: AgentProfile; chan
   const [version, setVersion] = useState(profile?.version ?? 0), [notice, setNotice] = useState(''), [deleting, setDeleting] = useState(false)
   const action = useMutation(changed), master = profile?.id === 'orchestrator', core = master || profile?.id === 'planner'
   const update = <K extends keyof AgentFields>(key: K, value: AgentFields[K]) => { setFields(current => ({ ...current, [key]: value })); setNotice('') }
+  function updateModel(model: string, runtime = fields.runtime) {
+    setFields(current => ({ ...current, runtime, model, reasoning_effort: '', service_tier: runtime === 'codex_app_server' ? '' : undefined }))
+    setNotice('')
+  }
   function updateRole(role: string) {
     setFields(current => ({ ...current, role, description: automaticDescription
       ? (Object.hasOwn(ROLE_DESCRIPTIONS, role) ? ROLE_DESCRIPTIONS[role]! : '') : current.description }))
@@ -253,11 +287,13 @@ function AgentEditor({ profile, changed, close }: { profile?: AgentProfile; chan
     {fields.role === 'verifier' && <p className="fc-field-note">独立验收角色，受宿主只读核查与验收门禁约束</p>}
     <label>职责描述<textarea rows={3} maxLength={1000} value={fields.description} onChange={event => { setAutomaticDescription(false); update('description', event.target.value) }} /></label>
     {!core && <p className="fc-field-note">仅给总控选人参考，不会发给子 Agent；请简短说明擅长任务与边界</p>}
-    <div className="fc-form-grid"><label>运行时<Select value={fields.runtime} disabled={action.busy}
-      options={(runtimes.data ?? RUNTIME_PROFILES).map(runtime => ({ value: runtime.id, label: runtime.label }))}
-      onChange={next => { update('runtime', next as AgentFields['runtime']); update('model', ''); update('reasoning_effort', '') }} /></label>
-      <AgentRuntimeModel runtime={fields.runtime} model={fields.model} onChange={value => { update('model', value); update('reasoning_effort', '') }}
-        reasoningEffort={fields.reasoning_effort} onReasoningEffortChange={value => update('reasoning_effort', value)} /></div>
+    <AgentRuntimeModel runtime={fields.runtime} model={fields.model} onChange={updateModel}
+      reasoningEffort={fields.reasoning_effort} onReasoningEffortChange={value => update('reasoning_effort', value)}
+      serviceTier={fields.service_tier} onServiceTierChange={value => update('service_tier', value)}>
+      <label>运行时<Select value={fields.runtime} disabled={action.busy}
+        options={(runtimes.data ?? RUNTIME_PROFILES).map(runtime => ({ value: runtime.id, label: runtime.label }))}
+        onChange={next => updateModel('', next as AgentFields['runtime'])} /></label>
+    </AgentRuntimeModel>
     {!isApiRuntime(fields.runtime) && !['codex_app_server', 'antigravity_cli', 'dsh'].includes(fields.runtime) && <Message>所选运行时的文本会话适配尚未接入。配置可以保存，自检会如实显示不可达。</Message>}
     {fields.runtime === 'dsh' && <Message>可担任总控、预设或自定义角色，使用 Harness 自带的文件、搜索、命令、网页读取和提问工具。工具按本次会话权限启用；网页搜索还需配置搜索服务。</Message>}
     {isApiRuntime(fields.runtime) && <Message>可担任总控、预设或自定义角色，使用 AGENTS 本地的文件、搜索、命令、网页读取和提问工具。所选模型需支持工具调用；工具按本次会话权限启用。API 模型暂未实现上下文压缩，长会话达到上限时需要新建会话并交接必要资料。</Message>}
@@ -287,8 +323,11 @@ function AgentEditor({ profile, changed, close }: { profile?: AgentProfile; chan
     {deleting && profile && <div className="fc-delete-confirm" role="alert"><p>删除“{profile.name}”？此操作移除该 Agent 的配置，历史任务与自检记录会保留。</p><div className="fc-actions"><Button variant="outline" disabled={action.busy} onClick={() => setDeleting(false)}>保留 Agent</Button><Button variant="primary" disabled={action.busy} onClick={() => { void action.mutate('DELETE agent-profiles/:id', { id: profile.id, body: { expected_version: version } }).then(result => { if (result) close() }) }}>确认删除</Button></div></div>}
   </form>
 }
-export function AgentProfilesSection() {
-  const { call } = usePanel(), { data, error, reload } = usePoll(() => call('GET agent-profiles'), [])
+export type AgentProfileData = ReturnType<typeof usePoll<AgentProfile[]>>
+export function AgentProfilesSection({ profiles }: { profiles?: AgentProfileData }) {
+  const { call } = usePanel()
+  const local = usePoll(() => call('GET agent-profiles'), [call], profiles ? null : 5000)
+  const { data, error, reload } = profiles ?? local
   const [expanded, setExpanded] = useState<string>(), [creating, setCreating] = useState(false)
   return <section className="fc-roles" aria-label="Agent 团队配置"><div className="fc-section-heading"><div><h3>按任务需要组建团队</h3><p>{data ? `${data.filter(agent => agent.role !== 'orchestrator' && agent.id !== 'planner').length} 个子 Agent · 同一角色可添加多名成员` : '正在读取 Agent…'}</p></div><Button variant="outline" icon={<Icon name="plus" />} onClick={() => { setExpanded(undefined); setCreating(!creating) }}>新建子 Agent</Button></div>
     {error && <Message error>{error.message}</Message>}

@@ -114,7 +114,7 @@ it('separates per-member evidence, unresolved questions and draft reviews by ver
   const meeting: MeetingView = { id: 'meeting', project_id: 'project', owner: 'local-owner', version: 4, state: 'paused', updated_at: at,
     attachment_ids: [], speaker: 'planner', both: false, summary: false, remaining: 0, budget: 2, title: '讨论验证路径', end_reason: 'budget_exhausted',
     draft_version: 2, draft: '草稿二', draft_author: 'planner', entries: [
-      { author: 'orchestrator', name: '总控', text: '实现 A', draft: '草稿一', draft_version: 1, at,
+      { author: 'orchestrator', name: '总控', text: '## 实现 A', draft: '草稿一', draft_version: 1, at,
         receipts: [{ kind: 'probe', tool: 'project_list', at }] },
       { author: 'planner', name: '规划', text: '实现 B', draft: '草稿二', draft_version: 2, at,
         receipts: [{ kind: 'probe', tool: 'project_read', at }] },
@@ -125,7 +125,7 @@ it('separates per-member evidence, unresolved questions and draft reviews by ver
     ], member_capabilities: {
       planner: { project_probe: active, public_web: active, meeting_test: unavailable },
       orchestrator: { project_probe: active, public_web: active, meeting_test: active },
-    }, reviews: [{ author: 'planner', version: 1, verdict: 'agree', text: '仅同意第一版', at }],
+    }, reviews: [{ author: 'planner', version: 1, verdict: 'agree', text: '**仅同意第一版**\n\n- 保留 `UTF-8`', at }],
     unresolved: ['是否支持 GBK？'], evidence: [{ id: 'ev1', author: 'planner', kind: 'probe', at, source: 'src/encode.ts:23', summary: '使用 UTF-8' }] }
   vi.stubGlobal('fetch', async (path: string) => new Response(JSON.stringify(path.endsWith('/meetings/meeting') ? meeting : []),
     { headers: { 'content-type': 'application/json' } }))
@@ -138,8 +138,10 @@ it('separates per-member evidence, unresolved questions and draft reviews by ver
     const chat = node.querySelector('.fc-room-scroll')!
     expect(chat.textContent).not.toMatch(/调查能力|调查记录|共享调查证据|当前模型未启用工具|project_read|src\/encode/)
     expect([...chat.querySelectorAll('summary')].map(el => el.textContent)).toEqual(['查看本轮草稿（v1）', '查看本轮草稿（v2）'])
+    expect(chat.querySelector('.fc-room-bubble .fc-message-body.dt-md h2')?.textContent).toBe('实现 A')
     await click('查看本轮草稿（v1）')
-    expect(chat.querySelector('details[open]')?.textContent).toContain('仅同意第一版')
+    expect(chat.querySelector('details[open] > .fc-message-body.dt-md')?.textContent).toBe('草稿一')
+    expect(chat.querySelector('details[open] .fc-room-reviews .fc-message-body strong')?.textContent).toBe('仅同意第一版')
     await click('成员列表')
     const drawer = node.querySelector('[aria-label="会议成员列表"]')!
     const [master, planner] = drawer.querySelectorAll('.fc-drawer-member-list > li')
@@ -174,6 +176,9 @@ it('separates per-member evidence, unresolved questions and draft reviews by ver
     expect(node.textContent).not.toContain('审阅正式计划')
     await click('查看草稿')
     const modal = document.querySelector('[role="dialog"]')!
+    expect(modal.querySelector('.fc-room-review-note + .fc-message-body.dt-md')?.textContent).toBe('草稿二')
+    expect(modal.querySelectorAll('.fc-room-draft-version > .fc-message-body.dt-md')).toHaveLength(2)
+    expect(modal.querySelector('.fc-room-reviews .fc-message-body li code')?.textContent).toBe('UTF-8')
     expect(modal.querySelector('[aria-label="草稿 v1 互审意见"]')?.textContent).toContain('仅同意第一版')
     expect(modal.querySelector('[aria-label="草稿 v2 互审意见"]')?.textContent).toContain('此版本暂无互审意见')
     expect(modal.querySelector('[aria-label="草稿 v2 互审意见"]')?.textContent).not.toContain('认可')
@@ -260,6 +265,35 @@ it('pins the linked candidate across polling and blocks approval of the old or r
     expect(posts).toEqual([{ action: 'back', expected_version: 3 }])
     expect(room).toHaveBeenCalledWith('project', 'room')
     expect(runtime).not.toHaveBeenCalled()
+  } finally { await act(async () => root.unmount()); node.remove(); vi.unstubAllGlobals() }
+})
+
+it('keeps an unchanged meeting revision reviewable when an unrelated ticket progresses', async () => {
+  const node = document.createElement('div'), root = createRoot(node), posts: unknown[] = []
+  let taskVersion = 8
+  Object.defineProperty(document, 'hidden', { value: false, configurable: true })
+  vi.stubGlobal('fetch', async (path: string, init: RequestInit = {}) => {
+    const candidate = { id: 'candidate', title: '审阅分支修订', task_version: 8,
+      plan: { revision: 2, hash: 'v2', steps: [], changes: { base_hash: 'v1' } },
+      envelope: { hash: 'env', tools: ['native-read-only'], max_workers: 1, network_access: false } }
+    if (init.method === 'POST') posts.push(JSON.parse(String(init.body)))
+    const view = path.endsWith('/meetings/room') ? { id: 'room', state: 'ready', task_id: 'task', version: 4, task_version: taskVersion, candidate }
+      : [{ id: 'room', state: 'ready', task_id: 'task', candidate_id: candidate.id, candidate_revision: 2, updated_at: '2026-12-23' }]
+    return new Response(JSON.stringify(view), { headers: { 'content-type': 'application/json' } })
+  })
+  try {
+    document.body.append(node)
+    await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}>
+      <TaskMeetingNotice project="project" task="task" planAt="2026-12-22" running />
+    </PanelProvider>))
+    await tick()
+    await click('审阅正式计划')
+    taskVersion = 9
+    await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+    await tick()
+    await click('确认计划并开始执行')
+    expect(posts).toEqual([{ action: 'confirm', expected_version: 4, task_version: 8, candidate_id: 'candidate',
+      target_hash: 'v2', execution_hash: 'env' }])
   } finally { await act(async () => root.unmount()); node.remove(); vi.unstubAllGlobals() }
 })
 
@@ -740,7 +774,7 @@ it('supports followup mode switch, queued messages, manual steer, receipt displa
     await waitForMeeting(() => {
       expect(container.querySelector('.fc-room-heading .fc-room-state')?.textContent).toBe('可定稿')
       expect(container.querySelector('.fc-room-log')?.textContent).toContain('中间答复')
-      expect(container.querySelector('.fc-room-log')?.textContent).toContain('收到插话，马上把兼容性要求纳入方案。')
+      expect(container.querySelector('.fc-room-log .is-intermediate .fc-message-body.dt-md')?.textContent).toContain('收到插话，马上把兼容性要求纳入方案。')
       expect(container.querySelector('.fc-room-log')?.textContent).toContain('完整方案已更新')
     })
   } finally {

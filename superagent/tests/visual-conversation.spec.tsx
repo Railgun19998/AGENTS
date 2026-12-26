@@ -6,6 +6,7 @@ import { WorkspacePage } from '../src/client/workspace.tsx'
 import { TaskConversation } from '../src/client/agents.tsx'
 import { PanelProvider } from '../src/client/provider.tsx'
 import { MessageContent } from '../src/client/message-content.tsx'
+import { readFileSync } from 'node:fs'
 import { renderDiagram } from '../src/client/diagram.ts'
 import { prepareVisuals } from '../src/cluster/visuals.ts'
 import type { VisualBlock } from '../src/cluster/visual-model.ts'
@@ -93,6 +94,19 @@ it('renders Markdown images, formulas and Mermaid while preserving ordinary HTML
   expect(container.querySelectorAll('math')).toHaveLength(3)
   expect(container.querySelector('img')).toBeTruthy(); expect(container.querySelector('iframe[title="Mermaid 图表"]')).toBeTruthy()
   expect(container.querySelector('pre code')?.textContent).toBe('<script>unsafe()</script>'); expect(container.querySelector('script')).toBeNull()
+})
+it('keeps the same paragraph spacing in both the reply and its Markdown visual blocks', async () => {
+  const styles = ['client', 'visuals', 'fluent'].map(name => readFileSync('src/client/' + name + '.css', 'utf8')).join('\n')
+  await act(async () => root.render(wrap(<><style>{styles}</style><div className="fc-workspace">
+    <MessageContent scopeId="scope" text={'结论\n\n说明'} blocks={[{ type: 'markdown', text: '依据\n\n未验证' }]} />
+  </div></>)))
+  const blocks = container.querySelectorAll('.dt-message-content.fc-message-body .dt-md')
+  expect(blocks).toHaveLength(2)
+  for (const block of blocks) {
+    expect(getComputedStyle(block).fontSize).toBe('16px')
+    expect(getComputedStyle(block.firstElementChild!).marginBottom).toBe('14px')
+    expect(getComputedStyle(block.lastElementChild!).marginBottom).toBe('0px')
+  }
 })
 it('shows failed resources and Mermaid errors without losing the accompanying reply', async () => {
   vi.mocked(renderDiagram).mockRejectedValue(new Error('invalid diagram'))

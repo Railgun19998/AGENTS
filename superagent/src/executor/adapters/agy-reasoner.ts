@@ -1,7 +1,7 @@
 /** Guarded Google agy reasoning; user-facing multimodal turns reuse the native ACP adapter. */
 import { mkdirSync, mkdtempSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { useRuntime } from '../../cluster/runtime-pool.ts'
+import { useNativeRuntime } from '../../cluster/runtime-pool.ts'
 import { ResidentCli } from './resident-cli.ts'
 import type { AgentRole } from '../../cluster/model.ts'
 import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
@@ -86,6 +86,8 @@ export class AgyReasoner implements Reasoner {
       [HOST_ACTION_TEXT_INSTRUCTIONS, role, instructions, configuration?.context_protocol, multimodal].join('\n'), schema,
       { purpose: configuration?.prompt_purpose, mode: configuration?.mode })
     ruleFiles['.agents/agents/cluster-text.md'] = agyProfile('cluster-text', ['finish'], `本次身份为 ${role}。仅输出指定 JSON。${HOST_ACTION_TEXT_INSTRUCTIONS}\n${instructions}\n${configuration?.mode === 'agent' && configuration?.prompt_purpose !== 'chat' ? '本次使用普通 Agent 模式，直接回复用户，不生成正式计划或要求阶段确认。' : ''}\n${configuration?.context_protocol ?? ''}\n${multimodal ? '本轮资料通过消息原文和原图直接输入。阅读图像不需要文件或工具；禁止任何工具调用，直接返回符合 JSON Schema 的对象。' : '结构化结果提交：仅允许原生内部 finish 提交答案。提交参数必须是下方 JSON Schema 要求的对象；对象和数组字段必须保留原类型，不得 JSON.stringify 成字符串。尤其 response 字段要求对象时，直接提交该对象。如果 finish 报参数类型错误，根据原生错误在本轮内修正后重新提交，不能改用其他工具。'}\nJSON Schema：\n${JSON.stringify(schema)}`)
+    if (configuration?.auxiliary_instruction) ruleFiles['.agents/agents/cluster-text.md'] = agyProfile('cluster-text', ['finish'],
+      instructions + '\n仅允许用 finish 提交符合下列结构的 JSON。\n' + JSON.stringify(schema))
     // Empty tool lists inherit defaults in the real CLI; its init inventory is not an effective permission list.
     // ACP denies every tool; stream-json permits only its internal result finalization.
     ruleFiles['output-schema.json'] = JSON.stringify(agySchema(schema))
@@ -118,14 +120,15 @@ export class AgyReasoner implements Reasoner {
       // Meeting finalization starts a fresh text CLI and may need to refresh the model catalog.
       const startupMs = this.options.startup_timeout_ms ?? (configuration?.prompt_purpose === 'meeting_plan' ? 90000 : 30000)
       const idleMs = this.options.idle_timeout_ms
-      const lease = useRuntime(configuration, 'agy-stream', [binary, prefix, policy, pinned.key, directory, totalMs], () => {
+      const lease = await useNativeRuntime(configuration, 'agy-stream', [binary, prefix, policy, pinned.key, directory, totalMs],
+        signal, configuration?.text_session?.id, () => {
         const child = spawnEnvironment(binary,
           [...prefix, ...policy, '--disable-slash-commands', '--input-format', 'stream-json', '--output-format', 'stream-json',
             ...(configuration?.text_session?.id ? ['--conversation', configuration.text_session.id] : []),
             '--json-schema', schemaPath, '--print-timeout', `${Math.ceil(totalMs / 1000)}s`, ...(model ? ['--model', model] : []),
             ...(agent?.reasoning_effort ? ['--effort', agent.reasoning_effort] : [])],
           { cwd: directory, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env }, environment)
-        const conn = new ResidentCli(child, pinned)
+        const conn = new ResidentCli(child, pinned, !environment || environment.kind === 'local')
         transferred = true
         return conn
       })
@@ -166,6 +169,7 @@ export class AgyReasoner implements Reasoner {
       const timeout = setTimeout(() => stop(withFinishError(`AGY 调用超时：已达到 ${Math.ceil(totalMs / 1000)} 秒总时限；未自动重试。`)), totalMs)
       const startupTimeout = setTimeout(() => stop(`AGY 启动超时：${Math.ceil(startupMs / 1000)} 秒内未收到有效初始化，未发送用户目标；请检查入口、账号和连接。`), startupMs)
       const submit = (id: string) => {
+        lease.confirm(id)
         conversation = id
         configuration?.text_session?.started(conversation)
         initialized = true

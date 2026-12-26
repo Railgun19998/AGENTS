@@ -63,6 +63,148 @@ it('does not advertise an independent check for a verifier with no upstream or r
   expect(dialog()?.textContent).toContain('本轮未安排独立验收。')
 })
 
+function requestRevision() {
+  const first = planned(), id = first.task.id
+  const live = host.engine.approveTaskStage(id, { expected_version: first.task.version, stage: 'plan', target_hash: first.plan!.hash,
+    execution_hash: first.envelope!.hash, decision: 'approve' }, identity('active-v1'))
+  const queued = host.engine.requestTaskPlan(id, { expected_version: live.task.version, feedback: '调整材料说明' }, identity('revision'))
+  return { id, live, job: queued.task.planning! }
+}
+
+it('waits for a saved revision before showing confirmation, then reopens the same snapshot only on request', async () => {
+  const { id, job, live } = requestRevision()
+  await render(id)
+  const status = () => document.querySelector('.fc-revision-status')?.textContent
+  expect(status()).toContain('正在准备修订计划')
+  expect(status()).not.toContain('确认')
+  expect(dialog()).toBeNull()
+  const claimed = host.engine.beginTaskPlanning(id, job.id)!
+  const started = Date.parse(claimed.planning!.started_at!)
+  expect(Number.isFinite(started)).toBe(true)
+  const now = vi.spyOn(Date, 'now').mockReturnValue(started + 32000)
+  try {
+    await refresh()
+    expect(status()).toContain('正在修订计划，已用时 32 秒')
+    expect(status()).not.toContain('确认')
+    expect(dialog()).toBeNull()
+  } finally { now.mockRestore() }
+  host.engine.finishTaskPlanning(id, job.id, { steps: [{ id: 'one', title: '调整说明' }],
+    revision_request: { reason: job.feedback, links: [], base_hash: live.plan!.hash } },
+    { role: 'orchestrator', runtime: 'codex_app_server', thread_id: 'master', turn_id: 'revision-turn' })
+  await refresh()
+  expect(dialog()?.textContent).toContain('正式执行计划 v2')
+  expect(dialog()?.textContent).toContain('调整说明')
+  await click('稍后处理'); await refresh()
+  expect(dialog()).toBeNull()
+  expect(document.querySelector('[aria-label="群聊待确认请求"]')?.textContent).toContain('主计划 v2 待确认')
+  await click('查看并确认')
+  expect(dialog()?.textContent).toContain('正式执行计划 v2')
+  await click('确认计划并开始执行'); await refresh()
+  expect(dialog()).toBeNull()
+  expect(document.querySelector('.fc-chat-log')?.textContent).toContain('主计划 v2 已生效')
+  expect(host.engine.taskGroup(id, 'local-owner').plan?.revision).toBe(2)
+})
+
+it('abandons an in-flight revision without applying a late reply or replacing work on the original plan', async () => {
+  const { id, job, live } = requestRevision()
+  host.engine.beginTaskPlanning(id, job.id)
+  await render(id)
+  await click('放弃本次修订')
+  host.engine.finishTaskPlanning(id, job.id, { steps: [{ id: 'one', title: '迟到的结果' }] },
+    { role: 'orchestrator', runtime: 'codex_app_server', thread_id: 'master', turn_id: 'late' })
+  await refresh()
+  expect(dialog()).toBeNull()
+  const after = host.engine.taskGroup(id, 'local-owner')
+  expect(after.plan?.id).toBe(live.plan!.id)
+  expect(after.task.ticket_ids).toEqual(live.task.ticket_ids)
+  expect(after.grant).toEqual(live.grant)
+  expect(after.task.stage).toBe(live.task.stage)
+  expect(after.pending_plan).toBeUndefined()
+})
+
+it('reports a failed revision and retries only that request with its original instructions', async () => {
+  const { id, job, live } = requestRevision()
+  host.engine.beginTaskPlanning(id, job.id)
+  host.engine.failTaskPlanning(id, job.id, '缺少执行范围')
+  await render(id)
+  const status = document.querySelector('.fc-revision-status')?.textContent
+  expect(status).toContain('修订失败，原计划仍然有效')
+  expect(status).toContain('缺少执行范围')
+  expect(dialog()).toBeNull()
+  expect(button('重试原任务')).toBeUndefined()
+  expect(host.engine.taskGroup(id, 'local-owner').plan?.id).toBe(live.plan!.id)
+  expect(posts).toHaveLength(0)
+  await click('重新修订')
+  expect(posts).toHaveLength(1)
+  expect(posts[0]).toMatchObject({ path: `/orchestrator/api/task-groups/${id}/plan-requests`, body: { feedback: job.feedback, intent: 'retry' } })
+})
+
+it('aborts only the abandoned revision turn and ignores a replay of its cancellation during the next revision', async () => {
+  host.close()
+  const calls: AbortSignal[] = []
+  host = clusterHost({ run: async (_role, _input, _schema, signal) => {
+    calls.push(signal)
+    return new Promise<never>((_resolve, reject) => signal.addEventListener('abort', () => reject(new Error('cancelled')), { once: true }))
+  } })
+  const { id, live } = requestRevision()
+  host.orchestrator.wake()
+  await vi.waitFor(() => expect(calls).toHaveLength(1))
+  const first = host.store.cluster.groups.get(id)!
+  const cancel = () => host.request('POST', 'task-groups/' + id + '/revision-cancel', { expected_version: first.version }, { 'idempotency-key': 'cancel-1' })
+  expect((await cancel()).status).toBe(200)
+  expect(calls[0]!.aborted).toBe(true)
+  const original = host.engine.taskGroup(id, 'local-owner')
+  expect(original.grant).toEqual(live.grant)
+  expect(original.task.ticket_ids).toEqual(live.task.ticket_ids)
+  host.engine.requestTaskPlan(id, { expected_version: original.task.version, feedback: '另一次调整' }, identity('revision-2'))
+  host.orchestrator.wake()
+  await vi.waitFor(() => expect(calls).toHaveLength(2))
+  expect((await cancel()).status).toBe(200)
+  expect(calls[1]!.aborted).toBe(false)
+  const second = host.store.cluster.groups.get(id)!
+  await host.request('POST', 'task-groups/' + id + '/revision-cancel', { expected_version: second.version }, { 'idempotency-key': 'cancel-2' })
+  expect(calls[1]!.aborted).toBe(true)
+  await flush()
+})
+
+it.each(['accept', 'reject', 'cancel', 'pause', 'closed', 'revoked', 'wrong-manifest', 'unconfirmed'])('reviews only the proposed version during execution (%s)', async decision => {
+  const first = planned(), id = first.task.id
+  const live = host.engine.approveTaskStage(id, { expected_version: first.task.version, stage: 'plan', target_hash: first.plan!.hash,
+    execution_hash: first.envelope!.hash, decision: 'approve' }, identity('grant-v1'))
+  const proposal = host.engine.saveTaskPlan(id, { expected_version: live.task.version,
+    revision_request: { base_hash: first.plan!.hash, reason: '规范步骤名称', links: [] },
+    steps: [{ ...steps[0]!, title: '核查现场材料' }] }, identity('revise-v1'))
+  expect(proposal.plan?.id).toBe(first.plan!.id)
+  await render(id)
+  expect(dialog()?.getAttribute('aria-label')).toBe('总控请求确认主计划修订与执行范围')
+  expect(dialog()?.textContent).toContain('规范步骤名称')
+  expect(dialog()?.textContent).toContain('核查材料 → 核查现场材料')
+  expect(dialog()?.textContent).toContain(proposal.pending_envelope!.hash)
+  const closed = ['closed', 'wrong-manifest', 'unconfirmed'].includes(decision)
+  if (closed || decision === 'revoked') {
+    const now = new Date().toISOString()
+    host.store.cluster.grants.revoke(live.grant!.id, now)
+    if (closed) host.store.cluster.deliveries.save(id, { artifacts: [], checks: [], manifest: {
+      id: 'final', hash: 'final-hash', plan_hash: decision === 'wrong-manifest' ? 'unrelated-plan' : first.plan!.hash,
+      artifact_ids: [], check_ids: [], created_at: now, completed_at: decision === 'unconfirmed' ? undefined : now,
+    } })
+  }
+  host.store.cluster.groups.save({ ...proposal.task, version: proposal.task.version + 1, stage: closed ? 'completed' : proposal.task.stage,
+    ...(decision === 'pause' ? { paused: true } : {}) })
+  await refresh()
+  const stale = ['pause', 'revoked', 'wrong-manifest', 'unconfirmed'].includes(decision)
+  expect(button('确认计划并开始执行').disabled).toBe(stale)
+  if (stale || closed) return
+  if (decision === 'cancel') { await click('稍后处理'); await click('放弃本次修订') }
+  else await click(decision === 'accept' ? '确认计划并开始执行' : '拒绝本次修订')
+  const result = host.engine.taskGroup(id, 'local-owner')
+  expect(result.task.pending_revision).toBeUndefined()
+  expect(result.plan?.id).toBe(decision === 'accept' ? proposal.pending_plan!.id : first.plan!.id)
+  expect(result.task.ticket_ids).toEqual(live.task.ticket_ids)
+  expect(posts).toHaveLength(1)
+  if (decision !== 'cancel') expect(posts[0]!.body.target_hash).toBe(proposal.pending_plan!.hash)
+})
+
 it('approves the reviewed plan and frozen execution scope with one confirmation and one request', async () => {
   const detail = planned(), id = detail.task.id
   await render(id)

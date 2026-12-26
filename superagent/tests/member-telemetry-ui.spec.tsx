@@ -4,7 +4,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { PanelProvider } from '../src/client/provider.tsx'
-import { buildDrawerMembers, HybridContextDrawer } from '../src/client/context-drawer.tsx'
+import { buildDrawerMembers, HybridContextDrawer, MemberTelemetryModal } from '../src/client/context-drawer.tsx'
 import type { T } from '../src/client/text.ts'
 import { meteredReasoner, tokenUsage } from '../src/cluster/token-usage.ts'
 import type { ReasoningConfiguration } from '../src/cluster/configuration-model.ts'
@@ -25,7 +25,127 @@ beforeEach(() => {
     return new Response(JSON.stringify(response.body), { status: response.status, headers: { 'content-type': 'application/json' } })
   })
 })
-afterEach(() => { act(() => root.unmount()); container.remove(); host.close(); vi.unstubAllGlobals() })
+afterEach(() => { act(() => root.unmount()); container.remove(); host.close(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers() })
+
+function memberPopup() {
+  const request = host.request
+  const usage = vi.fn<() => ReturnType<typeof request>>()
+  vi.spyOn(host, 'request').mockImplementation((...args) => args[1].includes('/token-usage?') ? usage() : request(...args))
+  const response = (total_tokens: number) => ({
+    status: 200,
+    body: { ...tokenUsage(host.store), cumulative: { total_tokens, input_tokens: total_tokens, output_tokens: 0 }, telemetry: { calls: 1 } },
+  })
+  const render = async (scopeId: string, agent?: string) => {
+    const member = agent ? { ...buildDrawerMembers(undefined)[0]!, id: agent, name: agent } : undefined
+    await act(async () => root.render(
+      <PanelProvider t={((key: string) => key) as T} loadState={false}>
+        <MemberTelemetryModal member={member} scopeId={scopeId} open={!!member} onClose={() => {}} />
+      </PanelProvider>
+    ))
+  }
+  const total = () => document.querySelector('[role="dialog"] .fc-telemetry-metric strong')?.textContent
+  return { usage, response, render, total }
+}
+
+it('reuses separate member reports when reopening and switching between agents or tasks', async () => {
+  const { usage, response, render, total } = memberPopup()
+  usage.mockResolvedValueOnce(response(111)).mockResolvedValueOnce(response(222)).mockResolvedValueOnce(response(333))
+  await render('cache-a', 'worker')
+  expect(total()).toBe('111')
+  await render('cache-a')
+  await render('cache-a', 'worker')
+  expect(usage).toHaveBeenCalledTimes(1)
+  await render('cache-a', 'reviewer')
+  expect(total()).toBe('222')
+  await render('cache-b', 'worker')
+  expect(total()).toBe('333')
+  await render('cache-a', 'worker')
+  expect(total()).toBe('111')
+  expect(usage).toHaveBeenCalledTimes(3)
+})
+
+it('shares a pending read on reopen and never displays its late response for a different member', async () => {
+  const { usage, response, render, total } = memberPopup()
+  const pending = Promise.withResolvers<ReturnType<typeof response>>()
+  usage.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(response(222))
+  await render('slow', 'worker')
+  await render('slow')
+  await render('slow', 'worker')
+  expect(usage).toHaveBeenCalledTimes(1)
+  await render('slow', 'reviewer')
+  expect(total()).toBe('222')
+  await act(async () => pending.resolve(response(111)))
+  expect(total()).toBe('222')
+  await render('slow', 'worker')
+  expect(total()).toBe('111')
+  expect(usage).toHaveBeenCalledTimes(2)
+})
+
+it('refreshes visible reports at expiry, catches up once on return and stops when closed', async () => {
+  vi.useFakeTimers()
+  const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+  const visibility = async (value: boolean) => {
+    hidden.mockReturnValue(value)
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+  }
+  const advance = async (ms: number) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms) }) }
+  const { usage, response, render, total } = memberPopup()
+  usage.mockResolvedValueOnce(response(111)).mockResolvedValueOnce(response(222)).mockResolvedValueOnce(response(333))
+  await render('poll', 'worker')
+  await advance(14_999)
+  expect(usage).toHaveBeenCalledTimes(1)
+  await advance(1)
+  expect(total()).toBe('222')
+  await visibility(true)
+  await advance(60_000)
+  expect(usage).toHaveBeenCalledTimes(2)
+  await visibility(false)
+  expect(total()).toBe('333')
+  await render('poll')
+  await advance(60_000)
+  await visibility(false)
+  expect(usage).toHaveBeenCalledTimes(3)
+})
+
+it('keeps stale counts visible during revalidation at 15s and allows manual refresh even while fresh', async () => {
+  let now = Date.now()
+  vi.spyOn(Date, 'now').mockImplementation(() => now)
+  const { usage, response, render, total } = memberPopup()
+  const pending = Promise.withResolvers<ReturnType<typeof response>>()
+  usage.mockResolvedValueOnce(response(111)).mockReturnValueOnce(pending.promise)
+  const refresh = async () => {
+    const button = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(item => item.textContent === '刷新统计')!
+    await act(async () => button.click())
+  }
+  await render('cache-expiry', 'worker')
+  await render('cache-expiry')
+  now += 14999
+  await render('cache-expiry', 'worker')
+  expect(usage).toHaveBeenCalledTimes(1)
+  await render('cache-expiry')
+  now += 1
+  await render('cache-expiry', 'worker')
+  expect(usage).toHaveBeenCalledTimes(2)
+  expect(total()).toBe('111')
+  await act(async () => pending.resolve(response(222)))
+  expect(total()).toBe('222')
+
+  usage.mockResolvedValueOnce(response(333)).mockRejectedValueOnce(new Error('offline'))
+  await refresh()
+  expect(total()).toBe('333')
+  await render('cache-expiry')
+  await render('cache-expiry', 'worker')
+  expect(usage).toHaveBeenCalledTimes(3)
+  expect(total()).toBe('333')
+  await refresh()
+  expect(usage).toHaveBeenCalledTimes(4)
+  expect(document.querySelector('[role="dialog"] [role="alert"]')?.textContent).toContain('显示上次统计结果')
+  expect(total()).toBe('333')
+  usage.mockResolvedValueOnce(response(444))
+  await refresh()
+  expect(total()).toBe('444')
+  expect(document.querySelector('[role="dialog"] [role="alert"]')).toBeNull()
+})
 
 it('shows per-task token usage, cache hit rate, context window and model info when clicking a member', async () => {
   const config = (task_id: string, agent_id: string, model: string): ReasoningConfiguration => ({
@@ -33,7 +153,7 @@ it('shows per-task token usage, cache hit rate, context window and model info wh
     runtime: { path: '', model: 'default-codex', api_key_env: '', version: 1 },
     agent: {
       id: agent_id, name: agent_id === 'analyst' ? '资料调研员' : '总控', role: agent_id === 'analyst' ? 'analyst' : 'orchestrator',
-      description: '', runtime: 'codex_app_server', model, reasoning_effort: 'high', agent_md: '', skills: [], prompts: [], enabled: true, version: 3,
+      description: '', runtime: 'codex_app_server', model, reasoning_effort: 'high', service_tier: 'priority', agent_md: '', skills: [], prompts: [], enabled: true, version: 3,
     },
   })
   const reasoner = meteredReasoner(host.store, {
@@ -88,6 +208,7 @@ it('shows per-task token usage, cache hit rate, context window and model info wh
   expect(dialog.textContent).toContain('32,000')
   expect(dialog.textContent).toContain('gpt-5.4')
   expect(dialog.textContent).toContain('高（high）')
+  expect(dialog.textContent).toContain('速度设置快速')
   expect(dialog.textContent).toContain('共 1 次调用')
 })
 
@@ -162,6 +283,7 @@ it.each(['partial', 'missing'] as const)('keeps known usage without inferring a 
 })
 
 it('separates token usage and context window per work item when multiple plan steps invoke the same sub-agent', async () => {
+  const requests = vi.spyOn(host, 'request')
   const detail = host.engine.createTaskGroup({ title: '多计划成员核对', goal: '分开查看同成员多个计划' }, { actor: 'local-owner', idempotency_key: crypto.randomUUID() })
   const taskId = detail.task.id
   // Seed a legacy ticket whose historical usage record only carries input_id = assignment.id (no ticket_id).
@@ -246,4 +368,10 @@ it('separates token usage and context window per work item when multiple plan st
   expect(dialog.textContent).toContain('90.0%')
   expect(dialog.textContent).toContain('120,000')
   expect(dialog.textContent).toContain('共 1 次调用')
+
+  await act(async () => buttons[1]!.click())
+  expect(dialog.textContent).toContain('102,000')
+  await act(async () => buttons[0]!.click())
+  expect(dialog.textContent).toContain('407,000')
+  expect(requests.mock.calls.filter(([, path]) => path.includes('/token-usage?') && path.includes('agent_id='))).toHaveLength(3)
 })

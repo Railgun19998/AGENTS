@@ -50,7 +50,8 @@ const openSettings = () => act(async () => {
   root.render(<PanelProvider t={t} loadState={false}><AppUpdateSettings /></PanelProvider>)
 })
 const click = (label: string) => act(async () => {
-  Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes(label))!.click()
+  const scope = document.querySelector('[role="dialog"]') ?? container
+  Array.from(scope.querySelectorAll('button')).find(button => button.textContent?.includes(label))!.click()
 })
 const poll = () => act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
 
@@ -306,6 +307,18 @@ async function openWorkbench(update: (input: string) => Response | Promise<Respo
   })
 }
 
+const updateDialog = () => document.querySelector<HTMLElement>('[role="dialog"][aria-label="应用更新"]')
+async function openUpdateDialog() {
+  await click('设置')
+  expect(document.querySelector('#app-update-settings')).toBeNull()
+  await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="应用更新"]')!.click())
+  expect(updateDialog()?.querySelector('#app-update-settings')).toBeTruthy()
+}
+async function closeUpdateDialog() {
+  await act(async () => updateDialog()!.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')!.click())
+  expect(updateDialog()).toBeNull()
+}
+
 it('tracks a restart across navigation while the apply request is pending and reloads outside Settings', async () => {
   const state = sampleStatus()
   const reload = vi.fn()
@@ -313,21 +326,23 @@ it('tracks a restart across navigation while the apply request is pending and re
   let confirm!: (response: Response) => void
   const apply = new Promise<Response>(resolve => { confirm = resolve })
   await openWorkbench(input => input.endsWith('/app-update/apply') ? apply : jsonResponse(state))
-  await click('设置')
+  await openUpdateDialog()
   await click('下载并热更新至')
+  await closeUpdateDialog()
   await click('新聊天')
-  expect(container.querySelector('#app-update-settings')).toBeNull()
+  expect(document.querySelector('#app-update-settings')).toBeNull()
   const record = { run_id: 'this-update', from_version: '1.3.1', target_version: '1.3.2', at: new Date().toISOString() }
   state.phase = 'applying'
   state.last_update = { ...record, state: 'stopping' }
   await act(async () => { confirm(jsonResponse(state)) })
   expect(container.querySelector('.fc-update-badge')).toBeNull()
-  await click('设置')
-  expect(container.textContent).toContain('正在停止旧服务')
+  await openUpdateDialog()
+  expect(updateDialog()?.textContent).toContain('正在停止旧服务')
   state.phase = 'idle'
   state.current_version = '1.3.2'
   state.check = undefined
   state.last_update = { ...record, state: 'verifying' }
+  await closeUpdateDialog()
   await click('新聊天')
   expect(reload).not.toHaveBeenCalled()
   state.last_update = { ...record, state: 'succeeded' }
@@ -340,18 +355,18 @@ it('clears the workbench badge after a failed check', async () => {
   await openWorkbench(input => input.endsWith('/app-update/check')
     ? jsonResponse({ error: '检查失败' }, 503) : jsonResponse(state))
   expect(container.querySelector('.fc-update-badge')).not.toBeNull()
-  await click('设置')
+  await openUpdateDialog()
   await click('检查更新')
   expect(container.querySelector('.fc-update-badge')).toBeNull()
-  expect(container.textContent).not.toContain('下载并热更新至')
-  expect(container.textContent).toContain('检查失败')
+  expect(updateDialog()?.textContent).not.toContain('下载并热更新至')
+  expect(updateDialog()?.textContent).toContain('检查失败')
   state.check = { ...state.check!, checked_at: new Date(Date.now() + 10_000).toISOString() }
   await poll()
   expect(container.querySelector('.fc-update-badge')).not.toBeNull()
-  expect(container.textContent).not.toContain('检查失败')
+  expect(updateDialog()?.textContent).not.toContain('检查失败')
 })
 
-it('shows the clickable update badge beside the local status pill in the sidebar brand header', async () => {
+it('opens the update dialog directly from the sidebar badge, including when already on Settings', async () => {
   const state = sampleStatus()
   await openWorkbench(() => jsonResponse(state))
   const badge = container.querySelector('.fc-sider-brand .fc-update-badge') as HTMLButtonElement | null
@@ -359,15 +374,10 @@ it('shows the clickable update badge beside the local status pill in the sidebar
   expect(badge?.textContent).toBe('有更新')
   expect(badge?.getAttribute('title')).toContain('ver1.3.2')
 
-  const scroll = vi.fn()
-  const original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView')
-  Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: scroll })
-  try {
-    await act(async () => { badge!.click() })
-    await vi.waitFor(() => expect(scroll.mock.contexts).toContain(container.querySelector('#app-update-settings')))
-  } finally {
-    if (original) Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', original)
-    else Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView')
-  }
-  expect(container.querySelector('#app-update-settings')).not.toBeNull()
+  await act(async () => badge!.click())
+  expect(updateDialog()?.querySelector('#app-update-settings')?.textContent).toContain('下载并热更新至 ver1.3.2')
+  await closeUpdateDialog()
+  expect(container.querySelector('button[aria-label="设置"]')?.getAttribute('aria-current')).toBe('page')
+  await act(async () => badge!.click())
+  expect(updateDialog()?.querySelector('#app-update-settings')).toBeTruthy()
 })

@@ -2,6 +2,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { Store } from '../src/app/store.ts'
 import { ClusterSettings } from '../src/cluster/configuration.ts'
+import { assistantMessages, getOutputInput } from '../src/cluster/assistant-messages.ts'
 import { ProviderReasoner } from '../src/executor/adapters/provider-reasoner.ts'
 import { persistentReasoner } from '../src/cluster/runtime-session.ts'
 import { clusterHost } from './fixtures/cluster.ts'
@@ -382,6 +383,37 @@ it('answers another chat while background memory for a project task is still run
     expect(host.store.memory.jobs.list().some(job => job.state === 'running')).toBe(true)
   } finally { finish() }
   await vi.waitFor(() => expect(host.store.memory.jobs.list().some(job => job.state === 'running')).toBe(false))
+})
+it('hands the original input to planning once, closes it without a synthetic answer and preserves earlier context', async () => {
+  const goal = '按刚才的约定安排开发和验收'
+  const run = vi.fn<Reasoner['run']>(async (_role, raw, _schema, _signal, config) => {
+    if (config?.prompt_purpose === 'plan') return { ...reply(), output: {
+      title: '数据核查', steps: [{ id: 'check', role: 'analyst', title: '核对', acceptance: '保留零值', depends_on: [] }],
+    } }
+    return JSON.parse(raw).goal === goal ? { ...reply(), output: { response: { action: 'request_team' } } } : reply()
+  })
+  host = clusterHost({ run })
+  const upload = async (name: string) => (await host.request('POST', 'attachments',
+    { name, data: Buffer.from(name).toString('base64') }, headers())).body.id
+  const previous = await upload('previous.txt'), added = await upload('new.txt')
+  const start = await host.request('POST', 'conversations', { text: '零值是实测值', project_id: 'fixture-project', attachment_ids: [previous] }, headers())
+  const id = start.body.conversation.id
+  await settled(id)
+  const input = { text: goal, reference_attachment_ids: [previous], attachment_ids: [added], permission_mode: 'ask', network_access: false }
+  const send = () => host.request('POST', `conversations/${id}/messages`, input, headers('team-turn'))
+  const mid = (await send()).body.sent_message_id
+  await vi.waitFor(() => expect(host.store.cluster.groups.list()[0]?.stage).toBe('awaiting_plan_approval'))
+  const [task] = host.store.cluster.groups.list()
+  expect((await send()).body.conversation).toMatchObject({ task_id: task!.id, task_source_message_id: mid })
+  expect(host.store.cluster.groups.list()).toHaveLength(1)
+  expect(task).toMatchObject({ goal, permission_mode: 'ask', network_access: false, planning: { attachment_ids: [previous, added] } })
+  expect(getOutputInput(host.store, id, mid)).toMatchObject({ state: 'answered', closed_at: expect.any(String) })
+  expect(assistantMessages(host.store, id, mid)).toEqual([])
+  const source = host.store.memory.entries.list(task!.id).find(entry => entry.kind === 'conversation.context')!
+  expect(JSON.parse(source.content).messages).toEqual([
+    { role: 'user', text: '零值是实测值' }, { role: 'assistant', text: reply().output.reply }, { role: 'user', text: goal },
+  ])
+  expect(run.mock.calls.filter(call => call[4]?.prompt_purpose === 'plan')).toHaveLength(1)
 })
 it('creates a plan only on explicit promotion, brings context and attachments, and keeps one recent entry', async () => {
   host = clusterHost()

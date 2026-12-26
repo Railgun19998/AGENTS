@@ -9,6 +9,7 @@ import { PanelProvider } from '../src/client/provider.tsx'
 import type { T } from '../src/client/text.ts'
 import { clusterHost } from './fixtures/cluster.ts'
 import { saveAttachmentRun } from '../src/cluster/attachment-batches.ts'
+vi.mock('../src/cluster/runtime-usage.ts', () => ({ runtimeUsage: vi.fn().mockRejectedValue(new Error('isolated usage fixture')) }))
 vi.mock('../src/cluster/runtime-models.ts', () => ({ runtimeModels: vi.fn(async () => ({ models: [{ id: 'test', label: 'test' }], default_model: 'test' })) }))
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 let host: ReturnType<typeof clusterHost>, root: Root, container: HTMLDivElement
@@ -16,6 +17,17 @@ afterEach(() => { if (root) act(() => root.unmount()); container?.remove(); host
 async function flush() { await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) }) }
 const button = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent?.trim() === label)!
 async function click(label: string) { await act(async () => button(label).click()); await flush() }
+async function openDrafts() {
+  await click('设置')
+  await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="未发送附件"]')!.click()); await flush()
+  const dialog = document.querySelector<HTMLElement>('[role="dialog"][aria-label="未发送附件"]')!
+  expect(dialog).toBeTruthy()
+  return dialog
+}
+async function closeDrafts(dialog: HTMLElement) {
+  await act(async () => dialog.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')!.click()); await flush()
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
+}
 async function setup(workbench = false) {
   host = clusterHost(); container = document.createElement('div'); document.body.append(container); root = createRoot(container)
   vi.stubGlobal('fetch', async (url: string, init: RequestInit = {}) => {
@@ -48,14 +60,15 @@ it('recovers an upload after navigation and removes only an explicitly confirmed
   const id = (await host.request('GET', 'attachment-drafts')).body.items[0].id
   await click('设置'); await click('新聊天')
   expect(document.querySelector('[aria-label="待发送附件"]')?.textContent).toContain('unsent.txt')
-  await click('设置'); await click('管理未发送附件')
-  const list = document.querySelector('[aria-label="未发送附件"]')!
+  const dialog = await openDrafts()
+  const list = dialog.querySelector('ul[aria-label="未发送附件"]')!
   expect(list.textContent).toContain('unsent.txt')
   expect(list.querySelector('a')?.getAttribute('href')).toBe('/orchestrator/api/attachments/' + id + '/content')
   await click('移除副本'); await click('保留')
   expect((await host.request('GET', 'attachment-drafts')).body.total).toBe(1)
   await click('移除副本'); await click('确认移除副本')
   expect((await host.request('GET', 'attachment-drafts')).body.items).toEqual([])
+  await closeDrafts(dialog)
   await click('新聊天')
   expect(document.querySelector('[aria-label="待发送附件"]')).toBeNull()
 })
@@ -66,13 +79,15 @@ it('keeps pending uploads locked until the send settles without leaving the sett
   let finish!: () => Promise<void>
   vi.stubGlobal('fetch', (path: string, init?: RequestInit) => path.endsWith('/conversations') && init?.method === 'POST'
     ? new Promise<Response>(resolve => { finish = async () => resolve(await original(path, init)) }) : original(path, init))
-  await click('发送'); await click('设置'); await click('管理未发送附件')
+  await click('发送')
+  const dialog = await openDrafts()
   expect(button('移除副本').disabled).toBe(true)
   await act(async () => finish()); await flush()
   expect(button('刷新附件')).toBeTruthy()
   await click('刷新附件')
   expect(button('移除副本')).toBeUndefined()
   expect((await host.request('GET', 'attachment-drafts')).body.total).toBe(0)
+  await closeDrafts(dialog)
   await click('新聊天')
   expect(document.querySelector('[aria-label="待发送附件"]')).toBeNull()
 })
@@ -96,8 +111,8 @@ it('uploads through the actual HTTP boundary, submits a file-only message and re
   expect(drawerToggle.textContent?.trim()).toBe('概览')
   if (drawerToggle.getAttribute('aria-expanded') !== 'true') { await act(async () => drawerToggle.click()); await flush() }
   expect(document.querySelector('.fc-drawer-tabs')?.textContent).toContain('记忆')
-  const filesTab = () => [...document.querySelectorAll<HTMLButtonElement>('.fc-drawer-tabs [role="tab"]')].find(item => item.textContent?.startsWith('文件'))!
-  await vi.waitFor(() => expect(filesTab().textContent).toBe('文件 (1)'))
+  const filesTab = () => [...document.querySelectorAll<HTMLButtonElement>('.fc-drawer-tabs [role="tab"]')].find(item => item.textContent?.startsWith('成果'))!
+  await vi.waitFor(() => expect(filesTab().textContent).toBe('成果 (1)'))
   await act(async () => filesTab().click()); await flush()
   await act(async () => button('预览').click()); await flush()
   expect(document.querySelector('iframe')?.getAttribute('src')).toBe(`/orchestrator/api/attachments/${original.id}/preview`)
@@ -108,7 +123,7 @@ it('uploads through the actual HTTP boundary, submits a file-only message and re
     { type: 'tool.call', tool: 'Write', at: new Date().toISOString() },
   ] })
   await act(async () => document.dispatchEvent(new Event('visibilitychange'))); await flush()
-  expect(filesTab().textContent).toBe('文件 (3)')
+  expect(filesTab().textContent).toBe('成果 (3)')
   expect(document.querySelector('.fc-chat-tool-inbox')).toBeNull()
   const panel = document.querySelector('.fc-context-drawer')!
   expect(panel.querySelector('.fc-attachments')?.textContent).toContain('sample.csv')
@@ -131,6 +146,77 @@ it('saves unsupported originals without requiring extraction, permits draft remo
   Object.defineProperty(paste, 'clipboardData', { value: { files: [new File(['paste-content'], 'paste.txt')] } })
   await upload(document.querySelector('textarea')!, paste)
   expect(document.body.textContent).toContain('paste.txt')
+})
+it('cancels queued and active image tiles independently and clears the progress overlay when saved', async () => {
+  await setup()
+  const revoke = vi.fn(), original = globalThis.fetch
+  vi.stubGlobal('URL', class extends URL {
+    static createObjectURL(file: File) { return 'blob:' + file.name }
+    static revokeObjectURL = revoke
+  })
+  const uploads: string[] = []
+  let signal!: AbortSignal
+  vi.stubGlobal('fetch', (path: string, init: RequestInit) => {
+    if (init.body instanceof File) {
+      uploads.push(init.body.name)
+      if (uploads.length === 1) return new Promise<Response>((_, reject) => {
+        signal = init.signal!
+        signal.addEventListener('abort', () => reject(signal.reason))
+      })
+    }
+    return original(path, init)
+  })
+  const bytes = new Uint8Array(createCanvas(10, 10).toBuffer('image/png'))
+  const files = ['first.png', 'second.png', 'third.png'].map(name => new File([bytes], name, { type: 'image/png' }))
+  const textarea = container.querySelector('textarea')!
+  const paste = new Event('paste', { bubbles: true, cancelable: true })
+  Object.defineProperty(paste, 'clipboardData', { value: { files } })
+  await act(async () => { textarea.dispatchEvent(paste) })
+  const picker = container.querySelector('.fc-attachment-picker')!
+  const remove = (label: string) => picker.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!.click()
+  expect(picker.nextElementSibling).toBe(textarea)
+  expect(picker.querySelectorAll('.fc-draft-image [role="status"] .dt-spinner')).toHaveLength(3)
+  expect(picker.querySelector('strong')).toBeNull()
+  expect(button('发送').disabled).toBe(true)
+  await act(async () => remove('取消上传 second.png'))
+  expect(signal.aborted).toBe(false)
+  expect(picker.querySelectorAll('.fc-draft-image')).toHaveLength(2)
+  const last = picker.querySelector('[src="blob:third.png"]')!
+  await act(async () => {
+    remove('取消上传 first.png')
+    await vi.waitFor(() => expect(host.store.cluster.attachments.drafts('local-owner').total).toBe(1))
+  })
+  expect(signal.aborted).toBe(true)
+  expect(uploads).toEqual(['first.png', 'third.png'])
+  expect(picker.querySelector('.fc-draft-uploading')).toBeNull()
+  expect(picker.querySelector('img')).toBe(last)
+  expect(picker.textContent).toBe('')
+  expect(button('发送').disabled).toBe(false)
+  await act(async () => remove('移除 third.png'))
+  expect(container.querySelector('.fc-attachment-picker')).toBeNull()
+  expect(host.store.cluster.attachments.drafts('local-owner').total).toBe(0)
+  expect(revoke.mock.calls.flat()).toEqual(['blob:second.png', 'blob:first.png', 'blob:third.png'])
+})
+it('shows the upload error and allows retrying an image without leaving the spinner behind', async () => {
+  await setup()
+  const original = globalThis.fetch
+  vi.stubGlobal('fetch', (path: string, init: RequestInit) => init.body instanceof File
+    ? new Response(JSON.stringify({ error: '图片上传失败' }), { status: 409 }) : original(path, init))
+  const file = new File([new Uint8Array(createCanvas(12, 10).toBuffer('image/png'))], 'retry.png', { type: 'image/png' })
+  const field = container.querySelector<HTMLInputElement>('input[type="file"]')!
+  Object.defineProperty(field, 'files', { value: [file] })
+  await act(async () => { field.dispatchEvent(new Event('change', { bubbles: true })) })
+  expect(container.querySelector('.fc-attachment-picker')?.textContent).toContain('图片上传失败')
+  expect(container.querySelector('.fc-draft-uploading')).toBeNull()
+  expect(button('发送').disabled).toBe(true)
+  vi.stubGlobal('fetch', original)
+  await act(async () => {
+    button('重试').click()
+    await vi.waitFor(() => expect(host.store.cluster.attachments.drafts('local-owner').total).toBe(1))
+  })
+  expect(container.querySelector('.fc-draft-image [aria-label="移除 retry.png"]')).toBeTruthy()
+  expect(container.querySelector('.fc-draft-uploading')).toBeNull()
+  expect(button('发送').disabled).toBe(false)
 })
 it('previews pasted images locally and restores the right saved originals after reopening a conversation', async () => {
   await setup()
@@ -204,8 +290,8 @@ it('renders attachment processing records inside the Files drawer tab instead of
   if (drawerToggle.getAttribute('aria-expanded') !== 'true') { await act(async () => drawerToggle.click()); await flush() }
   await act(async () => document.dispatchEvent(new Event('visibilitychange'))); await flush()
   expect(document.querySelector('.fc-command-workspace > .fc-attachment-progress')).toBeNull()
-  const filesTab = () => [...document.querySelectorAll<HTMLButtonElement>('.fc-drawer-tabs [role="tab"]')].find(item => item.textContent?.startsWith('文件'))!
-  await vi.waitFor(() => expect(filesTab().textContent).toBe('文件 (1)'))
+  const filesTab = () => [...document.querySelectorAll<HTMLButtonElement>('.fc-drawer-tabs [role="tab"]')].find(item => item.textContent?.startsWith('成果'))!
+  await vi.waitFor(() => expect(filesTab().textContent).toBe('成果 (1)'))
   await act(async () => filesTab().click()); await flush()
   const panel = document.querySelector('.fc-context-drawer')!
   expect(panel.querySelector('.fc-attachment-progress')).toBeTruthy()

@@ -18,7 +18,7 @@ store.set('qq-binding', { app_id: '12345', user: 'fixture-owner', generation: 'f
 store.set('qq-delivery:fixture-unknown', { id: 'fixture-unknown', app_id: '12345', user: 'fixture-owner', generation: 'fixture-generation',
   text: '合成投递记录：结果可能已经发送，请核对。', created_at: at, state: 'unknown', parts: [{ text: '合成答复', state: 'unknown', attempts: 1, error: '发送超时，结果待核实。' }] })
 store.close()
-const service = spawn(process.execPath, [resolve('.cache/qq-build/app/local-host.js')], {
+const service = spawn(process.execPath, [resolve(process.env.CLUSTER_BUILD_DIR ?? '.cache/qq-build/app', 'local-host.js')], {
   env: { ...process.env, CLUSTER_LOCAL_PORT: String(port), CLUSTER_LOCAL_DATA_DIR: data }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
 })
 let diagnostics = ''; service.stdout.resume(); service.stderr.on('data', value => { diagnostics += String(value) })
@@ -59,7 +59,9 @@ try {
   }
   await page.setViewportSize({ width: 1280, height: 900 })
   await page.getByRole('button', { name: '设置', exact: true }).click()
-  await page.getByRole('heading', { name: 'QQ 机器人', exact: true }).waitFor()
+  await page.getByRole('button', { name: 'QQ 机器人', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'QQ 机器人', exact: true })
+  await dialog.getByRole('heading', { name: 'QQ 机器人', exact: true }).waitFor()
   assert.equal(await page.getByLabel('QQ AppSecret', { exact: true }).getAttribute('type'), 'password')
   assert.equal(await page.getByLabel('QQ AppSecret', { exact: true }).inputValue(), '')
   await page.getByLabel('QQ AppID', { exact: true }).fill('54321')
@@ -77,9 +79,12 @@ try {
   for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 }, { width: 320, height: 760 }]) {
     await page.setViewportSize(viewport)
     await page.getByLabel('QQ AppID', { exact: true }).scrollIntoViewIfNeeded()
-    const metrics = await page.evaluate(() => ({ width: innerWidth, page_width: document.documentElement.scrollWidth,
-      secret_width: document.querySelector('[aria-label="QQ AppSecret"]').getBoundingClientRect().width }))
+    const metrics = await dialog.evaluate(node => ({ width: innerWidth, page_width: document.documentElement.scrollWidth,
+      dialog_width: node.getBoundingClientRect().width, content_width: node.querySelector('.dt-modal-body').scrollWidth,
+      content_area: node.querySelector('.dt-modal-body').clientWidth,
+      secret_width: node.querySelector('[aria-label="QQ AppSecret"]').getBoundingClientRect().width }))
     assert.ok(metrics.page_width <= metrics.width + 1, JSON.stringify(metrics))
+    assert.ok(metrics.dialog_width <= metrics.width + 1 && metrics.content_width <= metrics.content_area + 1, JSON.stringify(metrics))
     await page.screenshot({ path: join(directory, `settings-${viewport.width}.png`), fullPage: true })
     evidence.checks.push({ kind: 'settings', viewport, metrics })
   }

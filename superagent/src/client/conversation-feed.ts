@@ -1,5 +1,5 @@
 /** Merge changed message revisions and appended tools without retransmitting old replies. */
-import { useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { usePoll } from './api.ts'
 import { usePanel } from './provider.tsx'
 import type { ConversationPage } from '../cluster/conversations.ts'
@@ -23,6 +23,42 @@ export function conversationProgressMessages(events: ChatToolEvent[], scopeId: s
 export function progressPreview(text: string, summary?: string): string {
   const preview = (summary?.trim() || text).split('\n').slice(0, 3).join('\n').slice(0, 360)
   return preview.length < text.length ? preview + '…' : preview
+}
+
+/** A display lookup is independent of event/message cursors. No links on older events means no polling. */
+export function useProgressTranslations(scope: string, messages: ChatMessage[]) {
+  const { call } = usePanel()
+  type Results = Record<string, string | null>
+  const [snapshot, setSnapshot] = useState<{ scope: string; values: Results }>({ scope, values: {} })
+  const values = snapshot.scope === scope ? snapshot.values : {}
+  const pending = messages.flatMap(({ progress }) =>
+    progress?.kind === 'thinking' && progress.translation_id && !Object.hasOwn(values, progress.translation_id)
+      ? [progress.translation_id] : []).join(',')
+  useEffect(() => {
+    if (!pending) return
+    let disposed = false, errors = 0, timer: ReturnType<typeof setTimeout>
+    const ids = pending.split(',')
+    const refresh = async () => {
+      const next: Results = {}
+      try {
+        for (let i = 0; i < ids.length; i += 50) {
+          const batch = ids.slice(i, i + 50)
+          const rows = await call('GET progress-translations', { query: { ids: batch.join(',') } })
+          if (disposed) return
+          for (const id of batch) if (Object.hasOwn(rows, id)) next[id] = rows[id]!
+        }
+        errors = 0
+      } catch {
+        if (disposed) return
+        if (++errors >= 3) for (const id of ids) next[id] ??= null
+      }
+      if (Object.keys(next).length) setSnapshot(previous => ({ scope, values: { ...(previous.scope === scope && previous.values), ...next } }))
+      else timer = setTimeout(refresh, document.hidden ? 5000 : 600)
+    }
+    void refresh()
+    return () => { disposed = true; clearTimeout(timer) }
+  }, [scope, call, pending])
+  return values
 }
 
 const equal = (a: unknown, b: unknown) => a === b || JSON.stringify(a) === JSON.stringify(b)

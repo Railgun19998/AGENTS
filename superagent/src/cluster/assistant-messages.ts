@@ -10,7 +10,7 @@ import type { AgentRole, RuntimeId } from './model.ts'
 
 export interface AssistantAttribution {
   agent_name?: string; role?: AgentRole; ticket_id?: string; assignment_id?: string
-  step_index?: number; step_title?: string; attempt?: number
+  step_id?: string; step_index?: number; step_title?: string; attempt?: number
 }
 export interface AssistantMessage extends AssistantAttribution {
   id: string; scope: string; input_id: string; parent_input_id: string; run_id: string; seq: number; revision: number
@@ -81,7 +81,7 @@ export function recordAssistantFinal(store: Store, scope: string, inputId: strin
     return message
   })
 }
-export function closeOutputInput(store: Store, scope: string, id: string, state: 'ended_without_answer' | 'cancelled' | 'unknown', error?: string) {
+export function closeOutputInput(store: Store, scope: string, id: string, state: Exclude<OutputInput['state'], 'waiting'>, error?: string) {
   const input = getOutputInput(store, scope, id)
   if (!input || input.state === 'answered') return
   for (const message of assistantMessages(store, scope, id)) if (message.state === 'streaming') { message.state = 'interrupted'; message.revision++; saveMessage(store, message) }

@@ -4,7 +4,7 @@ import { usePoll } from './api.ts'
 import { usePanel } from './provider.tsx'
 import type { TaskGroupDetail } from '../cluster/model.ts'
 
-export const taskPollDelay = (data?: TaskGroupDetail) => data && ['completed', 'cancelled', 'replied', 'self_checked'].includes(data.task.stage)
+export const taskPollDelay = (data?: TaskGroupDetail) => data && !data.task.pending_revision && ['completed', 'cancelled', 'replied', 'self_checked'].includes(data.task.stage)
   && !['queued', 'running'].includes(data.task.planning?.state ?? '') ? 15000 : 1000
 type Snapshot = { id: string; data?: TaskGroupDetail; error?: Error; reload: () => Promise<void> }
 const TaskLive = createContext<Snapshot | undefined>(undefined)

@@ -1,6 +1,7 @@
 /** AGENTS-only usage accounting. No prompts, credentials, model calls or global CLI log scans. */
 import { createHash, randomUUID } from 'node:crypto'
 import type { Store } from '../app/store.ts'
+import { auxiliaryUsage } from './auxiliary-usage.ts'
 import { family } from '../kv.ts'
 import type { Reasoner } from '../executor/adapters/codex-reasoner.ts'
 import type { ReasoningConfiguration } from './configuration-model.ts'
@@ -41,6 +42,7 @@ export interface ProviderTokens {
   breakdown_coverage?: CoverageReport
 }
 export interface TokenUsageReport {
+  auxiliary?: import('./auxiliary-model.ts').AuxiliaryUsage[]
   started_at?: string; date: string; timezone: 'Asia/Hong_Kong'
   today: TokenCounts; cumulative: TokenCounts; providers: ProviderTokens[]
   breakdown_coverage?: CoverageReport
@@ -296,6 +298,10 @@ export function tokenUsage(store: Store, at = new Date(), filter: UsageFilter = 
     merge(combined.today, detail.today); merge(combined.cumulative, detail.cumulative)
   }
   report.breakdown_coverage = { today: view(combined.today), cumulative: view(combined.cumulative) }
+  if (!fields.some(field => field !== 'runtime') && filter.ticket_id === undefined) {
+    const auxiliary = auxiliaryUsage(store, filter.runtime)
+    if (auxiliary.length) report.auxiliary = auxiliary
+  }
   if (fields.length > 0 || filter.ticket_id !== undefined) report.telemetry = telemetry
   if (filter.task_id !== undefined && filter.agent_id === undefined) report.agents = Object.fromEntries(agentTelemetry)
   return report

@@ -30,7 +30,7 @@ html, body, #root {
   margin: 0;
   min-width: 320px;
   height: 100%;
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', sans-serif;
+  font-family: var(--fc-font-sans);
   -webkit-font-smoothing: antialiased;
 }
 body { overflow: hidden; background: var(--adx-bg-layout); color: var(--dsw-alias-label-primary); }
@@ -410,7 +410,7 @@ button { font-family: inherit; }
 .fc-deleted-project-meta { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 12px; line-height: 18px; color: var(--fc-muted, var(--dsw-alias-label-secondary)); min-width: 0; }
 .fc-deleted-project-meta > span { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
 .fc-deleted-project-dir {
-  font-family: ui-monospace, Consolas, monospace;
+  font-family: var(--fc-font-mono);
   font-size: 11.5px;
   max-width: min(440px, 100%);
   overflow: hidden;
@@ -457,7 +457,6 @@ button { font-family: inherit; }
 .fc-content > div:not(.fc-project-heading) .fc-command-workspace.has-task > .fc-conversation { min-height: 0; }
 .fc-content > div:not(.fc-project-heading) .fc-command-workspace.has-task > .fc-section-heading { flex-shrink: 0; }
 .fc-content > div:not(.fc-project-heading) .fc-command-workspace .fc-chat-composer textarea { max-height: min(18dvh, 180px); }
-.fc-content > div:not(.fc-project-heading) .fc-attachment-picker { max-height: min(22dvh, 180px); overflow-y: auto; }
 .fc-content > div:not(.fc-project-heading) .fc-message-queue { max-height: min(24dvh, 180px); }
 .fc-content > div:not(.fc-project-heading) > .fc-workspace:has(> .fc-agents-layout) { height: 100%; min-height: 0; gap: 12px; }
 .fc-content > div:not(.fc-project-heading) .fc-agents-layout { flex: 1; min-height: 0; height: auto; }
@@ -512,7 +511,7 @@ button { font-family: inherit; }
   border: 1px solid var(--adx-border-strong);
   border-radius: 16px;
   box-shadow: var(--adx-shadow-md);
-  font: 13px/1.5 -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', sans-serif;
+  font: 13px/1.5 var(--fc-font-sans);
 }
 .fc-usage-popover *, .fc-usage-popover *::before { box-sizing: border-box; }
 .fc-usage-popover:focus { outline: none; }
@@ -578,6 +577,7 @@ button { font-family: inherit; }
 .fc-token-extra p { color: var(--dsw-alias-label-secondary); padding-left: 14px; }
 .fc-token-extra .fc-token-details { padding: 10px; background: var(--adx-bg-subtle); border-radius: 8px; }
 .fc-token-scope { margin-top: 8px !important; color: var(--dsw-alias-label-secondary); }
+.fc-aux-usage .fc-token-breakdown { margin-top: 6px; line-height: 1.8; }
 .fc-usage-balance > .fc-usage-row:first-child strong { font-size: 17px; font-weight: 600; }
 .fc-usage-balance > .fc-usage-row:not(:first-child) { font-size: 12px; color: var(--dsw-alias-label-secondary); }
 .fc-usage-notice { color: var(--dsw-alias-label-secondary); font-size: 12px; margin-top: 8px !important; }

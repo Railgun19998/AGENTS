@@ -24,7 +24,17 @@ it('keeps text sessions durable and resumes their exact thread without enabling 
   await reasoner('persistent-start').run('orchestrator', 'first', {}, new AbortController().signal, configuration)
   await reasoner('persistent-resume').run('orchestrator', 'rework', {}, new AbortController().signal,
     { ...configuration, text_session: { ...configuration.text_session, id: started[0] } })
-  expect(started).toEqual(['thread-test', 'thread-test'])
+  await reasoner('standard-resume').run('orchestrator', 'use standard', {}, new AbortController().signal,
+    { ...configuration, agent: { ...configuration.agent, service_tier: 'default' }, text_session: { ...configuration.text_session, id: started[0] } })
+  expect(started).toEqual(['thread-test', 'thread-test', 'thread-test'])
+})
+it.each(['inherit-fast', 'inherit-standard'])('restores the current CLI speed on resume instead of reusing the previous override (%s)', async scenario => {
+  await expect(reasoner(scenario).run('researcher', 'follow', {}, new AbortController().signal, {
+    runtime: { version: 1, path: '', model: '', api_key_env: '' },
+    agent: { id: 'researcher', version: 1, role: 'researcher', name: '研究', description: '', runtime: 'codex_app_server', model: '', enabled: true,
+      service_tier: '', agent_md: '', skills: [], prompts: [] },
+    text_session: { id: 'thread-test', key: 'task', started: () => {} },
+  })).resolves.toMatchObject({ thread_id: 'thread-test' })
 })
 it('accepts native context-compaction lifecycle events in a tool-free text session', async () => {
   await expect(reasoner('context-compaction').run('orchestrator', 'continue', {}, new AbortController().signal)).resolves.toMatchObject({ thread_id: 'thread-test' })
@@ -67,11 +77,18 @@ it('starts an ordinary text session with the saved proxy environment and explici
   })
   expect(result.output).toEqual({ role: 'researcher', reply: 'ready' })
 })
-it('applies the saved model, agent.md, skills and prompts to the native thread configuration', async () => {
+it('stops before sending input if the runtime fails to confirm explicit Fast mode', async () => {
+  await expect(reasoner('tier-ignored').run('researcher', 'ping', {}, new AbortController().signal, {
+    runtime: { version: 1, path: '', model: '', api_key_env: '' },
+    agent: { id: 'researcher', version: 1, role: 'researcher', name: '研究', description: '', runtime: 'codex_app_server', model: '', enabled: true,
+      service_tier: 'priority', agent_md: '', skills: [], prompts: [] },
+  })).rejects.toThrow('未确认快速模式')
+})
+it('applies Fast independently of the saved model, reasoning effort, agent.md, skills and prompts', async () => {
   const result = await reasoner('configured').run('researcher', 'ping', {}, new AbortController().signal, {
     runtime: { version: 1, path: '', model: 'runtime-default', api_key_env: '' },
     agent: { id: 'researcher', version: 1, role: 'researcher', name: '研究', description: '', runtime: 'codex_app_server', model: 'configured-native-model', enabled: true,
-      reasoning_effort: 'high', agent_md: 'custom-agent-md', skills: [{ id: 'skill', name: 'source', content: 'custom-skill' }], prompts: [{ id: 'prompt', name: 'rule', content: 'custom-prompt' }] },
+      service_tier: 'priority', reasoning_effort: 'high', agent_md: 'custom-agent-md', skills: [{ id: 'skill', name: 'source', content: 'custom-skill' }], prompts: [{ id: 'prompt', name: 'rule', content: 'custom-prompt' }] },
   })
   expect(result.output).toEqual({ role: 'researcher', reply: 'ready' })
 })

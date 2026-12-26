@@ -10,6 +10,7 @@ const { call } = vi.hoisted(() => ({ call: vi.fn() }))
 vi.mock('../src/client/provider.tsx', () => ({ usePanel: () => ({ call }) }))
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 let root: Root, container: HTMLDivElement
+const agents = [{ enabled: true, runtime: 'codex_app_server' }, { enabled: true, runtime: 'provider_api' }] as const
 const rows: ProviderUsage[] = [
   { id: 'codex', label: 'OpenAI · Codex', runtimes: ['codex_app_server'], models: ['native-model'], kind: 'quota', status: 'available', source: 'Codex · Plus', detail: '', checked_at: '2026-11-29T00:00:00Z', balances: [], limits: [
     { id: '5h', label: '5 小时限额', remaining_percent: 8, resets_at: '2026-11-30T00:00:00Z' }, { id: 'week', label: '每周限额', remaining_percent: 86 }], credits: { balance: '0', unlimited: false } },
@@ -47,10 +48,12 @@ beforeEach(() => { localStorage.clear(); call.mockReset().mockImplementation(asy
   ? { date: '2026-11-29', timezone: 'Asia/Hong_Kong', today: { total_tokens: 0 }, cumulative: { total_tokens: 0 }, providers: [] }
   : rows); container = document.createElement('div'); document.body.append(container); root = createRoot(container) })
 afterEach(() => { act(() => root.unmount()); container.remove(); vi.restoreAllMocks(); vi.useRealTimers() })
-async function render(compact = false) { await act(async () => root.render(<ProviderUsageControl compact={compact} />)); await flush() }
+async function render(compact = false, team: React.ComponentProps<typeof ProviderUsageControl>['agents'] = agents) {
+  await act(async () => root.render(<ProviderUsageControl agents={team} compact={compact} />)); await flush()
+}
 async function remount() { act(() => root.unmount()); root = createRoot(container); await render() }
 const refreshButton = () => [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === '刷新')!
-it.each([0, 1234])('shows cached token counts (%s) in the closed sidebar immediately without querying', async total => {
+it.each([0, 1234])('shows cached token counts (%s) in the closed sidebar while querying only quotas', async total => {
   localStorage.setItem('agents.token-usage.v1', JSON.stringify({ data: { date: '2026-11-29', timezone: 'Asia/Hong_Kong',
     today: { total_tokens: total }, cumulative: { total_tokens: 9876 }, providers: [] }, failed: false, nextQuery: 0 }))
   await render()
@@ -58,7 +61,7 @@ it.each([0, 1234])('shows cached token counts (%s) in the closed sidebar immedia
   expect(trigger().textContent).toContain('累计 9,876 Token')
   expect(trigger().textContent).not.toContain('点击查询')
   expect(document.querySelector('[role="dialog"]')).toBeNull()
-  expect(call).not.toHaveBeenCalled()
+  expect(call.mock.calls).toEqual([['GET provider-usage']])
 })
 it('keeps the sidebar summary in sync with refreshed local counts after closing the popover', async () => {
   await render(); await act(async () => trigger().click())
@@ -75,13 +78,15 @@ it('keeps the sidebar summary in sync with refreshed local counts after closing 
   expect(trigger().textContent).toContain('累计 10,000 Token')
   expect(document.querySelector('[role="dialog"]')).toBeNull()
 })
-it('divides the ring by providers and opens all windows, credits and balances without treating zero as missing', async () => {
+it('only divides the ring among enabled agents’ providers and keeps every provider in the popover', async () => {
   await render()
-  expect(call).not.toHaveBeenCalled()
-  expect(trigger().textContent).toContain('点击查询')
+  expect(call.mock.calls).toEqual([['GET provider-usage']])
+  expect(trigger().textContent).toContain('使用 2 个提供商')
+  expect(trigger().title).toContain('使用 2 个提供商')
   expect(document.querySelector('[role="dialog"]')).toBeNull()
   await act(async () => trigger().click())
-  expect(document.querySelectorAll('[data-provider]')).toHaveLength(3)
+  expect([...trigger().querySelectorAll('[data-provider]')].map(row => row.getAttribute('data-provider'))).toEqual(['codex', 'deepseek'])
+  expect(trigger().querySelector('[data-provider="deepseek"]')?.getAttribute('transform')).toBe('rotate(90 18 18)')
   const panel = document.querySelector('[role="dialog"]')!
   expect(panel.textContent).toContain('剩余 8%'); expect(panel.textContent).toContain('剩余 86%')
   expect(panel.textContent).toContain('0 credits'); expect(panel.textContent).toContain('¥0.00')
@@ -93,9 +98,48 @@ it('divides the ring by providers and opens all windows, credits and balances wi
   await act(async () => quota.click())
   expect(footer.hidden).toBe(false)
   expect(quota.getAttribute('aria-pressed')).toBe('true')
+  expect(panel.querySelectorAll('div:not([hidden]) > section.fc-usage-provider')).toHaveLength(3)
   expect(panel.querySelectorAll('div:not([hidden]) > section.fc-usage-provider progress')).toHaveLength(2)
   await act(async () => tokens.click())
   expect(footer.hidden).toBe(true)
+})
+it.each([false, true])('tracks agent assignments despite stale saved models, credentials and query failures (compact: %s)', async compact => {
+  const data = [{ ...rows[0]!, configured: true }, { ...rows[1]!, configured: true }, { ...rows[2]!, configured: false }]
+  localStorage.setItem('agents.provider-usage.v1', JSON.stringify({ data, failed: true, nextQuery: Date.now() + 300000 }))
+  const ids = () => [...trigger().querySelectorAll('[data-provider]')].map(item => item.getAttribute('data-provider'))
+  const team = [agents[0], agents[0], { enabled: true, runtime: 'claude_cli' }] as const
+  await act(async () => root.render(<ProviderUsageControl agents={undefined} compact={compact} />))
+  expect(ids()).toEqual([])
+  await render(compact, [...team, { ...agents[1], enabled: false }])
+  expect(ids()).toEqual(['codex', 'claude'])
+  expect(trigger().querySelector('[data-provider="claude"] title')?.textContent).toContain('额度未知')
+  expect(trigger().title).toContain('使用 2 个提供商')
+  await render(compact, [...team, agents[1]])
+  expect(ids()).toEqual(['codex', 'deepseek', 'claude'])
+  await render(compact, team)
+  expect(ids()).toEqual(['codex', 'claude'])
+  expect(call).not.toHaveBeenCalled()
+  await act(async () => trigger().click())
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('DeepSeek')
+})
+it('includes a shared DeepSeek account once for either runtime and hides it when neither is used', async () => {
+  call.mockResolvedValueOnce([{ ...rows[1]!, runtimes: ['provider_api', 'dsh'] }])
+  const dsh = { enabled: true, runtime: 'dsh' } as const
+  for (const team of [[dsh], [dsh, agents[1]], [agents[1]]]) {
+    await render(false, team)
+    expect(trigger().querySelectorAll('[data-provider="deepseek"]')).toHaveLength(1)
+  }
+  await render(false, [agents[0]])
+  expect(trigger().querySelectorAll('[data-provider]')).toHaveLength(0)
+  expect(call.mock.calls).toEqual([['GET provider-usage']])
+})
+it('leaves a neutral ring when no enabled agent uses a discovered provider but keeps the details', async () => {
+  call.mockResolvedValueOnce(rows.map(row => ({ ...row, configured: true })))
+  await render(false, [{ enabled: true, runtime: 'local_api' }])
+  expect(trigger().querySelectorAll('[data-provider]')).toHaveLength(0)
+  expect(trigger().querySelector('.fc-usage-ring > circle[r="13"]')).toBeTruthy()
+  await act(async () => trigger().click())
+  expect(document.querySelectorAll('.fc-usage-providers .fc-usage-provider')).toHaveLength(3)
 })
 it('closes on Escape with focus restoration, and on outside pointer input', async () => {
   await render(); await act(async () => trigger().click())
@@ -114,34 +158,74 @@ it('refreshes on request and keeps the last successful readings visibly stale if
   expect(call.mock.calls.filter(([route]) => route === 'GET provider-usage')).toHaveLength(2)
   expect(document.body.textContent).toContain('当前显示上次查询结果'); expect(document.body.textContent).toContain('剩余 8%')
 })
-it('only queries on opening or refresh after 300 seconds, never on mount, timers or visibility changes', async () => {
-  let now = Date.now(); vi.spyOn(Date, 'now').mockImplementation(() => now)
-  await render()
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
-  await act(async () => { await vi.advanceTimersByTimeAsync(600000); document.dispatchEvent(new Event('visibilitychange')) })
-  expect(call).not.toHaveBeenCalled()
-  await act(async () => trigger().click())
-  const count = () => call.mock.calls.filter(([route]) => route === 'GET provider-usage').length
-  expect(count()).toBe(1)
-  await act(async () => [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === '刷新')!.click())
-  await act(async () => trigger().click()); await act(async () => trigger().click())
-  expect(count()).toBe(1)
-  now += 299999
-  await act(async () => trigger().click()); await act(async () => trigger().click())
-  expect(count()).toBe(1)
-  now += 1
-  await act(async () => { await vi.advanceTimersByTimeAsync(600000); document.dispatchEvent(new Event('visibilitychange')) })
-  expect(count()).toBe(1)
-  await act(async () => trigger().click()); await act(async () => trigger().click())
-  expect(count()).toBe(2)
-  await act(async () => refreshButton().click())
-  expect(count()).toBe(2)
+const advance = async (ms: number) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms) }) }
+const quotaCalls = () => call.mock.calls.filter(([route]) => route === 'GET provider-usage').length
+it('refreshes the closed sidebar every five minutes from completion and stops on unmount', async () => {
+  vi.useFakeTimers()
+  await act(async () => root.render(<ProviderUsageControl agents={agents} />))
+  expect(call.mock.calls).toEqual([['GET provider-usage']])
+  await advance(299999)
+  expect(quotaCalls()).toBe(1)
+  let finish!: (value: ProviderUsage[]) => void
+  call.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  await advance(1)
+  expect(quotaCalls()).toBe(2)
+  await advance(310000)
+  expect(quotaCalls()).toBe(2)
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
+  expect(document.querySelector('[data-provider="codex"] title')?.textContent).toContain('8%')
+  await act(async () => finish([{ ...rows[0]!, limits: [{ ...rows[0]!.limits[0]!, remaining_percent: 42 }] }]))
+  expect(document.querySelector('[data-provider="codex"] title')?.textContent).toContain('42%')
+  await advance(299999)
+  expect(quotaCalls()).toBe(2)
+  await advance(1)
+  expect(quotaCalls()).toBe(3)
+  expect(call).toHaveBeenCalledTimes(3)
+  act(() => root.render(null))
+  await advance(300000)
+  await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+  expect(quotaCalls()).toBe(3)
 })
-it('keeps compact rail usage passive until clicked and preserves the cached readings and cooldown', async () => {
+it('uses the remaining persisted cooldown and retries a failed background refresh five minutes later', async () => {
+  vi.useFakeTimers()
+  localStorage.setItem('agents.provider-usage.v1', JSON.stringify({ data: rows, failed: false, nextQuery: Date.now() + 1234 }))
+  call.mockRejectedValueOnce(new Error('offline'))
+  await act(async () => root.render(<ProviderUsageControl agents={agents} />))
+  await advance(1233)
+  expect(call).not.toHaveBeenCalled()
+  await advance(1)
+  expect(quotaCalls()).toBe(1)
+  expect(JSON.parse(localStorage.getItem('agents.provider-usage.v1')!)).toMatchObject({ data: rows, failed: true })
+  await advance(299999)
+  expect(quotaCalls()).toBe(1)
+  await advance(1)
+  expect(quotaCalls()).toBe(2)
+  expect(JSON.parse(localStorage.getItem('agents.provider-usage.v1')!).failed).toBe(false)
+})
+it('catches up once after suspension and shares the request with open and refresh', async () => {
+  vi.useFakeTimers()
+  await act(async () => root.render(<ProviderUsageControl agents={agents} />))
+  const resume = () => act(async () => document.dispatchEvent(new Event('visibilitychange')))
+  await resume()
+  expect(quotaCalls()).toBe(1)
+  vi.setSystemTime(Date.now() + 301000)
+  let finish!: (value: ProviderUsage[]) => void
+  call.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  await resume()
+  expect(quotaCalls()).toBe(2)
+  await act(async () => trigger().click())
+  await resume()
+  expect(document.body.textContent).toContain('刷新中')
+  expect(document.body.textContent).toContain('剩余 8%')
+  await act(async () => finish(rows))
+  await act(async () => refreshButton().click())
+  expect(quotaCalls()).toBe(2)
+})
+it('refreshes the compact rail without a click and preserves the cached readings and cooldown', async () => {
   await render(true)
   expect(trigger().querySelector('.fc-usage-ring')).toBeTruthy()
   expect(trigger().querySelector('span')?.className).toBe('fc-sr-only')
-  expect(call).not.toHaveBeenCalled()
+  expect(call.mock.calls).toEqual([['GET provider-usage']])
   await act(async () => trigger().click()); await flush()
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain('剩余 8%')
   const count = () => call.mock.calls.filter(([route]) => route === 'GET provider-usage').length
@@ -155,7 +239,7 @@ it.each([false, true])('restores persisted readings and refreshes on opening at 
   await render(compact); await act(async () => trigger().click())
   expect(JSON.parse(localStorage.getItem('agents.provider-usage.v1')!).data).toEqual(rows)
   call.mockClear(); act(() => root.unmount()); root = createRoot(container); await render(compact)
-  expect(document.querySelectorAll('[data-provider]')).toHaveLength(3)
+  expect(document.querySelectorAll('[data-provider]')).toHaveLength(2)
   expect(call).not.toHaveBeenCalled()
   now += 299999
   await act(async () => trigger().click())
@@ -170,7 +254,7 @@ it.each([false, true])('restores persisted readings and refreshes on opening at 
   expect(call.mock.calls.filter(([route]) => route === 'GET provider-usage')).toHaveLength(1)
   expect(document.body.textContent).toContain('剩余 42%')
   expect(document.body.textContent).not.toContain('剩余 8%')
-  expect(document.body.textContent).toContain('打开时自动刷新额度')
+  expect(document.body.textContent).toContain('每 5 分钟自动刷新额度')
   await act(async () => refreshButton().click())
   expect(call.mock.calls.filter(([route]) => route === 'GET provider-usage')).toHaveLength(1)
 })
@@ -198,11 +282,11 @@ it('shares a pending request across remounts and persists its result even if the
   expect(call.mock.calls.filter(([route]) => route === 'GET provider-usage')).toHaveLength(1)
   await act(async () => resolve(rows))
   expect(document.body.textContent).toContain('剩余 8%')
-  await remount(); expect(document.querySelectorAll('[data-provider]')).toHaveLength(3)
+  await remount(); expect(document.querySelectorAll('[data-provider]')).toHaveLength(2)
 })
 it.each(['{broken', JSON.stringify({ data: [{ ...rows[0], limits: [{}] }], failed: false, nextQuery: 0 })])('ignores invalid stored readings: %s', async stored => {
   localStorage.setItem('agents.provider-usage.v1', stored)
-  await render(); expect(trigger().textContent).toContain('点击查询')
+  await render(); expect(call.mock.calls).toEqual([['GET provider-usage']])
   await act(async () => trigger().click())
   expect(document.body.textContent).toContain('剩余 8%')
 })

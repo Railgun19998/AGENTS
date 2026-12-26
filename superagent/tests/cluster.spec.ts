@@ -115,12 +115,21 @@ describe('cluster stage authority', () => {
     expect(() => engine.approveTaskStage(task.id, { ...request, decision: 'reject' }, identity('same'))).toThrow('幂等键')
     expect(() => engine.approveTaskStage(task.id, request, identity('second-client'))).toThrow('版本已变化')
   })
-  it('invalidates an approved execution scope when the plan changes and keeps native history', () => {
+  it('retires replaced work only at scope approval and keeps native history', () => {
     const previous = authorized()
     const next = engine.saveTaskPlan(previous.task.id, { expected_version: previous.task.version, steps: [{ ...step, acceptance: '新验收条件' }] }, identity('revise'))
-    expect(next.task.stage).toBe('awaiting_plan_approval')
-    expect(next.plan!.revision).toBe(2); expect(next.plan!.hash).not.toBe(previous.plan!.hash)
-    expect(next.grant).toBeUndefined()
+    expect(next.task.stage).toBe(previous.task.stage)
+    expect(next.plan).toEqual(previous.plan)
+    expect(next.pending_plan!.revision).toBe(2)
+    expect(next.grant).toEqual(previous.grant)
+    const reviewed = engine.approveTaskStage(previous.task.id, { stage: 'plan', expected_version: next.task.version,
+      target_hash: next.pending_plan!.hash, decision: 'approve' }, identity('review'))
+    expect(reviewed.grant).toEqual(previous.grant)
+    expect(reviewed.task.ticket_ids).toEqual(previous.task.ticket_ids)
+    const active = engine.approveTaskStage(previous.task.id, { stage: 'execution', expected_version: reviewed.task.version,
+      target_hash: next.pending_envelope!.hash, decision: 'approve' }, identity('activate'))
+    expect(active.plan!.hash).toBe(next.pending_plan!.hash)
+    expect(active.grant!.id).not.toBe(previous.grant!.id)
     expect(store.cluster.grants.get(previous.grant!.id)?.revoked_at).toBeTruthy()
     expect(store.tickets.get(previous.task.ticket_ids[0]!)?.ended?.by).toBe('human')
     expect(store.cluster.plans.get(previous.plan!.id)).toEqual(previous.plan)

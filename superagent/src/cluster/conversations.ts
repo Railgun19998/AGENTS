@@ -11,6 +11,8 @@ import { family } from '../kv.ts'
 import { digest } from './engine.ts'
 import { ClusterError, isApiRuntime, type CommandIdentity, type RuntimeId, type WorkerParticipation } from './model.ts'
 import { ClusterSettings } from './configuration.ts'
+import { claimTitle, cancelTitle } from './auxiliary-title.ts'
+
 import { AttachmentError, AttachmentIds } from './attachments.ts'
 import { chatOutputSchema } from './schema.ts'
 import { chatWindow, ReadChatHistory } from './chat-window.ts'
@@ -27,12 +29,13 @@ import { ChatTools, type ChatToolAnswer, type ChatToolState } from './chat-tools
 import { MASTER_CHAT_INSTRUCTIONS, HISTORY_PROTOCOL, RESULT_REPORTING_INSTRUCTIONS } from './master-prompts.ts'
 import { hasProjectHistory, persistentReasoner, pinChatRules } from './runtime-session.ts'
 import { markHostEnvelope } from '../executor/adapters/host-envelope.ts'
+import { stripLegacyTeamReason } from '../executor/adapters/output-format.ts'
 import { attachmentReasoner } from './attachment-context.ts'
 import { MessageSteeringCoordinator, checkReplay, shouldSteer, validateMessageKey, withdrawQueued } from './message-steering-coordinator.ts'
 import { taskSteering, type SteeringReceipt, type SteeringTarget } from './steering.ts'
 import { bindFileChanges, purgeFileChanges, type FileChangeSummary } from './file-changes.ts'
 import { saveConversationMessage } from './conversation-store.ts'
-import { getOutputInput } from './assistant-messages.ts'
+import { closeOutputInput, getOutputInput } from './assistant-messages.ts'
 import { ConsultAgentsActionSchema, WaitConsultationsActionSchema, CONSULTATION_PROTOCOL, MAX_PARALLEL_CONSULTATIONS, MAX_TOTAL_CONSULTATIONS, purgeConsultations, type Consultation, type Consultations } from './consultations.ts'
 import type { Meetings } from './meetings.ts'
 import { executionTeam } from './formal-plan.ts'
@@ -40,7 +43,10 @@ import { executionTeam } from './formal-plan.ts'
 export interface Conversation {
   id: string; owner: string; title: string; project_id?: string; created_at: string; updated_at: string; next_seq: number
   task_id?: string; history_task_id?: string
+  /** Only a goal promoted from an existing chat message has a duplicate in chat history. */
+  task_source_message_id?: string
   custom_title?: boolean
+  auxiliary_title?: 'waiting' | 'claimed'
   /** List-only guard covers message edits, plan promotion and linked task versions. */
   delete_token?: string
 }
@@ -56,6 +62,7 @@ export interface ConversationMessage {
   superseded_by?: number
   reply_origin?: ReturnType<typeof outputOrigin>
   qq?: import('./qq-model.ts').QQSource
+  title_mode?: 'auxiliary' | 'resume_master'
   assistant_message_ids?: string[]
   assistant_messages?: import('./assistant-messages.ts').AssistantMessage[]
   id: string; seq: number; conversation_id: string; text: string; attachment_ids: string[]; created_at: string
@@ -76,7 +83,7 @@ export interface ConversationPage { conversation: Conversation; messages: Conver
 export interface ChatInput { text: string; attachment_ids?: string[]; reference_attachment_ids?: string[]; permission_mode?: PermissionMode; network_access?: boolean; delivery?: 'auto' | 'queue' | 'steer' }
 export interface StartConversation extends ChatInput { project_id?: string; mode?: 'chat' | 'plan'; permission_mode?: z.infer<typeof PermissionModeSchema> }
 export interface ConversationTaskInput extends ChatInput { project_id?: string; permission_mode?: z.infer<typeof PermissionModeSchema>; source_message_id?: string }
-const TeamRequest = z.object({ action: z.literal('request_team'), reason: z.string().trim().min(1).max(1000) }).strict()
+const TeamRequest = z.object({ action: z.literal('request_team') }).strict()
 const InvitePlannerActionSchema = z.object({
   action: z.literal('invite_planner'),
   topic: z.string().trim().min(1).max(16000),
@@ -111,6 +118,7 @@ function purgeChatRecords(store: Store, owned: Conversation[], owner: string, wh
   if (owned.some(chat => store.memory.jobs.list(chat.id).some(job => job.state === 'running')))
     throw new ClusterError(409, 'project_busy', '项目仍有正在整理的对话记忆，请稍后再彻底删除。')
   for (const chat of owned) {
+    cancelTitle(store, chat.id)
     purgeConsultations(store, chat.id)
     for (const job of store.memory.jobs.list(chat.id)) {
       store.db.prepare("DELETE FROM effect WHERE kind='memory' AND key=?").run(job.id)
@@ -344,6 +352,17 @@ export class Conversations {
     }))
     return this.page(id, identity.actor)
   }
+  rename(id: string, input: unknown, identity: CommandIdentity): Conversation {
+    const request = z.object({ title: z.string().trim().min(1).max(80) }).strict().parse(input)
+    this.store.atomic(() => this.command(identity, { rename: id, request }, () => {
+      const chat = this.get(id, identity.actor)
+      if (!this.saved(id) || chat.task_id || chat.history_task_id) throw new ClusterError(409, 'task_conversation', '仅支持重命名独立普通对话。')
+      this.store.set(chats(id), { ...chat, custom_title: true, title: request.title })
+      cancelTitle(this.store, id)
+      return id
+    }))
+    return this.get(id, identity.actor)
+  }
   send(id: string, input: ChatInput, identity: CommandIdentity): ConversationPage {
     const request = messageSchema.parse(input)
     const receipt = this.store.atomic(() => this.command(identity, { send: id, request }, () => {
@@ -369,6 +388,7 @@ export class Conversations {
     message.permission_mode = input.permission_mode ?? this.defaultPermission?.() ?? 'ask'
     if (input.network_access !== undefined) message.network_access = input.network_access
     chat.updated_at = message.created_at
+    try { claimTitle(this.store, chat, message) } catch { /* Auxiliary failures never block enqueue. */ }
     this.store.set(chats(chat.id), chat); this.saveMessage(message)
     this.effects.enqueue('conversation_message', message.id, { conversationId: chat.id, messageId: message.id })
     const rows = this.rows(chat.id), current = rows.find(row => row.state === 'running')
@@ -389,10 +409,11 @@ export class Conversations {
       if (request.source_message_id) {
         const source = this.latestInvitation(chat, request.source_message_id)
         if (!source.team_requested) throw new ClusterError(409, 'invitation_expired', '此协作请求已过期。')
+        chat.task_source_message_id = source.id
         request.text = source.text
         request.network_access = request.network_access === false ? false : source.network_access
         request.permission_mode = source.permission_mode
-        request.reference_attachment_ids = [...source.attachment_ids, ...source.reference_attachment_ids ?? []]
+        request.reference_attachment_ids = [...new Set([...(source.reference_attachment_ids ?? []), ...source.attachment_ids])]
       }
       if (chat.task_id || this.rows(id).some(message => ['queued', 'running', 'steering'].includes(message.state)))
         throw new ClusterError(409, 'conversation_busy', '请等待当前回复结束，再开启计划。')
@@ -427,6 +448,7 @@ export class Conversations {
       const task = this.store.cluster.groups.get(taskId)!
       task.planning!.attachment_ids = planningInputs; this.store.cluster.groups.save(task)
       chat.task_id = taskId; chat.updated_at = new Date().toISOString(); this.store.set(chats(id), chat)
+      cancelTitle(this.store, id)
       this.store.delete('cluster-memory-candidate:' + id)
       return id
     }))
@@ -444,7 +466,9 @@ export class Conversations {
     const rows = this.rows(chat.id)
     if (rows.some(row => ['queued', 'running', 'steering', 'unknown'].includes(row.state)))
       throw new ClusterError(409, 'conversation_busy', '原对话仍有未决消息，请先核对。')
-    return { revision: digest([chat, rows.map(row => [row.id, row.revision, row.state, row.superseded_by])]),
+    // A late display title is unrelated to the approved source, unlike a user edit.
+    const source = chat.auxiliary_title && !chat.custom_title ? { ...chat, title: '' } : chat
+    return { revision: digest([source, rows.map(row => [row.id, row.revision, row.state, row.superseded_by])]),
       users: this.context(chat).filter(row => row.role === 'user').map(row => row.text) }
   }
   bindApprovedMeeting(chat: Conversation, taskId: string) {
@@ -459,6 +483,7 @@ export class Conversations {
       }
     } else this.store.db.prepare('UPDATE cluster_attachment SET group_id=? WHERE group_id=? AND owner=?').run(taskId, chat.id, chat.owner)
     this.store.set(chats(chat.id), { ...chat, task_id: taskId, updated_at: new Date().toISOString() })
+    cancelTitle(this.store, chat.id)
     this.store.delete('cluster-memory-candidate:' + chat.id)
   }
   meetingContext(chat: Conversation, excludeMeeting?: string) {
@@ -493,7 +518,7 @@ export class Conversations {
         receipts?.origins.push(output.native_history?.runtime === receipts.runtime ? output.thread_id : undefined)
         return [{ role: 'assistant', text: output.text }]
       })
-      const final = message.reply ? [{ role: 'assistant', text: message.reply, blocks: message.blocks }]
+      const final = message.reply && !message.team_requested ? [{ role: 'assistant', text: message.reply, blocks: message.blocks }]
         : message.state === 'failed' ? [{ role: 'system', status: 'failed', delivered_to_user: false, text: `该轮调用失败，最终答复未送达用户（原因：${message.error ?? '调用失败'}）。即使原生会话历史中存在该轮草稿或回复，用户也从未看到该内容。` }]
         : message.state === 'cancelled' ? [{ role: 'system', status: 'cancelled', delivered_to_user: false, text: '该轮调用已取消，最终答复未送达用户。' }]
         : []
@@ -600,8 +625,10 @@ export class Conversations {
         agyImages.event(type, data, thread)
       } } : native
       const chatOutput = chatOutputSchema(master.runtime)
+      const delegated = message.title_mode === 'auxiliary'
+      const replyOnly = chatOutput.omit({ title: true })
       const schema = markHostEnvelope({ type: 'object', additionalProperties: false, properties: { response: { anyOf: [
-        z.toJSONSchema(chatOutput),
+        z.toJSONSchema(delegated ? replyOnly : chatOutput),
         ...(team.length ? [z.toJSONSchema(TeamRequest)] : []),
         ...(consultEnabled ? [z.toJSONSchema(ConsultAgentsActionSchema), z.toJSONSchema(WaitConsultationsActionSchema)] : []),
         ...(plannerAvailable ? [z.toJSONSchema(InvitePlannerActionSchema)] : []),
@@ -645,7 +672,7 @@ export class Conversations {
         ...(team.length || plannerAvailable ? { collaboration_capabilities: capabilities } : {}),
         ...(existingConsultations.length || consultationNotices.length ? { consultation_results: [...existingConsultations, ...consultationNotices] } : {}),
         ...(masterNotes ? { master_parallel_notes: masterNotes } : {}),
-        ...(team.length ? { available_agents: team, delegation: '按 available_agents 中的成员职责与专长选人。并行协作后用 action=wait_consultations 回收结果，request_team 须附 reason。禁止调用运行时原生子 Agent 工具。' } : {}),
+        ...(team.length ? { available_agents: team, delegation: '按 available_agents 中的成员职责与专长选人。并行协作后用 action=wait_consultations 回收结果。禁止调用运行时原生子 Agent 工具。' } : {}),
         instruction: MASTER_CHAT_INSTRUCTIONS, reporting_instruction: RESULT_REPORTING_INSTRUCTIONS,
         }), schema, signal, { ...reasoning(), on_progress: progress.push, input_id: message.id, output_finalized_by_host: true, mode: 'agent', prompt_purpose: 'chat',
           context_protocol: [CURRENT_MEMORY_PROTOCOL, enabled ? HISTORY_PROTOCOL : '', SKILL_PROTOCOL, CHAT_VISUAL_PROTOCOL,
@@ -725,12 +752,12 @@ export class Conversations {
         historyResults.push({ request: request.data, result: value })
       }
       if (signal.aborted || this.store.get(key)?.state !== 'running') return
-      const requestTeam = team.length && TeamRequest.safeParse(result.output)
+      const requestTeam = team.length > 0 && TeamRequest.safeParse(stripLegacyTeamReason(result.output)).success
       const invitePlanner = plannerAvailable && InvitePlannerActionSchema.safeParse(result.output)
-      const output = requestTeam && requestTeam.success
-        ? { title: chat.title, reply: requestTeam.data.reason, blocks: undefined }
-        : invitePlanner && invitePlanner.success
-          ? { title: chat.title, reply: invitePlanner.data.topic, blocks: undefined }
+      const output = requestTeam ? undefined : invitePlanner && invitePlanner.success
+        ? { title: chat.title, reply: invitePlanner.data.topic, blocks: undefined }
+        : delegated && !chatOutput.safeParse(result.output).success
+          ? { ...replyOnly.parse(result.output), title: chat.title }
           : chatOutput.parse(result.output)
       if (this.consultations?.hasActive(id, message.id)) {
         this.consultations.cancelMessage(id, message.id, '总控已完成本轮答复，未完成的临时协作已停止。')
@@ -739,20 +766,22 @@ export class Conversations {
         const files = finishFiles?.()
         if (files) message.file_changes_ref = bindFileChanges(this.store, id, chat.owner, 'chat:' + message.id, files)
         const visualScope = { id, owner: chat.owner, ...native.environment?.kind === 'docker' ? {} : { directory: native.directory } }
-        const prepared = agyImages
+        const prepared = !output ? undefined : agyImages
           ? agyImages.prepareBlocks(this.store, visualScope, output.blocks, output.reply)
           : { blocks: prepareVisuals(this.store, visualScope, output.blocks, output.reply), text: output.reply }
-        message.blocks = prepared.blocks
+        message.blocks = prepared?.blocks
         message.reply_origin = outputOrigin(master.runtime, result)
         const current = this.get(id, chat.owner)
         // A later input takes precedence over the decision made for this turn.
         const currentTurnValid = current.next_seq === message.seq && !current.task_id
           && current.project_id === chat.project_id && (!current.project_id || !this.store.cluster.projects.get(current.project_id)?.deleted_at)
-        const promote = requestTeam && requestTeam.success && currentTurnValid
-        if (promote && !current.project_id) message.team_requested = true
-        let replyText = prepared.text
-        if (requestTeam && requestTeam.success) {
-          replyText += message.team_requested ? '\n请选择所属项目，再发起协作。' : promote ? '\n已提交协作需求，执行计划和范围仍需确认。' : '\n对话或项目已变化，未发起协作。'
+        let replyText = prepared?.text
+        if (requestTeam) {
+          if (!currentTurnValid) replyText = '对话或项目已变化，未发起协作。'
+          else {
+            message.team_requested = true
+            if (!current.project_id) replyText = '请选择所属项目，再发起协作。'
+          }
         } else if (invitePlanner && invitePlanner.success) {
           if (!currentTurnValid) {
             replyText = `已拟议讨论「${invitePlanner.data.topic}」，但对话或项目已变化，未发起会议。`
@@ -800,10 +829,13 @@ export class Conversations {
             this.effects.enqueue('conversation_message', row.id, { conversationId: id, messageId: row.id })
           }
         }
-        if (message.seq === 1 && !current.custom_title) current.title = output.title
+        if (output && !delegated && (message.seq === 1 || message.title_mode === 'resume_master') && !current.custom_title) current.title = output.title
         current.updated_at = message.replied_at; this.store.set(chats(id), current)
-        if (promote && current.project_id) this.plan(id, { text: message.text, permission_mode: message.permission_mode, network_access: message.network_access,
-          reference_attachment_ids: inputs.map(file => file.id) }, { actor: chat.owner, idempotency_key: 'team:' + message.id })
+        if (requestTeam && currentTurnValid && current.project_id) {
+          // Link the same saved input used by the project picker. Task state owns progress, not a synthetic reply.
+          this.plan(id, { text: message.text, source_message_id: message.id }, { actor: chat.owner, idempotency_key: 'team:' + message.id })
+          closeOutputInput(this.store, id, message.id, 'answered')
+        }
       })
     } catch (error) {
       if (signal.aborted || this.store.get(key)?.state !== 'running') return

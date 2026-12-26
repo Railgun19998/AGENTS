@@ -38,6 +38,7 @@ export interface MemoryEntry {
   role?: AgentRole; agent_id?: string; ticket_id?: string; assignment_id?: string; plan_hash?: string; thread_id?: string; turn_id?: string
 }
 export interface MemorySummary extends MemoryOutput {
+  auxiliary?: true
   previous_segment_id?: string
   id: string; task_group_id: string; scope: string; revision: number; base_id?: string; through_seq: number; source_ids: number[]
   input_hash: string; hash: string; created_at: string; runtime: RuntimeId; model: string; thread_id: string; turn_id: string
@@ -50,6 +51,7 @@ export interface MemoryJob {
   source_ticket_id?: string; target_ticket_id?: string; plan_hash?: string
   raw_output?: unknown; configuration_hash?: string
   trigger?: 'manual' | 'idle'; archive?: boolean; parent_job_id?: string
+  initial_compaction_id?: string
   task_ids?: string[]; task_hashes?: Record<string, string>
 }
 export interface MemoryContext {
@@ -60,6 +62,7 @@ export interface MemoryContext {
   summaries: MemorySummary[]; recent: MemoryEntry[]; omitted: number; complete: boolean; read: string
 }
 export interface MemoryView {
+  auxiliary?: boolean
   entries: MemoryEntry[]; next_seq: number; has_more: boolean; last_seq: number; summaries: MemorySummary[]; jobs: MemoryJob[]
 }
 export interface MemoryRepository {

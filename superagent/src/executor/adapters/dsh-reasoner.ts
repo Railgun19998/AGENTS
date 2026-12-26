@@ -1,6 +1,6 @@
 /** DSH's own Agent loop, session log, tools and Windows sandbox; never a Codex protocol emulation. */
 import { randomUUID } from 'node:crypto'
-import { useRuntime } from '../../cluster/runtime-pool.ts'
+import { useNativeRuntime } from '../../cluster/runtime-pool.ts'
 import { fork } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
@@ -95,7 +95,8 @@ export class DshInProcess implements Reasoner {
       entries.push(['dsh-compaction-basic', {}], ['dsh-compaction-tool-result-pruner', { thresholdChars: 8192 }])
       if (session || configuration?.text_session) entries.push(['dsh-session-persistence-jsonl', { root: resolve(this.options.sessionsDirectory ?? '.local-cluster/dsh-sessions'), compression: 'none' }])
       await mountDsh(ctx, entries)
-      ctx.systemPrompt.section({ name: 'workbench:instructions', order: 0, interpolate: false, text: [agentInstructions(role, configuration),
+      ctx.systemPrompt.section({ name: 'workbench:instructions', order: 0, interpolate: false, text: !session && configuration?.auxiliary_instruction
+        ? configuration.auxiliary_instruction + '\n只输出符合以下结构的 JSON。\n' + JSON.stringify(schema) : [agentInstructions(role, configuration),
         session ? executionInstructions(session) : HOST_ACTION_TEXT_INSTRUCTIONS,
         session?.no_subagents ? SINGLE_AGENT_INSTRUCTIONS : '', configuration?.context_protocol,
         `身份 ${role}；${session ? '最终结束本轮时' : '最终'}仅输出符合以下 JSON Schema 的纯 JSON：${JSON.stringify(schema)}`].filter(Boolean).join('\n\n') })
@@ -159,7 +160,8 @@ export class DshInProcess implements Reasoner {
         session?.event('native.tool', safe({ call_id: exec.callId, name: exec.name,
           status: combined.aborted ? 'cancelled' : result.isError || value?.timedOut || value?.aborted || value?.exitCode ? 'failed' : 'completed', result: JSON.stringify(safe(result)).slice(0, 48000) }), handle?.agent.id)
       })
-      const options = { agentOptions: { provider: PROVIDER, model, maxTokens: 16384,
+      const maxTokens = !session && configuration?.auxiliary_instruction ? configuration.auxiliary_output_tokens ?? 16384 : 16384
+      const options = { agentOptions: { provider: PROVIDER, model, maxTokens,
         ...agent?.reasoning_effort ? { reasoningEffort: ReasoningEffortId(agent.reasoning_effort) } : {} }, signal: combined }
       const resumed = session?.resumed_thread ?? configuration?.text_session?.id
       handle = resumed ? await ctx.agents.resume({ ...options, resumeSessionId: resumed as SessionId })
@@ -175,18 +177,23 @@ export class DshInProcess implements Reasoner {
       native.followup({ id: MessageId(randomUUID()), role: 'user', content: [{ type: 'text', text: input }], source: { kind: 'dsh-superagent', form: 'relay' } })
       ctx.on('agent/inbox/claimed', ({ agent, message }) => {
         if (agent.id !== native.id) return
-        if (guided.has(message.id)) { hadGuidance = true; pendingGuidanceReplies++ }
-        guided.get(message.id)?.confirm(guidanceAccepted); guided.delete(message.id)
+        const item = guided.get(message.id)
+        if (item) {
+          hadGuidance = true
+          if (!item.peer_question) pendingGuidanceReplies++
+          item.confirm(guidanceAccepted); guided.delete(message.id)
+        }
       })
       ctx.on('agent/inbox/discarded', ({ message }) => {
         guided.get(message.id)?.confirm({ state: 'rejected', code: 'input_discarded', message: '原运行时取消了尚未读取的补充消息。' }); guided.delete(message.id)
       })
-      observe?.({ thread_id: native.id, turn_id: `${native.id}:loop`, delivery: 'next_step', steer: async (text, attachments) => {
+      observe?.({ thread_id: native.id, turn_id: `${native.id}:loop`, delivery: 'next_step', steer: async (text, attachments, context) => {
         if (combined.aborted) return { state: 'rejected', code: 'turn_ended', message: '原调用已取消。' }
         rejectImages(attachments, 'DSH')
         const delivery = guidance.enqueue(text, attachments)
         if (delivery.state !== 'queued') return delivery
         const item = guidance.take()[0]!, id = MessageId(randomUUID())
+        if (context?.peer_question) item.peer_question = true
         guided.set(id, item)
         native.steer({ id, role: 'user', content: [{ type: 'text', text: attachmentText(text, attachments) }], source: { kind: 'dsh-superagent', form: 'relay' } })
         return delivery
@@ -197,6 +204,8 @@ export class DshInProcess implements Reasoner {
       const last = native.session.snapshotEvents().filter(event => event.type === 'assistant/message' && event.seq > beforeSequence).at(-1)
       if (last?.type !== 'assistant/message') throw new Error('DSH 没有返回完整回复')
       const text = last.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
+      // step/start identifies a loop step. The completed peer reply is the final assistant message.
+      if (session?.peer_answer) session.event('session.turn', { turn_id: `${native.id}:${last.seq}` }, native.id)
       return { output: safe(visibleBySequence.get(last.seq) ?? visibleText(String(safe(text)), configuration, { thread_id: native.id, message_id: String(last.seq) })), thread_id: native.id, turn_id: `${native.id}:${last.seq}` }
     } catch {
       throw new Error(combined.aborted ? 'DSH 调用已取消或超时；请核对真实执行记录，没有自动重放。' : 'DSH 调用未确认成功，请检查宿主、凭据、模型、工具记录与文件；没有自动重放。')
@@ -224,19 +233,28 @@ export class DshReasoner implements Reasoner {
     const source = import.meta.url.endsWith('.ts')
     const key = this.options.apiKey(configuration.runtime)
     const runId = randomUUID()
-    const lease = useRuntime(configuration, 'dsh', [this.options.sessionsDirectory, key], () => {
+    const lease = await useNativeRuntime(configuration, 'dsh', [this.options.sessionsDirectory, key],
+      signal, session?.resumed_thread ?? configuration.text_session?.id, () => {
       const child = fork(fileURLToPath(new URL(source ? './dsh-worker.ts' : './dsh-worker.js', import.meta.url)), [], {
         execArgv: source ? ['--experimental-transform-types'] : [], ...{ windowsHide: true }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
         env: Object.fromEntries(Object.entries(runtimeEnvironment(configuration.proxy)).filter(([name, value]) => value !== undefined && !/key|password|secret|token|^DSH_/i.test(name))),
       })
       child.stdout?.resume(); child.stderr?.resume()
       child.on('error', () => {}) // Keep IPC errors handled even between turns.
+      const closed = new Promise<void>(resolve => child.once('close', () => resolve()))
       return { child, healthy: () => child.connected && !child.killed && child.exitCode === null,
         onIdle(retire: () => void) {
           child.on('disconnect', retire).on('error', retire)
           return () => { child.off('disconnect', retire).off('error', retire) }
         },
-        close: () => stopOwnedProcess(child) }
+        close: async () => {
+          let timer: NodeJS.Timeout | undefined
+          try {
+            await Promise.race([stopOwnedProcess(child).then(() => closed), new Promise<never>((_, reject) => {
+              timer = setTimeout(() => reject(new Error('DSH 子进程退出未确认。')), 5000)
+            })])
+          } finally { clearTimeout(timer) }
+        } }
     })
     const { child } = lease.resource
     let ended = false, retain = false, completedTool = false
@@ -255,7 +273,10 @@ export class DshReasoner implements Reasoner {
         receive = (message: any) => {
           if (ended || lease.managed && message.runId !== runId) return
           try {
-            if (message.type === 'event') session?.event(message.event, message.data, message.thread_id)
+            if (message.type === 'event') {
+              if (message.event === 'session.started') lease.confirm(message.data.thread_id)
+              session?.event(message.event, message.data, message.thread_id)
+            }
             else if (message.type === 'activity' && message.runId === runId && ['running', 'progress', 'report'].includes(message.kind))
               session?.activity?.(message.kind)
             else if (message.type === 'request' && session) {
@@ -264,10 +285,15 @@ export class DshReasoner implements Reasoner {
               }, () => { if (!ended && child.connected) child.send({ type: 'request-response', runId, id: message.id, error: true }, () => {}) })
             }
             else if (message.type === 'usage') configuration.on_token_usage?.(message.usage)
+            else if (message.type === 'peer-text' && message.runId === runId && typeof message.text === 'string')
+              configuration.on_peer_text?.(message.text, message.thread, message.id)
             else if (message.type === 'progress') reportProgress(configuration, message.update)
             else if (message.type === 'visible-message') configuration.visible_output?.emit(message.action, message.source)
-            else if (message.type === 'text-session') configuration.text_session?.started(message.id)
-            else if (message.type === 'turn') observe?.(message.turn ? { ...message.turn, steer: async (text: string, attachments) => {
+            else if (message.type === 'text-session') {
+              lease.confirm(message.id)
+              configuration.text_session?.started(message.id)
+            }
+            else if (message.type === 'turn') observe?.(message.turn ? { ...message.turn, steer: async (text: string, attachments, context) => {
               if (ended || signal.aborted || !child.connected) return { state: 'rejected', code: 'turn_ended', message: '原 DSH 宿主已结束。' }
               rejectImages(attachments, 'DSH')
               const id = randomUUID()
@@ -278,7 +304,7 @@ export class DshReasoner implements Reasoner {
                   steering.delete(id); resolve({ state: 'unknown', code: 'receipt_lost', message: 'DSH 引导接收结果未知，未自动重发。' })
                 }, 8000)
                 steering.set(id, { timer, confirm, reply: value => resolve(value.state === 'queued' ? { ...value, confirmation } : value) })
-                child.send({ type: 'steer', runId, id, turn: message.turn, text, attachments }, error => {
+                child.send({ type: 'steer', runId, id, turn: message.turn, text, attachments, peer_question: context?.peer_question }, error => {
                   if (error) { clearTimeout(timer); steering.delete(id); resolve({ state: 'unknown', code: 'receipt_lost', message: 'DSH 引导未确认送达。' }) }
                 })
               })
@@ -308,11 +334,11 @@ export class DshReasoner implements Reasoner {
       if (signal.aborted) { stop(); onClose() }
       else if (!child.connected) onClose()
       else child.send({ type: 'run', runId, keep: lease.managed, role, input, schema, hostEnvelope: isHostEnvelope(schema),
-        configuration: { ...configuration, on_token_usage: undefined, on_runtime_text: undefined, on_progress: undefined,
+        peerText: !!configuration.on_peer_text, configuration: { ...configuration, on_peer_text: undefined, wait_for_peer: undefined, on_token_usage: undefined, on_runtime_text: undefined, on_progress: undefined, on_thought_boundary: undefined,
         visible_output: configuration.visible_output ? { input_id: configuration.visible_output.input_id } : undefined,
         text_session: configuration.text_session ? { id: configuration.text_session.id, key: configuration.text_session.key } : undefined },
         key, sessionsDirectory: this.options.sessionsDirectory, timeout_ms: this.options.timeout_ms, timedWorker: !!session?.activity,
-        ...session ? { session: { directory: session.directory, read_only: session.read_only, network_access: session.network_access, permission_mode: session.permission_mode, resumed_thread: session.resumed_thread, environment: session.environment, no_subagents: session.no_subagents, purpose: session.purpose, read_paths: session.read_paths, scope_id: session.scope_id, worker_tools: session.worker_tools } } : {},
+        ...session ? { session: { peer_answer: session.peer_answer, directory: session.directory, read_only: session.read_only, network_access: session.network_access, permission_mode: session.permission_mode, resumed_thread: session.resumed_thread, environment: session.environment, no_subagents: session.no_subagents, formal_worker: session.formal_worker, purpose: session.purpose, read_paths: session.read_paths, scope_id: session.scope_id, worker_tools: session.worker_tools } } : {},
       }, error => { if (error && !ended) { failure = new Error('DSH 启动请求未确认送达，没有自动重发。'); stop() } })
       const answer = await completed
       if (!failure && !signal.aborted && completedTool) recordWorkerTool(session, true)

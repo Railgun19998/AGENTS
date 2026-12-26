@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { LlmAdapter, ToolCallId, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
@@ -11,6 +11,7 @@ import type { ReasoningConfiguration } from '../src/cluster/configuration-model.
 import type { LiveTurn } from '../src/executor/adapters/codex-reasoner.ts'
 import { z } from 'zod'
 import { VisualBlocksSchema } from '../src/cluster/visual-model.ts'
+import { MemoryOutputSchema } from '../src/cluster/memory-model.ts'
 
 // Replace only the model transport. The official Agent loop, tool plugins and filesystem execute normally.
 vi.mock('../src/executor/adapters/dsh-runtime.ts', async original => {
@@ -125,7 +126,7 @@ it.each(['normalize', 'repair'])('uses program-first report %s in the real DSH l
   if (mode === 'repair') expect(observed.at(-1)?.tools ?? []).toHaveLength(0)
   expect(event.mock.calls.filter(([type, value]) => type === 'native.tool' && value.status === 'completed')).toHaveLength(3)
 })
-it('uses the real DSH next-step inbox without restarting or replaying completed tools', async () => {
+it.each(['member', 'user'])('uses the real DSH next-step inbox for %s input without restarting or replaying completed tools', async source => {
   let release!: () => void, ready!: (turn: LiveTurn) => void
   holdFirst = () => new Promise<void>(resolve => { release = resolve })
   const active = new Promise<LiveTurn>(resolve => { ready = resolve })
@@ -136,14 +137,17 @@ it('uses the real DSH next-step inbox without restarting or replaying completed 
       { directory, read_only: false, network_access: true, no_subagents: true, event: events, request: async () => ({}) }, turn => { if (turn) ready(turn) })
   const turn = await active
   await vi.waitFor(() => expect(release).toBeTypeOf('function'))
-  const delivery = await turn.steer('supplement-marker')
+  const delivery = await turn.steer('supplement-marker', undefined,
+    source === 'member' ? { original: 'supplement-marker', peer_question: true } : undefined)
   expect(delivery.state).toBe('queued'); release()
   await expect(delivery.confirmation).resolves.toMatchObject({ state: 'delivered' })
   const result = await running
   expect(result.thread_id).toBe(turn.thread_id)
   expect(JSON.stringify(observed[1]?.messages)).toContain('supplement-marker')
-  expect(updates.mock.calls.map(([value]) => value).filter(value => value.kind === 'native_message'))
-    .toEqual([expect.objectContaining({ text: '已收到补充，正在检查。' })])
+  const messages = updates.mock.calls.map(([value]) => value)
+  expect(messages.filter(value => value.kind === 'native_message'))
+    .toEqual(source === 'member' ? [] : [expect.objectContaining({ text: '已收到补充，正在检查。' })])
+  if (source === 'member') expect(messages).toContainEqual(expect.objectContaining({ kind: 'progress', text: '已收到补充，正在检查。' }))
   expect(observed).toHaveLength(4)
   expect(events.mock.calls.filter(([type]) => type === 'session.started')).toHaveLength(1)
 })
@@ -169,4 +173,39 @@ it.each([...ROLES, '材料工程师'])('retains a tool-free planning/diagnostic 
     .run(role, 'Text-only check', {}, new AbortController().signal, configuration(role))
   expect(result.output).toMatchObject({ reply: 'checked text role' }); expect(observed).toHaveLength(1)
   expect(observed[0]?.tools ?? []).toHaveLength(0)
+})
+
+it('submits only the current auxiliary instruction, schema and input through the DSH loop without tools or stored history', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-auxiliary-')); directories.push(directory)
+  const sessions = join(directory, 'sessions')
+  const adapter = new DshInProcess({ apiKey: () => undefined, sessionsDirectory: sessions, timeout_ms: 10000 })
+  const config = configuration('orchestrator')
+  config.context_protocol = 'private planning and approval protocol'
+  config.agent.prompts = [{ id: 'private', name: 'private', content: 'private custom prompt' }]
+  config.agent.skills = [{ id: 'skill', name: 'skill', content: 'private skill instructions' }]
+  const cases = [
+    { instruction: '仅翻译当前摘要。', input: 'The fixture is checking the first request.', maxTokens: 2048,
+      schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false },
+      output: { text: '正在检查第一条请求。' } },
+    { instruction: '整理本批记忆。', input: JSON.stringify({ originals: [{ seq: 23, content: '保留零值与未知值的区别。' }] }), maxTokens: 8192,
+      schema: z.toJSONSchema(MemoryOutputSchema), output: { items: [{ category: 'constraint', text: '区分零值与未知值。', source_ids: [23] }] } },
+  ]
+  for (const [index, { instruction, input, schema, output, maxTokens }] of cases.entries()) {
+    reportOutputs.push(JSON.stringify(output))
+    const result = await adapter.run('orchestrator', input, schema, new AbortController().signal,
+      { ...config, auxiliary_instruction: instruction, auxiliary_output_tokens: maxTokens })
+    expect(result.output).toEqual(output)
+    expect(observed).toHaveLength(index + 1)
+    const request = observed[index]!
+    expect(request.model).toBe(config.agent.model)
+    expect(request.maxTokens).toBe(maxTokens)
+    expect(request.tools ?? []).toHaveLength(0)
+    expect(request.system).toBeUndefined()
+    expect(request.messages.map(({ role, content }) => ({ role, content }))).toEqual([
+      { role: 'system', content: [{ type: 'text', text: instruction + '\n只输出符合以下结构的 JSON。\n' + JSON.stringify(schema) }] },
+      { role: 'user', content: [{ type: 'text', text: input }] },
+    ])
+  }
+  expect(observed[1]?.sessionId).not.toBe(observed[0]?.sessionId)
+  expect(existsSync(sessions)).toBe(false)
 })

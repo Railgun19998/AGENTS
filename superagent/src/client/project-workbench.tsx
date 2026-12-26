@@ -8,7 +8,7 @@ import { ClusterPage, RuntimeProfilesPage } from './cluster.tsx'
 import { MeetingNavigation, MeetingsPage } from './meetings.tsx'
 import { WorkspacePage } from './workspace.tsx'
 import { AgentsPage } from './agents.tsx'
-import { HarnessSettingsPage } from './harness-settings.tsx'
+import { SettingsMenu, type SettingId } from './harness-settings.tsx'
 import { useAppUpdate } from './update-settings.tsx'
 import { ThemeControl } from './theme.tsx'
 import { CreateProjectDialog } from './task-projects.tsx'
@@ -24,20 +24,22 @@ const modules = [{ id: 'tasks', label: '任务中心', icon: 'review' },
 
 export function ProjectWorkbench() {
   const { call } = usePanel(), { data: projects, error, reload } = usePoll(() => call('GET projects'), [])
-  const [selection, setSelection] = useState<{ projectId?: string; page: string; conversationId?: string; meetingId?: string }>({ page: 'chat' })
+  const [selection, setSelection] = useState<{ projectId?: string; page: string; conversationId?: string; meetingId?: string; setting?: SettingId }>({ page: 'chat' })
   const conversations = usePoll(() => call('GET conversations'), [], 15000)
   const appUpdate = useAppUpdate(selection.page === 'settings')
   const updateCheck = appUpdate.check
   const updateAvailable = !!updateCheck?.has_update
   const openUpdateSettings = () => {
-    go('settings')
-    requestAnimationFrame(() => document.getElementById('app-update-settings')?.scrollIntoView({ behavior: 'smooth', block: 'start' }))
+    setSelection({ page: 'settings', projectId, setting: 'update' })
+    setMenu(false)
   }
   const [menu, setMenu] = useState(false), [creating, setCreating] = useState(false), [projectsOpen, setProjectsOpen] = useState(true), [recentsOpen, setRecentsOpen] = useState(true)
   const action = useMutation(reload)
   const [deleting, setDeleting] = useState<TaskProject>()
   const current = projects?.find(project => project.id === selection.projectId)
   const projectId = current?.id, page = selection.page
+  // The editor's post-save reload also updates the ring, independently of cached account readings.
+  const profiles = usePoll(() => call('GET agent-profiles'), [call], page === 'agents' ? 5000 : 300000)
   const go = (page: string, id = projectId) => { setSelection({ projectId: page === 'chat' ? undefined : id, page }); setMenu(false); document.getElementById('fc-content')?.focus() }
   const openChat = (conversationId?: string, projectId?: string) => {
     if (projectId && !projects?.some(project => project.id === projectId)) void reload()
@@ -94,7 +96,7 @@ export function ProjectWorkbench() {
           <button type="button" className="fc-utility-item" title="已删除项目" aria-label="已删除项目" aria-current={page === 'deleted' ? 'page' : undefined} onClick={() => go('deleted')}><Icon name="history" size={17} /><span>已删除项目</span></button>
           <button type="button" className="fc-utility-item" title="设置" aria-label="设置" aria-current={page === 'settings' ? 'page' : undefined} onClick={() => go('settings')}><Icon name="settings" size={17} /><span>设置</span></button>
         </div>
-        <ProviderUsageControl />
+        <ProviderUsageControl agents={profiles.data} />
       </nav>
       <nav id="fc-navigation" className={`fc-navigation${menu ? ' is-open' : ''}`} aria-label="主要导航">
         <button type="button" className="fc-new-chat-btn" onClick={() => openChat()}><Icon name="plus" size={15} /><span>新聊天</span></button>
@@ -132,7 +134,8 @@ export function ProjectWorkbench() {
         room: (projectId, meetingId, conversationId) => { setMenu(false); setSelection({ projectId, page: 'meetings', meetingId, conversationId }) },
         runtime: (projectId, conversationId) => { setSelection({ projectId, page: 'runtimes', conversationId }); void conversations.reload() }
       }}>
-      <div key={`${projectId}:${page}`}>{page === 'settings' ? <HarnessSettingsPage appUpdate={appUpdate} /> : page === 'agents' ? <RuntimeProfilesPage asAgents />
+      <div key={`${projectId}:${page}`}>{page === 'settings' ? <SettingsMenu appUpdate={appUpdate} active={selection.setting}
+        onSelect={setting => setSelection({ page, projectId, setting })} /> : page === 'agents' ? <RuntimeProfilesPage asAgents profiles={profiles} />
         : page === 'deleted' ? <DeletedProjects refreshProjects={async restored => {
           if (restored) setProjectsOpen(true)
           await Promise.all([reload(), conversations.reload()])

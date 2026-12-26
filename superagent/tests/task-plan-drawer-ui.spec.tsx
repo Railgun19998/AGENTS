@@ -4,6 +4,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { PanelProvider } from '../src/client/provider.tsx'
+import { PlanReview } from '../src/client/task-approvals.tsx'
 import { buildDrawerPlanSteps, HybridContextDrawer } from '../src/client/context-drawer.tsx'
 import type { T } from '../src/client/text.ts'
 import type { AgentProfile } from '../src/cluster/configuration-model.ts'
@@ -90,11 +91,58 @@ function sampleDetail(): TaskGroupDetail {
   }
 }
 
+it('binds reordered work by step identity and separates supplementary work and reopened steps', () => {
+  const detail = sampleDetail()
+  Object.assign(detail.work_items[0]!, { step_id: 'step-gate', outcome: undefined, reworking: true })
+  Object.assign(detail.work_items[1]!, { step_id: 'step-archive' })
+  detail.work_items.reverse()
+  detail.work_items.unshift({ id: 'extra', title: '补测', role: 'verifier', step_id: 'extra', attempts: 1, supplement: true })
+  expect(buildDrawerPlanSteps(detail)).toMatchObject([
+    { id: 'step-gate', status: '返工中', assignee: '琴纱月' },
+    { id: 'step-archive', assignee: '验收员' },
+    { id: 'supplement:extra', supplement: true },
+  ])
+})
+
+it('loads historical details only on request, compares arbitrary versions, and keeps the legacy progress warning', async () => {
+  const detail = sampleDetail(), plan = detail.plan!
+  const frozen = { ticket_id: 'kept', step_id: 'step-gate', attempts: 1 }
+  for (let revision = 1; revision <= 7; revision++) host.store.cluster.plans.add({ ...plan, id: 'v' + revision,
+    revision, hash: 'hash-' + revision, goal: '目标' + revision, baseline: revision === 7 ? [frozen] : undefined })
+  host.store.cluster.events.add({ type: 'revision.applied', task_group_id: detail.task.id, version: detail.task.version, at: plan.created_at,
+    data: { hash: 'hash-7', activated: [{ ...frozen, outcome: 'completed' }] } })
+  detail.plan = host.store.cluster.plans.get('v7')
+  detail.task.plan_id = 'v7'
+  host.store.cluster.groups.save(detail.task)
+  detail.progress = { uncertain: true, done: 1, total: 2, phase: { title: '终验与交付', done: 0, total: 1 } }
+  const fetches = vi.spyOn(globalThis, 'fetch')
+  const history = () => fetches.mock.calls.filter(args => String(args[0]).includes('/plans'))
+  await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}>
+    <HybridContextDrawer open scopeId={detail.task.id} detail={detail} />
+  </PanelProvider>))
+  expect(container.textContent).toContain('整体进度待核对')
+  expect(container.textContent).toContain('当前阶段 · 终验与交付 · 0 / 1')
+  await act(async () => container.querySelector<HTMLButtonElement>('.fc-drawer-plan-open')!.click())
+  expect(history()).toHaveLength(0)
+  const section = document.querySelector<HTMLDetailsElement>('.fc-plan-history')!
+  await act(async () => { section.open = true; section.dispatchEvent(new Event('toggle')) }); await flush()
+  const [version, compare] = section.querySelectorAll('select')
+  expect(version!.options).toHaveLength(7)
+  expect(section.textContent).toMatch(/提出修订时的旧版工单.*工单 kept · 1 次尝试 · 未结束/)
+  expect(section.textContent).toMatch(/修订生效时的工单.*工单 kept · 1 次尝试 · 已完成/)
+  await act(async () => { version!.value = 'v4'; version!.dispatchEvent(new Event('change', { bubbles: true })) })
+  await act(async () => { compare!.value = 'v2'; compare!.dispatchEvent(new Event('change', { bubbles: true })) })
+  expect(section.textContent).toContain('目标2 → 目标4')
+  expect(section.textContent).toContain('未保存当时的进度快照')
+  expect(history().some(args => args[1]?.method !== 'GET')).toBe(false)
+})
+
 it.each([false, true])('uses actual verifier inputs in the drawer and full plan for reuse=%s', async reuse => {
   const detail = sampleDetail(), step = detail.plan!.steps[1]!
   step.depends_on = []
   step.input_files = []
   step.reuse_artifact_ids = reuse ? ['historical-output'] : []
+  step.reference_artifact_ids = ['historical-report']
   await act(async () => root.render(
     <PanelProvider t={((key: string) => key) as T} loadState={false}>
       <HybridContextDrawer open scopeId={detail.task.id} scopeTitle={detail.task.title} profiles={profiles} detail={detail} />
@@ -103,7 +151,28 @@ it.each([false, true])('uses actual verifier inputs in the drawer and full plan 
   await flush()
   expect(!!container.querySelector('.fc-drawer-plan-tag')).toBe(reuse)
   await act(async () => container.querySelector<HTMLButtonElement>('.fc-drawer-plan-open')!.click())
-  expect(document.querySelector('[role="dialog"]')?.textContent).toContain(reuse ? '已安排独立验收' : '未安排独立验收')
+  const dialog = document.querySelector('[role="dialog"]')!
+  expect(dialog.textContent).toContain(reuse ? '已安排独立验收' : '未安排独立验收')
+  const row = dialog.querySelector('[data-plan-step="step-archive"]')!
+  expect(row.textContent).toContain('本步仅供参考 · historical-report')
+  expect(row.textContent?.includes('复用后重新验证 · historical-output')).toBe(reuse)
+  expect(dialog.textContent).toContain('historical-report · 不纳入本轮验收和交付')
+})
+
+it('distinguishes a prior report from a deliverable at review and shows the change of scope', async () => {
+  const detail = sampleDetail(), plan = detail.plan!, step = plan.steps[1]!
+  const report = { id: 'history', name: '以往核查.md', revision: 3, sha256: 'a'.repeat(64), bytes: 12, media_type: 'text/plain',
+    ticket_id: 'old-work', assignment_id: 'old-attempt', agent_id: step.agent_id!, plan_hash: 'prior', created_at: '' }
+  detail.delivery = { artifacts: [report, { ...report, id: 'build', agent_id: 'executor-1', name: '构建脚本.ps1' }], checks: [] }
+  detail.previous_plan = { ...plan, revision: 1, steps: [plan.steps[0]!, { ...step, reuse_artifact_ids: ['history', 'build'] }] }
+  step.reuse_artifact_ids = ['build']
+  step.reference_artifact_ids = ['history']
+  await act(async () => root.render(<PlanReview detail={detail} />))
+  expect(container.querySelector('.fc-plan-modal-wait')?.textContent).toContain('调整 step-archive（复用、参考资料）')
+  const rows = [...container.querySelectorAll('.fc-plan-modal-steps .fc-plan-modal-io')].map(row => row.textContent)
+  expect(rows).toContain('复用后重新验证 · 构建脚本.ps1（版本 3）')
+  expect(rows).toContain('本步仅供参考 · 以往核查.md（版本 3）')
+  expect(container.querySelector('.fc-plan-overview')?.textContent).toContain('以往核查.md（版本 3） · 不纳入本轮验收和交付')
 })
 
 it('renders the task work plan below members in the context drawer and opens full plan details on click', async () => {
@@ -140,6 +209,10 @@ it('renders the task work plan below members in the context drawer and opens ful
   const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
   expect(dialog).toBeTruthy()
   expect(dialog.textContent).toContain('任务工作计划 · v2')
+  const badges = [...dialog.querySelectorAll('.fc-approval-pill')].map(badge => badge.textContent)
+  expect(badges).toContain('计划 v2')
+  expect(badges).toContain('进度 1 / 2')
+  expect(badges).not.toContain(`任务 v${detail.task.version}`)
   expect(dialog.textContent).toContain('核验 prepareVisuals 返回块包含有效 artifact_id 且全部单测通过。')
   expect(dialog.textContent).toContain('reports/gate.md')
   expect(dialog.textContent).toContain('sha256:plan-hash-demo')

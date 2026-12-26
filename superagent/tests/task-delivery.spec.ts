@@ -10,7 +10,7 @@ import { clusterRoutes } from '../src/app/cluster-http.ts'
 import { managementHandler } from '../src/app/http.ts'
 import { Orchestrator } from '../src/cluster/orchestrator.ts'
 import type { IncomingMessage } from 'node:http'
-import { deliveryHost, deliveryIdentity } from './fixtures/task-delivery.ts'
+import { decideDelivery, deliveryHost, deliveryIdentity } from './fixtures/task-delivery.ts'
 import { DeliveryOutputSchema } from '../src/cluster/delivery-model.ts'
 import { Effects } from '../src/app/effects.ts'
 import { HealthBoard } from '../src/infra/health.ts'
@@ -48,7 +48,7 @@ function adapter(status: 'passed' | 'failed' | 'pending' | 'not_applicable' = 'p
   } }
 }
 it('registers an ordinary verifier reply without sending upstream candidates', async () => {
-  const h = await run({ run: async (_, input) => {
+  const h = await delivered({ run: async (_, input) => {
     expect(JSON.parse(input).delivery_candidates).toEqual([])
     return response({ state: 'ready', summary: '你好' })
   } }, [{ id: 'hello', role: 'executor', title: 'hello', acceptance: 'hello', depends_on: [] },
@@ -57,7 +57,7 @@ it('registers an ordinary verifier reply without sending upstream candidates', a
   expect(h.final.delivery!.manifest!.verification).toBe('not_requested')
 })
 
-it.each(['passed', 'automatic', 'pending', 'failed', 'revoked'] as const)('limits native supplemental review: %s', async status => {
+it.each(['passed', 'decision', 'pending', 'failed', 'revoked'] as const)('limits native supplemental review: %s', async status => {
   let count = 0
   const h = await run({ run: async (...args) => {
     if (args[0] === 'verifier') {
@@ -67,49 +67,77 @@ it.each(['passed', 'automatic', 'pending', 'failed', 'revoked'] as const)('limit
       expect(verify_scratch_dir).toMatch(/^\.agents-verify\//)
       expect(file_writes).toEqual([verify_scratch_dir])
     }
-    return adapter(status === 'revoked' || status === 'automatic' ? 'passed' : status).run(...args)
+    return adapter(status === 'revoked' || status === 'decision' ? 'passed' : status).run(...args)
   } })
   expect(h.final.task.stage).toBe('verifying')
   expect(h.engine.canVerify(h.id)).toBe(true)
   if (status === 'revoked') h.store.cluster.grants.revoke(h.final.grant!.id, new Date().toISOString())
   const dispatch = () => h.engine.dispatchVerification(h.id, { expected_version: h.engine.taskGroup(h.id, 'local-owner').task.version }, deliveryIdentity())
   if (status !== 'revoked') {
-    if (status === 'passed' || status === 'automatic') {
+    if (status === 'passed' || status === 'decision') {
+      const masterThread = crypto.randomUUID()
+      const masterReply = (output: unknown) => ({ ...response(output), thread_id: masterThread })
       const master: Reasoner = { run: async (_, input) => {
         const context = JSON.parse(input)
-        if (context.stage === 'verifying') {
+        expect(context.stage).toBe('verifying')
+        if (count === 1) {
           expect(context.available_controls).toContain('dispatch_verification')
-          return response({ reply: '申请补验', ...(status === 'automatic' ? { questions: [] } : { forward: null }), control: 'dispatch_verification' })
+          return masterReply({ reply: '申请补验', ...(status === 'decision' ? { questions: [] } : { forward: null }), control: 'dispatch_verification' })
         }
-        return response({ reply: '完成', questions: [] })
+        expect(context.source).toBe('delivery.decision')
+        expect(context.available_controls).not.toContain('dispatch_verification')
+        return masterReply({ reply: '补验已完成，同意交付。', questions: [], control: 'deliver' })
       } }
       const orchestrator = new Orchestrator(h.store, h.engine, master, master, h.effects)
       clean.push(() => orchestrator.close())
-      if (status === 'automatic') {
-        const ticketId = h.final.work_items.find(item => item.role === 'verifier')!.id
-        h.effects.enqueue('communication', 'missing-checks', { ticketId, assignmentId: h.store.tickets.get(ticketId)!.assignments.at(-1)!.id })
-      } else orchestrator.message(h.id, { text: '请补验' }, deliveryIdentity())
+      if (status === 'decision') enqueueDecision(h)
+      else orchestrator.message(h.id, { text: '请补验' }, deliveryIdentity())
     } else dispatch()
     await h.effects.idle()
     const detail = h.engine.taskGroup(h.id, 'local-owner')
-    expect(count, detail.task.blocker).toBe(status === 'failed' ? 5 : 2)
-    const passed = status === 'passed' || status === 'automatic'
-    expect(detail.task.stage).toBe(passed ? 'completed' : 'verifying')
+    expect(count, detail.task.blocker).toBe(2)
+    const passed = status === 'passed' || status === 'decision'
+    expect(detail.task.stage, detail.task.blocker).toBe(passed ? 'completed' : 'verifying')
     expect(!!detail.grant!.revoked_at).toBe(passed)
   }
   expect(h.engine.canVerify(h.id)).toBe(false)
   expect(dispatch).toThrow()
 })
 
-it('blocks a supplemental review on existing failures', async () => {
+it('offers the controller one supplemental review even after a reported failure, without scheduling it', async () => {
   const h = await run(adapter('failed'))
-  expect(h.engine.canVerify(h.id)).toBe(false)
+  expect(h.engine.canVerify(h.id)).toBe(true)
+  expect(h.final.work_items.map(t => t.attempts)).toEqual([1, 1])
+  expect(h.final.events.filter(e => ['execution.rework', 'verification.dispatched'].includes(e.type))).toEqual([])
 })
 
 async function run(worker = adapter(), steps?: PlanStep[]) {
   const h = deliveryHost(worker); clean.push(() => h.close())
   const detail = h.prepare(steps); h.effects.start(); await h.effects.idle()
   return { ...h, id: detail.task.id, final: h.engine.taskGroup(detail.task.id, 'local-owner') }
+}
+type Host = Awaited<ReturnType<typeof run>>
+function enqueueDecision(h: Host) {
+  const ticketId = h.final.task.ticket_ids.at(-1)!
+  h.effects.enqueue('communication', 'decision:' + h.id + ':' + h.final.task.version, { ticketId,
+    assignmentId: h.store.tickets.get(ticketId)!.assignments.at(-1)!.id, decisionVersion: h.final.task.version })
+}
+async function delivered(worker = adapter(), steps?: PlanStep[]) {
+  const h = await run(worker, steps)
+  expect(h.final.task.stage, h.final.task.blocker).toBe('verifying')
+  expect(h.final.delivery!.manifest).toBeUndefined()
+  return { ...h, final: decideDelivery(h, h.id) }
+}
+/** Build the earlier host's saved automatic manifest in the isolated SQLite fixture.
+ * New controller decisions never schedule a separate completion notice. */
+async function legacyCompleted(worker = adapter()) {
+  const h = await delivered(worker)
+  const state = h.store.cluster.deliveries.get(h.id)!
+  delete state.manifest!.master_decision
+  state.manifest!.verification = 'passed'
+  state.manifest!.scope = 'full'
+  h.store.cluster.deliveries.save(h.id, state)
+  return { ...h, final: h.engine.taskGroup(h.id, 'local-owner') }
 }
 it.each([false, true])('delivers only the requested files and explicitly dependent summary snapshots to structured reviewers (mixed %s)', async mixed => {
   const received: Record<string, string[]> = {}
@@ -131,13 +159,13 @@ it.each([false, true])('delivers only the requested files and explicitly depende
     { ...producer('checkTwo'), role: 'verifier', depends_on: ['two'] }])
   expect(received.checkOne).toEqual(mixed ? ['result.csv', '文字报告 one'] : ['文字报告 one'])
   expect(received.checkTwo).toEqual(['文字报告 two'])
-  expect(h.final.task.stage, h.final.task.blocker).toBe('completed')
+  expect(decideDelivery(h, h.id).task.stage).toBe('completed')
 })
 it.each(['failure', 'restored', 'unknown'])('suspends accepted downloads across tasks until safe writer exit (%s)', async scenario => {
   const worker = adapter()
   let start!: () => void, release!: () => void
   const entered = new Promise<void>(resolve => { start = resolve }), running = new Promise<void>(resolve => { release = resolve })
-  const h = await run({ run: async (...args) => {
+  const h = await legacyCompleted({ run: async (...args) => {
     if (JSON.parse(args[1]).work_item.id !== 'writer') return worker.run(...args)
     start(); await running
     throw new Error(scenario === 'unknown' ? '无法确认退出' : 'controlled failure')
@@ -163,12 +191,12 @@ it.each(['failure', 'restored', 'unknown'])('suspends accepted downloads across 
     try { expect(file.headers['x-agents-file-version']).toBe('verified') } finally { await file.close() }
   } else await expect(download()).rejects.toMatchObject({ code: 'verification_required' })
 })
-it('automatically completes independently checked files atomically without inventing a user approval; dispatch replay is idempotent', async () => {
-  const h = await run(), detail = h.final
+it('commits a controller decision atomically without inventing a user approval and makes dispatch replay idempotent', async () => {
+  const h = await delivered(), detail = h.final
   expect(detail.task.stage).toBe('completed'); expect(detail.grant!.revoked_at).toBeTruthy()
   expect(detail.delivery!.artifacts).toHaveLength(2); expect(detail.delivery!.checks).toHaveLength(2)
   expect(detail.delivery!.manifest!.completed_at).toBeTruthy()
-  expect(detail.delivery!.manifest!.verification).toBe('passed')
+  expect(detail.delivery!.manifest).toMatchObject({ verification: 'reported', master_decision: { action: 'deliver' } })
   expect(detail.delivery!.manifest!.confirmed_at).toBeUndefined(); expect(detail.delivery!.manifest!.confirmed_by).toBeUndefined()
   expect(detail.approvals.filter(item => item.stage === 'delivery')).toEqual([])
   h.engine.dispatchTaskGroup(h.id)
@@ -181,9 +209,11 @@ it('automatically completes independently checked files atomically without inven
   expect(await resultText(new TaskDelivery(reopened, () => ''), h.id, file.id)).toBe('Strength,Other\n0,\n')
 })
 const productionOnly: PlanStep[] = [{ id: 'build', role: 'executor', title: '制作成果', acceptance: '保存实际结果及自检证据', depends_on: [] }]
+const newRound: PlanStep[] = [{ ...productionOnly[0]!, id: 'new-build' },
+  { id: 'new-review', role: 'verifier', title: '独立验收新成果', acceptance: '核对本轮文件', depends_on: ['new-build'] }]
 it('completes a confirmed plan without a verifier, preserving registration metadata and an honest host-owned memory status', async () => {
   const worker = adapter(), calls: string[] = []
-  const h = await run({ run: (...args) => { calls.push(args[0]); return worker.run(...args) } }, productionOnly)
+  const h = await delivered({ run: (...args) => { calls.push(args[0]); return worker.run(...args) } }, productionOnly)
   expect(calls).toEqual(['executor'])
   expect(h.final.task.stage).toBe('completed'); expect(h.final.grant!.revoked_at).toBeTruthy()
   expect(h.final.delivery!.checks).toEqual([])
@@ -202,42 +232,38 @@ it('completes a confirmed plan without a verifier, preserving registration metad
   expect(reopened.cluster.deliveries.get(h.id)!.manifest!.verification).toBe('not_requested')
 })
 it('also snapshots text-only results without inferring self-check or independent acceptance', async () => {
-  const h = await run({ run: async () => response({ state: 'ready', summary: '只读排查结论：需要后续处理。' }) }, productionOnly)
+  const h = await delivered({ run: async () => response({ state: 'ready', summary: '只读排查结论：需要后续处理。' }) }, productionOnly)
   expect(h.final.task.stage).toBe('completed')
   expect(h.final.delivery!.manifest!.verification).toBe('not_requested')
   expect(h.final.delivery!.artifacts).toHaveLength(1)
   expect(h.final.delivery!.artifacts[0]!.sha256).toBe(createHash('sha256').update('只读排查结论：需要后续处理。').digest('hex'))
 })
 it('still rechecks disk bytes before completing a plan with no verifier', async () => {
-  let directory = ''
-  const complete = TaskDelivery.prototype.complete
-  const spy = vi.spyOn(TaskDelivery.prototype, 'complete').mockImplementationOnce(function (this: TaskDelivery, group) {
-    const artifact = this.candidates(group.id)[0]!
-    writeFileSync(join(directory, artifact.path!), 'changed before completion')
-    return complete.call(this, group)
-  })
-  try {
-    const worker = adapter()
-    const h = await run({ run: (...args) => { directory = args[5]!.directory; return worker.run(...args) } }, productionOnly)
-    expect(h.final.task.stage).toBe('verifying'); expect(h.final.task.blocker).toContain('已变化')
-    expect(h.final.delivery!.manifest!.completed_at).toBeUndefined()
-    expect(h.final.grant!.revoked_at).toBeUndefined()
-  } finally { spy.mockRestore() }
+  const h = await run(adapter(), productionOnly)
+  const basis = new TaskDelivery(h.store, () => '').decisionBasis(h.final.task)
+  writeFileSync(join(h.directory, 'result.csv'), 'changed before completion')
+  expect(() => h.engine.deliverTask(h.id, h.final.task.version, { action: 'deliver', basis, at: new Date().toISOString(),
+    explanation: '登记结果', thread_id: 'master', turn_id: 'decision' }, undefined, deliveryIdentity())).toThrow(/变化|变更/)
+  const detail = h.engine.taskGroup(h.id, 'local-owner')
+  expect(detail.task.stage).toBe('verifying')
+  expect(detail.delivery!.manifest).toBeUndefined()
+  expect(detail.grant!.revoked_at).toBeUndefined()
 })
 it('rejects an attempt to waive verification on a plan that includes a verifier', async () => {
   const h = await run(adapter('failed')), state = h.final.delivery!
   state.manifest = { id: 'forged', hash: 'forged', plan_hash: h.final.plan!.hash, artifact_ids: state.artifacts.map(item => item.id),
     check_ids: [], created_at: '', verification: 'not_requested' }
   h.store.cluster.deliveries.save(h.id, state)
-  expect(() => new TaskDelivery(h.store, () => '').complete(h.final.task)).toThrow('不能跳过')
+  expect(() => new TaskDelivery(h.store, () => '').confirm(h.final.task, 'forged', 'local-owner', 'approve')).toThrow('不能跳过')
   expect(h.engine.taskGroup(h.id, 'local-owner').task.stage).toBe('verifying')
 })
 it.each(['failed', 'pending', 'not_applicable'] as const)('keeps %s checks out of approval and preserves review history on replanning', async status => {
   const h = await run(adapter(status))
   expect(h.final.task.stage).toBe('verifying'); expect(h.final.delivery!.manifest).toBeUndefined()
-  expect(h.final.task.blocker).toContain(status === 'failed' ? '已返工 3 轮' : '尚未全部通过')
+  expect(h.final.task.blocker).toContain('等待总控')
+  expect(h.final.work_items.map(item => item.attempts)).toEqual([1, 1])
   const revised = h.engine.requestTaskPlan(h.id, { expected_version: h.final.task.version, feedback: '仅补充独立验证' }, deliveryIdentity())
-  expect(revised.delivery!.artifacts).toHaveLength(2); expect(revised.delivery!.checks).toHaveLength(status === 'failed' ? 8 : 2)
+  expect(revised.delivery!.artifacts).toHaveLength(2); expect(revised.delivery!.checks.map(c => c.status)).toEqual([status, status])
   const producer = h.final.work_items[0]!.id
   expect(h.store.tickets.get(producer)!.ended!.outcome).toBe('completed')
   expect(h.store.memory.entries.list(h.id, '@master').some(entry => entry.kind === 'execution.snapshot' && entry.content.includes(producer))).toBe(true)
@@ -255,43 +281,44 @@ it('reports verification problems through the master and handles discussion and 
   const master: Reasoner = { run: async (_role, input) => {
     const context = JSON.parse(input)
     if (context.purpose === 'master_communication') {
-      expect(context.stage).toBe('verifying'); expect(context.blocker).toContain('已返工 3 轮')
-      expect(context.delivery_instruction).toContain('现有输入框')
+      expect(context.stage).toBe('verifying'); expect(context.source).toBe('delivery.decision')
+      expect(context.delivery.checks.map((c: {status: string}) => c.status)).toEqual(['failed', 'failed'])
+      expect(context.delivery_instruction).toContain('不能降低用户要求')
       return masterReply({ reply: explanation, questions: [] })
     }
     if (context.purpose === 'task_message') {
-      expect(context.blocker).toContain('已返工 3 轮'); expect(context.available_controls).toContain('replan')
+      expect(context.blocker).toContain('等待用户回复'); expect(context.available_controls).toContain('replan')
       return masterReply({ reply: context.message === '哪里没通过' ? '需要修正成果内容。' : '已安排本轮修正与复验，等待确认计划。',
         forward: null, control: context.message === '哪里没通过' ? null : 'replan' })
     }
-    return masterReply({ title: '修正与复验', execution: { runtime: 'agent_profiles', working_directory: h.directory,
+    return masterReply({ title: '修正与复验', revision_request: { base_hash: context.base_hash, reason: context.feedback,
+      links: [{ from: ['build', 'verify'], to: ['review'] }] }, execution: { runtime: 'agent_profiles', working_directory: h.directory,
       tools: ['native'], network_access: true, external_data: '仅合成内容', max_workers: 1 }, steps: [
       { id: 'review', role: 'verifier', title: '重新验收', acceptance: '核对选定版本', depends_on: [],
         reuse_artifact_ids: h.final.delivery!.artifacts.map(item => item.id) },
     ] })
   } }
   const orchestrator = new Orchestrator(h.store, h.engine, master, master, h.effects); clean.push(() => orchestrator.close())
-  const ticketId = h.final.work_items.find(item => item.role === 'verifier')!.id
-  h.effects.enqueue('communication', 'verification-result', { ticketId, assignmentId: h.store.tickets.get(ticketId)!.assignments.at(-1)!.id })
+  enqueueDecision(h)
   await h.effects.idle()
   expect(h.engine.taskGroup(h.id, 'local-owner').task.reply).toBe(explanation)
   orchestrator.message(h.id, { text: '哪里没通过' }, deliveryIdentity()); await h.effects.idle()
   expect(h.engine.taskGroup(h.id, 'local-owner').task).toMatchObject({ stage: 'verifying', plan_id: originalPlan.id, grant_id: originalGrant.id })
   orchestrator.message(h.id, { text: '只复验这两份成果' }, deliveryIdentity()); await h.effects.idle()
-  await vi.waitFor(() => expect(h.engine.taskGroup(h.id, 'local-owner').task.stage).toBe('awaiting_plan_approval'))
+  await vi.waitFor(() => expect(h.engine.taskGroup(h.id, 'local-owner').task.pending_revision?.stage).toBe('plan'))
   const revised = h.engine.taskGroup(h.id, 'local-owner')
-  expect(revised.plan!.steps[0]!.reuse_artifact_ids).toEqual(h.final.delivery!.artifacts.map(item => item.id))
-  expect(revised.task.grant_id).toBeUndefined(); expect(h.store.cluster.grants.get(originalGrant.id)!.revoked_at).toBeTruthy()
+  expect(revised.pending_plan!.steps[0]!.reuse_artifact_ids).toEqual(h.final.delivery!.artifacts.map(item => item.id))
+  expect(revised.task.grant_id).toBe(originalGrant.id); expect(h.store.cluster.grants.get(originalGrant.id)!.revoked_at).toBeUndefined()
   expect(h.store.cluster.groups.list()).toHaveLength(1)
 })
 it('refuses changed completed downloads, preserves historical checks and requires a new reviewed plan for changes', async () => {
-  const h = await run(), original = h.final.delivery!.artifacts[0]!
+  const h = await delivered(), original = h.final.delivery!.artifacts[0]!
   writeFileSync(join(h.directory, 'result.csv'), 'changed')
   await expect(resultText(new TaskDelivery(h.store, () => ''), h.id, original.id)).rejects.toMatchObject({ code: 'hash_mismatch' })
   const revised = h.engine.requestTaskPlan(h.id, { expected_version: h.final.task.version, feedback: '修改后重新验收' }, deliveryIdentity())
-  expect(revised.task.stage).toBe('planning'); expect(revised.delivery!.manifest).toBeUndefined()
+  expect(revised.task.stage).toBe(h.final.task.stage); expect(revised.delivery!.manifest).toEqual(h.final.delivery!.manifest)
   expect(revised.delivery!.checks).toHaveLength(2); expect(revised.delivery!.artifacts).toHaveLength(2)
-  expect(new TaskDelivery(h.store, () => '').candidates(h.id)).toEqual([])
+  expect(new TaskDelivery(h.store, () => '').candidates(h.id).map(f => f.id)).toContain(original.id)
 })
 it('invalidates acceptance when a verifier changes the reviewed file, while preserving the registered digest', async () => {
   const worker = adapter(), h = await run({ run: async (...args) => {
@@ -306,7 +333,7 @@ it('invalidates acceptance when a verifier changes the reviewed file, while pres
   const service = new TaskDelivery(h.store, () => '')
   expect(service.selectedChecks(h.final.task, service.candidates(h.id)).map(c => c.id)).toEqual([unaffected!.id])
   expect(h.final.delivery!.manifest).toBeUndefined()
-  expect(h.final.task.blocker).toContain('已变化')
+  expect(() => decideDelivery(h, h.id, 'deliver_with_issues')).toThrow(/变化|变更|副作用/)
   const artifact = h.final.delivery!.artifacts[0]!
   expect(new TaskDelivery(h.store, () => '').file(h.id, artifact.id, 'local-owner')).toMatchObject({ data: '', sha256: createHash('sha256').update('Strength,Other\n0,\n').digest('hex') })
   await expect(resultText(new TaskDelivery(h.store, () => ''), h.id, artifact.id)).rejects.toMatchObject({ code: 'hash_mismatch' })
@@ -323,7 +350,7 @@ it('preserves a legacy report and permits rework planning when its original file
   } })
   h.store.delete('cluster-delivery:' + h.id); unlinkSync(join(h.directory, 'legacy.txt'))
   const revised = h.engine.requestTaskPlan(h.id, { expected_version: h.final.task.version, feedback: '整理旧成果后补验收' }, deliveryIdentity())
-  expect(revised.task.stage).toBe('planning'); expect(revised.delivery!.manifest).toBeUndefined()
+  expect(revised.task.stage).toBe(h.final.task.stage); expect(revised.delivery!.manifest).toEqual(h.final.delivery!.manifest)
   expect(revised.delivery!.legacy_import_issues).toHaveLength(1)
   expect(h.store.memory.entries.list(h.id, '@master').some(entry => entry.kind === 'execution.snapshot' && entry.content.includes('旧工作项已结束'))).toBe(true)
 })
@@ -342,7 +369,7 @@ it.each(['codex_app_server', 'claude_cli', 'antigravity_cli', 'provider_api', 'd
     h.settings.saveAgent(id, { ...profile, runtime, model: 'controlled', expected_version: version }, deliveryIdentity())
   }
   const start = h.prepare(); h.effects.start(); await h.effects.idle()
-  expect(h.engine.taskGroup(start.task.id, 'local-owner').task.stage).toBe('completed')
+  expect(decideDelivery(h, start.task.id).task.stage).toBe('completed')
 })
 it('rechecks preserved results in a new plan and never uses acceptance records from an old plan', async () => {
   let failed = true, producerCalls = 0
@@ -353,9 +380,10 @@ it('rechecks preserved results in a new plan and never uses acceptance records f
   const started = h.prepare([{ id: 'review', role: 'verifier', title: '复验已有成果', acceptance: '重新核对确定版本', depends_on: [],
     reuse_artifact_ids: h.final.delivery!.artifacts.map(item => item.id) }], revised)
   await h.effects.idle()
-  const final = h.engine.taskGroup(started.task.id, 'local-owner')
-  expect(producerCalls).toBe(4); expect(final.task.stage).toBe('completed')
-  expect(final.delivery!.checks).toHaveLength(10)
+  const final = decideDelivery(h, started.task.id)
+  expect(producerCalls).toBe(1); expect(final.task.stage).toBe('completed')
+  expect(final.delivery!.checks.map(c => c.status)).toEqual(['failed', 'failed', 'passed', 'passed'])
+  expect(final.delivery!.manifest!.check_ids).toHaveLength(2)
   expect(final.delivery!.manifest!.check_ids.every(id => final.delivery!.checks.find(item => item.id === id)!.plan_hash === final.plan!.hash)).toBe(true)
 })
 it.each([false, true])('isolates a new plan from abandoned files and reports, including legacy unarchived state (%s)', async legacy => {
@@ -384,16 +412,16 @@ it.each([false, true])('isolates a new plan from abandoned files and reports, in
   unlinkSync(join(h.directory, 'result.csv')); unlinkSync(join(h.directory, 'notes.txt'))
   const revised = h.engine.requestTaskPlan(h.id, { expected_version: h.final.task.version, feedback: '作废扩充计划，只修改两份文档' }, deliveryIdentity())
   const history = revised.delivery!.artifacts
-  if (!legacy) expect(new TaskDelivery(h.store, () => '').candidates(h.id)).toEqual([])
+  if (!legacy) expect(new TaskDelivery(h.store, () => '').candidates(h.id)).toHaveLength(3)
   revised.task.planning!.state = 'completed'; h.store.cluster.groups.save(revised.task); next = true
-  h.prepare(undefined, revised)
+  h.prepare(newRound, revised)
   if (legacy) {
     const state = h.store.cluster.deliveries.get(h.id)!; delete state.archived_artifact_ids
     h.store.cluster.deliveries.save(h.id, state)
   }
   await h.effects.idle()
-  const final = h.engine.taskGroup(h.id, 'local-owner'), delivery = new TaskDelivery(h.store, () => '')
-  expect(final.task.stage).toBe('completed'); expect(final.delivery!.manifest!.verification).toBe('passed')
+  const final = decideDelivery(h, h.id), delivery = new TaskDelivery(h.store, () => '')
+  expect(final.task.stage).toBe('completed'); expect(final.delivery!.manifest!.verification).toBe('reported')
   expect(delivery.candidates(h.id).map(item => item.path)).toEqual(['README.md', 'model-integration.md'])
   expect(final.delivery!.manifest!.artifact_ids).toEqual(delivery.candidates(h.id).map(item => item.id))
   expect(final.delivery!.archived_artifact_ids).toEqual(expect.arrayContaining(history.map(item => item.id)))
@@ -412,15 +440,20 @@ it('reuses only explicitly selected versions and rejects unknown or foreign arti
   }
   const kept = h.final.delivery!.artifacts[0]!, dropped = h.final.delivery!.artifacts[1]!
   unlinkSync(join(h.directory, dropped.path!))
-  const plan = h.engine.saveTaskPlan(h.id, { expected_version: revised.task.version, steps: [{ id: 'review', role: 'verifier',
+  const proposed = h.engine.saveTaskPlan(h.id, { expected_version: revised.task.version,
+    revision_request: { base_hash: revised.plan!.hash, reason: '仅保留所选版本', links: [{ from: ['build', 'verify'], to: ['review'] }] }, steps: [{ id: 'review', role: 'verifier',
     title: '复验', acceptance: '核对选定版本', depends_on: [], reuse_artifact_ids: [kept.id] }] }, deliveryIdentity())
+  const plan = h.engine.approveTaskStage(h.id, { expected_version: proposed.task.version, stage: 'plan',
+    target_hash: proposed.pending_plan!.hash, execution_hash: proposed.pending_envelope!.hash, decision: 'approve' }, deliveryIdentity())
   const delivery = new TaskDelivery(h.store, () => '')
   expect(delivery.candidates(h.id).map(item => item.id)).toEqual([kept.id])
-  expect(delivery.prepare(plan.task)).toContain('缺少独立验收')
+  expect(delivery.prepare(plan.task)).toContain('总控交付决定')
+  expect(delivery.state(h.id).manifest).toBeUndefined()
+  expect(() => decideDelivery(h, h.id)).toThrow('当前阶段')
 })
-it.each(['automatic', 'legacy'] as const)('keeps missing files from a previously %s completed round out of the new round', async mode => {
+it.each(['controller', 'legacy'] as const)('keeps missing files from a previously %s completed round out of the new round', async mode => {
   let nextRound = false
-  const h = await run({ run: async (...args) => {
+  const h = await (mode === 'legacy' ? legacyCompleted : delivered)({ run: async (...args) => {
     if (!nextRound) return adapter().run(...args)
     if (args[0] !== 'verifier') {
       writeFileSync(join(args[5]!.directory, '1111.md'), '1111')
@@ -448,25 +481,31 @@ it.each(['automatic', 'legacy'] as const)('keeps missing files from a previously
     const state = h.store.cluster.deliveries.get(h.id)!; delete state.archived_artifact_ids; h.store.cluster.deliveries.save(h.id, state)
   }
   revised.task.planning!.state = 'completed'; h.store.cluster.groups.save(revised.task); nextRound = true
-  h.prepare(undefined, revised); await h.effects.idle()
-  const final = h.engine.taskGroup(h.id, 'local-owner')
+  h.prepare(newRound, revised); await h.effects.idle()
+  const final = decideDelivery(h, h.id)
   expect(final.task.stage).toBe('completed')
   expect(final.delivery!.manifest!.artifact_ids).toHaveLength(1)
   expect(final.delivery!.artifacts).toHaveLength(3)
   expect(new TaskDelivery(h.store, () => '').file(h.id, previous.id, 'local-owner').sha256).toBe(previous.sha256)
   await expect(resultText(new TaskDelivery(h.store, () => ''), h.id, previous.id)).rejects.toMatchObject({ code: 'not_found' })
 })
-it('rechecks legacy pending delivery at restart and automatically completes without launching workers', async () => {
+it('preserves a legacy pending user confirmation on restart without launching workers or the controller', async () => {
   const h = await run(), state = h.store.cluster.deliveries.get(h.id)!
-  delete state.manifest!.completed_at; h.store.cluster.deliveries.save(h.id, state)
+  state.manifest = { id: 'legacy', hash: 'sha256:' + 'a'.repeat(64), plan_hash: h.final.plan!.hash, verification: 'passed',
+    check_ids: state.checks.map(c => c.id), artifact_ids: state.artifacts.map(f => f.id), created_at: new Date().toISOString() }
+  h.store.cluster.deliveries.save(h.id, state)
   h.store.cluster.groups.save({ ...h.final.task, stage: 'awaiting_delivery_approval' })
-  const master: Reasoner = { run: async () => response({ reply: '任务已自动完成。', questions: [] }) }
+  const master: Reasoner = { run: vi.fn(async () => response({ reply: '不应调用。', questions: [] })) }
   const orchestrator = new Orchestrator(h.store, h.engine, master, master, h.effects); clean.push(() => orchestrator.close())
   orchestrator.recover(); await h.effects.idle()
   const final = h.engine.taskGroup(h.id, 'local-owner')
-  expect(final.task.stage).toBe('completed'); expect(final.delivery!.manifest!.completed_at).toBeTruthy()
-  expect(final.task.reply).toBe('任务已自动完成。'); expect(final.work_items.map(item => item.attempts)).toEqual([1, 1])
+  expect(final.task.stage).toBe('awaiting_delivery_approval'); expect(final.delivery!.manifest).toEqual(state.manifest)
+  expect(master.run).not.toHaveBeenCalled(); expect(final.work_items.map(item => item.attempts)).toEqual([1, 1])
   expect(final.approvals.filter(item => item.stage === 'delivery')).toEqual([])
+  const approved = h.engine.approveTaskStage(h.id, { expected_version: final.task.version, stage: 'delivery',
+    target_hash: state.manifest.hash, decision: 'approve' }, deliveryIdentity())
+  expect(approved.task.stage).toBe('completed')
+  expect(approved.delivery!.manifest!.confirmed_by).toBe('local-owner')
 })
 it('blocks self-acceptance even if the same member changes roles between plans', async () => {
   const h = await run(adapter('failed'))
@@ -474,11 +513,10 @@ it('blocks self-acceptance even if the same member changes roles between plans',
   revised.task.planning!.state = 'completed'; h.store.cluster.groups.save(revised.task)
   const { id: _id, version, ...profile } = h.settings.agents().find(agent => agent.id === 'executor')!
   h.settings.saveAgent('executor', { ...profile, role: 'verifier', expected_version: version }, deliveryIdentity())
-  h.prepare([{ id: 'review', role: 'verifier', agent_id: 'executor', title: '复验', acceptance: '独立检查', depends_on: [],
-    reuse_artifact_ids: h.final.delivery!.artifacts.map(item => item.id) }], revised)
-  await h.effects.idle()
+  expect(() => h.prepare([{ id: 'review', role: 'verifier', agent_id: 'executor', title: '复验', acceptance: '独立检查', depends_on: [],
+    reuse_artifact_ids: h.final.delivery!.artifacts.map(item => item.id) }], revised)).toThrow('成果制作成员不能验收自己的成果')
   const final = h.engine.taskGroup(h.id, 'local-owner')
-  expect(final.task.stage).toBe('waiting_input'); expect(final.delivery!.checks).toHaveLength(8)
+  expect(final.task.version).toBe(revised.task.version); expect(final.delivery!.checks).toHaveLength(2)
   expect(final.delivery!.manifest).toBeUndefined()
 })
 it.each(['pending', 'not_applicable', 'failed'] as const)('handles mixed passed and %s reviews', async status => {
@@ -493,14 +531,17 @@ it.each(['pending', 'not_applicable', 'failed'] as const)('handles mixed passed 
   ])
   expect(h.final.task.stage, h.final.task.blocker).toBe('verifying')
   expect(h.final.delivery!.manifest).toBeUndefined()
-  expect(h.engine.canVerify(h.id)).toBe(status !== 'failed')
-  if (status === 'failed') {
-    expect(h.final.task.blocker).toContain('返工')
-    return
-  }
-  h.engine.dispatchVerification(h.id, { expected_version: h.final.task.version }, deliveryIdentity())
+  expect(h.engine.canVerify(h.id)).toBe(true)
+  expect(() => h.engine.dispatchVerification(h.id, { expected_version: h.final.task.version }, deliveryIdentity())).toThrow('指定补验步骤')
+  const supplement = (version: number) => h.engine.dispatchVerification(h.id, { expected_version: version, step_id: 'second',
+    instruction: '重新核对排版' }, deliveryIdentity())
+  supplement(h.final.task.version)
   await h.effects.idle()
-  expect(h.engine.taskGroup(h.id, 'local-owner').task.stage).toBe('completed')
+  const result = h.engine.taskGroup(h.id, 'local-owner')
+  expect(result.task.stage).toBe('verifying')
+  expect(result.delivery!.checks.filter(c => c.status === status)).toHaveLength(2)
+  expect(() => supplement(result.task.version)).toThrow('无法补验')
+  expect(decideDelivery(h, h.id, 'deliver_with_issues').task.stage).toBe('completed')
   expect(h.engine.canVerify(h.id)).toBe(false)
 })
 
@@ -512,11 +553,11 @@ it('keeps a failed independent reviewer from being masked by a later passed revi
   const started = h.prepare([
     { id: 'build', role: 'executor', title: '制作', acceptance: '文件', depends_on: [] },
     { id: 'first', role: 'verifier', title: '检查数据', acceptance: '独立核对', depends_on: ['build'] },
-    // The second review is independent of the failed review. A dependent one must never start (A6).
+    // The two independent reports stay separately attributable.
     { id: 'second', role: 'verifier', title: '检查排版', acceptance: '独立核对', depends_on: ['build'] },
   ]); h.effects.start(); await h.effects.idle()
   const final = h.engine.taskGroup(started.task.id, 'local-owner')
-  expect(final.delivery!.checks.filter(c => c.status === 'failed')).toHaveLength(8)
+  expect(final.delivery!.checks.filter(c => c.status === 'failed')).toHaveLength(2)
   expect(final.delivery!.checks.filter(c => c.status === 'passed')).toHaveLength(2)
   expect(final.task.stage, final.task.blocker).toBe('verifying')
   expect(final.delivery!.manifest).toBeUndefined()
@@ -527,14 +568,13 @@ it('rejects ambiguous duplicate checks and escaped file paths', async () => {
   const h = await run({ run: async () => response({ state: 'ready', summary: '非法文件', delivery: { files: [{ path: '../outside.txt', name: 'outside.txt' }], checks: [] } }) })
   expect(h.final.task.stage).toBe('waiting_input'); expect(h.final.delivery!.artifacts).toEqual([])
 })
-it('rolls back automatic completion, manifest and grant revocation if the settlement cannot be saved', async () => {
-  const h = await run(adapter('failed')), state = h.store.cluster.deliveries.get(h.id)!
-  state.checks.forEach(check => { check.status = 'passed' }); h.store.cluster.deliveries.save(h.id, state)
-  h.store.cluster.groups.save({ ...h.final.task, stage: 'running' })
+it('rolls back a controller decision, manifest and grant revocation if settlement cannot be saved', async () => {
+  const h = await run(adapter('failed'))
   h.store.db.exec("CREATE TRIGGER fail_auto_completion BEFORE UPDATE ON cluster_task_group WHEN json_extract(NEW.value, '$.stage')='completed' BEGIN SELECT RAISE(ABORT, 'settlement rejected'); END;")
-  expect(() => h.engine.dispatchTaskGroup(h.id)).toThrow('settlement rejected')
+  expect(() => decideDelivery(h, h.id, 'deliver_with_issues')).toThrow('settlement rejected')
   const unchanged = h.engine.taskGroup(h.id, 'local-owner')
-  expect(unchanged.task.stage).toBe('running'); expect(unchanged.grant!.revoked_at).toBeUndefined()
+  expect(unchanged.task.stage).toBe('verifying'); expect(unchanged.grant!.revoked_at).toBeUndefined()
+  expect(unchanged.delivery!.checks).toEqual(h.final.delivery!.checks)
   expect(unchanged.delivery!.manifest).toBeUndefined()
 })
 it.each(['ask', 'auto'] as const)('preserves the explicit read-only scope for a verifier under %s permissions', async mode => {
@@ -566,11 +606,11 @@ it.each(['auto', 'full'] as const)('lets a verifier calculate hashes and write a
   const seed = h.engine.createTaskGroup({ title: '按批准权限验收', goal: '独立核对成果并生成独立验收报告', permission_mode: mode, project_id: 'delivery-project' }, deliveryIdentity())
   const started = h.prepare([...productionOnly, { id: 'verify', role: 'verifier', title: '验收', acceptance: '生成报告',
     depends_on: ['build'], write_paths: ['verification-report.md'] }], seed); h.effects.start(); await h.effects.idle()
-  expect(h.engine.taskGroup(started.task.id, 'local-owner').task.stage).toBe('completed')
+  expect(decideDelivery(h, started.task.id).task.stage).toBe('completed')
   expect(readFileSync(join(h.directory, 'verification-report.md'), 'utf8')).toContain('独立复算 SHA256')
 })
-it.each(['确认当前成果交付，完成任务', '退回当前交付'])('does not expose delivery approval controls after automatic completion: %s', async text => {
-  const h = await run()
+it.each(['确认当前成果交付，完成任务', '退回当前交付'])('does not expose delivery approval controls after a controller decision: %s', async text => {
+  const h = await delivered()
   const master: Reasoner = { run: async (_role, input) => {
     const context = JSON.parse(input)
     if (context.purpose === 'master_communication') return response({ reply: '成果已通过验收，任务完成。', questions: [] })
@@ -582,34 +622,44 @@ it.each(['确认当前成果交付，完成任务', '退回当前交付'])('does
   expect(h.engine.taskGroup(h.id, 'local-owner').task.stage).toBe('completed')
   expect(h.engine.taskGroup(h.id, 'local-owner').approvals.filter(item => item.stage === 'delivery')).toEqual([])
 })
-it('automatically queues one tool-free master reply with file snapshots when workers finish; no user message is needed', async () => {
+it('asks the controller for one decision before completion and binds that reply to the file snapshots', async () => {
   const h = deliveryHost(adapter()); clean.push(() => h.close())
   let release!: () => void, started!: () => void
   const waiting = new Promise<void>(resolve => { release = resolve }), entered = new Promise<void>(resolve => { started = resolve })
-  let calls = 0
+  let calls = 0, request: unknown, activeSession: unknown
   const master: Reasoner = { run: async (_role, input, _schema, _signal, _configuration, session) => {
-    calls++; expect(session).toBeUndefined()
-    const context = JSON.parse(input)
-    expect(context.stage).toBe('completed'); expect(context.delivery.manifest.completed_at).toBeTruthy()
+    calls++; request = JSON.parse(input); activeSession = session
     started(); await waiting
-    return response({ reply: '成果已通过独立验收，任务已完成。', questions: [] })
+    return response({ reply: '成果已通过独立验收，任务已完成。', questions: [], control: 'deliver' })
   } }
   const orchestrator = new Orchestrator(h.store, h.engine, master, master, h.effects); clean.push(() => orchestrator.close())
   const start = h.prepare(); h.effects.start(); await entered
   const id = start.task.id
-  expect(orchestrator.communicationStatus(id, 'local-owner')).toEqual({ task_id: id, kind: 'delivery', state: 'running' })
-  expect(() => orchestrator.communicationStatus(id, 'another-owner')).toThrow('只有任务所有者')
-  const completed = h.engine.taskGroup(id, 'local-owner')
-  expect(completed.task.stage).toBe('completed'); expect(completed.grant!.revoked_at).toBeTruthy()
-  h.engine.dispatchTaskGroup(id); release(); await h.effects.idle()
+  const pending = h.engine.taskGroup(id, 'local-owner')
+  try {
+    expect(orchestrator.communicationStatus(id, 'local-owner')).toEqual({ task_id: id, kind: 'delivery', state: 'running' })
+    expect(() => orchestrator.communicationStatus(id, 'another-owner')).toThrow('只有任务所有者')
+    expect(pending.task.stage).toBe('verifying'); expect(pending.grant!.revoked_at).toBeUndefined()
+    expect(pending.delivery!.manifest).toBeUndefined()
+    expect(activeSession).toBeUndefined()
+    expect(request).toMatchObject({ stage: 'verifying', source: 'delivery.decision', available_controls: expect.arrayContaining(['deliver']),
+      delivery: { artifacts: expect.arrayContaining([expect.objectContaining({ path: 'result.csv' })]),
+        checks: expect.arrayContaining([expect.objectContaining({ status: 'passed' })]) } })
+    h.engine.dispatchTaskGroup(id)
+  } finally { release() }
+  await h.effects.idle()
   expect(calls).toBe(1); expect(orchestrator.communicationStatus(id, 'local-owner')).toBeUndefined()
   const final = h.engine.taskGroup(id, 'local-owner'), entries = h.store.memory.entries.list(id, undefined, 0, 1000)
+  expect(final.task.stage).toBe('completed'); expect(final.grant!.revoked_at).toBeTruthy()
+  expect(final.delivery!.manifest!.master_decision!.action).toBe('deliver')
   expect(final.task.reply).toBe('成果已通过独立验收，任务已完成。')
   expect(entries.filter(entry => entry.kind === 'agent.reply' && !entry.scope).map(entry => entry.content)).toEqual([final.task.reply])
-  const closing = entries.find(entry => entry.key === 'communication-reply:delivery:' + final.delivery!.manifest!.hash + ':0')!
+  const closing = entries.find(entry => entry.key === 'communication-reply:decision:' + id + ':' + pending.task.version + ':0')!
   expect(entries.filter(entry => entry.file_changes_ref)).toEqual([closing])
   expect(fileChanges(h.store, id, 'local-owner', true, closing.file_changes_ref).files.some(file => file.path === 'result.csv' && file.artifact)).toBe(true)
   expect(final.work_items.map(item => item.attempts)).toEqual([1, 1])
+  orchestrator.recover(); await h.effects.idle()
+  expect(calls).toBe(1)
 })
 it.each(['解释一下这份成果', '你好', '先不要规划，只聊一下下一步'])('keeps confirmed delivery unchanged after %s without running workers again', async text => {
   const h = await run(), stages: string[] = []
@@ -621,12 +671,12 @@ it.each(['解释一下这份成果', '你好', '先不要规划，只聊一下�
       expect(context.available_controls).toEqual(['replan'])
       return response({ reply: '后续问题说明，不产生新的交付。', forward: null, control: null })
     }
-    return response({ reply: '交付已确认；保留未执行 Office 实机检查的边界。', questions: [] })
+    return response({ reply: '交付已确认，保留未执行 Office 实机检查的边界。', questions: [], control: 'deliver' })
   } }
   const orchestrator = new Orchestrator(h.store, h.engine, master, master, h.effects); clean.push(() => orchestrator.close())
-  orchestrator.recover()
+  enqueueDecision(h)
   await h.effects.idle()
-  expect(stages).toEqual(['completed'])
+  expect(stages).toEqual(['verifying'])
   expect(h.engine.taskGroup(h.id, 'local-owner').task.reply).toContain('交付已确认')
   expect(h.store.cluster.groups.get(h.id)!.ticket_ids).toEqual(h.final.task.ticket_ids)
   const closing = h.store.memory.entries.list(h.id, '', 0, 1000).find(entry => entry.file_changes_ref)!
@@ -646,7 +696,7 @@ it.each(['继续修改刚才交付的说明文件', '启动一个任务，让实
   const masterReply = (output: unknown) => ({ ...response(output), thread_id: masterThread })
   const master: Reasoner = { run: async (_role, input) => {
     const context = JSON.parse(input)
-    if (context.purpose === 'master_communication') return masterReply({ reply: '此前成果已确认交付。', questions: [] })
+    if (context.purpose === 'master_communication') return masterReply({ reply: '此前成果已确认交付。', questions: [], control: 'deliver' })
     if (context.purpose === 'task_message') {
       expect(context).toMatchObject({ stage: 'completed', mode: 'plan', message: text, available_controls: ['replan'], available_targets: [] })
       expect(context.control_instructions).toContain('已交付')
@@ -654,15 +704,17 @@ it.each(['继续修改刚才交付的说明文件', '启动一个任务，让实
     }
     expect(context.feedback).toBe(text)
     expect(context.delivery.artifacts).toEqual(confirmed.delivery!.artifacts)
-    return masterReply({ title: '下一轮工作', execution: { runtime: 'agent_profiles', working_directory: h.directory,
+    return masterReply({ title: '下一轮工作', revision_request: { base_hash: context.base_hash, reason: text,
+      links: [{ from: ['build', 'verify'], to: ['next-build', 'next-verify'] }] }, execution: { runtime: 'agent_profiles', working_directory: h.directory,
       tools: ['native'], network_access: true, external_data: '隔离合成资料', max_workers: 1 }, steps: [
       { id: 'next-build', role: 'executor', title: '处理本条要求', acceptance: text, depends_on: [] },
       { id: 'next-verify', role: 'verifier', title: '核对本轮成果', acceptance: '独立核对修改', depends_on: ['next-build'] },
     ] })
   } }
   const orchestrator = new Orchestrator(h.store, h.engine, master, master, h.effects); clean.push(() => orchestrator.close())
-  const confirmed = h.final; orchestrator.recover()
-  await h.effects.idle()
+  enqueueDecision(h); await h.effects.idle()
+  const confirmed = h.engine.taskGroup(h.id, 'local-owner')
+  expect(confirmed.task.stage).toBe('completed')
   const closing = h.store.memory.entries.list(h.id, '', 0, 1000).find(entry => entry.file_changes_ref)!
   const snapshot = fileChanges(h.store, h.id, 'local-owner', true, closing.file_changes_ref)
   const version = h.store.cluster.groups.get(h.id)!.version
@@ -675,14 +727,14 @@ it.each(['继续修改刚才交付的说明文件', '启动一个任务，让实
   await vi.waitFor(() => expect(['completed', 'failed']).toContain(h.store.cluster.groups.get(h.id)?.planning?.state))
   expect(h.store.cluster.groups.get(h.id)?.planning?.error).toBeUndefined()
   const next = h.engine.taskGroup(h.id, 'local-owner')
-  expect(next.task).toMatchObject({ id: h.id, stage: 'awaiting_plan_approval' })
+  expect(next.task).toMatchObject({ id: h.id, stage: 'completed', pending_revision: { stage: 'plan' } })
   expect(next.task.mode).toBe(confirmed.task.mode)
-  expect(next.task.grant_id).toBeUndefined(); expect(next.envelope!.id).not.toBe(confirmed.envelope!.id); expect(next.work_items).toEqual([])
-  expect(next.plan!.id).not.toBe(confirmed.plan!.id); expect(h.store.cluster.plans.count(h.id)).toBe(2)
+  expect(next.grant).toEqual(confirmed.grant); expect(next.pending_envelope!.id).not.toBe(confirmed.envelope!.id); expect(next.work_items).toEqual(confirmed.work_items)
+  expect(next.pending_plan!.id).not.toBe(confirmed.plan!.id); expect(h.store.cluster.plans.count(h.id)).toBe(2)
   expect(h.store.cluster.groups.list()).toHaveLength(1)
   expect(h.store.cluster.grants.get(confirmed.grant!.id)!.revoked_at).toBeTruthy()
   expect(next.delivery!.artifacts).toEqual(confirmed.delivery!.artifacts)
-  expect(next.delivery!.checks).toEqual(confirmed.delivery!.checks); expect(next.delivery!.manifest).toBeUndefined()
+  expect(next.delivery!.checks).toEqual(confirmed.delivery!.checks); expect(next.delivery!.manifest).toEqual(confirmed.delivery!.manifest)
   for (const ticketId of confirmed.task.ticket_ids) expect(h.store.tickets.get(ticketId)!.ended!.outcome).toBe('completed')
   expect(fileChanges(h.store, h.id, 'local-owner', true, closing.file_changes_ref)).toEqual(snapshot)
   expect(h.store.cluster.events.recent(h.id).some(event => event.type === 'conversation.replied' && event.data.id === receipt.id
@@ -690,7 +742,7 @@ it.each(['继续修改刚才交付的说明文件', '启动一个任务，让实
   expect(orchestrator.message(h.id, { text }, identity).id).toBe(receipt.id)
   expect(h.store.cluster.plans.count(h.id)).toBe(2)
   const started = h.engine.approveTaskStage(h.id, { expected_version: next.task.version, stage: 'plan',
-    target_hash: next.plan!.hash, execution_hash: next.envelope!.hash, decision: 'approve' }, deliveryIdentity())
+    target_hash: next.pending_plan!.hash, execution_hash: next.pending_envelope!.hash, decision: 'approve' }, deliveryIdentity())
   await h.effects.idle()
   const final = h.engine.taskGroup(h.id, 'local-owner')
   expect(final.task.stage).toBe('completed')
@@ -700,8 +752,8 @@ it.each(['继续修改刚才交付的说明文件', '启动一个任务，让实
   expect(final.delivery!.manifest!.hash).not.toBe(confirmed.delivery!.manifest!.hash)
   expect(fileChanges(h.store, h.id, 'local-owner', true, closing.file_changes_ref)).toEqual(snapshot)
 })
-it('recovers a queued completion receipt from SQLite and does not repeat a delivered receipt', async () => {
-  const h = await run(); let calls = 0
+it('recovers a legacy completion receipt from SQLite and does not repeat a delivered receipt', async () => {
+  const h = await legacyCompleted(); let calls = 0
   const master: Reasoner = { run: async (_role, input) => {
     calls++; expect(JSON.parse(input).stage).toBe('completed')
     return response({ reply: '恢复后的交付收尾汇报。', questions: [] })
@@ -717,8 +769,8 @@ it('recovers a queued completion receipt from SQLite and does not repeat a deliv
   restored.recover(); await effects.idle()
   expect(calls).toBe(1)
 })
-it('shows a completion-report failure in chat while preserving confirmed delivery and not retrying the model', async () => {
-  const h = await run(); let calls = 0
+it('shows a legacy completion-report failure in chat while preserving confirmed delivery and not retrying the model', async () => {
+  const h = await legacyCompleted(); let calls = 0
   const master: Reasoner = { run: async () => { calls++; throw new Error('AGY 合成收尾超时') } }
   const orchestrator = new Orchestrator(h.store, h.engine, master, master, h.effects); clean.push(() => orchestrator.close())
   const done = h.final; orchestrator.recover()
@@ -734,7 +786,7 @@ it('shows a completion-report failure in chat while preserving confirmed deliver
   await h.effects.idle(); expect(calls).toBe(1)
 })
 it('retries only the latest failed delivery summary, coalesces double clicks, and retains the manifest', async () => {
-  const h = await run(), done = h.final, original = structuredClone(done.delivery!.manifest!)
+  const h = await legacyCompleted(), done = h.final, original = structuredClone(done.delivery!.manifest!)
   const calls = vi.fn<Reasoner['run']>(async () => { throw new Error('synthetic') })
   const master: Reasoner = { run: calls }
   const o = new Orchestrator(h.store, h.engine, master, master, h.effects); clean.push(() => o.close())
@@ -757,7 +809,7 @@ it('retries only the latest failed delivery summary, coalesces double clicks, an
   expect(h.engine.taskGroup(h.id,'local-owner').task.reply).toBe('交付汇报成功')
 })
 it.each(['deleted', 'replaced_manifest'] as const)('rejects a queued completion notice after its task or delivery snapshot is %s', async change => {
-  const h = await run(); let calls = 0
+  const h = await legacyCompleted(); let calls = 0
   const master: Reasoner = { run: async () => { calls++; return response({ reply: '失效回包' }) } }
   const orchestrator = new Orchestrator(h.store, h.engine, master, master, h.effects); clean.push(() => orchestrator.close())
   const done = h.final; orchestrator.recover()

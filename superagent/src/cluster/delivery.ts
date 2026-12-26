@@ -1,17 +1,20 @@
 /** Host-owned path versions, provenance and acceptance gates. Ready never proves acceptance. */
 import { createHash, randomUUID } from 'node:crypto'
-import { independentVerification } from './model.ts'
+import { checkReviewTargets, emptyReview, rejectReference } from './verification-scope.ts'
+import { independentVerification, writePaths, type ExecutionEnvelope } from './model.ts'
 import { extname } from 'node:path'
 import type { Repositories } from '../core/ports.ts'
 import type { Ticket } from '../core/model.ts'
 import { ClusterError, type TaskGroup } from './model.ts'
 import { DeliveryOutputSchema, type DeliveryArtifact, type DeliveryFile, type TaskDeliveryState, type DeliveryOutput } from './delivery-model.ts'
-import { currentTarget, evaluateAcceptance } from './acceptance.ts'
-import { rounds } from './branch-scheduling.ts'
+import { currentTarget, evaluateAcceptance, previousFailures, verifiedPartial } from './acceptance.ts'
+import { matchesProposal, spent, verificationRound, type SupplementProposal } from './verification-round.ts'
+import { currentEvidence, currentTicket } from './continuity.ts'
+import { readiness, rounds, stalled } from './branch-scheduling.ts'
 import type { VerificationWindow } from './verification-window.ts'
 import { localFile } from './visuals.ts'
 import type { VisualBlock } from './visual-model.ts'
-import { fileError, fileIdentity, fileObjectId, fileRootId, fingerprint, locateFile, normalizeFilePath, workingFile, type FileState } from './file-storage.ts'
+import { fileError, fileIdentity, fileObjectId, fileRootId, fingerprint, isWithin, locateFile, normalizeFilePath, workingFile, type FileState } from './file-storage.ts'
 import { projectHostPath, projectRuntimePath, projectFileScope, pathsOverlap } from './file-handoff.ts'
 import type { PlanStep } from './model.ts'
 import { readHandoff, stableRead } from './stable-read.ts'
@@ -37,11 +40,31 @@ export class TaskDelivery {
     if (plan) {
       const reused = new Set(plan.steps.flatMap(step => step.reuse_artifact_ids ?? []))
       state.archived_artifact_ids = [...new Set([...state.archived_artifact_ids ?? [],
-        ...state.artifacts.filter(item => item.plan_hash !== plan.hash && !reused.has(item.id)).map(item => item.id)])]
+        ...state.artifacts.filter(item => !currentEvidence(group, plan.hash, item) && !reused.has(item.id)).map(item => item.id)])]
     }
     return state
   }
   private save(id: string, state: TaskDeliveryState) { this.repo.cluster!.deliveries.save(id, state) }
+  /** Part of the version switch transaction. Never relabel an old check or move an old ticket. */
+  revise(group: TaskGroup, reused: string[]) {
+    const state = this.repo.cluster!.deliveries.get(group.id)
+    if (!state) return
+    const plan = this.repo.cluster!.plans.get(group.plan_id!)!
+    for (const id of group.ticket_ids) {
+      const current = this.repo.tickets.get(id)
+      if (!currentTicket(group, plan.hash, current) || current.cluster.supplement) continue
+      const previousId = plan.prior_tickets?.[current.cluster.stepId]
+      const prior = previousId && this.repo.tickets.get(previousId)
+      if (prior && prior.id !== id && prior.cluster?.taskGroupId === group.id && prior.cluster.stepId === current.cluster.stepId)
+        (state.previous_tickets ??= {})[id] = prior.id
+    }
+    state.archived_artifact_ids = state.artifacts.filter(file =>
+      !currentEvidence(group, plan.hash, file) && !reused.includes(file.id)).map(file => file.id)
+    if (state.manifest) (state.previous_manifests ??= []).push(state.manifest)
+    delete state.manifest
+    delete state.rejection
+    this.save(group.id, state)
+  }
   invalidate(id: string, newRound = false, reused: string[] = []): void {
     const state = this.state(id)
     if (newRound) state.archived_artifact_ids = state.artifacts.filter(item => !reused.includes(item.id)).map(item => item.id)
@@ -75,8 +98,8 @@ export class TaskDelivery {
     const assignment = ticket.assignments.at(-1)!
     if (assignment.id !== assignmentId || (legacy ? ticket.ended?.outcome !== 'completed' : !!ticket.ended) || group.plan_id === undefined) throw new ClusterError(409, 'delivery_source_expired', '成果来源工作项已失效。')
     const envelope = this.repo.cluster!.envelopes.get(group.envelope_id!)!
-    if (cluster.planHash !== this.repo.cluster!.plans.get(group.plan_id)?.hash || envelope?.plan_hash !== cluster.planHash
-      || !group.ticket_ids.includes(ticket.id)) throw new ClusterError(409, 'delivery_source_expired', '计划或执行范围已变化。')
+    if (!envelope || envelope.plan_hash !== this.repo.cluster!.plans.get(group.plan_id)?.hash
+      || !currentTicket(group, envelope.plan_hash, ticket)) throw new ClusterError(409, 'delivery_source_expired', '计划或执行范围已变化。')
     const agent = cluster.supplement?.binding.configuration.agent ?? envelope.bindings?.find(item => item.step_id === cluster.stepId)?.configuration.agent
     if (!agent) throw new ClusterError(409, 'delivery_binding_missing', '缺少成果来源的 Agent 配置。')
     const state = this.state(group.id), structured = output.delivery === undefined ? undefined : DeliveryOutputSchema.parse(output.delivery)
@@ -85,7 +108,7 @@ export class TaskDelivery {
       if (agent.role !== 'verifier') throw new ClusterError(409, 'verification_role_required', '独立验收必须来自已绑定的验证成员。')
       if (structured?.files.length) throw new ClusterError(400, 'verifier_changed_artifacts', '验证角色应提交验收记录，不能同时制作交付成果。')
       if (state.receipts?.some(r => r.assignment_id === assignmentId)) return
-      this.captureReview(group, ticket, step, agent.id, state, structured, output.verification)
+      this.captureReview(group, ticket, step, agent.id, state, output.summary, structured, output.verification)
     } else {
       if (state.artifacts.some(item => item.assignment_id === assignmentId)) return
       if (structured && (structured.checks.length || structured.scenarios?.length || structured.incident_reviews?.length
@@ -96,6 +119,8 @@ export class TaskDelivery {
           name: block.name, artifact_id: block.artifact_id }] : [])
       if (files.length > 24) throw new ClusterError(400, 'delivery_limit', '单次成果最多 24 个文件。')
       const retained = this.unchangedOutputs(ticket)
+      const previousId = state.previous_tickets?.[ticket.id]
+      const previous = previousId ? this.repo.tickets.get(previousId) : undefined
       const sources = files.length || retained.length ? files : [{ path: '', name: ticket.title + '.txt' }]
       for (const source of sources) {
         // Replaying the same native result must not make new versions or replace verification evidence.
@@ -112,8 +137,15 @@ export class TaskDelivery {
         const sourceKey = file.path.toLowerCase() || (resource ? `inline:${source.name.toLowerCase()}` : `report:${ticket.id}`)
         if (retained.some(a => a.source_key === sourceKey)) continue
         if (state.artifacts.some(item => item.assignment_id === assignmentId && item.source_key === sourceKey)) continue
+        const prior = state.artifacts.findLast(item => {
+          const owner = item.ticket_id === ticket.id ? ticket : item.ticket_id === previous?.id ? previous : undefined
+          return owner && item.plan_hash === owner.cluster?.planHash &&
+            (item.source_key === sourceKey || sourceKey === 'report:' + ticket.id && item.source_key === 'report:' + owner.id) &&
+            owner.assignments.some(a => a.id === item.assignment_id && a.report?.state === 'ready')
+        })
         const artifact: DeliveryArtifact = { id: randomUUID(), name: source.name, source_key: sourceKey, ...(file.path ? { path: file.path } : {}),
-          revision: 1 + state.artifacts.filter(item => item.source_key === sourceKey).length,
+          ...(prior && { replaces: prior.id }),
+          revision: 1 + Math.max(prior?.revision ?? 0, state.artifacts.filter(item => item.source_key === sourceKey).length),
           sha256: registered?.sha256 ?? sha(file.data), bytes: registered?.bytes ?? file.data.length, media_type: office[extname(source.path).toLowerCase()] ?? file.mediaType,
           ...(location ? { file: { root_id: fileRootId(envelope.working_directory!, 'project'), relative_path: location.relative_path, state: 'ready' as const, object_id, observed_identity: fileIdentity(location.path) } } : {}),
           ticket_id: ticket.id, assignment_id: assignmentId, agent_id: agent.id, plan_hash: cluster.planHash, created_at: this.now() }
@@ -123,24 +155,63 @@ export class TaskDelivery {
     }
     delete state.manifest; this.save(group.id, state)
   }
+  /** Preserve host observations independently of the worker's registration transaction.
+   * This never creates a receipt, scenario, verdict or other evidence of success. */
+  recordIncidents(ticketId: string, assignmentId: string, window: VerificationWindow) {
+    if (!window.incidents.length) return
+    const ticket = this.repo.tickets.get(ticketId), link = ticket?.cluster
+    if (!ticket || !link || ticket.ended || ticket.assignments.at(-1)?.id !== assignmentId) return
+    const group = this.repo.cluster!.groups.get(link.taskGroupId)
+    if (!group) return
+    const grant = group.grant_id && this.repo.cluster!.grants.get(group.grant_id)
+    if (!grant || grant.revoked_at || grant.task_group_id !== group.id || !currentTicket(group, grant.plan_hash, ticket)
+      || this.repo.cluster!.plans.get(group.plan_id!)?.hash !== grant.plan_hash) return
+    const envelope = this.repo.cluster!.envelopes.get(group.envelope_id!)!
+    const agent = (link.supplement?.binding ?? envelope?.bindings?.find(b => b.step_id === link.stepId))?.configuration.agent
+    if (!agent || agent.role !== 'verifier' || envelope?.plan_hash !== grant.plan_hash || envelope.hash !== grant.envelope_hash) return
+    const state = this.state(group.id)
+    if (state.incidents?.some(i => i.assignment_id === assignmentId)) return
+    for (const event of window.incidents) (state.incidents ??= []).push({ ...event, id: randomUUID(),
+      ticket_id: ticketId, assignment_id: assignmentId, agent_id: agent.id, plan_hash: link.planHash, created_at: this.now() })
+    delete state.manifest
+    this.save(group.id, state)
+  }
   private captureReview(group: TaskGroup, ticket: Ticket, step: PlanStep, agent: string, state: TaskDeliveryState,
-    output?: DeliveryOutput, window?: VerificationWindow) {
+    summary: string, output?: DeliveryOutput, window?: VerificationWindow) {
     // The dispatcher constructs the window outside the model's strict output envelope.
-    const inputs = window?.inputs ?? this.inputs(group.id, step)
-    const current = new Set(this.candidates(group.id).map(file => file.id))
+    const inputs = window?.inputs ?? this.reviewInputs(group, ticket, step, this.repo.cluster!.envelopes.get(group.envelope_id!)!)
+    const plan = this.repo.cluster!.plans.get(group.plan_id!)!
+    const candidates = this.candidates(group.id)
+    const current = new Set(candidates.map(file => file.id))
+    const supplement = ticket.cluster!.supplement, targets = supplement?.target_ids
+    if (supplement?.round && !this.supplementProposals(group, ticket.id).some(p => matchesProposal(supplement, p)))
+      throw new ClusterError(409, 'verification_scope', '原验收轮次或实际交接版本已变化。')
+    if (targets && (inputs.length !== targets.length || targets.some(id => !inputs.some(file =>
+      file.id === currentTarget(id, step, state, inputs))))) throw new ClusterError(409, 'verification_scope', '补验对象与指定范围不一致。')
     const reasons = new Map(window?.review.map(r => [r.artifact_id, r.reason]))
+    const partial = window?.report_state === 'blocked' || window?.report_state === 'failed'
+    const repairing = !partial && !window?.review_reason && !!ticket.assignments.at(-1)?.reworkFeedback
     const source = () => ({ id: randomUUID(), ticket_id: ticket.id, assignment_id: ticket.assignments.at(-1)!.id,
       agent_id: agent, plan_hash: ticket.cluster!.planHash, created_at: this.now() })
     const scope = () => new ClusterError(409, 'verification_scope', '工作项验收引用没有当前计划的交接授权或版本不匹配。')
+    for (const check of output?.checks ?? []) rejectReference(step, check.artifact_id)
+    for (const fact of output?.scenarios ?? []) for (const id of fact.artifact_ids) rejectReference(step, id)
+    // A retained, authorized verifier may finish after an upstream replacement. Only
+    // preserve its exact host handoff; do not credit a result against replacement bytes.
+    const attempt = ticket.assignments.at(-1)!
+    const historical = window && group.pending_inputs?.includes(ticket.id) && attempt.native?.execution &&
+      attempt.native.execution.plan_id !== plan.id ? attempt.input_artifact_ids : undefined
     const allowed = new Map(inputs.map(frozen => {
+      rejectReference(step, frozen.id)
       const file = state.artifacts.find(f => f.id === frozen.id)
       if (!file || file.assignment_id !== frozen.assignment_id || file.plan_hash !== frozen.plan_hash || file.sha256 !== frozen.sha256
         || file.revision !== frozen.revision || file.ticket_id !== frozen.ticket_id
-        || file.plan_hash !== ticket.cluster!.planHash && !step.reuse_artifact_ids?.includes(file.id) && !ticket.cluster!.supplement) throw scope()
-      if ((file.agent_id === agent || file.ticket_id === ticket.id) &&
-        (output?.checks.some(c => c.artifact_id === file.id) || output?.scenarios?.some(s => s.artifact_ids.includes(file.id))))
-        throw new ClusterError(409, 'verification_not_independent', '成果制作成员不能验收自己的成果。')
-      if (!current.has(file.id) || file.file?.invalidated_at !== undefined) reasons.set(file.id, '交接版本已变化，需复核当前登记成果')
+        || !currentEvidence(group, plan.hash, file) && !step.reuse_artifact_ids?.includes(file.id) && !ticket.cluster!.supplement &&
+          !historical?.includes(file.id)) throw scope()
+      checkReviewTargets(step, agent, ticket.id, [file])
+      if (!current.has(file.id) || file.file?.invalidated_at !== undefined ||
+          historical?.includes(file.id) && !currentEvidence(group, plan.hash, file) && !step.reuse_artifact_ids?.includes(file.id))
+        reasons.set(file.id, '交接版本已变化，需复核当前登记成果')
       else if (file.path) {
         try { this.assertUnchanged(group, file) }
         catch (error) { reasons.set(file.id, fileError(error).message) }
@@ -151,8 +222,12 @@ export class TaskDelivery {
     state.artifacts = this.state(group.id).artifacts
     const prior = (id: string) => state.checks.find(c => c.id === id && c.ticket_id === ticket.id &&
       c.plan_hash === ticket.cluster!.planHash && c.status === 'passed' && !c.review_reason &&
-      ticket.assignments.some(a => a.id === c.assignment_id && a.state === 'ended' && a.report?.state === 'ready'))
+      ticket.assignments.some(a => a.id === c.assignment_id && a.state === 'ended' && (a.report?.state === 'ready' ||
+        repairing && verifiedPartial(ticket, state.receipts?.find(r => r.assignment_id === a.id)))))
     const kept = new Set<string>()
+    const previous = previousFailures(state, ticket.id, step, candidates, [...allowed.keys()],
+      group.recovery_sources?.[supplement?.round?.ticket_id ?? ticket.id], supplement?.round,
+      supplement?.round && this.repo.tickets.get(supplement.round.ticket_id))
     for (const id of output?.retained_check_ids ?? []) {
       const check = prior(id)
       if (!check || kept.has(id) || allowed.get(check.artifact_id)?.sha256 !== check.sha256
@@ -162,14 +237,27 @@ export class TaskDelivery {
     for (const check of output?.checks ?? []) {
       const file = allowed.get(check.artifact_id)
       if (!file) throw scope()
-      if (file.sha256 !== check.sha256) throw new ClusterError(409, 'verification_version_conflict', '验收记录未对应交接成果版本。')
+      if (file.sha256 !== check.sha256) {
+        if (!partial) throw new ClusterError(409, 'verification_version_conflict', '验收记录未对应交接成果版本。')
+        reasons.set(file.id, '验收记录未对应交接成果版本。')
+      }
       if (check.review_of) {
         const old = prior(check.review_of.check_id), original = state.artifacts.find(f => f.id === old?.artifact_id)
         if (!old || !original || !original.source_key || original.source_key !== file.source_key || file.revision <= original.revision
           || old.sha256 !== original.sha256 || check.status !== 'passed' || original.ticket_id !== file.ticket_id
           || state.checks.some(c => c.plan_hash === old.plan_hash && c.artifact_id === original.id && c.status === 'failed')) throw scope()
       }
-      state.checks.push({ ...check, ...source(), review_reason: reasons.get(file.id) })
+      let review_reason = window?.review_reason ?? reasons.get(file.id)
+      const resolves = repairing && !review_reason && check.status === 'passed' && !check.review_of
+        ? state.checks.filter(old => old.ticket_id === ticket.id && old.status === 'failed' && !old.review_reason
+          && (check.resolution || old.artifact_id !== file.id)
+          && currentTarget(old.artifact_id, step, state, candidates) === file.id).map(c => c.id) : []
+      if (!review_reason && !partial && check.status === 'passed') {
+        const old = previous.checks.filter(c => currentTarget(c.artifact_id, step, state, candidates) === file.id)
+        if (old.length && (!check.resolution || check.review_of)) review_reason = '原失败检查需独立复验并说明解决依据。'
+        else resolves.push(...old.map(c => c.id))
+      }
+      state.checks.push({ ...check, ...source(), review_reason, ...(resolves.length && { resolves }) })
     }
     for (const result of output?.scenarios ?? []) {
       if (!step.acceptance_items?.some(item => item.id === result.item_id) || result.artifact_ids.some(id => !allowed.has(id))) throw scope()
@@ -178,12 +266,34 @@ export class TaskDelivery {
         const origin = this.scenarioInputs(group, result.item_id)
         if (result.artifact_ids.some(id => !origin.includes(id))) throw scope()
       }
-      const review_reason = result.artifact_ids.map(id => reasons.get(id)).find(Boolean)
-      ;(state.scenarios ??= []).push({ ...result, ...source(), review_reason })
+      let review_reason = window?.review_reason ?? result.artifact_ids.map(id => reasons.get(id)).find(Boolean)
+      const required = step.acceptance_items!.find(item => item.id === result.item_id)!.required_environment
+      const covered = !required || result.environment === required || required === 'real' && result.environment === 'device'
+      const counterexamples = (state.scenarios ?? []).filter(old => old.ticket_id === ticket.id &&
+        old.item_id === result.item_id && old.status === 'failed' && !old.review_reason)
+      const resolves = repairing && !review_reason && result.status === 'passed' && covered
+        ? counterexamples.filter(old => (result.resolution || old.artifact_ids.some(id => !current.has(id)) &&
+          old.input === result.input && old.expected === result.expected && old.actual !== result.actual) &&
+          old.artifact_ids.every(id => result.artifact_ids.includes(currentTarget(id, step, state, candidates)))).map(s => s.id) : []
+      if (!review_reason && result.status === 'passed' && resolves.length !== counterexamples.length)
+        review_reason = '原反例、联合输入或修复依据尚未核实，不能覆盖历史失败。'
+      if (!review_reason && !partial && result.status === 'passed') {
+        const old = previous.scenarios.filter(s => s.item_id === result.item_id)
+        if (old.length && (!result.resolution || !covered ||
+          supplement?.round && result.artifact_ids.some(id => previous.checks.some(c =>
+            currentTarget(c.artifact_id, step, state, candidates) === id &&
+            !state.checks.some(next => next.assignment_id === ticket.assignments.at(-1)!.id &&
+              !next.review_reason && next.resolves?.includes(c.id)))) ||
+          old.some(s => s.artifact_ids.some(id => !result.artifact_ids.includes(currentTarget(id, step, state, candidates))))))
+          review_reason = '旧版失败场景需完整复验原联合输入，说明如何解决原问题。'
+        else resolves.push(...old.map(s => s.id))
+      }
+      ;(state.scenarios ??= []).push({ ...result, ...source(), review_reason, ...(resolves.length && { resolves }) })
     }
     for (const review of output?.incident_reviews ?? []) {
       const incident = state.incidents?.find(i => i.id === review.incident_id)
-      if (!incident || incident.plan_hash !== ticket.cluster!.planHash || incident.kind !== 'unresolved'
+      if (!incident || !currentEvidence(group, plan.hash, incident) || incident.kind !== 'unresolved'
+        || supplement?.round && !supplement.round.incident_ids.includes(incident.id)
         || !ticket.cluster!.supplement || !output?.checks.length || output.checks.some(c => c.status !== 'passed' || reasons.has(c.artifact_id))
         || incident.affected_ids?.some(id => !output.checks.some(c => {
           const previous = state.artifacts.find(f => f.id === id), next = allowed.get(c.artifact_id)
@@ -191,10 +301,14 @@ export class TaskDelivery {
             next.ticket_id === previous.ticket_id && next.plan_hash === previous.plan_hash && next.revision > previous.revision
         }))) throw scope()
     }
-    for (const event of window?.incidents ?? []) (state.incidents ??= []).push({ ...event, ...source() })
+    if (!state.incidents?.some(i => i.assignment_id === ticket.assignments.at(-1)!.id))
+      for (const event of window?.incidents ?? []) (state.incidents ??= []).push({ ...event, ...source() })
     const versions = inputs.map(({ id, sha256, revision, plan_hash, ticket_id, assignment_id }) =>
       ({ artifact_id: id, sha256, revision, plan_hash, ticket_id, assignment_id }))
     ;(state.receipts ??= []).push({ ...source(), inputs: versions, retained_check_ids: [...kept],
+      raw_report: { summary, delivery: structuredClone(output) },
+      ...(supplement?.round && { supplement_for: { ticket_id: supplement.round.ticket_id, assignment_id: supplement.round.assignment_id } }),
+      report_state: window?.report_state, review_reason: window?.review_reason,
       runtime_changes: output?.runtime_changes, incident_reviews: output?.incident_reviews })
   }
   importLegacy(group: TaskGroup): void {
@@ -313,33 +427,68 @@ export class TaskDelivery {
       this.save(taskId, state)
     }
   }
+  references(taskId: string, step: PlanStep): DeliveryArtifact[] {
+    return this.historical(taskId, step.reference_artifact_ids)
+  }
+  private historical(taskId: string, ids?: string[]) {
+    if (!ids?.length) return []
+    const state = this.state(taskId)
+    return ids.map(id => {
+      const file = state.artifacts.find(f => f.id === id)
+      if (!file || file.file?.invalidated_at !== undefined)
+        throw new ClusterError(409, 'delivery_reuse_invalid', '指定历史版本缺失或已失效，请重新核对。')
+      return file
+    })
+  }
+  reviewInputs(group: TaskGroup, ticket: Ticket, step: PlanStep, envelope: ExecutionEnvelope) {
+    const supplement = ticket.cluster!.supplement
+    const agent = (supplement?.binding ?? envelope.bindings?.find(b => b.step_id === step.id))?.configuration.agent
+    if (agent?.role !== 'verifier' || step.agent_id && step.agent_id !== agent.id)
+      throw new ClusterError(409, 'verification_role_required', '独立验收必须来自计划绑定的验证成员。')
+    let files: DeliveryArtifact[]
+    if (supplement) {
+      const proposal = this.supplementProposals(group, ticket.id).find(p => matchesProposal(supplement, p))
+      if (!proposal)
+        throw new ClusterError(409, 'verification_duplicate', '原验收尚未完成、已覆盖该项或已有补验，请核对现有计划和回执。')
+      files = proposal.targets
+    } else files = this.inputs(group.id, step)
+    if (!files.length) throw emptyReview(step)
+    checkReviewTargets(step, agent.id, ticket.id, files)
+    return files
+  }
   inputs(taskId: string, step: PlanStep): DeliveryArtifact[] {
-    const group = this.repo.cluster!.groups.get(taskId)!, plan = this.repo.cluster!.plans.get(group.plan_id!)!, state = this.state(taskId)
+    return this.resolveInputs(taskId, step, false)
+  }
+  private resolveInputs(taskId: string, step: PlanStep, planned: boolean): DeliveryArtifact[] {
+    const group = this.repo.cluster!.groups.get(taskId)!, plan = this.repo.cluster!.plans.get(group.plan_id!)!
     const sourceStep = (file: DeliveryArtifact) => this.repo.tickets.get(file.ticket_id)?.cluster?.stepId
     const upstream = new Set<string>()
     const visit = (id: string) => { for (const dependency of plan.steps.find(item => item.id === id)?.depends_on ?? []) if (!upstream.has(dependency)) { upstream.add(dependency); visit(dependency) } }
     visit(step.id)
-    const requested = step.input_files, candidates = this.candidates(taskId)
-    const files = requested ? requested.map(input => {
+    const requested = step.input_files, candidates = this.candidates(taskId).filter(f => !step.reference_artifact_ids?.includes(f.id))
+    const files = requested ? requested.flatMap(input => {
       const expected = normalizeFilePath(input.path).toLowerCase()
-      const file = candidates.findLast(file => file.plan_hash === plan.hash && sourceStep(file) === input.from_step && file.path?.toLowerCase() === expected)
+      const file = candidates.findLast(file => currentEvidence(group, plan.hash, file) && sourceStep(file) === input.from_step && file.path?.toLowerCase() === expected)
+      if (!file && planned) return []
       if (!file) throw new ClusterError(409, 'handoff_not_ready', `上游尚未登记输入文件“${input.path}”。`)
       return file
-    }) : candidates.filter(file => independentVerification(step) || upstream.has(sourceStep(file) ?? ''))
+    }) : candidates.filter(file => currentEvidence(group, plan.hash, file) &&
+      (independentVerification(step) || upstream.has(sourceStep(file) ?? '')))
     // Structured plans always specify input_files. Summary snapshots have no path to put in it.
     if (requested && independentVerification(step)) files.push(...candidates.filter(file =>
-      !file.path && file.source_key === 'report:' + file.ticket_id && file.plan_hash === plan.hash &&
+      !file.path && file.source_key === 'report:' + file.ticket_id && currentEvidence(group, plan.hash, file) &&
       group.ticket_ids.includes(file.ticket_id) && step.depends_on.includes(sourceStep(file) ?? '')))
-    const selected = [...new Map([...files, ...state.artifacts.filter(file => step.reuse_artifact_ids?.includes(file.id))].map(file => [file.id, file])).values()]
-    if (selected.length > 100) throw new ClusterError(409, 'budget_exhausted', '交接文件过多，请在计划中明确本步骤需要的输入文件。')
+    const selected = [...new Map([...files, ...this.historical(taskId, step.reuse_artifact_ids)].map(file => [file.id, file])).values()]
+    if (selected.length + (step.reference_artifact_ids?.length ?? 0) > 100) throw new ClusterError(409, 'budget_exhausted', '交接文件过多，请在计划中明确本步骤需要的输入文件。')
     return selected
   }
   async handoff(taskId: string, step: PlanStep, signal?: AbortSignal, files = this.inputs(taskId, step)) {
     const group = this.repo.cluster!.groups.get(taskId)!, envelope = this.repo.cluster!.envelopes.get(group.envelope_id!)!
+    if (files.length > 100) throw new ClusterError(409, 'budget_exhausted', '交接文件过多，请拆分工作项。')
     const receipts = []
     for (const file of files) {
       const source = this.repo.tickets.get(file.ticket_id)
-      if (!this.completedSource(source, file) || file.plan_hash !== source?.cluster?.planHash)
+      if (!this.completedSource(source, file) || file.plan_hash !== source?.cluster?.planHash || source.cluster.taskGroupId !== taskId)
         throw new ClusterError(409, 'handoff_not_ready', '来源工作项未正常结束，残留文件不能作为交接输入。')
       let observed: Awaited<ReturnType<typeof readHandoff>> | undefined
       if (file.file) {
@@ -372,7 +521,8 @@ export class TaskDelivery {
     const state = this.state(taskId), manifest = state.manifest, checks = this.validChecks(group)
     if (requireAccepted && file.file?.state === 'missing') throw new ClusterError(404, 'not_found', '原路径文件已移除。')
     if (requireAccepted && file.file?.state === 'dirty' && file.file.error_code === 'hash_mismatch') throw new ClusterError(409, 'hash_mismatch', '磁盘文件已变更，当前内容未沿用旧验收。')
-    const accepted = file.file?.invalidated_at === undefined && !['dirty', 'missing', 'checking'].includes(file.file?.state ?? '') && manifest?.verification !== 'not_requested' && manifest?.artifact_ids.includes(id)
+    const accepted = !checks.some(c => c.artifact_id === id && c.status === 'failed') &&
+      file.file?.invalidated_at === undefined && !['dirty', 'missing', 'checking'].includes(file.file?.state ?? '') && manifest?.verification !== 'not_requested' && manifest?.verification !== 'reported' && manifest?.artifact_ids.includes(id)
       && manifest.plan_hash === this.repo.cluster!.plans.get(group.plan_id!)?.hash
       && manifest.check_ids.some(checkId => checks.some(check => check.id === checkId && check.artifact_id === id && check.sha256 === file.sha256 && check.status === 'passed'))
     if (requireAccepted && !accepted) throw new ClusterError(409, 'verification_required', '此版本没有当前有效的验收清单，不能作为已验收版本下载。')
@@ -404,17 +554,87 @@ export class TaskDelivery {
       throw failure
     }
   }
-  needsVerification(group: TaskGroup) {
-    const files = this.candidates(group.id), result = this.assess(group, files), checks = result.selected
-    if (result.failures.length || !files.length) return false
-    for (const file of files) {
-      const source = this.repo.tickets.get(file.ticket_id)
-      if (!this.completedSource(source, file) || file.file?.invalidated_at !== undefined || file.file?.error_code === 'editing'
-        || checks.some(c => c.artifact_id === file.id && c.sha256 === file.sha256 && c.status === 'failed')) return false
-      if (file.path) this.assertUnchanged(group, file)
+  /** Re-evaluate a recorded hold without refreshing files or mutating the queue. */
+  hasAcceptanceHold(group: TaskGroup, sourceId?: string) {
+    const recorded = group.blocked_items?.filter(b => b.kind === 'acceptance' && (!sourceId || b.ticket_id === sourceId))
+    if (!recorded?.length) return false
+    const plan = this.repo.cluster!.plans.get(group.plan_id!)!
+    const tickets = group.ticket_ids.map(id => this.repo.tickets.get(id)!)
+    return tickets.some(t => !t.ended && !t.cluster?.supplement && !stalled(t) &&
+      readiness(group, plan, tickets, this, t, false).holds.some(hold => recorded.some(b => b.ticket_id === hold.ticket_id)))
+  }
+  needsResult(group: TaskGroup, ticketId: string) {
+    if (group.stage === 'verifying' || group.stage === 'awaiting_delivery_approval') return true
+    if (group.stage !== 'waiting_input') return false
+    const source = this.repo.tickets.get(ticketId)?.cluster
+    if (!source) return false
+    // If the supplement itself leaves the original dependency blocked, explain
+    // the remaining gap once. The original successful receipt is now obsolete.
+    if (source.supplement) {
+      const round = source.supplement.round
+      if (!round) return this.hasAcceptanceHold(group)
+      return this.repo.tickets.get(round.ticket_id)?.assignments.at(-1)?.id === round.assignment_id &&
+        this.hasAcceptanceHold(group, round.ticket_id)
     }
-    return !!result.incidents.length || result.stages.some(s => s.conclusion !== 'passed') ||
-      checks.some(c => c.status !== 'passed') || files.some(file => !checks.some(c => c.artifact_id === file.id))
+    if (!this.hasAcceptanceHold(group, ticketId)) return false
+    return !group.ticket_ids.some(id => {
+      const t = this.repo.tickets.get(id)
+      const supplement = t?.cluster?.supplement
+      return supplement?.round ? supplement.round.ticket_id === ticketId &&
+        supplement.round.assignment_id === this.repo.tickets.get(ticketId)?.assignments.at(-1)?.id :
+        supplement?.step.depends_on.includes(source.stepId)
+    })
+  }
+  supplementTargets(group: TaskGroup): DeliveryArtifact[] {
+    return this.supplementProposals(group)[0]?.targets ?? []
+  }
+  /** One optional supplemental run per verified handoff. A failed or passing
+   * finding is data, never authority to spend the allowance. */
+  supplementProposals(group: TaskGroup, launching?: string): SupplementProposal[] {
+    const files = this.candidates(group.id), state = this.state(group.id), plan = this.repo.cluster!.plans.get(group.plan_id!)!
+    const result = this.assess(group, files, state)
+    const tickets = group.ticket_ids.map(id => this.repo.tickets.get(id)!)
+    const history = this.repo.decisions.byThread('local:' + group.id).flatMap(d => {
+      const link = d.ticketId && d.ticketId !== launching ? this.repo.tickets.get(d.ticketId)?.cluster : undefined
+      return link?.taskGroupId === group.id && link.supplement ? [link.supplement] : []
+    })
+    const reviews = result.stages.flatMap(stage => {
+      const ticket = tickets.find(t => t.id === stage.ticket_id)!
+      const step = plan.steps.find(s => s.id === stage.step_id)!
+      const receipt = state.receipts?.find(r => r.ticket_id === ticket.id && r.assignment_id === ticket.assignments.at(-1)?.id &&
+        currentEvidence(group, plan.hash, r))
+      const native = ticket.assignments.at(-1)?.native
+      if (ticket.ended?.outcome !== 'completed' || group.pending_inputs?.includes(ticket.id) ||
+        !native || native.state !== 'completed' || native.exit_unknown || native.requests?.some(r => r.state === 'pending') ||
+        !receipt?.inputs.length || receipt.review_reason) return []
+      return [{ stage, step, receipt }]
+    })
+    const proposals: SupplementProposal[] = []
+    for (const review of reviews) {
+      const { stage, step, receipt } = review
+      const inputIds = receipt.inputs.map(i => currentTarget(i.artifact_id, step, state, files))
+      if (group.stage === 'waiting_input' && !launching && !this.hasAcceptanceHold(group, stage.ticket_id)) continue
+      const handoff = receipt.inputs.map((i, index) => {
+        const file = files.find(f => f.id === inputIds[index])
+        return file && { artifact_id: file.id, revision: file.revision, sha256: file.sha256,
+          plan_hash: file.plan_hash, ticket_id: file.ticket_id, assignment_id: file.assignment_id }
+      })
+      if (handoff.some(i => !i)) continue
+      const incidents = result.incidents.filter(i => i.ticket_id === stage.ticket_id)
+      const items = step.acceptance_items ?? []
+      const needed = new Set(inputIds)
+      if (!needed.size || incidents.some(i => i.affected_ids?.some(id => !needed.has(id)))) continue
+      const round = verificationRound(group, step, { ...receipt, inputs: handoff.filter(i => !!i) }, inputIds, incidents.map(i => i.id))
+      if (spent(group, state, round, history)) continue
+      const targets = files.filter(f => needed.has(f.id))
+      if (targets.length !== needed.size || targets.some(f =>
+        !this.completedSource(this.repo.tickets.get(f.ticket_id), f) || f.file?.invalidated_at !== undefined ||
+        f.file && !['ready', 'verified'].includes(f.file.state))) continue
+      try { for (const f of targets) if (f.path) this.assertUnchanged(group, f) }
+      catch { continue }
+      proposals.push({ round, targets, items })
+    }
+    return proposals
   }
   private assess(group: TaskGroup, files = this.candidates(group.id), state = this.state(group.id)) {
     return evaluateAcceptance(this.repo, group, state, files)
@@ -425,7 +645,7 @@ export class TaskDelivery {
     if (!step) return []
     const ticket = group.ticket_ids.map(id => this.repo.tickets.get(id)).find(t => t?.cluster?.stepId === step.id)
     const state = this.state(group.id), files = this.candidates(group.id)
-    const receipt = state.receipts?.find(r => r.plan_hash === plan.hash && r.ticket_id === ticket?.id
+    const receipt = state.receipts?.find(r => currentEvidence(group, plan.hash, r) && r.ticket_id === ticket?.id
       && r.assignment_id === ticket?.assignments.at(-1)?.id)
     return receipt?.inputs.map(f => currentTarget(f.artifact_id, step, state, files)) ?? []
   }
@@ -435,41 +655,34 @@ export class TaskDelivery {
     const { stages, incidents } = this.assess(group, this.candidates(group.id), state)
     return { ...state, stages, unresolved_incident_ids: incidents.map(i => i.id) }
   }
-  evidenceFor(group: TaskGroup, step: PlanStep) {
+  evidenceFor(group: TaskGroup, step: PlanStep, inputs?: DeliveryArtifact[]) {
     const state = this.state(group.id), plan = this.repo.cluster!.plans.get(group.plan_id!)!
     const reviewer = group.ticket_ids.find(id => this.repo.tickets.get(id)?.cluster?.stepId === step.id)
-    const checks = state.checks.filter(c => c.plan_hash === plan.hash && c.ticket_id === reviewer).map(c => {
+    const checks = state.checks.filter(c => currentEvidence(group, plan.hash, c) && c.ticket_id === reviewer).map(c => {
       const file = state.artifacts.find(f => f.id === c.artifact_id)
       return { ...c, path: file?.path, name: file?.name, revision: file?.revision, source_key: file?.source_key }
     })
-    const scenarios = state.scenarios?.filter(c => c.plan_hash === plan.hash && c.ticket_id === reviewer)
-    const incidents = this.assess(group).incidents.filter(i => i.ticket_id === reviewer || !!(reviewer && this.repo.tickets.get(reviewer)?.cluster?.supplement))
-    const scenario_inputs = reviewer && this.repo.tickets.get(reviewer)?.cluster?.supplement && step.acceptance_items?.map(item =>
+    const scenarios = state.scenarios?.filter(c => currentEvidence(group, plan.hash, c) && c.ticket_id === reviewer)
+    const supplement = reviewer ? this.repo.tickets.get(reviewer)?.cluster?.supplement : undefined
+    const result = this.assess(group)
+    const incidents = result.incidents.filter(i => i.ticket_id === reviewer ||
+      supplement && (!supplement.round || supplement.round.incident_ids.includes(i.id)))
+    const missing_checks = supplement?.round?.missing_checks
+    const gaps = supplement?.round && result.stages.find(s => s.ticket_id === supplement.round!.ticket_id)?.gaps
+    const scenario_inputs = supplement && step.acceptance_items?.map(item =>
       ({ item_id: item.id, artifact_ids: this.scenarioInputs(group, item.id) }))
-    return checks.length || scenarios?.length || incidents.length || scenario_inputs?.length ? { checks, scenarios, incidents, scenario_inputs } : undefined
-  }
-  supplementItems(group: TaskGroup) {
-    const missing = new Set(this.assess(group).stages.flatMap(s => s.gaps.map(g => g.item_id)))
-    return this.repo.cluster!.plans.get(group.plan_id!)!.steps.flatMap(s => s.acceptance_items ?? []).filter(item => missing.has(item.id))
-  }
-  failedScenarios(group: TaskGroup) {
-    const files = this.candidates(group.id)
-    return this.assess(group, files).failures.flatMap(f => files.filter(file => f.artifact_ids.includes(file.id)).map(file => ({
-      file, check: { ticket_id: f.ticket_id, method: f.method, evidence: JSON.stringify({ item_id: f.item_id,
-        input: f.input, expected: f.expected, actual: f.actual, reproduce: f.reproduce }) },
-    })))
-  }
-  dependencyBlocker(group: TaskGroup, dependency: Ticket, step: PlanStep) {
-    const stage = this.assess(group).stages.find(item => item.ticket_id === dependency.id)
-    if (!stage || ['blocked', 'rework'].includes(stage.conclusion)) return stage?.reason ?? '尚无独立验收依据'
-    return this.requirementsBlocker(group, step)
+    const history = reviewer && inputs && previousFailures(state, reviewer, step, this.candidates(group.id),
+      inputs.map(f => f.id), group.recovery_sources?.[supplement?.round?.ticket_id ?? reviewer], supplement?.round,
+      supplement?.round && this.repo.tickets.get(supplement.round.ticket_id))
+    const prior_failures = history && (history.checks.length || history.scenarios.length) ? history : undefined
+    return checks.length || scenarios?.length || incidents.length || scenario_inputs?.length || prior_failures || missing_checks?.length
+      ? { checks, scenarios, incidents, scenario_inputs, prior_failures, missing_checks, gaps } : undefined
   }
   requirementsBlocker(group: TaskGroup, step: PlanStep) {
     if (!step.requires_acceptance?.length) return
     const result = this.assess(group)
-    const passed = new Set(result.stages.flatMap(stage => ['passed', 'conditional'].includes(stage.conclusion)
-      ? result.scenarios.filter(f => stage.scenario_ids.includes(f.id) && f.status === 'passed'
-        && !stage.gaps.some(g => g.item_id === f.item_id)).map(f => f.item_id) : []))
+    const passed = new Set(result.stages.flatMap(stage => result.scenarios.filter(f => stage.scenario_ids.includes(f.id) && f.status === 'passed'
+        && !stage.gaps.some(g => g.item_id === f.item_id)).map(f => f.item_id)))
     const missing = step.requires_acceptance.filter(item => !passed.has(item))
     if (missing.length) return '等待必要能力实测通过 ' + missing.join('、')
   }
@@ -480,34 +693,102 @@ export class TaskDelivery {
   selectedChecks(group: TaskGroup, artifacts: DeliveryArtifact[]) {
     return this.assess(group, artifacts).selected
   }
-  prepare(group: TaskGroup): string | undefined {
-    const state = this.state(group.id), artifacts = this.candidates(group.id)
+  canRepair(group: TaskGroup, source: Ticket, file: DeliveryArtifact) {
     const plan = this.repo.cluster!.plans.get(group.plan_id!)!
-    const independent = plan.steps.some(independentVerification) || group.ticket_ids.some(id => this.repo.tickets.get(id)?.cluster?.supplement)
-    if (!artifacts.length) return '尚未登记交付成果，请由总控安排成果整理。'
-    if (artifacts.some(artifact => {
-      const source = this.repo.tickets.get(artifact.ticket_id)
-      return !this.completedSource(source, artifact)
-    })) return '成果来源工作项尚未确认完成，请总控核查来源并重新整理成果。'
-    const { stages, selected, incidents, failures } = this.assess(group, artifacts, state)
-    if (selected.some(check => check.status === 'failed') || failures.length) return '独立验收尚未全部通过，已发现缺陷，请由总控安排返工后重新验收。'
-    if (incidents.length) return '验收期间存在待核查事件，须查证原始数据与测试影响后再交付。' + incidents[0]!.reason
-    if (artifacts.some(f => f.file?.invalidated_at !== undefined || f.file?.state === 'checking'))
-      return '成果已变化或写入尚未完成，需核对版本后重新验收。'
-    if (independent && artifacts.some(artifact => !selected.some(check => check.artifact_id === artifact.id))) return '成果已登记，仍有成果缺少独立验收记录；总控可在授权和次数允许时申请补验，否则请重新规划。'
-    if (selected.some(check => check.status !== 'passed')) return '独立验收尚未全部通过，请查看问题并交给总控安排返工或补充验证。'
-    if (stages.some(s => s.conclusion === 'blocked') || stages.length !== plan.steps.filter(independentVerification).length)
-      return '阶段缺少必要的独立实测结果，请总控核实并安排补验。'
-    for (const artifact of artifacts) if (artifact.path) this.assertUnchanged(group, artifact)
-    const manifest = { id: randomUUID(), plan_hash: plan.hash, verification: independent ? 'passed' as const : 'not_requested' as const,
-      ...(independent ? { scope: stages.some(s => s.conclusion === 'conditional') ? 'engineering_candidate' as const : 'full' as const,
-        stages, scenario_ids: stages.flatMap(s => s.scenario_ids) } : {}),
-      artifact_ids: artifacts.map(item => item.id), check_ids: selected.map(item => item.id), created_at: this.now() }
-    state.manifest = { ...manifest, hash: 'sha256:' + sha(Buffer.from(JSON.stringify(manifest))) }
-    delete state.rejection; this.save(group.id, state)
+    const envelope = this.repo.cluster!.envelopes.get(group.envelope_id!)!
+    const step = plan.steps.find(s => s.id === source.cluster?.stepId)
+    if (!step || !envelope || !currentTicket(group, plan.hash, source) || !this.completedSource(source, file) ||
+      source.cluster.planHash !== file.plan_hash || source.cluster.supplement ||
+      !source.assignments.some(a => a.id === file.assignment_id && a.native?.state === 'completed' && a.report?.state === 'ready'
+        && !a.native.exit_unknown && !!a.native.turn_id && !!a.native.thread_id && !a.native.requests?.some(r => r.state === 'pending')) ||
+      this.assess(group).incidents.some(i => !i.affected_ids?.length || i.affected_ids.includes(file.id))) return false
+    if (!file.path) return true
+    const root = envelope.working_directory
+    try {
+      const target = projectFileScope(root, file.path)
+      this.assertUnchanged(group, file)
+      return writePaths(step, envelope.tools.includes('native-read-only')).some(path =>
+        isWithin(projectFileScope(root, path), target))
+    } catch { return false }
   }
-  complete(group: TaskGroup): void {
-    this.confirm(group, this.state(group.id).manifest!.hash, undefined, 'approve')
+  /** Bind a decision to this exact set of attempts, evidence and registered files.
+   * Runtime callbacks can change receipts independently of task.version. */
+  decisionBasis(group: TaskGroup): string {
+    const { artifacts, receipts, checks, scenarios, incidents, archived_artifact_ids } = this.state(group.id)
+    // Joint evidence may cover files outside the final selection. Snapshot every
+    // candidate without changing the registry or pretending missing files exist.
+    const disk = this.candidates(group.id).filter(f => f.path).map(file => {
+      try {
+        if (file.file) {
+          const path = this.path(group, file)
+          return [file.id, fileObjectId(path), fingerprint(path)]
+        }
+        const root = this.repo.cluster!.envelopes.get(group.envelope_id!)!.working_directory
+        return [file.id, sha(localFile({ id: group.id, owner: group.owner, directory: root }, file.path!).data)]
+      } catch (error) { return [file.id, fileError(error).code] }
+    })
+    return 'sha256:' + sha(Buffer.from(JSON.stringify([
+      group.id, group.owner, group.project_id, group.version, group.plan_id, group.envelope_id, group.grant_id,
+      this.repo.cluster!.plans.get(group.plan_id!), this.repo.cluster!.grants.get(group.grant_id!),
+      this.repo.cluster!.envelopes.get(group.envelope_id!), group.continuity,
+      group.ticket_ids.map(id => {
+        const ticket = this.repo.tickets.get(id)
+        return [id, ticket?.ended, ticket?.cluster, ticket?.assignments.at(-1)]
+      }), artifacts, archived_artifact_ids, receipts, checks, scenarios, incidents, disk,
+    ])))
+  }
+
+  prepare(group: TaskGroup, decision?: import('./delivery-model.ts').MasterDecision, selection?: string[]): string | undefined {
+    if (!decision || decision.basis !== this.decisionBasis(group)) return '缺少当前版本的总控交付决定或决定依据已变化。'
+    const plan = this.repo.cluster!.plans.get(group.plan_id!)!, envelope = this.repo.cluster!.envelopes.get(group.envelope_id!)!
+    const state = this.state(group.id), files = this.candidates(group.id)
+    const artifacts = selection ? files.filter(f => selection.includes(f.id)) : files
+    if (!artifacts.length || selection && artifacts.length !== selection.length) return '交付范围为空、重复或包含过期成果。'
+    const receipts: string[] = []
+    const tickets = group.ticket_ids.map(id => this.repo.tickets.get(id))
+    if (plan.steps.some(s => !tickets.some(t => t?.cluster?.stepId === s.id && !t.cluster.supplement)))
+      return '当前计划缺少工作项执行记录。'
+    for (const ticket of tickets) {
+      if (!currentTicket(group, plan.hash, ticket) || ticket.ended?.outcome !== 'completed') return '当前工单尚未确认完成。'
+      const { stepId, supplement, planHash } = ticket.cluster
+      const step = supplement?.step ?? plan.steps.find(s => s.id === stepId)
+      const a = ticket.assignments.at(-1)
+      if (!step || !a || a.report?.state !== 'ready' || a.native?.state !== 'completed' ||
+        a.native.exit_unknown || a.native.requests?.some(r => r.state === 'pending') || !a.native.turn_id || !a.native.thread_id)
+        return '缺少已确认的执行终态或存在未决操作。'
+      if (!independentVerification(step)) continue
+      const agent = (supplement?.binding ?? envelope.bindings?.find(b => b.step_id === stepId))?.configuration.agent
+      const receipt = state.receipts?.find(r => r.ticket_id === ticket.id && r.assignment_id === a.id)
+      if (agent?.role !== 'verifier' || receipt?.agent_id !== agent.id || receipt.plan_hash !== planHash ||
+        (receipt.report_state && receipt.report_state !== 'ready') || !receipt.inputs.length ||
+        receipt.inputs.some(input => !state.artifacts.some(f => f.id === input.artifact_id &&
+          f.sha256 === input.sha256 && f.agent_id !== agent.id && f.revision === input.revision &&
+          f.ticket_id === input.ticket_id && f.assignment_id === input.assignment_id && f.plan_hash === input.plan_hash)))
+        return '已安排的独立验收缺少真实报告、执行记录或交接版本。'
+      receipts.push(receipt.id)
+    }
+    const { stages, selected, incidents } = this.assess(group, files, state)
+    if (incidents.length) return '验收操作的副作用尚未核实。' + incidents[0]!.reason
+    for (const file of artifacts) {
+      const source = this.repo.tickets.get(file.ticket_id)
+      if (source?.cluster?.taskGroupId !== group.id || !this.completedSource(source, file) ||
+        file.file?.invalidated_at !== undefined || file.file && !['ready', 'verified'].includes(file.file.state))
+        return '交付文件版本或来源已变化，请重新登记。'
+      if (file.path) this.assertUnchanged(group, file)
+      else {
+        const copy = this.file(group.id, file.id, group.owner)
+        if (sha(Buffer.from(copy.data, 'base64')) !== file.sha256) return '交付内容已变化。'
+      }
+    }
+    const manifest = { id: randomUUID(), plan_hash: plan.hash, master_decision: decision, receipt_ids: receipts,
+      verification: receipts.length ? 'reported' as const : 'not_requested' as const, scope: 'declared' as const,
+      stages, scenario_ids: stages.flatMap(stage => stage.scenario_ids), artifact_ids: artifacts.map(item => item.id),
+      check_ids: selected.filter(c => artifacts.some(f => f.id === c.artifact_id)).map(item => item.id),
+      created_at: decision.at, completed_at: decision.at }
+    const fresh = this.state(group.id)
+    fresh.manifest = { ...manifest, hash: 'sha256:' + sha(Buffer.from(JSON.stringify(manifest))) }
+    delete fresh.rejection
+    this.save(group.id, fresh)
   }
   /** Retains validation of legacy reviewed manifests without inventing a user approval for automatic completion. */
   confirm(group: TaskGroup, targetHash: string, actor: string | undefined, decision: 'approve' | 'reject'): void {

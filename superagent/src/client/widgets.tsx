@@ -46,7 +46,8 @@ export function KeyValues({ rows }: { rows: [string, ReactNode][] }) {
 }
 
 function Inlines({ parts, scopeId }: { parts: Inline[]; scopeId?: string }) {
-  return <>{parts.map((part, index) => part.kind === 'bold' ? <strong key={index}>{part.text}</strong>
+  return <>{parts.map((part, index) => part.kind === 'bold' ? <strong key={index}>{part.text.split(/`([^`]+)`/g).map((piece, i) =>
+    i % 2 ? <code key={i} className="dt-code">{piece}</code> : piece)}</strong>
     : part.kind === 'code' ? <code key={index} className="dt-code">{part.text}</code>
     : part.kind === 'link' ? isLocalFileLink(part.url)
       ? scopeId ? <a key={index} className="dt-inline-link" href={`/orchestrator/api/file-links/preview?scope_id=${encodeURIComponent(scopeId)}&path=${encodeURIComponent(part.url)}`} title={part.url} {...external}>{part.text}</a>

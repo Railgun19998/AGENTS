@@ -33,17 +33,18 @@ export function observeTools() {
   const calls = new Map<string, Call>()
   const approvedWrites = new Set<string>()
   let malformed = false, denied = false, approvals = 0, opaque = false
-  function tool(prefix: string, id: unknown, raw: Fields, step: 'start' | 'progress' | 'end' | 'summary', turn?: unknown) {
-    if (typeof id !== 'string' || !id || calls.size > 4096) { malformed = true; return }
+  function tool(prefix: string, id: unknown, raw: Fields, step: 'start' | 'progress' | 'end' | 'single' | 'summary', turn?: unknown) {
+    if (typeof id !== 'string' || !id.trim() || calls.size > 4096) { malformed = true; return }
+    const starts = step === 'start' || step === 'single', ends = step === 'end' || step === 'single'
     const key = prefix + id, prev = calls.get(key), name = raw.name ?? prev?.name
-    if (typeof name !== 'string' || !name || (step === 'start' ? !!prev : !prev || prev.ended !== (step === 'summary') || prev.name !== name)
+    if (typeof name !== 'string' || !name.trim() || (starts ? !!prev : !prev || prev.ended !== (step === 'summary') || prev.name !== name)
       || turn !== undefined && (typeof turn !== 'string' || !turn || prev?.turn && prev.turn !== turn)) {
       malformed = true; return
     }
     const call: Call = prev ?? { name, ended: false, paths: new Set(),
       kind: reads.has(name) ? 'readonly' : edits.has(name) ? 'local' : 'unknown' }
     if (typeof turn === 'string') call.turn = turn
-    if (raw.kind !== undefined && (call.kind === 'readonly' && !['read', 'search', 'think'].includes(String(raw.kind))
+    if (raw.kind !== undefined && (call.kind === 'readonly' && (typeof raw.kind !== 'string' || !['read', 'search', 'think'].includes(raw.kind))
       || call.kind === 'local' && raw.kind !== 'edit')) call.kind = 'unknown'
     if (call.kind === 'local') {
       const args = fields(raw.rawInput ?? raw.arguments ?? raw.input)
@@ -58,10 +59,10 @@ export function observeTools() {
         if (step === 'summary' && !call.paths.has(path)) malformed = true
         call.paths.add(path)
       }
-      if (step === 'end' && (!call.paths.size || raw.status !== 'completed') ||
+      if (ends && (!call.paths.size || raw.status !== 'completed') ||
         step === 'summary' && raw.status !== undefined && raw.status !== 'completed') call.kind = 'unknown'
     }
-    call.ended = step === 'end' || step === 'summary'
+    call.ended = ends || step === 'summary'
     calls.set(key, call)
   }
   function event(type: string, data: Fields) {
@@ -111,12 +112,16 @@ export function observeTools() {
       }
       return
     }
-    const terminal = ['completed', 'failed', 'cancelled'].includes(String(data.status))
+    const terminal = data.status === 'completed' || data.status === 'failed' || data.status === 'cancelled'
     if ('toolCallId' in data || 'sessionUpdate' in data) {
       const initial = data.sessionUpdate === 'tool_call'
-      if (!initial && data.sessionUpdate !== 'tool_call_update' || initial && terminal ||
-        !terminal && !(initial && data.status === undefined) && !['started', 'pending', 'in_progress'].includes(String(data.status))) malformed = true
-      tool('acp:', data.toolCallId, data, initial ? 'start' : terminal ? 'end' : 'progress')
+      const active = data.status === 'started' || data.status === 'pending' || data.status === 'in_progress'
+      if (!initial && data.sessionUpdate !== 'tool_call_update' || !terminal && !active && !(initial && data.status === undefined)) {
+        malformed = true; return
+      }
+      // ACP may report a whole call in its initial frame. An update alone never establishes a call.
+      const step = initial ? (terminal ? 'single' : 'start') : (terminal ? 'end' : 'progress')
+      tool('acp:', data.toolCallId, data, step)
     } else {
       if (!terminal && data.status !== 'started') malformed = true
       tool('tool:', data.call_id ?? data.id, data, terminal ? 'end' : 'start')

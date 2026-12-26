@@ -5,6 +5,9 @@ import { mkdtempSync, mkdirSync, readFileSync, existsSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AgentsTools, HarnessTools, scopedPath } from '../src/executor/adapters/dsh-runtime.ts'
+import { Store } from '../src/app/store.ts'
+import { persistentReasoner } from '../src/cluster/runtime-session.ts'
+import { NativeSessionMismatch, NativeSessionUnavailable } from '../src/executor/adapters/native-session.ts'
 import { ROLES } from '../src/cluster/model.ts'
 import { ProviderReasoner } from '../src/executor/adapters/provider-reasoner.ts'
 import { extendHostEnvelope } from '../src/executor/adapters/host-envelope.ts'
@@ -160,8 +163,9 @@ it('corrects a native chat final response without re-executing tools or offering
   expect(readFileSync(join(directory, 'once.txt'), 'utf8')).toBe('once')
   expect(vi.mocked(scope.event).mock.calls.filter(([type, value]) => type === 'native.tool' && value.status === 'started')).toHaveLength(1)
 })
-it('exposes native DSH/API file tools while excluding delegation even with full access', async () => {
-  const { directory } = workspace(), tools = await registry({ ...session(directory), permission_mode: 'full', no_subagents: true })
+it.each(['chat', 'worker'])('exposes native DSH/API file tools while excluding delegation even with full %s access', async mode => {
+  const { directory } = workspace(), tools = await registry({ ...session(directory), permission_mode: 'full',
+    ...mode === 'worker' ? { formal_worker: true as const } : { no_subagents: true } })
   const execute = vi.fn(async () => 'must not run')
   tools.ctx.tools.register({ name: 'invoke_subagent', description: 'Forbidden synthetic delegation', parameters: { type: 'object', properties: {} },
     output: { schema: { type: 'string' }, render: value => [{ type: 'text', text: String(value) }] }, execute })
@@ -366,4 +370,33 @@ it.each([...ROLES, '材料工程师'].flatMap(role => (['provider_api', 'local_a
   await expect(new ProviderReasoner({ apiKey: () => 'key' }).run(role, 'complete role work', {}, new AbortController().signal, configuration, scope))
     .resolves.toMatchObject({ output: { state: 'ready' } })
   expect(readFileSync(join(directory, 'role.txt'), 'utf8')).toBe(role)
+})
+
+it('resumes only the authorized API worker history for questions, without tool calls, hidden reasoning or secrets', async () => {
+  const store = new Store(':memory:')
+  clean.push(() => store.close())
+  const { directory } = workspace(), requests: any[] = []
+  const url = await endpoint(body => {
+    requests.push(body)
+    const response = completion(requests.length)
+    response.choices[0]!.message.content = requests.length === 1
+      ? '<think>hidden-details</think>{"answer":"public reply"}' : '{"answer":"original reply retained"}'
+    return response
+  })
+  const adapter = persistentReasoner(store, 'group:worker:test-api:code', new ProviderReasoner({ apiKey: () => 'fixture-secret' }))
+  const configuration = { ...config(url), task_id: 'group', ticket_id: 'ticket' }
+  const run = (assignment_id: string, thread?: string) => adapter.run('executor', JSON.stringify({
+    worker_authorization: { valid: true, assignment_id, task_id: 'group', ticket_id: 'ticket', grant_id: 'grant',
+      plan_hash: 'plan', envelope_hash: 'envelope' }, question: thread ? 'Where?' : 'fixture-secret',
+  }), z.toJSONSchema(z.object({ answer: z.string() })), new AbortController().signal, configuration,
+    { ...session(directory), resumed_thread: thread, peer_answer: thread ? true : undefined })
+  const first = await run('source')
+  await expect(run('other', first.thread_id)).rejects.toBeInstanceOf(NativeSessionUnavailable)
+  await expect(run('source', 'wrong-thread')).rejects.toBeInstanceOf(NativeSessionMismatch)
+  const answer = await run('source', first.thread_id)
+  expect(answer.thread_id).toBe(first.thread_id)
+  expect(answer.turn_id).not.toBe(first.turn_id)
+  expect(requests).toHaveLength(2)
+  expect(JSON.stringify(requests[1].messages)).toContain('public reply')
+  expect(JSON.stringify(requests[1].messages)).not.toMatch(/private-reasoning|hidden-details|fixture-secret/)
 })

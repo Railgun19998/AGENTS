@@ -232,10 +232,32 @@ export interface Assignment {
   idleAt?: string
   /** Bound by the host before enqueueing the new assignment. */
   reworkFeedback?: string
+  /** Controller choice for this repair only. Never edits the approved plan. */
+  reworkSession?: 'new' | 'resume' | 'prefer_resume'
+  /** Exact ordinary file handoff and dependency reports. Never used to grant verification credit. */
+  input_snapshot?: string
+  /** Exact frozen versions consumed on this attempt. Older assignments may lack this receipt. */
+  input_artifact_ids?: string[]
+  /** Links to immutable upstream reports on the actual handoff, including report-only dependencies. */
+  input_reports?: { ticket_id: string; assignment_id: string }[]
   deferred?: boolean
   resumeThreadId?: string
+  /** The producer attempt selected from an actual failing artifact or a confirmed step revision. */
+  resumeSourceId?: string
+  /** Previous, provably unsent load of a missing native session. Set only by an explicit owner resume. */
+  freshAfter?: string
+  /** Exact unsent native load that was replaced inside this approved rework attempt. */
+  replacedThread?: string
   native?: { runtime: import('../cluster/model.ts').RuntimeId; configuration_hash: string; state: 'starting' | 'running' | 'completed' | 'failed' | 'interrupted' | 'stopped';
+    execution?: { plan_id: string; envelope_id: string; grant_id: string; visibility: string; effective_plan?: string }
+    exit_unknown?: true
+    late_receipt?: { at: string; thread_id: string; turn_id: string; state?: string; summary?: string }
     resumption?: import('../cluster/model.ts').NativeResumption;
+    session_action?: 'new' | 'continued' | 'restored' | 'switched'
+    /** A different thread was confirmed after a correlated native load refusal. */
+    switched?: { from: string; at: string }
+    last_activity?: string
+    diagnostic?: import('../cluster/model.ts').ExecutionDiagnostic;
     thread_id?: string; turn_id?: string; error?: string; requests?: import('../cluster/model.ts').NativeRequest[] }
 }
 
@@ -283,7 +305,9 @@ export interface Attention { id: string; question: string; triggerId?: string }
 /** Ticket aggregate: an authorized work item with its assignments, channels, thread bindings, and inputs. */
 export interface Ticket {
   /** Metadata only: stage authority is held independently in the cluster repository. */
-  cluster?: { taskGroupId: string; stepId: string; role: import('../cluster/model.ts').AgentRole; planHash: string; supplement?: { step: import('../cluster/model.ts').PlanStep; binding: import('../cluster/model.ts').ExecutionBinding } }
+  cluster?: { taskGroupId: string; stepId: string; role: import('../cluster/model.ts').AgentRole; planHash: string
+    supplement?: { target_ids?: string[]; step: import('../cluster/model.ts').PlanStep; binding: import('../cluster/model.ts').ExecutionBinding
+      round?: import('../cluster/delivery-model.ts').VerificationRound } }
   id: string
   title: string
   decisionId: string

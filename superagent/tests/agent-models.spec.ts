@@ -3,6 +3,7 @@ import { ClusterSettings } from '../src/cluster/configuration.ts'
 import { runtimeModels } from '../src/cluster/runtime-models.ts'
 import { Store } from '../src/app/store.ts'
 import { clusterHost } from './fixtures/cluster.ts'
+import { CodexReasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import { providerModels } from '../src/executor/adapters/provider-reasoner.ts'
 
 vi.mock('../src/cluster/runtime-models.ts', () => ({ runtimeModels: vi.fn() }))
@@ -11,6 +12,8 @@ let host: ReturnType<typeof clusterHost>
 const headers = (key: string) => ({ 'idempotency-key': key })
 const catalog = { models: [{ id: 'native-default', label: 'Native Default', reasoning_efforts: [{ id: 'low', label: 'Low' }], default_reasoning_effort: 'low' },
   { id: 'allowed', label: 'Allowed', reasoning_efforts: [{ id: 'high', label: 'High' }, { id: 'ultra', label: 'Extended' }], default_reasoning_effort: 'high' }], default_model: 'native-default' }
+const codexCatalog = { ...catalog, default_service_tier: 'priority',
+  models: catalog.models.map(item => ({ ...item, fast_mode: item.id === 'allowed' })) }
 beforeEach(() => { host = clusterHost(); vi.mocked(runtimeModels).mockReset().mockResolvedValue(catalog); vi.mocked(providerModels).mockReset().mockResolvedValue(catalog) })
 afterEach(() => { host.close(); vi.restoreAllMocks() })
 
@@ -131,18 +134,91 @@ it('retries only explicitly and shares even forced reads while discovery is pend
 it('persists an allowed selection, passes it to the reasoner, and replays without overwriting later edits', async () => {
   const run = vi.fn(async () => ({ thread_id: 'model-thread', turn_id: 'turn', output: { title: '回复', reply: '已收到' } }))
   host.close(); host = clusterHost({ run })
+  vi.mocked(runtimeModels).mockResolvedValue(codexCatalog)
   await host.request('GET', 'agent-profiles/orchestrator/models?refresh=1')
-  const body = { model: 'allowed', reasoning_effort: 'ultra', expected_version: 0 }
+  const body = { model: 'allowed', reasoning_effort: 'ultra', service_tier: 'priority', expected_version: 0 }
   const saved = await host.request('PUT', 'agent-profiles/orchestrator/model', body, headers('choose'))
-  expect(saved).toMatchObject({ status: 200, body: { model: 'allowed', reasoning_effort: 'ultra', version: 1 } })
+  expect(saved).toMatchObject({ status: 200, body: { model: 'allowed', reasoning_effort: 'ultra', service_tier: 'priority', version: 1 } })
   const reopened = new Store(String(host.store.db.prepare('PRAGMA database_list').get()!.file))
-  try { expect(new ClusterSettings(reopened).agents().find(agent => agent.id === 'orchestrator')!).toMatchObject({ model: 'allowed', reasoning_effort: 'ultra' }) } finally { reopened.close() }
+  try { expect(new ClusterSettings(reopened).agents().find(agent => agent.id === 'orchestrator')!).toMatchObject({ model: 'allowed', reasoning_effort: 'ultra', service_tier: 'priority' }) } finally { reopened.close() }
   await host.request('POST', 'task-groups', { goal: '检查模型传递' }, headers('message'))
   await vi.waitFor(() => expect(run).toHaveBeenCalled())
-  expect((run.mock.calls[0] as unknown as unknown[])[4]).toMatchObject({ agent: { model: 'allowed', reasoning_effort: 'ultra' } })
+  expect((run.mock.calls[0] as unknown as unknown[])[4]).toMatchObject({ agent: { model: 'allowed', reasoning_effort: 'ultra', service_tier: 'priority' } })
   await host.request('PUT', 'agent-profiles/orchestrator/model', { expected_version: 1, model: '' }, headers('default'))
   expect(await host.request('PUT', 'agent-profiles/orchestrator/model', body, headers('choose'))).toEqual(saved)
-  expect((await host.request('GET', 'agent-profiles/orchestrator/models')).body).toMatchObject({ configured_model: '', current_model: 'native-default', configured_reasoning_effort: '', version: 2 })
+  expect((await host.request('GET', 'agent-profiles/orchestrator/models')).body).toMatchObject({ configured_model: '', current_model: 'native-default', configured_reasoning_effort: '', configured_service_tier: '', version: 2 })
+})
+it('keeps Codex speed independent of effort, other agents, and runtime connection checks', async () => {
+  vi.mocked(runtimeModels).mockResolvedValue(codexCatalog)
+  const settings = new ClusterSettings(host.store), path = 'agent-profiles/orchestrator'
+  settings.saveRuntime('codex_app_server', { expected_version: 0, path: '', model: 'allowed', api_key_env: '' }, { actor: 'local-owner', idempotency_key: 'codex-default' })
+  expect((await host.request('GET', path + '/models?refresh=1')).body).toMatchObject({
+    configured_model: '', current_model: 'allowed', configured_service_tier: '', default_service_tier: 'priority',
+  })
+  const { id, version, ...fields } = settings.agents().find(agent => agent.id === 'orchestrator')!
+  const profile = { ...fields, reasoning_effort: 'high' }
+  expect(await host.request('PUT', path, { ...profile, service_tier: 'priority', expected_version: version }, headers('pick-fast')))
+    .toMatchObject({ status: 200, body: { service_tier: 'priority', reasoning_effort: 'high', version: 1 } })
+  expect(await host.request('PUT', path, { ...profile, name: 'renamed', expected_version: 1 }, headers('older-client')))
+    .toMatchObject({ status: 200, body: { service_tier: 'priority', version: 2 } })
+  expect(await host.request('PUT', path + '/model', { model: '', reasoning_effort: 'ultra', expected_version: 2 }, headers('effort-only')))
+    .toMatchObject({ status: 200, body: { service_tier: 'priority', reasoning_effort: 'ultra', version: 3 } })
+  expect((await settings.agentModels(id)).configured_service_tier).toBe('priority')
+  expect((await settings.agentModels('researcher')).configured_service_tier).toBe('')
+  const probe = vi.spyOn(CodexReasoner.prototype, 'run').mockResolvedValue({ thread_id: 'probe', turn_id: 'test', output: { role: 'researcher', reply: 'ready' } })
+  await settings.checkRuntime('codex_app_server', { expected_version: 1 }, { actor: 'local-owner', idempotency_key: 'test-default' })
+  expect(probe).toHaveBeenCalledOnce()
+  expect(probe.mock.calls[0]![4]?.agent.service_tier).toBeUndefined()
+  expect(runtimeModels).toHaveBeenCalledTimes(1)
+})
+it.each([false, undefined])('rejects Fast on both save paths when the effective model reports fast_mode=%s', async fast_mode => {
+  vi.mocked(runtimeModels).mockResolvedValue({ ...codexCatalog, models: [{ ...codexCatalog.models[0]!, fast_mode }, codexCatalog.models[1]!] })
+  const { id, version, ...fields } = new ClusterSettings(host.store).agents().find(agent => agent.id === 'researcher')!
+  const path = `agent-profiles/${id}`, speed = { expected_version: version, service_tier: 'priority', model: '' }
+  await host.request('GET', path + '/models?refresh=1')
+  expect(await host.request('PUT', path, { ...fields, ...speed }, headers('unsupported-profile'))).toMatchObject({ status: 400, body: { code: 'fast_mode_unavailable' } })
+  expect(await host.request('PUT', path + '/model', speed, headers('unsupported-picker'))).toMatchObject({ status: 400, body: { code: 'fast_mode_unavailable' } })
+  expect((await host.request('PUT', path + '/model', { ...speed, service_tier: 'ultrafast' }, headers('forged-speed'))).status).toBe(400)
+  expect((await host.request('GET', path + '/models')).body).toMatchObject({ version, configured_service_tier: '' })
+  expect(runtimeModels).toHaveBeenCalledTimes(1)
+})
+it('checks the CLI default for new profiles and clears the override when a legacy editor changes models', async () => {
+  vi.mocked(runtimeModels).mockResolvedValue({ ...codexCatalog, default_model: 'allowed' })
+  const { id: _id, version: _version, ...fields } = new ClusterSettings(host.store).agents().find(agent => agent.id === 'researcher')!
+  const created = await host.request('POST', 'agent-profiles', { ...fields, service_tier: 'priority' }, headers('new-fast'))
+  expect(created).toMatchObject({ status: 200, body: { service_tier: 'priority', model: '', version: 1 } })
+  const path = `agent-profiles/${created.body.id}`
+  expect((await host.request('PUT', path, { ...fields, model: 'native-default', expected_version: 1 }, headers('switch-legacy'))).status).toBe(200)
+  expect((await host.request('GET', path + '/models')).body).toMatchObject({ configured_service_tier: '', configured_model: 'native-default', version: 2 })
+})
+it('allows switching from Fast to standard or inherited without a catalog, without bypassing validation for new settings', async () => {
+  vi.mocked(runtimeModels).mockResolvedValue(codexCatalog)
+  const path = 'agent-profiles/orchestrator/model', model = 'allowed'
+  await host.request('GET', 'agent-profiles/orchestrator/models?refresh=1')
+  expect((await host.request('PUT', path, { model, reasoning_effort: 'high', service_tier: 'priority', expected_version: 0 }, headers('fast'))).status).toBe(200)
+  new ClusterSettings(host.store).saveRuntime('codex_app_server', { expected_version: 0, path: 'uncached', model: '', api_key_env: '' }, { actor: 'local-owner', idempotency_key: 'uncached' })
+  expect(await host.request('PUT', path, { model, service_tier: 'default', expected_version: 1 }, headers('standard')))
+    .toMatchObject({ status: 200, body: { service_tier: 'default', reasoning_effort: 'high' } })
+  expect(await host.request('PUT', path, { model, service_tier: '', expected_version: 2 }, headers('inherit')))
+    .toMatchObject({ status: 200, body: { service_tier: '', reasoning_effort: 'high' } })
+  for (const options of [{ model, service_tier: 'priority' }, { model: 'forged', service_tier: '' }, { model, reasoning_effort: 'forged', service_tier: 'default' }]) {
+    expect((await host.request('PUT', path, { ...options, expected_version: 3 }, headers('uncached-' + options.service_tier))).status).toBe(503)
+  }
+  expect(runtimeModels).toHaveBeenCalledTimes(1)
+})
+it('drops speed when leaving Codex and rejects foreign overrides even if the other model lists Fast', async () => {
+  vi.mocked(runtimeModels).mockResolvedValue(codexCatalog)
+  const { id, version, ...fields } = new ClusterSettings(host.store).agents().find(agent => agent.id === 'researcher')!
+  const path = `agent-profiles/${id}`
+  expect((await host.request('PUT', path, { ...fields, model: 'allowed', service_tier: 'priority', expected_version: version }, headers('new-model-fast'))).status).toBe(200)
+  const other = { ...fields, model: 'allowed', runtime: 'antigravity_cli', expected_version: 1 }
+  expect((await host.request('PUT', path, { ...other, service_tier: 'priority' }, headers('cross-runtime'))).status).toBe(400)
+  const switched = await host.request('PUT', path, other, headers('switch-runtime'))
+  expect(switched.status).toBe(200)
+  expect(switched.body).not.toHaveProperty('service_tier')
+  await host.request('GET', path + '/models?refresh=1')
+  expect((await host.request('PUT', path + '/model', { model: 'allowed', service_tier: 'default', expected_version: 2 }, headers('foreign-speed'))).status).toBe(400)
+  expect((await host.request('GET', path + '/models')).body).not.toHaveProperty('configured_service_tier')
 })
 it('validates model-specific effort in both save paths and preserves the original selection on rejection', async () => {
   await host.request('GET', 'agent-profiles/orchestrator/models?refresh=1')

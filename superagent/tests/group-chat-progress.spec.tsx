@@ -7,7 +7,7 @@ import { GroupChatMessages, TaskConversation, type ChatMessage } from '../src/cl
 import { WorkspacePage } from '../src/client/workspace.tsx'
 import { PanelProvider } from '../src/client/provider.tsx'
 import { conversationProgressMessages } from '../src/client/conversation-feed.ts'
-import type { ClusterEvent } from '../src/cluster/model.ts'
+import type { ClusterEvent, TaskGroupDetail, WorkerParticipation } from '../src/cluster/model.ts'
 import type { ChatToolEvent } from '../src/cluster/chat-tools.ts'
 import type { ConversationPage } from '../src/cluster/conversations.ts'
 import type { ProgressBroadcast } from '../src/cluster/progress-broadcast.ts'
@@ -15,6 +15,7 @@ import type { T } from '../src/client/text.ts'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 let root: Root, container: HTMLDivElement, events: ClusterEvent[], entries: Record<string, unknown>[], profiles: Record<string, unknown>[], tools: ChatToolEvent[], page: ConversationPage
+let liveTask: Pick<TaskGroupDetail, 'participants' | 'work_items'> & { task: Partial<TaskGroupDetail['task']> }
 const at = (second: number) => `2026-12-06T13:00:${String(second).padStart(2, '0')}.000Z`
 const longTitle = '检查并发工作项过程播报气泡及交互效果'
 const broadcast = (text: string, kind: 'progress' | 'thinking' = 'progress'): ProgressBroadcast => ({
@@ -48,6 +49,7 @@ async function refresh() { await act(async () => { document.dispatchEvent(new Ev
 
 beforeEach(() => {
   events = []; entries = []; profiles = []; tools = []; localStorage.clear()
+  liveTask = { task: { id: 'task', version: 1, stage: 'completed' }, work_items: [] }
   page = { conversation: { id: 'chat', owner: 'fixture', title: '普通对话', next_seq: 2, created_at: at(0), updated_at: at(9) },
     has_older: false, next_revision: 1, messages: [{ id: 'input', seq: 1, conversation_id: 'chat', attachment_ids: [],
       text: '先检查一下', state: 'replied', reply: '正式回复', created_at: at(0), replied_at: at(9) }] }
@@ -65,7 +67,7 @@ beforeEach(() => {
       const incremental = url.searchParams.has('after_revision'), cursor = Number(url.searchParams.get('after_tool') ?? 0)
       body = { ...page, incremental, messages: incremental ? [] : page.messages,
         tools: { requests: [], events: tools.slice(incremental ? cursor : 0) }, next_tool: tools.length }
-    } else if (route === 'task-groups/task') body = { task: { id: 'task', version: 1, stage: 'completed' }, work_items: [] }
+    } else if (route === 'task-groups/task') body = liveTask
     else if (route === 'task-groups/task/steering') body = { targets: [] }
     else if (route === 'task-groups/task/messages') body = { items: [] }
     else if (route === 'task-groups/task/activity') {
@@ -84,7 +86,7 @@ afterEach(async () => {
   container.remove(); vi.unstubAllGlobals()
 })
 
-it('distinguishes requested, acknowledged, unconfirmed and fresh native retries in the task feed', async () => {
+it('keeps legacy startup receipts without echoing resumption claims on dispatch or reply', async () => {
   events = [
     event(1, 'collaboration.command', { ...worker(1, 2), resumption: 'requested', text: 'dispatch' }),
     event(2, 'collaboration.started', { ...worker(1, 2), resumption: 'confirmed', text: 'started' }),
@@ -94,11 +96,30 @@ it('distinguishes requested, acknowledged, unconfirmed and fresh native retries 
   ]
   await task()
   const visible = rows().map(row => row.textContent)
-  expect(visible[0]).toContain('已请求续接原会话，等待回执')
+  expect(visible[0]).not.toMatch(/会话|等待回执/)
   expect(visible[1]).toContain('已确认续接原会话')
-  expect(visible[2]).toContain('未确认续接原会话')
-  expect(visible[3]).toContain('本次为新调用，未续接原会话')
+  expect(visible[2]).not.toContain('会话')
+  expect(visible[3]).toContain('新建会话')
   expect(visible[4]).not.toContain('续接')
+})
+
+it('shows one real session action per startup, preserving the custom dispatch and separating strict failures', async () => {
+  profiles = [{ id: 'orchestrator', name: '总控', chat_dispatch: 'GO WORK！GO WORK！' }]
+  events = ['new', 'continued', 'restored', 'switched'].flatMap((session_action, i) => {
+    const info = { ...worker(i + 1), resumption: i === 0 || i === 3 ? 'fresh' : 'confirmed', session_action }
+    return [event(i * 3 + 1, 'collaboration.command', { ...info, text: '执行内容' }),
+      event(i * 3 + 2, 'collaboration.started', { ...info, text: '实际原生回执' }),
+      event(i * 3 + 3, 'collaboration.reply', { ...info, text: '工作报告', state: 'ready' })]
+  })
+  events.push(event(13, 'native.rework_session_unavailable', { ...worker(5) }),
+    event(14, 'native.session.paused', { ...worker(6), reason: 'incompatible', message: '授权收缩的详细说明' }))
+  await task()
+  for (const text of ['新建会话', '原会话继续执行', '原会话已恢复', '已切换新会话', '原会话不可用', '原会话不符合当前授权', '已暂停，等待处理'])
+    expect(log().textContent?.split(text)).toHaveLength(2)
+  expect(log().textContent?.split('GO WORK！GO WORK！')).toHaveLength(5)
+  expect(log().textContent).not.toMatch(/本次为新调用|授权收缩的详细说明|实际原生回执/)
+  await click(rows()[1]!.querySelector<HTMLButtonElement>('.fc-message-mask')!)
+  expect(document.querySelector('.fc-message-preview')?.textContent).toContain('实际原生回执')
 })
 
 it('links legacy intermediate replies to the exact worker and assignment, including steered inputs', async () => {
@@ -142,6 +163,51 @@ it('renders each collaboration broadcast in chronological order beside formal re
   expect(log().textContent).toContain('过程同步'); expect(log().textContent).toContain('思考摘要')
   expect(rows()[2]!.classList.contains('is-progress')).toBe(false)
   expect(log().querySelector('.fc-message-mask')).toBeTruthy()
+})
+
+it('keeps only the live attempt running in TaskConversation while another dependency waits for input', async () => {
+  const participant = (index: number, state: WorkerParticipation['state']): WorkerParticipation => {
+    const { agent_id, agent_name, role, ticket_id, step_title: title } = worker(index)
+    return { agent_id, agent_name, role, ticket_id, title, index, state }
+  }
+  const finished = participant(1, 'completed'), current = participant(2, 'running')
+  liveTask = {
+    task: { id: 'task', version: 5, stage: 'waiting_input', blocked_items: [{ kind: 'acceptance', ticket_id: finished.ticket_id,
+      step_id: 'server', affected_steps: ['guide'], paths: [], reason: '等待实测', resume_when: '下游所需场景通过' }] },
+    participants: [current, finished],
+    work_items: [finished, current].map(item => ({ id: item.ticket_id, title: item.title, role: item.role,
+      agent_id: item.agent_id, attempts: item === current ? 2 : 1 })),
+  }
+  // No closing reply for the previous attempt in the visible history. Only the
+  // ticket and attempt in the live snapshot distinguish it from the active one.
+  const start = Date.parse('2026-12-26T11:09:51.613+08:00'), last = Date.parse('2026-12-26T11:17:08.700+08:00')
+  events = [
+    event(1, 'collaboration.progress', { ...worker(1), ...broadcast('第一项已核对') }),
+    event(2, 'collaboration.progress', { ...worker(2, 1), ...broadcast('旧尝试') }),
+    ...Array.from({ length: 40 }, (_, i) => ({
+      ...event(i + 3, 'collaboration.progress', { ...worker(2, 2), ...broadcast('检查 ' + (i + 1)) }),
+      at: new Date(start + Math.round((last - start) * i / 39)).toISOString(),
+    })),
+  ]
+  await task()
+  const chain = (seq: number) => log().querySelector<HTMLElement>(`[data-chain-key="event:${seq}"] .fc-thought-chain`)!
+  const title = (seq: number) => chain(seq).querySelector('.fc-thought-chain-title')!.textContent
+  expect(container.querySelector('.fc-task-progress')).toBeNull()
+  expect(title(1)).toBe('已完成工作（1 步）')
+  expect(chain(2).hasAttribute('data-running')).toBe(false)
+  expect(title(3)).toBe('正在工作（40 步 · 用时 437.1s）')
+  expect(chain(3).dataset.running).toBe('true')
+  expect([...log().querySelectorAll<HTMLElement>('.fc-thought-step.is-running')].map(step => step.dataset.messageKey)).toEqual(['event:42'])
+  for (const state of ['approval', 'blocked', 'failed'] as const) {
+    current.state = state
+    await refresh()
+    expect(title(3), state).not.toMatch(/已完成工作|正在工作/)
+    expect(log().querySelector('[data-running="true"]')).toBeNull()
+  }
+  current.state = 'completed'
+  await refresh()
+  expect(title(3)).toBe('已完成工作（40 步 · 用时 437.1s）')
+  expect(log().querySelector('.fc-thought-step.is-running')).toBeNull()
 })
 
 it('uses the same numbered short task header for commands, starts, replies and rerun progress', async () => {

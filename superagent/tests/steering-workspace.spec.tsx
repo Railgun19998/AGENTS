@@ -13,6 +13,7 @@ import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import { taskSteering } from '../src/cluster/steering.ts'
 import { identity, steeringHost } from './fixtures/steering.ts'
 
+vi.mock('../src/cluster/runtime-usage.ts', () => ({ runtimeUsage: vi.fn().mockRejectedValue(new Error('isolated usage fixture')) }))
 vi.mock('../src/cluster/runtime-models.ts', () => ({ runtimeModels: vi.fn(async () => ({ models: [{ id: 'test', label: 'test' }], default_model: 'test' })) }))
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 let h: ReturnType<typeof steeringHost>, root: Root, container: HTMLDivElement
@@ -210,10 +211,11 @@ it('queries the same immutable send after an HTTP receipt is lost, even when the
 it('keeps an ended recipient fixed and preserves the draft when the user chooses to contact the master', async () => {
   const finish: (() => void)[] = []
   const run: Reasoner['run'] = async (_role, _input, _schema, signal, _config, _session, observe) => {
-    observe?.({ thread_id: 'held', turn_id: 'held-turn', steer: async () => ({ state: 'delivered', code: 'runtime_accepted', message: '已送达' }) })
+    const thread_id = 'held-' + _role, turn_id = thread_id + '-turn'
+    observe?.({ thread_id, turn_id, steer: async () => ({ state: 'delivered', code: 'runtime_accepted', message: '已送达' }) })
     await new Promise<void>(resolve => { finish.push(resolve); signal.addEventListener('abort', () => resolve(), { once: true }) })
     observe?.(undefined)
-    return { output: { state: 'ready', summary: '已结束' }, thread_id: 'held', turn_id: 'held-turn' }
+    return { output: { state: 'ready', summary: '已结束' }, thread_id, turn_id }
   }
   h = steeringHost('unused', { supportsSteering: true, run }); const d = h.start(['executor', 'analyst'])
   await ready(d.task.id); await render()

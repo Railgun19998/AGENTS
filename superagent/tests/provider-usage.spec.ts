@@ -4,13 +4,13 @@ import { codexAccount, claudeAccount, runtimeAccount } from '../src/cluster/runt
 import { ClusterSettings } from '../src/cluster/configuration.ts'
 import { clusterHost } from './fixtures/cluster.ts'
 import { fetch } from 'undici'
-import { agyMetadataCommand, agyAccountBanner, AgyMetadataError } from '../src/cluster/agy-metadata.ts'
+import { agyMetadataCommand, agyMetadataReader, agyAccountBanner, AgyMetadataError } from '../src/cluster/agy-metadata.ts'
 
 vi.mock('../src/cluster/runtime-entry.ts', () => ({ runtimeEntry: (id: string, path = '') => ({ path: path || `fixture-${id}`, source: 'path', available: id !== 'antigravity_cli' || !!path }) }))
 vi.mock('../src/cluster/runtime-usage.ts', async original => ({ ...await original<typeof import('../src/cluster/runtime-usage.ts')>(), runtimeUsage: vi.fn() }))
 vi.mock('../src/cluster/runtime-account.ts', async original => ({ ...await original<typeof import('../src/cluster/runtime-account.ts')>(), runtimeAccount: vi.fn() }))
 vi.mock('undici', async original => ({ ...await original<typeof import('undici')>(), fetch: vi.fn() }))
-vi.mock('../src/cluster/agy-metadata.ts', async original => ({ ...await original<typeof import('../src/cluster/agy-metadata.ts')>(), agyMetadataCommand: vi.fn(), agyAccountBanner: vi.fn() }))
+vi.mock('../src/cluster/agy-metadata.ts', async original => ({ ...await original<typeof import('../src/cluster/agy-metadata.ts')>(), agyMetadataCommand: vi.fn(), agyMetadataReader: vi.fn(), agyAccountBanner: vi.fn() }))
 let host: ReturnType<typeof clusterHost>
 const balance = { is_available: true, balance_infos: [{ currency: 'CNY', total_balance: '110.00', granted_balance: '10.00', topped_up_balance: '100.00' }] }
 const reading = { limits: [{ id: '5h', label: '5 小时限额', remaining_percent: 8 }], balances: [], source: 'fixture' }
@@ -50,23 +50,51 @@ it('includes a configured AGY source in the existing quota endpoint and keeps it
   let now = Date.now(); vi.spyOn(Date, 'now').mockImplementation(() => now)
   const settings = new ClusterSettings(host.store)
   settings.saveRuntime('antigravity_cli', { expected_version: 0, path: 'configured-agy.exe', model: '', api_key_env: '' }, identity('agy'))
-  expect((await settings.usage()).find(row => row.id === 'antigravity')).toMatchObject({ status: 'available', kind: 'quota', limits: reading.limits })
+  expect((await settings.usage()).find(row => row.id === 'antigravity')).toMatchObject({ configured: true, status: 'available', kind: 'quota', limits: reading.limits })
   expect(runtimeUsage).toHaveBeenCalledWith({ type: 'agy', path: 'configured-agy.exe' }, expect.anything())
   vi.mocked(runtimeUsage).mockRejectedValue(new Error('private-diagnostic'))
   now += 300000
   const row = (await settings.usage(true)).find(row => row.id === 'antigravity')!
-  expect(row).toMatchObject({ status: 'unavailable', limits: [] }); expect(row.detail).toContain('Antigravity'); expect(JSON.stringify(row)).not.toContain('private-diagnostic')
+  expect(row).toMatchObject({ configured: true, status: 'unavailable', limits: [] }); expect(row.detail).toContain('Antigravity'); expect(JSON.stringify(row)).not.toContain('private-diagnostic')
 })
-it('uses actual AGY metadata for quotas and preserves those quotas when the separate credits query fails', async () => {
+it('starts AGY quota and credits together after a single CLI check', async () => {
   const actual = await vi.importActual<typeof import('../src/cluster/runtime-usage.ts')>('../src/cluster/runtime-usage.ts')
-  vi.mocked(agyMetadataCommand).mockResolvedValueOnce({ groups: [{ name: 'account group', buckets: [{ id: 'limit', window: 'weekly', remaining_fraction: 0 }] }] })
-    .mockResolvedValueOnce({ remaining_credits: 0 })
-  const result = await actual.runtimeUsage({ type: 'agy', path: 'selected-agy.exe' }, { mode: 'direct', url: '', no_proxy: '' })
-  expect(result).toMatchObject({ limits: [{ remaining_percent: 0 }], credits: { balance: '0' } })
-  vi.mocked(agyMetadataCommand).mockResolvedValueOnce({ groups: [{ name: 'account group', buckets: [{ id: 'limit', window: '5h', remaining_fraction: 1 }] }] })
-    .mockRejectedValueOnce(new Error('private-diagnostic'))
+  const gate = Promise.withResolvers<void>(), proxy = { mode: 'direct' as const, url: '', no_proxy: '' }
+  const read = vi.fn(async (command: 'usage' | 'credits') => {
+    await gate.promise
+    if (command === 'credits') return { remaining_credits: 0 }
+    return { groups: [{ name: 'account group', buckets: [{ id: 'limit', window: 'weekly', remaining_fraction: 0 }] }] }
+  })
+  vi.mocked(agyMetadataReader).mockClear().mockResolvedValueOnce(read)
+  const result = actual.runtimeUsage({ type: 'agy', path: 'selected-agy.exe' }, proxy)
+  try {
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2))
+    expect(agyMetadataReader).toHaveBeenCalledExactlyOnceWith('selected-agy.exe', proxy)
+    expect(read).toHaveBeenCalledWith('usage'); expect(read).toHaveBeenCalledWith('credits')
+  } finally { gate.resolve() }
+  expect(await result).toMatchObject({ limits: [{ remaining_percent: 0 }], credits: { balance: '0' } })
+})
+it.each(['failed', 'invalid'])('preserves AGY quota on %s credits without forwarding CLI diagnostics', async outcome => {
+  const actual = await vi.importActual<typeof import('../src/cluster/runtime-usage.ts')>('../src/cluster/runtime-usage.ts')
+  vi.mocked(agyMetadataReader).mockResolvedValueOnce(async command => {
+    if (command === 'usage') return { groups: [{ name: 'account group', buckets: [{ id: 'limit', window: '5h', remaining_fraction: 1 }] }] }
+    if (outcome === 'failed') throw new Error('private-diagnostic')
+    return { remaining_credits: 'private-diagnostic' }
+  })
   const partial = await actual.runtimeUsage({ type: 'agy', path: 'selected-agy.exe' }, { mode: 'direct', url: '', no_proxy: '' })
   expect(partial.limits[0]?.remaining_percent).toBe(100); expect(partial.credits).toBeUndefined(); expect(partial.detail).toContain('Credits 暂时无法查询')
+  expect(JSON.stringify(partial)).not.toContain('private-diagnostic')
+})
+it('requires AGY quota even when credits succeed and handles failures of both commands', async () => {
+  const actual = await vi.importActual<typeof import('../src/cluster/runtime-usage.ts')>('../src/cluster/runtime-usage.ts')
+  for (const failCredits of [false, true]) {
+    vi.mocked(agyMetadataReader).mockResolvedValueOnce(async command => {
+      if (command === 'usage') throw new Error('quota failed')
+      if (failCredits) throw new Error('credits failed')
+      return { remaining_credits: 10 }
+    })
+    await expect(actual.runtimeUsage({ type: 'agy', path: 'selected-agy.exe' }, { mode: 'direct', url: '', no_proxy: '' })).rejects.toThrow('quota failed')
+  }
 })
 it('returns the configured AGY account and handles logged-out and old versions without launching a terminal', async () => {
   const actual = await vi.importActual<typeof import('../src/cluster/runtime-account.ts')>('../src/cluster/runtime-account.ts')
@@ -87,6 +115,17 @@ it('keeps currency, decimal precision and real zero balances separate from perce
   expect(() => deepseekUsage({})).toThrow()
   expect(() => codexUsage({ rateLimits: { primary: { usedPercent: null } } })).toThrow()
   expect(() => claudeUsage({ five_hour: { utilization: '0' } })).toThrow()
+})
+it('distinguishes auto-discovered CLIs from enabled agent selections without repeating quota queries', async () => {
+  const settings = new ClusterSettings(host.store)
+  const initial = await settings.usage()
+  expect(initial.map(row => [row.id, row.configured])).toEqual([['codex', false], ['claude', false]])
+  const { id, version, ...fields } = settings.agents().find(agent => agent.id === 'analyst')!
+  const assigned = settings.saveAgent(id, { ...fields, runtime: 'claude_cli', expected_version: version }, identity('select-claude'))
+  expect((await settings.usage()).find(row => row.id === 'claude')).toMatchObject({ configured: true, models: [] })
+  settings.saveAgent(id, { ...fields, runtime: 'claude_cli', enabled: false, expected_version: assigned.version }, identity('disable-claude'))
+  expect((await settings.usage()).find(row => row.id === 'claude')?.configured).toBe(false)
+  expect(runtimeUsage).toHaveBeenCalledTimes(2)
 })
 it('shows connected providers only and enforces 300 seconds even for explicit refresh', async () => {
   let now = Date.now(); vi.spyOn(Date, 'now').mockImplementation(() => now)
@@ -123,6 +162,7 @@ it('groups the same DeepSeek credential across API and DSH, but preserves separa
   settings.saveRuntime('dsh', { expected_version: 0, path: '', model: 'dsh-fixture', api_key_env: 'DEEPSEEK_API_KEY' }, identity('dsh'))
   const same = (await settings.usage()).filter(row => row.kind === 'balance')
   expect(same).toHaveLength(1); expect(same[0]?.runtimes).toEqual(['provider_api', 'dsh'])
+  expect(same[0]?.configured).toBe(true)
   expect(same[0]?.models).toEqual(['deepseek-fixture', 'dsh-fixture'])
   vi.stubEnv('OTHER_DEEPSEEK_KEY', 'sk-other-fixture')
   settings.saveRuntime('dsh', { expected_version: 1, path: '', model: 'dsh-fixture', api_key_env: 'OTHER_DEEPSEEK_KEY' }, identity('dsh-other'))
@@ -133,7 +173,7 @@ it('keeps failures and unsupported APIs visible without exposing diagnostics or 
   const settings = new ClusterSettings(host.store)
   settings.saveRuntime('provider_api', { expected_version: 0, path: 'https://other.example/v1', model: 'custom', api_key_env: '' }, identity('other'))
   const rows = await settings.usage()
-  expect(rows.find(row => row.id === 'provider_api')).toMatchObject({ status: 'unsupported', limits: [], balances: [] })
+  expect(rows.find(row => row.id === 'provider_api')).toMatchObject({ configured: true, status: 'unsupported', limits: [], balances: [] })
   expect(rows.find(row => row.id === 'codex')).toMatchObject({ status: 'unavailable', limits: [] })
   expect(JSON.stringify(rows)).not.toContain('secret-sk')
 })

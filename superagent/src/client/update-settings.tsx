@@ -154,9 +154,8 @@ export function AppUpdateSettings() {
 
 export function AppUpdateSection({ update }: { update: UpdateController }) {
   const { page, restart, waiting } = update
-  return <section id="app-update-settings" aria-label="应用更新" className="fc-card">
-    <h3>应用更新</h3>
-    <p>通过 GitHub Releases 或自定义镜像拉取增量应用补丁，校验完整性后自动停服替换并重启，完整保留本地对话数据与 <code>.env.local</code> 配置。网络请求自动沿用上方“网络代理”设置。</p>
+  return <section id="app-update-settings" aria-label="应用更新" className="fc-update-settings">
+    <p>从 GitHub Releases 或自定义镜像获取补丁，沿用工作台的网络代理。校验通过后会自动停服、安装并重启，保留本地对话和 <code>.env.local</code> 配置。</p>
     {page.error && !waiting && <Message error>{page.error.message}</Message>}
     {waiting && <Message>正在停止旧服务、应用补丁并重启至 ver{waiting.target}，验证成功后页面将自动刷新…</Message>}
     {restart?.timedOut && <Message error>等待 ver{restart.target} 更新验证超时。请确认服务已启动，再读取更新结果。
@@ -251,7 +250,8 @@ function AppUpdateBody({ status, update }: { status: AppUpdateStatus; update: Up
 
     <details>
       <summary>更新源与镜像设置</summary>
-      <form className="fc-form" onSubmit={event => { void saveMirror(event) }}>
+      <form className="fc-form" data-unsaved={mirrorUrl !== status.config.mirror_url || undefined}
+        onSubmit={event => { void saveMirror(event) }}>
         <label>
           自定义镜像目录地址（可选）
           <Input

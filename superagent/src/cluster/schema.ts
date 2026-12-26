@@ -1,6 +1,6 @@
 /** Validate untrusted HTTP/model input before it can become a plan or an authorization scope. */
 import { z } from 'zod'
-import { independentVerification } from './model.ts'
+import { independentVerification, MAX_PLAN_WORKERS, ROLES } from './model.ts'
 import { RUNTIME_IDS, type PlanningJob, type RuntimeId } from './model.ts'
 import { projectDirectory } from './paths.ts'
 import { AttachmentIds } from './attachments.ts'
@@ -33,7 +33,7 @@ export const RequestPlanSchema = z.object({ expected_version: version, feedback:
 export const ExecutionProposalSchema = z.object({ runtime: z.literal('agent_profiles'),
   working_directory: text(1024).refine(projectDirectory, '请选择具体项目绝对路径'),
   tools: z.array(z.enum(['native', 'native-read-only'])).length(1), network_access: z.boolean().default(true),
-  external_data: text(2000), max_workers: z.number().int().min(1).max(8),
+  external_data: text(2000), max_workers: z.number().int().min(1).max(MAX_PLAN_WORKERS),
 }).strict()
 const business = z.object({
   goal: text(16000), constraints: z.array(text(2000)).max(64), deliverables: z.array(text(2000)).min(1).max(64), approach: text(8000),
@@ -50,12 +50,17 @@ const acceptanceItem = z.object({
   defer: z.object({ condition: text(1000), owner: text(100), due_step: text(64) }).strict().optional(),
 }).strict()
 export const PlanSchema = z.object({ expected_version: version, ...business.partial().shape, steps: z.array(z.object({
-  id: text(64).regex(/^[a-zA-Z0-9_-]+$/), role: AgentRoleSchema, agent_id: text(100).optional(), title: text(300), acceptance: text(4000),
+  phase: text(120).optional(), id: text(64).regex(/^[a-zA-Z0-9_-]+$/), role: AgentRoleSchema, agent_id: text(100).optional(), title: text(300), acceptance: text(4000),
+  duty: z.literal('document').optional(),
+  exclusive_resources: z.array(text(100).toLowerCase().refine(key =>
+    /^(?:db|device):[\p{L}\p{N}_.-]+$/u.test(key) || /^port:[1-9]\d{0,4}$/.test(key) && Number(key.slice(5)) <= 65535,
+  '独占资源须用 db:别名、device:别名或 port:端口号，不可包含连接凭据')).max(24).optional(),
   depends_on: z.array(text(64)).max(50),
   acceptance_items: z.array(acceptanceItem).max(100).optional(),
   requires_acceptance: z.array(acceptanceId).max(100).optional(),
   references: z.array(HistoryReferenceSchema).max(6).optional(),
   reuse_artifact_ids: z.array(text(100)).max(100).refine(ids => new Set(ids).size === ids.length, '复用成果编号不能重复').optional(),
+  reference_artifact_ids: z.array(text(100)).max(100).refine(ids => new Set(ids).size === ids.length, '历史参考编号不能重复').optional(),
   input_files: z.array(z.object({ path: text(1024), from_step: text(64) }).strict()).max(24).optional(),
   output_files: z.array(text(1024)).max(24).optional(),
   write_paths: z.array(text(1024)).max(64).optional(),
@@ -77,6 +82,10 @@ export const PlanSchema = z.object({ expected_version: version, ...business.part
   const owners = new Set(steps.map(step => step.agent_id ?? step.role))
   const itemSources = new Map<string, string>()
   for (const [index, step] of steps.entries()) {
+    if (step.duty && [...ROLES, 'planner', 'reporter'].includes(step.role))
+      ctx.addIssue({ code: 'custom', message: '仅自定义文档制作角色可声明文档职责', path: ['steps', index, 'duty'] })
+    if (step.reference_artifact_ids?.some(id => step.reuse_artifact_ids?.includes(id)))
+      ctx.addIssue({ code: 'custom', message: '同一步骤不能将同一成果同时列为历史参考和交付复用', path: ['steps', index, 'reference_artifact_ids'] })
     const items = step.acceptance_items ?? []
     const path = ['steps', index, 'acceptance_items']
     if (items.length && !independentVerification(step))
@@ -146,6 +155,32 @@ export const PlanSchema = z.object({ expected_version: version, ...business.part
     }
   }
 })
+const stepId = PlanSchema.shape.steps.element.shape.id
+const ids = z.array(stepId).max(50)
+const revisionAction = z.object({
+  step_id: stepId, action: z.enum(['keep', 'modify', 'reverify']),
+  session: z.enum(['new', 'resume', 'prefer_resume']).optional(), reason: text(1000).optional(),
+}).strict()
+export const RevisionRequestSchema = z.object({
+  base_hash: z.string().regex(/^sha256:[a-f0-9]{64}$/), reason: text(4000),
+  actions: z.array(revisionAction).max(50).optional(),
+  links: z.array(z.object({ from: ids.min(1), to: ids }).strict()).max(50),
+  remove_acceptance_ids: z.array(acceptanceId).max(5000).optional(),
+}).strict()
+/** Model-facing delta. The host owns the baseline and validates the complete DAG after merging. */
+export const RevisionOutputSchema = z.object({
+  revision_request: RevisionRequestSchema.omit({ base_hash: true }).partial({ links: true }), ...business.partial().shape,
+  steps: z.array(PlanSchema.shape.steps.element.partial().required({ id: true })).max(50),
+  execution: ExecutionProposalSchema.extend({ network_access: z.boolean() }).partial().optional(),
+  title: text(160).optional(),
+}).strict()
+/** Legacy callers may supply a hash or visual blocks. Never ignore a conflicting base. */
+export const RevisionInputSchema = RevisionOutputSchema.extend({
+  revision_request: RevisionRequestSchema.partial({ base_hash: true, links: true }).extend({
+    actions: z.array(revisionAction.extend({ source_step_id: stepId.optional() })).max(50).optional(),
+  }),
+  blocks: VisualBlocksSchema,
+})
 function validateGenerated(value: Pick<z.infer<typeof PlanSchema>, 'steps' | 'execution'>, ctx: z.RefinementCtx) {
   const result = PlanSchema.safeParse({ expected_version: 1, steps: value.steps, execution: value.execution })
   if (!result.success) for (const issue of result.error.issues) ctx.addIssue({ code: 'custom', message: issue.message, path: issue.path })
@@ -167,7 +202,7 @@ export const FormalOutputSchema = formalOutput.superRefine(validateGenerated)
 export const MeetingPlanSchema = formalOutput.omit({ blocks: true }).superRefine(validateGenerated)
 export const EnvelopeSchema = z.object({ expected_version: version, runtime: z.union([RuntimeIdSchema, z.literal('agent_profiles')]),
   working_directory: text(1024).refine(projectDirectory, '请使用 Windows 项目绝对路径，不能使用个人目录根、磁盘根或 AppData'),
-  tools: z.array(text(120)).max(32), external_data: text(2000), max_workers: z.number().int().min(1).max(8),
+  tools: z.array(text(120)).max(32), external_data: text(2000), max_workers: z.number().int().min(1).max(MAX_PLAN_WORKERS),
   network_access: z.boolean().default(true),
 }).strict()
 export const ApprovalSchema = z.object({ expected_version: version, stage: z.enum(['plan', 'execution', 'delivery']),

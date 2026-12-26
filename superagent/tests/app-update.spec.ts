@@ -1,5 +1,5 @@
 /** Tests for GitHub/mirror hot-update checks, verification, idle guards, and real Windows apply-update.ps1 install & rollback. */
-import { execFileSync, fork } from 'node:child_process'
+import { execFileSync, fork, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { createHash } from 'node:crypto'
 import { copyFileSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -529,7 +529,7 @@ describe.skipIf(process.platform !== 'win32')('apply-update.ps1 real execution',
     }
   }, 30000)
 
-  it('installs patch cleanly while preserving .env.local and SQLite data, removing stale app chunks', async () => {
+  it.each([false, true])('waits for the host and preserves data (backup failure=%s)', async failBackup => {
     const superagentDir = join(tempRoot, 'superagent')
     const appDir = join(superagentDir, '.local-cluster', 'app')
     const dataDir = join(tempRoot, 'custom data')
@@ -583,6 +583,22 @@ describe.skipIf(process.platform !== 'win32')('apply-update.ps1 real execution',
     const statusFile = join(updatesDir, 'status.json')
     const backupDir = join(updatesDir, 'backups', '1.3.1-test')
     const jobFile = join(stagingDir, 'job.json')
+    if (failBackup) {
+      writeFileSync(join(appDir, 'local-host.js'), newHost)
+      mkdirSync(join(updatesDir, 'backups'))
+      writeFileSync(backupDir, 'not a directory')
+    }
+    // Remain alive past the old 15 s cutoff, even on slow CI machines.
+    const previous = spawn(process.execPath, ['-e', `
+      const fs = require('node:fs')
+      const poll = setInterval(() => {
+        if (!fs.existsSync(process.argv[1])) return
+        clearInterval(poll)
+        setTimeout(() => process.exit(0), ${failBackup ? 250 : 16500})
+      }, 50)
+      setTimeout(() => process.exit(1), 45000).unref()
+    `, statusFile], { windowsHide: true, stdio: 'ignore' })
+    expect(previous.pid).toBeTruthy()
     writeFileSync(jobFile, JSON.stringify({
       schema: 1,
       from_version: '1.3.1',
@@ -593,19 +609,29 @@ describe.skipIf(process.platform !== 'win32')('apply-update.ps1 real execution',
       superagent_dir: superagentDir,
       data_dir: dataDir,
       port: testPort,
-      host_pid: 0,
+      host_pid: previous.pid,
       status_file: statusFile,
       backup_dir: backupDir,
       staging_dir: stagingDir,
       updates_dir: updatesDir,
     }))
 
-    execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', SCRIPT_SOURCE, '-JobFile', jobFile], {
+    const apply = () => execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', SCRIPT_SOURCE, '-JobFile', jobFile], {
       windowsHide: true,
       stdio: 'pipe',
-      timeout: 30000,
+      timeout: 55000,
     })
 
+    if (failBackup) {
+      expect(apply).toThrow()
+      expect(JSON.parse(readFileSync(statusFile, 'utf8'))).toMatchObject({
+        state: 'failed', error: expect.stringContaining('Original host ver1.3.1 restarted and verified.'),
+      })
+      expect(JSON.parse(readFileSync(observed, 'utf8'))).toEqual({ port: testPort, dataDir })
+      expect(existsSync(join(appDir, 'visual-old-chunk.js'))).toBe(true)
+      return
+    }
+    apply()
     const status = JSON.parse(readFileSync(statusFile, 'utf8')) as { state: string; target_version: string }
     expect(status.state).toBe('succeeded')
     expect(status.target_version).toBe('1.3.2')
@@ -615,7 +641,7 @@ describe.skipIf(process.platform !== 'win32')('apply-update.ps1 real execution',
     expect(existsSync(join(appDir, 'visual-new-chunk.js'))).toBe(true)
     expect(readFileSync(join(superagentDir, '.env.local'), 'utf8')).toBe('OPENAI_API_KEY=secret-keep-me\n')
     expect(existsSync(join(backupDir, 'data', 'orchestrator.sqlite'))).toBe(true)
-  }, 40000)
+  }, 60000)
 
   it.each([true, false])('restores files and reports rollback only if the old host recovers (healthy=%s)', async healthy => {
     const superagentDir = join(tempRoot, 'superagent')

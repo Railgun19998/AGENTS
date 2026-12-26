@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Store } from '../src/app/store.ts'
 import { appendMemory } from '../src/cluster/memory-store.ts'
-import { persistentReasoner } from '../src/cluster/runtime-session.ts'
+import { assertWorkerResumeBinding, persistentReasoner, WorkerResumeBindingError } from '../src/cluster/runtime-session.ts'
+import { attachmentReasoner } from '../src/cluster/attachment-context.ts'
 import { digest } from '../src/cluster/engine.ts'
 import { agentInstructions } from '../src/executor/adapters/agent-instructions.ts'
 import { PLANNER_DEFAULT_INSTRUCTIONS } from '../src/cluster/agent-defaults.ts'
@@ -474,6 +475,186 @@ it.each(['codex_app_server', 'antigravity_cli', 'claude_cli', 'dsh'] as const)(
     expect(h.input()).toMatchObject(next)
     expect(h.input().memory?.continued_session).toBeUndefined()
   })
+
+const workerGrant = { valid: true, task_id: 'task', ticket_id: 'A', grant_id: 'grant', plan_hash: 'plan', envelope_hash: 'scope' }
+function workerInput(assignment_id: string) {
+  return { worker_authorization: { ...workerGrant, assignment_id }, memory: { effective_plan: 'plan' }, require_resume: assignment_id !== 'first' }
+}
+const workerSession: NativeSession = { directory: tmpdir(), read_only: false, network_access: true, event() {}, request: async () => ({}) }
+
+it('does not confirm continuation on a conflicting native turn receipt even when the thread matches', async () => {
+  const h = fixture(), cfg = { ...config('codex_app_server'), ticket_id: 'A' }
+  const first = await h.invoke(workerInput('first'), cfg, workerSession)
+  h.raw.mockImplementationOnce(async (_role, _text, _schema, _signal, _config, session) => {
+    session!.event('session.started', { thread_id: first.thread_id })
+    session!.event('session.turn', { thread_id: first.thread_id, turn_id: 'new-turn' })
+    return { thread_id: first.thread_id, turn_id: 'old-turn', output: {} }
+  })
+  await expect(h.invoke(workerInput('retry'), cfg, { ...workerSession, resumed_thread: first.thread_id }))
+    .rejects.toThrow('原生会话编号不匹配')
+  expect(workerState(h).completed).toBe(false)
+})
+
+it('resumes a worker when a screenshot sent to the master switches the attachment wrapper but grants no paths', async () => {
+  const h = fixture(), cfg = { ...config(), ticket_id: 'A', attachments: [] }
+  const scope = 'task:worker:master:verify'
+  const archive = vi.spyOn(h.store.cluster.attachments, 'list').mockReturnValue([source])
+  const dispatch = (attempt: string, resumed_thread?: string) =>
+    attachmentReasoner(h.store, 'task', 'owner', attempt, persistentReasoner(h.store, scope, { run: h.raw }))
+      .run('verifier', JSON.stringify(workerInput(attempt)), {}, new AbortController().signal, cfg, { ...workerSession, resumed_thread })
+  const first = await dispatch('first')
+  expect(h.raw.mock.calls[0]![5]?.read_paths).toBeUndefined()
+  archive.mockReturnValue([source, { ...source, id: 'screenshot', kind: 'image', name: 'master.png',
+    file: { root_id: 'input', relative_path: 'master.png', state: 'ready' } }])
+  const generation = h.store.get('cluster-runtime-generation:' + scope)
+  assertWorkerResumeBinding(h.store, scope, 'verifier', { ...cfg, attachment_context: { turn: 'retry', request: 'retry', archived: true } },
+    { ...workerSession, resumed_thread: first.thread_id }, workerGrant, 'plan')
+  expect(h.store.get('cluster-runtime-generation:' + scope)).toBe(generation)
+  expect((await dispatch('retry', first.thread_id)).thread_id).toBe(first.thread_id)
+  expect(h.raw.mock.calls[1]![5]).toMatchObject({ read_paths: [], resumed_thread: first.thread_id })
+  expect(h.input().native_file_context.files).toEqual([])
+  expect(h.input().worker_authorization.assignment_id).toBe('retry')
+  expect(h.store.keys('cluster-runtime-session:' + scope)).toHaveLength(1)
+})
+
+it('honors a legacy empty-path key in place and fails closed on conflicting or changed worker bindings', async () => {
+  const h = fixture(), cfg = { ...config(), ticket_id: 'A', attachment_context: { turn: 'retry', request: 'retry', archived: true } }
+  const prefix = 'cluster-runtime-session:task:master:'
+  const fields = { role: 'orchestrator', runtime: cfg.agent.runtime, path: '', agent: cfg.agent.id, model: 'chosen',
+    directory: workerSession.directory, read_only: false, network_access: true, text: false, worker_authorization: workerGrant, effectivePlan: 'plan' }
+  const legacy = prefix + digest({ ...fields, read_paths: [] }), canonical = prefix + digest(fields)
+  const original = { thread_id: 'saved', assignment_id: 'first', attachment_policy: 1, input_turn: 'first' }
+  const resume = { ...workerSession, formal_worker: true as const, resumed_thread: 'saved' }
+  const preflight = (native = resume) => assertWorkerResumeBinding(h.store, 'task:master', 'orchestrator', cfg, native, workerGrant, 'plan')
+  const next = workerInput('retry')
+  h.store.set(legacy, original)
+  preflight()
+  expect((await h.invoke(next, cfg, resume)).thread_id).toBe('saved')
+  expect(h.store.keys(prefix)).toEqual([legacy])
+  expect(h.store.get(legacy)).toMatchObject({ thread_id: 'saved', assignment_id: 'retry' })
+  const generation = h.store.get('cluster-runtime-generation:task:master')
+  const changed = { ...resume, read_paths: ['new-input'] }
+  expect(() => preflight(changed)).toThrow(WorkerResumeBindingError)
+  await expect(h.invoke(next, cfg, changed)).rejects.toMatchObject({ reason: 'missing' })
+  h.store.set(canonical, { ...original, thread_id: 'different' })
+  expect(() => preflight()).toThrow(WorkerResumeBindingError)
+  await expect(h.invoke(next, cfg, resume)).rejects.toMatchObject({ reason: 'conflict' })
+  await expect(h.invoke(next, cfg, { ...resume, read_paths: [], resumed_thread: 'different' })).rejects.toMatchObject({ reason: 'conflict' })
+  expect(h.raw).toHaveBeenCalledTimes(1)
+  expect(h.store.get('cluster-runtime-generation:task:master')).toBe(generation)
+})
+
+const workerConfig = (turn: string) => ({ ...config(), ticket_id: 'A', attachment_context: { turn, request: turn, archived: true } })
+function workerState(h: ReturnType<typeof fixture>) {
+  return h.store.get<any>(h.store.keys('cluster-runtime-session:task:master:')[0]!)
+}
+
+it.each(['current', 'legacy'] as const)('resumes a %s worker interrupted with archived files but no attachment delivery', async format => {
+  const h = fixture(), cfg = workerConfig('retry'), resume = { ...workerSession, resumed_thread: 'original' }
+  h.raw.mockImplementationOnce(async (_r, _i, _s, _a, _config, session) => {
+    session!.event('session.started', { thread_id: 'original' })
+    expect(workerState(h)).toMatchObject({ thread_id: 'original', assignment_id: 'first', completed: false,
+      attachment_policy: 1, attachment_history: false, input_turn: 'first', delivered_attachments: [] })
+    throw new Error('empty response')
+  })
+  await expect(h.invoke(workerInput('first'), workerConfig('first'), workerSession)).rejects.toThrow('empty response')
+  const key = h.store.keys('cluster-runtime-session:')[0]!
+  if (format === 'legacy') h.store.set(key, { thread_id: 'original', assignment_id: 'first' })
+  const before = workerState(h)
+  assertWorkerResumeBinding(h.store, 'task:master', 'orchestrator', cfg, resume, workerGrant, 'plan')
+  expect(workerState(h)).toEqual(before)
+  await expect(h.invoke(workerInput('retry'), cfg, { ...resume, resumed_thread: 'other' })).rejects.toThrow(WorkerResumeBindingError)
+  const next = { ...workerInput('retry'), work_item: { id: 'A', acceptance: 'full context' } }
+  expect((await h.invoke(next, cfg, resume)).thread_id).toBe('original')
+  expect(h.input()).toMatchObject(next)
+  expect(h.raw.mock.calls[1]![4]?.attachments).toEqual([])
+  expect(workerState(h)).toMatchObject({ thread_id: 'original', assignment_id: 'retry', completed: true, delivered_attachments: [] })
+})
+
+it('refreshes worker context without replaying delivered or uncertain originals or claiming a failed delivery', async () => {
+  const h = fixture(), first = { ...workerInput('first'), work_item: { id: 'A', acceptance: 'verify' } }
+  const initial = await h.invoke(first, { ...workerConfig('first'), attachments: [source] }, workerSession)
+  const resume = { ...workerSession, resumed_thread: initial.thread_id }, second = { ...source, id: 'next', sha256: 'second' }
+  const cfg = { ...workerConfig('retry'), attachments: [source, second] }
+  const next = { ...workerInput('retry'), work_item: first.work_item }
+  assertWorkerResumeBinding(h.store, 'task:master', 'orchestrator', cfg, resume, workerGrant, 'plan')
+  h.raw.mockImplementationOnce(async (_r, _i, _s, _a, config, session) => {
+    expect(config?.attachments).toEqual([second])
+    expect(workerState(h)).toMatchObject({ completed: false, delivered_attachments: [sourceReceipt],
+      unconfirmed_attachments: [{ id: 'next', representation: 'source_text' }] })
+    session!.event('session.started', { thread_id: initial.thread_id })
+    throw new Error('lost')
+  })
+  await expect(h.invoke(next, cfg, resume)).rejects.toThrow('lost')
+  expect(h.input().work_item).toEqual(first.work_item)
+  expect((await h.invoke(workerInput('third'), { ...workerConfig('third'), attachments: [source, second] }, resume)).thread_id).toBe(initial.thread_id)
+  expect(h.raw.mock.calls[2]![4]?.attachments).toEqual([])
+  expect(workerState(h)).toMatchObject({ completed: true, delivered_attachments: [sourceReceipt],
+    unconfirmed_attachments: [{ id: 'next', sha256: 'second', representation: 'source_text' }] })
+  expect(JSON.stringify(workerState(h))).not.toContain(source.data)
+  const changed = { ...second, sha256: 'new-content' }
+  await h.invoke(workerInput('fourth'), { ...workerConfig('fourth'), attachments: [changed] }, resume)
+  expect(h.raw.mock.calls[3]![4]?.attachments).toEqual([changed])
+})
+
+it.each(['confirmed', 'lost', 'rejected', 'stale'] as const)('keeps %s worker steering receipts separate from an interrupted primary response', async mode => {
+  const h = fixture()
+  let acknowledge!: (ack: SteeringAck) => void, steering!: Promise<unknown>
+  const confirmation = new Promise<SteeringAck>(resolve => { acknowledge = resolve })
+  h.raw.mockImplementationOnce(async (_r, _i, _s, _a, _c, native, observe) => {
+    native!.event('session.started', { thread_id: 'worker' })
+    observe?.({ thread_id: 'worker', turn_id: 'turn', steer: async () => {
+      expect(workerState(h)).toMatchObject({ unconfirmed_attachments: [sourceReceipt], delivered_attachments: [], completed: false })
+      return { state: 'queued', code: 'queued', message: '', confirmation }
+    } })
+    await steering
+    throw new Error('interrupted')
+  })
+  await expect(persistentReasoner(h.store, 'task:master', { run: h.raw })
+    .run('orchestrator', JSON.stringify(workerInput('first')), {}, new AbortController().signal, workerConfig('first'), workerSession,
+      live => { if (live) steering = live.steer('guidance', [source]) })).rejects.toThrow('interrupted')
+  expect(workerState(h)).toMatchObject({ unconfirmed_attachments: [sourceReceipt], delivered_attachments: [], completed: false })
+  if (mode === 'stale') await h.invoke(workerInput('retry'), workerConfig('retry'), { ...workerSession, resumed_thread: 'worker' })
+  acknowledge({ state: mode === 'lost' ? 'unknown' : mode === 'rejected' ? 'rejected' : 'delivered', code: 'done', message: '',
+    delivered_attachments: [sourceReceipt, { ...sourceReceipt, id: 'unoffered' }] })
+  await confirmation; await Promise.resolve()
+  expect(workerState(h).delivered_attachments).toEqual(mode === 'confirmed' ? [sourceReceipt] : [])
+  expect(workerState(h).unconfirmed_attachments).toEqual(mode === 'confirmed' || mode === 'rejected' ? undefined : [sourceReceipt])
+  expect(workerState(h).completed).toBe(mode === 'stale')
+})
+
+it('keeps a worker path index scoped to the same read grant and never persists the original path in receipts', async () => {
+  const h = fixture(), path = join(tmpdir(), 'private-original.txt')
+  const value = { ...workerInput('first'), native_file_context: { files: [{ id: 'document', sha256: 'hash', path }] } }
+  const first = await h.invoke(value, workerConfig('first'), { ...workerSession, read_paths: [path] })
+  const resume = { ...workerSession, resumed_thread: first.thread_id }
+  expect(workerState(h).delivered_attachments).toEqual([{ id: 'document', sha256: 'hash', representation: 'path_index' }])
+  expect(JSON.stringify(workerState(h))).not.toContain('private-original')
+  await expect(h.invoke(workerInput('retry'), workerConfig('retry'), resume)).rejects.toThrow(WorkerResumeBindingError)
+  await expect(h.invoke(workerInput('retry'), workerConfig('retry'), { ...resume, read_paths: [path + '.changed'] })).rejects.toThrow(WorkerResumeBindingError)
+  const next = await h.invoke(workerInput('retry'), workerConfig('retry'), { ...resume, read_paths: [path] })
+  expect(next.thread_id).toBe(first.thread_id)
+  expect(h.raw).toHaveBeenCalledTimes(2)
+})
+
+it.each(['start', 'event', 'result'] as const)('rejects an old worker ID at %s when a fresh session was requested', async stage => {
+  const h = fixture(), first = await h.invoke(workerInput('first'), { ...workerConfig('first'), attachments: [source] }, workerSession)
+  const saved = workerState(h)
+  const fresh = { ...workerSession, fresh_from_thread: first.thread_id }
+  const next = { ...workerInput('fresh'), require_resume: false }
+  h.raw.mockImplementationOnce(async (_r, _i, _s, _a, cfg, session) => {
+    expect(session!.resumed_thread).toBeUndefined()
+    expect(cfg?.attachments).toEqual([])
+    if (stage !== 'result') session!.event(stage === 'start' ? 'session.started' : 'native.result', { thread_id: first.thread_id })
+    return { thread_id: stage === 'result' ? first.thread_id : 'new', turn_id: 'turn', output: {} }
+  })
+  await expect(h.invoke(next, workerConfig('fresh'), fresh)).rejects.toThrow('原生会话编号不匹配')
+  expect(workerState(h)).toEqual(saved)
+  const replacement = await h.invoke(next, workerConfig('fresh'), fresh)
+  expect(replacement.thread_id).not.toBe(first.thread_id)
+  expect(workerState(h).delivered_attachments).toEqual([])
+  expect((await h.invoke(next, workerConfig('fresh'), fresh)).thread_id).toBe(replacement.thread_id)
+})
 
 it('rotates a contaminated native task thread for a new effective plan and refuses an explicit stale thread', async () => {
   const h = fixture(), native: NativeSession = { directory: tmpdir(), read_only: true, network_access: false, event() {}, request: async () => ({}) }

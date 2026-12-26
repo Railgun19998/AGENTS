@@ -17,6 +17,7 @@ const identity = () => ({ actor: 'local-owner', idempotency_key: crypto.randomUU
 const result = (output: unknown) => ({ output, thread_id: 'memory-master', turn_id: crypto.randomUUID() })
 const run: Reasoner['run'] = async (_role, text) => {
   const input = JSON.parse(text)
+  if (input.source === 'delivery.decision') return result({ control: 'deliver', reply: '完成', questions: [] })
   if (input.purpose === 'memory_compaction') return result({ items: [...(input.previous_summary?.items ?? []),
     ...input.originals.map((entry: { content: string; seq: number }) => ({ category: 'reference', text: entry.content.slice(0, 300), source_ids: [entry.seq] }))] })
   if (input.purpose === 'project_memory_consolidation') return result({ items: [{ topic: '数据处理', category: 'constraint',
@@ -339,7 +340,9 @@ it('queues completion memory in the same transaction, so rolled-back stage chang
 
 it('preserves completion without independent acceptance in task extraction and project rollouts without broadening worker memory', async () => {
   const memoryRun = vi.fn(run)
-  const native = steeringHost('unused', { run: async () => result({ state: 'ready', summary: 'reports/result.csv 已生成，等待独立验收。' }) }, { run: memoryRun })
+  const native = steeringHost('unused', { run: async role => ({
+    ...result({ state: 'ready', summary: 'reports/result.csv 已生成，等待独立验收。' }), thread_id: 'worker-' + role,
+  }) }, { run: memoryRun })
   try {
     native.store.cluster.projects.add({ id: 'fixture-project', name: '原生项目', owner: 'local-owner', created_at: new Date().toISOString() })
     const detail = native.start(['executor', 'analyst'], false, 'fixture-project')

@@ -3,8 +3,8 @@ import { useEffect, useId, useRef, useState, type ClipboardEvent, type DragEvent
 import { usePanel } from './provider.tsx'
 import { ApiError, usePoll } from './api.ts'
 import { useComposerDraft } from './composer-drafts.ts'
-import { DraftThumbnail } from './attachment-images.tsx'
-import { Button, Icon, Modal } from './controls.tsx'
+import { DraftThumbnail, imageName } from './attachment-images.tsx'
+import { Button, Icon, Modal, StateDot } from './controls.tsx'
 import { ChatToolRecords } from './chat-tools.tsx'
 import type { ChatToolEvent } from '../cluster/chat-tools.ts'
 import type { AttachmentRef } from '../cluster/attachment-model.ts'
@@ -26,7 +26,7 @@ export function useAttachmentDraft(disabled = false, scope?: string) {
   }, [scope, setItems])
   const fileInput = useRef<HTMLInputElement>(null)
   async function upload(item: Draft) {
-    const controller = new AbortController(); item.controller = controller
+    const controller = new AbortController()
     active.current = controller
     setItems(items => items.map(row => row.key === item.key ? { ...row, uploading: true, error: undefined, controller } : row))
     try {
@@ -34,19 +34,26 @@ export function useAttachmentDraft(disabled = false, scope?: string) {
       setItems(items => items.map(row => row.key === item.key ? { ...row, ref, uploading: false } : row))
     } catch (error) { setItems(items => items.map(row => row.key === item.key && row.controller === controller ? { ...row, uploading: false, error: error instanceof Error ? error.message : '附件上传失败。' } : row)) }
   }
-  async function add(files: File[]) {
+  async function enqueue(drafts: Draft[]) {
+    queue.current.push(...drafts)
+    if (lock.current) return
+    lock.current = true
+    try { while (queue.current.length) await upload(queue.current.shift()!) } finally { lock.current = false }
+  }
+  function add(files: File[]) {
     if (disabled || !files.length) return
     setError('')
     const drafts = files.map(file => ({ key: crypto.randomUUID(), file, uploading: !!file.size,
       ...!file.size ? { error: '保存失败：文件不能为空。' } : {} }))
     setItems(items => [...items, ...drafts])
-    queue.current.push(...drafts.filter(item => item.uploading))
-    if (lock.current) return
-    lock.current = true
-    try { while (queue.current.length) await upload(queue.current.shift()!) } finally { lock.current = false }
+    void enqueue(drafts.filter(item => item.uploading))
   }
   async function remove(item: Draft) {
-    if (disabled || item.uploading) return
+    if (disabled) return
+    if (item.uploading) {
+      queue.current = queue.current.filter(row => row.key !== item.key)
+      item.controller?.abort()
+    }
     try {
       if (item.ref) await call('DELETE attachments/:id', { id: item.ref.id, idempotency_key: crypto.randomUUID() })
       setItems(items => items.filter(row => row.key !== item.key))
@@ -55,7 +62,8 @@ export function useAttachmentDraft(disabled = false, scope?: string) {
       else setError(error instanceof Error ? error.message : '移除失败。')
     }
   }
-  const blocked = items.some(item => item.uploading || !item.ref)
+  const uploading = items.some(item => item.uploading)
+  const blocked = uploading || items.some(item => !item.ref)
   const refs = items.flatMap(item => item.ref ?? [])
   return {
     browse: () => fileInput.current?.click(),
@@ -71,13 +79,25 @@ export function useAttachmentDraft(disabled = false, scope?: string) {
     onDragOver: (event: DragEvent) => { if (event.dataTransfer.types.includes('Files')) event.preventDefault() },
     onDrop: (event: DragEvent) => { if (event.dataTransfer.files.length) { event.preventDefault(); void add(Array.from(event.dataTransfer.files)) } },
     picker: items.length || error ? <div className="fc-attachment-picker">
-      <ul className="fc-attachments" aria-label="待发送附件">{items.map(item => <li key={item.key}>
-        <DraftThumbnail file={item.file} saved={item.ref} />
-        <span><strong>{item.file.name}</strong><small>{item.uploading ? '上传中…' : item.error ?? `原件已保存 · ${(item.file.size / 1024).toFixed(1)} KiB`}</small></span>
-        {item.uploading && item.controller && <Button onClick={() => item.controller?.abort()}>取消上传</Button>}
-        {item.error && <Button disabled={disabled || lock.current} onClick={() => { void upload(item) }}>重试</Button>}
-        <Button aria-label={`移除 ${item.file.name}`} disabled={disabled || item.uploading} onClick={() => { void remove(item) }}>移除</Button>
-      </li>)}</ul>
+      <ul className="fc-attachments" aria-label="待发送附件">{items.map(item => {
+        const image = imageName(item.file.name) && !item.error
+        const action = item.uploading ? '取消上传' : '移除'
+        const label = `${action} ${item.file.name}`
+        return <li key={item.key} className={image ? 'fc-draft-image' : undefined}>
+          <DraftThumbnail file={item.file} saved={item.ref} />
+          {image ? <>
+            {item.uploading && <div className="fc-draft-uploading" role="status">
+              <StateDot state="ongoing" /><span className="fc-sr-only">{item.file.name} 上传中…</span>
+            </div>}
+            <button type="button" className="fc-draft-remove" aria-label={label} title={label} disabled={disabled}
+              onClick={() => void remove(item)}><Icon name="close" size={12} /></button>
+          </> : <>
+            <span><strong>{item.file.name}</strong><small>{item.uploading ? '上传中…' : item.error ?? `原件已保存 · ${(item.file.size / 1024).toFixed(1)} KiB`}</small></span>
+            {item.error && <Button disabled={disabled || uploading} onClick={() => void enqueue([item])}>重试</Button>}
+            <Button aria-label={label} disabled={disabled} onClick={() => void remove(item)}>{action}</Button>
+          </>}
+        </li>
+      })}</ul>
       {error && <p role="alert">{error}</p>}
     </div> : null,
   }

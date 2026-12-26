@@ -2,6 +2,7 @@
 /** Recent records, project navigation and plan promotion all use the existing group-chat view. */
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
+import { createCanvas } from '@napi-rs/canvas'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { ProjectWorkbench } from '../src/client/project-workbench.tsx'
 import { resolve } from 'node:path'
@@ -81,6 +82,8 @@ it.each(['request_team', 'invite_planner'])('binds the latest offline %s request
   await click(start)
   if (action === 'request_team') {
     await vi.waitFor(() => expect(host.store.cluster.groups.list()[0]?.stage).toBe('awaiting_plan_approval'))
+    await refresh()
+    expect([...container.querySelectorAll('.fc-chat-log .is-user .fc-message-body')].map(row => row.textContent)).toEqual(['分析采购成本'])
     const [task] = host.store.cluster.groups.list()
     expect(task).toMatchObject({ project_id: project, goal: '分析采购成本', network_access: false })
     expect(task?.grant_id).toBeUndefined()
@@ -94,6 +97,39 @@ it.each(['request_team', 'invite_planner'])('binds the latest offline %s request
     expect(host.store.cluster.groups.list()).toEqual([])
     expect(calls).toEqual(['orchestrator', 'planner'])
   }
+})
+it('shows the original request once and replaces live planning progress with the approval after a chat promotion', async () => {
+  host.close()
+  let finish!: () => void
+  host = clusterHost({ run: async (role, input) => {
+    const planning = JSON.parse(input).mode === 'plan'
+    if (planning) await new Promise<void>(resolve => { finish = resolve })
+    return { thread_id: role, turn_id: crypto.randomUUID(), output: planning
+      ? { title: '成本分析', steps: [{ id: 'one', role: 'analyst', title: '分析成本', acceptance: '列出单价', depends_on: [] }] }
+      : { response: { action: 'request_team', reason: '内部拆分建议' } } }
+  } })
+  const file = await host.store.cluster.attachments.save({ name: '报价.png', data: createCanvas(10, 10).toBuffer('image/png').toString('base64') }, 'local-owner')
+  const text = '分析采购成本，请先生成主计划\n' + '附注'.repeat(6000)
+  const page = await host.request('POST', 'conversations', { text, mode: 'chat', project_id: 'fixture-project', attachment_ids: [file.id] }, { 'idempotency-key': 'auto-team' })
+  const id = page.body.conversation.id
+  await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+  await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}><WorkspacePage conversationId={id} onSelect={() => {}} /></PanelProvider>))
+  await flush()
+  const bodies = () => [...container.querySelectorAll('.fc-chat-log .fc-message-body')].map(row => row.textContent)
+  expect(bodies()).toHaveLength(1)
+  expect(bodies()).toEqual([text])
+  expect(container.querySelectorAll('.fc-chat-log .is-user img[alt="报价.png"]')).toHaveLength(1)
+  expect(container.querySelectorAll('.fc-task-progress')).toHaveLength(1)
+  expect(container.querySelector('.fc-task-progress')?.textContent).toBe('正在生成主计划')
+  expect(container.querySelector('[aria-label="群聊待确认请求"]')).toBeNull()
+  finish()
+  await vi.waitFor(() => expect(host.store.cluster.groups.list()[0]?.stage).toBe('awaiting_plan_approval'))
+  await refresh()
+  expect(container.textContent).not.toContain('正在生成主计划')
+  expect(bodies()).toEqual([text, '已保存工作计划，点击查看详情。'])
+  expect(container.querySelectorAll('.fc-chat-log .is-user img[alt="报价.png"]')).toHaveLength(1)
+  expect(document.querySelector('[aria-label="群聊待确认请求"]')).not.toBeNull()
+  expect(posts).toEqual([])
 })
 it('clears optimistic queue status on failed and successful replies without resending', async () => {
   host.close()
@@ -179,8 +215,8 @@ it('shows native chat approvals inline and resumes the same reply after one appr
   expect(document.querySelector('.fc-conversation-heading .fc-attachment-trigger')).toBeNull()
   expect(document.querySelector('.fc-chat-tool-inbox')?.textContent).not.toContain('工具记录')
   await click('概览面板')
-  const filesTab = () => [...document.querySelectorAll<HTMLButtonElement>('.fc-drawer-tabs [role="tab"]')].find(item => item.textContent?.startsWith('文件'))!
-  await vi.waitFor(() => expect(filesTab().textContent).toBe('文件 (1)'))
+  const filesTab = () => [...document.querySelectorAll<HTMLButtonElement>('.fc-drawer-tabs [role="tab"]')].find(item => item.textContent?.startsWith('成果'))!
+  await vi.waitFor(() => expect(filesTab().textContent).toBe('成果 (1)'))
   await act(async () => filesTab().click()); await flush()
   const records = document.querySelector<HTMLDetailsElement>('.fc-context-drawer details')!
   expect(records.querySelector('summary')?.textContent).toBe('工具记录（1）')
@@ -192,7 +228,7 @@ it('shows native chat approvals inline and resumes the same reply after one appr
   await vi.waitFor(async () => { await refresh(); expect(document.body.textContent).toContain('本次工具已完成。') })
   expect(document.body.textContent).not.toContain('工具需要批准')
   expect(document.querySelector('.fc-chat-tool-inbox')).toBeNull()
-  expect(filesTab().textContent).toBe('文件 (1)')
+  expect(filesTab().textContent).toBe('成果 (1)')
   expect(host.store.cluster.groups.list()).toEqual([])
   expect(posts.some(path => path.includes('/tool-requests/') && path.endsWith('/respond'))).toBe(true)
 })
@@ -367,7 +403,7 @@ it('keeps project chats out of navigation, reopens them in project Runtime and e
   await refresh()
   expect(document.querySelector('.fc-conversation-heading .fc-attachment-trigger')).toBeNull()
   await click('概览面板')
-  await vi.waitFor(() => expect(document.querySelector('.fc-drawer-tabs')?.textContent).toContain('文件 (1)'))
+  await vi.waitFor(() => expect(document.querySelector('.fc-drawer-tabs')?.textContent).toContain('成果 (1)'))
   await type('按前面的讨论制定验证计划')
   await act(async () => document.querySelector<HTMLInputElement>('.fc-mode-switch input')!.click())
   await click('发送指令')
@@ -406,7 +442,7 @@ it('keeps project chats out of navigation, reopens them in project Runtime and e
   expect(document.querySelector('[aria-label="可 @ 的接收方"]')).toBeTruthy()
   expect(document.querySelector('.fc-conversation-heading .fc-attachment-trigger')).toBeNull()
   await click('概览面板')
-  await vi.waitFor(() => expect(document.querySelector('.fc-drawer-tabs')?.textContent).toContain('文件 (1)'))
+  await vi.waitFor(() => expect(document.querySelector('.fc-drawer-tabs')?.textContent).toContain('成果 (1)'))
   expect(document.querySelector('.fc-chat-tool-inbox')).toBeNull()
   expect(host.orchestrator.conversations.list('local-owner')).toHaveLength(1)
 })

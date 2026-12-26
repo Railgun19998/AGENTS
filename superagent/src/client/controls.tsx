@@ -9,6 +9,11 @@ import { createPortal } from 'react-dom'
 const cx = (...names: (string | false | undefined)[]) => names.filter(Boolean).join(' ')
 
 const ICON_PATHS = {
+  appearance: 'M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18ZM12 3v18M15 7v10M18 10v4',
+  sparkles: 'M10 5c0 5-2 8-7 8 5 0 7 3 7 8 0-5 2-8 7-8-5 0-7-3-7-8ZM18 2v6M15 5h6',
+  network: 'M9 3h6v5H9zM3 16h6v5H3zM15 16h6v5h-6zM12 8v4M6 16v-4h12v4',
+  globe: 'M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18ZM3 12h18M12 3c-5 5-5 13 0 18 5-5 5-13 0-18Z',
+  paperclip: 'M21 11 12 20a6 6 0 0 1-8.5-8.5l8-8a4 4 0 0 1 5.7 5.7l-8 8a2 2 0 0 1-2.8-2.8l7-7',
   folder: 'M3 6h7l2 2h9v12H3zM3 8V4h7l2 2h9v2',
   'chevron-left': 'M15 5l-7 7 7 7',
   'chevron-right': 'M9 5l7 7-7 7',
@@ -17,6 +22,7 @@ const ICON_PATHS = {
   search: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4-4',
   question: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17h.01',
   plus: 'M12 5v14M5 12h14',
+  edit: 'M4 16 16 4l4 4L8 20H4zM13 7l4 4',
   file: 'M6 3h8l4 4v14H6zM14 3v5h5',
   check: 'M5 12l4 4L19 6',
   'arrow-up': 'M12 19V5M6 11l6-6 6 6',
@@ -24,6 +30,7 @@ const ICON_PATHS = {
   restore: 'M3 10l6-6M3 10l6 6M3 10h12a5 5 0 0 1 0 10h-4',
   refresh: 'M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5',
   clock: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 7v5l3 2',
+  thunderbolt: 'M14 2 4 14h7l-1 8 10-12h-7z',
   history: 'M3.5 12a8.5 8.5 0 1 0 2.5-6M3.5 4v4h4M12 8v4l3 2',
   shield: 'M12 3l7 3v6c0 4.2-2.9 7.6-7 9-4.1-1.4-7-4.8-7-9V6z',
   decision: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM8.5 12.5l2.5 2.5 4.5-5',
@@ -134,6 +141,7 @@ export function SegmentedControl<V extends string>({ options, value, onChange, l
 export interface SelectOption {
   value: string
   label: string
+  content?: ReactNode
   title?: string
   disabled?: boolean
 }
@@ -293,7 +301,7 @@ export function Select({ options, value, onChange, ariaLabel, disabled = false, 
         return <button key={option.value} type="button" role="option" aria-selected={active} disabled={option.disabled} title={option.title}
           className={cx('dt-select-option', active && 'is-selected')} tabIndex={-1}
           onClick={() => { if (option.value !== value) onChange(option.value); close(true) }}>
-          <span className="dt-select-option-label">{option.label}</span>
+          <span className="dt-select-option-label">{option.content ?? option.label}</span>
           {active && <span className="dt-select-option-check" aria-hidden="true"><Icon name="check" size={14} /></span>}
         </button>
       })}
@@ -345,10 +353,19 @@ export function DisclosureRow({ icon, title, open, onToggle, collapsedContent, c
   </div>
 }
 
-const FOCUSABLE = 'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'
+const FOCUSABLE = 'a[href], summary, button, input, select, textarea, [tabindex]'
 function trapTab(event: globalThis.KeyboardEvent, dialog: HTMLElement) {
   // Query `*` and filter so elements stay in document order across all DOM implementations.
-  const items = [...dialog.querySelectorAll<HTMLElement>('*')].filter(element => element.matches(FOCUSABLE))
+  const items = [...dialog.querySelectorAll<HTMLElement>('*')].filter(element => {
+    if (!element.matches(FOCUSABLE) || element.matches(':disabled, [tabindex="-1"], input[type="hidden"]')
+      || element.closest('[hidden], [inert], details:not([open]) > :not(summary)')) return false
+    // In a named radio group only the selected option is a tab stop.
+    if (element instanceof HTMLInputElement && element.type === 'radio' && element.name && !element.checked) {
+      return ![...dialog.querySelectorAll<HTMLInputElement>('input[type="radio"]:checked')]
+        .some(item => item.name === element.name && item.form === element.form)
+    }
+    return true
+  })
   const first = items[0], last = items.at(-1), active = document.activeElement
   const target = event.shiftKey ? last : first
   if (!target || !dialog.contains(active) || active === dialog || active === (event.shiftKey ? first : last)) {

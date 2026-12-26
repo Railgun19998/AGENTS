@@ -2,17 +2,21 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { usePanel } from './provider.tsx'
 import { usePoll } from './api.ts'
+import { useMemberUsage } from './member-usage.ts'
 import { Button, Icon, Modal } from './controls.tsx'
 import { AgentAvatar } from './agent-avatar.tsx'
-import { currentDeliveryArtifacts, DeliveryResults, hasIndependentReview } from './task-delivery.tsx'
+import { codexSpeedLabel } from './codex-speed.tsx'
+import { AcceptanceSummary, currentDeliveryArtifacts, DeliveryResults, hasIndependentReview, stageLabels } from './task-delivery.tsx'
 import { ChatToolRecords } from './chat-tools.tsx'
 import { AttachmentProgress } from './attachments.tsx'
 import { artifactUrl } from './visuals.tsx'
-import { Scope, PlanOverview } from './task-approvals.tsx'
+import { Scope, PlanOverview, StepArtifacts } from './task-approvals.tsx'
+import { PlanHistory, StepHistory } from './plan-history.tsx'
+import { WorkerSession } from './worker-session.tsx'
 import { HistoryReferences } from './task-projects.tsx'
 import { roleName, type AgentProfile } from '../cluster/configuration-model.ts'
 import { acceptanceText, resumptionLabel, RUNTIME_PROFILES, taskStatus, taskTitle, type HistoryReference, type TaskGroupDetail, type WorkerParticipation } from '../cluster/model.ts'
-import type { TokenUsageReport, UsageTelemetry } from '../cluster/token-usage.ts'
+import type { UsageTelemetry } from '../cluster/token-usage.ts'
 import type { AttachmentRef } from '../cluster/attachment-model.ts'
 import type { ChatToolEvent } from '../cluster/chat-tools.ts'
 import type { VisualArtifact } from '../cluster/visual-model.ts'
@@ -29,12 +33,13 @@ const workerStates = { checking: '自检中', unreachable: '不可达', reachabl
 const priorities = Object.keys(workerStates) as WorkerParticipation['state'][]
 function masterState(task?: TaskGroupDetail['task']) {
   if (!task) return '待命'
+  if (task.pending_revision || task.planning?.base_hash && ['queued', 'running', 'failed'].includes(task.planning.state)) return taskStatus(task)
   if (task.paused) return '已暂停'
   if (task.planning?.kind === 'self_check' && task.planning.state === 'running') return '自检中'
   if (task.stage === 'planning') return task.planning?.state === 'failed' ? '调用失败'
     : task.planning?.state === 'queued' ? '排队中' : task.planning?.state === 'running' ? '思考中' : '待命'
   return ({ awaiting_plan_approval: '等待审批', preparing_execution: '准备中', awaiting_execution_approval: '等待审批',
-    running: '协调中', waiting_input: '等待处理', verifying: '验收中', awaiting_delivery_approval: '等待验收',
+    running: '协调中', waiting_input: '等待处理', verifying: '待总控决定', awaiting_delivery_approval: '等待验收',
     delivering: '交付中', completed: '已完成', cancelling: '停止中', cancelled: '已停止', self_checked: '自检结束', replied: '已回复' })[task.stage]
 }
 export interface DrawerMember {
@@ -45,6 +50,7 @@ export interface DrawerMember {
   runtime: string
   model?: string
   reasoning_effort?: string
+  service_tier?: AgentProfile['service_tier']
   version?: number
   enabled: boolean
   workItems: { ticketId: string; index: number; title: string; outcome?: string }[]
@@ -53,7 +59,7 @@ export interface DrawerMember {
 export function buildDrawerMembers(profiles: AgentProfile[] | undefined, detail?: TaskGroupDetail, extraParticipants?: WorkerParticipation[]): DrawerMember[] {
   const master = profiles?.find(profile => profile.id === 'orchestrator')
   const members: DrawerMember[] = [{ id: 'orchestrator', name: master?.name ?? '总控', role: 'orchestrator',
-    runtime: master?.runtime ?? '', model: master?.model, reasoning_effort: master?.reasoning_effort,
+    runtime: master?.runtime ?? '', model: master?.model, reasoning_effort: master?.reasoning_effort, service_tier: master?.service_tier,
     enabled: master?.enabled ?? true, version: master?.version, workItems: [], status: masterState(detail?.task) }]
   const groups = new Map<string, WorkerParticipation[]>()
   for (const row of detail?.participants ?? extraParticipants ?? []) {
@@ -69,7 +75,7 @@ export function buildDrawerMembers(profiles: AgentProfile[] | undefined, detail?
     const agent = binding?.agent ?? profile
     members.push({ id, name: current.agent_name, role: current.role, status: workerStates[current.state],
       runtime: current.runtime ?? agent?.runtime ?? '', model: agent?.model || binding?.runtime.model,
-      reasoning_effort: agent?.reasoning_effort, version: agent?.version, enabled: profile?.enabled ?? true,
+      reasoning_effort: agent?.reasoning_effort, service_tier: agent?.service_tier, version: agent?.version, enabled: profile?.enabled ?? true,
       workItems: items.filter(item => item.ticket_id).map(item => ({ ticketId: item.ticket_id, index: item.index, title: item.title, outcome: workerStates[item.state] })) })
   }
   return members
@@ -89,6 +95,7 @@ export interface DrawerPlanStep {
   outputFiles?: string[]
   writePaths?: string[]
   reuseArtifactIds?: string[]
+  referenceArtifactIds?: string[]
   references?: HistoryReference[]
   status: string
   tone: PlanStepTone
@@ -97,6 +104,8 @@ export interface DrawerPlanStep {
   fileWait?: string
   report?: string
   supplement?: boolean
+  ticket?: string
+  phase?: string
 }
 
 function workerStateTone(state: WorkerParticipation['state']): PlanStepTone {
@@ -107,13 +116,25 @@ function workerStateTone(state: WorkerParticipation['state']): PlanStepTone {
   return 'idle'
 }
 
-function resolvePlanStepStatus(detail: TaskGroupDetail, participant?: WorkerParticipation, workItem?: TaskGroupDetail['work_items'][number]): { status: string; tone: PlanStepTone } {
-  if (participant) return { status: workerStates[participant.state], tone: workerStateTone(participant.state) }
+export function resolvePlanStepStatus(detail: TaskGroupDetail, participant?: WorkerParticipation, workItem?: TaskGroupDetail['work_items'][number]): { status: string; tone: PlanStepTone } {
+  if (workItem && detail.task.pending_inputs?.includes(workItem.id)) return { status: '待核对新输入', tone: 'waiting' }
+  const requested = workItem?.fresh_requested && !workItem.resumption
+  if (workItem?.reworking && !detail.task.paused && !workItem.outcome && !['cancelling', 'cancelled'].includes(detail.task.stage)
+    && (!participant || ['queued', 'running', 'completed'].includes(participant.state)))
+    return { status: '返工中', tone: 'active' }
+  if (participant && !(requested && ['queued', 'running', 'unknown'].includes(participant.state)))
+    return { status: workerStates[participant.state], tone: workerStateTone(participant.state) }
   if (workItem?.outcome) {
     if (['completed', 'merged', 'closed'].includes(workItem.outcome)) return { status: '已完成', tone: 'done' }
     if (workItem.outcome === 'failed') return { status: '执行失败', tone: 'error' }
     if (['cancelled', 'stopped'].includes(workItem.outcome)) return { status: '已停止', tone: 'idle' }
     return { status: workItem.outcome, tone: 'idle' }
+  }
+  if (requested) {
+    if (['cancelling', 'cancelled'].includes(detail.task.stage)) return { status: '已停止', tone: 'idle' }
+    if (workItem.report) return { status: '新会话启动未确认', tone: 'waiting' }
+    if (detail.task.paused) return { status: '已暂停', tone: 'waiting' }
+    return { status: '已申请新会话，尚无启动回执', tone: 'waiting' }
   }
   if (workItem?.file_wait) return { status: '排队中', tone: 'waiting' }
   if (workItem && workItem.attempts > 0) return detail.task.paused ? { status: '已暂停', tone: 'waiting' } : { status: '执行中', tone: 'active' }
@@ -126,19 +147,21 @@ export function buildDrawerPlanSteps(detail?: TaskGroupDetail, profiles?: AgentP
   const plan = detail?.plan
   if (!detail || !plan) return []
   const idToIndex = new Map(plan.steps.map((step, i) => [step.id, i + 1]))
-  const matchedWorkItemIds = new Set<string>()
+  const indexed = detail.work_items.some(item => item.step_id !== undefined)
   const steps: DrawerPlanStep[] = plan.steps.map((step, i) => {
     const stepIndex = i + 1
-    // Match strictly via current plan's work_items ticket ID so completed participants from earlier plan revisions never bleed into the active plan.
-    const workItem = detail.work_items[i]
+    // Legacy live responses are ordered by the host. Never align historical versions by position.
+    const matches = detail.work_items.filter(item => !item.supplement && item.step_id === step.id)
+    const workItem = indexed ? matches.length === 1 ? matches[0] : undefined : detail.work_items[i]
     const participant = workItem ? detail.participants?.find(item => item.ticket_id === workItem.id) : undefined
-    if (workItem) matchedWorkItemIds.add(workItem.id)
     const binding = detail.envelope?.bindings?.find(item => item.step_id === step.id)?.configuration.agent
     const assignee = binding?.name ?? participant?.agent_name ?? workItem?.agent_name
       ?? (step.agent_id ? profiles?.find(profile => profile.id === step.agent_id)?.name : undefined)
     const { status, tone } = resolvePlanStepStatus(detail, participant, workItem)
     return {
       id: step.id,
+      phase: step.phase,
+      ticket: workItem?.id,
       index: stepIndex,
       title: step.title,
       role: step.role,
@@ -150,6 +173,7 @@ export function buildDrawerPlanSteps(detail?: TaskGroupDetail, profiles?: AgentP
       outputFiles: step.output_files,
       writePaths: step.write_paths,
       reuseArtifactIds: step.reuse_artifact_ids,
+      referenceArtifactIds: step.reference_artifact_ids,
       references: step.references,
       status,
       tone,
@@ -159,20 +183,18 @@ export function buildDrawerPlanSteps(detail?: TaskGroupDetail, profiles?: AgentP
       report: workItem?.report,
     }
   })
-  // Include supplemental work items (e.g. independent follow-up verification) appended after plan steps.
-  for (let i = plan.steps.length; i < detail.work_items.length; i++) {
-    const workItem = detail.work_items[i]!
-    if (matchedWorkItemIds.has(workItem.id)) continue
+  for (const workItem of indexed ? detail.work_items.filter(item => item.supplement) : detail.work_items.slice(plan.steps.length)) {
     const stepIndex = steps.length + 1
     const participant = detail.participants?.find(item => item.ticket_id === workItem.id)
     const { status, tone } = resolvePlanStepStatus(detail, participant, workItem)
     steps.push({
       id: `supplement:${workItem.id}`,
+      ticket: workItem.id,
       index: stepIndex,
       title: workItem.title,
       role: workItem.role,
       assignee: participant?.agent_name ?? workItem.agent_name,
-      acceptance: '独立补验工作项，核对全部候选成果的确定版本。',
+      acceptance: '按原授权独立补验，核对本次指定的成果版本和待验事项。',
       dependsOn: [],
       dependsOnLabels: [],
       status,
@@ -205,9 +227,9 @@ function TaskPlanModal({ open, detail, scopeTitle, steps, focusStepId, onClose }
   }, [open, focusStepId])
 
   if (!detail || !plan) return null
-  const completedCount = steps.filter(step => step.tone === 'done').length
+  const completedCount = detail.progress?.done ?? steps.filter(step => !step.supplement && step.tone === 'done').length
+  const phase = detail.progress?.phase
   const hasVerifier = hasIndependentReview(detail)
-  const reusedArtifactIds = [...new Set(plan.steps.flatMap(step => step.reuse_artifact_ids ?? []))]
   const createdText = plan.created_at ? new Date(plan.created_at).toLocaleString('zh-CN', { hour12: false }) : ''
 
   return <Modal
@@ -226,20 +248,15 @@ function TaskPlanModal({ open, detail, scopeTitle, steps, focusStepId, onClose }
         </div>
         <div className="fc-approval-bar-pills">
           <span className="fc-approval-pill is-primary">计划 v{plan.revision}</span>
-          <span className="fc-approval-pill">任务 v{detail.task.version}</span>
-          <span className="fc-approval-pill">进度 {completedCount} / {steps.length}</span>
+          <span className="fc-approval-pill">{detail.progress?.uncertain ? '整体进度待核对 · 本轮' : '进度'} {completedCount} / {plan.steps.length}</span>
           <span className={'fc-approval-pill' + (hasVerifier ? ' is-verified' : '')}>{hasVerifier ? '已安排独立验收' : '未安排独立验收'}</span>
           {createdText && <span className="fc-approval-pill">生成于 {createdText}</span>}
         </div>
+        {phase && <strong>当前阶段 · {phase.title} · {phase.done} / {phase.total}</strong>}
+        <span className="fc-plan-modal-step-meta">工作完成与验收通过分别统计。{detail.delivery?.manifest?.master_decision?.action === 'deliver_with_issues' ? '总控已带已知问题交付。' : detail.delivery?.manifest?.completed_at ? '已完成交付。' : '尚未交付。'}</span>
         <PlanOverview detail={detail} />
-        {reusedArtifactIds.length > 0 && <p className="fc-plan-modal-reuse">
-          本轮复用成果：{reusedArtifactIds.map(id => {
-            const artifact = detail.delivery?.artifacts.find(item => item.id === id)
-            return artifact ? `${artifact.name}（版本 ${artifact.revision}）` : '成果版本不可用'
-          }).join('、')}
-        </p>}
       </div>
-
+      <PlanHistory detail={detail} />
       <ol ref={listRef} className="fc-plan-modal-steps" aria-label="工作计划步骤">
         {steps.map(step => <li
           key={step.id}
@@ -247,22 +264,32 @@ function TaskPlanModal({ open, detail, scopeTitle, steps, focusStepId, onClose }
           data-work-color={(step.index - 1) % 6}
           data-focused={focusStepId === step.id || undefined}
         >
-          <div className="fc-plan-modal-step-head">
+          <details open={step.tone !== 'done' || focusStepId === step.id || plan.changes?.changed.includes(step.id) || detail.pending_plan?.changes?.changed.includes(step.id)}>
+          <summary className="fc-plan-modal-step-head">
             <span className="fc-drawer-plan-index"><i aria-hidden="true" />#{step.index}</span>
-            <strong>{step.title}</strong>
+            <strong>{step.phase && step.phase + ' · '}{step.title}</strong>
             <span className="fc-drawer-plan-status" data-tone={step.tone}>{step.status}</span>
-          </div>
+          </summary>
           <p className="fc-plan-modal-step-meta">
             {step.assignee ? `${step.assignee} · ${roleName(step.role)}` : roleName(step.role)}
             {!step.supplement && ` · ${step.id}`}
             {step.dependsOnLabels.length > 0 ? ` · 依赖 ${step.dependsOnLabels.join('、')}` : ' · 无前置依赖'}
             {step.attempts > 0 && ` · 第 ${step.attempts} 次执行`}
             {step.resumption && ' · ' + step.resumption}
+            {step.supplement && ' · 补验，不计入总体步骤数'}
+            {plan.changes && !step.supplement && (plan.changes.changed.includes(step.id) ? ' · 本版调整' :
+              plan.changes.preserved.includes(step.id) ? ' · 保留' : ' · 关联下游')}
           </p>
+          {detail.delivery?.stages?.filter(s => s.ticket_id === step.ticket).map(s => <p key={s.ticket_id} className="fc-plan-modal-io">
+            验收结论 · {stageLabels[s.conclusion]} · {s.reason}{!detail.delivery?.manifest?.master_decision && s.next && ' · ' + s.next}</p>)}
+          {detail.task.blocked_items?.filter(h => h.ticket_id === step.ticket).map(h => <p key={h.kind} className="fc-plan-modal-wait">{h.reason} · {h.resume_when}</p>)}
+          {detail.delivery?.artifacts.filter(a => a.ticket_id === step.ticket).map(a => <p key={a.id} className="fc-plan-modal-io">
+            {a.name} · v{a.revision} · {currentDeliveryArtifacts(detail.delivery).some(f => f.id === a.id) ? '当前成果' : '历史成果'} · {a.id}</p>)}
           <p className="fc-plan-modal-acceptance fc-preserve"><span>验收标准：</span>{step.acceptance}</p>
           {step.inputFiles && step.inputFiles.length > 0 && <p className="fc-plan-modal-io">
             <span>输入文件：</span>{step.inputFiles.map(file => `${file.path}（来自 ${file.from_step}）`).join('、')}
           </p>}
+          <StepArtifacts delivery={detail.delivery} reused={step.reuseArtifactIds} references={step.referenceArtifactIds} />
           {step.outputFiles && step.outputFiles.length > 0 && <p className="fc-plan-modal-io">
             <span>预期输出：</span>{step.outputFiles.join('、')}
           </p>}
@@ -270,10 +297,13 @@ function TaskPlanModal({ open, detail, scopeTitle, steps, focusStepId, onClose }
             <span>写入范围：</span>{step.writePaths.join('、')}
           </p>}
           {step.fileWait && <p className="fc-plan-modal-wait" role="status">文件排队：{step.fileWait}</p>}
+          {step.ticket && <WorkerSession detail={detail} ticket={step.ticket} />}
           {step.report && <details className="fc-plan-modal-report">
             <summary>查看内部执行报告</summary>
             <p className="fc-preserve">{step.report}</p>
           </details>}
+          {step.ticket && step.attempts > 0 && <StepHistory detail={detail} ticket={step.ticket} />}
+          </details>
         </li>)}
       </ol>
 
@@ -299,8 +329,10 @@ function DrawerTaskPlan({ detail, steps, onOpenPlan }: {
 }) {
   const plan = detail.plan
   const planningActive = detail.task.planning?.kind === 'plan' && ['queued', 'running'].includes(detail.task.planning.state)
-  const completedCount = steps.filter(step => step.tone === 'done').length
-  const progress = steps.length > 0 ? Math.round((completedCount / steps.length) * 100) : 0
+  const total = detail.progress?.total ?? plan?.steps.length ?? 0
+  const completedCount = detail.progress?.done ?? steps.filter(step => !step.supplement && step.tone === 'done').length
+  const progress = total ? Math.round((completedCount / total) * 100) : 0
+  const phase = detail.progress?.phase
   const hasVerifier = hasIndependentReview(detail)
 
   return <section className="fc-drawer-plan" aria-label="任务工作计划">
@@ -312,11 +344,14 @@ function DrawerTaskPlan({ detail, steps, onOpenPlan }: {
       {plan && <button type="button" className="fc-drawer-plan-open" onClick={() => onOpenPlan()}>查看完整计划</button>}
     </div>
     {plan ? <>
+      {phase && <span className="fc-plan-modal-step-meta">当前阶段 · {phase.title} · {phase.done} / {phase.total}</span>}
+      {detail.progress?.uncertain && <span className="fc-plan-modal-step-meta">整体进度待核对</span>}
+      {detail.pending_plan && <span className="fc-plan-modal-step-meta">修订 v{detail.pending_plan.revision} 待确认</span>}
       <div className="fc-drawer-plan-summary">
-        <span>{completedCount} / {steps.length} 已完成</span>
+        <span>{detail.progress?.uncertain && '本轮 '}{completedCount} / {total} 已完成</span>
         {hasVerifier && <span className="fc-drawer-plan-tag">独立验收</span>}
       </div>
-      <div className="fc-drawer-plan-bar" role="progressbar" aria-label="工作计划完成进度" aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100}>
+      <div className="fc-drawer-plan-bar" role="progressbar" aria-label={detail.progress?.uncertain ? '本轮工作完成进度' : '工作计划完成进度'} aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100}>
         <span style={{ width: `${progress}%` }} />
       </div>
       <ol className="fc-drawer-plan-list">
@@ -345,45 +380,23 @@ function DrawerTaskPlan({ detail, steps, onOpenPlan }: {
   </section>
 }
 
-export function MemberTelemetryModal({ member, scopeId, scopeTitle, scopeLabel = '任务', open, onClose }: {
-  member?: DrawerMember
+interface MemberTelemetryProps {
   scopeId?: string
   scopeTitle?: string
   scopeLabel?: string
-  open: boolean
   onClose: () => void
-}) {
+}
+
+export function MemberTelemetryModal({ member, open, ...props }: MemberTelemetryProps & { member?: DrawerMember; open: boolean }) {
+  if (!open || !member) return null
+  return <MemberTelemetry key={JSON.stringify([props.scopeId, member.id])} member={member} {...props} />
+}
+
+function MemberTelemetry({ member, scopeId, scopeTitle, scopeLabel = '任务', onClose }: MemberTelemetryProps & { member: DrawerMember }) {
   const { call } = usePanel()
   const [selectedTicketId, setSelectedTicketId] = useState<string>()
-  const [reportState, setReportState] = useState<{ key: string; data?: TokenUsageReport }>({ key: '' })
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState('')
-  const [reloadSeq, setReloadSeq] = useState(0)
-
-  useEffect(() => { setSelectedTicketId(undefined) }, [open, member?.id, scopeId])
-
-  const activeWorkItem = selectedTicketId ? member?.workItems.find(item => item.ticketId === selectedTicketId) : undefined
-  const activeTicketId = member && member.workItems.length > 1 ? activeWorkItem?.ticketId : undefined
-  const requestKey = `${scopeId ?? ''}:${member?.id ?? ''}:${activeTicketId ?? ''}`
-
-  useEffect(() => {
-    if (!open || !member) return
-    if (!scopeId) { setReportState({ key: requestKey, data: undefined }); setLoading(false); setError(''); return }
-    let cancelled = false
-    setLoading(true); setError('')
-    call('GET token-usage', {
-      query: activeTicketId
-        ? { task_id: scopeId, agent_id: member.id, ticket_id: activeTicketId }
-        : { task_id: scopeId, agent_id: member.id },
-    }).then(
-      value => { if (!cancelled) { setReportState({ key: requestKey, data: value }); setLoading(false) } },
-      failure => { if (!cancelled) { setError(failure instanceof Error ? failure.message : '用量读取失败。'); setLoading(false) } },
-    )
-    return () => { cancelled = true }
-  }, [call, open, member?.id, scopeId, activeTicketId, requestKey, reloadSeq])
-
-  if (!member) return null
-  const report = reportState.key === requestKey ? reportState.data : undefined
+  const activeWorkItem = member.workItems.length > 1 ? member.workItems.find(item => item.ticketId === selectedTicketId) : undefined
+  const { data: report, loading, error, refresh } = useMemberUsage(call, scopeId, member.id, activeWorkItem?.ticketId)
   const counts = report?.cumulative
   const coverage = report?.breakdown_coverage?.cumulative
   const telemetry = report?.telemetry
@@ -409,13 +422,13 @@ export function MemberTelemetryModal({ member, scopeId, scopeTitle, scopeLabel =
   const resolvedEffort = telemetry?.reasoning_effort || member.reasoning_effort
 
   return <Modal
-    open={open}
+    open
     onClose={onClose}
     title={`${member.name} · 本次${scopeLabel}用量与模型`}
     closeLabel="关闭成员详情"
     className="fc-dialog fc-member-telemetry-dialog"
     footer={<>
-      <Button variant="outline" disabled={loading || !scopeId} icon={<Icon name="refresh" size={14} />} onClick={() => setReloadSeq(n => n + 1)}>{loading ? '刷新中…' : '刷新统计'}</Button>
+      <Button variant="outline" disabled={loading || !refresh} icon={<Icon name="refresh" size={14} />} onClick={refresh}>{loading ? '刷新中…' : '刷新统计'}</Button>
       <Button variant="primary" onClick={onClose}>关闭</Button>
     </>}
   >
@@ -456,7 +469,7 @@ export function MemberTelemetryModal({ member, scopeId, scopeTitle, scopeLabel =
         </div>
       </div>
 
-      {error && <p className="fc-info fc-error" role="alert">{error}</p>}
+      {error && <p className="fc-info fc-error" role="alert">{error}{report && ' 当前显示上次统计结果。'}</p>}
       {loading && !report && <p className="fc-field-note" role="status">正在读取{activeWorkItem ? `#${activeWorkItem.index}` : `本次${scopeLabel}`}用量…</p>}
 
       {/* 1. Token 消耗量 */}
@@ -537,6 +550,7 @@ export function MemberTelemetryModal({ member, scopeId, scopeTitle, scopeLabel =
           <div><dt>运行入口</dt><dd>{runtimeLabel}</dd></div>
           <div><dt>模型 ID</dt><dd className="fc-telemetry-mono">{resolvedModel}</dd></div>
           <div><dt>思考强度</dt><dd>{resolvedEffort ? `${EFFORT_LABELS[resolvedEffort] ?? resolvedEffort}（${resolvedEffort}）` : '跟随默认'}</dd></div>
+          {resolvedRuntime === 'codex_app_server' && member.runtime === resolvedRuntime && <div><dt>速度设置</dt><dd>{codexSpeedLabel(member.service_tier)}</dd></div>}
           <div><dt>提供商</dt><dd>{providerLabels.length ? providerLabels.join('、') : '待调用后上报'}</dd></div>
         </dl>
       </section>
@@ -696,17 +710,17 @@ export function HybridContextDrawer({ open, scopeId, scopeTitle, profiles, detai
     <aside className="fc-context-drawer" aria-label="协作上下文面板">
       <div className="fc-drawer-tabs" role="tablist" aria-label="协作面板标签">
         <button type="button" role="tab" aria-selected={tab === 'members'} onClick={() => setTab('members')}>成员 ({members.length})</button>
-        <button type="button" role="tab" aria-selected={tab === 'files'} onClick={() => setTab('files')}>文件 ({filesTabCount}){(hasActiveRun || hasRunIssue) && <span className="fc-drawer-tab-dot" data-state={hasActiveRun ? 'active' : 'issue'} aria-hidden="true" />}</button>
+        <button type="button" role="tab" aria-selected={tab === 'files'} onClick={() => setTab('files')}>成果 ({filesTabCount}){(hasActiveRun || hasRunIssue) && <span className="fc-drawer-tab-dot" data-state={hasActiveRun ? 'active' : 'issue'} aria-hidden="true" />}</button>
         <button type="button" role="tab" aria-selected={tab === 'memory'} onClick={() => setTab('memory')}>记忆</button>
       </div>
 
       {tab === 'members' && <div className="fc-drawer-body" role="tabpanel" aria-label="团队成员列表">
-        <p className="fc-drawer-hint">点击成员查看其在本次任务内的 Token 消耗、缓存命中率、上下文窗口与模型信息。</p>
         <DrawerMemberList members={members} usage={memberUsage.data?.agents} onSelect={setSelected} />
         {showTaskPlan && detail && <DrawerTaskPlan detail={detail} steps={planSteps} onOpenPlan={focusStepId => setPlanModal({ open: true, focusStepId })} />}
       </div>}
 
-      {tab === 'files' && <div className="fc-drawer-body" role="tabpanel" aria-label="文件与工具记录">
+      {tab === 'files' && <div className="fc-drawer-body" role="tabpanel" aria-label="成果与工具记录">
+        {detail && <AcceptanceSummary detail={detail} defaultOpen={false} />}
         {(inputs.error || outputs.error) && <p role="alert">{inputs.error?.message ?? outputs.error?.message}</p>}
         {filesLoading && <p className="fc-drawer-hint" role="status">正在读取文件列表…</p>}
         {!!inputs.data?.length && <section className="fc-file-group">
@@ -726,7 +740,7 @@ export function HybridContextDrawer({ open, scopeId, scopeTitle, profiles, detai
             })}
           </ul>
         </section>}
-        {(!!artifacts.length || !!historyCount || !!outputFiles.length || !!detail?.delivery?.legacy_import_issues?.length) && <section className="fc-file-group">
+        {(!!artifacts.length || !!historyCount || !!outputFiles.length || !!detail?.delivery?.legacy_import_issues?.length || !!detail?.delivery?.receipts?.length || !!detail?.delivery?.manifest?.master_decision) && <section className="fc-file-group">
           <h4>输出文件（{artifacts.length + historyCount + outputFiles.length}）</h4>
           {!!outputFiles.length && <ul className="fc-attachments">
             {outputFiles.map(file => <li key={file.id}>
@@ -735,11 +749,11 @@ export function HybridContextDrawer({ open, scopeId, scopeTitle, profiles, detai
               <a href={artifactUrl(file.id, scopeId, 'download')} download={file.name}>下载</a>
             </li>)}
           </ul>}
-          {detail && <DeliveryResults detail={detail} compact />}
+          {detail && <DeliveryResults detail={detail} compact showAcceptance={false} />}
         </section>}
         {!!toolEvents.length && <ChatToolRecords events={toolEvents} />}
         <AttachmentProgress id={scopeId} runs={attachmentRuns.data} onReload={attachmentRuns.reload} />
-        {!filesLoading && !inputs.data?.length && !artifacts.length && !historyCount && !outputFiles.length && !toolEvents.length && !visibleRuns.length && <p className="fc-drawer-hint">当前对话暂无附件、交付成果或工具调用记录。</p>}
+        {!filesLoading && !inputs.data?.length && !artifacts.length && !historyCount && !outputFiles.length && !toolEvents.length && !visibleRuns.length && <p className="fc-drawer-hint">当前对话暂无附件、输出文件或工具调用记录。</p>}
       </div>}
 
       {tab === 'memory' && <div className="fc-drawer-body" role="tabpanel" aria-label="任务与记忆概览">

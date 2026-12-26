@@ -58,10 +58,11 @@ function isolated() {
   host.store.cluster.projects.save({ ...host.store.cluster.projects.get(project_id)!, working_directory: directory })
   host.store.cluster.attachments = new TaskAttachments(host.store.db, join(host.directory, 'isolated-inputs'))
   writeFileSync(join(directory, 'raw.csv'), '1,2,3')
-  const master = vi.fn<Reasoner['run']>(async (_role, raw) => {
+  const master = vi.fn<Reasoner['run']>(async (_role, raw, _schema, _signal, _cfg, session) => {
     const input = JSON.parse(raw)
     if (input.mode === 'plan') return response({ response: prepare(directory) })
-    if (input.collaboration_capabilities) return response({ response: { action: 'request_team', reason: '需要制作和独立检查' } })
+    if (input.collaboration_capabilities) return response({ response: { action: 'request_team' } })
+    if (input.source === 'delivery.decision') return response({ reply: '确认交付', questions: [], control: 'deliver' }, session?.resumed_thread ?? _cfg?.text_session?.id)
     return response({ reply: '已记录', questions: [] })
   })
   const app = new Orchestrator(host.store, host.engine, { run: master }, { run: master }, host.effects, undefined, host.dispatcher)
@@ -118,7 +119,7 @@ async function checkExecution(review: Pick<TaskGroupDetail, 'plan' | 'envelope'>
   await h.effects.idle()
   const result = h.detail(id)
   expect(result.task.stage, JSON.stringify([result.task.blocker, result.work_items, result.events.slice(-6)])).toBe('completed')
-  expect(result.delivery!.manifest!.verification).toBe('passed')
+  expect(result.delivery!.manifest!.verification).toBe('reported')
   expect(result.approvals.map(a => a.target_hash)).toEqual([review.plan!.hash, review.envelope!.hash])
   expect(h.grants()).toHaveLength(1)
   expect(result.grant).toMatchObject({ approval_id: result.approvals[1]!.id, plan_hash: review.plan!.hash,
@@ -368,6 +369,8 @@ it.each([true, false])('A1 offline request gives its original author one bounded
 
 it('A9 preserves native approval and re-verifies same-scope rework on the original grant', async () => {
   const review = await ordinary(), id = review.task.id
+  h.master.mockResolvedValueOnce(response({ control: 'rework_steps', reply: '按钮缺失导出动作', questions: [],
+    targets: ['make', 'check'].map(step_id => ({ step_id, instruction: '补导出动作并复验' })) }))
   let toolAnswer: unknown
   h.workers.mockImplementationOnce(async (_role, _raw, _schema, _signal, _cfg, session) => {
     session!.event('session.started', { thread_id: 'file-write' })
@@ -384,7 +387,7 @@ it('A9 preserves native approval and re-verifies same-scope rework on the origin
   await h.effects.idle()
   const end = h.detail(id)
   expect(toolAnswer).toEqual({ decision: 'accept' })
-  expect(end.task.stage, end.task.blocker).toBe('completed')
+  expect(end.task.stage, JSON.stringify(end.events.slice(-3))).toBe('completed')
   expect(end.delivery?.checks.map(c => c.status)).toEqual(['failed', 'passed'])
   expect(h.workers.mock.calls.map(c => c[0])).toEqual(['executor', 'verifier', 'executor', 'verifier'])
   expect(end.approvals).toEqual(start.approvals)
@@ -411,6 +414,8 @@ it.each(['abort', 'exit', 'unknown'])('A7 A9 waits for the old writer to really 
     await vi.waitFor(() => expect(signal).toBeDefined(), { timeout: 3000 })
     const m = await shortMeeting('调整按钮实现，保持原始数据不变', cid)
     const revised = { ...prepare(h.directory), goal: '实现第二版导出按钮，原始数据不能修改' }
+    revised.steps[0]!.acceptance += ' 执行第二版调整'
+    revised.steps[1]!.acceptance += ' 复验第二版'
     const candidate = await finalize(m, revised)
     expect(candidate.task_id).toBe(id)
     expect(candidate.candidate!.plan.revision).toBe(2)
@@ -448,7 +453,7 @@ it.each(['abort', 'exit', 'unknown'])('A7 A9 waits for the old writer to really 
     expect(h.detail(id).work_items.every(item => !item.attempts)).toBe(true)
     return
   }
-  expect(end.task.stage, end.task.blocker).toBe('completed')
+  expect(end.task.stage, JSON.stringify(end.events.slice(-3))).toBe('completed')
   expect(h.workers.mock.calls.map(c => c[0])).toEqual(route === 'abort' ? ['executor', 'verifier'] : ['executor', 'executor', 'verifier'])
   expect(h.grants()).toHaveLength(route === 'abort' ? 1 : 2)
   expect(end.plan!.revision).toBe(route === 'abort' ? 1 : 2)
@@ -462,7 +467,8 @@ it('A7 completed output is reused by revision and rechecked without re-running i
   const cid = h.app.conversations.list(owner).find(c => c.task_id === id)!.id
   const draft = await shortMeeting('沿用已完成的按钮，只重新核对验收', cid)
   const plan = prepare(h.directory)
-  const candidate = await finalize(draft, { ...plan, goal: '重新验收已有的导出按钮', steps: [
+  const candidate = await finalize(draft, { ...plan, goal: '重新验收已有的导出按钮',
+    revision_request: { base_hash: first.plan!.hash, reason: '仅复验已交付版本', links: [{ from: ['make'], to: [] }] }, steps: [
     { ...plan.steps[1], input_files: [], depends_on: [], reuse_artifact_ids: [file.id] },
   ] })
   expect(h.detail(id).task.stage).toBe('completed')
@@ -470,10 +476,10 @@ it('A7 completed output is reused by revision and rechecked without re-running i
   command(draft.id, confirmation(candidate))
   await h.effects.idle()
   const latest = h.detail(id)
-  expect(latest.task.stage, latest.task.blocker).toBe('completed')
+  expect(latest.task.stage, JSON.stringify(latest.events.slice(-3))).toBe('completed')
   expect(h.workers.mock.calls.map(c => c[0])).toEqual(['executor', 'verifier', 'verifier'])
   expect(JSON.parse(h.workers.mock.calls[2]![1]).delivery_candidates[0]).toMatchObject({ id: file.id, sha256: file.sha256 })
-  expect(latest.delivery!.manifest!.verification).toBe('passed')
+  expect(latest.delivery!.manifest!.verification).toBe('reported')
 })
 
 it('A4 historical meeting goal and a derived summary are retained for audit but absent from adopted worker inputs', async () => {

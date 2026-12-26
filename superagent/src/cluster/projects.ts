@@ -223,6 +223,7 @@ export class TaskProjects {
         db.prepare("DELETE FROM effect WHERE kind IN ('launch','delivery','communication') AND json_extract(value,'$.ticketId')=?").run(ticket.id)
         db.prepare("DELETE FROM decision WHERE id=? OR json_extract(value,'$.ticketId')=?").run(ticket.decisionId, ticket.id)
         this.store.delete(KV.sessions.prompts('worker-' + ticket.id))
+        for (const attempt of ticket.assignments) this.store.delete('native-peer-receipt:' + attempt.id)
         db.prepare('DELETE FROM ticket WHERE id=?').run(ticket.id)
       }
       // Cached command responses also contain originals; remove them so replays cannot expose purged data.

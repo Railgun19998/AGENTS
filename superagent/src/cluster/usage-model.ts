@@ -7,6 +7,8 @@ export interface UsageLimit {
 export interface UsageBalance { currency: string; total: string; granted: string; topped_up: string }
 export interface ProviderUsage {
   id: string; label: string; runtimes: RuntimeId[]; models: string[]; kind: 'quota' | 'balance'
+  /** Absent on usage snapshots saved before the configuration flag was added. */
+  configured?: boolean
   status: 'available' | 'unavailable' | 'unsupported'; source: string; detail: string; checked_at: string
   limits: UsageLimit[]; balances: UsageBalance[]; credits?: { balance?: string; unlimited: boolean }
 }

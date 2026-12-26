@@ -25,9 +25,9 @@ export interface EffectPayloads {
   /** Run one durable master-memory operation; job originals and result provenance stay in the same Store. */
   memory: { jobId: string }
   /** Let the master explain a native result or relay a worker question using a tool-free session. */
-  communication: { ticketId: string; assignmentId: string; requestId?: string; reconsider?: number
+  communication: { ticketId: string; assignmentId: string; requestId?: string; reconsider?: number; decisionVersion?: number
     review?: { meetingId: string; taskVersion: number; conclusion: number } }
-    | { taskId: string; version: number; planId: string; grantId: string; reason: string }
+    | { taskId: string; version: number; planId: string; grantId: string; reason: string; sourceVersion?: number }
     | { taskId: string; planId: string; manifestHash: string; retryOf?: number }
   /** A user message to the master; claiming it never changes the approved worker execution. */
   master_message: { taskId: string; messageId: string }
@@ -158,7 +158,8 @@ export class Effects {
           : handler.ordered
           ? this.store.db.prepare('SELECT key, value, seq, generation, attempts, due FROM effect WHERE kind = ? ORDER BY seq LIMIT 1').all(kind)
           : this.store.db.prepare('SELECT key, value, seq, generation, attempts, due FROM effect WHERE kind = ? AND due <= ? ORDER BY seq LIMIT ?')
-            .all(kind, this.now(), 16 + running.size)) as unknown as Row[]
+            // A prefix full of conflicting writes or a saturated group must never hide an unrelated launch.
+            .all(kind, this.now(), kind === 'launch' && handler.ready ? -1 : 16 + running.size)) as unknown as Row[]
         const scopes = new Set(tasks.flatMap(task => task.scope === undefined ? [] : [task.scope]))
         const ready = handler.ordered && !handler.scope && running.size ? [] : rows.filter(row => {
           if (handler.scope) {

@@ -10,6 +10,7 @@ export interface ChatMessage { key: string; order: number; at: string; author: s
   agentId?: string
   images?: ImageFile[]
   recipientAgentId?: string
+  peer?: { type: 'question' | 'reply' | 'unavailable'; questionId: string }
   progress?: ProgressBroadcast
   consultations?: Consultation[]
   invitedMeeting?: { projectId: string; id: string; topic?: string }

@@ -8,7 +8,7 @@ import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path
 import type { NativeSession } from './native-session.ts'
 import { condaShellCommand } from './environment-process.ts'
 import { containerCommand } from './container-command.ts'
-import { delegationTool } from './single-agent.ts'
+import { delegationTool, workerDelegationTool } from './single-agent.ts'
 import { registerLocalTools } from './local-tools.ts'
 
 const cli = createRequire(import.meta.resolve('@deepseek-ai/dsh/package.json'))
@@ -137,6 +137,7 @@ export class HarnessTools {
       ctx.on('tools/pre-execute', async (exec, next) => {
         if (session.purpose === 'master_readonly' && readonlyBlocked().includes(exec.name)) return { kind: 'deny', reason: '只读调查与讨论仅允许读取和许可范围内的公开检索；修改/执行须走原任务授权。' }
         if (session.no_subagents && delegationTool(exec.name)) return { kind: 'deny', reason: '普通对话禁止子 Agent，未执行委派。' }
+        if (session.formal_worker && workerDelegationTool(exec.name)) return { kind: 'deny', reason: '本工作项禁止子 Agent，未执行委派。' }
         if (!session.permission_mode || full || environmentCalls.has(exec.callId) || !BASIC_TOOLS.includes(exec.name)) return next()
         const args = exec.arguments as Record<string, unknown>
         if (!args || typeof args !== 'object' || Array.isArray(args)) return next()

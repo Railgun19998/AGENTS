@@ -19,7 +19,7 @@ for (let i = 1; i <= 10; i++) {
   store.cluster.attachments.bind([ref.id], id, 'local-owner'); refs.push(ref)
 }
 store.close()
-const child = spawn(process.execPath, [resolve('.cache/attachment-chat-build/app/local-host.js')], {
+const child = spawn(process.execPath, [resolve(process.env.CLUSTER_BUILD_DIR ?? '.cache/attachment-chat-build/app', 'local-host.js')], {
   cwd: resolve('.'), env: { ...process.env, CLUSTER_LOCAL_PORT: String(port), CLUSTER_LOCAL_DATA_DIR: data }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
 })
 let diagnostics = '', browser
@@ -72,7 +72,8 @@ try {
   evidence.checks.push({ kind: 'explicit_reference_and_queue', original_id_preserved: true, uploaded_again: false })
   await page.setViewportSize({ width: 1280, height: 900 })
   await page.getByRole('button', { name: '设置', exact: true }).click()
-  await page.getByText(/新建对话 \[名称\]/).waitFor()
+  await page.getByRole('button', { name: 'QQ 机器人', exact: true }).click()
+  await page.getByRole('dialog', { name: 'QQ 机器人', exact: true }).getByText(/新建对话 \[名称\]/).waitFor()
   assert.deepEqual(errors, []); evidence.passed = true
 } catch (error) { evidence.passed = false; evidence.error = String(error); process.exitCode = 1 }
 finally {

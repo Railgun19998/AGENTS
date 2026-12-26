@@ -1,7 +1,8 @@
 /** Compact provider ring and account usage popover, shared by every workbench page. */
-import { useEffect, useId, useRef, useState, type CSSProperties } from 'react'
+import { useCallback, useEffect, useId, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { usePanel } from './provider.tsx'
+import type { AgentProfile } from '../cluster/configuration-model.ts'
 import type { ProviderUsage } from '../cluster/usage-model.ts'
 import { TokenUsageSummary } from './token-usage.tsx'
 import { providerUsageCache, tokenUsageCache } from './usage-cache.ts'
@@ -38,7 +39,10 @@ function UsageRing({ providers }: { providers: ProviderUsage[] }) {
 const time = (value: string) => new Date(value).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 const money = (value: string, currency: string) => `${currency === 'CNY' ? '¥' : currency === 'USD' ? '$' : `${currency} `}${value}`
 
-export function ProviderUsageControl({ compact = false }: { compact?: boolean } = {}) {
+export function ProviderUsageControl({ compact = false, agents }: {
+  compact?: boolean
+  agents: readonly Pick<AgentProfile, 'enabled' | 'runtime'>[] | undefined
+}) {
   const { call } = usePanel(), pending = useRef(false)
   const [snapshot, setSnapshot] = useState(providerUsageCache.read)
   const [tokens, setTokens] = useState(() => tokenUsageCache.read()?.data)
@@ -70,9 +74,14 @@ export function ProviderUsageControl({ compact = false }: { compact?: boolean } 
     return () => { observer?.disconnect(); document.removeEventListener('pointerdown', close); document.removeEventListener('keydown', key); window.removeEventListener('resize', place); window.removeEventListener('scroll', place, true) }
   }, [open])
   const providers = data ?? []
-  const refresh = async () => {
+  // Membership follows enabled agents, even when an old quota snapshot has a saved key or model.
+  const enabled = new Set(agents?.filter(agent => agent.enabled).map(agent => agent.runtime))
+  const ringProviders = providers.filter(provider => provider.runtimes.some(runtime => enabled.has(runtime)))
+  const providerCount = data && agents ? `已启用的 Agent 使用 ${ringProviders.length} 个提供商` : undefined
+  const refresh = useCallback(async () => {
     if (pending.current) return
-    const cached = providerUsageCache.read() ?? snapshot
+    const stored = providerUsageCache.read()
+    const cached = stored && (!snapshot || stored.nextQuery > snapshot.nextQuery) ? stored : snapshot
     if (cached && Date.now() < cached.nextQuery) { setSnapshot(cached); return }
     pending.current = true
     setTokenRevision(value => value + 1)
@@ -84,14 +93,27 @@ export function ProviderUsageControl({ compact = false }: { compact?: boolean } 
       pending.current = false
       if (mounted.current) setRefreshing(false)
     }
-  }
+  }, [call, snapshot])
+  useEffect(() => {
+    // The sidebar stays mounted when the popover closes. Each completed read sets its own deadline.
+    let timer: number | undefined
+    const check = () => {
+      const remaining = (snapshot?.nextQuery ?? 0) - Date.now()
+      if (remaining > 0) timer = window.setTimeout(check, Math.min(remaining, 300_000))
+      else void refresh()
+    }
+    const resume = () => { if (!document.hidden) void refresh() }
+    check()
+    document.addEventListener('visibilitychange', resume)
+    return () => { window.clearTimeout(timer); document.removeEventListener('visibilitychange', resume) }
+  }, [snapshot, refresh])
   return <div className={'fc-usage' + (compact ? ' is-compact' : '')}>
     <button ref={anchor} type="button" className="fc-usage-trigger" aria-label="查看模型用量、额度与余额" aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? id : undefined}
-      title={providers.length ? `${providers.length} 个提供商 · 点击查看消耗、额度与余额` : '查看消耗、额度与余额'} onClick={() => { if (!open) void refresh(); setOpen(!open) }}>
-      <UsageRing providers={providers} /><span className={compact ? 'fc-sr-only' : undefined}>用量与额度{tokens ? <>
+      title={providerCount ? `${providerCount} · 点击查看全部详情` : '查看消耗、额度与余额'} onClick={() => { if (!open) void refresh(); setOpen(!open) }}>
+      <UsageRing providers={ringProviders} /><span className={compact ? 'fc-sr-only' : undefined}>用量与额度{tokens ? <>
         <small>今日 {tokens.today.total_tokens.toLocaleString('zh-CN')} Token</small>
         <small>累计 {tokens.cumulative.total_tokens.toLocaleString('zh-CN')} Token</small>
-      </> : <small>{refreshing ? '正在查询…' : !data && !error ? '点击查询' : `${providers.length} 个提供商`}</small>}</span>
+      </> : <small>{refreshing ? '正在查询…' : providerCount ?? (error ? '查询失败' : '点击查看详情')}</small>}</span>
     </button>
     {open && createPortal(<div ref={panel} id={id} className="fc-usage-popover" role="dialog" aria-label="模型用量、额度与余额" tabIndex={-1} style={position}>
       <header><strong>用量与额度</strong><button type="button" aria-label="关闭额度面板" onClick={() => { setOpen(false); anchor.current?.focus() }}>×</button></header>
@@ -101,7 +123,7 @@ export function ProviderUsageControl({ compact = false }: { compact?: boolean } 
       </div>
       <div className="fc-usage-providers" hidden={quota}><TokenUsageSummary revision={tokenRevision} onData={setTokens} /></div>
       <div className="fc-usage-providers" hidden={!quota}>
-        <p className="fc-usage-notice">打开时自动刷新额度，5 分钟内显示上次结果。</p>
+        <p className="fc-usage-notice">工作台每 5 分钟自动刷新额度，期间显示上次结果。</p>
         {error && <p className="fc-usage-notice" role="status">{data ? '查询失败，当前显示上次查询结果。' : '额度查询失败，请重试。'}<button type="button" disabled={refreshing} onClick={() => void refresh()}>重试</button></p>}
         {!data && !error && <p className="fc-usage-empty" role="status">正在读取账号额度…</p>}
         {data && providers.length === 0 && <p className="fc-usage-empty">尚未接入模型提供商，可在 Agents 中配置。</p>}

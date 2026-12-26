@@ -3,7 +3,7 @@ import { invitesPlanner, MeetingLinks, MeetingNavigation } from './meetings.tsx'
 import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type Dispatch, type SetStateAction } from 'react'
 import { usePanel } from './provider.tsx'
 import { usePoll } from './api.ts'
-import { Button, Icon } from './controls.tsx'
+import { Button, Icon, Input, Modal } from './controls.tsx'
 import { Message, useConversationDeletion, useMutation } from './cluster-actions.tsx'
 import { conclusionCards, assistantChatMessage, GroupChatMessages, orchestratorName, TaskConversation, type ChatMessage } from './agents.tsx'
 import { messageLabels, steeringLabel } from './steering-status.ts'
@@ -99,6 +99,11 @@ function ConversationView({ id, outbox }: { id: string; outbox: MessageOutbox })
   const [references, setReferences] = useComposerDraft<AttachmentRef[]>('chat:' + id + ':references', [])
   const scroll = useRef<HTMLDivElement>(null), follow = useRef(true), anchor = useRef<{ top: number; height: number }>()
   const action = useMutation(page.reload), chat = page.data?.conversation
+  const [title, setTitle] = useState<string>()
+  const rename = useMutation(page.reload)
+  const saveTitle = () => {
+    if (title?.trim() && !rename.busy) void rename.mutate('PUT conversations/:id/title', { id, body: { title } }, () => setTitle(undefined))
+  }
   useEffect(() => {
     if (profiles !== undefined) return
     let cancelled = false
@@ -145,13 +150,26 @@ function ConversationView({ id, outbox }: { id: string; outbox: MessageOutbox })
   const busy = rows.some(message => ['queued', 'running', 'steering'].includes(message.state))
     || !!page.data?.consultations?.some(item => item.state === 'queued' || item.state === 'running')
   const meetingLinks = chat?.project_id ? <MeetingLinks project={chat.project_id} conversation={id} task={chat.task_id} /> : undefined
-  return <>{!chat?.task_id && !chat?.history_task_id && <header className="fc-section-heading fc-conversation-heading"><h2>{chat?.title ?? '正在读取对话…'}</h2><div className="fc-actions">{meetingLinks}<Button variant="ghost" size="sm" className="fc-drawer-toggle" aria-label="概览面板" aria-expanded={drawerOpen} icon={<Icon name="team" size={14} />} onClick={() => setDrawerOpen(!drawerOpen)}>概览</Button></div></header>}
+  return <>{!chat?.task_id && !chat?.history_task_id && <header className="fc-section-heading fc-conversation-heading"><h2>{chat?.title ?? '正在读取对话…'}</h2>
+      <div className="fc-actions">
+        {chat && <Button variant="ghost" size="sm" aria-label="重命名对话" title="重命名对话" icon={<Icon name="edit" size={14} />}
+          onClick={() => { rename.clearError(); setTitle(chat.title) }} />}
+        {meetingLinks}<Button variant="ghost" size="sm" className="fc-drawer-toggle" aria-label="概览面板" aria-expanded={drawerOpen} icon={<Icon name="team" size={14} />} onClick={() => setDrawerOpen(!drawerOpen)}>概览</Button>
+      </div></header>}
+    <Modal open={title !== undefined} title="重命名对话" className="fc-dialog" closeLabel="关闭" onClose={() => { if (!rename.busy) setTitle(undefined) }}
+      footer={<><Button variant="outline" disabled={rename.busy} onClick={() => setTitle(undefined)}>取消</Button>
+        <Button variant="primary" disabled={!title?.trim() || rename.busy} onClick={saveTitle}>保存</Button></>}>
+      <Input autoFocus aria-label="对话标题" value={title ?? ''} maxLength={80} onChange={event => setTitle(event.currentTarget.value)}
+        onKeyDown={event => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) saveTitle() }} />
+      {rename.error && <Message error>{rename.error}</Message>}
+    </Modal>
     {(page.error || action.error || historyError) && <Message error>{page.error?.message ?? (action.error || historyError)}</Message>}
     {olderAvailable && !chat?.task_id && !chat?.history_task_id && <Button variant="ghost" disabled={loadingOlder} onClick={() => { void older() }}>加载更早消息</Button>}
     {!chat && messages.length > 0 && <section className="fc-conversation is-chat" aria-label="Agent 对话"><div className="fc-conversation-scroll" ref={scroll}><GroupChatMessages id={id} messages={messages} active={busy} /></div></section>}
     {chat && <>
       {!chat.task_id && <ChatToolInbox id={id} tools={page.data?.tools} changed={page.reload} />}
       {chat.task_id || chat.history_task_id ? <TaskConversation key={chat.task_id ?? chat.history_task_id} id={(chat.task_id ?? chat.history_task_id)!} chatOnly compose={!!chat.task_id} approvals={!!chat.task_id} title={chat.title} headerActions={meetingLinks} intro={messages} toolEvents={page.data?.tools?.events}
+        goalSourceMessageId={chat.task_id ? chat.task_source_message_id : undefined}
         originalHistory={{ has_older: !!olderAvailable, loading: loadingOlder, load: older }} />
         : <div className="fc-chat-stage">
           <div className="fc-chat-stage-main">
@@ -273,11 +291,11 @@ function ChatComposer({ id, projectId, latest, created, changed = async () => {}
     {latest?.planner_requested && !busy && <div className="fc-actions">
       <Button variant="outline" disabled={!project || action.busy} onClick={() => void startInvitedMeeting()}>在所选项目发起讨论</Button>
     </div>}<div className="fc-sender-shell"><form ref={form} className="fc-composer fc-chat-composer" aria-label="群聊消息" onDragOver={attachments.onDragOver} onDrop={attachments.onDrop} onSubmit={event => { void submit(event) }}>
+    {attachments.picker}
     <textarea aria-label="给总控的指令" rows={2} required={!attachments.hasFiles && !references.length} maxLength={16000} value={text} disabled={action.busy} onPaste={attachments.onPaste}
       onChange={event => setText(event.target.value)} placeholder={meeting ? '在会议室讨论项目目标和方案…' : '和总控聊聊，或 @规划 发起讨论…'} onKeyDown={event => {
         if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit() }
       }} />
-    {attachments.picker}
     {!!references.length && <ul className="fc-attachments" aria-label="本条引用附件">{references.map(file => <li key={file.id}>
       {imageName(file.name) && <AttachmentThumbnail id={file.id} name={file.name} />}<span>引用：{file.name}</span>
       <Button aria-label={`取消引用 ${file.name}`} disabled={action.busy} onClick={() => setReferences?.(references.filter(item => item.id !== file.id))}>移除</Button></li>)}</ul>}

@@ -222,7 +222,7 @@ it('creates a legacy task, prepares its scope and starts it with one combined co
 it('shows the exact business intent, revision impact, bindings and effective permissions for a formal review', async () => {
   const settings = new ClusterSettings(host.store)
   const configuration = settings.reasoning({ ...settings.agents().find(agent => agent.id === 'executor')!,
-    name: '小王', model: 'test-frozen', agent_md: 'private-instructions' })
+    name: '小王', model: 'test-frozen', service_tier: 'default', agent_md: 'private-instructions' })
   const plan: PlanRevision = { id: 'plan', task_group_id: 'task', revision: 2, hash: 'plan-hash', created_at: '2026-12-23',
     goal: '实现导出按钮', constraints: ['不得修改原始数据'], deliverables: ['可用的 TSV 导出按钮'], approach: '复用格式转换模块',
     generated_by: { role: 'planner', runtime: 'dsh', thread_id: 'thread', turn_id: 'turn' },
@@ -237,11 +237,29 @@ it('shows the exact business intent, revision impact, bindings and effective per
   const overview = container.querySelector('.fc-plan-overview')!.textContent
   for (const text of ['实现导出按钮', '不得修改原始数据', '可用的 TSV 导出按钮', '复用格式转换模块', 'src/download.ts', '不允许', '仅脱敏样例'])
     expect(overview).toContain(text)
-  for (const text of ['正式执行计划 v2', '规划 Agent 定稿', '本轮已安排独立验收', '2 个在途工作项', '与 v1 相比', '新增 review', '只导出 CSV', '小王', 'test-frozen',
+  for (const text of ['正式执行计划 v2', '规划 Agent 定稿', '本轮已安排独立验收', '2 个在途工作项', '与 v1 相比', '新增 review', '只导出 CSV', '小王', 'test-frozen', '速度设置 标准',
     '保留 null', '样例哈希不变', '依赖 ship', 'src/download.ts（来自 ship）', '无项目写入', 'Conda · base', 'conda.exe', '并发上限（2）', plan.hash, envelope.hash])
     expect(container.textContent).toContain(text)
   expect(container.textContent).not.toContain('private-instructions')
 })
+it('lists the five controller-selected work item changes and the required session in the checkout revision', async () => {
+  const step = (id: string) => ({ id, title: id, role: id === 'review' ? 'verifier' : 'executor', depends_on: id === 'review' ? ['shipping'] : [], acceptance: '按计划执行' })
+  const previous: PlanRevision = { id: 'v1', task_group_id: 'checkout', revision: 1, hash: 'p1', created_at: '2026-12-25',
+    steps: ['discount', 'shipping', 'integration', 'review', 'outdated'].map(step) }
+  const plan: PlanRevision = { ...previous, id: 'v2', revision: 2, hash: 'p2',
+    steps: ['discount', 'shipping', 'integration', 'review', 'readme'].map(step),
+    changes: { base_hash: 'p1', reason: '更新运费规则', links: [{ from: ['outdated'], to: [] }],
+      actions: [{ step_id: 'shipping', action: 'modify', session: 'resume', reason: '按原会话修改' }, { step_id: 'review', action: 'reverify' }],
+      changed: ['shipping', 'review', 'readme'], removed: ['outdated'], preserved: ['discount', 'integration'], downstream: ['integration'] } }
+  const envelope: ExecutionEnvelope = { id: 'scope', task_group_id: 'checkout', plan_hash: plan.hash, hash: 'scope', created_at: plan.created_at,
+    runtime: 'agent_profiles', working_directory: 'C:\\Projects\\checkout', tools: ['native'], max_workers: 2, external_data: '当前项目' }
+  await act(async () => root.render(<PlanReview detail={{ plan, envelope, previous_plan: previous, previous_envelope: envelope }} />))
+  expect([...container.querySelectorAll('[aria-label="修订工作项"] > div')].map(line => line.textContent))
+    .toEqual(['保留discount、integration', '修改shipping', '新增readme', '取消outdated', '复验review'])
+  expect(container.textContent).toContain('修改 shipping · 必须接续原会话 · 按原会话修改')
+  expect(container.textContent).toContain('复验 review')
+})
+
 it('A5 identifies changes to real-world gates and deferrals in the approval comparison before dispatch', async () => {
   const plan: PlanRevision = { id: 'plan', task_group_id: 'task', revision: 2, hash: 'new-plan', created_at: '2026-12-25',
     steps: [{ id: 'make', title: '制作', role: 'executor', acceptance: '导出', depends_on: [] },
@@ -415,6 +433,45 @@ it('creates an agent with project skills and prompts, without the separate legac
   expect((await host.request('GET', 'agent-profiles')).body.some((agent: { id: string }) => agent.id === profile.id)).toBe(false)
   expect(contents()).not.toContain('测试资料员')
 })
+it('updates the sidebar immediately on creating, disabling, switching and deleting an Agent without refreshing quotas', async () => {
+  const settings = new ClusterSettings(host.store)
+  settings.saveRuntime('provider_api', { expected_version: 0, path: 'https://api.deepseek.com', model: 'my-selected-model', api_key_env: '' },
+    { actor: LOCAL_OWNER, idempotency_key: 'ring-fixture' })
+  const key = 'agents.provider-usage.v1'
+  const saved = JSON.stringify({ data: await settings.usage(), failed: false, nextQuery: Date.now() + 300000 })
+  localStorage.setItem(key, saved)
+  try {
+    await act(async () => root.render(<PanelProvider t={t} loadState={false}><ProjectWorkbench /></PanelProvider>)); await flush()
+    const providers = () => [...container.querySelectorAll<SVGGElement>('.fc-usage-ring [data-provider]')].map(g => g.dataset.provider)
+    expect(providers()).toEqual(['codex'])
+    await click('Agents'); await click('新建子 Agent')
+    const selectRuntime = async (value: string) => {
+      const runtime = [...document.querySelectorAll<HTMLSelectElement>('.fc-editor-fields select')].find(select =>
+        [...select.options].some(option => option.value === 'provider_api'))!
+      await act(async () => { runtime.value = value; runtime.dispatchEvent(new Event('change', { bubbles: true })) })
+    }
+    await type('成员名称', '额度测试员')
+    await selectRuntime('provider_api')
+    expect(providers()).toEqual(['codex'])
+    await click('创建子 Agent')
+    expect(providers()).toEqual(['codex', 'deepseek'])
+    const toggle = async () => {
+      await act(async () => container.querySelector<HTMLInputElement>('.fc-editor-fields input[type="checkbox"]')!.click())
+      await click('保存 Agent 配置')
+    }
+    await toggle()
+    expect(providers()).toEqual(['codex'])
+    await toggle()
+    expect(providers()).toEqual(['codex', 'deepseek'])
+    await selectRuntime('codex_app_server'); await click('保存 Agent 配置')
+    expect(providers()).toEqual(['codex'])
+    await selectRuntime('provider_api'); await click('保存 Agent 配置')
+    expect(providers()).toEqual(['codex', 'deepseek'])
+    await click('删除子 Agent'); await click('确认删除')
+    expect(providers()).toEqual(['codex'])
+    expect(localStorage.getItem(key)).toBe(saved)
+  } finally { localStorage.removeItem(key) }
+})
 it('defaults a new Agent to Codex and selects the API model from its catalog without a custom ID field', async () => {
   await act(async () => root.render(<PanelProvider t={t} loadState={false}><RuntimeProfilesPage asAgents /></PanelProvider>)); await flush()
   await click('新建子 Agent')
@@ -484,6 +541,97 @@ it('saves model-specific effort, restores it on reopen and resets it when changi
   await act(async () => { runtime.value = 'provider_api'; runtime.dispatchEvent(new Event('change', { bubbles: true })) }); await flush()
   expect(effort().value).toBe(''); expect(effort().disabled).toBe(true)
   expect(document.querySelector<HTMLSelectElement>('[aria-label="Agent 模型"]')!.value).toBe('')
+})
+const speed = () => document.querySelector<HTMLSelectElement>('.fc-codex-speed select')!
+async function selectValue(select: HTMLSelectElement, value: string) {
+  await act(async () => { select.value = value; select.dispatchEvent(new Event('change', { bubbles: true })) })
+  await flush()
+}
+it('saves Codex speed per Agent, resets it on model changes and hides it on other runtimes', async () => {
+  vi.mocked(runtimeModels).mockResolvedValue({ default_model: 'one', models: [
+    { id: 'one', label: 'One', fast_mode: true, default_service_tier: 'priority' },
+    { id: 'two', label: 'Two', fast_mode: false },
+  ] })
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><RuntimeProfilesPage asAgents /></PanelProvider>)); await flush()
+  const open = async () => { await act(async () => document.querySelector<HTMLButtonElement>('[aria-controls="agent-document_builder"]')!.click()); await flush() }
+  await open()
+  const runtimeColumn = document.querySelector('.fc-runtime-fields > div:first-child')!
+  expect(runtimeColumn.querySelector('select:has(option[value=codex_app_server])')).toBeTruthy()
+  expect(runtimeColumn.querySelector('.fc-codex-speed select')).toBe(speed())
+  expect(runtimeColumn.nextElementSibling?.querySelector('[aria-label="模型思考强度"]')).toBeTruthy()
+  expect(speed().options[2]!.disabled).toBe(true)
+  expect(runtimeModels).not.toHaveBeenCalled()
+  await click('重试模型目录')
+  expect(speed().value).toBe('')
+  expect(document.querySelector('.fc-codex-speed .dt-select-value')?.textContent).toBe('跟随 Codex 默认 · 快速')
+  expect(speed().options[2]!.disabled).toBe(false)
+  await selectValue(speed(), 'priority'); await click('保存 Agent 配置')
+  await open(); await open()
+  expect(speed().value).toBe('priority')
+  await type('模型', 'two')
+  expect(speed().value).toBe('')
+  expect(speed().options[2]!.disabled).toBe(true)
+  expect(speed().options[2]!.textContent).toContain('当前接入不支持快速模式')
+  await selectValue(speed(), 'default')
+  const runtime = document.querySelector<HTMLSelectElement>('.fc-editor-fields select:has(option[value=provider_api])')!
+  await selectValue(runtime, 'claude_cli')
+  expect(speed()).toBeNull()
+  await click('保存 Agent 配置')
+  const saved = (await host.request('GET', 'agent-profiles')).body.find((agent: { id: string }) => agent.id === 'document_builder')
+  expect(saved.runtime).toBe('claude_cli')
+  expect(saved.service_tier).toBeUndefined()
+})
+it('shows the inherited Codex speed in the Sender, switches it independently of effort and clears it on model changes', async () => {
+  vi.mocked(runtimeModels).mockResolvedValue({ default_model: 'one', default_service_tier: 'priority', models: [
+    { id: 'one', label: 'One', fast_mode: true, default_service_tier: 'default', reasoning_efforts: [{ id: 'high', label: 'High' }] },
+    { id: 'two', label: 'Two', fast_mode: false },
+  ] })
+  await host.request('GET', 'agent-profiles/orchestrator/models?refresh=1')
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><WorkspacePage /></PanelProvider>)); await flush()
+  expect(document.querySelector('.fc-composer-context-end .fc-codex-speed.is-fast .dt-select-value svg')).toBeTruthy()
+  const trigger = document.querySelector<HTMLButtonElement>('.fc-codex-speed .dt-select-trigger')!
+  expect(trigger.textContent).toBe('快速')
+  await act(async () => trigger.click())
+  const options = document.querySelectorAll<HTMLButtonElement>('.fc-speed-menu [role="option"]')
+  expect(options[0]!.getAttribute('aria-selected')).toBe('true')
+  expect(options[2]!.textContent).toContain('可能消耗更多额度')
+  await act(async () => options[1]!.click()); await flush()
+  expect(speed().value).toBe('default')
+  expect(trigger.textContent).toBe('标准')
+  const effort = document.querySelector<HTMLSelectElement>('[aria-label="当前 Agent 思考强度"]')!
+  await selectValue(effort, 'high')
+  expect(speed().value).toBe('default')
+  await selectValue(speed(), 'priority')
+  expect(effort.value).toBe('high')
+  expect(speed().value).toBe('priority')
+  await selectValue(document.querySelector<HTMLSelectElement>('[aria-label="当前 Agent 模型"]')!, 'two')
+  expect(speed().value).toBe('')
+  expect(speed().options[2]!.disabled).toBe(true)
+  expect(runtimeModels).toHaveBeenCalledTimes(1)
+})
+it('allows standard speed and clearing the override without a catalog but requires positive support for Fast', async () => {
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><WorkspacePage /></PanelProvider>)); await flush()
+  expect(speed().options[2]!.disabled).toBe(true)
+  expect(speed().options[2]!.textContent).toContain('重试模型目录')
+  await selectValue(speed(), 'default')
+  expect(speed().value).toBe('default')
+  await selectValue(speed(), '')
+  expect(speed().value).toBe('')
+  expect(runtimeModels).not.toHaveBeenCalled()
+})
+it('retains a saved but unsupported Fast choice until the user switches back to the Codex default', async () => {
+  vi.mocked(runtimeModels).mockResolvedValue({ default_model: 'one', models: [{ id: 'one', label: 'One', fast_mode: false }] })
+  const changed = vi.fn()
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}>
+    <AgentRuntimeModel runtime="codex_app_server" model="one" serviceTier="priority" onServiceTierChange={changed} onChange={() => {}} />
+  </PanelProvider>)); await flush()
+  await click('重试模型目录')
+  expect(speed().value).toBe('priority')
+  expect(speed().options[2]!.disabled).toBe(true)
+  expect(document.querySelector('.fc-codex-speed.is-fast')).toBeNull()
+  expect(changed).not.toHaveBeenCalled()
+  await selectValue(speed(), '')
+  expect(changed).toHaveBeenCalledWith('')
 })
 it.each(['claude_cli', 'antigravity_cli', 'dsh'] as const)('automatically loads %s effort choices when connecting a model', async runtime => {
   await act(async () => root.render(<PanelProvider t={t} loadState={false}><RuntimeProfilesPage asAgents /></PanelProvider>)); await flush()
@@ -750,7 +898,11 @@ it('keeps management destinations in the narrow rail and opens both navigation c
   await act(async () => toggle.click())
   expect(rail.classList.contains('is-open')).toBe(true); expect(history.classList.contains('is-open')).toBe(true)
   await click('设置')
-  expect(document.querySelector('main')?.textContent).toContain('保存设置')
+  for (const name of ['外观', '应用更新', '未发送附件', '工作流操作权限', '辅助模型', 'QQ 机器人', '网络代理', '局域网通信']) {
+    expect(document.querySelector(`main button[aria-label="${name}"]`)).toBeTruthy()
+  }
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
+  expect(document.querySelector('main')?.textContent).not.toContain('保存设置')
   expect(rail.querySelector('[aria-label="设置"]')?.getAttribute('aria-current')).toBe('page')
   expect(toggle.getAttribute('aria-expanded')).toBe('false')
   expect(rail.classList.contains('is-open')).toBe(false); expect(history.classList.contains('is-open')).toBe(false)
@@ -1146,16 +1298,39 @@ it('disables unavailable model choices, shows a retry and preserves legacy Skill
   await type('AGENTS.md', '更新规则'); await click('保存 Agent 配置')
   expect((await host.request('GET', 'agent-profiles')).body.find((agent: { id: string }) => agent.id === id).skills).toEqual(legacy)
 })
-it('saves proxy and reserved LAN port from settings and restores them on remount', async () => {
+it('saves proxy and reserved LAN port in separate settings dialogs and restores both on remount', async () => {
   const renderSettings = async () => { await act(async () => root.render(<PanelProvider t={t} loadState={false}><HarnessSettingsPage /></PanelProvider>)); await flush() }
+  async function open(name: string) {
+    await act(async () => container.querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`)!.click()); await flush()
+    const dialog = document.querySelector<HTMLElement>(`[role="dialog"][aria-label="${name}"]`)!
+    expect(dialog).toBeTruthy()
+    return dialog
+  }
+  async function close() {
+    await act(async () => document.querySelector<HTMLButtonElement>('[role="dialog"] button[aria-label="关闭"]')!.click()); await flush()
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+  }
   await renderSettings()
-  await act(async () => { const select = document.querySelector<HTMLSelectElement>('[aria-label="代理方式"]')!; select.value = 'manual'; select.dispatchEvent(new Event('change', { bubbles: true })) })
-  await type('代理地址', 'http://127.0.0.1:7890'); await type('局域网通信端口', '45123')
+  const proxy = await open('网络代理')
+  await act(async () => { const select = proxy.querySelector<HTMLSelectElement>('select[aria-label="代理方式"]')!; select.value = 'manual'; select.dispatchEvent(new Event('change', { bubbles: true })) })
+  await type('代理地址', 'http://127.0.0.1:7890')
   await click('保存设置')
+  expect(proxy.textContent).toContain('设置已保存')
+  expect((await host.request('GET', 'harness-settings')).body).toMatchObject({ lan_port: 4179, proxy: { mode: 'manual', url: 'http://127.0.0.1:7890' } })
+  await close()
+  const lan = await open('局域网通信')
+  await type('局域网通信端口', '45123')
+  await click('保存设置')
+  expect(lan.textContent).toContain('设置已保存')
   expect((await host.request('GET', 'harness-settings')).body).toMatchObject({ lan_port: 45123, proxy: { mode: 'manual', url: 'http://127.0.0.1:7890' } })
   await act(async () => root.render(<div />)); await renderSettings()
-  expect(document.querySelector<HTMLInputElement>('input[type="number"]')!.value).toBe('45123')
-  expect(document.querySelector('[aria-label="外观主题"]')).toBeTruthy()
+  expect((await open('局域网通信')).querySelector<HTMLInputElement>('input[type="number"]')!.value).toBe('45123')
+  await close()
+  expect((await open('网络代理')).querySelector<HTMLInputElement>('input[type="url"]')!.value).toBe('http://127.0.0.1:7890')
+  await close()
+  const appearance = await open('外观')
+  expect(appearance.querySelectorAll('input[type="radio"]')).toHaveLength(3)
+  for (const label of ['跟随系统', '浅色', '深色']) expect(appearance.textContent).toContain(label)
 })
 it('shows real role receipts in Agents and changes task conversations without mixing messages', async () => {
   const chat = await host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: '普通对话独有内容' }, { 'idempotency-key': 'chat-room' })

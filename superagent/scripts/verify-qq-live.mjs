@@ -8,7 +8,7 @@ const directory = resolve('.cache/qq-live-' + Date.now()); mkdirSync(directory, 
 const base = 'http://127.0.0.1:4178', hash = value => createHash('sha256').update(value).digest('hex')
 const response = await fetch(base + '/local-ui.js'), served = Buffer.from(await response.arrayBuffer())
 assert.equal(response.status, 200)
-assert.equal(hash(served), hash(readFileSync('.cache/qq-build/app/local-ui.js')))
+assert.equal(hash(served), hash(readFileSync(resolve(process.env.CLUSTER_BUILD_DIR ?? '.cache/qq-build/app', 'local-ui.js'))))
 const status = await fetch(base + '/orchestrator/api/qq-bot', { headers: { 'x-orchestrator-request': '1' } }).then(response => response.json())
 assert.ok(['disabled', 'connected', 'connecting', 'reconnecting'].includes(status.connection))
 const browser = await chromium.launch({ executablePath: 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', headless: true })
@@ -35,7 +35,8 @@ try {
     await page.screenshot({ path: join(directory, 'chat-live.png'), fullPage: true })
   }
   await page.getByRole('button', { name: '设置', exact: true }).click()
-  await page.getByRole('heading', { name: 'QQ 机器人', exact: true }).waitFor()
+  await page.getByRole('button', { name: 'QQ 机器人', exact: true }).click()
+  await page.getByRole('dialog', { name: 'QQ 机器人', exact: true }).getByRole('heading', { name: 'QQ 机器人', exact: true }).waitFor()
   await page.getByLabel('QQ AppID', { exact: true }).scrollIntoViewIfNeeded()
   assert.equal(await page.getByLabel('QQ AppSecret', { exact: true }).inputValue(), '')
   assert.equal(await page.getByLabel('启用 QQ 机器人', { exact: true }).isChecked(), status.config.enabled)

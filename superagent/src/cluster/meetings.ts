@@ -1,10 +1,11 @@
 /** Discussion is isolated from the reviewed plan and the task's execution context. */
 import { contextPlan, executionTeam, formalPlan, PLAN_BUSINESS_INSTRUCTIONS } from './formal-plan.ts'
-import { MeetingPlanSchema } from './schema.ts'
+import { boundBase, mergeRevision, revisionScope } from './plan-revision.ts'
+import { MeetingPlanSchema, RevisionOutputSchema } from './schema.ts'
 import { evidenceCollector, type MeetingEvidence } from './meeting-evidence.ts'
 import { markHostEnvelope } from '../executor/adapters/host-envelope.ts'
 import type { ExecutionEnvelope, GroupStage, MeetingPlanInput, PlanRevision } from './model.ts'
-import { MASTER_PLAN_INSTRUCTIONS, MASTER_PLAN_DELIVERY_INSTRUCTIONS, MASTER_EXECUTION_PROPOSAL_INSTRUCTIONS } from './master-prompts.ts'
+import { MASTER_REVISION_INSTRUCTIONS, MASTER_PLAN_INSTRUCTIONS, MASTER_PLAN_DELIVERY_INSTRUCTIONS, MASTER_EXECUTION_PROPOSAL_INSTRUCTIONS } from './master-prompts.ts'
 import { existsSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -32,7 +33,7 @@ import { ProjectHistory } from './history.ts'
 import type { ProjectMemory } from './project-memory.ts'
 import { PermissionModeSchema } from './workflow-permissions.ts'
 import { appendMemory } from './memory-store.ts'
-import { MEETING_DISCUSSION_RULE } from './master-prompts.ts'
+import { MEETING_DISCUSSION_RULE, USER_REPLY_INSTRUCTIONS } from './master-prompts.ts'
 import { recoveryCheck, checkLimit, checkShell, runMeetingCheck, safeCheck, type CheckView, type MeetingCheck } from './meeting-check.ts'
 import { AgyProfileError } from '../executor/adapters/agy-tool-policy.ts'
 import { OutputFormatError } from '../executor/adapters/output-format.ts'
@@ -647,7 +648,10 @@ export class Meetings {
     const notes = task && this.store.db.prepare("SELECT MAX(seq) seq FROM cluster_event WHERE group_id=? AND value ->> '$.type' LIKE 'conversation.%'").get(task.id)?.seq
     return digest([m.id, m.owner, this.project(m.project_id, m.owner), m.draft_version, m.draft, m.entries.length,
       m.permission_mode, m.network_access, chat && this.chats.meetingSource(chat).revision,
-      task && [task.id, task.version, task.plan_id, task.envelope_id, task.grant_id, task.network_access, notes, this.store.memory.entries.last(task.id)],
+      task && [task.id, task.grant_id ? task.pending_revision : task.version, task.paused, task.plan_id, task.envelope_id,
+        task.grant_id, task.network_access, notes, task.grant_id ? this.store.db.prepare(
+          "SELECT MAX(seq) seq FROM cluster_memory_entry WHERE group_id=? AND value ->> '$.trust'='user'").get(task.id)?.seq :
+          this.store.memory.entries.last(task.id)],
       attachments.map(f => [f.id, f.revision, f.sha256, f.bytes, f.file]), this.store.get<ClusterConfiguration>('cluster-configuration')])
   }
   private planInput(m: Meeting, task_id: string, task_version: number | undefined, title: string,
@@ -673,13 +677,15 @@ export class Meetings {
       AND value ->> '$.superseded_by' IS NULL AND value ->> '$.meeting_id' IS NULL ORDER BY seq`)
       .all(task.task.id, task.task.memory_boundary ?? 0).map(row => String(row.content)).filter(text => !legacy.some(entry => entry.text === text))
     if (!user.length && !conversation?.length && !task) return conflict('只有总控议题，缺少用户原始需求，请补充需求。')
-    const context = { purpose: 'meeting_plan', speaker: m.speaker, project: { name: project.name, working_directory: project.working_directory,
+    const base = task?.task.grant_id && previous
+    const context = { purpose: 'meeting_plan', ...(base ? {
+      previous_execution: revisionScope(task?.envelope ?? base.execution), revision_instruction: MASTER_REVISION_INSTRUCTIONS } : {}), speaker: m.speaker, project: { name: project.name, working_directory: project.working_directory,
       environment: project.environment ?? { kind: 'local' } }, network_access: network, permission_mode: task?.task.permission_mode ?? m.permission_mode ?? 'ask',
       available_agents: executionTeam(settings), conversation_user: conversation, meeting_user: user,
       ...(task ? { previous_goal: legacy.find(entry => entry.text === task.task.goal)?.users ?? previous?.goal ?? task.task.goal,
         previous_constraints: previous?.constraints, previous_approach: previous?.approach,
         previous_deliverables: previous?.deliverables, user_updates: [...legacy.flatMap(entry => entry.users), ...priorNotes ?? []],
-        previous_plan: previous?.steps, delivery: { artifacts: task.delivery?.artifacts.map(({ id, name, path, sha256 }) => ({ id, name, path, sha256 })) },
+        previous_plan: previous?.steps, delivery: { artifacts: task.delivery?.artifacts.map(({ id, name, path, sha256, agent_id, revision }) => ({ id, name, path, sha256, agent_id, revision })) },
         work: task.work_items.map(({ title, outcome }) => ({ title, outcome })) } : {}),
       current_draft: m.draft, draft_version: m.draft_version ?? 1, shared_evidence: m.evidence,
       discussion: m.entries.slice(m.topic_start ?? 0).filter(e => e.author !== 'user' && e.text !== m.draft).slice(-6).map(({ author, text }) => ({ author, text })),
@@ -688,7 +694,7 @@ export class Meetings {
         (network ? '' : '本次明确禁网，execution.network_access 必须为 false。') }
     const clarification = z.object({ question: z.string().trim().min(1).max(2000) }).strict()
     const schema = markHostEnvelope({ type: 'object', additionalProperties: false, required: ['response'],
-      properties: { response: { anyOf: [z.toJSONSchema(MeetingPlanSchema), z.toJSONSchema(clarification)] } } })
+      properties: { response: { anyOf: [z.toJSONSchema(base ? RevisionOutputSchema : MeetingPlanSchema), z.toJSONSchema(clarification)] } } })
     let correction: { problem: string; previous: unknown } | undefined
     for (;;) {
       const input = { ...context, correction }
@@ -708,8 +714,13 @@ export class Meetings {
       try {
         const clean = output && typeof output === 'object' && 'blocks' in output
           ? Object.fromEntries(Object.entries(output).filter(([key]) => key !== 'blocks')) : output
-        const { title, ...proposal } = MeetingPlanSchema.parse(clean)
-        formalPlan(clean, settings, new Set(), project.working_directory)
+        const merged = base ? mergeRevision(boundBase(base, task?.envelope), { revision_request: {
+          base_hash: base.hash, reason: user.at(-1) || '会议定稿', links: [] }, ...(clean as object) }) : undefined
+        const { revision_request, blocks: _blocks, ...content } = merged ?? { revision_request: undefined, blocks: undefined }
+        const { title, ...fields } = MeetingPlanSchema.parse(merged ? { ...content, title: merged.title ?? task!.task.title } : clean)
+        const proposal = { ...fields, ...(revision_request ? { revision_request } : {}) }
+        const allowed = new Set(base ? base.steps.flatMap(s => s.references?.flatMap(r => r.source_ids) ?? []) : [])
+        formalPlan({ title, ...fields }, settings, allowed, project.working_directory)
         const drafts = new Set([m.draft, ...m.draft_history?.map(item => item.content) ?? []])
         const includesDraft = (value: unknown): boolean => typeof value === 'string'
           ? [...drafts].some(d => !!d && (value === d || d.length >= 30 && value.includes(d)) && !user.includes(d) && !conversation?.includes(d))
@@ -1008,15 +1019,19 @@ export class Meetings {
           const c = m.candidate
           if (m.state !== 'ready' || !m.draft || !c || c.stale || c.id !== request.candidate_id ||
             c.plan.hash !== request.target_hash || c.envelope.hash !== request.execution_hash ||
-            c.task_version !== task_version || request.task_version !== task_version || c.source_hash !== this.sourceHash(m))
+            (c.plan.changes ? request.task_version !== c.task_version && request.task_version !== task_version :
+              c.task_version !== task_version || request.task_version !== task_version) || c.source_hash !== this.sourceHash(m))
             return conflict('请先审阅最新的正式计划和执行范围，草稿和过期版本不能执行。')
           const chat = this.source(m)
           const { goal, constraints, deliverables, approach, execution, steps, generated_by } = c.plan
           if (!goal || !constraints || !deliverables || !approach || !generated_by || generated_by.meeting_id !== m.id)
             return conflict('正式计划来源不完整。')
           const auth = { actor: owner, idempotency_key: 'meeting-approval:' + c.id }
-          const input = this.planInput(m, c.plan.task_group_id, c.task_version, c.title,
-            { goal, constraints, deliverables, approach, execution, steps }, generated_by)
+          const edit = c.plan.changes
+          const input = this.planInput(m, c.plan.task_group_id, task_version, c.title,
+            { goal, constraints, deliverables, approach, execution, steps,
+              ...(edit ? { revision_request: { base_hash: edit.base_hash, reason: edit.reason, links: edit.links,
+                actions: edit.actions, remove_acceptance_ids: edit.remove_acceptance_ids } } : {}) }, generated_by)
           const task = this.engine.adoptMeetingPlan(input, c, auth).task
           if (!m.task_id) {
             const target = chat ?? this.chats.create({ title: c.title, project_id: m.project_id },
@@ -1254,6 +1269,7 @@ export class Meetings {
       const seen = m.draft ? m.draft_version ?? 1 : null
       const pending = pendingObjections(m)
       const input = { purpose: 'meeting', phase: m.summary ? 'summary' : m.draft ? 'review' : 'discussion',
+        reporting_instruction: USER_REPLY_INSTRUCTIONS + '讨论时聚焦新增发现、分歧和依据，避免重复已确认的事实。',
         available_agents: executionTeam(settings), shared_evidence: m.evidence,
         project_memory: projectMemory?.context(m),
         ...(m.unresolved?.length ? { unresolved: m.unresolved } : {}),

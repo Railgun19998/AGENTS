@@ -2,7 +2,7 @@
 import { digest } from './engine.ts'
 const COMMON = 'native_context_delta v1：省略字段沿用同线程已确认值，先清除 cleared_fields 的 JSON Pointer，再应用本次字段。removed_file_ids 删除文件索引。results 按各路径 offset 替换/追加数组，length 为完整长度，truncate_to 删除旧尾部，空增量不是撤销。reset_results 开始新的 input_id 结果账本。权限、当前输入和允许控制始终以本轮宿主提供值为准。'
 const MEETING = 'transcript 按 index 续接，空数组表示无新增发言。resync 重置窗口，omitted_before 为更早条目，truncated_range 为超长省略区间。shared_evidence 按 id 更新，removed_evidence_ids 撤回旧证据。'
-const WORKER = 'dependencies 与 delivery_candidates 每轮为完整身份/版本索引，report_continued、report_text_continued 或 report_projection_continued 仅沿用同一身份的已确认正文。worker_bodies.removed 撤回旧正文，不能按数组位置复用。'
+const WORKER = 'dependencies、delivery_candidates 与 reference_artifacts 每轮为完整身份/版本索引，report_continued、report_text_continued 或 report_projection_continued 仅沿用同一身份的已确认正文。worker_bodies.removed 撤回旧正文，不能按数组位置复用。'
 export const NATIVE_CONTEXT_DELTA_PROTOCOL = COMMON + MEETING + WORKER
 /** Only host-selected data projections need their delivery instructions. This never changes tool policy. */
 export function contextDeltaProtocol(value?: Record<string, unknown>) {
@@ -24,10 +24,10 @@ const TRANSCRIPT_INITIAL_WINDOW = 18
 const TRANSCRIPT_MAX_DELTA_ITEMS = 64
 const TRANSCRIPT_MAX_DELTA_CHARS = 120_000
 const instructions = ['instruction', 'reporting_instruction', 'title_instruction', 'delivery_instruction', 'execution_instruction',
-  'history_reference_instruction', 'stopped_task_instruction', 'control_instructions']
+  'history_reference_instruction', 'stopped_task_instruction', 'control_instructions', 'revision_instruction']
 const blocks = ['work_items', 'work_item', 'plan_projection', 'delivery', 'project_memory', 'current_plan', 'execution_scope', 'skill_capability',
   'project_probe_capability', 'planning_web_capability', 'working_directory', 'current_draft', 'draft_review', 'task', 'conversation',
-  'available_agents', 'previous_plan', 'previous_goal', 'previous_constraints', 'previous_deliverables', 'previous_approach']
+  'available_agents', 'previous_plan', 'previous_goal', 'previous_constraints', 'previous_deliverables', 'previous_approach', 'previous_execution']
 const results = ['history_results', 'skill_results', 'project_probe_results', 'planning_web_results', 'inspection_results', 'worker_original_results', 'native_file_context/results', 'consultation_results']
 const get = (value: Record<string, any>, path: string) => path.split('/').reduce((object, key) => object?.[key], value)
 function set(value: Record<string, any>, path: string, item: unknown) {
@@ -81,7 +81,7 @@ export function prepareContextDelta(value: Record<string, any>, previous: Contex
   }
   current.worker_bodies = {}
   current.worker_collections = []
-  for (const collection of ['dependencies', 'delivery_candidates']) {
+  for (const collection of ['dependencies', 'delivery_candidates', 'reference_artifacts']) {
     const list = value[collection]
     if (!Array.isArray(list)) { if (previous?.worker_collections?.includes(collection)) cleared.push('/' + collection); continue }
     current.worker_collections.push(collection)

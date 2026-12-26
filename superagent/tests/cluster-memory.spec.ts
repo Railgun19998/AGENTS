@@ -333,7 +333,7 @@ it('migrates schema 12 in place and retains originals and summary versions after
     await memory.run(job.id, { run: summarise }, settings.reasoning(settings.agents()[0]!), new AbortController().signal)
     const summary = store.memory.summaries.latest('legacy', '@master')!
     store.close(); store = new Store(path)
-    expect(store.get('schema')).toBe(15)
+    expect(store.get('schema')).toBe(16)
     expect(store.memory.entries.get(original.seq)).toEqual(original)
     expect(store.memory.summaries.latest('legacy', '@master')).toEqual(summary)
     expect(store.cluster.groups.get('legacy')?.goal).toBe('旧要求')
@@ -358,7 +358,10 @@ it('marks a queued handoff stale before invoking the model after a plan revision
   const id = await create(), [source, target] = await tickets(id), memory = host!.orchestrator.memory
   const entry = memory.note(id, { expected_version: detail(id).task.version, ticket_id: source, text: '旧计划资料' }, identity('old-plan'))[0]!
   const job = memory.handoff(id, { expected_version: detail(id).task.version, source_ticket_id: source, target_ticket_id: target, source_ids: [entry.seq] }, identity('old-handoff'))
-  host!.engine.requestTaskPlan(id, { expected_version: detail(id).task.version, feedback: '改计划' }, identity('revise-plan'))
+  const queued = host!.engine.requestTaskPlan(id, { expected_version: detail(id).task.version, feedback: '改计划' }, identity('revise-plan'))
+  const changed = host!.engine.saveTaskPlan(id, { expected_version: queued.task.version, goal: '新目标', steps: queued.plan!.steps.map(s => ({ ...s, acceptance: '替换旧工作项' })) }, identity('save-revision'))
+  host!.engine.approveTaskStage(id, { expected_version: changed.task.version, stage: 'plan', decision: 'approve',
+    target_hash: changed.pending_plan!.hash, execution_hash: changed.pending_envelope!.hash }, identity('apply-revision'))
   const run = vi.fn<Reasoner['run']>(summarise)
   await memory.run(job.id, { run }, config(), new AbortController().signal)
   expect(host!.store.memory.jobs.get(job.id)?.state).toBe('failed')

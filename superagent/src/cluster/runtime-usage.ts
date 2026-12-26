@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { fetch } from 'undici'
 import { codexMetadata } from '../executor/adapters/codex-models.ts'
 import { networkDispatcher } from './network.ts'
-import { agyMetadataCommand } from './agy-metadata.ts'
+import { agyMetadataReader } from './agy-metadata.ts'
 import type { ProxySettings } from './configuration-model.ts'
 import type { ProviderUsage, UsageLimit } from './usage-model.ts'
 
@@ -110,9 +110,13 @@ async function json(url: string, key: string, proxy: ProxySettings, headers: Rec
 export async function runtimeUsage(source: UsageSource, proxy: ProxySettings): Promise<Reading> {
   if (source.type === 'codex') return codexUsage(await codexMetadata(source.path, proxy, rpc => rpc('account/rateLimits/read', {})))
   if (source.type === 'agy') {
-    const reading = agyUsage(await agyMetadataCommand(source.path, 'usage', proxy))
-    try { reading.credits = agyCredits(await agyMetadataCommand(source.path, 'credits', proxy)) }
-    catch { reading.detail = '模型组限额已读取，AI Credits 暂时无法查询。' }
+    const read = await agyMetadataReader(source.path, proxy)
+    const [reading, credits] = await Promise.all([
+      read('usage').then(agyUsage),
+      read('credits').then(agyCredits).catch(() => undefined),
+    ])
+    if (credits) reading.credits = credits
+    else reading.detail = '模型组限额已读取，AI Credits 暂时无法查询。'
     return reading
   }
   if (source.type === 'deepseek') {

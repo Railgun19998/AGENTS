@@ -5,7 +5,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import type { DeliveryArtifact, DeliveryCheck } from '../src/cluster/delivery-model.ts'
-import { deliveryHost, deliveryIdentity } from './fixtures/task-delivery.ts'
+import { decideDelivery, deliveryHost, deliveryIdentity } from './fixtures/task-delivery.ts'
 
 const files = ['A.cjs', 'B.cjs']
 const body = 'module.exports = n => n + 1\n'
@@ -96,10 +96,12 @@ it.each(['comment', 'behavior', 'other-file', 'stale-id', 'invented-id'] as cons
       const before = detail()
       expect(before.delivery?.checks, before.task.blocker).toHaveLength(2)
       const [a, b] = before.delivery!.checks
-      host.engine.reworkSteps(start.task.id, [{ step_id: 'build', instruction: behavior ? '修正负数输入' : '补充说明' }],
+      host.engine.reworkSteps(start.task.id, [{ step_id: 'build', instruction: behavior ? '修正负数输入' : '补充说明' },
+        { step_id: 'check', instruction: '独立复验 B 并核对 A 的历史版本' }, { step_id: 'consumer', instruction: '重新核实 B 改动' }],
         deliveryIdentity(), before.work_items[2]!.id)
       await host.effects.idle()
-      const end = detail(), results = end.delivery!, manifest = results.manifest
+      const expectedValid = mode === 'comment' || mode === 'behavior'
+      const end = expectedValid ? decideDelivery(host, start.task.id) : detail(), results = end.delivery!, manifest = results.manifest
       const diagnostic = JSON.stringify({ blocker: end.task.blocker, work: end.work_items.map(w => w.report) })
       expect(reviews, diagnostic).toBe(2)
       expect(results.checks.slice(0, 2)).toEqual(before.delivery!.checks)

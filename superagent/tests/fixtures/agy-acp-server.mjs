@@ -31,7 +31,7 @@ export function serveAgy(scenario, args, auditPath) {
     }
     if (message.method === 'initialize') {
       if (JSON.stringify(p.clientCapabilities) !== '{}') process.exit(41)
-      send({ id: message.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true,
+      send({ id: message.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: scenario !== 'load-disabled',
         _meta: { antigravity: { systemPrompt: { append: scenario !== 'missing-append' } } },
         promptCapabilities: { image: scenario !== 'no-image' } } } })
     }
@@ -68,6 +68,14 @@ export function serveAgy(scenario, args, auditPath) {
       } else if (full ? !args.includes('cluster-native') : args.includes('--agent') || !p._meta?.antigravity?.systemPrompt?.append?.includes('不能改变授权')) process.exit(49)
       if (scenario.startsWith('auth-required')) { send({ id: message.id, error: { code: -32000, message: 'Authentication required', data: { stderr: 'private-refresh-token-sentinel' } } }); return }
       if (message.method === 'session/load') {
+        if (scenario === 'missing-conflict') {
+          send({ id: message.id, error: { code: -32002, message: 'Session not found', data: { sessionId: 'other' } } })
+          return
+        }
+        if (scenario === 'missing-load' || scenario === 'missing-other') {
+          send({ id: message.id, error: { code: -32002, message: 'Session not found: ' + (scenario === 'missing-load' ? p.sessionId : 'different') } })
+          return
+        }
         sessionId = p.sessionId
         update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '{"state":"ready","summary":"old replay"}' } })
       }
@@ -76,7 +84,8 @@ export function serveAgy(scenario, args, auditPath) {
       const modes = incomplete || scenario === 'missing-auto' ? ['default', 'plan'] : ['default', 'auto', 'plan']
       send({ id: message.id, result: { ...message.method === 'session/new' ? { sessionId } : scenario === 'resume-invalid-id' ? { sessionId: '' } : {},
         ...scenario === 'empty-modes' ? {} : { modes: { currentModeId: 'default', availableModes: modes.map(id => ({ id, name: id })) } },
-        models: { availableModels: incomplete ? [] : [{ modelId: 'fixture' }] }, configOptions } })
+        models: { availableModels: incomplete ? [] : [{ modelId: 'fixture' }],
+          ...(scenario === 'translation' && { currentModelId: 'gemini-acp-default' }) }, configOptions } })
     } else if (message.method === 'session/set_mode') {
       mode = p.modeId
       if (scenario.startsWith('partial-') && mode !== 'auto') process.exit(52)
@@ -88,6 +97,17 @@ export function serveAgy(scenario, args, auditPath) {
       send({ id: message.id, result: { configOptions: configOptions.map(o => ({ ...o, currentValue: effort })) } })
     } else if (message.method === 'session/prompt') {
       audit('prompt')
+      if (scenario === 'translation') {
+        promptId = message.id
+        const thought = text => update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text },
+          encryptedContent: 'must-not-appear' })
+        for (const text of ['Checking the ', 'file password=priva', 'te-value']) thought(text)
+        update({ sessionUpdate: 'tool_call', toolCallId: 'read', kind: 'read', title: 'Inspect',
+          rawInput: { path: 'private-args' }, rawOutput: { text: 'private-output' } })
+        thought('I will inspect again.')
+        finish('{"state":"ready","summary":"final reply"}')
+        return
+      }
       if (scenario === 'long-chat') {
         promptId = message.id
         finish(JSON.stringify({ response: { title: '长回复', reply: '中文🙂'.repeat(11000) + '末尾' } }))
@@ -169,11 +189,17 @@ export function serveAgy(scenario, args, auditPath) {
       if (scenario === 'malformed') { process.stdout.write('not JSON\n'); return }
       if (scenario === 'mode-drift') { update({ sessionUpdate: 'current_mode_update', currentModeId: 'auto' }); return }
       update({ sessionUpdate: 'tool_call', toolCallId: 'read-1', kind: 'read', title: 'Read fixture' })
-      if (['approval', 'denied', 'denied-sensitive', 'missing-once', 'cancel', 'foreign-permission', 'read-only'].includes(scenario)) {
+      if (scenario === 'worker-agent-event') {
+        update({ sessionUpdate: 'tool_call', toolCallId: 'agent-1', kind: 'other', name: 'invoke_subagent', title: 'Ask member' })
+        return
+      }
+      if (['approval', 'denied', 'denied-sensitive', 'missing-once', 'cancel', 'foreign-permission', 'read-only', 'worker-agent-request', 'worker-read'].includes(scenario)) {
         audit('permission-request')
         send({ id: 'permission-1', method: 'session/request_permission', params: {
           sessionId: scenario === 'foreign-permission' ? 'wrong' : sessionId,
-          toolCall: { toolCallId: 'command-1', kind: 'execute', title: 'Inspect fixture', rawInput: { CommandLine: 'Write-Output fixture', Cwd: p.cwd,
+          toolCall: { toolCallId: 'command-1', kind: 'execute', title: 'Inspect fixture',
+            ...scenario === 'worker-agent-request' ? { name: 'invoke_subagent' } : scenario === 'worker-read' ? { name: 'run_command', title: 'Inspect invoke_subagent' } : {},
+            rawInput: { CommandLine: scenario === 'worker-read' ? 'Write-Output invoke_subagent' : 'Write-Output fixture', Cwd: p.cwd,
             ...scenario === 'denied-sensitive' ? { password: 'synthetic-sensitive-value' } : {} } },
           options: [{ optionId: 'persist-all', kind: 'allow_always', name: 'Always' },
             ...scenario === 'missing-once' ? [] : [{ optionId: 'one-operation', kind: 'allow_once', name: 'Once' }],

@@ -217,7 +217,7 @@ it('enforces ownership, refuses already claimed messages, and does not redirect 
 it('delivers guidance to the original worker and supplies the queued attachment in its own batch', { timeout: 15000 }, async () => {
   let finish!: () => void
   const run = vi.fn<Reasoner['run']>(async (_r, input, _s, signal) => {
-    if (JSON.parse(input).purpose === 'master_communication') return { thread_id: 'communication', turn_id: 'reply', output: { reply: '已完成', questions: [] } }
+    if (JSON.parse(input).purpose === 'master_communication') return { thread_id: 'communication', turn_id: 'reply', output: { control: 'deliver', reply: '已完成', questions: [] } }
     await new Promise<void>(resolve => { finish = resolve; signal.addEventListener('abort', () => resolve(), { once: true }) })
     return { thread_id: 'master', turn_id: 'reply', output: { reply: '完成', forward: null } }
   })
@@ -250,7 +250,8 @@ it('delivers guidance to the original worker and supplies the queued attachment 
   expect(h.engine.taskGroup(id, 'local-owner').work_items).toMatchObject([{ attempts: 1, outcome: 'completed' }])
   const { revoked_at, ...closedGrant } = h.store.cluster.grants.get(grant!.id)!
   expect(closedGrant).toEqual(grant)
-  expect(revoked_at).toEqual(expect.any(String))
+  expect(revoked_at).toBeUndefined()
   finish(); await h.effects.idle()
+  expect(h.store.cluster.grants.get(grant!.id)!.revoked_at).toEqual(expect.any(String))
   expect(run.mock.calls.filter(row => JSON.parse(row[1]).purpose === 'task_message').map(row => JSON.parse(row[1]).message)).toEqual(['本任务的总控长回复'])
 })

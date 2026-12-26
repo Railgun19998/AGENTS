@@ -7,11 +7,14 @@ import type { Resident } from '../../cluster/runtime-pool.ts'
 export class ResidentCli implements Resident {
   readonly lines: Interface
   readonly closed: Promise<number | null>
+  readonly recoveryPid?: number
   sequence = 0
   private dead = false
   private stopping?: Promise<void>
   private readonly off: Array<() => void> = []
-  constructor(readonly child: ChildProcessWithoutNullStreams, private readonly guard?: { close(): void | Promise<void> }) {
+  constructor(readonly child: ChildProcessWithoutNullStreams, private readonly guard?: { close(): void | Promise<void> }, direct = true) {
+    // A dead Conda or Docker launcher does not prove the remote or wrapped CLI has exited.
+    if (direct) this.recoveryPid = child.pid
     this.lines = createInterface({ input: child.stdout })
     const mark = () => { this.dead = true }
     child.once('exit', mark)

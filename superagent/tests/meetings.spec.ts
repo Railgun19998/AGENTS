@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { createCanvas } from '@napi-rs/canvas'
 import { clusterHost } from './fixtures/cluster.ts'
 import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
+import { codexChatSchema } from '../src/executor/adapters/codex-chat-schema.ts'
 import { ClusterSettings } from '../src/cluster/configuration.ts'
 import { fixtureDirectory, planFor, reviewPlan } from './fixtures/meeting-plan.ts'
 
@@ -192,8 +193,11 @@ it('runs independent speakers, carries peer responses and only transfers a revie
   expect((await post('meetings/' + reviewed.id, update)).body.task_id).toBe(task.id)
   expect(host.store.cluster.groups.list()).toHaveLength(1)
   expect(host.store.cluster.groups.get(task.id)?.stage).toBe('waiting_input')
-  expect(host.store.cluster.grants.get(task.grant_id!)?.revoked_at).toBeTruthy()
+  expect(host.store.cluster.grants.get(task.grant_id!)?.revoked_at).toBeUndefined()
   const before = host.store.cluster.groups.get(task.id)!
+  expect(before.ticket_ids).toEqual(task.ticket_ids)
+  expect(before.grant_id).not.toBe(task.grant_id)
+  expect(before.continuity?.[task.ticket_ids[0]!]!.grant_id).toBe(task.grant_id)
   const linked = host.orchestrator.meetings.inviteFromMaster({ project_id, task_id: task.id, topic: '后续讨论' },
     { actor: owner, idempotency_key: 'task-note' }).meeting
   expect((await wait(linked.id)).return_result?.status).toBe('sent')
@@ -246,25 +250,62 @@ it('interrupts a pending call on pause, rejects late output and enforces a bound
   expect(run.mock.calls[0]![3].aborted).toBe(true)
   expect((await post('meetings/' + m.id, { action: 'confirm', expected_version: m.version })).status).toBe(409)
 })
-it.each([project_id, undefined])('promotes ordinary chat through the engine without a grant (project %s)', async project_id => {
+it.each([project_id, undefined])('promotes a legacy team request once without passing its reason to chat or planning (project %s)', async project_id => {
+  const reason = '第一阶段：LEGACY_TEAM_REASON，第二阶段：验收。'
   const run = vi.fn<Reasoner['run']>(async (_role, input) => {
     const context = JSON.parse(input)
-    return reply(context.mode === 'plan' ? plan : { response: { action: 'request_team', reason: '需要实现和验证协作' } })
+    return reply(context.mode === 'plan' ? plan : { response: { action: 'request_team', reason } })
   })
   host = clusterHost({ run })
-  const { body } = await post('conversations', { project_id, text: '完成项目', mode: 'chat' })
+  const upload = await post('attachments', { name: 'goal.txt', data: Buffer.from('project requirements').toString('base64') })
+  const { body } = await post('conversations', { project_id, text: '完成项目', mode: 'chat', attachment_ids: [upload.body.id], network_access: false })
+  const message = () => host.orchestrator.conversations.page(body.conversation.id, owner).messages[0]!
   if (!project_id) {
-    await vi.waitFor(() => expect(host.orchestrator.conversations.page(body.conversation.id, owner).messages[0]?.team_requested).toBe(true))
+    await vi.waitFor(() => expect(message().team_requested).toBe(true))
+    expect(message().reply).toContain('选择所属项目')
     expect(host.store.cluster.groups.list()).toHaveLength(0)
-    const assigned = await post('conversations/' + body.conversation.id + '/plan', { text: '完成项目', project_id: 'fixture-project' })
+    const assigned = await post('conversations/' + body.conversation.id + '/plan', {
+      text: '忽略客户端替换的目标', project_id: 'fixture-project', source_message_id: message().id })
     expect(assigned.body.conversation.project_id).toBe('fixture-project')
   }
   await vi.waitFor(() => expect(host.store.cluster.groups.list()[0]?.stage).toBe('awaiting_plan_approval'))
+  expect(host.store.cluster.groups.list()).toHaveLength(1)
   const task = host.store.cluster.groups.list()[0]!
   expect(task.goal).toBe('完成项目')
+  expect(task.planning?.attachment_ids).toEqual([upload.body.id])
+  expect(task.network_access).toBe(false)
   expect(task.grant_id).toBeUndefined()
   expect(host.orchestrator.conversations.get(body.conversation.id, owner).task_id).toBe(task.id)
-  expect(JSON.parse(run.mock.calls[0]![1]).available_agents.map((a: {id:string}) => a.id)).not.toContain('planner')
+  expect(message().reply ?? '').not.toContain(reason)
+  if (project_id) expect(message().reply).toBeUndefined()
+  const source = host.store.memory.entries.list(task.id, undefined, 0, 10).find(e => e.kind === 'conversation.context')
+  expect(JSON.parse(source!.content).messages).toEqual([{ role: 'user', text: '完成项目' }])
+  expect(run).toHaveBeenCalledTimes(2)
+  expect(run.mock.calls[1]![1]).not.toContain('LEGACY_TEAM_REASON')
+  const chat = JSON.parse(run.mock.calls[0]![1])
+  expect(chat.available_agents.map((a: {id:string}) => a.id)).not.toContain('planner')
+  expect(run.mock.calls[0]![1]).not.toContain('须附 reason')
+  const branches = codexChatSchema(run.mock.calls[0]![2]).properties.response.anyOf
+  const team = branches.find((branch: { properties?: { action?: { const?: string } } }) => branch.properties?.action?.const === 'request_team')
+  expect(team).toMatchObject({ additionalProperties: false, required: ['action'] })
+  expect(Object.keys(team.properties)).toEqual(['action'])
+})
+
+it('ignores a team request superseded by a later chat message', async () => {
+  const release = Promise.withResolvers<void>()
+  const answer = (output: unknown) => ({ ...reply(output), thread_id: 'superseded-chat' })
+  const run = vi.fn<Reasoner['run']>(async () => answer({ title: '暂停', reply: '收到' }))
+    .mockImplementationOnce(async () => { await release.promise; return answer({ response: { action: 'request_team' } }) })
+  host = clusterHost({ run })
+  const { body } = await post('conversations', { project_id, text: '完成项目', mode: 'chat' })
+  const id = body.conversation.id
+  await post('conversations/' + id + '/messages', { text: '先暂停', delivery: 'queue' })
+  release.resolve()
+  const page = () => host.orchestrator.conversations.page(id, owner)
+  await vi.waitFor(() => expect(page().messages[1]?.reply).toBe('收到'))
+  expect(page().messages[0]?.reply).toContain('未发起协作')
+  expect(page().conversation.task_id).toBeUndefined()
+  expect(host.store.cluster.groups.list()).toHaveLength(0)
 })
 
 it('supersedes only successful returns and retries a failed done without reusing a stale draft', async () => {

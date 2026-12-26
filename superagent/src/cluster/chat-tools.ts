@@ -10,7 +10,7 @@ import { verifyEnvironment } from './project-environment.ts'
 import { sessionDiagnostic, type NativeSession } from '../executor/adapters/native-session.ts'
 import { delegationTool } from '../executor/adapters/single-agent.ts'
 import { observeFileChanges } from './file-changes.ts'
-import { createProgressBroadcast, type ProgressBroadcast } from './progress-broadcast.ts'
+import { createProgressBroadcast, type ProgressBroadcast, type ProgressTranslation } from './progress-broadcast.ts'
 
 export interface ChatToolRequest {
   id: string; message_id: string; method: string; params: Record<string, unknown>
@@ -40,14 +40,15 @@ export class ChatTools {
   }
   state(id: string): ChatToolState { return this.store.get<ChatToolState>(prefix + id) ?? { requests: [], events: [] } }
   /** Display-only events use the existing incremental chat cursor, never the message/memory ledger. */
-  progress(id: string, messageId: string, agent: { id: string; name: string }, signal: AbortSignal, secrets: readonly (string | undefined)[] = []) {
+  progress(id: string, messageId: string, agent: { id: string; name: string }, signal: AbortSignal, secrets: readonly (string | undefined)[] = [],
+    translation?: ProgressTranslation) {
     return createProgressBroadcast(progress => {
-      if (signal.aborted) return
+      if (signal.aborted) return false
       const state = this.state(id)
       state.events.push({ type: 'conversation.progress', at: new Date().toISOString(), message_id: messageId,
         agent_id: agent.id, agent_name: agent.name, progress })
       this.store.set(prefix + id, state)
-    }, { secrets })
+    }, { secrets, translation })
   }
   answer(id: string, requestId: string, input: ChatToolAnswer, owner: string): void {
     const body = ChatToolAnswerSchema.parse(input), state = this.state(id), request = state.requests.find(item => item.id === requestId)

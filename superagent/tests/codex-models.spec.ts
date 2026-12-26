@@ -9,6 +9,14 @@ it.each(['normal', 'configured'])('reads all native pages, filters hidden rows a
     { id: 'chosen', label: 'Chosen', reasoning_efforts: [{ id: 'ultra', label: 'Extended' }], default_reasoning_effort: 'ultra', reasoning_status: 'supported' }],
     default_model: scenario === 'configured' ? 'chosen' : 'native', default_reasoning_effort: scenario === 'configured' ? 'ultra' : '' })
 })
+it('resolves Fast from native tier ids, independently of model defaults and reasoning labels', async () => {
+  const catalog = await read('speed')
+  expect(catalog.default_service_tier).toBe('priority')
+  expect(catalog.models[0]?.default_service_tier).toBe('default')
+  expect(catalog.models.map(item => item.fast_mode)).toEqual([true, true, false, false])
+  expect((await read('normal')).models[0]?.fast_mode).toBeUndefined()
+  expect((await read('disabled')).models.every(item => item.fast_mode === false)).toBe(true)
+})
 it.each(['broken', 'permission', 'loop', 'hang'])('terminates a %s metadata child without accepting tools', async scenario => {
   await expect(read(scenario, 1200)).rejects.toThrow()
 })

@@ -3,7 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { deliveryHost } from './fixtures/task-delivery.ts'
+import { decideDelivery, deliveryIdentity, deliveryHost } from './fixtures/task-delivery.ts'
 
 // Controlled model turns, real worker filesystem, Node assertions, SQLite and host scheduling.
 it('finds the empty-array defect missed by the existing test and retests the repaired revision', async () => {
@@ -57,7 +57,10 @@ it('finds the empty-array defect missed by the existing test and retests the rep
     ])
     host.effects.start()
     await host.effects.idle()
-    const end = host.engine.taskGroup(start.task.id, 'local-owner')
+    expect(results).toEqual([1])
+    host.engine.reworkSteps(start.task.id, ['sum', 'verify'].map(step_id => ({ step_id, instruction: evidence })), deliveryIdentity())
+    await host.effects.idle()
+    const end = decideDelivery(host, start.task.id)
     expect(results, end.task.blocker).toEqual([1, 0])
     expect(attempts.size).toBe(4)
     expect(end.plan!.hash).toBe(start.plan!.hash)
@@ -67,9 +70,9 @@ it('finds the empty-array defect missed by the existing test and retests the rep
     expect(fixed.revision).toBe(2)
     expect(fixed.agent_id).not.toBe(reviewed.agent_id)
     expect(reviewed).toMatchObject({ artifact_id: fixed.id, sha256: fixed.sha256 })
-    expect(end.delivery!.manifest).toMatchObject({ scope: 'full', check_ids: [reviewed.id], artifact_ids: [fixed.id],
+    expect(end.delivery!.manifest).toMatchObject({ scope: 'declared', check_ids: [reviewed.id], artifact_ids: [fixed.id],
       scenario_ids: [end.delivery!.scenarios!.at(-1)!.id] })
-    expect(end.delivery!.manifest!.verification).toBe('passed')
+    expect(end.delivery!.manifest!.verification).toBe('reported')
     expect(end.task.stage).toBe('completed')
     expect(existsSync(join(host.directory, '.agents-verify'))).toBe(false)
   } finally { await host.close() }

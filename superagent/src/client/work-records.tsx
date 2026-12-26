@@ -5,12 +5,19 @@ import type { ClusterEvent, TaskGroupDetail } from '../cluster/model.ts'
 import { usePoll } from './api.ts'
 import { usePanel } from './provider.tsx'
 import { Button, Select } from './controls.tsx'
+import { sessionEventLabel, WorkerSession } from './worker-session.tsx'
 
 const EVENT_NAMES: Record<string, string> = { 'task.created': '已创建任务', 'task.project_assigned': '已关联项目',
-  'file.write_waiting': '文件写入冲突，已排队', 'file.write_acquired': '已取得文件使用责任', 'file.undeclared_observed': '观察到声明范围外的文件变化（未阻断）',
-  'delivery.recorded': '已登记成果或验收证据', 'delivery.completed': '用户已确认交付并完成任务', 'delivery.rejected': '用户已退回交付',
+  'file.write_waiting': '写入或独占资源冲突，已排队', 'file.write_acquired': '已取得文件使用责任', 'file.undeclared_observed': '观察到声明范围外的文件变化（未阻断）',
+  'delivery.recorded': '已登记成果或验收证据', 'delivery.completed': '已完成交付', 'delivery.rejected': '用户已退回交付',
+  'native.session.started': '会话启动回执', 'native.session.turn': '会话回合回执', 'native.revision_session': '修订会话关联',
+  'native.rework_switched': '会话切换回执', 'native.recovery': '运行时恢复记录',
   'plan.revised': '已保存计划版本', 'execution.prepared': '已保存执行范围', 'execution.scheduled': '已安排执行',
+  'revision.proposed': '主计划修订待确认', 'revision.cancelled': '已放弃本次修订', 'revision.rejected': '已拒绝本次修订',
+  'revision.expired': '修订确认已失效，保留原计划',
+  'revision.applied': '主计划修订已生效', 'execution.rework': '已安排返工',
   'execution.blocked': '执行等待处理', 'execution.finished': '工作项执行已结束', 'execution.resuming': '正在恢复执行',
+  'execution.resume_rejected': '恢复请求被拒绝',
   'steering.pending': '正在发送引导', 'steering.delivered': '引导已送达运行时', 'steering.rejected': '引导未送达',
   'steering.unknown': '引导结果未知', 'turn.steering_target': '已登记引导接收方',
   'approval.approved': '已确认阶段', 'approval.rejected': '已退回修改', 'task.cancelled': '已取消任务并撤销授权',
@@ -18,6 +25,7 @@ const EVENT_NAMES: Record<string, string> = { 'task.created': '已创建任务',
   'planning.failed': '总控调用未成功', 'agent.replied': '总控已回复', 'orchestrator.message': '总控已转达工作项说明',
   'self_check.queued': '已提交自检指令', 'self_check.result': '已记录子 Agent 可达性', 'self_check.finished': '已结束全部可达性检查',
   'collaboration.command': '已接收总控任务指令', 'collaboration.started': '已开始执行工作项', 'collaboration.question': '已向总控提问', 'collaboration.reply': '已向总控提交结果',
+  'collaboration.peer_question': '向成员提问', 'collaboration.peer_reply': '答复成员', 'collaboration.peer_unavailable': '成员答疑未完成',
   'conversation.queued': '总控已接收留言', 'conversation.running': '总控正在处理留言', 'conversation.replied': '总控已回复留言',
   'conversation.failed': '留言处理失败', 'conversation.unknown': '留言处理结果未知', 'conversation.cancelled': '已停止处理留言' }
 const STAGES: Record<string, string> = { plan: '计划确认', execution: '执行确认', delivery: '交付确认' }
@@ -58,25 +66,38 @@ function records(detail: TaskGroupDetail, agents: AgentProfile[]) {
     }
   }
   const master = known.get('orchestrator') ?? { key: 'agent:orchestrator', name: '总控', id: 'orchestrator', role: 'orchestrator' }
+  const workflow: Member = { key: 'workflow', name: '任务流程' }
   return [...detail.events].sort((a, b) => a.at.localeCompare(b.at) || a.seq - b.seq).map(event => {
     const target = record(event.data.target)
-    const owner = /^(planning\.|conversation\.|orchestrator\.)/.test(event.type)
+    const owner = record(event.data.control_rejection).host_receipt || event.type === 'collaboration.peer_unavailable' ? workflow
+      : /^(planning\.|conversation\.|orchestrator\.)/.test(event.type)
       || ['plan.revised', 'agent.replied', 'self_check.queued', 'self_check.finished'].includes(event.type) ? master
       : member(target) ?? member(event.data) ?? tickets.get(text(event.data.ticket_id) ?? '')
         ?? (event.type === 'self_check.result' && text(event.data.role)
           ? { key: 'role:' + event.data.role, name: roleName(String(event.data.role)) + '（历史角色记录）' }
           : text(event.data.ticket_id) || event.type.startsWith('native.')
-            ? { key: 'unknown', name: '未关联 Agent' } : { key: 'workflow', name: '任务流程' })
+            ? { key: 'unknown', name: '未关联 Agent' } : workflow)
     return { event, owner }
   })
 }
 
 function EventRow({ event, owner }: { event: ClusterEvent; owner?: Member }) {
   const stage = text(event.data.stage)
+  const title = record(event.data.control_rejection).host_receipt ? '宿主已返回操作回执'
+    : event.type === 'delivery.completed' && event.data.master_decision ? event.data.master_decision === 'deliver_with_issues' ? '总控决定带已知问题交付' : '总控决定正式交付'
+    : event.type === 'collaboration.started' ? EVENT_NAMES[event.type] : sessionEventLabel(event) || EVENT_NAMES[event.type]
   return <li data-event-seq={event.seq}><span aria-hidden="true" /><div>
-    <strong>{EVENT_NAMES[event.type] ?? event.type}{stage ? ` · ${STAGES[stage] ?? stage}` : ''}</strong>
+    <strong>{title ?? event.type}{stage ? ` · ${STAGES[stage] ?? stage}` : ''}</strong>
     <p>{owner && `${owner.name} · `}{date(event.at)} · 任务版本 {event.version} · #{event.seq}</p>
-    {(event.type === 'file.write_waiting' || event.type === 'file.undeclared_observed') && <p>{String(event.data.reason)}</p>}
+    {(event.type.startsWith('revision.') || event.type === 'plan.revised') && typeof event.data.revision === 'number' &&
+      <p>计划 v{event.data.revision}{Array.isArray(event.data.inherited) && ' · 沿用 ' + event.data.inherited.length + ' 张工单'}</p>}
+    {event.type === 'execution.rework' && <p>第 {String(event.data.round)} 轮
+      {Array.isArray(event.data.steps) && ' · 责任步骤 ' + event.data.steps.join('、')}
+      {Array.isArray(event.data.artifact_ids) && !!event.data.artifact_ids.length && ' · 涉及成果 ' + event.data.artifact_ids.join('、')}</p>}
+    {['file.write_waiting', 'file.undeclared_observed', 'execution.resume_rejected', 'planning.failed'].includes(event.type) && <p>{text(event.data.reason)}</p>}
+    {['collaboration.peer_question', 'collaboration.peer_reply'].includes(event.type) && <p className="fc-preserve">
+      <bdi className="fc-peer-mention">@{text(event.data.recipient_name) ?? text(event.data.recipient_agent_id)}</bdi> {text(event.data.text)}</p>}
+    {event.type === 'collaboration.peer_unavailable' && <p className="fc-preserve">{text(event.data.text)}</p>}
     {(event.type.startsWith('native.') || event.type.startsWith('steering.')) && <details>
       <summary>{event.type.startsWith('steering.') ? '查看引导原文、接收方和结果' : '查看原生执行记录'}</summary>
       <pre className="fc-preserve">{JSON.stringify(event.data, null, 2)}</pre>
@@ -130,6 +151,7 @@ export function WorkRecords({ detail, agents = [], notice }: { detail: TaskGroup
         onChange={setView} />
     </label></div>
     {notice}
+    {detail.worker_sessions?.map(session => <WorkerSession key={session.ticket_id} detail={detail} ticket={session.ticket_id} record />)}
     {!rows.length ? <p>暂无工作记录。</p> : view === 'time'
       ? <ol className="fc-timeline">{rows.map(({ event, owner }) => <EventRow key={event.seq} event={event} owner={owner} />)}</ol>
       : <div className="fc-record-groups">{[...groups.values()].map(({ owner, events }) => <details className="fc-record-group" key={owner.key}>

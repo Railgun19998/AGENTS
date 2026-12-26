@@ -37,6 +37,10 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (method === 'model/list') send({ id, result: { data: [{ model: 'fixture', isDefault: true, inputModalities: ['text', 'image'] }] } })
   if (method === 'config/read') send({ id, result: { config: { mcp_servers: { original: {} }, plugins: { original: {} } } } })
   if (method === 'thread/start' || method === 'thread/resume') {
+    if (method === 'thread/resume' && scenario === 'missing-thread') {
+      send({ id, error: { code: -32600, message: 'no rollout found for thread id ' + params.threadId } })
+      return
+    }
     directory = params.cwd
     if (scenario === 'single-agent' && (params.config?.features?.multi_agent !== false || params.config.mcp_servers || params.config.plugins || params.config.web_search === 'disabled')) process.exit(35)
     if (permissionScenario) {
@@ -72,6 +76,10 @@ createInterface({ input: process.stdin }).on('line', line => {
     if (params.sandboxPolicy.type === 'workspaceWrite' && (params.sandboxPolicy.writableRoots[0] !== directory || params.sandboxPolicy.networkAccess !== ['online', 'single-agent', 'single-agent-schema'].includes(scenario))) { send({ id, error: { code: -32002 } }); return }
     send({ id, result: { turn: { id: 'native-turn' } } })
     if (attachmentEnvelope) { finish(); return }
+    if (scenario === 'worker-agent-event') {
+      send({ method: 'item/started', params: { threadId: 'native-thread', item: { id: 'delegation', type: 'collabAgentToolCall', tool: 'spawnAgent' } } })
+      return
+    }
     send({ method: 'item/started', params: { threadId: 'native-thread', item: { id: 'tool', type: 'commandExecution', command: 'fixture-command' } } })
     if (scenario === 'hang' || scenario.startsWith('steer')) return
     if (scenario === 'approval') send({ id: 900, method: 'item/commandExecution/requestApproval', params: { threadId: 'native-thread', turnId: 'native-turn', command: 'fixture-command' } })

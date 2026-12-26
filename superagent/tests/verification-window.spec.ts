@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { mkdirSync, readFileSync, renameSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { deliveryHost } from './fixtures/task-delivery.ts'
+import { decideDelivery, deliveryHost } from './fixtures/task-delivery.ts'
 import { TaskDelivery } from '../src/cluster/delivery.ts'
 import { monitorInputs } from '../src/cluster/verification-window.ts'
 import { readHandoff } from '../src/cluster/stable-read.ts'
@@ -44,7 +44,7 @@ it('A1 preserves four independent receipts while separating completed peer write
   const paths = ['a', 'b', 'c', 'd']
   const host = fixture(async root => {
     const peers = host.prepare([make('p3', ['p3.txt']), make('p4', ['p4.txt'])], undefined, ['native'], 2)
-    await vi.waitFor(() => expect(host.store.cluster.groups.get(peers.task.id)?.stage).toBe('completed'), { timeout: 3000 })
+    await vi.waitFor(() => expect(host.store.cluster.groups.get(peers.task.id)?.stage).toBe('verifying'), { timeout: 3000 })
     for (const path of [...runtime, ...originals]) writeFileSync(join(root, path), 'test runtime data')
     // A worker claiming the pre-existing files as runtime data cannot absolve their overwrite.
     return [{ paths: [...runtime, ...originals], ownership: '合成项目本次新建', activity: '本地数据库启停模拟', stopped: '已退出', evidence: '停止回执 0' }]
@@ -72,7 +72,7 @@ it.each(['unrelated', 'overlap'])('A2 starts a native writer while a reader is a
   let finished = false
   const host = fixture(async (_root, ctx) => {
     const peer = host.prepare([make('edit', [target])])
-    await vi.waitFor(() => expect(host.store.cluster.groups.get(peer.task.id)?.stage).toBe('completed'), { timeout: 2500 })
+    await vi.waitFor(() => expect(host.store.cluster.groups.get(peer.task.id)?.stage).toBe('verifying'), { timeout: 2500 })
     finished = true
     expect(ctx.file_handoff.map((f: any) => [f.artifact_id, f.source_assignment_id, f.plan_hash, f.revision, f.sha256])).toEqual(
       ctx.delivery_candidates.map((f: DeliveryArtifact) => [f.id, f.assignment_id, f.plan_hash, f.revision, f.sha256]))
@@ -87,7 +87,8 @@ it.each(['unrelated', 'overlap'])('A2 starts a native writer while a reader is a
   expect(end.delivery!.checks).toHaveLength(2)
   expect(end.delivery!.checks[0]!.review_reason).toBeUndefined()
   expect(!!end.delivery!.checks[1]!.review_reason).toBe(mode === 'overlap')
-  expect(end.task.stage === 'completed', end.task.blocker).toBe(mode === 'unrelated')
+  if (mode === 'unrelated') expect(decideDelivery(host, id).task.stage).toBe('completed')
+  else expect(() => decideDelivery(host, id)).toThrow()
 })
 
 it.each(['changed', 'restored', 'rewritten', 'timestamp'])('A3-A4 keeps the original check ID for A when B is %s', async mode => {
@@ -112,7 +113,8 @@ it.each(['changed', 'restored', 'rewritten', 'timestamp'])('A3-A4 keeps the orig
   expect(records, end.task.blocker).toHaveLength(2)
   const selected = delivery.selectedChecks(end.task, delivery.candidates(id))
   expect(selected.map(item => item.id)).toEqual(records.slice(0, mode === 'timestamp' ? 2 : 1).map(item => item.id))
-  expect(end.task.stage === 'completed', end.task.blocker).toBe(mode === 'timestamp')
+  if (mode === 'timestamp') expect(decideDelivery(host, id).task.stage).toBe('completed')
+  else expect(end.delivery!.stages![0]!.conclusion).not.toBe('passed')
 })
 
 it('A4 scopes partial observations to the affected path even without a final diff', async () => {

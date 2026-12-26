@@ -96,6 +96,8 @@ it.each([false, true])('automatically observes actual ordinary-chat writes even 
   await vi.waitFor(() => expect(h!.orchestrator.conversations.page(id, 'local-owner').messages[0]?.state).toBe(failure ? 'failed' : 'replied'))
   expect(run).toHaveBeenCalledTimes(1)
   const instruction = JSON.parse(run.mock.calls[0]![1]).reporting_instruction
+  for (const rule of ['先说结论', '短答不套模板', 'Markdown 标题', 'SHA-256', '用户或验收标准要求', '风险和未验证项',
+    '结构化字段和验收证据仍按要求完整提交']) expect(instruction).toContain(rule)
   expect(instruction).toMatch(/文件汇总卡片展示路径和变更清单，正文及正式交付清单不逐项重复/)
   expect(instruction).toContain('用户要求或解释问题必要时展开完整路径')
   expect(instruction).toContain('不编造清单或声称统计完整')
@@ -170,7 +172,7 @@ it('observes real dispatched work items without counting its own SQLite writes a
     const summary = fileChanges(native.store, task.task.id, 'local-owner')
     expect(summary.files.map(file => file.path)).toEqual(['result.txt'])
     expect(summary.files[0]).toMatchObject({ kind: 'added', added: 2, removed: 0, artifact: { task_id: task.task.id } })
-    expect(native.engine.taskGroup(task.task.id, 'local-owner').task.stage).toBe('completed')
+    expect(native.engine.taskGroup(task.task.id, 'local-owner').task.stage).toBe('verifying')
   } finally { await native.close() }
 })
 it.each([11999, 12000, 12001, 24001])('retains exact Unicode text with the new storage boundary (%s characters)', size => {

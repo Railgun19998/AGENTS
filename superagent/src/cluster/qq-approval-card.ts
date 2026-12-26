@@ -24,6 +24,22 @@ export function stageApprovalCard(detail: TaskGroupDetail, stage: 'plan' | 'exec
   const combined = stage === 'plan' && Boolean(plan?.hash) && detail.envelope?.plan_hash === plan?.hash
   const envelope = stage === 'execution' || combined || !plan?.hash ? detail.envelope : undefined
   if (stage === 'plan' && plan) {
+    if (plan.changes) {
+      const { changed, removed, downstream, preserved, reason, links, remove_acceptance_ids, actions } = plan.changes
+      const existing = new Set(plan.baseline?.map(row => row.step_id))
+      const edited = changed.filter(id => !plan.baseline || existing.has(id))
+      const verify = (id: string) => independentVerification(plan.steps.find(s => s.id === id))
+      const sessions = { new: '新建会话', resume: '必须接续原会话', prefer_resume: '优先接续，安全核查通过后允许新建' }
+      blocks.push([`主计划 v${plan.revision} 修订原因　${reason}`, '修改　' + edited.filter(id => !verify(id)).join('、'),
+        '新增　' + changed.filter(id => plan.baseline && !existing.has(id)).join('、'), '复验　' + edited.filter(verify).join('、'),
+        '取消或替换　' + removed.join('、'), '关联下游　' + downstream.join('、'), '保留　' + preserved.join('、'),
+        changed.some(id => plan.baseline && !existing.has(id)) && '每个新增工作项均新建独立会话。',
+        ...(actions ?? []).map(a => [a.step_id, a.source_step_id && a.source_step_id !== a.step_id
+          ? '旧版跨项接续指令已停用，请重新修订' : a.session && sessions[a.session], a.reason].filter(Boolean).join(' · ')),
+        ...links.map(link => link.from.join('、') + ' → ' + (link.to.join('、') || '取消')),
+        ...(remove_acceptance_ids?.length ? ['不再必测　' + remove_acceptance_ids.join('、')] : []),
+        plan.goal, plan.approach, ...plan.constraints ?? [], ...plan.deliverables ?? []].filter(Boolean).join('\n'))
+    }
     const intro = combined
       ? `计划共 ${plan.steps.length} 步。本次将同时确认计划、执行范围与执行者配置，批准后直接开始执行。`
       : `计划共 ${plan.steps.length} 步。确认计划后仍需单独确认执行范围。`
@@ -31,8 +47,12 @@ export function stageApprovalCard(detail: TaskGroupDetail, stage: 'plan' | 'exec
     const index = (id: string) => { const step = plan.steps.findIndex(step => step.id === id); return step < 0 ? id : `第 ${step + 1} 步` }
     for (const [i, step] of plan.steps.entries()) {
       const binding = envelope?.bindings?.find(binding => binding.step_id === step.id)?.configuration.agent
-      blocks.push([`步骤 ${i + 1}：${step.title}`, `执行者：${binding?.name ?? ((step.agent_id && agentName(step.agent_id)) || roleName(step.role))}`,
+      blocks.push([`步骤 ${i + 1}：${step.title}`, `执行者：${binding?.name ?? ((step.agent_id && agentName(step.agent_id)) || roleName(step.role))}${step.duty === 'document' ? ' · 文档制作' : ''}`,
         `依赖：${step.depends_on.map(index).join('、') || '无'}`, `验收标准：${acceptanceText(step)}`].join('\n'))
+      if (step.exclusive_resources?.length) blocks.push('独占资源　' + step.exclusive_resources.join('、'))
+      if (plan.changes) blocks.push([`步骤编号　${step.id}`, '写入　' + (step.write_paths ?? step.output_files ?? ['未声明']).join('、'),
+        '交付　' + (step.output_files ?? []).join('、'), '复用　' + (step.reuse_artifact_ids ?? []).join('、'),
+        '参考　' + (step.reference_artifact_ids ?? []).join('、')].join('\n'))
       for (const reference of step.references ?? []) blocks.push(`步骤 ${i + 1} 的参考要求：${reference.text}`)
     }
   }

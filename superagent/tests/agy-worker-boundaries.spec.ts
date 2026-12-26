@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { agyNative } from '../src/executor/adapters/agy-native.ts'
 import { NativeCli } from '../src/executor/adapters/cli-native.ts'
-import type { NativeSession } from '../src/executor/adapters/native-session.ts'
+import { NativeSessionUnavailable, type NativeSession } from '../src/executor/adapters/native-session.ts'
 const cleanup: (() => void)[] = []
 afterEach(() => cleanup.splice(0).reverse().forEach(close => close()))
 function fixture(scenario: string, request: NativeSession['request'], controller = new AbortController(), permission_mode: NativeSession['permission_mode'] = 'ask', resumed_thread?: string) {
@@ -110,6 +110,15 @@ it('fails closed on a missing auto mode and unsupported client capabilities', as
   const unsupported = fixture('unsupported-client', async () => ({ decision: 'accept' }))
   await expect(unsupported.result).rejects.toThrow('未接入的客户端能力')
   expect(unsupported.trace()).not.toContain('synthetic-operation')
+})
+it.each(['missing-load', 'missing-other', 'missing-conflict', 'load-disabled'] as const)('correlates an AGY missing session to the specific load request (%s)', async scenario => {
+  const h = fixture(scenario, async () => ({}), undefined, 'auto', 'worker-42')
+  const error = await h.result.catch(error => error)
+  expect(error).toBeInstanceOf(Error)
+  expect(error instanceof NativeSessionUnavailable).toBe(scenario === 'missing-load' || scenario === 'load-disabled')
+  if (error instanceof NativeSessionUnavailable) expect(error.thread).toBe('worker-42')
+  expect(h.trace()).toEqual([])
+  expect(h.events.mock.calls.some(([type]) => type === 'session.started')).toBe(false)
 })
 it('keeps authentication failures on session/load before prompts and never exposes native error data', async () => {
   const h = fixture('auth-required', async () => ({ decision: 'accept' }), undefined, 'auto', 'new-synthetic-session')

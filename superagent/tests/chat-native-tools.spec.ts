@@ -6,7 +6,7 @@ import { clusterHost } from './fixtures/cluster.ts'
 import { NativeCli } from '../src/executor/adapters/cli-native.ts'
 import { CodexReasoner, type Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import type { NativeSession } from '../src/executor/adapters/native-session.ts'
-import { delegationTool } from '../src/executor/adapters/single-agent.ts'
+import { delegationTool, workerDelegationTool } from '../src/executor/adapters/single-agent.ts'
 import { z } from 'zod'
 import { ChatOutputSchema, chatOutputSchema } from '../src/cluster/schema.ts'
 
@@ -129,4 +129,38 @@ it('sends image bytes over AGY ACP with a native chat tool allowlist', async () 
 it('keeps the delegation backstop independent of native tool selection', () => {
   for (const name of ['invoke_subagent', 'spawn_agent', 'Agent', 'Task', 'teamwork']) expect(delegationTool(name)).toBe(true)
   for (const name of ['read_file', 'edit_file', 'run_command', 'search_web']) expect(delegationTool(name)).toBe(false)
+})
+
+const worker = (extra: Partial<NativeSession> = {}) => session({ no_subagents: undefined, formal_worker: true, ...extra })
+it('only recognizes actual worker delegation tool identifiers', () => {
+  for (const name of ['invoke_subagent', 'spawn_agent', 'Agent', 'Task', 'TeamCreate', 'send_input']) expect(workerDelegationTool(name)).toBe(true)
+  for (const name of ['swarmplot', 'rg invoke_subagent', 'task_list', 'read_file', 'run_command', 'search_web']) expect(workerDelegationTool(name)).toBe(false)
+})
+it('disables delegation on Codex worker start and resume while preserving normal native tools', async () => {
+  const codex = new CodexReasoner({ binary: process.execPath, prefix: [resolve('tests/fixtures/native-codex-server.mjs'), 'single-agent'], timeout_ms: 5000 })
+  const native = worker()
+  const run = (resumed_thread?: string) => codex.run('analyst', 'Do it yourself.', {}, new AbortController().signal, undefined, { ...native, resumed_thread })
+  const first = await run()
+  expect((await run(first.thread_id)).output).toMatchObject({ state: 'ready' })
+  expect(readFileSync(join(native.directory, 'native-result.txt'), 'utf8')).toBe('native tool output')
+})
+it('stops a reported Codex delegation even when the CLI ignores the disabled feature', async () => {
+  const codex = new CodexReasoner({ binary: process.execPath, prefix: [resolve('tests/fixtures/native-codex-server.mjs'), 'worker-agent-event'], timeout_ms: 5000 })
+  await expect(codex.run('analyst', 'Work.', {}, new AbortController().signal, undefined, worker({ network_access: false })))
+    .rejects.toThrow('工作项禁止原生子 Agent')
+})
+it.each([['claude_cli', 'single-agent-attempt'], ['antigravity_cli', 'worker-agent-request']] as const)(
+  'blocks %s delegation before human approval and preserves the worker refusal format', async (runtime, scenario) => {
+    const request = vi.fn(async () => ({ decision: 'accept' }))
+    const result = await cli(runtime, scenario).run('analyst', 'Do it yourself.', {}, new AbortController().signal, undefined, worker({ request }))
+    expect(result.output).toMatchObject({ state: 'blocked', summary: expect.stringContaining('权限') })
+    expect(result.output).not.toHaveProperty('response')
+    expect(request).not.toHaveBeenCalled()
+  })
+it('preserves ordinary Claude and AGY worker tools, and stops an unapproved AGY agent event', async () => {
+  const run = (runtime: 'claude_cli' | 'antigravity_cli', scenario: string) =>
+    cli(runtime, scenario).run('analyst', 'Work.', {}, new AbortController().signal, undefined, worker())
+  await expect(run('claude_cli', 'single-agent')).resolves.toMatchObject({ output: { state: 'ready' } })
+  await expect(run('antigravity_cli', 'worker-read')).resolves.toMatchObject({ output: { state: 'ready' } })
+  await expect(run('antigravity_cli', 'worker-agent-event')).rejects.toThrow('超出当前授权范围')
 })

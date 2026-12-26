@@ -8,7 +8,7 @@ import type { TaskGroupDetail } from '../cluster/model.ts'
 import type { MemoryEntry } from '../cluster/memory-model.ts'
 
 const CATEGORIES = { constraint: '要求与限制', decision: '决策与理由', completed: '完成与证据', failed_attempt: '失败尝试', pending: '待办与问题', reference: '资料引用' }
-const STATES = { queued: '等待总控', running: '总控正在整理', completed: '已保存', failed: '未成功', cancelled: '已取消' }
+const STATES = { queued: '等待整理', running: '正在整理', completed: '已保存', failed: '未成功', cancelled: '已取消' }
 export function MemoryPanel({ detail }: { detail: TaskGroupDetail }) {
   const { call } = usePanel(), [scope, setScope] = useState(''), [after, setAfter] = useState(0), [note, setNote] = useState('')
   const [original, setOriginal] = useState<MemoryEntry>(), [readError, setReadError] = useState('')
@@ -30,26 +30,27 @@ export function MemoryPanel({ detail }: { detail: TaskGroupDetail }) {
   const segments = new Set(data?.summaries.map(summary => summary.previous_segment_id).filter(Boolean))
   const latest = data?.summaries.filter((item, index, all) => segments.has(item.id) || all.findIndex(other => other.scope === item.scope) === index) ?? []
   const latestJob = data?.jobs.find(job => !job.parent_job_id && job.kind !== 'handoff')
+  const compactLabel = data?.auxiliary ? '整理任务记忆' : '让总控整理记忆'
   return <section className="fc-card fc-memory" aria-label="任务记忆">
-    <div className="fc-section-heading"><div><h3>任务记忆</h3><p>总控整理要点，原始资料保留，可随时回查。</p></div>
+    <div className="fc-section-heading"><div><h3>任务记忆</h3><p>{data?.auxiliary ? '辅助模型' : '总控'}整理要点，原始资料保留，可随时回查。</p></div>
       <Button variant="outline" size="sm" disabled={['cancelled', 'cancelling'].includes(detail.task.stage) || closed && !!scope || action.busy || !data?.entries.length} onClick={() => {
         void action.mutate('POST task-groups/:id/memory/compact', { id: detail.task.id, body })
-      }}>让总控整理记忆</Button></div>
+      }}>{compactLabel}</Button></div>
     <label>查看范围<Select ariaLabel="记忆范围" value={scope}
       options={[{ value: '', label: '整个任务' }, ...detail.work_items.map(item => ({ value: item.id, label: item.title }))]}
       onChange={next => { setScope(next); setAfter(0); setSelected([]) }} /></label>
     {error && <Message error>{error.message}</Message>}{action.error && <Message error>{action.error}</Message>}{readError && <Message error>{readError}</Message>}
     {!data && !error && <p>正在读取记忆…</p>}
     {latest.length ? latest.map(summary => <details className="fc-memory-summary" key={summary.id} open={summary.scope !== '@master'}><summary><strong>{summary.scope === '@master' ? '总控摘要' : summary.scope ? '工作项摘要' : '共享摘要'} · v{summary.revision}</strong></summary>
-      <p className="fc-muted">由总控整理 · 原文截至 #{summary.through_seq} · {summary.items.length} 条要点</p>
+      <p className="fc-muted">由{summary.auxiliary ? '辅助模型' : '总控'}整理 · 原文截至 #{summary.through_seq} · {summary.items.length} 条要点</p>
       <ul>{summary.items.map((item, index) => <li key={index}><strong>{CATEGORIES[item.category]}</strong><p className="fc-preserve">{item.text}</p>
         <div className="fc-actions">{item.source_ids.map(seq => <Button key={seq} variant="ghost" size="sm" onClick={() => { void read(seq) }}>原文 #{seq}</Button>)}</div></li>)}</ul>
       <details><summary>摘要版本与来源</summary><p>运行时：{summary.runtime} · 模型：{summary.model || '原生默认模型'}</p>
-        <code>{summary.hash}</code><p>原生会话：{summary.thread_id}</p>
+        <code>{summary.hash}</code>{summary.thread_id && <p>原生会话：{summary.thread_id}</p>}
         <ul>{data?.summaries.filter(item => item.scope === summary.scope).map(item => <li key={item.id}>v{item.revision} · 截至 #{item.through_seq} · {item.created_at}</li>)}</ul></details>
     </details>) : data && <p>尚未生成摘要；当前使用已保存的原始资料。</p>}
     <p className="fc-field-note">任务停止活跃至少 6 小时后，后台筛选并抽取任务记忆，再按项目批量合并。执行中的上下文由原生运行时管理。</p>
-    {latestJob?.state === 'failed' && <Message error>上次记忆整理未成功，原文和旧记忆已保留。展开记录查看原因，可点击“让总控整理记忆”明确重试。</Message>}
+    {latestJob?.state === 'failed' && <Message error>上次记忆整理未成功，原文和旧记忆已保留。展开记录查看原因，可点击“{compactLabel}”明确重试。</Message>}
     {!!data?.jobs.length && <details><summary>记忆整理与交接记录{data.jobs.some(job => !job.parent_job_id && ['queued', 'running'].includes(job.state)) ? ' · 正在更新' : ''}</summary>
       <ul>{data.jobs.filter(job => !job.parent_job_id).slice(0, 10).map(job => <li key={job.id}>{job.kind === 'project' ? '项目记忆批量合并' : job.archive ? '任务记忆后台抽取' : job.kind === 'compact' ? job.trigger === 'manual' ? '手动整理' : '记忆整理' : '角色资料交接'} · {STATES[job.state]} · {new Date(job.created_at).toLocaleString('zh-CN')}{job.error && <p role="alert">{job.error}</p>}</li>)}</ul></details>}
     {detail.task.project_id && <ProjectMemoryPanel id={detail.task.project_id} />}
@@ -88,7 +89,7 @@ export function ProjectMemoryPanel({ id, standalone = false }: { id: string; sta
   const size = (value: number) => `${(value / 1024).toFixed(1)} KiB`
   const revision = data?.revision ? ` · v${data.revision}` : ''
   const contentView = <>
-    <p>任务收尾后等待空闲整理；项目普通聊天正文累计至少 5000 字符、停止交流至少 6 小时后，由总控筛选有价值的内容。自动整理会保留原始聊天。通过项目对话列表删除聊天时，会一并清除相关记忆。</p>
+    <p>任务收尾后等待空闲整理。项目普通聊天正文累计至少 5000 字符、停止交流至少 6 小时后，后台会筛选有价值的内容。自动整理会保留原始聊天。通过项目对话列表删除聊天时，会一并清除相关记忆。</p>
     {error && <Message error>{error.message}</Message>}{(readError || action.error) && <Message error>{readError || action.error}</Message>}
     {!data && !error && <p>正在读取项目记忆…</p>}
     {data && <><p>{data.revision ? `已保存 ${size(data.total_bytes)} / ${size(data.limits.total)}` : '尚未整理项目记忆。'} · 索引上限 {size(data.limits.summary)} · 手册上限 {size(data.limits.handbook)}</p>

@@ -11,6 +11,7 @@ import { digest } from './engine.ts'
 import { ClusterError, type CommandIdentity, type TaskGroup } from './model.ts'
 import { MASTER_MEMORY_SCOPE, MEMORY_IDLE_MS, CHAT_MEMORY_MIN_CHARS, MemoryOutputSchema, type MemoryJob, type MemorySummary, type MemoryEntry } from './memory-model.ts'
 import { callMemory, memoryError, MemoryFailure } from './memory-call.ts'
+import { callAuxiliaryMemory, memoryData, originalMemoryResult, type AuxiliaryMemory, type MemoryResult, type MemoryRoutes } from './memory-routing.ts'
 import type { TaskMemory } from './memory.ts'
 import { memorySubject, type MemorySubject } from './memory-source.ts'
 
@@ -26,7 +27,7 @@ export const ProjectMemoryOutputSchema = z.object({ items: z.array(z.object({ to
 type ProjectItem = z.infer<typeof ProjectMemoryOutputSchema>['items'][number]
 interface ProjectSnapshot {
   project_id: string; owner: string; revision: number; updated_at: string; items: ProjectItem[]
-  files: Record<string, string>; rollouts: { task_id: string; path: string; at: string; content: string }[]
+  files: Record<string, string>; rollouts: { task_id: string; path: string; at: string; content: string; segment_hash?: string }[]
   runtime: string; model: string; thread_id: string; turn_id: string; export_error?: string
 }
 export interface ProjectMemoryView {
@@ -66,6 +67,39 @@ previous_items 是同一项目已保存的记忆，task_memories 是空闲后抽
 topic 用稳定的任务主题，keywords 用可搜索关键词，text 简洁但保留精确路径、命令、数值、验证状态与适用时间。保留来源的不同验证状态，不把旧快照描述成当前事实。
 整个 MEMORY.md 最多 256 KiB UTF-8、最多 160 项；接近上限时合并低价值重复内容，不能用截断的句子代替整理。` 
 
+type Part = { task: MemorySubject; summary: MemorySummary; segment: number }
+const segmentHash = (task: MemorySubject, summary: MemorySummary) => digest([task.id, task.stage, task.title, summary.id, summary.hash])
+const AUXILIARY_INSTRUCTIONS = INSTRUCTIONS + 'previous_items 可能只包含与本批相关的旧记忆。只对所提供内容进行合并。区分用户明确要求与模型建议、已解决与待核实、仍生效与已替代的信息。更新旧约束或偏好时一并引用其旧来源，避免保留被替代的条目。'
+
+/** Fit whole records. Items outside this window are carried forward locally, never implicitly deleted. */
+function auxiliaryWindow(model: AuxiliaryMemory, pending: Part[], items: ProjectItem[], schema: object) {
+  let window = pending.slice(0, 16)
+  const text = window.flatMap(({ task, summary }) => [task.title, ...summary.items.map(item => item.text)]).join('\n').toLocaleLowerCase()
+  const sources = new Set(window.flatMap(part => part.summary.items.flatMap(item => item.source_ids)))
+  const score = (item: ProjectItem) => item.source_ids.some(id => sources.has(id)) ? 3
+    : [item.topic, ...item.keywords].some(term => text.includes(term.toLocaleLowerCase())) ? 2
+    : ['preference', 'constraint'].includes(item.category) ? 1 : 0
+  const prior = items.map(item => ({ item, priority: score(item) })).filter(entry => entry.priority)
+    .sort((a, b) => b.priority - a.priority).map(entry => entry.item)
+  const input = () => JSON.stringify(memoryData(model, { purpose: 'project_memory_consolidation',
+    task_memories: window.map(({ task, segment, summary }) => ({
+      task: { title: task.title, stage: task.stage, updated_at: task.updated_at }, segment, summary: { items: summary.items },
+    })), previous_items: prior }))
+  const fits = () => model.service.fits(model.route, { input: input(), schema, instruction: AUXILIARY_INSTRUCTIONS })
+  while (window.length > 1 && !fits()) window = window.slice(0, Math.ceil(window.length / 2))
+  while (prior.length && !fits()) prior.length = Math.floor(prior.length / 2)
+  // Very small contexts may require multiple calls even for one saved summary.
+  while (window[0]!.summary.items.length > 1 && !fits()) {
+    const part = window[0]!, split = Math.ceil(part.summary.items.length / 2)
+    const halves = [part.summary.items.slice(0, split), part.summary.items.slice(split)].map(items => ({
+      ...part, summary: { ...part.summary, items },
+    }))
+    pending.splice(0, 1, ...halves)
+    window = pending.slice(0, 1)
+  }
+  return { window, prior, input: input() }
+}
+
 /** Maintains memory scoped to a project. */
 export class ProjectMemory {
   constructor(private readonly store: Store, private readonly memory: TaskMemory, private readonly enqueue: (id: string) => void,
@@ -84,7 +118,7 @@ export class ProjectMemory {
       activity_at: [group.updated_at, entry?.at ?? '', event?.at ?? ''].sort().at(-1)! }
   }
   /** Completion registers an idle candidate; only an explicit owner retry can bypass the idle wait. */
-  queue(id: string, retry = false): MemoryJob | undefined {
+  queue(id: string, retry = false, initial?: MemoryJob): MemoryJob | undefined {
     return this.store.atomic(() => {
       const group = memorySubject(this.store, id)
       if (!group || !settled(group)) return
@@ -98,10 +132,10 @@ export class ProjectMemory {
       }
       const candidate = this.candidate(group)
       this.store.set(candidateKey(id), candidate)
-      return retry ? this.batch([group], 'manual') : undefined
+      return retry ? this.batch([group], 'manual', initial) : undefined
     })
   }
-  private batch(groups: MemorySubject[], trigger: 'idle' | 'manual'): MemoryJob | undefined {
+  private batch(groups: MemorySubject[], trigger: 'idle' | 'manual', initial?: MemoryJob): MemoryJob | undefined {
     const active = this.store.memory.jobs.list().find(job => job.archive && ['queued', 'running'].includes(job.state)
       && groups.some(group => (job.task_ids ?? [job.task_group_id]).includes(group.id)))
     if (active) return active
@@ -112,11 +146,12 @@ export class ProjectMemory {
     const job: MemoryJob = { id: randomUUID(), task_group_id: first.id, kind: first.project_id ? 'project' : 'compact',
       scope: first.project_id ? '@project' : MASTER_MEMORY_SCOPE, state: 'queued', archive: true, trigger,
       task_ids: groups.map(group => group.id), task_hashes: hashes, source_ids: [], input_hash, created_at: new Date().toISOString() }
+    if (initial?.task_group_id === first.id && initial.scope === MASTER_MEMORY_SCOPE && !initial.archive) job.initial_compaction_id = initial.id
     this.store.memory.jobs.save(job); this.enqueue(job.id)
     return job
   }
   /** Bounded, local-only eligibility scan. No provider/CLI quota queries are made by the scheduler. */
-  maintain(now = Date.now(), busy: (id: string) => boolean = () => false): void {
+  maintain(now = Date.now(), busy: (id: string, project: boolean) => boolean = () => false): void {
     this.store.atomic(() => {
       const batches = new Map<string, MemorySubject[]>()
       const jobs = this.store.memory.jobs.list()
@@ -125,7 +160,7 @@ export class ProjectMemory {
         if (!group || !settled(group) || group.project_id && this.project(group.project_id, group.owner).deleted_at) continue
         const current = this.candidate(group)
         if (current.generation !== candidate.generation) this.store.set(key, current)
-        if (now - Date.parse(current.activity_at) < MEMORY_IDLE_MS || busy(group.id)) continue
+        if (now - Date.parse(current.activity_at) < MEMORY_IDLE_MS || busy(group.id, !!group.project_id)) continue
         if (group.conversation && this.busyConversation(group.id)) continue
         if (group.ticket_ids.some(id => this.store.tickets.get(id)?.assignments.some(assignment => ['pending', 'running'].includes(assignment.state)))) continue
         if (jobs.some(job => job.archive && ['queued', 'running'].includes(job.state) && group.project_id
@@ -290,7 +325,8 @@ export class ProjectMemory {
     const content = this.redact(header + `# ${group.title}\n\n` + summary.items.map(item => `## ${item.category}\n${item.text}\n\nSources: ${source(item.source_ids)}\n`).join('\n'))
     if (bytes(content) > PROJECT_MEMORY_LIMITS.rollout) throw new MemoryFailure('单份任务回顾超过 64 KiB')
     const path = `rollout_summaries/${digest(segment ? [group.id, segment] : group.id).slice(7)}.md`
-    const rollouts = [...(base?.rollouts ?? []).filter(item => segment > 0 || item.task_id !== group.id), { task_id: group.id, path, at: group.updated_at, content }]
+    const rollouts = [...(base?.rollouts ?? []).filter(item => segment > 0 || item.task_id !== group.id),
+      { task_id: group.id, path, at: group.updated_at, content, segment_hash: segmentHash(group, summary) }]
       .sort((a, b) => a.at.localeCompare(b.at) || a.task_id.localeCompare(b.task_id)).slice(-PROJECT_MEMORY_LIMITS.rollouts)
     return this.format(projectId, items, rollouts, source)
   }
@@ -396,7 +432,10 @@ export class ProjectMemory {
     }
     for (const project of this.store.cluster.projects.list()) this.sync(project.id)
   }
-  async run(jobId: string, reasoner: Reasoner, configuration: ReasoningConfiguration, signal: AbortSignal): Promise<void> {
+  run(jobId: string, reasoner: Reasoner, configuration: ReasoningConfiguration, signal: AbortSignal): Promise<void> {
+    return this.execute(jobId, { original: () => ({ reasoner, configuration }) }, signal)
+  }
+  async execute(jobId: string, models: MemoryRoutes, signal: AbortSignal): Promise<void> {
     let job = this.store.memory.jobs.get(jobId)
     if (!job || job.state !== 'queued' || signal.aborted) return
     const groups = (job.task_ids ?? [job.task_group_id]).map(id => memorySubject(this.store, id))
@@ -417,13 +456,23 @@ export class ProjectMemory {
     let stage = '任务摘要'
     try {
       if (first.project_id && this.project(first.project_id, first.owner).deleted_at) throw new MemoryFailure('项目已归档')
-      const memories: { task: MemorySubject; summary: MemorySummary; segment: number }[] = []
+      // One manual HTTP action can enqueue both a compaction and an archive. Do not start a
+      // second auxiliary call against the same failed input without an explicit retry.
+      if (models.task && job.initial_compaction_id) {
+        const initial = this.store.memory.jobs.get(job.initial_compaction_id)
+        if (initial?.state !== 'completed') {
+          job.state = initial?.state === 'cancelled' ? 'cancelled' : 'failed'
+          job.error = initial?.error ?? '首批任务摘要未完成，已保留旧记忆。'
+          this.store.memory.jobs.save(job); return
+        }
+      }
+      const memories: Part[] = []
       for (const group of groups as MemorySubject[]) {
         for (;;) {
           if (!valid() || signal.aborted) return
           const pending = this.memory.queueCompact(group.id, MASTER_MEMORY_SCOPE, true, job.id)
           if (!pending) break
-          await this.memory.run(pending.id, reasoner, configuration, signal, valid)
+          await this.memory.execute(pending.id, models, signal, valid)
           if (signal.aborted) return
           if (!valid()) return
           const child = this.store.memory.jobs.get(pending.id)
@@ -442,31 +491,61 @@ export class ProjectMemory {
         job.state = 'completed'; job.source_ids = [...new Set(currentSources)]; this.store.memory.jobs.save(job); return
       }
       stage = '项目合并'
+      // Keep the extracted summaries. Effects will resume this job when the merge route can run.
+      if (job.trigger === 'idle' && models.available && !models.available('project', Date.now())) {
+        job.state = 'queued'; this.store.memory.jobs.save(job); return
+      }
       const base = this.snapshot(first.project_id)
-      let items = currentItems(this.store, base?.items ?? []), result!: Awaited<ReturnType<Reasoner['run']>>
+      if (base && base.owner !== first.owner) throw new MemoryFailure('项目记忆不属于当前所有者')
+      let items = currentItems(this.store, base?.items ?? []), result: MemoryResult | undefined
+      const auxiliary = models.project, original = auxiliary ? undefined : models.original()
+      const previous = new Set(base?.rollouts.map(item => item.segment_hash))
+      const pending = memories.filter(({ task, summary }) => !auxiliary || !previous.has(segmentHash(task, summary)))
+      const schema = z.toJSONSchema(ProjectMemoryOutputSchema)
+      const fresh = () => valid() && this.snapshot(first.project_id!)?.revision === base?.revision && !this.project(first.project_id!, first.owner).deleted_at
+      const onRetry = () => { job!.retries = (job!.retries ?? 0) + 1; this.store.memory.jobs.save(job!) }
       // Fold bounded windows into the handbook in memory. Only publish after all windows validate.
-      for (let start = 0; start < memories.length; start += 16) {
-        const window = memories.slice(start, start + 16)
-        const allowed = new Set([...window.flatMap(part => part.summary.items), ...items].flatMap(item => item.source_ids))
-        const input = this.redact(JSON.stringify({ purpose: 'project_memory_consolidation', project_id: first.project_id,
-          task_memories: window.map(({ task, summary, segment }) => ({ task: { id: task.id, title: task.title, stage: task.stage, updated_at: task.updated_at,
-            ...(task.conversation ? { kind: 'conversation' } : {}) }, segment, summary })),
-          task_memory: window.at(-1)!.summary, previous_items: items, limits: PROJECT_MEMORY_LIMITS }))
-        result = await callMemory(() => reasoner.run('orchestrator', input, z.toJSONSchema(ProjectMemoryOutputSchema), signal,
-          { ...configuration, prompt_purpose: 'project_memory', mode: undefined, context_protocol: undefined, agent: { ...configuration.agent, agent_md: INSTRUCTIONS, skills: [], prompts: [] } }),
-          signal, () => valid() && this.snapshot(first.project_id!)?.revision === base?.revision && !this.project(first.project_id!, first.owner).deleted_at,
-          () => { job!.retries = (job!.retries ?? 0) + 1; this.store.memory.jobs.save(job!) }, job.retries)
+      while (pending.length) {
+        const { window, prior, input } = auxiliary ? auxiliaryWindow(auxiliary, pending, items, schema)
+          : { window: pending.slice(0, 16), prior: items, input: '' }
+        const allowed = new Set([...window.flatMap(part => part.summary.items), ...prior].flatMap(item => item.source_ids))
+        const validate = (value: unknown) => {
+          const output = ProjectMemoryOutputSchema.parse(value)
+          if (output.items.some(item => item.source_ids.some(seq => !allowed.has(seq)))) throw new MemoryFailure('引用了未提供的原文编号')
+          if (auxiliary && prior.length && !output.items.length) throw new MemoryFailure('合并结果异常清空已有项目记忆')
+          return output
+        }
+        if (auxiliary) {
+          this.sources([...allowed], first.project_id, first.owner, true)
+          result = await callAuxiliaryMemory(auxiliary, { input, schema, instruction: AUXILIARY_INSTRUCTIONS, signal, valid: fresh,
+            onRetry, validate, scope: digest([first.owner, first.project_id, job.input_hash, base?.revision]) })
+        } else {
+          const { configuration, reasoner } = original!
+          const text = this.redact(JSON.stringify({ purpose: 'project_memory_consolidation', project_id: first.project_id,
+            task_memories: window.map(({ task, summary, segment }) => ({ task: { id: task.id, title: task.title, stage: task.stage, updated_at: task.updated_at,
+              ...(task.conversation ? { kind: 'conversation' } : {}) }, segment, summary })),
+            task_memory: window.at(-1)!.summary, previous_items: items, limits: PROJECT_MEMORY_LIMITS }))
+          result = originalMemoryResult(configuration, await callMemory(() => reasoner.run('orchestrator', text, schema, signal,
+            { ...configuration, prompt_purpose: 'project_memory', mode: undefined, context_protocol: undefined, agent: { ...configuration.agent, agent_md: INSTRUCTIONS, skills: [], prompts: [] } }),
+            signal, fresh, onRetry, job.retries))
+        }
         if (signal.aborted || !valid()) return
-        const output = ProjectMemoryOutputSchema.parse(JSON.parse(this.redact(JSON.stringify(result.output))))
-        if (output.items.some(item => item.source_ids.some(seq => !allowed.has(seq)))) throw new MemoryFailure('引用了未提供的原文编号')
+        const output = validate(JSON.parse(this.redact(JSON.stringify(result.output))))
         const unique = new Map<string, ProjectItem>()
-        for (const item of output.items) {
+        const cited = new Set(output.items.flatMap(item => item.source_ids))
+        const unchanged = auxiliary ? items.filter(item => !prior.includes(item)
+          || ['preference', 'constraint'].includes(item.category) && !item.source_ids.some(id => cited.has(id))) : []
+        for (const item of [...unchanged, ...output.items]) {
           const id = digest([item.topic, item.category, item.text]), prior = unique.get(id)
           unique.set(id, prior ? { ...prior, source_ids: [...new Set([...prior.source_ids, ...item.source_ids])],
             keywords: [...new Set([...prior.keywords, ...item.keywords])] } : item)
         }
         items = [...unique.values()]
+        if (auxiliary) ProjectMemoryOutputSchema.parse({ items })
+        pending.splice(0, window.length)
       }
+      const origin = result ?? base
+      if (!origin) throw new MemoryFailure('未找到可用的任务摘要')
       let rendered = base
       for (const { task, summary, segment } of memories) rendered = { ...base, ...this.render(task, summary, items, rendered, segment) } as ProjectSnapshot
       this.store.atomic(() => {
@@ -474,11 +553,11 @@ export class ProjectMemory {
         if (this.project(first.project_id!, first.owner).deleted_at || this.snapshot(first.project_id!)?.revision !== base?.revision) throw new MemoryFailure('项目已归档或记忆版本已变化')
         const changed = digest(items) !== digest(base?.items ?? [])
         const snapshot: ProjectSnapshot = { project_id: first.project_id!, owner: first.owner, revision: (base?.revision ?? 0) + (changed ? 1 : 0),
-          updated_at: new Date().toISOString(), items, files: rendered!.files, rollouts: rendered!.rollouts, runtime: configuration.agent.runtime,
-          model: configuration.agent.model || configuration.runtime.model, thread_id: result.thread_id, turn_id: result.turn_id }
+          updated_at: new Date().toISOString(), items, files: rendered!.files, rollouts: rendered!.rollouts, runtime: origin.runtime,
+          model: origin.model, thread_id: origin.thread_id, turn_id: origin.turn_id }
         this.store.set(key(first.project_id!), snapshot)
         job = this.store.memory.jobs.get(jobId)!
-        job.source_ids = [...new Set(currentSources)]; job.configuration_hash = digest(configuration)
+        job.source_ids = [...new Set(currentSources)]; job.configuration_hash = result?.configuration_hash
         job.state = 'completed'; this.store.memory.jobs.save(job)
         this.store.afterCommit(() => this.sync(first.project_id!))
       })

@@ -4,6 +4,7 @@
  */
 import { afterEach, beforeEach, expect, vi } from 'vitest'
 import { z } from 'zod'
+import { defaultAuxiliary } from '../../src/cluster/auxiliary-model.ts'
 import type { ConfigForm, ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { Api, ApiResponse, RouteParams } from '../../src/app/api.ts'
 import { SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInPart, builtInParts, composePrompt, composeSkill, defaultPrompts,
@@ -317,6 +318,10 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'POST meetings/:id': { body: true, answer: () => refuse(404, 'Meeting missing') },
   'POST meetings/:id/messages/:messageId/steer': { body: true, answer: () => refuse(409, 'No queued message') },
   'POST meetings/:id/messages/:messageId/withdraw': { body: true, answer: () => refuse(409, 'No queued message') },
+  'GET auxiliary-settings': { answer: defaultAuxiliary },
+  'PUT auxiliary-settings': { body: true, answer: () => refuse(400, 'Use the cluster integration fixture') },
+  'GET progress-translations': { query: ['ids'], answer: () => ({}) },
+  'PUT conversations/:id/title': { body: true, answer: () => refuse(404, 'Conversation missing') },
   'GET conversations': { answer: () => ({ items: [] }) },
   'GET attachment-runs/:id': { answer: () => [] },
   'POST attachment-runs/:id/:input/control': { body: true, answer: () => refuse(404, 'Attachment run missing') },
@@ -368,10 +373,15 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'POST task-groups/:id/history/query': { body: true, answer: () => refuse(400, 'History scope denied') },
   'GET harness-settings': { answer: () => ({ version: 0, proxy: { mode: 'environment', url: '', no_proxy: 'localhost,127.0.0.1,::1' }, lan_port: 4179 }) },
   'PUT harness-settings': { body: true, answer: () => refuse(400, 'Use the cluster integration fixture') },
+  'GET runtime-residency': { answer: () => ({ version: 0, source: 'default', idle_seconds: 900, idle_limit: 4 }) },
+  'PUT runtime-residency': { body: true, answer: () => refuse(400, 'Use the cluster integration fixture') },
   'GET task-groups/:id/activity': { query: ['after_event', 'after_entry', 'latest', 'before_event', 'before_entry', 'view'], answer: () => refuse(404, 'Task not found') },
   'GET task-groups': { answer: () => ({ items: [], last_seq: 0 }) },
   'POST task-groups': { body: true, answer: () => refuse(400, 'Use the cluster integration fixture') },
   'GET task-groups/:id': { answer: () => refuse(404, 'Task not found') },
+  'GET task-groups/:id/plans': { answer: () => ({ items: [] }) },
+  'GET task-groups/:id/plans/:plan': { answer: () => refuse(404, 'Plan not found') },
+  'POST task-groups/:id/revision-cancel': { body: true, answer: () => refuse(409, 'No pending revision') },
   'DELETE task-groups/:id': { body: true, answer: () => refuse(404, 'Task not found') },
   'GET task-groups/:id/memory': { query: ['after_seq', 'ticket_id'], answer: () => refuse(404, 'Task not found') },
   'GET task-groups/:id/memory/context': { query: ['ticket_id'], answer: () => refuse(404, 'Task not found') },

@@ -1,4 +1,5 @@
 /** Private owned DSH host. Credentials arrive only over IPC, never argv/environment or saved configuration. */
+import { redactText } from '../../cluster/redaction.ts'
 import { DshInProcess } from './dsh-reasoner.ts'
 import { markHostEnvelope } from './host-envelope.ts'
 import { dshPlugin } from './dsh-runtime.ts'
@@ -30,7 +31,8 @@ if (process.send) process.on('message', async (message: any) => {
         send({ type: 'steer-result', id: message.id, result: { state: 'rejected', code: 'turn_ended', message: '原 DSH 活动调用已结束。' } }); return
       }
       try {
-        const { confirmation, ...result } = await turn.steer(message.text, message.attachments)
+        const { confirmation, ...result } = await turn.steer(message.text, message.attachments,
+          message.peer_question === true ? { original: message.text, peer_question: true } : undefined)
         send({ type: 'steer-result', id: message.id, result })
         if (confirmation) void confirmation.then(result => send({ type: 'steer-confirmation', id: message.id, result }), () =>
           send({ type: 'steer-confirmation', id: message.id, result: { state: 'unknown', code: 'receipt_lost', message: 'DSH 未确认接收。' } }))
@@ -60,6 +62,11 @@ if (process.send) process.on('message', async (message: any) => {
     const result = await adapter.run(message.role, message.input, schema, abort.signal,
       { ...message.configuration,
         on_progress: progress.push,
+        on_peer_text: message.peerText ? (text: string, thread: string, id?: string) => {
+          if (text.length > 3000 || !/^@[^@\r\n]+$/u.test(text.trim())) return false
+          send({ type: 'peer-text', text: redactText(text, { secrets: [message.key], maxLength: 3000 }), thread, id })
+          return true
+        } : undefined,
         ...(message.configuration?.visible_output ? { visible_output: { ...message.configuration.visible_output,
           emit: (action: unknown, source: unknown) => send({ type: 'visible-message', action, source }) } } : {}),
         ...(message.configuration?.text_session ? { text_session: { ...message.configuration.text_session, started: (id: string) => send({ type: 'text-session', id }) } } : {}),

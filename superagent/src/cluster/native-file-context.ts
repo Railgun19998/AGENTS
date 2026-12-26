@@ -4,6 +4,8 @@ import { z } from 'zod'
 import type { Store } from '../app/store.ts'
 import type { Reasoner } from '../executor/adapters/codex-reasoner.ts'
 import type { ModelAttachment } from './attachment-model.ts'
+import type { TaskAttachments } from './attachments.ts'
+import { ClusterError } from './model.ts'
 import { guardInputs, traceInput } from './input-read-guard.ts'
 import { extendHostEnvelope } from '../executor/adapters/host-envelope.ts'
 import { attachmentDeliveryKey, inlineDelivery, pendingAttachments, type AttachmentDelivery } from '../executor/adapters/native-session.ts'
@@ -12,6 +14,25 @@ const actions = z.discriminatedUnion('action', [
   z.object({ action: z.literal('list_attachments'), offset: z.number().int().min(0) }).strict(),
   z.object({ action: z.literal('read_attachments'), attachment_ids: z.array(z.string().uuid()).min(1).max(100) }).strict(),
 ])
+const missingOriginal = (error: unknown) => error instanceof ClusterError
+  ? error.code === 'not_found' : (error as NodeJS.ErrnoException)?.code === 'ENOENT'
+const missingMessage = '附件原件已缺失，当前不可用，未读取。'
+const outsideResume = '该原件不在本次续接的读取范围内，未读取。'
+
+/** Resolve only after validating ownership. A missing file is not a failed integrity or lock check. */
+export function workerOriginal(archive: TaskAttachments, scope: string, owner: string, id: string, allowed?: readonly string[]) {
+  const source = archive.selected([id], scope, owner)[0]!
+  if (allowed && !allowed.length) return { error: outsideResume }
+  if (source.file?.state === 'missing') return { error: missingMessage }
+  try {
+    const path = archive.nativePath(id, scope, owner)
+    return allowed && !allowed.includes(path) ? { error: outsideResume } : { path }
+  } catch (error) {
+    if (missingOriginal(error)) return { error: missingMessage }
+    throw error
+  }
+}
+
 export function nativeFileReasoner(store: Store, scope: string, owner: string, turn: string, adapter: Reasoner, visible?: ReadonlySet<string>): Reasoner {
   const delivered = new Map<string, AttachmentDelivery>(), selected = new Set<string>(), inlineImages = new Set<string>()
   const canRead = (id: string) => !visible || visible.has(id) || selected.has(id)
@@ -19,20 +40,41 @@ export function nativeFileReasoner(store: Store, scope: string, owner: string, t
     async run(role, input, schema, signal, configuration, session, observe) {
       if (!session) throw new Error('文件路径工具需要当前会话。')
       const archive = store.cluster.attachments, files = configuration?.attachments ?? []
+      const worker = !!configuration?.ticket_id
+      const allowed = worker && session.resumed_thread !== undefined ? session.read_paths ?? [] : undefined
       files.forEach(file => selected.add(file.id))
       const inline: ModelAttachment[] = [], paths = new Map<string, string>(), failures: { id: string; error: string }[] = []
+      const omit = (id: string, error: string) => {
+        paths.delete(id)
+        inlineImages.delete(id)
+        selected.delete(id)
+        failures.push({ id, error })
+      }
+      const resolveInput = (id: string) => {
+        if (!worker) return archive.nativePath(id, scope, owner)
+        const result = workerOriginal(archive, scope, owner, id, allowed)
+        if (result.error) omit(id, result.error)
+        return result.path
+      }
       const prepare = async (items: ModelAttachment[], visual: boolean) => {
         for (const file of items) {
           signal.throwIfAborted()
           if (file.file) {
             if (session.environment?.kind === 'docker') { failures.push({ id: file.id, error: '当前容器没有已验证的只读输入挂载，原件保留但尚未读取。' }); continue }
-            paths.set(file.id, archive.nativePath(file.id, scope, owner))
+            const path = resolveInput(file.id)
+            if (!path) continue
+            paths.set(file.id, path)
           }
           if (visual && !file.file && file.kind !== 'image' && pendingAttachments([file], delivered).length) inline.push(file)
           if (visual && file.kind === 'image' && !file.omit_images && file.bytes <= 1024 * 1024 && (inlineImages.has(file.id) || inlineImages.size < 3)
             && configuration?.agent.runtime !== 'dsh' && pendingAttachments([file], delivered).length) {
             try { inline.push(file.file && process.platform !== 'win32' ? await archive.extract(file.id, scope, owner, signal) : file); inlineImages.add(file.id) }
-            catch (error) { if (signal.aborted) throw error; failures.push({ id: file.id, error: error instanceof Error ? error.message : '小图直传失败，原件保留。' }) }
+            catch (error) {
+              signal.throwIfAborted()
+              if (worker && file.file && missingOriginal(error)) { omit(file.id, missingMessage); continue }
+              if (worker && error instanceof ClusterError) throw error
+              failures.push({ id: file.id, error: error instanceof Error ? error.message : '小图直传失败，原件保留。' })
+            }
           }
         }
       }
@@ -40,26 +82,41 @@ export function nativeFileReasoner(store: Store, scope: string, owner: string, t
       const envelope = extendHostEnvelope(schema, actions.options.map(option => z.toJSONSchema(option)))
       const transport = envelope.schema
       const results: unknown[] = [], supplemental: { text: string; files: ModelAttachment[]; delivered: boolean }[] = []
-      for (let count = 0; count < 16; count++) {
-        traceInput(turn, 'locking')
-        const guard = await guardInputs([...paths].map(([id, path]) => ({
+      const lock = () => guardInputs([...paths].map(([id, path]) => ({
           path, ...archive.selected([id], scope, owner)[0]!, inline: inlineImages.has(id),
         })), signal)
+      for (let count = 0; count < 16; count++) {
+        traceInput(turn, 'locking')
+        const guard = await lock().catch(error => {
+          signal.throwIfAborted()
+          if (!worker || !missingOriginal(error)) throw error
+          // A file can disappear between selection and locking. Drop only confirmed
+          // missing IDs and reacquire the entire remaining set once, before dispatch.
+          const size = paths.size
+          for (const [id, path] of paths) {
+            const current = resolveInput(id)
+            if (current && current !== path) throw error
+          }
+          if (size === paths.size) throw error
+          return lock()
+        })
         traceInput(turn, 'locked')
         let result
         const sendingFiles: ModelAttachment[] = []
         try {
           for (const file of pendingAttachments(inline, delivered)) {
+            if (worker && file.file && !paths.has(file.id)) continue
             if (process.platform !== 'win32' || !file.file || file.kind !== 'image') { sendingFiles.push(file); continue }
             try {
               const data = guard.images.get(paths.get(file.id)!)
               if (!data) throw new Error('缺少已核验的图片。')
               const image = await prepareAttachment(file.name, data, signal)
-              if (image.kind !== 'image' || image.sha256 !== file.sha256) throw new Error('图片校验失败。')
+              if (image.kind !== 'image' || image.sha256 !== file.sha256) throw new ClusterError(409, 'hash_mismatch', '图片校验失败。')
               sendingFiles.push({ ...file, data: image.data })
             }
-            catch {
+            catch (error) {
               signal.throwIfAborted()
+              if (worker && error instanceof ClusterError) throw error
               failures.push({ id: file.id, error: '小图直传失败，原件保留。' })
             }
           }
@@ -77,11 +134,11 @@ export function nativeFileReasoner(store: Store, scope: string, owner: string, t
           traceInput(turn, 'dispatch')
           result = await adapter.run(role, prompt, transport, signal,
             { ...configuration!, attachments: sendingFiles, attachment_context: { turn, request: `${turn}:native:${count}`, archived: true } },
-            { ...session, read_paths: [...new Set([...(session.read_paths ?? []), ...paths.values()])] }, live => observe?.(live && { ...live,
+            { ...session, read_paths: allowed ?? [...new Set([...(session.read_paths ?? []), ...paths.values()])] }, live => observe?.(live && { ...live,
               steer: async (text, files) => {
                 if (!files?.length) return live.steer(text)
                 const safe = archive.selected(files.map(file => file.id), scope, owner)
-                const sending = live.steer(text + '\n补充原件已保存，将在本轮安全边界按路径补入；当前不能声称已读取。')
+                const sending = live.steer(text + '\n补充原件已保存，按本轮读取范围核验后再提供；当前不能声称已读取。')
                 const item = { text, files: safe, delivered: false }; supplemental.push(item)
                 const accept = (receipt: { state: string }) => { if (receipt.state === 'delivered' && !signal.aborted) item.delivered = true }
                 const receipt = await sending
@@ -107,7 +164,9 @@ export function nativeFileReasoner(store: Store, scope: string, owner: string, t
         if (!query.success) return { ...result, output: envelope.finish(result.output) }
         if (query.data.action === 'list_attachments') {
           const all = archive.list(scope, owner).filter(file => canRead(file.id)), offset = query.data.offset
-          results.push({ action: query.data.action, files: all.slice(offset, offset + 40), next_offset: offset + 40 < all.length ? offset + 40 : null })
+          const page = all.slice(offset, offset + 40)
+          results.push({ action: query.data.action, files: allowed ? page.map(({ id, name, kind, bytes, sha256, media_type }) =>
+            ({ id, name, kind, bytes, sha256, media_type })) : page, next_offset: offset + 40 < all.length ? offset + 40 : null })
         } else {
           if (!query.data.attachment_ids.every(canRead)) {
             results.push({ action: query.data.action, error: '附件不属于当前对话或任务的本轮读取范围。' })
@@ -115,7 +174,7 @@ export function nativeFileReasoner(store: Store, scope: string, owner: string, t
           }
           const items = archive.selected(query.data.attachment_ids, scope, owner)
           items.forEach(file => selected.add(file.id)); await prepare(items, false)
-          results.push({ action: query.data.action, ids: items.map(file => file.id) })
+          results.push({ action: query.data.action, ids: items.map(file => file.id).filter(id => selected.has(id)) })
         }
       }
       throw new Error('附件索引请求超过16次预算。')

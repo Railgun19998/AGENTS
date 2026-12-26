@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { Store } from '../src/app/store.ts'
 import { persistentReasoner } from '../src/cluster/runtime-session.ts'
+import { USER_REPLY_INSTRUCTIONS } from '../src/cluster/master-prompts.ts'
 import { NATIVE_CONTEXT_DELTA_PROTOCOL, prepareContextDelta, type ContextDelivery } from '../src/cluster/native-context-delta.ts'
 import { ClusterSettings } from '../src/cluster/configuration.ts'
 import { clusterHost } from './fixtures/cluster.ts'
@@ -354,12 +355,15 @@ describe('Meetings end-to-end dual-speaker delta & provider_api fallback', () =>
 
     // Call 0: orchestrator turn 1, probe request (index 0 in transcript, goal omitted)
     expect(calls[0]!.role).toBe('orchestrator')
+    expect(calls[0]!.input.reporting_instruction).toContain(USER_REPLY_INSTRUCTIONS)
+    expect(calls[0]!.input.reporting_instruction).toContain('新增发现、分歧和依据')
     expect(calls[0]!.input.goal).toBeUndefined()
     expect(calls[0]!.input.transcript.map((e: any) => e.index)).toEqual([0])
     expect(calls[0]!.input.meeting_test).toMatchObject({ available: true })
 
     // Call 1: orchestrator turn 1, same-turn probe reply (transcript=[], meeting_test kept, goal omitted)
     expect(calls[1]!.role).toBe('orchestrator')
+    expect(calls[1]!.input.reporting_instruction).toBeUndefined()
     expect(calls[1]!.input.transcript).toEqual([])
     expect(calls[1]!.input.native_context_delta.transcript).toMatchObject({ continued: true, previous_last_index: 0, last_index: 0, count: 0 })
     expect(calls[1]!.input.goal).toBeUndefined()
@@ -367,6 +371,7 @@ describe('Meetings end-to-end dual-speaker delta & provider_api fallback', () =>
 
     // Call 2: planner turn 1, independent cursor sees indices [0, 1], goal omitted
     expect(calls[2]!.role).toBe('planner')
+    expect(calls[2]!.input.reporting_instruction).toBe(calls[0]!.input.reporting_instruction)
     expect(calls[2]!.input.goal).toBeUndefined()
     expect(calls[2]!.input.transcript.map((e: any) => e.index)).toEqual([0, 1])
     expect(calls[2]!.input.current_draft).toBe('初版草稿')

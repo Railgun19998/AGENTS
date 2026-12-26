@@ -5,6 +5,7 @@ const text = (max: number) => z.string().trim().min(1).max(max)
 const status = z.enum(['passed', 'failed', 'pending', 'not_applicable'])
 const scenario = z.object({
   item_id: text(100), artifact_ids: z.array(text(100)).min(1).max(100), status,
+  responsible_artifact_id: text(100).optional(), resolution: text(2000).optional(),
   environment: z.enum(['real', 'device', 'simulation', 'emulator']),
   method: text(2000), input: text(2000), expected: text(2000), actual: text(4000),
   cases: z.number().int().nonnegative(), reproduce: text(2000), untested: text(2000),
@@ -12,7 +13,7 @@ const scenario = z.object({
 export const DeliveryOutputSchema = z.object({
   files: z.array(z.object({ path: text(1024), name: text(200) }).strict()).max(24),
   checks: z.array(z.object({ artifact_id: text(100), sha256: z.string().regex(/^[a-f0-9]{64}$/),
-    status, method: text(2000), evidence: text(8000),
+    status, method: text(2000), evidence: text(8000), resolution: text(2000).optional(),
     review_of: z.object({ check_id: text(100), difference: text(2000), rationale: text(2000) }).strict().optional(),
   }).strict()).max(100),
   retained_check_ids: z.array(text(100)).max(100).optional(),
@@ -25,6 +26,8 @@ export const DeliveryOutputSchema = z.object({
     ctx.addIssue({ code: 'custom', message: '同一验收报告中成果编号不能重复', path: ['checks'] })
   const items = new Set<string>()
   for (const [i, item] of (output.scenarios ?? []).entries()) {
+    if (item.responsible_artifact_id && (item.status !== 'failed' || !item.artifact_ids.includes(item.responsible_artifact_id)))
+      ctx.addIssue({ code: 'custom', message: '缺陷归因必须指向本次失败场景的实际输入。', path: ['scenarios', i] })
     if (items.has(item.item_id) || new Set(item.artifact_ids).size !== item.artifact_ids.length
       || !item.cases && ['passed', 'failed'].includes(item.status))
       ctx.addIssue({ code: 'custom', message: '场景与成果不可重复，实测结论必须有实际用例。', path: ['scenarios', i] })
@@ -34,6 +37,8 @@ export const DeliveryOutputSchema = z.object({
 export type DeliveryOutput = z.infer<typeof DeliveryOutputSchema>
 export interface DeliveryArtifact {
   source_key?: string
+  /** Previous version proven to come from this same work item and output. */
+  replaces?: string
   id: string; name: string; path?: string; revision: number; sha256: string; bytes: number; media_type: string
   ticket_id: string; assignment_id: string; agent_id: string; plan_hash: string; created_at: string
   file?: import('./file-storage.ts').FileMetadata
@@ -41,10 +46,28 @@ export interface DeliveryArtifact {
 export interface EvidenceSource {
   id: string; ticket_id: string; assignment_id: string; agent_id: string; plan_hash: string; created_at: string
   review_reason?: string
+  /** Host-selected links to the earlier counterexamples, never supplied by a worker. */
+  resolves?: string[]
 }
 export type DeliveryCheck = DeliveryOutput['checks'][number] & EvidenceSource
 export type ScenarioResult = z.infer<typeof scenario> & EvidenceSource
+/** Frozen on the supplement ticket when the host spends this round's allowance. */
+export interface VerificationRound {
+  ticket_id: string
+  assignment_id: string
+  step_id: string
+  retest: number
+  standard: string
+  requirements: string[]
+  inputs: VerificationReceipt['inputs']
+  missing_checks: string[]
+  incident_ids: string[]
+}
 export interface VerificationReceipt extends EvidenceSource {
+  /** Original redacted worker output. Derived annotations never mutate this copy. */
+  raw_report?: { summary: string; delivery?: DeliveryOutput }
+  supplement_for?: { ticket_id: string; assignment_id: string }
+  report_state?: 'ready' | 'blocked' | 'failed'
   inputs: { artifact_id: string; revision: number; sha256: string; plan_hash: string; assignment_id: string; ticket_id: string }[]
   retained_check_ids?: string[]
   runtime_changes?: DeliveryOutput['runtime_changes']
@@ -55,16 +78,27 @@ export interface VerificationIncident extends EvidenceSource {
 }
 export interface StageConclusion {
   step_id: string; title: string; ticket_id: string
-  conclusion: 'passed' | 'conditional' | 'rework' | 'blocked'
+  unresolved_failure_ids?: string[]
+  conclusion: 'passed' | 'conditional' | 'rework' | 'failed' | 'blocked'
   reason: string; next: string; check_ids: string[]; scenario_ids: string[]
   affected: string[]
   gaps: { item_id: string; outcome: string; reason: string; condition?: string; owner?: string; due_step?: string }[]
 }
+export interface MasterDecision {
+  action: 'deliver' | 'deliver_with_issues'
+  explanation: string
+  thread_id: string
+  turn_id: string
+  basis: string
+  at: string
+}
 export interface DeliveryManifest {
+  master_decision?: MasterDecision
+  receipt_ids?: string[]
   id: string; hash: string; plan_hash: string; artifact_ids: string[]; check_ids: string[]; created_at: string
   /** Absent on historical independently accepted manifests. Self-check evidence remains in worker reports. */
-  verification?: 'passed' | 'not_requested'
-  scope?: 'engineering_candidate' | 'full'
+  verification?: 'passed' | 'not_requested' | 'reported'
+  scope?: 'engineering_candidate' | 'full' | 'declared'
   scenario_ids?: string[]
   stages?: StageConclusion[]
   confirmed_at?: string; confirmed_by?: string
@@ -79,6 +113,9 @@ export interface TaskDeliveryState {
   stages?: StageConclusion[]
   unresolved_incident_ids?: string[]
   archived_artifact_ids?: string[]
+  previous_manifests?: DeliveryManifest[]
+  /** Only explicit predecessor links for one continuing logical step, never a title or an ordinal match. */
+  previous_tickets?: Record<string, string>
   legacy_import_issues?: { ticket_id: string; message: string }[]
 }
 export interface DeliveryFile extends DeliveryArtifact { task_group_id: string; owner: string; data: string }

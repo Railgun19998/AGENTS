@@ -2,6 +2,7 @@
 import { z } from 'zod'
 import { isDeepStrictEqual } from 'node:util'
 import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
+import { NativeExitUnconfirmed } from '../../cluster/runtime-pool.ts'
 import type { TokenUsageUpdate } from '../../cluster/token-usage.ts'
 import type { ReasoningResult } from './codex-reasoner.ts'
 import type { NativeSession } from './native-session.ts'
@@ -9,6 +10,13 @@ import { visibleText } from './visible-output.ts'
 import { isHostEnvelope } from './host-envelope.ts'
 
 type Schema = Record<string, any>
+const LegacyTeamRequest = z.object({ action: z.literal('request_team'), reason: z.string().trim().min(1).max(1000) }).strict()
+/** Resumed ordinary chats can still send the former request shape. Keep all malformed actions intact for rejection. */
+export function stripLegacyTeamReason(value: unknown): unknown {
+  if (!value || typeof value !== 'object' || !('action' in value) || value.action !== 'request_team' || !('reason' in value)) return value
+  const legacy = LegacyTeamRequest.safeParse(value)
+  return legacy.success ? { action: legacy.data.action } : value
+}
 const meetingSchema = (schema: Schema) => isHostEnvelope(schema) ? schema.properties?.response?.anyOf?.[0] : schema
 export function meetingOutputReminder(schema: Schema): string {
   const wrapped = isHostEnvelope(schema)
@@ -227,6 +235,24 @@ export class OutputFormat {
     if (depth > 64) throw new OutputFormatError('报告嵌套超过限制。', undefined)
     if (this.accepts(schema, value)) return value
     schema = this.resolve(schema)
+    const branches = isHostEnvelope(schema) && schema.properties?.response?.anyOf
+    const reply = branches?.[0]
+    if (reply?.properties?.reply && reply.properties.blocks && value && typeof value === 'object') {
+      const envelope = 'response' in value ? value : undefined
+      const body = envelope ? envelope.response : value
+      // Only a host chat explicitly offering the action-only branch may discard the old reason.
+      const request = stripLegacyTeamReason(body)
+      if (request !== body && branches.some((branch: Schema) => branch.properties?.action?.const === 'request_team'
+        && branch.additionalProperties === false && Object.keys(branch.properties).length === 1 && this.accepts(branch, request)))
+        value = envelope ? { ...envelope, response: request } : request
+      // A resumed chat or native permission denial can still supply the old title for a title-free reply.
+      if (!reply.properties.title && body && typeof body === 'object' && 'title' in body && typeof body.title === 'string' && body.title.length <= 160
+        && 'reply' in body && Object.keys(body).every(key => ['title', 'reply', 'blocks'].includes(key))) {
+        const { title: _title, ...candidate } = body
+        const normalized = this.normalize(reply, candidate, depth + 1)
+        if (this.accepts(reply, normalized)) value = envelope ? { ...envelope, response: normalized } : normalized
+      }
+    }
     // A single required response envelope can be restored without changing report facts.
     if (isHostEnvelope(schema) && schema.type === 'object' && schema.properties?.response && Object.keys(schema.properties).length === 1
       && schema.required?.length === 1 && schema.required[0] === 'response'
@@ -310,7 +336,7 @@ export async function formattedRun(schema: Schema, signal: AbortSignal, timeoutM
       raw = { review: 'none', participation: 'auto', ...raw }
     const repairUsage = configuration?.on_token_usage
     const repairConfiguration: ReasoningConfiguration | undefined = configuration && { ...configuration, prompt_purpose: 'format_correction' as const, mode: undefined, context_protocol: undefined,
-      attachments: undefined, text_session: undefined, visible_output: undefined, on_runtime_text: undefined,
+      attachments: undefined, text_session: undefined, visible_output: undefined, on_runtime_text: undefined, on_peer_text: undefined,
       on_token_usage: repairUsage && ((update: TokenUsageUpdate) => repairUsage({ ...update, context_window: undefined, last_context_tokens: undefined, aggregate: true })),
       agent: { ...configuration.agent, skills: [], prompts: [],
       agent_md: '只修复已提供最终报告的格式，禁止执行任务、工具调用或改变已有事实。' } }
@@ -321,7 +347,7 @@ export async function formattedRun(schema: Schema, signal: AbortSignal, timeoutM
         if (captured) format.preserve(baseline, output)
         return { ...original, output, ...(captured ? { native_output: false as const } : {}) }
       } catch (error) {
-        if (!(error instanceof OutputFormatError)) throw error
+        if (session?.peer_answer || configuration?.auxiliary_instruction || !(error instanceof OutputFormatError)) throw error
         if (!error.repairable) throw error
         if (!captured) { baseline = error.value; captured = true }
         if (attempt >= 2) throw new OutputFormatError(`${error.detail} 本轮已达到 3 次提交上限，未重放已执行工具或原任务。`, undefined)
@@ -335,6 +361,8 @@ export async function formattedRun(schema: Schema, signal: AbortSignal, timeoutM
       }
     }
   } catch (error) {
+    // A cancelled call can also fail to terminate. Preserve that fact for the dispatcher's safety gate.
+    if (error instanceof NativeExitUnconfirmed) throw error
     if (signal.aborted) throw new Error('总控请求已取消。')
     if (deadline.aborted && !signal.aborted) throw new Error(`原生调用超时：已达到 ${Math.ceil(timeoutMs / 1000)} 秒总时限；未重放原任务或已执行工具。`)
     throw error

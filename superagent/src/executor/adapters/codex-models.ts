@@ -58,6 +58,16 @@ export async function codexMetadata<T>(path: string, proxy: ProxySettings | unde
   }
 }
 
+// The original catalog exposed "fast" in additionalSpeedTiers. A current
+// serviceTiers list (including an empty one) supersedes that legacy field.
+function speedOptions(model: { serviceTiers?: unknown; additionalSpeedTiers?: unknown; defaultServiceTier?: unknown }, enabled: boolean) {
+  const tiers = model.serviceTiers, legacy = model.additionalSpeedTiers
+  const fast = !enabled ? false : Array.isArray(tiers) ? tiers.some(tier => tier?.id === 'priority' || tier?.id === 'fast')
+    : Array.isArray(legacy) ? legacy.includes('fast') || legacy.includes('priority') : undefined
+  return { ...fast !== undefined ? { fast_mode: fast } : {},
+    ...typeof model.defaultServiceTier === 'string' ? { default_service_tier: model.defaultServiceTier } : {} }
+}
+
 export async function codexModels(path: string, proxy?: ProxySettings,
   options: { prefix?: string[]; timeout_ms?: number; directory?: string } = {}): Promise<RuntimeModels> {
   const directory = resolve(options.directory ?? '.local-cluster/planning')
@@ -72,6 +82,7 @@ export async function codexModels(path: string, proxy?: ProxySettings,
       for (const model of page.data) {
         if (model.hidden || typeof model.model !== 'string' || !model.model || model.model.length > 200) continue
         if (!models.some(item => item.id === model.model)) models.push({ id: model.model, label: typeof model.displayName === 'string' ? model.displayName : model.model,
+          ...speedOptions(model, settings.config?.features?.fast_mode !== false),
           reasoning_efforts: Array.isArray(model.supportedReasoningEfforts) ? model.supportedReasoningEfforts
             .filter((item: any) => typeof item.reasoningEffort === 'string' && item.reasoningEffort.length > 0)
             .map((item: any) => ({ id: item.reasoningEffort, label: typeof item.description === 'string' ? item.description : item.reasoningEffort })) : [],
@@ -84,6 +95,7 @@ export async function codexModels(path: string, proxy?: ProxySettings,
       if (cursor) cursors.add(cursor)
     } while (cursor)
     return { models, default_model: settings.config?.model || recommended,
+      ...typeof settings.config?.service_tier === 'string' ? { default_service_tier: settings.config.service_tier } : {},
       default_reasoning_effort: typeof settings.config?.model_reasoning_effort === 'string' ? settings.config.model_reasoning_effort : '' }
   }, options)
 }

@@ -4,14 +4,14 @@ import { Select } from './controls.tsx'
 
 export type ThemePreference = 'light' | 'dark' | 'system'
 export const THEME_KEY = 'agent-cluster.theme'
-const THEME_OPTIONS = [
+export const THEME_OPTIONS = [
   { value: 'system', label: '跟随系统' },
   { value: 'light', label: '浅色' },
   { value: 'dark', label: '深色' },
 ] as const
 const valid = (value: unknown): ThemePreference => value === 'light' || value === 'dark' ? value : 'system'
 function saved(): ThemePreference { try { return valid(localStorage.getItem(THEME_KEY)) } catch { return 'system' } }
-export function ThemeControl({ hidden = false }: { hidden?: boolean }) {
+export function useThemePreference() {
   const [preference, setPreference] = useState(saved)
   useLayoutEffect(() => {
     const media = window.matchMedia?.('(prefers-color-scheme: dark)')
@@ -25,10 +25,16 @@ export function ThemeControl({ hidden = false }: { hidden?: boolean }) {
     apply(); media?.addEventListener('change', apply); window.addEventListener('storage', stored); window.addEventListener('cluster-theme-change', changed)
     return () => { media?.removeEventListener('change', apply); window.removeEventListener('storage', stored); window.removeEventListener('cluster-theme-change', changed) }
   }, [preference])
-  if (hidden) return null
-  return <label className="fc-theme-control">外观<Select ariaLabel="外观主题" value={preference} options={THEME_OPTIONS} onChange={next => {
+  function choose(next: string) {
     const value = valid(next)
     setPreference(value)
     try { localStorage.setItem(THEME_KEY, value); window.dispatchEvent(new Event('cluster-theme-change')) } catch { /* The current window still works when storage is unavailable. */ }
-  }} /></label>
+  }
+  return { preference, choose }
+}
+
+export function ThemeControl({ hidden = false }: { hidden?: boolean }) {
+  const { preference, choose } = useThemePreference()
+  if (hidden) return null
+  return <label className="fc-theme-control">外观<Select ariaLabel="外观主题" value={preference} options={THEME_OPTIONS} onChange={choose} /></label>
 }

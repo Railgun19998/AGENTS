@@ -15,6 +15,7 @@ import { PlanningProbe } from './planning-probe.ts'
 import { PlanningWeb } from './planning-web.ts'
 import { CONSULTATION_READONLY_INSTRUCTIONS, inspectionReasoner, readonlyInvestigation } from './master-readonly.ts'
 import type { ChatTools } from './chat-tools.ts'
+import { progressTranslation } from './translation.ts'
 import type { Conversation, ConversationMessage } from './conversations.ts'
 
 export const MAX_PARALLEL_CONSULTATIONS = 2
@@ -387,7 +388,15 @@ export class Consultations {
     }
 
     const secrets = settings.providerSecrets()
-    const progress = this.tools.progress(conversationId, messageId, agent, signal, secrets)
+    const translation = progressTranslation(this.store, settings, {
+      kind: 'consultation', owner: initial.owner, project_id: initial.project_id, scope: conversationId,
+      agent_id: agent.id, model: initial.model, signal, valid: () => {
+        const current = this.store.get(key)
+        const parent = this.store.get<ConversationMessage>('master-chat-message:' + conversationId + ':' + messageId)
+        return !!parent && parent.state !== 'cancelled' && current?.agent_id === agent.id && current.state !== 'cancelled'
+      },
+    })
+    const progress = this.tools.progress(conversationId, messageId, agent, signal, secrets, translation)
     try {
       live()
       const allowed = new Set([...parentMessage.attachment_ids, ...parentMessage.reference_attachment_ids ?? []])
@@ -439,6 +448,7 @@ export class Consultations {
         task_id: conversationId,
         input_id: messageId,
         prompt_purpose: 'consultation',
+        ...(translation && { on_thought_boundary: progress.boundary }),
         on_progress: update => {
           progress.push(update)
           if (update.kind === 'progress' && update.text.trim()) {

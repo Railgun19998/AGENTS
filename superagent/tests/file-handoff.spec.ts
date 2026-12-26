@@ -8,7 +8,7 @@ import { TaskDelivery } from '../src/cluster/delivery.ts'
 import { PlanSchema } from '../src/cluster/schema.ts'
 import type { PlanStep } from '../src/cluster/model.ts'
 import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
-import { deliveryHost, deliveryIdentity } from './fixtures/task-delivery.ts'
+import { decideDelivery, deliveryHost, deliveryIdentity } from './fixtures/task-delivery.ts'
 
 const clean: (() => Promise<void>)[] = []
 afterEach(async () => { for (const close of clean.splice(0).reverse()) await close() })
@@ -73,7 +73,7 @@ it.each(['.', 'out'])('releases unchanged peer versions after a broad write to %
     { id: 'verify', role: 'verifier', title: '独立核对', acceptance: '原版与新增文件', depends_on: ['a', 'b'],
       input_files: [{ from_step: 'a', path: 'out/a.txt' }, { from_step: 'b', path: 'out/b.txt' }], output_files: [], write_paths: [] }])
   h.effects.start(); await h.effects.idle()
-  const end = current(h, detail.task.id)
+  const end = decideDelivery(h, detail.task.id)
   expect(end.task.stage, end.task.blocker).toBe('completed')
   expect(end.delivery!.manifest!.check_ids).toHaveLength(2)
   expect(end.delivery!.artifacts[0]!.file!.invalidated_at).toBeUndefined()
@@ -96,7 +96,7 @@ it('queues a conflicting native launch while allowing an unrelated file to run, 
   } finally { release() }
   await h.effects.idle()
   expect(calls).toEqual(['first', 'other', 'second'])
-  const final = current(h, detail.task.id)
+  const final = decideDelivery(h, detail.task.id)
   expect(final.task.stage, final.task.blocker).toBe('completed')
 })
 it('hands off the registered version, edits the original path, and verifies the new revision without changing permissions', async () => {
@@ -114,7 +114,7 @@ it('hands off the registered version, edits the original path, and verifies the 
   const build = step('build', 'shared.txt'), edit = { ...step('edit', 'shared.txt', ['build']), input_files: [{ path: 'shared.txt', from_step: 'build' }] }
   const verify: PlanStep = { id: 'verify', role: 'verifier', title: 'verify', acceptance: '核对新版', depends_on: ['edit'], input_files: [{ path: 'shared.txt', from_step: 'edit' }], write_paths: [], output_files: [] }
   const detail = h.prepare([build, edit, verify]); h.effects.start(); await h.effects.idle()
-  const final = current(h, detail.task.id)
+  const final = decideDelivery(h, detail.task.id)
   expect(final.task.stage).toBe('completed'); expect(final.delivery!.artifacts.map(file => file.revision)).toEqual([1, 2])
   expect(receipts.map(file => file.revision)).toEqual([1, 2])
   expect(final.delivery!.artifacts[0]!.file!.invalidated_at).toBeTruthy()
@@ -154,7 +154,7 @@ it('rejects a normal completion with missing output registration or undeclared m
 async function completed() {
   const h = host({ run: async (_role, _input, _schema, _signal, _configuration, session) => { writeFileSync(join(session!.directory, 'result.txt'), 'original'); return summary('result.txt') } })
   const detail = h.prepare([step('build', 'result.txt')]); h.effects.start(); await h.effects.idle()
-  return { h, id: detail.task.id, path: join(h.directory, 'result.txt'), original: current(h, detail.task.id) }
+  return { h, id: detail.task.id, path: join(h.directory, 'result.txt'), original: decideDelivery(h, detail.task.id) }
 }
 it('reviews external changes and deletion while preserving completion, revision, expected hash and history', async () => {
   const { h, id, path, original } = await completed(), artifact = original.delivery!.artifacts[0]!
@@ -202,7 +202,7 @@ it('keeps legacy unknown writes serial and releases responsibility before launch
   const detail = h.prepare([a, b], undefined, ['native'], 3); h.effects.start()
   try { await vi.waitFor(() => expect(calls).toEqual(['a'])); expect(current(h, detail.task.id).work_items[1]!.file_wait).toContain('保守串行') }
   finally { release() }
-  await h.effects.idle(); expect(calls).toEqual(['a', 'b']); expect(current(h, detail.task.id).task.stage).toBe('completed')
+  await h.effects.idle(); expect(calls).toEqual(['a', 'b']); expect(decideDelivery(h, detail.task.id).task.stage).toBe('completed')
 })
 it('transfers one path across two runtime bindings using host receipts rather than copying result bytes', async () => {
   const runtimes: string[] = []
@@ -218,7 +218,7 @@ it('transfers one path across two runtime bindings using host receipts rather th
   const detail = h.prepare([step('create', 'handoff.txt'), { ...step('edit', 'handoff.txt', ['create']), role: 'analyst' }])
   h.effects.start(); await h.effects.idle()
   expect(runtimes).toEqual(['codex_app_server', 'claude_cli'])
-  const final = current(h, detail.task.id)
+  const final = decideDelivery(h, detail.task.id)
   expect(final.task.stage).toBe('completed'); expect(final.delivery!.artifacts.map(file => file.revision)).toEqual([1, 2])
   expect(final.delivery!.artifacts.every(file => h.store.cluster.deliveries.file(file.id)!.data === '')).toBe(true)
 })
@@ -254,7 +254,7 @@ it('releases a cancelled source’s claims before another task can use the same 
   release(); await h.effects.idle()
   expect(current(h, first.task.id).task.stage).toBe('cancelled')
   expect(current(h, first.task.id).delivery!.artifacts).toEqual([])
-  expect(current(h, second.task.id).task.stage).toBe('completed'); expect(calls).toBe(2)
+  expect(decideDelivery(h, second.task.id).task.stage).toBe('completed'); expect(calls).toBe(2)
 })
 it('completes a production step when an unrelated external file changes and records a non-blocking event', async () => {
   const h = host({ run: async (_role, _input, _schema, _signal, _configuration, session) => {
@@ -264,7 +264,7 @@ it('completes a production step when an unrelated external file changes and reco
   } })
   const detail = h.prepare([step('source', 'required.txt')])
   h.effects.start(); await h.effects.idle()
-  const final = current(h, detail.task.id)
+  const final = decideDelivery(h, detail.task.id)
   expect(final.task.stage, final.task.blocker).toBe('completed')
   expect(final.delivery!.artifacts.map(file => file.path)).toEqual(['required.txt'])
   const notice = final.events.find(event => event.type === 'file.undeclared_observed')

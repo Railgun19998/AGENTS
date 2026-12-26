@@ -9,8 +9,10 @@ import { digest } from './engine.ts'
 import { ClusterError, type CommandIdentity, type TaskGroup } from './model.ts'
 import { appendMemory } from './memory-store.ts'
 import { contextPlan } from './formal-plan.ts'
+import { currentTicket } from './continuity.ts'
 import { currentItems, memorySubject, seedConversationMemory, type MemorySubject } from './memory-source.ts'
 import { callMemory, memoryError, MemoryFailure } from './memory-call.ts'
+import { callAuxiliaryMemory, memoryData, originalMemoryResult, type MemoryResult, type MemoryRoutes } from './memory-routing.ts'
 import { MEMORY_OUTPUT_LIMIT, MEMORY_BATCH_CHARS, MEMORY_INSTRUCTIONS, MASTER_MEMORY_SCOPE, MemoryOutputSchema,
   type MemoryContext, type MemoryEntry, type MemoryJob, type MemorySummary, type MemoryView } from './memory-model.ts'
 
@@ -23,7 +25,8 @@ const ended = (group: { stage: string }) => ['cancelled', 'cancelling', 'complet
 
 /** Uses the original Store and transaction boundary; model output only creates derived records, never a grant or approval. */
 export class TaskMemory {
-  constructor(private readonly store: Store, private readonly enqueue?: (jobId: string) => void) {}
+  constructor(private readonly store: Store, private readonly enqueue?: (jobId: string) => void,
+    private readonly auxiliaryEnabled?: () => boolean) {}
   forTicket(ticketId: string): MemoryContext {
     const ticket = this.store.tickets.get(ticketId)
     if (!ticket?.cluster) throw new ClusterError(404, 'memory_scope', '此工作项没有集群记忆。')
@@ -49,9 +52,22 @@ export class TaskMemory {
     const ticket = this.store.tickets.get(id)
     if (!ticket?.cluster || ticket.cluster.taskGroupId !== group.id) throw new ClusterError(403, 'memory_scope', '工作项不属于此任务。')
     const endedAllowed = completedSource && ticket.ended?.by !== 'human' && ['completed', 'merged', 'closed'].includes(ticket.ended?.outcome ?? '')
-    if (active && (ticket.ended && !endedAllowed || !group.ticket_ids.includes(id) || ticket.cluster.planHash !== this.store.cluster.plans.get(group.plan_id ?? '')?.hash))
+    if (active && (ticket.ended && !endedAllowed || !currentTicket(group, this.store.cluster.plans.get(group.plan_id ?? '')?.hash ?? '', ticket)))
       throw new ClusterError(409, 'memory_stale', '工作项已结束或计划已变化，不能交接到旧工作项。')
     return ticket
+  }
+  private checkHandoff(job: MemoryJob) {
+    const group = this.group(job.task_group_id)
+    const source = this.ticket(group, job.source_ticket_id!, true, true), target = this.ticket(group, job.target_ticket_id!, true)
+    const plan = this.store.cluster.plans.get(group.plan_id!)
+    if (plan && plan.hash === job.plan_hash) return
+    // Crossing an approved revision is safe only for the very same two retained
+    // tickets. A new ticket with the same step ID never inherits private originals.
+    if (!plan || !job.plan_hash || ![source, target].every(ticket => {
+      const origin = group.continuity?.[ticket.id]
+      const grant = origin && this.store.cluster.grants.get(origin.grant_id)
+      return grant && !grant.revoked_at && grant.task_group_id === group.id && plan.inherited_tickets?.[ticket.cluster!.stepId] === ticket.id
+    })) throw new MemoryFailure('任务计划已变化')
   }
   /** Imports only existing originals for old databases. Missing historical tool/session data is never fabricated. */
   seed(id: string): void {
@@ -178,6 +194,17 @@ export class TaskMemory {
       return job
     })
   }
+  /** Already compacted tasks can be merged even when their extraction provider is unavailable. */
+  needsExtraction(id: string): boolean {
+    const base = this.store.memory.summaries.latest(id, MASTER_MEMORY_SCOPE)
+    if (!base) return true
+    try { return !!this.store.memory.entries.pending(id, undefined, this.segments(base), 1).length }
+    catch (error) {
+      // Let the guarded job report a broken segment instead of failing the maintenance timer.
+      if (error instanceof MemoryFailure) return true
+      throw error
+    }
+  }
   handoff(id: string, input: unknown, identity: CommandIdentity): MemoryJob {
     const request = HandoffSchema.parse(input)
     return this.change(id, request, identity, 'handoff', group => {
@@ -216,7 +243,8 @@ export class TaskMemory {
     if (scope) this.ticket(group, scope)
     this.seed(id)
     const entries = this.store.memory.entries.list(id, scope, after, 51)
-    return { entries: entries.slice(0, 50), next_seq: entries[Math.min(49, entries.length - 1)]?.seq ?? after, has_more: entries.length > 50,
+    return { ...(this.auxiliaryEnabled?.() ? { auxiliary: true } : {}),
+      entries: entries.slice(0, 50), next_seq: entries[Math.min(49, entries.length - 1)]?.seq ?? after, has_more: entries.length > 50,
       last_seq: this.store.memory.entries.last(id), summaries: this.store.memory.summaries.list(id, scope), jobs: this.store.memory.jobs.list(id).slice(-50).reverse() }
   }
   entry(id: string, seq: number, actor: string, ticketId?: string): MemoryEntry {
@@ -309,8 +337,11 @@ export class TaskMemory {
       job.state = 'cancelled'; this.store.memory.jobs.save(job)
     }
   }
-  /** A separate tool-free call to the configured master; snapshots and base versions are checked again before commit. */
-  async run(jobId: string, reasoner: Reasoner, configuration: ReasoningConfiguration, signal: AbortSignal, parentValid?: () => boolean): Promise<void> {
+  run(jobId: string, reasoner: Reasoner, configuration: ReasoningConfiguration, signal: AbortSignal, parentValid?: () => boolean): Promise<void> {
+    return this.execute(jobId, { original: () => ({ reasoner, configuration }) }, signal, parentValid)
+  }
+  /** A separate tool-free call. A handoff always goes through the master, regardless of compaction routing. */
+  async execute(jobId: string, models: MemoryRoutes, signal: AbortSignal, parentValid?: () => boolean): Promise<void> {
     let job = this.store.memory.jobs.get(jobId)
     if (!job || job.state !== 'queued' || signal.aborted) return
     if (job.parent_job_id && this.store.memory.jobs.get(job.parent_job_id)?.state !== 'running') {
@@ -328,35 +359,67 @@ export class TaskMemory {
       event: this.store.cluster.events.recent(group.id, 1)[0]?.seq })
     const started = generation()
     try {
-      if (job.kind === 'handoff') {
-        this.ticket(this.group(group.id), job.source_ticket_id!, true, true); this.ticket(this.group(group.id), job.target_ticket_id!, true)
-        if (this.store.cluster.plans.get(group.plan_id!)?.hash !== job.plan_hash) throw new MemoryFailure('任务计划已变化')
-      }
+      if (job.kind === 'handoff') this.checkHandoff(job)
       if (entries.some(entry => entry.superseded_by) || digest({ entries, base }) !== job.input_hash) throw new MemoryFailure('原文快照已变化')
-      job.configuration_hash = digest(configuration); this.store.memory.jobs.save(job)
       const compact = job.kind === 'compact'
+      const auxiliary = compact ? models.task : undefined
+      const original = auxiliary ? undefined : models.original()
+      job.configuration_hash = digest(auxiliary?.route ?? original!.configuration); this.store.memory.jobs.save(job)
       const instructions = MEMORY_INSTRUCTIONS + `输出整个 JSON（含引用和标点）不得超过 ${MEMORY_OUTPUT_LIMIT} 个 UTF-16 代码单元，目标不超过 10000。合并重复事实，保留 previous_summary 及本批全部来源编号。此前已归档的分段由宿主独立保留，无需重写。`
+        + (auxiliary ? '区分用户要求及偏好与模型建议、已完成与计划完成、实际验证与待验证、仍生效与已被替代的决策。保留失败原因、解决办法和重要参数。引用 originals 的 seq 编号。不得保存密钥。' : '')
       let previous = base && (JSON.stringify({ items: base.items }).length >= 12000 || base.items.length + entries.length > 100) ? undefined : base && this.currentSummary(base)
       const valid = () => this.store.memory.jobs.get(jobId)?.state === 'running' && (!parentValid || parentValid())
         && (!job!.parent_job_id || generation() === started)
         && (!compact || this.store.memory.summaries.latest(group.id, job!.scope)?.id === job!.base_id)
       let retries = 0
-      const invoke = (short: boolean) => {
+      const onRetry = () => {
+        const current = this.store.memory.jobs.get(jobId)!
+        current.retries = ++retries; this.store.memory.jobs.save(current)
+      }
+      const validate = (value: unknown) => {
+        const output = MemoryOutputSchema.parse(value)
+        const allowed = new Set([...job!.source_ids, ...previous?.items.flatMap(item => item.source_ids) ?? []])
+        if (output.items.some(item => item.source_ids.some(id => !allowed.has(id))) || [...allowed].some(id => !output.items.some(item => item.source_ids.includes(id))))
+          throw new MemoryFailure('引用缺失或包含未提供的原文编号')
+        return output
+      }
+      const schema = z.toJSONSchema(MemoryOutputSchema)
+      const invoke = async (short: boolean): Promise<MemoryResult> => {
+        const agent_md = instructions + (short ? '上次输出超限。只整理本批，精简至 8000 以内，不能省略引用。' : '')
+        if (auxiliary) {
+          const originals = entries.map(({ seq, kind, trust, scope, conversation_state, content, at }) =>
+            memoryData(auxiliary, { seq, kind, trust, scope, conversation_state, content, at }))
+          const input = () => JSON.stringify({ purpose: 'memory_compaction', originals,
+            previous_summary: previous ? memoryData(auxiliary, { items: previous.items }) : null })
+          const fits = () => auxiliary.service.fits(auxiliary.route, { input: input(), instruction: agent_md, schema })
+          // Start a new segment before shrinking the batch. Never split a source or advance past omitted entries.
+          if (previous && !fits()) previous = undefined
+          while (originals.length > 1 && !fits()) originals.length = Math.ceil(originals.length / 2)
+          if (entries.length !== originals.length) {
+            entries.length = originals.length
+            const current = this.store.memory.jobs.get(jobId)!
+            job!.source_ids = current.source_ids = entries.map(entry => entry.seq)
+            job!.input_hash = current.input_hash = digest({ entries, base })
+            this.store.memory.jobs.save(current)
+          }
+          return callAuxiliaryMemory(auxiliary, { input: input(), instruction: agent_md, schema, signal, valid, onRetry, validate,
+            scope: digest([group.owner, group.project_id, group.id, job!.scope, job!.input_hash]) })
+        }
+        const { reasoner, configuration } = original!
         const input = JSON.stringify({ purpose: compact ? 'memory_compaction' : 'memory_handoff', goal: group.goal,
           target_ticket_id: job!.target_ticket_id, previous_summary: previous ?? null, originals: entries })
-        const agent_md = instructions + (short ? '上次输出超限。只整理本批，精简至 8000 以内，不能省略引用。' : '')
-        const run = () => reasoner.run('orchestrator', input, z.toJSONSchema(MemoryOutputSchema), signal,
+        const run = () => reasoner.run('orchestrator', input, schema, signal,
           { ...configuration, prompt_purpose: 'memory', mode: undefined, context_protocol: undefined,
             agent: { ...configuration.agent, agent_md, skills: [], prompts: [] } })
-        if (!compact) return run()
-        return callMemory(run, signal, valid, () => {
-          const current = this.store.memory.jobs.get(jobId)!
-          current.retries = ++retries; this.store.memory.jobs.save(current)
-        }, retries)
+        return originalMemoryResult(configuration, await (compact ? callMemory(run, signal, valid, onRetry, retries) : run()))
       }
-      let result = await invoke(false)
-      const parsed = MemoryOutputSchema.safeParse(result.output)
-      if (compact && !parsed.success && parsed.error.issues.some(issue => issue.code === 'too_big' || issue.message === '记忆摘要超过长度上限') && valid()) {
+      let result: MemoryResult
+      try {
+        result = await invoke(false)
+        const parsed = MemoryOutputSchema.safeParse(result.output)
+        if (compact && !parsed.success && parsed.error.issues.some(issue => issue.code === 'too_big' || issue.message === '记忆摘要超过长度上限')) throw parsed.error
+      } catch (error) {
+        if (!compact || !(error instanceof z.ZodError) || !error.issues.some(issue => issue.code === 'too_big' || issue.message === '记忆摘要超过长度上限') || !valid()) throw error
         previous = undefined
         result = await invoke(true)
       }
@@ -366,22 +429,18 @@ export class TaskMemory {
       if (job.parent_job_id && generation() !== started || (this.store.cluster.groups.get(group.id)?.memory_boundary ?? 0) !== floor) {
         receipt.state = 'cancelled'; this.store.memory.jobs.save(receipt); return
       }
-      receipt.raw_output = result.output; this.store.memory.jobs.save(receipt)
-      const output = MemoryOutputSchema.parse(result.output)
-      const allowed = new Set([...job.source_ids, ...previous?.items.flatMap(item => item.source_ids) ?? []])
-      if (output.items.some(item => item.source_ids.some(id => !allowed.has(id))) || [...allowed].some(id => !output.items.some(item => item.source_ids.includes(id))))
-        throw new MemoryFailure('引用缺失或包含未提供的原文编号')
+      receipt.raw_output = result.output; receipt.configuration_hash = result.configuration_hash; this.store.memory.jobs.save(receipt)
+      const output = validate(result.output)
       this.store.atomic(() => {
         job = this.store.memory.jobs.get(jobId)!
         const current = this.subject(group.id)
         if (job.state !== 'running' || ended(current) && !(current.stage === 'completed' && job.kind === 'compact')) return
         if (job.kind === 'handoff') {
           if (this.originals(group.id, job.source_ids).some(entry => entry.superseded_by)) throw new MemoryFailure('交接引用的会议结论已被替换')
-          this.ticket(this.group(group.id), job.source_ticket_id!, true, true); this.ticket(this.group(group.id), job.target_ticket_id!, true)
-          if (this.store.cluster.plans.get(current.plan_id!)?.hash !== job.plan_hash) throw new MemoryFailure('任务计划已变化')
+          this.checkHandoff(job)
           const delivered = this.record(group.id, { scope: job.scope, key: 'handoff:' + job.id, kind: 'handoff', actor: 'orchestrator', role: 'orchestrator',
             trust: 'context', content: JSON.stringify({ ...output, source_ticket_id: job.source_ticket_id, plan_hash: job.plan_hash,
-              generated_by: { runtime: configuration.agent.runtime, thread_id: result.thread_id, turn_id: result.turn_id } }), source_ids: job.source_ids })
+              generated_by: { runtime: result.runtime, thread_id: result.thread_id, turn_id: result.turn_id } }), source_ids: job.source_ids })
           job.entry_ids = delivered.map(entry => entry.seq)
         } else {
           const latest = this.store.memory.summaries.latest(group.id, job.scope)
@@ -389,9 +448,9 @@ export class TaskMemory {
           const summary: MemorySummary = { id: randomUUID(), task_group_id: group.id, scope: job.scope, revision: (latest?.revision ?? 0) + 1,
             previous_segment_id: previous ? previous.previous_segment_id : base?.id,
             ...job.base_id ? { base_id: job.base_id } : {}, through_seq: Math.max(latest?.through_seq ?? 0, ...job.source_ids), source_ids: job.source_ids, input_hash: job.input_hash,
-            hash: digest(output), created_at: new Date().toISOString(), ...output, runtime: configuration.agent.runtime,
+            hash: digest(output), created_at: new Date().toISOString(), ...output, runtime: result.runtime, ...(result.auxiliary && { auxiliary: true }),
             job_id: job.id, configuration_hash: job.configuration_hash!,
-            model: configuration.agent.model || configuration.runtime.model, thread_id: result.thread_id, turn_id: result.turn_id }
+            model: result.model, thread_id: result.thread_id, turn_id: result.turn_id }
           this.store.memory.summaries.add(summary); job.summary_id = summary.id
         }
         job.state = 'completed'; this.store.memory.jobs.save(job)

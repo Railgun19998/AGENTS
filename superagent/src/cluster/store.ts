@@ -1,11 +1,14 @@
 /** Additive schema 12 tables in the existing orchestrator database, never a second task store. */
 import type { DatabaseSync } from 'node:sqlite'
 import type { Store } from '../app/store.ts'
+import { purgeAuxiliaryCache } from './auxiliary-cache.ts'
 import { TaskAttachments } from './attachments.ts'
 import type { ClusterEvent, ClusterRepository, ExecutionEnvelope, ExecutionGrant, PlanRevision, StageApproval, TaskGroup, TaskGroupDetail, TaskProject } from './model.ts'
 
 /** Remove per-turn data in the same transaction as the owning chat, meeting or task. */
 export function purgeTurnRecords(store: Store, scope: string): void {
+  purgeAuxiliaryCache(store, scope)
+  store.db.prepare("DELETE FROM kv WHERE key GLOB 'progress-translation:*' AND value ->> '$.scope'=?").run(scope)
   store.delete('assistant-message-seq:' + scope)
   for (const prefix of ['assistant-message:', 'output-input:', 'attachment-run:', 'attachment-prelude:',
     'cluster-runtime-session:', 'cluster-runtime-generation:']) {
@@ -32,6 +35,8 @@ export function migrateCluster(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS cluster_event_group ON cluster_event(group_id, seq);
     CREATE INDEX IF NOT EXISTS cluster_event_participants ON cluster_event(group_id, seq)
       WHERE value ->> '$.type' IN ('collaboration.command','collaboration.started','collaboration.reply');
+    CREATE INDEX IF NOT EXISTS cluster_event_sessions ON cluster_event(group_id, seq)
+      WHERE value ->> '$.type' IN ('execution.rework','collaboration.peer_reply','native.session.started','native.session.turn','native.rework_session_unavailable','collaboration.progress');
     CREATE TABLE IF NOT EXISTS cluster_command (actor TEXT NOT NULL, key TEXT NOT NULL, hash TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(actor, key));
     CREATE INDEX IF NOT EXISTS qq_inbound_waiting ON kv(json_extract(value,'$.generation'),key)
       WHERE key GLOB 'qq-inbound:*' AND COALESCE(json_extract(value,'$.handled'),0)=0;
@@ -45,7 +50,7 @@ export function migrateCluster(db: DatabaseSync): void {
       WHERE key GLOB 'cluster-token-call:*';
   `)
 }
-export function clusterRepository(db: DatabaseSync, release?: (scope: string) => void): ClusterRepository {
+export function clusterRepository(db: DatabaseSync, release?: (scope: string, keepWorkers?: boolean) => void): ClusterRepository {
   const get = <T>(table: string, id: string): T | undefined => {
     const row = db.prepare(`SELECT value FROM ${table} WHERE id=?`).get(id)
     return row ? JSON.parse(String(row.value)) as T : undefined
@@ -83,7 +88,8 @@ export function clusterRepository(db: DatabaseSync, release?: (scope: string) =>
     save: project => { db.prepare('UPDATE kv SET value=? WHERE key=?').run(JSON.stringify(project), 'cluster-project:' + project.id) } },
     groups: { get: id => get<TaskGroup>('cluster_task_group', id), save: group => {
       db.prepare('INSERT INTO cluster_task_group VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(group.id, JSON.stringify(group))
-      if (group.deleted_at || ['completed', 'cancelled'].includes(group.stage)) release?.(group.id)
+      if (group.deleted_at || group.stage === 'cancelled') release?.(group.id)
+      else if (group.stage === 'completed') release?.(group.id, true)
     }, list: () => db.prepare('SELECT value FROM cluster_task_group ORDER BY rowid DESC').all().map(row => JSON.parse(String(row.value)) as TaskGroup) },
     plans: { get: id => get<PlanRevision>('cluster_plan', id), add: plan => {
       db.prepare('INSERT INTO cluster_plan VALUES (?,?,?)').run(plan.id, plan.task_group_id, JSON.stringify(plan))
@@ -95,7 +101,24 @@ export function clusterRepository(db: DatabaseSync, release?: (scope: string) =>
       const grant = get<ExecutionGrant>('cluster_grant', id)
       if (grant && !grant.revoked_at) db.prepare('UPDATE cluster_grant SET value=? WHERE id=?').run(JSON.stringify({ ...grant, revoked_at: at }), id)
     } },
-    events: { add: event => { db.prepare('INSERT INTO cluster_event (group_id,value) VALUES (?,?)').run(event.task_group_id, JSON.stringify(event)) },
+    events: { add: event => {
+      db.prepare('INSERT INTO cluster_event (group_id,value) VALUES (?,?)').run(event.task_group_id, JSON.stringify(event))
+      // Drafts, rejections and rolled-back approvals leave all original processes untouched.
+      // release is scheduled after commit. Historical bindings and receipts are never deleted.
+      if (release && event.type === 'revision.applied') {
+        const group = get<TaskGroup>('cluster_task_group', event.task_group_id)
+        const plan = group?.plan_id && get<PlanRevision>('cluster_plan', group.plan_id)
+        if (!plan || !plan.previous_envelope_id || !group?.envelope_id) return
+        const prior = get<ExecutionEnvelope>('cluster_envelope', plan.previous_envelope_id)
+        const current = get<ExecutionEnvelope>('cluster_envelope', group.envelope_id)
+        for (const { step_id, configuration } of prior?.bindings ?? []) {
+          const agent = configuration.agent.id
+          const kept = current?.bindings?.some(row => row.step_id === step_id && row.configuration.agent.id === agent)
+          if (!kept || plan.changes?.actions?.some(row => row.step_id === step_id && row.session === 'new'))
+            release(group.id + ':worker:' + agent + ':' + step_id)
+        }
+      }
+    },
       list: (seq, id, limit = 200) => db.prepare(`SELECT seq,value FROM cluster_event WHERE seq>? ${id ? 'AND group_id=?' : ''} ORDER BY seq LIMIT ?`)
         .all(...(id ? [seq, id, limit] : [seq, limit])).map(row => ({ ...JSON.parse(String(row.value)), seq: Number(row.seq) }) as ClusterEvent),
       recent: (id, limit = 200) => db.prepare('SELECT seq,value FROM cluster_event WHERE group_id=? ORDER BY seq DESC LIMIT ?')

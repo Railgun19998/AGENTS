@@ -15,7 +15,7 @@
 .dt-md-code .hljs-strong { font-weight: 600; }
 .dt-code-block { min-width: 0; max-width: 100%; margin: .75em 0; overflow: hidden; border: 1px solid var(--fc-stroke, var(--dsw-alias-border-l3, #ddd)); border-radius: 12px; background: var(--fc-base, var(--dsw-alias-bg-layer-2, #f3f3f3)); }
 .dt-code-block-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 36px; padding: 4px 10px 0 14px; }
-.dt-code-language { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 12px/20px 'Segoe UI', 'Microsoft YaHei UI', sans-serif; color: var(--fc-muted, inherit); }
-.fc-workspace .dt-code-copy, .fc-dialog .dt-code-copy, .dt-code-copy { display: inline-flex; flex-shrink: 0; align-items: center; gap: 5px; min-height: 28px; padding: 3px 6px; border: 0; border-radius: 6px; background: transparent; color: inherit; font: 12px/20px 'Segoe UI', 'Microsoft YaHei UI', sans-serif; cursor: pointer; }
+.dt-code-language { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 12px/20px var(--fc-font-sans, sans-serif); color: var(--fc-muted, inherit); }
+.fc-workspace .dt-code-copy, .fc-dialog .dt-code-copy, .dt-code-copy { display: inline-flex; flex-shrink: 0; align-items: center; gap: 5px; min-height: 28px; padding: 3px 6px; border: 0; border-radius: 6px; background: transparent; color: inherit; font: 12px/20px var(--fc-font-sans, sans-serif); cursor: pointer; }
 .dt-code-copy:hover { background: var(--fc-hover, var(--dsw-alias-interactive-bg-hover, #e9e9e9)); }
 .dt-code-block > pre.dt-md-code { margin: 0; padding: 10px 14px 14px; border: 0; border-radius: 0; background: transparent; }

@@ -1,5 +1,7 @@
 /** Cluster contracts shared by the Engine, SQLite repository, HTTP API and panel. */
 export const ROLES = ['orchestrator', 'researcher', 'analyst', 'executor', 'document_builder', 'verifier'] as const
+/** Formal task groups use their approved cap within this shared native launch capacity. */
+export const MAX_PLAN_WORKERS = 8
 export type BuiltinAgentRole = typeof ROLES[number]
 export type AgentRole = string
 export const RUNTIME_IDS = ['dsh', 'codex_app_server', 'antigravity_cli', 'claude_cli', 'provider_api', 'local_api'] as const
@@ -32,8 +34,13 @@ export interface AcceptanceItem {
   defer?: { condition: string; owner: string; due_step: string }
 }
 export interface PlanStep {
+  phase?: string
   id: string
   role: AgentRole
+  /** Approved responsibility of a custom role for this step only. */
+  duty?: 'document'
+  /** Host-local shared database, port or device aliases, never connection strings. */
+  exclusive_resources?: string[]
   agent_id?: string
   title: string
   acceptance: string
@@ -44,6 +51,8 @@ export interface PlanStep {
   references?: HistoryReference[]
   /** Exact historical versions explicitly included in this plan; acceptance must be repeated. */
   reuse_artifact_ids?: string[]
+  /** Frozen background material. Does not enroll a version for acceptance or delivery. */
+  reference_artifact_ids?: string[]
   input_files?: { path: string; from_step: string }[]
   output_files?: string[]
   /** Project-relative files or directory prefixes; absent means unknown/exclusive. */
@@ -70,7 +79,28 @@ export interface PlanBusiness {
   deliverables?: string[]
   approach?: string
 }
+export interface RevisionRequest {
+  base_hash: string
+  reason: string
+  /** The controller selects logical steps, never internal execution identifiers. */
+  actions?: {
+    step_id: string
+    action: 'keep' | 'modify' | 'reverify'
+    session?: 'new' | 'resume' | 'prefer_resume'
+    /** Legacy plan data only. New model requests identify a step solely by step_id. */
+    source_step_id?: string
+    reason?: string
+  }[]
+  /** Empty to cancels, multiple sources merge, multiple destinations split. */
+  links: { from: string[]; to: string[] }[]
+  remove_acceptance_ids?: string[]
+}
 export interface PlanRevision extends PlanBusiness {
+  changes?: RevisionRequest & { changed: string[]; removed: string[]; downstream: string[]; preserved: string[] }
+  inherited_tickets?: Record<string, string>
+  prior_tickets?: Record<string, string>
+  baseline?: { ticket_id: string; step_id: string; attempts: number; outcome?: string }[]
+  review_hash?: string
   id: string; task_group_id: string; revision: number; hash: string; created_at: string; steps: PlanStep[]
   generated_by?: { role: 'orchestrator' | 'planner'; runtime: RuntimeId; thread_id: string; turn_id: string; native_output?: false; meeting_id?: string; draft_version?: number }
   previous_plan_id?: string
@@ -83,6 +113,9 @@ export interface Reachability {
   checked_at?: string; duration_ms?: number; detail: string; thread_id?: string; turn_id?: string
 }
 export interface PlanningJob {
+  base_hash?: string
+  /** Timestamp of the host's claim, independent of progress on the active plan. */
+  started_at?: string
   id: string; kind: 'plan' | 'self_check' | 'chat' | 'diagnostic'; state: 'queued' | 'running' | 'failed' | 'completed' | 'cancelled'; feedback: string
   retry_kind?: 'plan' | 'self_check' | 'chat'
   attachment_ids?: string[]
@@ -111,8 +144,23 @@ export interface ExecutionGrant {
   id: string; task_group_id: string; approval_id: string; plan_hash: string; envelope_hash: string; scope: ExecutionScope
   created_at: string; revoked_at?: string
 }
+export interface ExecutionDiagnostic {
+  phase: 'handoff' | 'runtime' | 'report' | 'registration' | 'scheduling'
+  code: string
+  message: string
+  changed_paths: string[]
+  observation_error?: string
+  /** Uncommitted worker claims for diagnosis only. Never used by acceptance. */
+  rejected_submission?: { artifact_ids: string[]; item_ids: string[]; summary: string }
+  review: { artifact_id: string; reason: string }[]
+  affected_ids: string[]
+  partial: boolean
+  resume_when: string
+}
 /** Latest local holds. Historical reasons stay in execution events after a branch resumes. */
 export interface BlockedWorkItem {
+  diagnostic?: ExecutionDiagnostic
+  preflight_version?: number
   kind: 'worker' | 'acceptance' | 'preflight'
   ticket_id: string
   step_id: string
@@ -126,9 +174,20 @@ export interface ReworkRound {
   plan_hash: string; feedback: string; processed: string[]; before: string[]; reviewers: string[]; invalidated: string[]
 }
 export interface TaskGroup {
+  /** Completed or in-flight consumers awaiting comparison with the next actual handoff. */
+  pending_inputs?: string[]
+  pending_revision?: { plan_id: string; envelope_id?: string; stage: 'plan' | 'execution'; version: number }
+  continuity?: Record<string, { step_id: string; plan_hash: string; grant_id: string; envelope_id: string }>
+  recovery_sources?: Record<string, string[]>
+  /** Host-dispatched independent retests only. A retry or revision never advances this counter. */
+  verification_retests?: Record<string, number>
+  /** Signature of each approved verifier definition produced by an explicit split or merge. */
+  regrouped_verification?: Record<string, string>
   blocked_items?: BlockedWorkItem[]
   network_access?: boolean
   draining_assignments?: string[]
+  /** Absent on old global drains. A missing exit receipt survives restart. */
+  draining_steps?: Record<string, string[]>
   dispatch_pending?: boolean
   memory_boundary?: number
   previous_envelope_id?: string
@@ -161,11 +220,15 @@ export function resumptionLabel(state: unknown): string {
     case 'requested': return '已请求续接原会话，等待回执'
     case 'confirmed': return '已确认续接原会话'
     case 'unconfirmed': return '未确认续接原会话'
-    case 'fresh': return '本次为新调用，未续接原会话'
+    case 'fresh': return '新建会话'
     default: return ''
   }
 }
 export interface TaskGroupDetail {
+  worker_sessions?: import('./worker-session-status.ts').WorkerSessionStatus[]
+  progress?: import('./plan-history.ts').PlanProgress
+  pending_plan?: PlanRevision
+  pending_envelope?: ExecutionEnvelope
   previous_plan?: PlanRevision
   previous_envelope?: ExecutionEnvelope
   participants?: WorkerParticipation[]
@@ -173,10 +236,14 @@ export interface TaskGroupDetail {
   attachments?: import('./attachment-model.ts').AttachmentRef[]
   task: TaskGroup; plan?: PlanRevision; envelope?: ExecutionEnvelope; grant?: ExecutionGrant; approvals: StageApproval[]
   events: ClusterEvent[]; last_seq: number
-  work_items: { id: string; title: string; role: AgentRole; agent_id?: string; agent_name?: string; attempts: number; outcome?: string; report?: string; file_wait?: string; blocks?: import('./visual-model.ts').VisualBlock[]; runtime?: RuntimeId; resumption?: NativeResumption }[]
+  work_items: { id: string; step_id?: string; supplement?: boolean; reworking?: boolean; title: string; role: AgentRole; agent_id?: string; agent_name?: string; attempts: number; outcome?: string; report?: string; file_wait?: string; blocks?: import('./visual-model.ts').VisualBlock[]; runtime?: RuntimeId; resumption?: NativeResumption; fresh_requested?: true }[]
   native_requests?: NativeRequest[]
 }
 export interface NativeRecovery {
+  /** Correlated native load refusal before submitting the work, never inferred from worker output. */
+  session_unavailable?: true
+  /** Host binding refusal without a runtime invocation. No authority to downgrade a strict request. */
+  binding_refusal?: 'missing' | 'incomplete' | 'authorization' | 'conflict' | 'mismatch'
   audit?: { readonly: number; local: number; unknown: number; pending: number; verified_files: number }
   submission?: 'starting' | 'sending' | 'accepted' | 'not_sent'
   tool_records_complete: boolean
@@ -225,9 +292,16 @@ export interface TaskMessage {
   steering_key?: string; steering_target_id?: string
   invited_meeting_id?: string
   invited_meeting_topic?: string
-  control?: { action: 'dispatch_verification' | 'replan' | 'resume' | 'pause' | 'stop' | 'approve_plan' | 'approve_plan_and_execution' | 'approve_execution' | 'reject_plan' | 'reject_execution' | 'approve_delivery' | 'reject_delivery'; version: number; planning_id?: string }
+  /** A denied request is separate from a committed control, even if the chat reply succeeded. */
+  control_rejection?: { action: 'resume'; code: string; reason: string; version: number; host_receipt?: boolean }
+  control?: { action: 'deliver' | 'deliver_with_issues' | 'rework_steps' | 'dispatch_verification' | 'replan' | 'resume' | 'pause' | 'stop' | 'approve_plan' | 'approve_plan_and_execution' | 'approve_execution' | 'reject_plan' | 'reject_execution' | 'approve_delivery' | 'reject_delivery'; version: number; planning_id?: string; fresh_ticket_ids?: string[] }
 }
-export interface SavePlan extends Versioned, PlanBusiness { steps: PlanStep[]; execution?: ExecutionScope }
+interface CompletePlan extends PlanBusiness { revision_request?: RevisionRequest; steps: PlanStep[]; execution?: ExecutionScope }
+export type SavePlan = Versioned & (CompletePlan | (PlanBusiness & {
+  revision_request: RevisionRequest
+  steps: (Pick<PlanStep, 'id'> & Partial<PlanStep>)[]
+  execution?: ExecutionScope
+}))
 export interface SaveEnvelope extends Versioned, ExecutionScope {}
 export interface MeetingPlanInput {
   task_id: string
@@ -237,7 +311,7 @@ export interface MeetingPlanInput {
   permission_mode?: TaskGroup['permission_mode']
   network_access?: boolean
   title: string
-  proposal: Omit<SavePlan, 'expected_version'> & Required<PlanBusiness>
+  proposal: CompletePlan & Required<PlanBusiness>
   source: NonNullable<PlanRevision['generated_by']>
 }
 export interface ApproveStage extends Versioned { stage: ApprovalStage; target_hash: string; decision: 'approve' | 'reject'; execution_hash?: string }
@@ -248,13 +322,19 @@ export const taskTitle = (task: TaskGroup): string => (task.title === '总控正
 
 /** Live state is shown separately from the task's descriptive title. */
 export function taskStatus(task: TaskGroup): string {
+  if (task.pending_revision) return '等待修订确认'
+  if (task.planning?.base_hash) {
+    if (task.planning.state === 'queued') return '正在准备修订计划'
+    if (task.planning.state === 'running') return '正在修订计划'
+    if (task.planning.state === 'failed') return '修订失败，原计划仍然有效'
+  }
   if (task.stage === 'planning') {
     if (task.planning?.state === 'failed') return '总控调用失败'
     if (task.planning?.kind === 'diagnostic') return '故障说明 · 原任务待重试'
     return task.planning?.kind === 'self_check' ? '总控正在自检' : task.planning?.kind === 'chat' ? '总控正在回复' : '总控正在规划'
   }
   return ({ awaiting_plan_approval: '等待计划确认', preparing_execution: '待准备执行包', awaiting_execution_approval: '等待执行确认',
-    waiting_input: '等待处理', running: '正在执行', verifying: '待成果验收', awaiting_delivery_approval: '正在整理成果', delivering: '正在交付',
+    waiting_input: '等待处理', running: '正在执行', verifying: '待总控决定', awaiting_delivery_approval: '正在整理成果', delivering: '正在交付',
     completed: '已完成', cancelling: '正在停止', cancelled: '已取消', self_checked: '自检已结束', replied: '已回复' })[task.stage]
 }
 

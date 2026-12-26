@@ -854,6 +854,55 @@ it('shows frozen bindings on combined plan cards without prompt leaks and approv
   expect(h.bridge.delivery.list().some(row => row.text.includes('待确认：执行范围'))).toBe(false)
 })
 
+it.each(['approve', 'reject'] as const)('binds QQ %s to a revision while an unrelated branch keeps running', async decision => {
+  const h = combinedHost(); await qqIdle(h)
+  const created = h.engine.createTaskGroup({ title: '局部修订', goal: '确认新增分支', project_id: 'fixture-project' }, identity())
+  const id = created.task.id
+  const first = h.engine.saveTaskPlan(id, { expected_version: created.task.version,
+    steps: [{ id: 'other', role: 'executor', agent_id: 'executor', title: '未变分支', acceptance: '完成检查', depends_on: [] }],
+    execution: { runtime: 'agent_profiles', working_directory: 'C:\\Projects\\qq-combined', tools: ['native'], external_data: '仅当前项目', network_access: false, max_workers: 1 },
+  }, identity())
+  const live = h.engine.approveTaskStage(id, { expected_version: first.task.version, stage: 'plan', target_hash: first.plan!.hash,
+    execution_hash: first.envelope!.hash, decision: 'approve' }, identity())
+  const ticket = live.task.ticket_ids[0]!
+  const pending = h.engine.saveTaskPlan(id, { expected_version: live.task.version,
+    revision_request: { base_hash: first.plan!.hash, reason: '新增独立分支', links: [] },
+    steps: [{ id: 'new', role: 'analyst', agent_id: 'analyst', title: '排查异常', acceptance: '完成检查', depends_on: [] }],
+  }, identity())
+  expect(pending.task.stage).toBe('running')
+  expect(pending.plan!.id).toBe(first.plan!.id)
+  const approve = vi.spyOn(h.engine, 'approveTaskStage')
+  h.bridge.reconcile(); await qqIdle(h)
+  const code = h.bridge.delivery.list().find(row => row.approval_id)!.approval_id!
+  const action = h.store.get<{ pages: string[] }>('qq-approval:' + code)!
+  const card = action.pages.join('\n')
+  expect(card).toContain('主计划 v2 修订原因　新增独立分支')
+  expect(card).toContain('保留　other')
+  expect(card).toContain('排查异常')
+  expect(card).not.toContain('INTERNAL_')
+  for (let page = 2; page <= action.pages.length; page++) {
+    h.bridge.receive(event('查看审批 ' + code + ' ' + page)); await qqIdle(h)
+  }
+  h.engine.report(ticket, { state: 'progress', summary: '未变分支正在执行' })
+  h.engine.dispatchTaskGroup(id)
+  expect(h.engine.taskGroup(id, 'local-owner').task.version).toBeGreaterThan(pending.task.version)
+  h.bridge.reconcile(); await qqIdle(h)
+  expect(h.bridge.approvals.valid(code)).toBe(true)
+  expect(new Set(h.bridge.delivery.list().flatMap(row => row.approval_id ? [row.approval_id] : []))).toEqual(new Set([code]))
+  const command = event((decision === 'approve' ? '允许 ' : '拒绝 ') + code)
+  h.bridge.receive(command); h.bridge.receive(command); await qqIdle(h)
+  expect(approve).toHaveBeenCalledTimes(1)
+  expect(approve.mock.calls[0]![1]).toEqual({ expected_version: pending.task.pending_revision!.version, stage: 'plan', decision,
+    target_hash: pending.pending_plan!.hash, ...(decision === 'approve' ? { execution_hash: pending.pending_envelope!.hash } : {}) })
+  const result = h.engine.taskGroup(id, 'local-owner')
+  expect(result.task.pending_revision).toBeUndefined()
+  expect(result.task.stage).toBe('running')
+  expect(result.plan!.id).toBe(decision === 'approve' ? pending.pending_plan!.id : first.plan!.id)
+  expect(result.grant!.plan_hash).toBe(result.plan!.hash)
+  expect(result.task.ticket_ids).toContain(ticket)
+  expect(h.store.tickets.get(ticket)!.assignments).toHaveLength(1)
+})
+
 it('omits execution_hash when rejecting a combined approval card and returns the task to planning without schema errors', async () => {
   const h = combinedHost(); await qqIdle(h)
   let detail = h.engine.createTaskGroup({ title: '合并拒绝任务', goal: '拒绝合并卡', project_id: 'fixture-project' }, identity())

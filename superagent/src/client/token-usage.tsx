@@ -4,6 +4,7 @@ import { usePanel } from './provider.tsx'
 import { useEffect, useRef, useState } from 'react'
 import { tokenUsageCache } from './usage-cache.ts'
 import type { TokenUsageReport } from '../cluster/token-usage.ts'
+import { AUXILIARY_FEATURES, AUXILIARY_LABELS, type AuxiliaryUsage } from '../cluster/auxiliary-model.ts'
 
 const number = (value: number) => value.toLocaleString('zh-CN')
 function Breakdown({ counts, coverage }: { counts: TokenUsageReport['today']; coverage?: NonNullable<TokenUsageReport['breakdown_coverage']>['today'] }) {
@@ -41,6 +42,30 @@ function ProviderRow({ provider }: { provider: TokenUsageReport['providers'][num
   </tbody>
 }
 
+function AuxiliaryBreakdown({ rows }: { rows: AuxiliaryUsage[] }) {
+  const tokens = (value: number | null) => value == null ? '未知' : number(value)
+  return <details className="fc-aux-usage">
+    <summary>辅助模型 · 累计</summary>
+    <p className="fc-token-scope">辅助调用单独统计，未计入上方用量。各分项只累计模型返回的数值。译文缓存命中不会增加模型调用次数。</p>
+    {AUXILIARY_FEATURES.map(feature => rows.filter(row => row.feature === feature).map(row =>
+      <section className="fc-usage-provider" key={JSON.stringify([feature, row.runtime, row.model])} aria-label={AUXILIARY_LABELS[feature] + '用量'}>
+        <h3>{AUXILIARY_LABELS[feature]}</h3>
+        <p className="fc-usage-models">{row.label} · {row.model || '接口默认（未报告型号）'}</p>
+        <div className="fc-token-breakdown">
+          <div>调用次数 <span>{number(row.calls)}</span></div>
+          <div>成功 / 失败 <span>{number(row.successes)} / {number(row.failures)}</span></div>
+          <div>累计响应耗时 <span>{number(row.duration_ms)} ms</span></div>
+          <div>输入 Token <span>{tokens(row.input_tokens)}</span></div>
+          <div>输出 Token <span>{tokens(row.output_tokens)}</span></div>
+          <div>模型缓存输入 Token <span>{tokens(row.cached_input_tokens)}
+            {row.cached_input_tokens !== null && row.unreported_cache_calls !== 0 ? '（部分覆盖）' : ''}</span></div>
+          {feature === 'translation' && <div>译文缓存命中 <span>{number(row.cache_hits)} 次</span></div>}
+        </div>
+        {row.unreported_calls > 0 && <p className="fc-usage-notice">{number(row.unreported_calls)} 次调用未完整返回用量。</p>}
+      </section>))}
+  </details>
+}
+
 export function TokenUsageSummary({ revision = 0, onData }: { revision?: number; onData?: (data: TokenUsageReport) => void }) {
   const { call } = usePanel()
   const [cached] = useState(tokenUsageCache.read), previousRevision = useRef(revision)
@@ -66,7 +91,8 @@ export function TokenUsageSummary({ revision = 0, onData }: { revision?: number;
       </div>
       {data.providers.length > 0 ? <table><thead><tr><th>模型提供商</th><th>今日</th><th>累计</th></tr></thead>
         {data.providers.map(provider => <ProviderRow key={provider.id} provider={provider} />)}</table>
-        : <p className="fc-usage-notice">暂无消耗记录，后续 AGENTS 调用将自动累计。</p>}
+        : <p className="fc-usage-notice">{data.auxiliary?.length ? '暂无常规调用记录。' : '暂无消耗记录，后续 AGENTS 调用将自动累计。'}</p>}
+      {!!data.auxiliary?.length && <AuxiliaryBreakdown rows={data.auxiliary} />}
       <details><summary>统计说明</summary>
         <p className="fc-token-scope">仅统计启用后的 AGENTS 调用，包含对话、任务、自检和连接检查，按香港时间计日。未返回的用量不计入总数。</p>
         <p className="fc-token-scope">缓存输入已包含在输入内，推理输出已包含在输出内，不重复计入总量。分项未知或覆盖不完整时不推算差额。</p>

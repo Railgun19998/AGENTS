@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { Store } from '../src/app/store.ts'
 import { Orchestrator } from '../src/cluster/orchestrator.ts'
+import { RESULT_REPORTING_INSTRUCTIONS } from '../src/cluster/master-prompts.ts'
 import { CodexReasoner, type Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import { BeforePromptFailure, BeforePromptTimeout } from '../src/executor/adapters/native-session.ts'
 import { resolve } from 'node:path'
@@ -15,6 +16,7 @@ function setup(worker: Reasoner, action: (controls: string[]) => object, steps: 
   const h = deliveryHost(worker), calls: string[][] = []
   const master: Reasoner = { run: async (_, input) => {
     const ctx = JSON.parse(input)
+    if (ctx.source === 'delivery.decision') return reply({ control: 'deliver', reply: '已完成', questions: [] })
     if (ctx.stage === 'completed' || ctx.purpose !== 'master_communication') return reply({ reply: '完成', questions: [] })
     calls.push(ctx.available_controls)
     return reply({ reply: '请核对', questions: [], ...action(ctx.available_controls) })
@@ -74,14 +76,20 @@ it.each([false, true])('checks project evidence after an AGY disconnect without 
     throw Object.assign(new Error('AGY 网络连接中断（上游返回网络错误），本轮未完成；请检查网络或代理连接。'), { retryAfter: '0' })
   } }, { async run(_, input, _schema, _signal, _config, session) {
     const ctx = JSON.parse(input)
-    if (!ctx.source_ticket_id) return reply({ reply: '已完成', questions: [] })
+    if (ctx.source === 'delivery.decision') return reply({ control: 'deliver', reply: '已完成', questions: [] })
     expect(session).toBeUndefined()
     expect(ctx.recovery).toMatchObject({ tool_records_complete: true, error_class: 'transient',
       side_effects: commands ? 'external_or_unknown' : 'none' })
     expect(ctx.available_controls).toEqual(commands ? [] : ['resume_stalled'])
     const seen = ctx.inspection_results
-    if (seen.length) expect(ctx.after_inspection).toContain('{"response":{"control":null,"reply"')
-    else expect(ctx.after_inspection).toBeUndefined()
+    if (seen.length) {
+      expect(ctx.after_inspection).toContain('{"response":{"control":null,"reply"')
+      expect(ctx.after_inspection).toContain('用户或验收标准要求逐字列出的证据')
+      expect(ctx.after_inspection).not.toMatch(/将具体证据逐字写进 reply|不要发中间消息、Markdown/)
+    } else {
+      expect(ctx.reporting_instruction).toBe(RESULT_REPORTING_INSTRUCTIONS)
+      expect(ctx.after_inspection).toBeUndefined()
+    }
     if (!seen.length) return reply({ response: { action: 'project_read', path: '../outside', start_line: 1, lines: 2 } })
     // The same native thread only receives the new receipt after each probe.
     const offset = ctx.native_context_delta?.results?.['/inspection_results']?.offset ?? 0
@@ -123,7 +131,7 @@ it.each(['resolve', 'pause'] as const)('requests one linked planner opinion and 
       }
       return reply({ response: { text: '建议修正字段映射', next: 'done', draft: '', review: 'none', participation: 'auto' } }, 'planner')
     }
-    if (!ctx.source_ticket_id) return reply({ reply: '已完成', questions: [] })
+    if (ctx.source === 'delivery.decision') return reply({ control: 'deliver', reply: '已完成', questions: [] })
     decisions++
     if (decisions === 1) {
       expect(ctx.planner_invite_available).toBe(true)
@@ -250,7 +258,7 @@ it('charges controller-directed upstream repairs to the same plan and stops afte
     turns.push(id)
     return reply(id === 'build' ? { state: 'ready', summary: '接口' } : { state: 'blocked', summary: '上游 build 字段不匹配' }, id)
   } }, controls => controls.includes('rework_steps') ? {
-    control: 'rework_steps', targets: [{ step_id: 'build', instruction: '修复字段' }],
+    control: 'rework_steps', targets: [{ step_id: 'build', instruction: '修复字段' }, { step_id: 'consumer', instruction: '检查新字段' }],
   } : {}, [step, { ...step, id: 'consumer', role: 'analyst', depends_on: ['build'] }])
   await h.effects.idle()
   expect(h.calls, h.detail().task.blocker).toEqual([['rework_steps'], ['rework_steps'], ['rework_steps'], []])
@@ -264,6 +272,7 @@ it('wakes without a user, backs off on disconnect and timeout, honors Retry-Afte
   const h = setup({ run: async (_, input, schema, signal, config, session) => {
     const thread = session!.resumed_thread ?? JSON.parse(input).work_item.id
     session!.event('session.started', { thread_id: thread })
+    if (times.length < 2 || thread === 'next') session!.event('session.turn', { thread_id: thread, turn_id: crypto.randomUUID() })
     times.push(Date.now())
     if (times.length === 1) throw new Error('ECONNRESET')
     if (times.length === 2) throw new Error('stream timeout')
@@ -287,6 +296,7 @@ it('wakes without a user, backs off on disconnect and timeout, honors Retry-Afte
 it.each(['external', 'missing record', '401', 'quota', 'sandbox denied', 'model_missing', 'ENOENT', 'step limit'])('stops and reports %s without duplicate communication', async kind => {
   const h = setup({ run: async (_, input, schema, signal, config, session) => {
     session!.event('session.started', { thread_id: 'worker' })
+    session!.event('session.turn', { thread_id: 'worker', turn_id: crypto.randomUUID() })
     if (kind === 'external' || kind === 'missing record') {
       const item = { id: 'op', type: kind === 'external' ? 'http_post' : 'read_file' }
       session!.event('item/started', { item })
@@ -339,6 +349,7 @@ it('cancels recovery when the user closes the review room during backoff without
   const h = incident({ async run(_, _input, _schema, _signal, _config, session) {
     session!.event('session.started', { thread_id: 'worker' })
     if (++workers > 2) return reply({ state: 'ready', summary: '不应自动执行' }, 'worker')
+    session!.event('session.turn', { thread_id: 'worker', turn_id: crypto.randomUUID() })
     throw Object.assign(new Error('ECONNRESET'), { retryAfter: workers === 1 ? '0' : '2' })
   } }, { async run(role, input) {
     if (role === 'planner') return reply({ response: { text: '可在原范围重试', next: 'done', draft: '', review: 'none', participation: 'auto' } }, 'planner')

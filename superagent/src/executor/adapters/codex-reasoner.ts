@@ -1,14 +1,14 @@
 /** Text-only App Server sessions for planning and role reachability, not an execution adapter. */
 import { spawnEnvironment } from './environment-process.ts'
 import { mkdirSync } from 'node:fs'
-import { useRuntime } from '../../cluster/runtime-pool.ts'
+import { useNativeRuntime } from '../../cluster/runtime-pool.ts'
 import { ResidentCli } from './resident-cli.ts'
 import { resolve } from 'node:path'
 import type { AgentRole } from '../../cluster/model.ts'
 import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
 import { runtimeEnvironment } from '../../cluster/network.ts'
 import { runtimeEntry } from '../../cluster/runtime-entry.ts'
-import { BeforePromptTimeout, executionInstructions, inlineDelivery, nativePrompt, type AttachmentDelivery, type NativeSession } from './native-session.ts'
+import { BeforePromptTimeout, NativeSessionMismatch, NativeSessionUnavailable, missingNativeSession, executionInstructions, inlineDelivery, nativePrompt, type AttachmentDelivery, type NativeSession } from './native-session.ts'
 import { agentInstructions, HOST_ACTION_TEXT_INSTRUCTIONS } from './agent-instructions.ts'
 import { attachmentImages, attachmentText, imageUrl, AttachmentError } from '../../cluster/attachments.ts'
 import { codexTokens } from '../../cluster/token-usage.ts'
@@ -17,7 +17,7 @@ import { codexChatSchema } from './codex-chat-schema.ts'
 import { formattedRun } from './output-format.ts'
 import { runtimeTimeout } from '../execution-clock.ts'
 import { outputParser, visibleText, type VisibleOutputParser } from './visible-output.ts'
-import { reportAssistantText, reportProgress, type ProgressUpdate } from '../../cluster/progress-broadcast.ts'
+import { reportAssistantText, reportProgress, reportThoughtBoundary, type ProgressUpdate } from '../../cluster/progress-broadcast.ts'
 export { ROLE_INSTRUCTIONS, COMMUNICATION_INSTRUCTIONS } from '../../cluster/agent-defaults.ts'
 
 export interface ReasoningResult { output: unknown; thread_id: string; turn_id: string; native_output?: false }
@@ -28,7 +28,7 @@ export interface LiveTurn {
   delivery?: 'native' | 'next_step' | 'next_turn'
   /** Host-only attachment bookkeeping. Never serialize this context into a native prompt. */
   steer(text: string, attachments?: import('../../cluster/attachment-model.ts').ModelAttachment[],
-    context?: { input_id?: string; original: string }): Promise<SteeringDelivery>
+    context?: { input_id?: string; original: string; peer_question?: true }): Promise<SteeringDelivery>
 }
 export interface Reasoner {
   readonly supportsSteering?: boolean
@@ -86,9 +86,10 @@ export class CodexReasoner implements Reasoner {
     startup_timeout_ms?: number; idle_timeout_ms?: number } = {}) {}
   async run(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal, configuration?: ReasoningConfiguration, session?: NativeSession,
     observe?: (turn?: LiveTurn) => void): Promise<ReasoningResult> {
-    return formattedRun(schema, signal, runtimeTimeout(session, this.options.timeout_ms, 15 * 60000), configuration, session,
+    const result = await formattedRun(schema, signal, runtimeTimeout(session, this.options.timeout_ms, 15 * 60000), configuration, session,
       abort => this.runRaw(role, input, schema, abort, configuration, session, observe),
       (report, abort, config) => this.runRaw(role, report, schema, abort, config, undefined, undefined, session))
+    return result
   }
   private async runRaw(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal, configuration?: ReasoningConfiguration, session?: NativeSession,
     observe?: (turn?: LiveTurn) => void, textContext?: Pick<NativeSession, 'directory' | 'environment'>): Promise<ReasoningResult> {
@@ -101,10 +102,16 @@ export class CodexReasoner implements Reasoner {
     mkdirSync(hostDirectory, { recursive: true })
     const binary = environment?.kind === 'docker' ? 'codex' : runtimeEntry('codex_app_server', configuration?.runtime.path || this.options.binary).path
     if (!binary) throw new Error('找不到 Codex 可执行文件，请安装或设置 CLUSTER_CODEX_BINARY。')
-    const lease = useRuntime(configuration, 'codex', [binary, this.options.prefix, hostDirectory], () => {
+    const agent = configuration?.agent
+    const tier = agent?.runtime === 'codex_app_server' ? agent.service_tier : undefined
+    // Standard must override even a global Fast default.
+    const speed = tier ? { serviceTier: tier } : {}
+    const identity = [binary, this.options.prefix, hostDirectory, tier || '']
+    const resumed = session?.resumed_thread ?? configuration?.text_session?.id
+    const lease = await useNativeRuntime(configuration, 'codex', identity, signal, resumed, () => {
       const child = spawnEnvironment(binary, [...(this.options.prefix ?? []), 'app-server', '--stdio', ...session ? [] : ['-c', 'features.hooks=false', '-c', 'notify=[]']],
         { cwd: hostDirectory, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: runtimeEnvironment(configuration?.proxy) }, environment)
-      return Object.assign(new ResidentCli(child), { started: undefined as any })
+      return Object.assign(new ResidentCli(child, undefined, !environment || environment.kind === 'local'), { started: undefined as any })
     })
     const conn = lease.resource, { child, lines } = conn
     let retain = false
@@ -124,7 +131,7 @@ export class CodexReasoner implements Reasoner {
       if (reportAssistantText(configuration, pendingGuidanceReplies > 0 && item.phase === 'commentary', text, threadId, item.id) === 'native_message')
         pendingGuidanceReplies = Math.max(0, pendingGuidanceReplies - 1)
     }
-    const pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void }>()
+    const pending = new Map<number, { method: string; resolve: (value: any) => void; reject: (error: Error) => void }>()
     let complete!: (value: unknown) => void, fail!: (error: Error) => void
     const finished = new Promise<unknown>((yes, no) => { complete = yes; fail = no })
     // A protocol failure may arrive before the setup RPCs finish.
@@ -158,7 +165,7 @@ export class CodexReasoner implements Reasoner {
     const rpc = (method: string, params: unknown): Promise<any> => new Promise((yes, no) => {
       if (terminal) { no(new Error('Codex 会话已结束。')); return }
       const id = ++conn.sequence
-      pending.set(id, { resolve: yes, reject: no }); send({ id, method, params })
+      pending.set(id, { method, resolve: yes, reject: no }); send({ id, method, params })
     })
     conn.listen(lines, 'line', line => {
       bytes += Buffer.byteLength(line)
@@ -181,6 +188,10 @@ export class CodexReasoner implements Reasoner {
         const item = pending.get(message.id)
         if (!item) return
         pending.delete(message.id)
+        if (item.method === 'thread/resume' && !turnSubmitted && session?.resumed_thread && message.error &&
+          message.result === undefined && missingNativeSession(message.error, session.resumed_thread, 'thread')) {
+          item.reject(new NativeSessionUnavailable(session.resumed_thread)); return
+        }
         if (message.error) item.reject(new RpcRejection(`Codex 协议请求失败（${Number.isInteger(message.error.code) ? message.error.code : 'unknown'}）${errorReason(message.error.data?.codexErrorInfo, message.error.message) ? `：${errorReason(message.error.data?.codexErrorInfo, message.error.message)}` : ''}。`))
         else {
           if (turnSubmitted && !turnId && message.result?.turn?.id) turnId = message.result.turn.id
@@ -223,7 +234,18 @@ export class CodexReasoner implements Reasoner {
         lastError = errorReason(params.error?.codexErrorInfo, params.error?.message) ?? '运行时未提供可识别的错误类别'
         if (params.willRetry === false) { failure(`Codex 调用失败：${lastError}。`); return }
       }
+      if (!session && configuration?.auxiliary_instruction) {
+        const items = message.method === 'turn/completed' ? params.turn.items ?? [] : message.method === 'item/completed' ? [params.item] : []
+        if (!Array.isArray(items) || items.some(item => !['userMessage', 'agentMessage', 'reasoning', 'plan', 'contextCompaction'].includes(item?.type))) {
+          failure('Codex 辅助文本调用包含未授权工具事件。'); return
+        }
+      }
+      if (message.method === 'item/started' && params.item?.type !== 'reasoning') reportThoughtBoundary(configuration)
       if (session) try { session.event(message.method, params, threadId) } catch { failure('原生事件保存失败，已停止调用。'); return }
+      if (session?.formal_worker && (['item/started', 'item/completed'].includes(message.method) && params.item?.type === 'collabAgentToolCall'
+        || message.method === 'turn/completed' && Array.isArray(params.turn.items) && params.turn.items.some((item: any) => item?.type === 'collabAgentToolCall'))) {
+        failure('工作项禁止原生子 Agent 委派，已停止调用。'); return
+      }
       if (message.method === 'item/started' && !['userMessage', 'agentMessage', 'reasoning', 'plan', 'contextCompaction'].includes(params.item?.type)) {
         if (!session) { failure('规划会话尝试使用未授权工具，已终止。'); return }
       }
@@ -273,6 +295,7 @@ export class CodexReasoner implements Reasoner {
     conn.listen(child.stdin, 'error', () => failure('Codex 输入连接已断开。'))
     child.stderr.resume() // Host configuration, account details and raw diagnostics never enter the UI or logs.
     try {
+      signal.throwIfAborted()
       if (!lease.warm) {
         await rpc('initialize', { clientInfo: { name: 'windows_cluster_planner', version: '0.2.0' }, capabilities: { experimentalApi: !!session?.permission_mode } })
         send({ method: 'initialized', params: {} })
@@ -280,7 +303,6 @@ export class CodexReasoner implements Reasoner {
       const settings = lease.warm ? {} : await rpc('config/read', { includeLayers: false, cwd: directory })
       const mcp = Object.fromEntries(Object.keys(settings.config?.mcp_servers ?? {}).map(name => [name, { enabled: false }]))
       const plugins = Object.fromEntries(Object.keys(settings.config?.plugins ?? {}).map(name => [name, { enabled: false }]))
-      const agent = configuration?.agent
       const instructions = agentInstructions(role, configuration)
       const model = agent?.model || configuration?.runtime.model
       // MCP/plugin servers run outside the command sandbox. An offline/read-only grant cannot authorize those integrations.
@@ -295,52 +317,65 @@ export class CodexReasoner implements Reasoner {
       const policy = session && !full && session.purpose !== 'master_readonly' ? 'on-request' : 'never'
       const nativePolicy = full ? { type: 'dangerFullAccess' } : sandbox === 'workspace-write' ? { type: 'workspaceWrite', writableRoots: [directory], networkAccess: session!.network_access,
         excludeTmpdirEnvVar: true, excludeSlashTmp: true } : { type: 'readOnly', networkAccess: session?.network_access ?? false }
-      const resumed = session?.resumed_thread ?? configuration?.text_session?.id
-      const staticInstructions = session
+      // An omitted tier on resume restores the last turn's override, even after the
+      // user switched back to "follow Codex". Restore config/read's tier, including
+      // null (clear), on cold resume. Leave new threads and pre-tier CLIs alone.
+      const threadSpeed = resumed && !tier && settings.config?.service_tier !== undefined
+        ? { serviceTier: settings.config.service_tier } : speed
+      const staticInstructions = !session && configuration?.auxiliary_instruction ? instructions : session
         ? [executionInstructions(session), `本次身份为 ${role}。`, instructions, session.no_subagents ? SINGLE_AGENT_INSTRUCTIONS : '', configuration?.context_protocol].filter(Boolean).join('\n\n')
         : `${HOST_ACTION_TEXT_INSTRUCTIONS}\n${instructions}\n${configuration?.mode === 'agent' && configuration?.prompt_purpose !== 'chat' ? '本次使用普通 Agent 模式，直接回复用户，不生成正式计划或要求阶段确认。' : ''}\n本次身份为 ${role}。只输出指定 JSON。\n${configuration?.context_protocol ?? ''}`
       const delivery = nativePrompt(configuration, resumed, staticInstructions, schema, { role, purpose: configuration?.prompt_purpose, mode: configuration?.mode, sandbox, policy, reviewer })
+      const disableDelegation = session?.no_subagents || session?.formal_worker
       const started = conn.started ?? await rpc(resumed ? 'thread/resume' : 'thread/start', { cwd: directory, sandbox, approvalPolicy: policy, approvalsReviewer: reviewer, ephemeral: !session && !configuration?.text_session,
         ...resumed ? { threadId: resumed } : {},
-        ...(model ? { model } : {}),
+        ...(model ? { model } : {}), ...threadSpeed,
         ...session ? { developerInstructions: staticInstructions,
-          ...(nativeConfig || session.no_subagents) ? { config: { ...nativeConfig,
-            ...session.no_subagents ? { features: { ...nativeConfig?.features, multi_agent: false } } : {} } } : {} } : {
+          ...(nativeConfig || disableDelegation) ? { config: { ...nativeConfig,
+            ...disableDelegation ? { features: { ...nativeConfig?.features, multi_agent: false } } : {} } } : {} } : {
         baseInstructions: staticInstructions,
         config: { mcp_servers: mcp, plugins: { ...plugins, _default: { enabled: false } }, web_search: 'disabled', project_doc_max_bytes: 0,
           features: { shell_tool: false, apply_patch_freeform: false, multi_agent: false, apps: false, code_mode: false, hooks: false, view_image_tool: false },
           notify: [] } } })
       threadId = started.thread.id
-      if (resumed && threadId !== resumed) throw new Error('Codex 未恢复指定的原生会话。')
+      if (resumed && threadId !== resumed) throw new NativeSessionMismatch()
+      lease.confirm(threadId)
+      const confirmed = started.serviceTier === 'fast' ? 'priority' : started.serviceTier === null ? 'default' : started.serviceTier
+      if (tier && confirmed !== tier)
+        throw new Error(`Codex 未确认${tier === 'priority' ? '快速' : '标准'}模式，尚未发送任务。请检查 Codex 版本和模型支持，或选择跟随 Codex 默认。`)
       if (!session) configuration?.text_session?.started(threadId)
       if (started.approvalPolicy !== policy || started.sandbox?.type !== nativePolicy.type || (!session && started.sandbox.networkAccess !== false)) throw new Error('Codex 未接受只读规划策略或批准的执行策略，已阻止调用。')
       if (session?.permission_mode === 'auto' && started.approvalsReviewer !== 'auto_review') throw new Error('Codex 未接受自动风险审查，未改用完全访问或自动批准。请检查版本与托管权限设置。')
-      conn.started = { thread: { id: threadId }, model: started.model, sandbox: started.sandbox,
+      conn.started = { thread: { id: threadId }, model: started.model, serviceTier: started.serviceTier, sandbox: started.sandbox,
         approvalPolicy: started.approvalPolicy, approvalsReviewer: started.approvalsReviewer }
       session?.event('session.permissions', { mode: session.permission_mode ?? 'ask', sandbox, reviewer })
-      session?.event('session.started', { thread_id: threadId })
+      session?.event('session.started', { thread_id: threadId, ...(lease.warm ? { resident: true } : {}) })
+      if (typeof started.model === 'string' && started.model) reportThoughtBoundary(configuration, started.model)
       if (images.length) {
         const catalog = await rpc('model/list', { limit: 100, includeHidden: false })
         const info = catalog.data?.find((item: any) => item.model === (model || started.model)) ?? (!model ? catalog.data?.find((item: any) => item.isDefault) : undefined)
         if (Array.isArray(info?.inputModalities) && !info.inputModalities.includes('image'))
           throw new AttachmentError('附件图片无法发送：所选 Codex 模型不支持图片输入，请选择视觉模型。')
       }
+      signal.throwIfAborted()
+      session?.assertWork?.()
       turnSubmitted = true
       session?.submission?.('sending')
       const turn = await rpc('turn/start', { threadId, input: [{ type: 'text', text: input, text_elements: [] },
         ...images.map(file => ({ type: 'image', url: imageUrl(file) }))], outputSchema: codexChatSchema(schema),
-        approvalPolicy: policy, approvalsReviewer: reviewer, sandboxPolicy: nativePolicy, ...(agent?.reasoning_effort ? { effort: agent.reasoning_effort } : {}) })
+        approvalPolicy: policy, approvalsReviewer: reviewer, sandboxPolicy: nativePolicy, ...speed,
+        ...(agent?.reasoning_effort ? { effort: agent.reasoning_effort } : {}) })
       turnId = turn.turn.id
       if (turnId) { session?.submission?.('accepted'); session?.activity?.('running') }
       if (pendingUsage.has(turnId)) recordUsage(pendingUsage.get(turnId))
       pendingUsage.clear()
       clearTimeout(startupTimeout); touch()
       session?.event('session.turn', { thread_id: threadId, turn_id: turnId })
-      if (!terminal && !signal.aborted) observe?.({ thread_id: threadId, turn_id: turnId, steer: async (text, attachments) => {
+      if (!terminal && !signal.aborted) observe?.({ thread_id: threadId, turn_id: turnId, steer: async (text, attachments, context) => {
         if (terminal || signal.aborted) return { state: 'rejected', code: 'turn_ended', message: '目标轮次已结束或取消，未发送。' }
         let timer: ReturnType<typeof setTimeout> | undefined
         try {
-          pendingGuidanceReplies++
+          if (!context?.peer_question) pendingGuidanceReplies++
           const response = await Promise.race([
             rpc('turn/steer', { threadId, expectedTurnId: turnId, input: [{ type: 'text', text: attachmentText(text, attachments), text_elements: [] },
               ...attachmentImages(attachments).map(file => ({ type: 'image', url: imageUrl(file) }))] }),
@@ -350,7 +385,7 @@ export class CodexReasoner implements Reasoner {
           return { state: 'delivered', code: 'runtime_accepted', message: '已送达：运行时已接收；是否落实要求请查看后续执行结果。',
             ...(attachments?.length ? { delivered_attachments: inlineDelivery(attachments) } : {}) }
         } catch (error) {
-          if (error instanceof RpcRejection) pendingGuidanceReplies = Math.max(0, pendingGuidanceReplies - 1)
+          if (error instanceof RpcRejection && !context?.peer_question) pendingGuidanceReplies = Math.max(0, pendingGuidanceReplies - 1)
           return error instanceof RpcRejection
             ? { state: 'rejected', code: 'runtime_rejected', message: '运行时拒绝引导：目标轮次可能已经结束或发生变化，未自动重发。' }
             : { state: 'unknown', code: 'receipt_lost', message: '未收到运行时确认，接收结果未知；没有自动重发。' }

@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, renameSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { join } from 'node:path'
 import { clusterHost } from './fixtures/cluster.ts'
-import { deliveryHost } from './fixtures/task-delivery.ts'
+import { decideDelivery, deliveryHost } from './fixtures/task-delivery.ts'
 import { TaskDelivery } from '../src/cluster/delivery.ts'
 import { StreamFileResponse } from '../src/app/file-response.ts'
 import { fingerprint, locateFile, normalizeFilePath } from '../src/cluster/file-storage.ts'
@@ -210,7 +210,7 @@ it('registers large results as paths; changed accepted downloads fail and explic
     return { thread_id: 'build', turn_id: 'one', output: { state: 'ready', summary: '已制作大文件', delivery: { files: [{ path: 'large.bin', name: '大成果.bin' }], checks: [] } } }
   } }); clean.push(h.close)
   const detail = h.prepare(); h.effects.start(); await h.effects.idle()
-  const done = h.engine.taskGroup(detail.task.id, 'local-owner'), artifact = done.delivery!.artifacts[0]!, delivery = new TaskDelivery(h.store, () => new Date().toISOString())
+  const done = decideDelivery(h, detail.task.id), artifact = done.delivery!.artifacts[0]!, delivery = new TaskDelivery(h.store, () => new Date().toISOString())
   expect(done.task.stage).toBe('completed'); expect(artifact.bytes).toBeGreaterThan(8 * 1024 * 1024)
   expect(delivery.file(done.task.id, artifact.id, 'local-owner').data).toBe('')
   expect(await digest(await delivery.content(done.task.id, artifact.id, 'local-owner', false, false, artifact.revision))).toEqual({ bytes: artifact.bytes, sha256: artifact.sha256 })

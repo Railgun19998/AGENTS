@@ -17,9 +17,8 @@ it('leaves verifier selection to the master in a single short planning rule', ()
 })
 
 it('describes both verification gates and keeps the timeout limits in the offered controls', () => {
-  for (const text of [MASTER_DELIVERY_STATUS_INSTRUCTIONS, masterControlInstructions(['dispatch_verification'])!]) {
-    for (const term of ['verifying', 'waiting_input', '验收阻塞', 'available_controls', '每个计划哈希最多一次']) expect(text).toContain(term)
-  }
+  expect(MASTER_DELIVERY_STATUS_INSTRUCTIONS).toContain('deliver_with_issues')
+  expect(masterControlInstructions(['dispatch_verification'])).toContain('每轮独立验收最多补验一次')
   const resume = masterControlInstructions(['resume_stalled'])!
   expect(resume).toContain('单项2次、计划3次')
   expect(resume).toContain('总时限到达或启动重试已处理时不得自主恢复')

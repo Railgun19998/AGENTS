@@ -9,6 +9,9 @@ import { pathsOverlap, projectFileScope } from './file-handoff.ts'
 import { canonical, fileIdentity, fileObjectId, fingerprint, locateFile } from './file-storage.ts'
 
 export interface VerificationWindow {
+  /** Filled by NativeDispatcher after it receives the actual adapter result. */
+  report_state?: 'ready' | 'blocked' | 'failed'
+  review_reason?: string
   inputs: DeliveryArtifact[]
   review: { artifact_id: string; reason: string }[]
   incidents: {

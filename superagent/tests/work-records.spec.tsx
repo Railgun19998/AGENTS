@@ -43,6 +43,51 @@ it('separates members with the same name and role, preserves saved identity and 
   expect(groups().every(group => !group.open)).toBe(true)
 })
 
+it('keeps a denied resume and a host-only receipt in workflow history', () => {
+  render(detail([event(1, 'execution.resume_rejected', { reason: '会话编号无法核对。' }),
+    event(2, 'conversation.replied', { control_rejection: { action: 'resume', host_receipt: true } })]))
+  expect(groups()).toHaveLength(1)
+  expect(container.textContent).toContain('任务流程')
+  expect(container.textContent).toContain('恢复请求被拒绝')
+  expect(container.textContent).toContain('会话编号无法核对。')
+  expect(container.textContent).toContain('宿主已返回操作回执')
+  expect(container.textContent).not.toContain('总控已回复留言')
+})
+
+it('shows the separate live session and recorded switch for each ticket of one agent', () => {
+  const value = detail([event(1, 'task.created')])
+  value.work_items = ['Android', 'Web'].map((title, i) => ({ title, id: 'ticket-' + i, agent_name: '琴纱月',
+    agent_id: 'executor', runtime: 'codex_app_server', role: 'executor', attempts: i + 1,
+    ...(i ? { reworking: true } : { outcome: 'completed' }) }))
+  value.worker_sessions = [
+    { ticket_id: 'ticket-0', assignment_id: 'first', thread_id: 'android', turn_id: 'answer',
+      state: 'answering', resume: 'confirmed', session_action: 'restored', resident: false, reworks: 0, answers: 2, last_activity: event(1, 'x').at },
+    { ticket_id: 'ticket-1', assignment_id: 'second', thread_id: 'web', turn_id: 'fix', state: 'running',
+      switched: { from: 'previous', to: 'web', at: event(1, 'x').at, rework: true },
+      resident: false, reworks: 1, answers: 0, last_activity: event(1, 'x').at },
+  ]
+  render(value)
+  const [android, web] = [...container.querySelectorAll('.fc-worker-session')].map(row => row.textContent)
+  expect(android).toMatch(/Android · 已完成.*答疑中.*原会话已恢复.*琴纱月.*成员答疑 2 次/)
+  expect(android).not.toContain('previous')
+  expect(web).toMatch(/Web · 返工中.*执行中.*已切换新会话.*返工 1 次/)
+  expect(web).toContain('previous → web')
+  expect(web).not.toContain('android')
+})
+
+it('retains the exact native receipt and failure reason without claiming user approval', () => {
+  render(detail([
+    event(1, 'native.session.started', { session_action: 'continued', thread_id: 'same-thread' }),
+    event(2, 'native.session.paused', { reason: 'incompatible', message: '网络授权收缩' }),
+    event(3, 'delivery.completed', { master_decision: 'deliver_with_issues' }),
+  ]))
+  expect(container.textContent).toContain('原会话继续执行')
+  expect(container.textContent).toContain('原会话不符合当前授权 · 已暂停，等待处理')
+  expect(container.textContent).toContain('总控决定带已知问题交付')
+  expect(container.textContent).not.toMatch(/原会话已恢复|用户已确认交付/)
+  expect([...container.querySelectorAll('details pre')].map(el => el.textContent).join(' ')).toMatch(/same-thread.*网络授权收缩/s)
+})
+
 it('identifies legacy tool rows only from an unambiguous approved snapshot and retains native details', () => {
   const value = detail([event(1, 'native.native.tool', { ticket_id: 'legacy-ticket', command: 'verify' })], [agent('removed', '执行时的核查员')])
   value.work_items = [{ id: 'legacy-ticket', title: '历史工作项', role: 'analyst', attempts: 1 }]

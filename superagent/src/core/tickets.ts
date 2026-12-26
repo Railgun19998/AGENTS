@@ -166,6 +166,14 @@ export class Tickets extends EnginePart {
     const ticket = this.require(ticketId), latest = latestAssignment(ticket)
     if (ticket.ended || !latest || latest.deferred || latest.state === 'ended' || latest.idleAt
       || latest.native && ['failed', 'interrupted', 'stopped', 'completed'].includes(latest.native.state)) return
+    // A queued recovery already carries its exact session or failed-load proof.
+    // Preserve that assignment for launchLocal instead of creating an unbound retry.
+    if (ticket.cluster && latest.state === 'pending' && !latest.native && !latest.startedAt && !latest.deliveredAt &&
+      !latest.endedAt && !latest.report && (latest.resumeThreadId || latest.freshAfter)) {
+      latest.deferred = true
+      ticket.updatedAt = this.now(); this.repo.tickets.save(ticket)
+      return
+    }
     this.endAssignment(ticket, latest, 'paused')
     latest.report = { state: 'blocked', summary: '用户暂停了当前任务；恢复前核对已有操作。', at: this.now() }
     ticket.updatedAt = this.now(); this.repo.tickets.save(ticket)
@@ -395,10 +403,16 @@ export class Tickets extends EnginePart {
     delete ticket.delivery
     return assignment
   }
-  reopenLocal(ticketId: string, feedback: string, resumeThreadId?: string, defer = false): void {
+  reopenLocal(ticketId: string, feedback: string, resumeThreadId?: string, defer = false, sourceAssignmentId?: string,
+    session?: Assignment['reworkSession']): void {
     const ticket = this.require(ticketId), previous = latestAssignment(ticket)
     if (!ticket.cluster || !previous || (ticket.ended?.outcome !== 'completed'
       && (ticket.ended || !['blocked', 'failed'].includes(previous.report?.state ?? '')))) throw new UserError('notRetryable')
+    if (sourceAssignmentId) {
+      const source = ticket.assignments.find(item => item.id === sourceAssignmentId)
+      if (!source || source.report?.state !== 'ready' || source.native?.state !== 'completed' ||
+        resumeThreadId && source.native.thread_id !== resumeThreadId) throw new UserError('notRetryable')
+    }
     if (!ticket.ended) {
       this.endAssignment(ticket, previous, 'retried')
       this.requeueUntaken(ticket, previous)
@@ -408,7 +422,10 @@ export class Tickets extends EnginePart {
     delete ticket.attention
     const next = this.newAssignment(ticket)
     next.reworkFeedback = feedback
-    if (resumeThreadId) next.resumeThreadId = resumeThreadId
+    if (session) next.reworkSession = session
+    if (session === 'new' && resumeThreadId) next.replacedThread = resumeThreadId
+    else if (resumeThreadId) next.resumeThreadId = resumeThreadId
+    if (sourceAssignmentId) next.resumeSourceId = sourceAssignmentId
     if (defer) next.deferred = true
     ticket.updatedAt = this.now()
     this.repo.tickets.save(ticket)

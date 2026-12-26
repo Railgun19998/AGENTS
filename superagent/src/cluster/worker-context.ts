@@ -4,11 +4,15 @@ import { z } from 'zod'
 import type { Store } from '../app/store.ts'
 import type { Reasoner } from '../executor/adapters/codex-reasoner.ts'
 import { extendHostEnvelope } from '../executor/adapters/host-envelope.ts'
-import { isApiRuntime } from './model.ts'
+import { rejectReference } from './verification-scope.ts'
+import { ClusterError, isApiRuntime } from './model.ts'
 import { TaskMemory } from './memory.ts'
 import { TaskDelivery } from './delivery.ts'
 import type { DeliveryArtifact, DeliveryOutput } from './delivery-model.ts'
 import { digest } from './engine.ts'
+import { currentTicket } from './continuity.ts'
+import { workerExecution } from './worker-continuation.ts'
+import { executionRecordsReasoner } from './execution-records.ts'
 
 export const WORKER_REPORT_ITEM_LIMIT = 3200
 export const WORKER_REPORT_TOTAL_LIMIT = 18000
@@ -62,11 +66,14 @@ function excerpt(text: string, budget: number) {
 }
 
 /** The dispatcher supplies live authorization; each page rechecks task, attempt, plan and exact source identity. */
-export function workerContextReasoner(store: Store, ticketId: string, assignmentId: string, live: () => void, adapter: Reasoner, inputs: DeliveryArtifact[]): Reasoner {
+export function workerContextReasoner(store: Store, ticketId: string, assignmentId: string, live: () => void, adapter: Reasoner, inputs: DeliveryArtifact[], references: DeliveryArtifact[] = [],
+  inspection?: { groupId: string; owner: string; secrets: string[] }): Reasoner {
+  if (inspection) adapter = executionRecordsReasoner(store, inspection.groupId, inspection.owner, live, adapter, inspection.secrets, { ticketId, assignmentId })
   // One wrapper per dispatch. Attachment tools re-enter run() and rebuild the authorized sources.
   // Retain only page ranges for the same frozen version, never its body or an authorization decision.
   const receipts = new Map<string, Source['read']>()
   const assigned = new Map(inputs.map(file => [file.id, file]))
+  const readable = new Map([...inputs, ...references].map(file => [file.id, file]))
   return { supportsSteering: adapter.supportsSteering, capabilities: adapter.capabilities,
     async run(role, input, schema, signal, configuration, session, observe) {
       session?.assertWork?.()
@@ -76,6 +83,7 @@ export function workerContextReasoner(store: Store, ticketId: string, assignment
         referenceFrozenSummaries(value)
         return adapter.run(role, JSON.stringify(value), schema, signal, configuration, session, observe)
       }
+      const reports = [...value.delivery_candidates ?? [], ...value.reference_artifacts ?? []]
       const sources = new Map<string, Source>(), delivery = new TaskDelivery(store, () => new Date().toISOString())
       const ticket = store.tickets.get(ticketId)!, group = store.cluster.groups.get(ticket.cluster!.taskGroupId)!
       const plan = store.cluster.plans.get(group.plan_id!)!, step = ticket.cluster!.supplement?.step ?? plan.steps.find(item => item.id === ticket.cluster!.stepId)!
@@ -83,9 +91,18 @@ export function workerContextReasoner(store: Store, ticketId: string, assignment
       function authorize() {
         signal.throwIfAborted(); live()
         const current = store.cluster.groups.get(group.id), attempt = store.tickets.get(ticketId)
-        if (!current || current.deleted_at || current.owner !== identity.owner || current.grant_id !== identity.grant || current.envelope_id !== identity.envelope
-          || store.cluster.plans.get(current.plan_id ?? '')?.hash !== identity.plan || !current.ticket_ids.includes(ticketId)
-          || attempt?.ended || attempt?.assignments.at(-1)?.id !== assignmentId)
+        const active = current?.plan_id && store.cluster.plans.get(current.plan_id)
+        if (!current || !active || current.deleted_at || current.owner !== identity.owner || !currentTicket(current, active.hash, attempt)
+          || attempt.ended || attempt.assignments.at(-1)?.id !== assignmentId)
+          throw new Error('工作项原文读取授权或版本已失效。')
+        if (current.grant_id === identity.grant && current.envelope_id === identity.envelope && active.hash === identity.plan) return
+        // live() has already rechecked the current and original grants. A retained attempt
+        // can finish reading its frozen inputs only if the visibility boundary is unchanged.
+        const execution = attempt.assignments.at(-1)?.native?.execution
+        const envelope = current.envelope_id && store.cluster.envelopes.get(current.envelope_id)
+        const updated = active.steps.find(row => row.id === step.id)
+        if (!execution || !envelope || !updated || !current.continuity?.[ticketId] ||
+          workerExecution(current, envelope, updated).visibility !== execution.visibility)
           throw new Error('工作项原文读取授权或版本已失效。')
       }
       authorize()
@@ -102,8 +119,14 @@ export function workerContextReasoner(store: Store, ticketId: string, assignment
       for (const dependency of value.dependencies ?? []) if (dependency.report !== undefined && dependency.ticket_id && dependency.assignment_id) {
         const text = JSON.stringify(dependency.report), original = register('dependency', `${dependency.ticket_id}@${dependency.assignment_id}`, text, () => {
           const source = store.tickets.get(dependency.ticket_id)
+          const current = store.cluster.groups.get(group.id)
+          const frozen = current?.pending_inputs?.includes(ticket.id) && current.continuity?.[ticket.id] &&
+            ticket.assignments.at(-1)?.input_reports?.some(item =>
+            item.ticket_id === dependency.ticket_id && item.assignment_id === dependency.assignment_id)
+          const report = source?.assignments.find(a => a.id === dependency.assignment_id)?.report
           if (!source?.cluster || source.cluster.taskGroupId !== group.id || !step.depends_on.includes(source.cluster.stepId)
-            || source.assignments.at(-1)?.id !== dependency.assignment_id || JSON.stringify(source.assignments.at(-1)?.report) !== text)
+            || !frozen && (!current?.ticket_ids.includes(source.id)
+              || source.assignments.at(-1)?.id !== dependency.assignment_id) || JSON.stringify(report) !== text)
             throw new Error('工作项依赖报告版本已变化。')
         })
         seen.set(hash(text), original)
@@ -113,7 +136,7 @@ export function workerContextReasoner(store: Store, ticketId: string, assignment
       const memoryReports = (value.memory?.recent ?? []).filter((row: any) => ['worker.report', 'handoff', 'file.handoff'].includes(row.kind))
       const rawReports: string[] = [
         ...(value.dependencies ?? []).filter((row: any) => row.report !== undefined).map((row: any) => JSON.stringify(row.report)),
-        ...(value.delivery_candidates ?? []).filter((row: any) => typeof row.report_text === 'string').map((row: any) => JSON.stringify(row.report_text)),
+        ...reports.filter((row: any) => typeof row.report_text === 'string').map((row: any) => JSON.stringify(row.report_text)),
         ...memoryReports.map((row: any) => JSON.stringify(row.content)),
       ]
       const projectAll = rawReports.reduce((sum, text) => sum + text.length, 0) > WORKER_REPORT_TOTAL_LIMIT
@@ -165,10 +188,10 @@ export function workerContextReasoner(store: Store, ticketId: string, assignment
           remaining -= JSON.stringify(dependency.report).length - JSON.stringify(projected).length
         } else remaining -= text.length
       }
-      for (const candidate of value.delivery_candidates ?? []) if (typeof candidate.report_text === 'string') {
-        const text = candidate.report_text, original = register('candidate', candidate.id, text, () => {
+      for (const candidate of reports) if (typeof candidate.report_text === 'string') {
+        const text = candidate.report_text, original = register(assigned.has(candidate.id) ? 'candidate' : 'reference', candidate.id, text, () => {
           const current = delivery.state(group.id).artifacts.find(item => item.id === candidate.id)
-          if (!current || assigned.get(candidate.id)?.sha256 !== current.sha256 || current.assignment_id !== candidate.assignment_id || current.sha256 !== candidate.sha256 || current.revision !== candidate.revision || hash(text) !== current.sha256
+          if (!current || readable.get(candidate.id)?.sha256 !== current.sha256 || current.assignment_id !== candidate.assignment_id || current.sha256 !== candidate.sha256 || current.revision !== candidate.revision || hash(text) !== current.sha256
             || Buffer.from(delivery.file(group.id, candidate.id, identity.owner).data, 'base64').toString('utf8') !== text)
             throw new Error('工作项冻结候选版本已变化或不匹配。')
         }, candidate)
@@ -212,7 +235,7 @@ export function workerContextReasoner(store: Store, ticketId: string, assignment
       referenceFrozenSummaries(value)
       const reportZone = (): string[] => [
         ...(value.dependencies ?? []).filter((row: any) => row.report !== undefined).map((row: any) => JSON.stringify(row.report)),
-        ...(value.delivery_candidates ?? []).filter((row: any) => row.report_original || typeof row.report_text === 'string').map((row: any) => row.report_original
+        ...reports.filter((row: any) => row.report_original || typeof row.report_text === 'string').map((row: any) => row.report_original
           ? JSON.stringify({ report_original: row.report_original, report_projection: row.report_projection }) : JSON.stringify(row.report_text)),
         ...memoryReports.map((row: any) => JSON.stringify(row.content)),
       ]
@@ -220,35 +243,52 @@ export function workerContextReasoner(store: Store, ticketId: string, assignment
         || zone.reduce((sum, text) => sum + text.length, 0) > WORKER_REPORT_TOTAL_LIMIT
       if (compact && overBudget(reportZone())) {
         // Explicit reuse may add up to 100 texts. Only remove hashes also present on the same version row.
-        for (const row of value.delivery_candidates ?? []) {
+        for (const row of reports) {
           if (row.report_original && row.report_original.sha256 === row.sha256) delete row.report_original.sha256
         }
       }
       if (overBudget(reportZone()))
         throw new Error('工作项报告投影和引用超过序列化预算，请分批交接原文；未发送不完整背景。')
-      const batch = compact || (value.delivery_candidates ?? []).filter((row: any) => row.report_original).length > 1
+      if (!sources.size && !assigned.size) return adapter.run(role, JSON.stringify(value), schema, signal, configuration, session, observe)
+      const batch = compact || reports.filter((row: any) => row.report_original).length > 1
       const envelope = extendHostEnvelope(schema, [z.toJSONSchema(readSchema), ...(batch ? [z.toJSONSchema(batchSchema)] : [])]), results: unknown[] = []
-      const protocol = [configuration.context_protocol, WORKER_ORIGINAL_PROTOCOL, batch && batchProtocol].filter(Boolean).join('\n')
+      // AGY pins context_protocol into immutable process rules. Original reads belong
+      // to this work turn's schema only. A peer answer on this session has neither
+      // the read action nor its instructions, and must retain the same static rules.
+      const originalProtocol = [WORKER_ORIGINAL_PROTOCOL, batch && batchProtocol].filter(Boolean).join('\n')
+      const agy = configuration.agent.runtime === 'antigravity_cli'
+      // The existing instruction field is resent after a rebind and deduplicated
+      // only after confirmed delivery on subsequent pages in this same session.
+      if (agy) value.instruction = [value.instruction, originalProtocol].filter(Boolean).join('\n')
+      const config = agy ? configuration : { ...configuration,
+        context_protocol: [configuration.context_protocol, originalProtocol].filter(Boolean).join('\n') }
       for (let round = 0; round < 128; round++) {
         authorize()
         if (round) session?.assertWork?.()
         const result = await adapter.run(role, JSON.stringify({ ...value, worker_original_results: results }), envelope.schema, signal,
-          { ...configuration, context_protocol: protocol }, session, observe)
+          config, session, observe)
         authorize()
         const output = envelope.value(result.output), action = readSchema.safeParse(output)
         const pages = action.success ? [action.data] : batch ? batchSchema.safeParse(output).data?.pages : undefined
         if (!pages) {
           if (output && typeof output === 'object' && ['read_worker_original', 'read_worker_originals'].includes((output as any).action))
             throw new Error('工作项原文分页请求无效或超过预算。')
-          const submission = (output as { delivery?: DeliveryOutput } | undefined)?.delivery
+          const report = output as { state?: string; delivery?: DeliveryOutput } | undefined
+          const submission = report?.delivery
+          const partial = report?.state === 'blocked' || report?.state === 'failed'
           const passed = new Set<string>()
           for (const check of submission?.checks ?? []) {
+            rejectReference(step, check.artifact_id)
             const allowed = assigned.get(check.artifact_id)
-            if (!allowed || allowed.sha256 !== check.sha256) throw new Error('工作项验收引用没有当前计划的交接授权或版本不匹配。')
-            if (check.status === 'passed') passed.add(check.artifact_id)
+            // Keep a mismatched digest for diagnosis only when the target is assigned.
+            // captureReview quarantines the row and any scenario that cites this input.
+            if (!allowed || !partial && allowed.sha256 !== check.sha256)
+              throw new ClusterError(409, allowed ? 'verification_version_conflict' : 'verification_scope', '工作项验收引用没有当前计划的交接授权或版本不匹配。')
+            if (check.status === 'passed' && allowed.sha256 === check.sha256) passed.add(check.artifact_id)
           }
           for (const scenario of submission?.scenarios ?? []) for (const id of scenario.artifact_ids) {
-            if (!assigned.has(id)) throw new Error('工作项场景没有当前计划的交接授权。')
+            rejectReference(step, id)
+            if (!assigned.has(id)) throw new ClusterError(409, 'verification_scope', '工作项场景没有当前计划的交接授权。')
             if (scenario.status === 'passed') passed.add(id)
           }
           for (const id of passed) {

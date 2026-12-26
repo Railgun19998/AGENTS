@@ -42,6 +42,30 @@ export function inlineDelivery(files: ModelAttachment[] = []): AttachmentDeliver
 export class NativeSessionMismatch extends Error {
   constructor() { super('原生会话编号不匹配。') }
 }
+/** Only a load RPC for the exact requested session can attest to this. */
+export class NativeSessionUnavailable extends Error {
+  constructor(readonly thread: string) {
+    super('原生运行时确认无法加载指定会话，本次未发送工作项内容。')
+  }
+}
+
+/** Match complete protocol errors, never arbitrary diagnostics, message fragments or model output. */
+export function missingNativeSession(error: { code?: unknown; message?: unknown; data?: unknown }, thread: string, kind: 'session' | 'thread') {
+  if (!thread.trim() || typeof error.message !== 'string' || typeof error.code !== 'number' ||
+    ![404, -32601, -32000, -32002, -32600, -32602, -32603].includes(error.code)) return false
+  // Unknown provider details can contradict a generic "not found" (e.g. access denied).
+  // Only an optional echo of the requested ID is unambiguous here.
+  if (error.data != null && (typeof error.data !== 'object' || Array.isArray(error.data) ||
+    Object.entries(error.data).some(([key, value]) => key !== kind + 'Id' || value !== thread))) return false
+  if (error.code === -32601 && error.data == null &&
+    ['method not found', 'method not found: ' + kind + (kind === 'thread' ? '/resume' : '/load')].includes(error.message.trim().toLowerCase().replace(/\.$/, ''))) return true
+  const reason = error.message.trim().replace(/\.$/, '')
+  if ((kind === 'thread' ? /^thread not found$/i : /^(?:session|conversation) not found$/i).test(reason)) return true
+  const match = kind === 'thread'
+    ? /^(?:no rollout found for thread id|thread not found):? (\S+)$/i.exec(reason)
+    : /^(?:session|conversation) not found:? (\S+)$/i.exec(reason)
+  return match?.[1] === thread
+}
 /** Only a host-side setup check can attest that the prompt has not been submitted. */
 export class BeforePromptTimeout extends Error {
   constructor(message: string, readonly startupRetryHandled = false) { super(message) }
@@ -71,14 +95,23 @@ export interface NativeSession {
   purpose?: 'master_readonly'
   /** Host-owned file observation is finalized even when the native call fails. */
   finish_files?: () => import('../../cluster/file-changes.ts').FileChangeSummary | undefined
-  /** Chat-only restriction; formal work retains its existing runtime policy. */
+  /** Chat/readonly profile selector. Also determines the native refusal envelope. */
   no_subagents?: boolean
+  /** Host-only dispatch policy. Keep the approved worker binding, profile and output protocol. */
+  formal_worker?: true
   permission_mode?: import('../../cluster/workflow-permissions.ts').PermissionMode
   directory: string
   read_only: boolean
   network_access: boolean
   environment?: ProjectEnvironment
+  /** Same grant and identity as the original worker. No separate output repair calls. */
+  effective_plan?: string
+  peer_answer?: true
+  /** Bounded application-managed API conversation for the same approved worker only. */
+  api_history?: { thread?: string; messages: { role: 'user' | 'assistant'; content: string }[] }
   resumed_thread?: string
+  /** On an explicitly authorized replacement, the old identity must not be returned as fresh. */
+  fresh_from_thread?: string
   /** Third argument comes from the invocation's confirmed session, never the tool payload. */
   event(type: string, data: Record<string, unknown>, thread_id?: string): void
   request(method: string, params: Record<string, unknown>): Promise<unknown>

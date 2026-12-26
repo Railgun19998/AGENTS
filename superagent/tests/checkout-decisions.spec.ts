@@ -1,0 +1,121 @@
+/** Real dispatcher, effects and store. Only the three agents' model replies are scripted. */
+import { afterEach, expect, it } from 'vitest'
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { Orchestrator } from '../src/cluster/orchestrator.ts'
+import { deliveryHost, deliveryIdentity, decideDelivery } from './fixtures/task-delivery.ts'
+import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
+import type { PlanStep } from '../src/cluster/model.ts'
+import { TaskDelivery } from '../src/cluster/delivery.ts'
+
+const closers: (() => Promise<void>)[] = []
+afterEach(async () => { for (const close of closers.splice(0)) await close() })
+const response = (output: unknown, thread_id = 'master') => ({ output, thread_id, turn_id: crypto.randomUUID() })
+const steps: PlanStep[] = [
+  ...['discount', 'shipping'].map(id => ({ id, role: 'executor', title: id, acceptance: id, depends_on: [],
+    write_paths: [id + '.py'], output_files: [id + '.py'] })),
+  { id: 'joint', role: 'verifier', title: '联合验收', acceptance: '业务和协作回执', depends_on: ['discount', 'shipping'],
+    acceptance_items: [{ id: 'overlap', outcome: '复核并行及成员交流记录' }],
+    input_files: ['discount', 'shipping'].map(from_step => ({ from_step, path: from_step + '.py' })), write_paths: [] },
+]
+async function checkout(status: string, decide?: (context: any, dir: string) => object) {
+  const calls: string[] = [], contexts: any[] = []
+  const h = deliveryHost({ async run(role, input, schema, signal, config, session) {
+    const ctx = JSON.parse(input), step = ctx.work_item.id
+    calls.push(step)
+    const thread = session!.resumed_thread ?? step
+    if (role === 'verifier') {
+      const candidates = ctx.delivery_candidates, first = !ctx.rework_feedback
+      return response({ state: 'ready', summary: '原始独立报告，不改变开发成果', delivery: { files: [],
+        checks: candidates.map(({ id, sha256 }: any) => ({ artifact_id: id, sha256, status: 'passed', method: 'run', evidence: 'ok' })),
+        scenarios: [{ item_id: 'overlap', artifact_ids: candidates.map((c: any) => c.id), status: first ? status : 'passed',
+          environment: 'real', method: '比对回执', input: '两工单', expected: '独立会话', actual: first ? status : '复测通过',
+          cases: 1, reproduce: '读取事件', untested: '无', ...(!first && { resolution: '复核真实运行回执' }) }] } }, thread)
+    }
+    writeFileSync(join(session!.directory, step + '.py'), step + '=' + (ctx.rework_feedback ? 2 : 1))
+    return response({ state: 'ready', summary: step, delivery: { files: [{ path: step + '.py', name: step }], checks: [] } }, thread)
+  } })
+  const master: Reasoner = { async run(role, input) {
+    const ctx = JSON.parse(input)
+    contexts.push(ctx)
+    const output = decide!(ctx, h.directory)
+    return response({ response: { reply: '只交付程序，协作问题详见独立报告。', ...(ctx.purpose === 'task_message' ? { forward: null } : { questions: [] }), ...output } })
+  } }
+  const orchestrator = decide && new Orchestrator(h.store, h.engine, master, master, h.effects, undefined, h.dispatcher)
+  closers.push(async () => { orchestrator?.close(); await h.close() })
+  const id = h.prepare(steps, undefined, ['native'], 2).task.id
+  h.effects.start(); await h.effects.idle()
+  const read = () => h.engine.taskGroup(id, 'local-owner')
+  return { ...h, id, calls, contexts, read, orchestrator }
+}
+
+it.each(['passed', 'pending', 'failed', 'not_applicable'])('a %s joint finding is neither a work order nor a delivery', async status => {
+  const h = await checkout(status)
+  const detail = h.read()
+  expect(detail.task.stage, detail.task.blocker).toBe('verifying')
+  expect(detail.delivery!.manifest).toBeUndefined()
+  expect(detail.delivery!.receipts?.[0]?.raw_report?.delivery?.scenarios?.[0]?.status).toBe(status)
+  expect(h.calls.sort()).toEqual(['discount', 'joint', 'shipping'])
+  expect(detail.events.some(e => e.type === 'execution.rework')).toBe(false)
+})
+
+it('binds one controller turn, preserves a failed scenario and does not claim a pass', async () => {
+  const h = await checkout('failed', ctx => ({ control: 'deliver_with_issues', artifact_ids: ctx.current_artifacts.slice(0, 1) }))
+  const detail = h.read()
+  expect(h.contexts.map(c => c.stage)).toEqual(['verifying'])
+  expect(detail.task.stage, JSON.stringify(detail.events.slice(-4))).toBe('completed')
+  expect(detail.delivery!.manifest).toMatchObject({ verification: 'reported', master_decision: { action: 'deliver_with_issues' } })
+  expect(detail.delivery!.manifest!.artifact_ids).toHaveLength(1)
+  expect(detail.delivery!.scenarios?.[0]?.status).toBe('failed')
+  expect(detail.grant?.revoked_at).toBeTruthy()
+  h.orchestrator!.recover()
+  await h.effects.idle()
+  expect(h.contexts).toHaveLength(1)
+})
+
+it('takes no action on a changed file during decision', async () => {
+  const h = await checkout('passed', (_, dir) => {
+    writeFileSync(join(dir, 'shipping.py'), 'shipping=77')
+    return { control: 'deliver' }
+  })
+  expect(h.contexts).toHaveLength(1)
+  expect(h.read().task.stage).toBe('verifying')
+  expect(h.read().delivery!.manifest).toBeUndefined()
+  expect(h.read().grant!.revoked_at).toBeUndefined()
+})
+
+it('runs only named rework and retest once after an unattributed joint failure', async () => {
+  const h = await checkout('failed', ctx => ctx.automation?.reworks ? { control: 'deliver' } : {
+    control: 'rework_steps', targets: [{ step_id: 'shipping', instruction: '调整运费' }, { step_id: 'joint', instruction: '复验联动' }],
+  })
+  const end = h.read()
+  expect(h.calls.slice(2), JSON.stringify(end.events.slice(-4))).toEqual(['joint', 'shipping', 'joint'])
+  expect(end.delivery!.scenarios!.map(s => s.status)).toEqual(['failed', 'passed'])
+  expect(end.task.stage, end.task.blocker).toBe('completed')
+  expect(end.task.automation?.[end.plan!.hash]?.reworks).toBe(1)
+})
+
+it('lets a controller ask first, then resume the decision on a user reply', async () => {
+  const h = await checkout('pending', ctx => ctx.purpose === 'task_message' ? { control: 'deliver_with_issues' } : { control: null })
+  expect(h.read().task.stage).toBe('verifying')
+  h.orchestrator!.message(h.id, { text: '保留待验证项并交付报告。' }, deliveryIdentity())
+  await h.effects.idle()
+  expect(h.read().task.stage, JSON.stringify(h.read().events.slice(-3))).toBe('completed')
+  expect(h.read().delivery!.scenarios![0]!.status).toBe('pending')
+  expect(h.contexts).toHaveLength(2)
+})
+
+it('authenticates the current receipt and rejects a stale decision, a missing receipt and a revoked grant', async () => {
+  const h = await checkout('failed')
+  const t = h.read().task
+  const basis = new TaskDelivery(h.store, () => '').decisionBasis(t)
+  const state = h.store.cluster.deliveries.get(t.id)!
+  state.receipts = []
+  h.store.cluster.deliveries.save(t.id, state)
+  expect(() => h.engine.deliverTask(t.id, t.version, { basis, action: 'deliver', explanation: 'ok', at: 'now',
+    thread_id: 'master', turn_id: '1' }, undefined, deliveryIdentity())).toThrow('变化')
+  expect(() => decideDelivery(h, t.id)).toThrow('真实报告')
+  h.store.cluster.grants.revoke(t.grant_id!, 'now')
+  expect(() => decideDelivery(h, t.id)).toThrow('授权')
+  expect(h.read().delivery!.manifest).toBeUndefined()
+})
