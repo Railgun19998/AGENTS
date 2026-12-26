@@ -47,6 +47,8 @@ export interface PlanStep {
   acceptance_items?: AcceptanceItem[]
   /** Additional gates for capabilities needed by this particular dependent step. */
   requires_acceptance?: string[]
+  /** One approved verification round only. IDs name direct dependencies, never processes. */
+  release_after_verification?: string[]
   depends_on: string[]
   references?: HistoryReference[]
   /** Exact historical versions explicitly included in this plan; acceptance must be repeated. */
@@ -59,7 +61,7 @@ export interface PlanStep {
   write_paths?: string[]
 }
 /** Use the same approved terms in previews, revision comparisons and work item summaries. */
-export function acceptanceText(step: Pick<PlanStep, 'acceptance' | 'acceptance_items' | 'requires_acceptance'>): string {
+export function acceptanceText(step: Pick<PlanStep, 'acceptance' | 'acceptance_items' | 'requires_acceptance' | 'release_after_verification'>): string {
   const lines = [step.acceptance]
   for (const item of step.acceptance_items ?? []) {
     const environment = item.required_environment === 'device' ? ' · 真机' : item.required_environment === 'real' ? ' · 真实环境' : ''
@@ -68,6 +70,8 @@ export function acceptanceText(step: Pick<PlanStep, 'acceptance' | 'acceptance_i
     lines.push(`${item.id} · ${item.outcome}${environment}（${timing}）`)
   }
   if (step.requires_acceptance?.length) lines.push('启动前须实测通过 ' + step.requires_acceptance.join('、'))
+  if (step.release_after_verification?.length)
+    lines.push('宿主将在验收结束后释放空闲进程 · ' + step.release_after_verification.join('、') + '（仅本轮，保留会话历史）')
   return lines.join('\n')
 }
 export function writePaths(step: PlanStep, readOnly = false): string[] {
@@ -340,6 +344,7 @@ export function taskStatus(task: TaskGroup): string {
 
 /** All writes are called inside the SAME repository transaction as native Ticket mutations. */
 export interface ClusterRepository {
+  peerPending?(assignmentId: string): boolean
   legacyTransfers?(id: string, owner: string): { text: string; users: string[] }[]
   /** Read-only access to existing ordinary conversations for scoped memory references. */
   conversations?: { get(id: string): import('./conversations.ts').Conversation | undefined }
@@ -352,6 +357,7 @@ export interface ClusterRepository {
   approvals: { add(approval: StageApproval): void; list(groupId: string): StageApproval[] }
   grants: { get(id: string): ExecutionGrant | undefined; add(grant: ExecutionGrant): void; revoke(id: string, at: string): void }
   events: { add(event: Omit<ClusterEvent, 'seq'>): void; list(afterSeq: number, groupId?: string, limit?: number): ClusterEvent[]
+    processHistory?(groupId: string): ClusterEvent[]
     recent(groupId: string, limit?: number): ClusterEvent[]; lastSeq(groupId?: string): number }
   commands: { get(actor: string, key: string): { hash: string; result: TaskGroupDetail } | undefined
     add(actor: string, key: string, hash: string, result: TaskGroupDetail): void }

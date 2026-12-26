@@ -4,6 +4,7 @@ import { boundBase, executionBoundary, mergeRevision, revisionImpact } from './p
 import { pathsOverlap, projectFileScope } from './file-handoff.ts'
 import { writePaths } from './model.ts'
 import { currentTicket, sameWorkItem, ticketPlan } from './continuity.ts'
+import { verificationProcesses } from './worker-process.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { win32 } from 'node:path'
 import type { Repositories } from '../core/ports.ts'
@@ -340,6 +341,11 @@ export class ClusterCommands {
     if (scope.tools.includes('native-read-only') && plan.steps.some(step => step.write_paths?.length || step.output_files?.length))
       throw new ClusterError(409, 'tool_scope', '只读范围与写入或文件交付要求冲突。')
     const bindings = this.execution?.prepare(plan, scope)
+    for (const target of plan.steps.flatMap(step => step.release_after_verification ?? [])) {
+      const runtime = bindings?.find(b => b.step_id === target)?.configuration.agent.runtime
+      if (!runtime || isApiRuntime(runtime))
+        throw new ClusterError(409, 'release_target_unavailable', '该工作项没有可独立释放的原生进程，请核对验收要求：' + target)
+    }
     if (bindings) checkPlanReviewers(plan.steps, this.delivery.state(id).artifacts, bindings)
     const envelope: ExecutionEnvelope = { id: randomUUID(), task_group_id: id, plan_hash: plan.hash, created_at: this.now(),
       hash: digest({ task_group_id: id, plan_hash: plan.hash, ...scope, ...bindings ? { bindings } : {} }), ...scope, ...bindings ? { bindings } : {} }
@@ -1079,7 +1085,9 @@ export class ClusterCommands {
     return this.command(identity, 'master-delivery:' + id, { version, decision, selection }, () => {
       const group = this.require(id, identity.actor)
       this.check(group, version, ['verifying'])
-      const { envelope } = this.currentAuthority(group)
+      const { plan, envelope } = this.currentAuthority(group)
+      if (decision.action === 'deliver' && verificationProcesses(this.repo, group, plan).some(r => !r.exit_confirmed))
+        throw new ClusterError(409, 'delivery_not_ready', '计划要求核实的工作进程尚缺退出回执，不能按全部通过交付。')
       if (!['deliver', 'deliver_with_issues'].includes(decision.action) || !decision.explanation?.trim() ||
         !decision.thread_id || !decision.turn_id || group.pending_inputs?.length)
         throw new ClusterError(409, 'invalid_control', '缺少有效总控决定或执行记录。')

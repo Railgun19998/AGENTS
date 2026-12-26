@@ -9,6 +9,8 @@ import { currentTicket, executionPlan } from './continuity.ts'
 import { revisionEndStates } from './plan-history.ts'
 import { ClusterError, independentVerification, type ClusterEvent, type PlanRevision, type TaskGroup } from './model.ts'
 import { redactValue } from './redaction.ts'
+import { peerEvidence } from './peer-evidence.ts'
+import { processEvidence } from './worker-process.ts'
 
 const kind = z.enum(['attempts', 'sessions', 'peers', 'artifacts', 'inputs', 'rework', 'verification', 'plans'])
 const criteria = z.object({
@@ -31,7 +33,9 @@ const budgetError = { error: 'records_budget', message: '本轮查询超过预�
 type Query = z.infer<typeof query>
 type RecordStore = Pick<Store, 'db' | 'cluster'>
 type Worker = { ticketId: string; assignmentId: string }
-const protocol = '按需用 read_execution_records 查本任务。kind 可一次列至多4类，如 ["attempts","peers"]，本轮共8类次。按 step_id、ticket_id、实际版本 revision 筛选，artifacts、inputs、verification 可按 artifact_id 追溯。detail=true 展开原文，按各自 next 单类续读。记录仅供查证，缺失则无法确认。'
+const protocol = '按需用 read_execution_records 查本任务。kind 可一次列至多4类，如 ["attempts","peers"]，本轮共8类次。按 step_id、ticket_id、revision 筛选，artifacts、inputs、verification 可按 artifact_id 追溯。detail=true 展开原文，按各自 next 单类续读。' +
+  'peers 按问答发生版查，sessions 按实际执行版查，继承工单可只给 ticket_id。逐问以 peers 的 resumption=confirmed、原线程和新 turn_id 核实接续，original 单独不足。continued 为常驻复用，restored 为重新加载，证明退出后恢复还需旧实例退出记录。' +
+  '同一 process_instance 共用退出回执，resident 表示空闲驻留待释放，active 仍在使用，只有 exit_confirmed=true 证明已退出。unknown 或缺证保留未验证，失败如实报告。'
 const denied = () => new ClusterError(403, 'execution_records_scope', '本次执行记录的查询权限已失效。')
 
 function scope(store: RecordStore, id: string, owner: string) {
@@ -107,8 +111,8 @@ function planRecords(store: RecordStore, group: TaskGroup, plans: PlanRevision[]
     applied_at: applied.find(e => e.data.hash === p.hash)?.at,
     ...request.detail && { goal: p.goal, changes: p.changes, prior_tickets: p.prior_tickets, inherited_tickets: p.inherited_tickets,
       created_tickets: origins.filter(t => t.hash === p.hash).map(t => ({ step_id: t.step, ticket_id: t.id })),
-      steps: p.steps.filter(s => !request.step_id || s.id === request.step_id).map(({ id, role, title, acceptance, depends_on }) =>
-        ({ id, role, title, acceptance, depends_on })) },
+      steps: p.steps.filter(s => !request.step_id || s.id === request.step_id).map(({ id, role, title, acceptance, depends_on, release_after_verification }) =>
+        ({ id, role, title, acceptance, depends_on, release_after_verification })) },
   }))
 }
 
@@ -148,11 +152,19 @@ function records(store: RecordStore, group: TaskGroup, request: Query, verifier:
     const scopes = new Map(store.db.prepare("SELECT value ->> '$.hash' hash, value ->> '$.plan_hash' plan FROM cluster_envelope WHERE value ->> '$.task_group_id'=?")
       .all(group.id).map(row => [String(row.hash), byHash.get(String(row.plan))]))
     let effective: PlanRevision | undefined
-    for (const { seq, type, at, data: d } of events(store, group.id, [...eventKinds[kind], 'approval.approved'])) {
+    const kinds = [...eventKinds[kind], 'approval.approved']
+    if (kind === 'peers') kinds.push('native.peer_audit', 'native.session.turn', 'native.session.released')
+    const timeline = events(store, group.id, kinds)
+    const peer = kind === 'peers' ? peerEvidence(timeline) : undefined
+    const processStatus = kind === 'peers' || kind === 'sessions'
+      ? processEvidence(store, group.id, timeline, tickets, attemptRevision) : undefined
+    for (const event of timeline) {
+      const { seq, type, at, data: d } = event
       if (type === 'approval.approved') {
         if (d.stage === 'execution') effective = scopes.get(String(d.hash))
         continue
       }
+      if (!eventKinds[kind].includes(type)) continue
       const eventPlan = typeof d.plan_id === 'string' ? byId.get(d.plan_id) : effective
       const eventRevision = eventPlan?.revision ?? null
       if (kind === 'rework') {
@@ -168,10 +180,20 @@ function records(store: RecordStore, group: TaskGroup, request: Query, verifier:
       const actual = kind !== 'sessions' || preflight ? eventRevision : item.execution_revision
       if (!inVersion(actual)) continue
       const base = { seq, type, at, ...item, revision: actual, execution_revision: preflight ? null : item.execution_revision, assignment_id: d.assignment_id }
-      if (kind === 'peers' && recipient) output.push({ ...base, agent_id: d.agent_id, recipient: identity(recipient, d.recipient_assignment_id),
-        recipient_agent_id: d.recipient_agent_id, recipient_assignment_id: d.recipient_assignment_id, question_id: d.question_id,
-        mode: d.mode, ...detail && { text: d.text, agent_name: d.agent_name, recipient_name: d.recipient_name } })
+      if (kind === 'peers' && recipient) {
+        const other = identity(recipient, d.recipient_assignment_id)
+        const answering = type === 'collaboration.peer_unavailable' ? recipient : ticket
+        const attempt = answering.assignments.find(a => a.id === (answering === ticket ? d.assignment_id : d.recipient_assignment_id))
+        const evidence = attempt && eventPlan && item.execution_revision && other.execution_revision ? peer?.(event, attempt) : undefined
+        output.push({ ...base, agent_id: d.agent_id, recipient: other,
+          recipient_agent_id: d.recipient_agent_id, recipient_assignment_id: d.recipient_assignment_id, question_id: d.question_id,
+          mode: d.mode, ...evidence,
+          ...evidence?.resumption && attempt && processStatus?.(answering, attempt.id, evidence.thread_id, evidence.process_instance, event),
+          ...detail && { text: d.text, agent_name: d.agent_name, recipient_name: d.recipient_name } })
+      }
       if (kind === 'sessions') output.push({ ...base, thread_id: d.thread_id, turn_id: d.turn_id, resumption: d.resumption,
+        ...((type === 'native.session.started' || type === 'native.session.turn') && item.execution_revision &&
+          processStatus?.(ticket, d.assignment_id, d.thread_id, d.process_instance, event)),
         ...(type === 'native.session.released' && { runtime: d.runtime, process_instance: d.process_instance, exit_confirmed: d.exit_confirmed }),
         ...(type === 'native.rework_switched' && { from: d.from, to: d.to }),
         source_ticket_id: d.source_ticket_id, source_assignment_id: d.source_assignment_id, session_action: d.session_action,

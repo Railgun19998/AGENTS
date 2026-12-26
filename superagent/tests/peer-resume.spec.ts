@@ -6,6 +6,7 @@ import { CodexReasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import { NativeSessionUnavailable } from '../src/executor/adapters/native-session.ts'
 import type { ReasoningConfiguration } from '../src/cluster/configuration-model.ts'
 import { decideDelivery, deliveryHost, deliveryIdentity } from './fixtures/task-delivery.ts'
+import { readExecutionRecords } from '../src/cluster/execution-records.ts'
 
 // Exercise the resume RPC on real stdio without an account or network.
 const server = `
@@ -170,7 +171,23 @@ it.each(['twice', 'memory boundary', 'old binding conflict', 'second conflict', 
       const replies = h.store.cluster.events.list(0, task, 1000).filter(e => e.type === 'collaboration.peer_reply')
       expect(replies).toHaveLength(mode === 'twice' ? 2 : ['second conflict', 'memory boundary'].includes(mode) ? 1 : 0)
       if (mode === 'memory boundary') expect(answers[0]).toMatchObject({ effective: active.plan!.hash })
-      if (mode === 'twice') expect(notes).toEqual([expect.stringContaining('答疑结果1'), expect.stringContaining('答疑结果2')])
+      if (mode === 'twice') {
+        expect(notes).toEqual([expect.stringContaining('答疑结果1'), expect.stringContaining('答疑结果2')])
+        const audits = h.store.cluster.events.list(0, task, 1000).filter(e => e.type === 'native.peer_audit')
+        expect(audits).toHaveLength(2)
+        for (const verifier of [true, false]) {
+          const items = readExecutionRecords(h.store, task, active.task.owner, { action: 'read_execution_records',
+            kind: 'peers', revision: active.plan!.revision, ticket_id: shipping }, [], verifier).items as Record<string, unknown>[]
+          const answers = items.filter(item => item.type === 'collaboration.peer_reply')
+          expect(answers).toMatchObject(audits.map(({ seq, data }) => ({
+            revision: active.plan!.revision, execution_revision: 1, audit_seq: seq, question_id: data.question_id,
+            thread_id: 'shipping-thread', original_turn_id: original.native!.turn_id, turn_id: data.turn_id,
+            resumption: 'confirmed', session_action: 'unknown', process_state: 'unknown',
+          })))
+          expect(new Set(answers.map(a => a.turn_id)).size).toBe(2)
+          expect(JSON.stringify(items)).not.toMatch(/答疑结果|process_instance|exit_confirmed/)
+        }
+      }
       expect(h.store.tickets.get(shipping)!.assignments[0]!.native!.execution).toEqual(original.native!.execution)
       expect(h.store.cluster.grants.get(initial.grant!.id)!.revoked_at).toBeTruthy()
     } finally { await h.close() }

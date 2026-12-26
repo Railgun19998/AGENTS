@@ -182,11 +182,12 @@ export function PlanChanges({ detail, plan }: { detail: ReviewData; plan: PlanRe
       const fields = []
       for (const [key, name] of [['title', '步骤'], ['phase', '阶段'], ['role', '角色'], ['agent_id', '成员'], ['depends_on', '依赖'], ['acceptance', '验收'],
         ['duty', '工作职责'], ['exclusive_resources', '独占资源'], ['acceptance_items', '验收场景'], ['requires_acceptance', '启动条件'],
+        ['release_after_verification', '验收后释放'],
         ['input_files', '输入'], ['output_files', '输出'], ['write_paths', '写入'], ['reuse_artifact_ids', '复用'], ['reference_artifact_ids', '参考资料'], ['references', '历史引用']] as const) {
         // A legacy plan can name only a role. Compare the member that was actually authorized.
         const a = key === 'agent_id' ? old.agent_id ?? initial?.agent.id : old[key]
         const b = key === 'agent_id' ? step.agent_id ?? next?.agent.id : step[key]
-        if (key === 'reference_artifact_ids' || key === 'reuse_artifact_ids' ? diff(a ?? [], b ?? []) : diff(a, b)) {
+        if (key === 'reference_artifact_ids' || key === 'reuse_artifact_ids' || key === 'release_after_verification' ? diff(a ?? [], b ?? []) : diff(a, b)) {
           fields.push(name)
           add(step.id + ' ' + name, a, b)
         }

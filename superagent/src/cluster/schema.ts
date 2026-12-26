@@ -49,6 +49,11 @@ const acceptanceItem = z.object({
   id: acceptanceId, outcome: text(2000), required_environment: z.enum(['real', 'device']).optional(),
   defer: z.object({ condition: text(1000), owner: text(100), due_step: text(64) }).strict().optional(),
 }).strict()
+// Empty lists from structured output must not change an existing step or its approval fingerprint.
+function normalizeRelease<T extends { release_after_verification?: string[] }>(steps: T[]) {
+  for (const step of steps) if (!step.release_after_verification?.length) delete step.release_after_verification
+  return steps
+}
 export const PlanSchema = z.object({ expected_version: version, ...business.partial().shape, steps: z.array(z.object({
   phase: text(120).optional(), id: text(64).regex(/^[a-zA-Z0-9_-]+$/), role: AgentRoleSchema, agent_id: text(100).optional(), title: text(300), acceptance: text(4000),
   duty: z.literal('document').optional(),
@@ -58,13 +63,14 @@ export const PlanSchema = z.object({ expected_version: version, ...business.part
   depends_on: z.array(text(64)).max(50),
   acceptance_items: z.array(acceptanceItem).max(100).optional(),
   requires_acceptance: z.array(acceptanceId).max(100).optional(),
+  release_after_verification: z.array(text(64)).max(50).optional(),
   references: z.array(HistoryReferenceSchema).max(6).optional(),
   reuse_artifact_ids: z.array(text(100)).max(100).refine(ids => new Set(ids).size === ids.length, '复用成果编号不能重复').optional(),
   reference_artifact_ids: z.array(text(100)).max(100).refine(ids => new Set(ids).size === ids.length, '历史参考编号不能重复').optional(),
   input_files: z.array(z.object({ path: text(1024), from_step: text(64) }).strict()).max(24).optional(),
   output_files: z.array(text(1024)).max(24).optional(),
   write_paths: z.array(text(1024)).max(64).optional(),
-}).strict()).min(1).max(50), execution: ExecutionProposalSchema.optional() }).strict().superRefine(({ steps, execution }, ctx) => {
+}).strict()).min(1).max(50).overwrite(normalizeRelease), execution: ExecutionProposalSchema.optional() }).strict().superRefine(({ steps, execution }, ctx) => {
   const byId = new Map(steps.map(step => [step.id, step]))
   if (byId.size !== steps.length) ctx.addIssue({ code: 'custom', message: '步骤编号不能重复', path: ['steps'] })
   const visiting = new Set<string>(), visited = new Set<string>()
@@ -81,7 +87,15 @@ export const PlanSchema = z.object({ expected_version: version, ...business.part
   const products = [...new Set([...declared.values()].flatMap(list => list ?? []))]
   const owners = new Set(steps.map(step => step.agent_id ?? step.role))
   const itemSources = new Map<string, string>()
+  const releaseTargets = new Set<string>()
   for (const [index, step] of steps.entries()) {
+    for (const [i, id] of (step.release_after_verification ?? []).entries()) {
+      const target = byId.get(id)
+      if (!independentVerification(step) || !target || target.role === 'verifier' || !step.depends_on.includes(id) || releaseTargets.has(id))
+        ctx.addIssue({ code: 'custom', message: '只有独立验收步骤可指定释放直接依赖的非验证工作项，各目标在计划内只能声明一次',
+          path: ['steps', index, 'release_after_verification', i] })
+      releaseTargets.add(id)
+    }
     if (step.duty && [...ROLES, 'planner', 'reporter'].includes(step.role))
       ctx.addIssue({ code: 'custom', message: '仅自定义文档制作角色可声明文档职责', path: ['steps', index, 'duty'] })
     if (step.reference_artifact_ids?.some(id => step.reuse_artifact_ids?.includes(id)))
@@ -194,7 +208,7 @@ export const PlanningOutputSchema = z.object({ title: GeneratedPlanSchema.shape.
   input_files: PlanSchema.shape.steps.element.shape.input_files.unwrap(),
   output_files: PlanSchema.shape.steps.element.shape.output_files.unwrap(),
   write_paths: PlanSchema.shape.steps.element.shape.write_paths.unwrap(),
-})).min(1).max(50) }).strict()
+})).min(1).max(50).overwrite(normalizeRelease) }).strict()
 /** New plans explicitly declare their network scope. Only ordinary planning renders visual blocks. */
 const formalOutput = PlanningOutputSchema.extend({ ...business.shape,
   execution: ExecutionProposalSchema.extend({ network_access: z.boolean() }) })

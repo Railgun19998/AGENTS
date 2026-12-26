@@ -401,10 +401,14 @@ export class NativeDispatcher {
           assignment.native.switched ??= { from: assignment.replacedThread, at: new Date().toISOString() }
         }
         assignment.native.thread_id = data.thread_id
-        if (started && !isApiRuntime(assignment.native.runtime)) {
-          assignment.native.session_action = assignment.replacedThread || assignment.freshAfter ? 'switched'
-            : !assignment.resumeThreadId ? 'new' : data.resident === true ? 'continued' : 'restored'
-          data = { ...data, session_action: assignment.native.session_action }
+        if (!isApiRuntime(assignment.native.runtime)) {
+          if (started) {
+            assignment.native.session_action = assignment.replacedThread || assignment.freshAfter ? 'switched'
+              : !assignment.resumeThreadId ? 'new' : data.resident === true ? 'continued' : 'restored'
+            data = { ...data, session_action: assignment.native.session_action }
+          } else if (data.process_instance && typeof data.resident === 'boolean') {
+            data = { ...data, session_action: data.resident ? 'continued' : 'restored' }
+          }
         }
         assignment.native.state = 'running'
         if (!assignment.resumeThreadId && ticket.assignments.length > 1) assignment.native.resumption = 'fresh'

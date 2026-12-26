@@ -1,5 +1,13 @@
 # 007 Architecture
 
+## Peer answers and native process receipts, 2026-12-27
+
+The host joins an original answer to its question and audit before pagination. A confirmed answer has the original thread, a distinct answer turn and matching participants. The query keeps the original assignment turn separately. Peer records use the revision of the exchange. Session records use the revision in which the assignment ran. Older data can prove continuity while leaving the process and the reuse method unknown.
+
+Each native pool entry gets an opaque instance ID at creation. A warm turn keeps it. A new child gets a new ID even when it restores the same thread. Only a successful close with an observed child exit produces a release receipt. An idle resident, a missing pool entry and a confirmed release are separate observations. Several answers can share one receipt.
+
+An independent verifier can list direct non-verifier dependencies in `release_after_verification` for the owner to review. The approved host action runs before the final controller decision, once all work has finished. It rechecks authority, the current assignment, pending questions and the exact idle instance. A missing receipt for any required instance prevents a clean delivery. Reading records has no release side effects. A subsequent revision needs its own approved request.
+
 ## Controller decisions and independent verification, 2026-12-26
 
 Older acceptance reports describe their own builds. The controller chooses plan edits, session sources, repair targets and verification scope. A change to the goal, constraints, approach or deliverables preserves existing work unless the controller requests a change. A prior handoff keeps its original versions. The controller can request compatibility tests for changed inputs.
@@ -579,6 +587,7 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `src/cluster/verification-round.ts` | Scope, input identity, retest and consumption checks for independent verification |
 | `src/cluster/worker-output.ts` | Per-duty wire schemas and complete worker result validation |
 | `src/cluster/worker-session-status.ts`, `src/client/worker-session.tsx` | Runtime facts and the work item session display |
+| `src/cluster/peer-evidence.ts`, `worker-process.ts` | Per-question continuity, worker process provenance and approved idle releases |
 | `src/cluster/worker-peers.ts`, `peer-answer.ts` | Formal peer questions, confirmed live replies, original-session answers and bounded waits tied to both approved attempts. Only the host emits addressed events. A reply cannot serve as approval, acceptance or a work order. |
 | `src/cluster/tool-audit-projection.ts` | Deterministic source excerpts and original references, 3200-character entry and 18000-character shared tool-area budgets, bounded index continuation |
 | `src/cluster/master-readonly.ts` | Live planning and task discussion inspection, native scope and host fallback, with no execution grant |
@@ -864,6 +873,7 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `tests/rework-native-handoff.spec.ts` | Refusal of unsafe replay and clean repair after confirmed session loss |
 | `tests/verification-round.spec.ts` | Independent evidence gaps and revision lineage |
 | `tests/worker-session-status.spec.ts` | Residency settings and session receipts |
+| `tests/peer-evidence.spec.ts`, `verification-release-plan.spec.ts`, `verification-release.spec.ts` | Peer audit joins, review of release targets and end-to-end native process receipts |
 | `tests/prompt-slimming.spec.ts` | Native first/continuation input-byte comparison, changed instruction/schema/permission resets, scene-specific templates, new-project history omission and preserved safety boundaries |
 | `tests/dsh-api-progress.spec.ts` | DSH reasoning buffering, real worker IPC redaction with simulated model transport, API/local-model SSE reasoning and split think tags, UTF-8/record boundaries, original tool-loop history, JSON fallback, response limits and cancellation |
 | `tests/native-file-m3.spec.ts` | Large UTF-8 continuation, selected rich documents, readonly tool scopes, native path originals and task discussion without replanning |

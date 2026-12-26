@@ -10,7 +10,7 @@ import { persistentReasoner } from './runtime-session.ts'
 import { verifyEnvironment } from './project-environment.ts'
 import { peerAnswerTurn, peerResumeReceipt } from './worker-session-status.ts'
 import { VISUAL_PROTOCOL } from './visual-model.ts'
-import { writePaths } from './model.ts'
+import { isApiRuntime, writePaths } from './model.ts'
 import type { PeerMember } from './worker-peers.ts'
 
 export type PeerRequest = (member: PeerMember, id: string, prompt: string, signal: AbortSignal, validate: () => void) => Promise<string>
@@ -42,6 +42,8 @@ export async function answerFromWorker(store: Store, member: PeerMember, id: str
   const files = observeFileChanges(store, group.id, group.owner, binding.session, ignore, true)
   const audit = observeTools()
   let submitted = false, restored = false, completed = false, turn: string | undefined
+  let instance: string | undefined, action: 'continued' | 'restored' | undefined
+  let resumption: 'confirmed' | 'failed' | 'unknown' = 'unknown'
   // A crash, missing tool terminal or lost submission receipt must survive a process restart.
   const mark = () => {
     if (!submitted) store.set(guard, { thread, question_id: id })
@@ -68,6 +70,12 @@ export async function answerFromWorker(store: Store, member: PeerMember, id: str
       if (type === 'session.started') {
         if (data.thread_id !== thread || source && source !== thread) throw new NativeSessionMismatch()
         restored = true
+        // Only the pool can identify a process. A matching thread alone says nothing about residency.
+        if (typeof data.process_instance === 'string' && typeof data.resident === 'boolean') {
+          if (instance && instance !== data.process_instance) throw new NativeSessionMismatch()
+          instance = data.process_instance
+          action = data.resident ? 'continued' : 'restored'
+        }
       }
       if (type === 'session.turn' && typeof data.turn_id === 'string') {
         turn = data.turn_id
@@ -90,11 +98,14 @@ export async function answerFromWorker(store: Store, member: PeerMember, id: str
     if (result.thread_id !== thread || !result.turn_id?.trim() || seen.has(result.turn_id) ||
       turn && turn !== result.turn_id) throw new NativeSessionMismatch()
     store.set(historyKey, [...seen, result.turn_id])
+    turn = result.turn_id
     completed = true
     const answer = answerSchema.parse(result.output).answer
     peerResumeReceipt(store, attempt.id, thread, 'confirmed', result.turn_id)
+    resumption = 'confirmed'
     return answer
   } catch (error) {
+    if (error instanceof NativeSessionMismatch) resumption = 'failed'
     const missing = !submitted && !restored && !turn && error instanceof NativeSessionUnavailable && error.thread === thread
     const matched = !(error instanceof NativeSessionMismatch) && restored && !!turn
     peerResumeReceipt(store, attempt.id, thread, missing ? 'unavailable' : matched ? 'confirmed' : 'failed', matched ? turn : undefined)
@@ -109,6 +120,8 @@ export async function answerFromWorker(store: Store, member: PeerMember, id: str
       if (submitted || unresolved) store.set(guard, unresolved ? { thread, question_id: id } : false)
       store.cluster.events.add({ task_group_id: group.id, version: current.version, at: new Date().toISOString(),
         type: 'native.peer_audit', data: { ticket_id: ticket.id, assignment_id: attempt.id, question_id: id,
+          plan_id: group.plan_id, original_turn_id: attempt.native!.turn_id,
+          ...!isApiRuntime(attempt.native!.runtime) && { resumption, process_instance: instance, session_action: action },
           thread_id: thread, turn_id: turn, unresolved, audit: facts.audit, complete: facts.complete, partial: !changes || changes.partial,
           observed_changes: changes?.files.length ?? null } })
       new TaskDelivery(store, () => new Date().toISOString()).refresh(group.id)

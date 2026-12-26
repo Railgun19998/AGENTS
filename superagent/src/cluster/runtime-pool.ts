@@ -18,6 +18,7 @@ export interface Resident {
 
 type Entry = {
   scope: string; identity: string; thread: string; resource: Resident
+  readonly instance: string
   timer?: NodeJS.Timeout; detach?: () => void; retired?: boolean; idleSince?: number
   operation?: ReturnType<typeof Promise.withResolvers<void>>
   ownership?: { key: string; token: string }
@@ -58,7 +59,7 @@ function runtimeFingerprint(value: unknown) {
 const context = Symbol('host runtime lease')
 type HostConfiguration = ReasoningConfiguration & { [context]?: {
   pool: RuntimePool; scope: string; binding: string; thread?: string; retain: boolean; finish?: (success: boolean) => Promise<void>
-  observeExit?: (thread: string, record: (instance: string) => void) => void
+  observeExit?: (thread: string, record?: (instance: string) => void) => { process_instance: string; resident: boolean } | undefined
 } }
 export function bindRuntime(owner: object, config: HostConfiguration, scope: string, binding: string, thread?: string, retain = true) {
   let pool = pools.get(owner)
@@ -73,9 +74,9 @@ export function bindRuntime(owner: object, config: HostConfiguration, scope: str
   config[context] = { pool, scope, binding, thread, retain }
 }
 export function httpPool(config?: HostConfiguration) { return config?.[context]?.pool }
-/** A confirmed worker startup supersedes any earlier attribution on this exact lease. */
-export function observeWorkerExit(config: HostConfiguration, thread: string, record: (instance: string) => void) {
-  config[context]?.observeExit?.(thread, record)
+/** Read the confirmed lease identity. Only a successful startup replaces the exit attribution. */
+export function observeWorkerExit(config: HostConfiguration, thread: string, record?: (instance: string) => void) {
+  return config[context]?.observeExit?.(thread, record)
 }
 export async function finishRuntime(config: HostConfiguration, success: boolean) {
   const host = config[context]
@@ -238,6 +239,12 @@ export class RuntimePool {
     const entry = this.idle.get(scope)
     return !!(entry && entry.thread === thread && entry.resource.healthy() && this.enabled)
   }
+  instanceState(scope: string, thread: string, instance: string): 'resident' | 'active' | 'unknown' {
+    const entry = this.active.get(scope) ?? this.idle.get(scope)
+    if (!entry?.ownership || entry.thread !== thread || entry.instance !== instance) return 'unknown'
+    if (entry.operation || this.turns.has(scope)) return 'active'
+    return this.enabled && entry.resource.healthy() ? 'resident' : 'unknown'
+  }
   get enabled() { return !this.stopped && this.ttl > 0 && this.limit > 0 }
   private hits = 0
   private starts = 0
@@ -299,7 +306,7 @@ export class RuntimePool {
       if (entry.releasedWorker && child instanceof ChildProcess && child.pid &&
           (child.exitCode != null || child.signalCode != null)) {
         // Release and cleanup already succeeded. Never turn an audit failure into a stuck lock.
-        try { entry.releasedWorker(randomUUID()) }
+        try { entry.releasedWorker(entry.instance) }
         catch { console.warn('Could not record the confirmed native worker exit.') }
       }
     })()
@@ -323,6 +330,13 @@ export class RuntimePool {
     if (owner.closing) return owner.closing.catch(unknownExit)
     if (owner.scope !== scope || owner.identity !== identity || !this.enabled || !owner.resource.healthy())
       return this.dispose(owner).catch(unknownExit)
+  }
+  /** Check and detach synchronously so a stale request cannot close a replacement or a busy lease. */
+  async releaseResident(scope: string, thread: string, instance: string): Promise<boolean> {
+    const entry = this.idle.get(scope)
+    if (!entry || this.instanceState(scope, thread, instance) !== 'resident') return false
+    await this.dispose(entry).catch(unknownExit)
+    return true
   }
   /** Explicit release is scoped to one idle resident. Never terminate an active operation. */
   async release(scope: string) {
@@ -357,7 +371,7 @@ export class RuntimePool {
     else {
       // Some CLIs load the requested session during spawn. Reserve before even calling create.
       const ownership = thread ? this.reserve(identity, thread) : undefined
-      try { entry = { scope, identity, thread: thread ?? '', ownership, resource: create() } }
+      try { entry = { scope, identity, thread: thread ?? '', ownership, instance: randomUUID(), resource: create() } }
       catch (error) { if (ownership) this.unreserve(ownership); throw error }
       if (ownership) {
         this.owners.set(ownership.key, entry)
@@ -380,8 +394,10 @@ export class RuntimePool {
       this.owners.set(entry.ownership.key, entry)
       entry.thread = id
     }
-    const observeExit = (id: string, record: (instance: string) => void) => {
-      if (!released && entry.ownership && entry.thread === id) entry.releasedWorker = record
+    const observeExit = (id: string, record?: (instance: string) => void) => {
+      if (released || !entry.ownership || entry.thread !== id) return
+      if (record) entry.releasedWorker = record
+      return { process_instance: entry.instance, resident: warm }
     }
     return { resource: entry.resource as T, warm, confirm, observeExit, release: async (confirmed?: string) => {
       if (released) return

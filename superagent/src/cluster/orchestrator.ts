@@ -9,6 +9,7 @@ import type { ReasoningConfiguration } from './configuration-model.ts'
 import { ROLES, ClusterError, isApiRuntime, type CommandIdentity, type TaskMessage, type RuntimeId, type AgentRole, type TaskGroup, type Reachability } from './model.ts'
 import { currentTicket } from './continuity.ts'
 import { executionRecordsReasoner, retainedInputChanges } from './execution-records.ts'
+import { releaseVerifiedWorkers, verificationProcesses } from './worker-process.ts'
 import { boundBase, mergeRevision, revisionDelivery, revisionMemory, revisionScope } from './plan-revision.ts'
 import { digest } from './engine.ts'
 import { readiness, replayProof } from './branch-scheduling.ts'
@@ -706,11 +707,14 @@ export class Orchestrator {
       const { final, rework: reworkTargets, verification: verificationSteps } = this.engine.decisionOptions(taskId, message.actor)
       if (verificationSteps.length) controls.push('dispatch_verification')
       if (reworkTargets.length) controls.push('rework_steps')
-      if (final) controls.push('deliver', 'deliver_with_issues')
+      const releases = final && detail.plan ? verificationProcesses(this.store, task, detail.plan) : []
+      if (final && releases.every(r => r.exit_confirmed)) controls.push('deliver')
+      if (final) controls.push('deliver_with_issues')
       const delivery = new TaskDelivery(this.store, () => new Date().toISOString())
       const basis = final || verificationSteps.length || reworkTargets.length ? delivery.decisionBasis(detail.task) : undefined
       // A model decision cannot serve as the owner's confirmation of a newly generated formal plan.
-      const structuredPlan = !!(detail.plan?.generated_by && detail.plan.goal && detail.plan.execution)
+      const structuredPlan = !!(detail.plan?.generated_by && detail.plan.goal && detail.plan.execution) ||
+        !!(detail.pending_plan ?? detail.plan)?.steps.some(s => s.release_after_verification?.length)
       for (let i = controls.length - 1; i >= 0; i--) {
         if (message.qq && /^(approve|reject)_/.test(controls[i]!) || structuredPlan && controls[i]!.startsWith('approve_'))
           controls.splice(i, 1)
@@ -754,6 +758,7 @@ export class Orchestrator {
         goal: task.goal, message: message.text, mode, stage: detail.task.stage, work_items: detail.work_items, memory_context: memory,
         planning_failure: detail.task.planning?.error, planning_diagnostic: detail.task.planning?.diagnostic, delivery: decisionContext(detail.delivery),
         retained_input_changes: retainedInputChanges(this.store, detail.task),
+        ...releases.length && { worker_releases: releases },
         ...(basis && { current_artifacts: delivery.candidates(taskId).map(f => f.id), rework_step_ids: reworkTargets }),
         ...(verificationSteps.length && { verification_step_ids: verificationSteps }),
         blocker: detail.task.blocker,
@@ -1193,6 +1198,15 @@ export class Orchestrator {
         if (waiting && reconsider(initial.group, Number(waiting.seq))) return
       }
       if (started) throw new Error('interrupted master communication')
+      if (payload.decisionVersion) {
+        const plan = this.store.cluster.plans.get(group.plan_id!)!
+        if (plan.steps.some(s => s.release_after_verification?.length)) {
+          const authorized = () => !signal.aborted && !this.closed && !!current() &&
+            this.engine.decisionOptions(group.id, group.owner, true).final
+          await releaseVerifiedWorkers(this.store, initial.group, plan, authorized)
+          if (!authorized()) return
+        }
+      }
       this.memory.record(group.id, { scope: MASTER_MEMORY_SCOPE, key: 'communication-start:' + key, kind: 'communication.started',
         actor: 'host', trust: 'context', content: JSON.stringify(payload), ticket_id: ticket!.id, assignment_id: assignment.id })
       const pending = current()!, detail = this.engine.taskGroup(group.id, group.owner)
@@ -1207,6 +1221,7 @@ export class Orchestrator {
       const delivery = new TaskDelivery(this.store, () => new Date().toISOString())
       const tickets = pending.group.ticket_ids.map(id => this.store.tickets.get(id)!)
       const { final, rework: reworkTargets, verification: verificationSteps } = this.engine.decisionOptions(group.id, group.owner)
+      const releases = final && detail.plan ? verificationProcesses(this.store, pending.group, detail.plan) : []
       const basis = delivery.decisionBasis(pending.group)
       const queued = () => pending.group.ticket_ids.flatMap(id => {
         const item = this.store.tickets.get(id), attempt = item?.assignments.at(-1)
@@ -1224,7 +1239,8 @@ export class Orchestrator {
           if (stalled && safe && !audit.startup_retry_handled && audit.error_class === 'transient' && [ticket!.id, ...pending.group.recovery_sources?.[ticket!.id] ?? []].reduce((n, key) => n + (counts?.recoveries[key] ?? 0), 0) < 2 &&
             Object.values(counts?.recoveries ?? {}).reduce((n, count) => n + count, 0) < 3 &&
             this.engine.canAutoResumeStalled(group.id, [ticket!.id], group.owner)) controls.push('resume_stalled')
-          if (final) controls.push('deliver', 'deliver_with_issues')
+          if (final && releases.every(r => r.exit_confirmed)) controls.push('deliver')
+          if (final) controls.push('deliver_with_issues')
           if (reworkTargets.length) controls.push('rework_steps')
           if (verificationSteps.length) controls.push('dispatch_verification')
           if (ready.length > 1) controls.push('prioritize_ready')
@@ -1291,6 +1307,8 @@ export class Orchestrator {
         if (probe) checkInspection()
       }, investigator, ['orchestrator', JSON.stringify({
         purpose: 'master_communication', goal: group.goal, stage: pending.group.stage, work_items: detail.work_items,
+        ...releases.length && { worker_releases: releases,
+          release_instruction: '按 worker_releases 与 peers、sessions 逐项核对。未获 exit_confirmed 的指定实例须保留未验证，不得声称已退出。' },
         ...(final && { source: 'delivery.decision', constraints: detail.plan?.constraints, deliverables: detail.plan?.deliverables,
           approach: detail.plan?.approach, current_artifacts: delivery.candidates(group.id).map(f => f.id),
           decision: '你负责正式交付决定。实事求是地按批准计划选一个 control，reply 为最终给用户的说明。若需用户决定，control=null 并在 reply 提问。' }),
@@ -1303,8 +1321,8 @@ export class Orchestrator {
         blocked_items: pending.group.blocked_items, rework_step_ids: controls.includes('rework_steps') ? reworkTargets : [],
         ready_step_ids: controls.includes('prioritize_ready') ? ready.map(t => t.step) : [],
         source_work_item: ticket!.title, source_ticket_id: ticket!.id, recovery: audit, automation: counts,
-        steps: detail.plan?.steps.map(({ id, title, role, agent_id, reference_artifact_ids, reuse_artifact_ids, input_files, output_files, acceptance, requires_acceptance, acceptance_items, depends_on }) =>
-          ({ step_id: id, title, role, agent_id, reference_artifact_ids, reuse_artifact_ids, input_files, output_files, acceptance, requires_acceptance, acceptance_items, depends_on })),
+        steps: detail.plan?.steps.map(({ id, title, role, agent_id, reference_artifact_ids, reuse_artifact_ids, input_files, output_files, acceptance, requires_acceptance, acceptance_items, depends_on, release_after_verification }) =>
+          ({ step_id: id, title, role, agent_id, reference_artifact_ids, reuse_artifact_ids, input_files, output_files, acceptance, requires_acceptance, acceptance_items, depends_on, release_after_verification })),
         questions, delivery: decisionContext(detail.delivery), blocker: pending.group.blocker,
         retained_input_changes: retainedInputChanges(this.store, pending.group),
         delivery_instruction: MASTER_DELIVERY_STATUS_INSTRUCTIONS,

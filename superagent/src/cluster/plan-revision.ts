@@ -69,7 +69,8 @@ export function mergeRevision(base: PlanRevision, input: unknown) {
       targets.add(id)
     }
   }
-  const steps = [...base.steps.filter(s => !removed.has(s.id)).map(s => {
+  // A release instruction belongs to its approved verification run. Never copy it into the next grant.
+  const steps = [...base.steps.filter(s => !removed.has(s.id)).map(({ release_after_verification, ...s }) => {
     const edit = updates.get(s.id)
     return { ...s, ...(edit?.role && edit.role !== s.role ? { agent_id: undefined, duty: undefined } : {}), ...edit }
   }),
@@ -79,6 +80,11 @@ export function mergeRevision(base: PlanRevision, input: unknown) {
   const result = PlanSchema.parse({ expected_version: 1, goal: base.goal, constraints: base.constraints,
     approach: base.approach, deliverables: base.deliverables, execution: scope, ...business, steps })
   const assigned = new Set<string>()
+  for (const step of result.steps) {
+    if (step.release_after_verification?.length && old.has(step.id) &&
+        !request.actions?.some(a => a.step_id === step.id && a.action === 'reverify'))
+      conflict('验收后释放空闲进程须明确复验该工作项：' + step.id)
+  }
   for (const { step_id, action, source_step_id, session } of request.actions ?? []) {
     const step = result.steps.find(s => s.id === step_id), before = old.get(step_id)
     if (!step || assigned.has(step_id)) conflict('修订动作的步骤不存在或重复：' + step_id)
@@ -103,7 +109,8 @@ export function mergeRevision(base: PlanRevision, input: unknown) {
   return { ...plan, title, blocks, revision_request: request }
 }
 
-const semantics = ({ title, phase, agent_id, ...step }: PlanStep) => JSON.parse(JSON.stringify(step))
+// Expiry of an old release request is not a reason to rerun the verifier.
+const semantics = ({ title, phase, agent_id, release_after_verification, ...step }: PlanStep) => JSON.parse(JSON.stringify(step))
 export const executionBoundary = (e: ExecutionScope) => [e.working_directory, e.tools, e.permission_mode, e.environment, e.network_access, e.external_data]
 const binding = (e: ExecutionEnvelope, id: string) => e.bindings?.find(b => b.step_id === id)?.configuration
 

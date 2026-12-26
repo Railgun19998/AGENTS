@@ -235,6 +235,15 @@ export function assertWorkerResumeBinding(store: Store, scope: string, role: Par
     throw new WorkerResumeBindingError('mismatch')
 }
 
+// Transport payloads cannot assert a process identity or that a previous process was reused.
+function hostSessionEvent(type: string, data: Record<string, unknown>, config?: ReasoningConfiguration, thread?: string) {
+  if (type !== 'session.started' && type !== 'session.turn') return data
+  const { process_instance: _instance, resident: _resident, session_action: _action, exit_confirmed: _exit, ...event } = data
+  const lease = config && thread && (event.thread_id === undefined || event.thread_id === thread)
+    ? observeWorkerExit(config, thread) : undefined
+  return lease ? { ...event, thread_id: thread, ...lease } : event
+}
+
 // Keep only the verified IDs, never a live session, prompt, account or child process handle.
 function workerRelease(store: Store, scope: string, taskId: string, ticketId: string, assignmentId: string,
   thread: string, runtime: RuntimeId, agentId: string) {
@@ -264,6 +273,10 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
         rules = pinChatRules(store, scope, existing ? { agent_md: '', skills: [], skill_ids: [] } : agent)
       }
       configuration = { ...configuration, agent: { ...agent, agent_md: rules.agent_md, skills: rules.skills, skill_ids: rules.skill_ids } }
+    }
+    if ((session?.formal_worker || session?.peer_answer) && (!configuration || isApiRuntime(configuration.agent.runtime))) {
+      const target = session
+      session = { ...target, event(type, data, source) { target.event(type, hostSessionEvent(type, data), source) } }
     }
     if (!configuration) return reasoner.run(role, input, schema, signal, configuration, session, observe)
     const { chat_origins: origins, ...adapterConfig } = configuration
@@ -423,7 +436,8 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
             expectedTurn = data.turn_id
           }
         }
-        session.event(type, data, sourceThread && (!expected || expected === sourceThread) ? sourceThread : undefined)
+        session.event(type, hostSessionEvent(type, data, config, sourceThread && sourceThread !== started ? undefined : started),
+          sourceThread && (!expected || expected === sourceThread) ? sourceThread : undefined)
         if (type === 'session.started' && worker && attempt && started && config.task_id && config.ticket_id) {
           const auth = value?.worker_authorization as Record<string, unknown>
           if (auth.task_id === config.task_id && auth.ticket_id === config.ticket_id)
@@ -498,7 +512,7 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
       confirm(offered)
       completedThread = result.thread_id
       mergeReceipts(completedThread)
-      if (answering && saved) {
+      if (session?.peer_answer && saved) {
         session.assertWork?.()
         // Keep formal delivery and attachment receipts. The next turn must restore the formal schema.
         reusable = !!saveIfCurrent({ ...saved, prompt: promptDelivery.delivered }) &&

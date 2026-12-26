@@ -40,6 +40,51 @@ it('keeps active calls separate from idle LRU and defers invalidation until rele
   await pool.close()
 })
 
+it('only releases an exact, healthy idle instance and refuses stale or busy requests', async () => {
+  const pool = new RuntimePool(60000, 2)
+  cleanup.push(() => pool.close())
+  const create = () => ({ healthy: vi.fn(() => true), close: vi.fn(async () => {}) })
+  const lease = pool.acquire('worker', 'codex', undefined, create)
+  expect(lease.observeExit('thread')).toBeUndefined()
+  lease.confirm('thread')
+  const { process_instance: id, resident } = lease.observeExit('thread')!
+  expect(resident).toBe(false)
+  expect(lease.observeExit('wrong')).toBeUndefined()
+  expect(pool.instanceState('worker', 'thread', id)).toBe('active')
+  expect(await pool.releaseResident('worker', 'thread', id)).toBe(false)
+  await lease.release('thread')
+  expect(lease.observeExit('thread')).toBeUndefined()
+  expect(pool.instanceState('worker', 'thread', id)).toBe('resident')
+  expect(await pool.releaseResident('wrong', 'thread', id)).toBe(false)
+  expect(await pool.releaseResident('worker', 'wrong', id)).toBe(false)
+  expect(await pool.releaseResident('worker', 'thread', 'wrong')).toBe(false)
+  await pool.turn('worker', 'answer', new AbortController().signal, async () => {
+    expect(await pool.releaseResident('worker', 'thread', id)).toBe(false)
+    const next = pool.acquire('worker', 'codex', 'thread', create)
+    expect(next.observeExit('thread')).toEqual({ process_instance: id, resident: true })
+    expect(await pool.releaseResident('worker', 'thread', id)).toBe(false)
+    await next.release('thread')
+  })
+  lease.resource.healthy.mockReturnValue(false)
+  expect(pool.instanceState('worker', 'thread', id)).toBe('unknown')
+  expect(await pool.releaseResident('worker', 'thread', id)).toBe(false)
+  expect(lease.resource.close).not.toHaveBeenCalled()
+  lease.resource.healthy.mockReturnValue(true)
+  const closing = pool.releaseResident('worker', 'thread', id)
+  expect(pool.instanceState('worker', 'thread', id)).toBe('unknown')
+  expect(await pool.releaseResident('worker', 'thread', id)).toBe(false)
+  expect(await closing).toBe(true)
+  expect(lease.resource.close).toHaveBeenCalledOnce()
+  const replaced = pool.acquire('worker', 'codex', 'thread', create)
+  const replacement = replaced.observeExit('thread')!
+  expect(replacement.process_instance).not.toBe(id)
+  expect(replacement.resident).toBe(false)
+  await replaced.release('thread')
+  expect(await pool.releaseResident('worker', 'thread', id)).toBe(false)
+  expect(replaced.resource.close).not.toHaveBeenCalled()
+  expect(pool.instanceState('worker', 'thread', replacement.process_instance)).toBe('resident')
+})
+
 it('shares only equivalent HTTP dispatchers, drains settings changes and closes idle transports', async () => {
   vi.useFakeTimers()
   const pool = new RuntimePool(1000, 2)
@@ -226,6 +271,30 @@ function host(kind: 'acp' | 'stream' | 'text-acp' | 'codex' | 'claude', limit = 
   return { call, pool, config, session, store, adapter }
 }
 
+it.each(['native', 'api', 'leased'] as const)('accepts only host-confirmed process metadata from a %s session', async kind => {
+  const { config, session, store } = host('codex')
+  session.formal_worker = true
+  if (kind === 'api') config.agent.runtime = 'provider_api'
+  const run = persistentReasoner(store, 'chat:master', { async run(_role, _input, _schema, signal, settings, current) {
+    const lease = kind === 'leased' && await useNativeRuntime(settings, 'codex', 'mock', signal, undefined,
+      () => ({ healthy: () => true, close: async () => {} }))
+    if (lease) lease.confirm('thread')
+    const data = { process_instance: 'forged', resident: true, session_action: 'continued', exit_confirmed: true }
+    current!.event('session.started', { thread_id: 'thread', ...data })
+    current!.event('session.turn', { turn_id: 'turn', ...data })
+    if (lease) await lease.release('thread')
+    return { thread_id: 'thread', turn_id: 'turn', output: {} }
+  } })
+  await run.run('executor', 'work', {}, new AbortController().signal, config, session)
+  const events = vi.mocked(session.event).mock.calls.map(([, data]) => data)
+  if (kind === 'leased') {
+    const process_instance = events[0]!.process_instance
+    expect(process_instance).toMatch(/^[0-9a-f-]{36}$/)
+    const observed = { thread_id: 'thread', process_instance, resident: false }
+    expect(events).toEqual([observed, { ...observed, turn_id: 'turn' }])
+  } else expect(events).toEqual([{ thread_id: 'thread' }, { turn_id: 'turn' }])
+})
+
 it.each(['codex', 'acp'] as const)('the simulated %s refuses a second active owner independently of the pool', async kind => {
   const { call, config, session, adapter } = host(kind)
   await call('first')
@@ -391,24 +460,36 @@ async function workerReleaseHost(runtime: 'codex' | 'agy' = 'codex') {
 
 it.each(['codex', 'agy'] as const)('records a confirmed child exit on the last warm %s owner before restoring on another ticket', async runtime => {
   const h = await workerReleaseHost(runtime)
-  const first = h.latest(), thread = first.assignments[0]!.native!.thread_id
+  const first = h.latest(), thread = first.assignments[0]!.native!.thread_id!
+  const frames = (ticket: string) => h.store.cluster.events.recent(h.task.id)
+    .filter(e => e.data.ticket_id === ticket && ['native.session.started', 'native.session.turn'].includes(e.type))
+    .map(e => ({ process_instance: e.data.process_instance, resident: e.data.resident }))
+  const instance = frames(first.id)[0]!.process_instance
+  expect(instance).toEqual(expect.any(String))
+  expect(frames(first.id)).toEqual(Array(2).fill({ process_instance: instance, resident: false }))
   const second = await h.revise()
   expect(second.assignments[0]!.native).toMatchObject({ thread_id: thread, session_action: 'continued' })
+  expect(frames(second.id)).toEqual(Array(2).fill({ process_instance: instance, resident: true }))
   expect(h.releases()).toEqual([])
-  await h.pool.release(h.scope)
+  expect(await h.pool.releaseResident(h.scope, thread, String(instance))).toBe(true)
   await h.pool.release(h.scope)
   expect(h.releases()).toHaveLength(1)
   const receipt = h.read(2).find(e => e.type === 'native.session.released')
   expect(receipt).toMatchObject({ ticket_id: second.id, assignment_id: second.assignments[0]!.id, thread_id: thread,
-    exit_confirmed: true, process_instance: expect.any(String), at: expect.any(String) })
+    exit_confirmed: true, process_instance: instance, at: expect.any(String) })
   expect(JSON.stringify(receipt)).not.toMatch(/"pid"|"token"|owner-|\.cjs/)
   expect(h.read(1).some(e => e.type === 'native.session.released')).toBe(false)
   const third = await h.revise()
   expect(third.assignments[0]!.native).toMatchObject({ thread_id: thread, session_action: 'restored', resumption: 'confirmed' })
+  const restored = frames(third.id)[0]!.process_instance
+  expect(restored).not.toBe(instance)
+  expect(frames(third.id)).toEqual(Array(2).fill({ process_instance: restored, resident: false }))
+  expect(await h.pool.releaseResident(h.scope, thread, String(instance))).toBe(false)
   const started = h.read(3).find(e => e.type === 'native.session.started')!
   expect(started.seq).toBeGreaterThan(Number(receipt!.seq))
   await h.pool.release(h.scope)
   expect(h.releases()).toHaveLength(2)
+  expect(h.releases()[1]!.data.process_instance).toBe(restored)
   expect(h.read(3).find(e => e.type === 'native.session.released')).toMatchObject({
     ticket_id: third.id, thread_id: thread, process_instance: expect.not.stringMatching(String(receipt!.process_instance)) })
   expect(h.store.tickets.get(first.id)).toEqual(first)

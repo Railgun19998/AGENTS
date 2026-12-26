@@ -58,6 +58,10 @@ export function clusterRepository(db: DatabaseSync, release?: (scope: string, ke
   // Table identifiers below are constants owned by this module; values are always bound parameters.
   const add = (table: string, value: { id: string }) => { db.prepare(`INSERT INTO ${table} (id,value) VALUES (?,?)`).run(value.id, JSON.stringify(value)) }
   return {
+    peerPending: id => {
+      const row = db.prepare('SELECT value FROM kv WHERE key=?').get('native-peer-pending:' + id)
+      return !!row && JSON.parse(String(row.value)) !== false
+    },
     // Reconstruct only the exact envelope written by the previous host. Never classify user prose by keywords.
     legacyTransfers: (id, owner) => db.prepare(`SELECT value FROM kv WHERE key GLOB 'meeting:*'
       AND value ->> '$.task_id'=? AND value ->> '$.owner'=? AND value ->> '$.state'='transferred'
@@ -121,6 +125,10 @@ export function clusterRepository(db: DatabaseSync, release?: (scope: string, ke
     },
       list: (seq, id, limit = 200) => db.prepare(`SELECT seq,value FROM cluster_event WHERE seq>? ${id ? 'AND group_id=?' : ''} ORDER BY seq LIMIT ?`)
         .all(...(id ? [seq, id, limit] : [seq, limit])).map(row => ({ ...JSON.parse(String(row.value)), seq: Number(row.seq) }) as ClusterEvent),
+      processHistory: id => db.prepare(`SELECT seq,value FROM cluster_event WHERE group_id=? AND value ->> '$.task_group_id'=?
+        AND value ->> '$.type' IN ('native.session.started','native.session.turn','native.peer_audit','native.session.released',
+          'collaboration.peer_question','collaboration.peer_reply','collaboration.peer_unavailable') ORDER BY seq`)
+        .all(id, id).map(row => ({ ...JSON.parse(String(row.value)), seq: Number(row.seq) }) as ClusterEvent),
       recent: (id, limit = 200) => db.prepare('SELECT seq,value FROM cluster_event WHERE group_id=? ORDER BY seq DESC LIMIT ?')
         .all(id, limit).reverse().map(row => ({ ...JSON.parse(String(row.value)), seq: Number(row.seq) }) as ClusterEvent),
       lastSeq: id => Number((id ? db.prepare('SELECT IFNULL(MAX(seq),0) AS seq FROM cluster_event WHERE group_id=?').get(id)
