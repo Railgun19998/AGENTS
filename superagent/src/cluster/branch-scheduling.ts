@@ -11,7 +11,7 @@ export function explicitResumeThread(ticket: Ticket, inspect: (id: string) => Na
   if (!target?.trim()) return
   for (let index = at; index >= 0; index--) {
     const attempt = ticket.assignments[index]!, native = attempt.native
-    if (!native || native.runtime !== runtime.runtime || native.configuration_hash !== runtime.configuration_hash ||
+    if (!native || native.exit_unknown || native.runtime !== runtime.runtime || native.configuration_hash !== runtime.configuration_hash ||
       !['blocked', 'failed'].includes(attempt.report?.state ?? '') || native.requests?.some(r => r.state === 'pending')) return
     if (native.thread_id !== undefined) {
       if (native.thread_id === target && (attempt.resumeThreadId === undefined
@@ -19,9 +19,11 @@ export function explicitResumeThread(ticket: Ticket, inspect: (id: string) => Na
         : attempt.resumeThreadId === target && native.resumption === 'confirmed')) return target
       return
     }
-    if (attempt.resumeThreadId !== target || native.resumption !== 'unconfirmed' || native.turn_id !== undefined) return
+    if (attempt.resumeThreadId !== target || native.resumption !== 'unconfirmed' || native.turn_id !== undefined ||
+      native.late_receipt || native.session_action || native.requests?.length) return
     const proof = inspect(attempt.id), audit = proof?.audit
     if (proof?.submission !== 'not_sent' || !proof.tool_records_complete || proof.side_effects !== 'none' ||
+      (native.diagnostic?.phase === 'handoff' && native.last_activity) ||
       !audit || audit.readonly !== 0 || audit.local !== 0 || audit.unknown !== 0 || audit.pending !== 0 || audit.verified_files !== 0) return
   }
 }
@@ -44,7 +46,7 @@ export function freshResumeThread(ticket: Ticket, inspect: (id: string) => Nativ
     const attempt = ticket.assignments[index]!
     if (attempt.report?.state === 'ready') break
     const proof = inspect(attempt.id), audit = proof?.audit
-    if (!attempt.native || attempt.native.requests?.some(request => request.state === 'pending') ||
+    if (!attempt.native || attempt.native.exit_unknown || attempt.native.requests?.some(request => request.state === 'pending') ||
         !proof?.tool_records_complete || !audit || audit.pending !== 0 || audit.unknown !== 0 ||
         proof.submission === 'starting' || proof.submission === 'sending' ||
         (proof.side_effects === 'local_verifiable' ? !(audit.local > 0 && audit.verified_files > 0)
@@ -57,7 +59,9 @@ export function freshResumeThread(ticket: Ticket, inspect: (id: string) => Nativ
  * previous write proof. Recheck it without replacing the current retry audit. */
 export function replayProof(ticket: Ticket, inspect: (id: string) => NativeRecovery | undefined, at = ticket.assignments.length - 1) {
   const latest = ticket.assignments[at], audit = latest && inspect(latest.id)
-  if (!latest?.native || !audit) return
+  // An owner's review covers one attempt on the same thread. It cannot
+  // become proof for automated retries, rework or switching to a new thread.
+  if (!latest?.native || !audit || latest.resumeReviewToken && ['blocked', 'failed'].includes(latest.report?.state ?? '')) return
   const thread = isApiRuntime(latest.native.runtime) ? undefined :
     audit.submission === 'not_sent' && latest.resumeThreadId ? latest.resumeThreadId : latest.native.thread_id
   // Unconfirmed automatic retries need the same verified source as explicit
@@ -67,7 +71,7 @@ export function replayProof(ticket: Ticket, inspect: (id: string) => NativeRecov
   for (let index = at; index >= 0; index--) {
     const attempt = ticket.assignments[index]!, native = attempt.native
     const proof = index === at ? audit : inspect(attempt.id)
-    if (!native || native.requests?.some(request => request.state === 'pending') ||
+    if (!native || native.exit_unknown || native.requests?.some(request => request.state === 'pending') ||
       !proof?.tool_records_complete || proof.audit?.pending || proof.audit?.unknown ||
       !['none', 'local_verifiable'].includes(proof.side_effects) ||
       proof.submission === 'sending' || proof.submission === 'starting') return

@@ -6,6 +6,7 @@ import { family } from '../kv.ts'
 import type { Reasoner } from '../executor/adapters/codex-reasoner.ts'
 import type { ReasoningConfiguration } from './configuration-model.ts'
 import { isLocalRuntime } from './model.ts'
+import { excludeWait, trackWork, workClock, type WorkSpan } from './work-time.ts'
 
 export interface TokenCounts { input_tokens: number; output_tokens: number; total_tokens: number; cached_input_tokens?: number; reasoning_output_tokens?: number }
 type Detail = 'cached_input_tokens' | 'reasoning_output_tokens'
@@ -14,6 +15,10 @@ type DetailCoverage = Record<Detail, { known: boolean; unknown: boolean }>
 interface CoverageReport { today: Coverage; cumulative: Coverage }
 const details: Detail[] = ['cached_input_tokens', 'reasoning_output_tokens']
 export interface TokenUsageUpdate {
+  /** Newly appended user messages in this request only, excluding replayed history. */
+  new_user_inputs?: number
+  /** Stable individual message identity when the token counter is a whole-CLI snapshot. */
+  model_request_id?: string
   id: string; counts?: TokenCounts
   kind: 'request' | 'counter' | 'baseline' | 'missing'
   resumed?: boolean
@@ -26,12 +31,19 @@ export interface UsageFilter {
   task_id?: string; agent_id?: string; ticket_id?: string; runtime?: string; input_id?: string; thread_id?: string; turn_id?: string
 }
 interface UsageCall extends UsageFilter {
+  work_spans?: WorkSpan[]
+  metrics?: InvocationMetrics
   provider: string; label: string; started_at: string
   days: Record<string, TokenCounts>; reported: boolean; incomplete: boolean
   coverage_days?: Record<string, DetailCoverage>
   model?: string; reasoning_effort?: string; context_window?: number; last_context_tokens?: number
 }
+export interface InvocationMetrics {
+  new_user_inputs: number | null; tool_calls: number | null; model_requests: number | null
+  first_ms: number | null; elapsed_ms: number | null
+}
 export interface UsageTelemetry {
+  metrics?: InvocationMetrics
   model?: string; runtime?: string; reasoning_effort?: string
   context_window?: number; last_context_tokens?: number
   calls: number; last_call_at?: string
@@ -142,7 +154,7 @@ export function cliTokenReporter(configuration: ReasoningConfiguration | undefin
     if (!allReasoning) delete total.reasoning_output_tokens
     const lastContext = meta?.last_context_tokens ?? lastStepContext
     configuration.on_token_usage({
-      id: 'cli-run', kind: 'request', counts: total,
+      id: 'cli-run', kind: 'request', counts: total, model_request_id: id,
       ...(contextWindow ? { context_window: contextWindow } : {}),
       ...(lastContext ? { last_context_tokens: lastContext } : {}),
     })
@@ -180,8 +192,38 @@ export function meteredReasoner(store: Store, adapter: Reasoner): Reasoner {
       store.set(key, row)
     }
     const requests = new Map<string, TokenCounts>()
+    const start = performance.now()
+    const toolIds = new Set<string>(), modelIds = new Set<string>()
+    let userInputs: number | undefined, first: number | undefined
+    const invoked = (id: string) => { modelIds.add(id); first ??= Math.round(performance.now() - start) }
+    if (row.task_id) row.work_spans = []
     store.set(key, row)
+    const timed = { ...configuration, [workClock]: trackWork(store, key, row, signal) }
+    const peer = configuration.wait_for_peer
+    if (peer) timed.wait_for_peer = () => excludeWait(timed, peer)
+    const monitored = session && { ...session, request(method: string, params: Record<string, unknown>) {
+      return excludeWait(timed, () => session.request(method, params))
+    }, event(type: string, data: Record<string, any>, thread?: string) {
+      session.event(type, data, thread)
+      const track = (id: unknown) => { if (typeof id === 'string' && id) toolIds.add(id) }
+      if (type === 'native.tool') {
+        track(data.call_id ?? data.toolCallId)
+        if (Array.isArray(data.message?.content)) for (const block of data.message.content)
+          if (block.type === 'tool_use' && block.name !== 'StructuredOutput') track(block.id)
+      }
+      if (type === 'item/started' || type === 'item/completed' || type === 'turn/completed') {
+        const items = type === 'turn/completed' ? data.turn?.items : [data.item]
+        if (Array.isArray(items)) for (const item of items)
+          if (['commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall', 'webSearch', 'imageView', 'imageGeneration'].includes(item?.type))
+            track(item.id)
+      }
+    } }
     const report = (update: TokenUsageUpdate) => store.atomic(() => {
+      if (update.model_request_id) invoked(update.model_request_id)
+      if (update.kind === 'request' && update.id && update.id !== 'cli-run' && configuration.agent.runtime !== 'antigravity_cli') {
+        if (!modelIds.has(update.id) && valid(update.new_user_inputs)) userInputs = (userInputs ?? 0) + update.new_user_inputs
+        invoked(update.id)
+      }
       if (update.kind === 'missing' || !update.counts) { row.incomplete = true; store.set(key, row); return }
       const next = counts(update.counts.input_tokens, update.counts.output_tokens, update.counts)
       if (!next || typeof update.id !== 'string' || !update.id || update.id.length > 1000) { row.incomplete = true; store.set(key, row); return }
@@ -199,6 +241,7 @@ export function meteredReasoner(store: Store, adapter: Reasoner): Reasoner {
       if (update.kind === 'request') requests.set(update.id, next)
       else store.set(counter, next)
       const delta = counts(next.input_tokens - base.input_tokens, next.output_tokens - base.output_tokens)!
+      if (update.kind === 'counter' && delta.total_tokens > 0) invoked(JSON.stringify([update.id, next.total_tokens]))
       const at = new Date(), date = day(at)
       const coverage = (row.coverage_days ??= {})[date] ??= { cached_input_tokens: { known: false, unknown: false }, reasoning_output_tokens: { known: false, unknown: false } }
       for (const field of details) {
@@ -219,10 +262,21 @@ export function meteredReasoner(store: Store, adapter: Reasoner): Reasoner {
       add(row.days[date] ??= zero(), delta)
       store.set(key, row)
     })
-    const result = await adapter.run(role, input, schema, signal, { ...configuration, on_token_usage: report }, session,
-      observe && (turn => { if (turn) bind(turn); observe(turn) }))
-    bind(result)
-    return result
+    let complete = false
+    try {
+      const result = await adapter.run(role, input, schema, signal, { ...timed, on_token_usage: report,
+        on_tool_receipt: (thread, call) => toolIds.add(JSON.stringify([thread, call])) }, monitored,
+        observe && (turn => { if (turn) bind(turn); observe(turn) }))
+      bind(result)
+      complete = true
+      return result
+    } finally {
+      timed[workClock]?.finish()
+      row.metrics = { new_user_inputs: userInputs ?? (complete ? 1 : null),
+        tool_calls: complete || toolIds.size ? toolIds.size : null,
+        model_requests: modelIds.size || null, first_ms: first ?? null, elapsed_ms: Math.round(performance.now() - start) }
+      store.set(key, row)
+    }
   } }
 }
 
@@ -253,6 +307,12 @@ export function tokenUsage(store: Store, at = new Date(), filter: UsageFilter = 
   const agentTelemetry = new Map<string, UsageTelemetry>()
   const telemetryThread = new WeakMap<UsageTelemetry, string>()
   const recordTelemetry = (target: UsageTelemetry, call: UsageCall) => {
+    const metrics = target.metrics ??= { new_user_inputs: 0, tool_calls: 0, model_requests: 0, first_ms: null, elapsed_ms: 0 }
+    if (!target.calls) metrics.first_ms = call.metrics?.first_ms ?? null
+    for (const field of ['new_user_inputs', 'tool_calls', 'model_requests', 'elapsed_ms'] as const) {
+      const value = call.metrics?.[field], total = metrics[field]
+      metrics[field] = valid(value) && valid(total) ? total + value : null
+    }
     target.calls++
     if (!target.last_call_at || call.started_at >= target.last_call_at) {
       const switched = (call.runtime && target.runtime && call.runtime !== target.runtime)

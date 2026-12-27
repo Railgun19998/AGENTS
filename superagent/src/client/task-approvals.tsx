@@ -63,6 +63,8 @@ export function Scope({ detail, showBindings = true }: { detail: ReviewData; sho
     <div><dt>工具网络</dt><dd>{envelope.network_access ? '允许' : '未授权额外网络访问'}</dd></div>
     <div><dt>对外数据</dt><dd>{envelope.external_data}</dd></div>
     <div><dt>后台并发上限</dt><dd>{envelope.max_workers}</dd></div>
+    <div><dt>原生子 Agent</dt><dd>{detail.envelope?.bindings?.some(b => b.native_delegation?.enabled)
+      ? '原审批允许 Codex 只读派发。AGENTS 已移除该工具。' : '本次批准未开放'}</dd></div>
   </dl>
     {!envelope.network_access && envelope.environment?.kind !== 'docker' && detail.envelope?.bindings?.some(binding => binding.configuration.agent.runtime === 'claude_cli') && <p>Claude 工具禁网：仅提供项目内文件工具；命令、网页、MCP 与插件未启用。模型通信仍可用。</p>}
     {showBindings && detail.envelope?.bindings?.map(binding => <p key={binding.step_id}>{binding.step_id}：{binding.configuration.agent.name} · {binding.configuration.agent.runtime} · {binding.configuration.agent.model || binding.configuration.runtime.model || '原生默认模型'} · 配置版本 {binding.configuration.agent.version}</p>)}</>
@@ -245,7 +247,8 @@ export function PlanReview({ detail }: { detail: ReviewData }) {
     <PlanChanges detail={detail} plan={plan} />
     <details className="fc-plan-modal-extra"><summary>执行环境、权限与并发上限（{envelope.max_workers}）</summary><Scope detail={detail} showBindings={false} /></details>
     <ol className="fc-plan-modal-steps" aria-label="正式计划步骤">{plan.steps.map((step, index) => {
-      const config = envelope.bindings?.find(binding => binding.step_id === step.id)?.configuration
+      const binding = envelope.bindings?.find(binding => binding.step_id === step.id)
+      const config = binding?.configuration, delegation = binding?.native_delegation
       return <li key={step.id}>
         <div className="fc-plan-modal-step-head"><strong>#{index + 1} {step.title}</strong></div>
         <p className="fc-plan-modal-step-meta">{step.phase && step.phase + ' · '}{step.id} · {roleName(step.role)}{step.duty === 'document' && ' · 文档制作'} · {config ? `${config.agent.name}（${config.agent.id}）` : step.agent_id ?? '未保存成员快照'}
@@ -254,6 +257,9 @@ export function PlanReview({ detail }: { detail: ReviewData }) {
           {config.agent.reasoning_effort && ' · 推理强度 ' + config.agent.reasoning_effort}
           {config.agent.runtime === 'codex_app_server' && ' · 速度设置 ' + codexSpeedLabel(config.agent.service_tier)}
           {!!config.agent.skills?.length && ' · Skill ' + config.agent.skills.map(skill => skill.name).join('、')}</p>}
+        <p className="fc-plan-modal-io">原生子 Agent · {delegation?.enabled
+          ? `原审批允许 1 层只读核查，最多并行 ${delegation.max_children} 个。AGENTS 已移除该工具。`
+          : delegation?.reason ?? '本次批准未开放'}</p>
         <p className="fc-plan-modal-io">输入文件 · {step.input_files?.map(file => file.path + '（来自 ' + file.from_step + '）').join('、') || '无上游文件'}</p>
         <p className="fc-plan-modal-io">输出文件 · {step.output_files?.join('、') || '无'}</p>
         <p className="fc-plan-modal-io">写入范围 · {writeRange(writePaths(step, readOnly))}</p>

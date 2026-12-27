@@ -5,8 +5,14 @@ import type { TaskDeliveryState } from './delivery-model.ts'
 import type { MemoryContext } from './memory-model.ts'
 import { ClusterError, independentVerification, type ExecutionEnvelope, type ExecutionScope, type PlanRevision, type PlanStep, type RevisionRequest } from './model.ts'
 import { ExecutionProposalSchema, PlanSchema, RevisionInputSchema } from './schema.ts'
+import { parsePlanInput, planError } from './plan-correction.ts'
 
 function conflict(message: string): never { throw new ClusterError(409, 'revision_conflict', message) }
+// Only defects in a submitted delta qualify for the meeting's existing correction.
+// Baseline, grant or running-work conflicts must stop without replaying an obsolete request.
+function deltaConflict(description: string, field: string, message: string, stepId?: string): never {
+  throw planError(new ClusterError(409, 'revision_conflict', description), { scope: 'delta', field, message, stepId })
+}
 
 /** Role-only legacy definitions use their actual approved binding, never the current first member of a role. */
 export function boundBase(base: PlanRevision, envelope?: ExecutionEnvelope, hasProjectDirectory = true): PlanRevision {
@@ -52,20 +58,30 @@ export function revisionDelivery(state?: TaskDeliveryState) {
 }
 
 export function mergeRevision(base: PlanRevision, input: unknown) {
-  const { revision_request, steps: edits, blocks, title, execution, ...business } = RevisionInputSchema.parse(input)
+  const { revision_request, steps: edits, blocks, title, execution, ...business } = parsePlanInput(RevisionInputSchema, input, 'delta')
   const request: RevisionRequest = { ...revision_request, base_hash: revision_request.base_hash ?? base.hash, links: revision_request.links ?? [] }
   if (request.base_hash !== base.hash) conflict('修订基准已变化，请重新核对主计划。')
   const old = new Map(base.steps.map(s => [s.id, s]))
   const removed = new Set<string>(), targets = new Set<string>()
-  const updates = new Map(edits.map(step => [step.id, step]))
-  if (updates.size !== edits.length) conflict('修订中存在重复的步骤编号。')
-  for (const link of request.links) {
-    for (const id of link.from) {
-      if (!old.has(id) || removed.has(id) || updates.has(id)) conflict('取消或替换来源不存在、重复或同时被修改：' + id)
+  const updates = new Map<string, (typeof edits)[number]>()
+  for (const [index, step] of edits.entries()) {
+    if (updates.has(step.id)) {
+      const first = edits.findIndex(edit => edit.id === step.id)
+      deltaConflict(`修订差量第 ${first + 1}、${index + 1} 步的编号重复。`, `steps[${index}].id`, `与 steps[${first}].id 重复，步骤编号须唯一。`)
+    }
+    updates.set(step.id, step)
+  }
+  for (const [index, link] of request.links.entries()) {
+    for (const [at, id] of link.from.entries()) {
+      if (!old.has(id) || removed.has(id) || updates.has(id))
+        deltaConflict('取消或替换来源不存在、重复或同时被修改：' + id, `revision_request.links[${index}].from[${at}]`,
+          !old.has(id) ? '来源步骤不在基准计划中。' : removed.has(id) ? '来源步骤已声明移除。' : '来源步骤同时被移除和修改。', id)
       removed.add(id)
     }
-    for (const id of link.to) {
-      if (old.has(id) || !updates.has(id) || targets.has(id)) conflict('替换目标须使用唯一的新步骤编号并提供定义：' + id)
+    for (const [at, id] of link.to.entries()) {
+      if (old.has(id) || !updates.has(id) || targets.has(id))
+        deltaConflict('替换目标须使用唯一的新步骤编号并提供定义：' + id, `revision_request.links[${index}].to[${at}]`,
+          old.has(id) ? '替换目标已存在于基准计划。' : !updates.has(id) ? '替换目标没有步骤定义。' : '替换目标重复。', id)
       targets.add(id)
     }
   }
@@ -77,27 +93,33 @@ export function mergeRevision(base: PlanRevision, input: unknown) {
     ...edits.filter(s => !old.has(s.id))]
   const scope = execution ? { ...base.execution, ...execution } : base.execution
   if (scope && typeof scope.network_access !== 'boolean') conflict('执行设定缺少已核实的联网范围。')
-  const result = PlanSchema.parse({ expected_version: 1, goal: base.goal, constraints: base.constraints,
-    approach: base.approach, deliverables: base.deliverables, execution: scope, ...business, steps })
+  const result = parsePlanInput(PlanSchema, { expected_version: 1, goal: base.goal, constraints: base.constraints,
+    approach: base.approach, deliverables: base.deliverables, execution: scope, ...business, steps }, 'plan')
   const assigned = new Set<string>()
   for (const step of result.steps) {
     if (step.release_after_verification?.length && old.has(step.id) &&
         !request.actions?.some(a => a.step_id === step.id && a.action === 'reverify'))
-      conflict('验收后释放空闲进程须明确复验该工作项：' + step.id)
+      deltaConflict('验收后释放空闲进程须明确复验该工作项：' + step.id, 'revision_request.actions',
+        '既有验收步骤声明了 release_after_verification，但没有对应的复验动作。', step.id)
   }
-  for (const { step_id, action, source_step_id, session } of request.actions ?? []) {
+  for (const [index, { step_id, action, source_step_id, session }] of (request.actions ?? []).entries()) {
     const step = result.steps.find(s => s.id === step_id), before = old.get(step_id)
-    if (!step || assigned.has(step_id)) conflict('修订动作的步骤不存在或重复：' + step_id)
+    const field = `revision_request.actions[${index}]`
+    if (!step || assigned.has(step_id)) deltaConflict('修订动作的步骤不存在或重复：' + step_id, field + '.step_id',
+      !step ? '目标步骤不在合并后的计划中。' : '同一步骤声明了多个修订动作。', step_id)
     assigned.add(step_id)
     if (action === 'keep') {
-      if (!before || source_step_id || session) conflict('仅能保留原工作项，不能同时要求会话操作：' + step_id)
+      if (!before || source_step_id || session) deltaConflict('仅能保留原工作项，不能同时要求会话操作：' + step_id,
+        field, !before ? '基准计划中不存在要保留的工作项。' : '保留工作项与会话操作互斥。', step_id)
       continue
     }
-    if (action === 'reverify' && !independentVerification(step)) conflict('复验须指定独立验证工作项：' + step_id)
+    if (action === 'reverify' && !independentVerification(step)) deltaConflict('复验须指定独立验证工作项：' + step_id,
+      field + '.action', '复验动作的目标不是独立验证工作项。', step_id)
     // Legacy clients may echo the same ID. A link only retires work, never transfers a transcript.
     if (source_step_id && (source_step_id !== step_id || !before))
-      conflict('接续来源只能是同一逻辑工作项：' + step_id)
-    if (!before && session && session !== 'new') conflict('新增、拆分、合并或替换的工作项只能新建会话：' + step_id)
+      deltaConflict('接续来源只能是同一逻辑工作项：' + step_id, field + '.source_step_id', '接续来源与原工作项不一致。', step_id)
+    if (!before && session && session !== 'new') deltaConflict('新增、拆分、合并或替换的工作项只能新建会话：' + step_id,
+      field + '.session', '新工作项不存在可接续的原会话。', step_id)
   }
   const required = (steps: PlanStep[]) => new Set(steps.flatMap(s => s.acceptance_items?.filter(i => !i.defer).map(i => i.id) ?? []))
   const before = required(base.steps), after = required(result.steps)
@@ -127,22 +149,25 @@ export function revisionImpact(base: PlanRevision, next: PlanRevision, request: 
     const reassigned = old && (binding(oldScope, step.id)?.agent.id ?? old.agent_id) !==
       (binding(newScope, step.id)?.agent.id ?? step.agent_id)
     const edited = old && (!isDeepStrictEqual(semantics(old), semantics(step)) || reassigned)
-    if (reassigned && action?.session === 'resume') conflict('更换责任成员时不能要求严格接续原会话：' + step.id)
+    if (reassigned && action?.session === 'resume') deltaConflict('更换责任成员时不能要求严格接续原会话：' + step.id,
+      'revision_request.actions', '成员变更与严格接续原会话冲突。', step.id)
     if (reassigned && action && action.action !== 'keep') actions.set(step.id, { ...action, session: 'new' })
     const previous = prior.get(step.id)
     const stopped = previous?.ended && previous.ended.outcome !== 'completed'
     // Older plans could resubmit a stopped task for approval. Never display those restarts as retained work.
     if (old && (!previous || stopped) && request.actions && (!action || action.action === 'keep'))
-      conflict('原工作项没有可沿用的执行结果，请明确选择修改、复验或取消：' + step.id)
+      deltaConflict('原工作项没有可沿用的执行结果，请明确选择修改、复验或取消：' + step.id,
+        'revision_request.actions', '声明保留的工作项没有可沿用的执行结果。', step.id)
     if (!old || !previous || stopped || (request.actions ? action && action.action !== 'keep' : edited)) {
       changed.add(step.id)
       continue
     }
-    if (edited) conflict('保留的工作项定义发生变化，请明确指定修改或复验：' + step.id)
+    if (edited) deltaConflict('保留的工作项定义发生变化，请明确指定修改或复验：' + step.id,
+      'revision_request.actions', '声明保留的工作项定义或成员发生变化。', step.id)
     const ticket = previous
     if (!ticket.ended && ticket.assignments.some(a => a.native && ['running', 'starting'].includes(a.native.state)) &&
       (!isDeepStrictEqual(executionBoundary(oldScope), executionBoundary(newScope)) ||
-       !isDeepStrictEqual(binding(oldScope, step.id), binding(newScope, step.id))))
+       !isDeepStrictEqual(oldScope.bindings?.find(b => b.step_id === step.id), newScope.bindings?.find(b => b.step_id === step.id))))
       conflict('运行中的工作项授权或成员已变化，请先暂停并核实：' + step.id)
   }
   const affected = new Set([...changed, ...removed])

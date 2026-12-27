@@ -15,7 +15,7 @@ import type { VerificationWindow } from './verification-window.ts'
 import { localFile } from './visuals.ts'
 import type { VisualBlock } from './visual-model.ts'
 import { fileError, fileIdentity, fileObjectId, fileRootId, fingerprint, isWithin, locateFile, normalizeFilePath, workingFile, type FileState } from './file-storage.ts'
-import { projectHostPath, projectRuntimePath, projectFileScope, pathsOverlap } from './file-handoff.ts'
+import { editableInputs, HandoffFileError, projectHostPath, projectRuntimePath, projectFileScope, pathsOverlap } from './file-handoff.ts'
 import type { PlanStep } from './model.ts'
 import { readHandoff, stableRead } from './stable-read.ts'
 import { FileResponse, StreamFileResponse, fileHeaders } from '../app/file-response.ts'
@@ -388,7 +388,9 @@ export class TaskDelivery {
     if (!envelope) return false
     let matched = false
     for (const artifact of this.candidates(taskId)) if (artifact.file && changed.some(path => pathsOverlap(projectFileScope(envelope.working_directory, path), projectFileScope(envelope.working_directory, artifact.file!.relative_path)))) {
-      this.mark(taskId, artifact.id, 'checking')
+      // Once invalidated, a version cannot be revived by a watcher. A newer
+      // registration may supersede this candidate before the debounce fires.
+      if (artifact.file.invalidated_at === undefined) this.mark(taskId, artifact.id, 'checking')
       matched = true
     }
     return matched
@@ -482,31 +484,43 @@ export class TaskDelivery {
     if (selected.length + (step.reference_artifact_ids?.length ?? 0) > 100) throw new ClusterError(409, 'budget_exhausted', '交接文件过多，请在计划中明确本步骤需要的输入文件。')
     return selected
   }
-  async handoff(taskId: string, step: PlanStep, signal?: AbortSignal, files = this.inputs(taskId, step)) {
+  async handoff(taskId: string, step: PlanStep, signal?: AbortSignal, files = this.inputs(taskId, step),
+    working: ReadonlyMap<string, import('./working-version.ts').WorkingVersion> = new Map()) {
     const group = this.repo.cluster!.groups.get(taskId)!, envelope = this.repo.cluster!.envelopes.get(group.envelope_id!)!
     if (files.length > 100) throw new ClusterError(409, 'budget_exhausted', '交接文件过多，请拆分工作项。')
+    const editable = working.size ? editableInputs(step, envelope, files) : []
+    if ([...working.keys()].some(id => !editable.some(file => file.id === id)))
+      throw new ClusterError(409, 'working_version_conflict', '工作版本超出获批的输入或写入范围。')
     const receipts = []
     for (const file of files) {
       const source = this.repo.tickets.get(file.ticket_id)
       if (!this.completedSource(source, file) || file.plan_hash !== source?.cluster?.planHash || source.cluster.taskGroupId !== taskId)
         throw new ClusterError(409, 'handoff_not_ready', '来源工作项未正常结束，残留文件不能作为交接输入。')
+      const edit = working.get(file.id)
+      if (edit && (edit.artifact_id !== file.id || edit.original_sha256 !== file.sha256 || edit.path !== file.path))
+        throw new ClusterError(409, 'working_version_conflict', '工作版本与原始输入不匹配，已暂停交接。')
       let observed: Awaited<ReturnType<typeof readHandoff>> | undefined
       if (file.file) {
         try {
-          observed = await readHandoff(this.path(group, file), file, signal)
-          if (file.file.object_id && observed.object_id !== file.file.object_id)
+          observed = await readHandoff(this.path(group, file), edit ?? file, signal)
+          if (edit && (observed.object_id !== edit.object_id || observed.identity !== edit.identity))
+            throw new ClusterError(409, 'working_version_conflict', '工作版本已被再次修改，请重新核对。')
+          if (!edit && file.file.object_id && observed.object_id !== file.file.object_id)
             throw new ClusterError(409, 'hash_mismatch', '交接文件身份已变化，需重新登记。')
-          this.mark(taskId, file.id, file.file.invalidated_at !== undefined ? 'dirty' : 'ready')
+          if (edit) this.mark(taskId, file.id, 'dirty', 'hash_mismatch', edit.sha256)
+          else this.mark(taskId, file.id, file.file.invalidated_at !== undefined ? 'dirty' : 'ready')
         }
         catch (error) {
           const failure = fileError(error)
           this.mark(taskId, file.id, failure.code === 'not_found' ? 'missing' : failure.code === 'hash_mismatch' ? 'dirty' : 'checking', failure.code)
+          if (failure.code === 'hash_mismatch') throw new HandoffFileError(failure, file.file.relative_path, file.id)
           throw failure
         }
       } else if (file.path) this.assertUnchanged(group, file)
-      receipts.push({ artifact_id: file.id, revision: file.revision, sha256: file.sha256, bytes: file.bytes, name: file.name,
+      receipts.push({ artifact_id: file.id, revision: file.revision, sha256: edit?.sha256 ?? file.sha256, bytes: edit?.bytes ?? file.bytes, name: file.name,
         source_step: source!.cluster!.stepId, source_ticket_id: file.ticket_id, source_assignment_id: file.assignment_id,
-        plan_hash: file.plan_hash, state: 'ready', identity: observed?.identity, object_id: observed?.object_id,
+        plan_hash: file.plan_hash, state: edit ? 'working' : 'ready', identity: observed?.identity, object_id: observed?.object_id,
+        ...(edit ? { original_sha256: file.sha256, original_bytes: file.bytes, editor_assignment_id: edit.source_id } : {}),
         ...(file.file ? { root_id: file.file.root_id, relative_path: file.file.relative_path, path: projectRuntimePath(envelope.working_directory, file.file.relative_path, envelope.environment),
           host_path: projectRuntimePath(envelope.working_directory, file.file.relative_path), command_path: projectRuntimePath(envelope.working_directory, file.file.relative_path, envelope.environment) } : {}) })
     }

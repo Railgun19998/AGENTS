@@ -2,6 +2,7 @@
 import { contextPlan, executionTeam, formalPlan, PLAN_BUSINESS_INSTRUCTIONS } from './formal-plan.ts'
 import { boundBase, mergeRevision, revisionScope } from './plan-revision.ts'
 import { MeetingPlanSchema, RevisionOutputSchema } from './schema.ts'
+import { correctionProblem, displayIssue, isDeltaConflict, isPlanCorrectionError, parsePlanInput, planError, PLAN_CORRECTION_INSTRUCTION, rejectedPlan } from './plan-correction.ts'
 import { evidenceCollector, type MeetingEvidence } from './meeting-evidence.ts'
 import { markHostEnvelope } from '../executor/adapters/host-envelope.ts'
 import type { ExecutionEnvelope, GroupStage, MeetingPlanInput, PlanRevision } from './model.ts'
@@ -13,6 +14,7 @@ import { runtimePool } from './runtime-pool.ts'
 import { purgeTurnRecords } from './store.ts'
 import { z } from 'zod'
 import type { Store } from '../app/store.ts'
+import { childRecords } from './child-records.ts'
 import type { Effects } from '../app/effects.ts'
 import type { EngineForCluster } from '../core/engine.ts'
 import type { Reasoner } from '../executor/adapters/codex-reasoner.ts'
@@ -132,6 +134,7 @@ export interface Meeting {
   network_access?: boolean
   initiated_by?: 'user' | 'orchestrator'
   isolated?: boolean
+  recovery_items?: { ticket_id: string; assignment_id: string; step_id: string; title: string }[]
   auto_return?: boolean
   auto_returned?: boolean // Compatibility indicator only.
   conclusion_version?: number
@@ -146,6 +149,7 @@ export interface Meeting {
   draft_history?: MeetingDraftRevision[]
   confirmed_draft?: ConfirmedMeetingDraft
   error?: string; attachment_ids: string[]
+  error_kind?: 'review_invalid' | 'storage' | 'runtime' | 'service_restart' | 'validation'
   end_reason?: 'speaker_done' | 'ready_for_review' | 'waiting_user' | 'budget_exhausted' | 'paused_by_user' | 'turn_failed' | 'repeated' | 'ended_by_user'
   spoken?: number
   round_limit?: number
@@ -157,6 +161,7 @@ export interface Meeting {
 type Capability = { available: boolean; reason: string }
 type Capabilities = Record<'project_probe' | 'public_web' | 'meeting_test', Capability>
 export type MeetingView = Meeting & {
+  native_children?: import('./model.ts').ClusterEvent[]
   member_capabilities?: Record<Speaker, Capabilities>
   capabilities?: Capabilities
   linked_task?: { status: string; revision?: number; authorized?: boolean; dispatched?: number; attempts?: number; blocker?: string; stage?: GroupStage }
@@ -247,6 +252,10 @@ function meetingImages(files: ModelAttachment[], topic: Entry[], speaker: Speake
   })
 }
 const conflict = (reason: string): never => { throw new ClusterError(409, 'meeting_conflict', reason) }
+const storageFailure = '会议数据库保存失败，未确认本轮结果。请检查存储状态并核对最后一条发言和操作回执。'
+function databaseError(error: unknown) {
+  return error instanceof Error && 'code' in error && typeof error.code === 'string' && /^(ERR_)?SQLITE_/.test(error.code)
+}
 const SAFE_MEETING_ERROR = /^(Codex|AGY|Claude|DSH|原生|模型 API|找不到|所选运行时|总控|规划|会议|讨论|查看|本段对话|任务授权|原对话|项目|当前|Conda|Docker|容器|中间消息帧|本轮中间消息)/
 function meetingErrorMessage(speaker: Speaker, error: unknown, secrets: string[]): string {
   const role = speaker === 'planner' ? '规划' : '总控'
@@ -258,7 +267,7 @@ function meetingErrorMessage(speaker: Speaker, error: unknown, secrets: string[]
     detail = clean(error.message)
   } else if (error instanceof z.ZodError) {
     const issues = error.issues.slice(0, 6)
-      .map(issue => `${clean(issue.path.map(String).join('.') || '结果', 80)}: ${clean(issue.message, 160)}`)
+      .map(issue => `${clean(issue.path.map(String).join('.') || '结果', 80)}: ${clean(displayIssue(issue), 160)}`)
       .join('；')
     detail = issues ? `返回内容未通过会议发言格式校验：${issues}` : '返回内容未通过会议发言格式校验。'
   } else if (error instanceof Error) {
@@ -298,7 +307,24 @@ interface Recovery {
 /** Coordinates meeting turns, recovery and return of conclusions. */
 export class Meetings {
   onAutoReturn?: (meeting: Meeting) => void
-  recoveryCurrent?: (meeting: Meeting) => boolean
+  onStateChange?: (meeting: Meeting) => void
+  recoveryInvalidReason?: (meeting: Meeting) => string | undefined
+  private checkRecovery(m: Meeting) {
+    if (!m.isolated || m.conclusion_version) return
+    const reason = this.recoveryInvalidReason ? this.recoveryInvalidReason(m) : '缺少复核依据，请核对原工作项和执行授权。'
+    if (reason) throw new ClusterError(409, 'meeting_review_invalid', '会议复核条件失效。' + redactText(reason, { maxLength: 600 }))
+  }
+  // When even saving a pause fails, an effect retry may only persist the pause.
+  // After a process exit recover() pauses all unfinished turns before dispatch.
+  private readonly failedSaves = new Map<string, number>()
+  private persistPause(work: () => void) {
+    try { this.store.atomic(work) }
+    catch {
+      // Effects persists thrown text in the outbox and health display.
+      // Do not copy the SQLite diagnostic or any failed statement into either.
+      throw new Error(storageFailure)
+    }
+  }
   private readonly recoveries = new Map<string, Recovery>()
   private binding(m: Meeting, task = m.task_id ? this.engine.taskGroup(m.task_id, m.owner) : undefined) {
     const project = this.project(m.project_id, m.owner)
@@ -369,7 +395,7 @@ export class Meetings {
     const networkReason = runtime === 'antigravity_cli' ? '未授权联网，AGY 禁用搜索工具，不保证进程断网'
       : runtime && isApiRuntime(runtime) ? '工具未授权联网，模型 API 仍需可达'
       : '本轮未授权工具联网'
-    const public_web = offline ? blocked(networkReason) : enabled('宿主公开资料检索')
+    const public_web = offline ? blocked(networkReason) : enabled('受管公开资料检索')
     if (m.resuming) return disabled('仅基于已有结果续答，所有工具已禁用')
     if (directory && environment?.kind === 'docker') {
       if (!existsSync(environment.executable)) return disabled('Docker 入口已不存在，请重新选择环境')
@@ -398,7 +424,7 @@ export class Meetings {
         digest(task.envelope.environment ?? { kind: 'local' }) !== digest(environment ?? { kind: 'local' }))
         ? '原任务执行范围不允许项目测试' : m.summary ? '本轮仅总结' : undefined
     return { probe, capabilities: {
-      project_probe: probe ? enabled(environment?.kind === 'docker' ? '宿主只读，执行前核验 Docker 只读挂载和网络' : '宿主只读') : blocked('项目没有工作目录'),
+      project_probe: probe ? enabled(environment?.kind === 'docker' ? '受管只读，执行前核验 Docker 只读挂载和网络' : '受管只读') : blocked('项目没有工作目录'),
       public_web,
       meeting_test: unavailable ? blocked(unavailable) : enabled((environment?.kind === 'conda' ? 'Conda' : checkShell) +
         ' · 按审批设置申请，执行时检查沙箱与工具链'),
@@ -447,7 +473,7 @@ export class Meetings {
       try { if (m.candidate.source_hash !== this.sourceHash(m)) m.candidate.stale = true }
       catch { m.candidate.stale = true }
     }
-    return { ...m, capabilities, member_capabilities, ...(m.error ? { recovery: this.recovery(m) } : {}), ...(task && task.owner === owner && task.project_id === m.project_id && !task.deleted_at ? { task_version: task.version,
+    return { ...m, capabilities, member_capabilities, native_children: childRecords(this.store, id), ...(m.error ? { recovery: this.recovery(m) } : {}), ...(task && task.owner === owner && task.project_id === m.project_id && !task.deleted_at ? { task_version: task.version,
         linked_task: { status: taskStatus(task), stage: task.stage, blocker: task.blocker, dispatched: task.ticket_ids.length,
           authorized: !!task.grant_id && !!this.store.cluster.grants.get(task.grant_id) && !this.store.cluster.grants.get(task.grant_id)?.revoked_at,
           attempts: task.ticket_ids.reduce((n, ticket) => n + (this.store.tickets.get(ticket)?.assignments.length ?? 0), 0),
@@ -470,8 +496,10 @@ export class Meetings {
       m.round_limit = m.spoken + m.remaining
     }
     m.version++; m.updated_at = now()
+    this.onStateChange?.(m)
     this.store.set(rooms(m.id), m)
     if (m.state === 'discussing') this.effects.enqueue('meeting', m.id, { id: m.id, generation: m.version })
+    if (this.failedSaves.has(m.id)) this.store.afterCommit(() => this.failedSaves.delete(m.id))
   }
   private mutate(identity: CommandIdentity, input: unknown, work: () => string) {
     return this.store.atomic(() => {
@@ -530,6 +558,7 @@ export class Meetings {
   inviteFromMaster(input: {
     project_id: string; conversation_id?: string; task_id?: string; topic: string; focus?: string
     isolated?: boolean
+    recovery_items?: Meeting['recovery_items']
     attachment_ids?: string[]; permission_mode?: StartMeeting['permission_mode']; network_access?: boolean; budget?: number
   }, identity: CommandIdentity): { meeting: MeetingView; reused: boolean } {
     const owner = identity.actor
@@ -577,7 +606,7 @@ export class Meetings {
         ...source, id: randomUUID(), title: input.topic.trim().slice(0, 80),
         state: 'discussing', version: 0, updated_at: now(),
         initiated_by: 'orchestrator', auto_return: true, auto_returned: false, addressed: 'planner',
-        ...(input.isolated ? { isolated: true } : {}),
+        ...(input.isolated ? { isolated: true, recovery_items: input.recovery_items } : {}),
         budget: input.budget ?? DEFAULT_MEETING_BUDGET, speaker: 'planner', remaining: input.budget ?? DEFAULT_MEETING_BUDGET, both: false, summary: false,
         entries: [{ author: 'orchestrator', name: '总控', text, at: now(), ...(refs.length ? { files: refs.map(f => f.name), attachment_ids: files } : {}) }],
         attachment_ids: files,
@@ -630,6 +659,8 @@ export class Meetings {
       m.return_result = { mode, status: 'sent' }
       if (mode === 'auto' && m.task_id) this.onAutoReturn?.(m)
     } catch (error) {
+      // The initial recovery note and the controller's review effect must commit together.
+      if (mode === 'auto' && m.isolated) throw error
       m.return_result = { mode, status: 'failed', reason: error instanceof ClusterError ? error.message : '写入原对话失败，请重试。' }
     }
   }
@@ -666,6 +697,19 @@ export class Meetings {
     const taskId = task?.task.id ?? randomUUID()
     const network = this.network(m.network_access, task)
     const sourceHash = this.sourceHash(m)
+    // The candidate hash deliberately tolerates progress on unrelated work. A live
+    // proposal still has to match the task version and grant used by this preflight.
+    const checkFinalization = () => {
+      live()
+      if (sourceHash !== this.sourceHash(m)) conflict('定稿期间来源、附件、成员或环境已变化，请重新定稿。')
+      if (!task) return
+      const current = this.store.cluster.groups.get(task.task.id)
+      const grant = current?.grant_id ? this.store.cluster.grants.get(current.grant_id) : undefined
+      if (!current || current.version !== task.task.version || current.permission_mode !== task.task.permission_mode ||
+          current.stage === 'cancelling' || current.stage === 'cancelled' || current.pending_revision ||
+          current.grant_id && (!grant || grant.revoked_at !== task.grant?.revoked_at))
+        conflict('定稿期间任务状态或授权已变化，请核对后重新定稿。')
+    }
     const agent = settings.read().agents.find(a => a.id === m.speaker && a.enabled)!
     const user = m.entries.slice(m.topic_start ?? 0).filter(e => e.author === 'user').map(e => e.text)
     const conversation = chat && !task ? this.chats.meetingSource(chat).users : undefined
@@ -697,12 +741,12 @@ export class Meetings {
       properties: { response: { anyOf: [z.toJSONSchema(base ? RevisionOutputSchema : MeetingPlanSchema), z.toJSONSchema(clarification)] } } })
     let correction: { problem: string; previous: unknown } | undefined
     for (;;) {
-      const input = { ...context, correction }
+      checkFinalization()
+      const input = correction ? { ...context, instruction: PLAN_CORRECTION_INSTRUCTION, correction } : context
       const result = await reasoner.run(agent.role, JSON.stringify(input), schema, signal, {
         ...settings.reasoning(agent), task_id: m.id, input_id: randomUUID(), prompt_purpose: 'meeting_plan', mode: 'plan',
         output_finalized_by_host: true, context_protocol: 'response 返回正式计划，关键业务约束不明时仅返回 question。禁止使用工具或派工。' })
-      live()
-      if (sourceHash !== this.sourceHash(m)) return conflict('定稿期间来源、附件、成员或环境已变化，请重新定稿。')
+      checkFinalization()
       const output = result.output && typeof result.output === 'object' && 'response' in result.output ? result.output.response : result.output
       const ask = clarification.safeParse(output)
       if (ask.success) {
@@ -717,7 +761,7 @@ export class Meetings {
         const merged = base ? mergeRevision(boundBase(base, task?.envelope), { revision_request: {
           base_hash: base.hash, reason: user.at(-1) || '会议定稿', links: [] }, ...(clean as object) }) : undefined
         const { revision_request, blocks: _blocks, ...content } = merged ?? { revision_request: undefined, blocks: undefined }
-        const { title, ...fields } = MeetingPlanSchema.parse(merged ? { ...content, title: merged.title ?? task!.task.title } : clean)
+        const { title, ...fields } = parsePlanInput(MeetingPlanSchema, merged ? { ...content, title: merged.title ?? task!.task.title } : clean, 'plan')
         const proposal = { ...fields, ...(revision_request ? { revision_request } : {}) }
         const allowed = new Set(base ? base.steps.flatMap(s => s.references?.flatMap(r => r.source_ids) ?? []) : [])
         formalPlan({ title, ...fields }, settings, allowed, project.working_directory)
@@ -725,7 +769,8 @@ export class Meetings {
         const includesDraft = (value: unknown): boolean => typeof value === 'string'
           ? [...drafts].some(d => !!d && (value === d || d.length >= 30 && value.includes(d)) && !user.includes(d) && !conversation?.includes(d))
           : !!value && typeof value === 'object' && Object.values(value).some(includesDraft)
-        if (includesDraft(proposal)) throw new ClusterError(409, 'draft_in_plan', '正式计划直接沿用了整份草稿，请提取业务内容。')
+        if (includesDraft(proposal)) throw planError(new ClusterError(409, 'draft_in_plan', '正式计划直接沿用了整份草稿，请提取业务内容。'),
+          { message: '正式计划包含完整会议草稿，草稿仅供讨论参考。' })
         const source = { role: m.speaker, meeting_id: m.id, draft_version: m.draft_version ?? 1, runtime: agent.runtime,
           thread_id: result.thread_id, turn_id: result.turn_id, native_output: result.native_output }
         const { plan, envelope } = this.engine.previewMeetingPlan(this.planInput(m, taskId, task?.task.version, title, proposal, source))
@@ -735,15 +780,16 @@ export class Meetings {
         m.end_reason = 'ready_for_review'
         break
       } catch (error) {
-        if (!(error instanceof ClusterError || error instanceof z.ZodError)) throw error
-        const problem = meetingErrorMessage(m.speaker, error, settings.providerSecrets())
+        if (!isPlanCorrectionError(error) && !(error instanceof ClusterError && (isDeltaConflict(error) ||
+            ['draft_in_plan', 'meeting_reference', 'release_target_unavailable', 'native_tools_required'].includes(error.code)))) throw error
+        const secrets = settings.providerSecrets()
         if (correction) {
           m.question_owner = m.speaker
           m.state = 'waiting'; m.end_reason = 'waiting_user'
-          m.error = '计划修正后仍有冲突，请澄清后重新定稿。' + problem
+          m.error = '计划修正后仍有冲突，请澄清后重新定稿。' + meetingErrorMessage(m.speaker, error, secrets)
           break
         }
-        correction = { problem, previous: redactValue(result.output, { secrets: settings.providerSecrets(), maxLength: 4000 }) }
+        correction = { problem: correctionProblem(error, secrets, 6), previous: rejectedPlan(result.output, secrets, true) }
       }
     }
     this.store.atomic(() => {
@@ -842,6 +888,7 @@ export class Meetings {
     this.recordQueued(m, queued)
     this.address(m, queued.addressed, queued.new_topic, queued.recipient)
     delete m.error
+    delete m.error_kind
   }
   private drainQueuedIfIdle(id: string) {
     const m = this.store.get(rooms(id))
@@ -945,7 +992,7 @@ export class Meetings {
   update(id: string, input: unknown, identity: CommandIdentity) {
     const request = command.parse(input), owner = identity.actor
     this.mutate(identity, { id, request }, () => {
-      const { member_capabilities: _members, capabilities: _capabilities, task_version, linked_task: _linked, recovery, check, progress: _progress, guidance: _guidance, queued_messages: _queued, active_assistant_messages: _activeAssistant, ...m } = this.get(id, owner)
+      const { member_capabilities: _members, capabilities: _capabilities, native_children: _children, task_version, linked_task: _linked, recovery, check, progress: _progress, guidance: _guidance, queued_messages: _queued, active_assistant_messages: _activeAssistant, ...m } = this.get(id, owner)
       if (m.version !== request.expected_version) conflict('会议已有新内容，请刷新后重试。')
       if (request.action === 'decide_test') {
         const current = this.checks.get(id)
@@ -955,8 +1002,14 @@ export class Meetings {
         this.store.afterCommit(() => answer(request.decision === 'approve'))
         return id
       }
-      if (request.action === 'delete') { this.store.afterCommit(() => this.forget(id)); remove(this.store, m); return id }
+      if (request.action === 'delete') {
+        this.store.afterCommit(() => this.forget(id))
+        remove(this.store, m)
+        this.onStateChange?.({ ...m, state: 'ended', end_reason: 'ended_by_user' })
+        return id
+      }
       if (closed(m)) conflict('本次讨论已归档。')
+      if (!['pause', 'end', 'back'].includes(request.action)) this.checkRecovery(m)
       if (request.action === 'back' && (!m.candidate || m.state !== 'ready')) conflict('没有待审计划。')
       if ((request.action === 'finalize' || request.action === 'confirm') && m.unresolved?.length) conflict('仍有未解决的分歧。')
       if (m.state === 'discussing') {
@@ -972,6 +1025,7 @@ export class Meetings {
         this.store.afterCommit(() => this.interrupt(id))
       }
       delete m.error
+      delete m.error_kind
       delete m.recovery_until
       delete m.failed_summary
       delete m.resuming
@@ -1077,7 +1131,9 @@ export class Meetings {
         }
         if (m.state === 'discussing') {
           this.effects.cancel('meeting', m.id)
-          delete m.finalizing; delete m.resuming; m.end_reason = 'turn_failed'; m.state = 'paused'; m.error = '服务重启，讨论已暂停。请核对最后一条发言后继续。'
+          delete m.finalizing; delete m.resuming; m.end_reason = 'turn_failed'; m.state = 'paused'
+          m.error_kind = 'service_restart'
+          m.error = '服务重启，讨论已暂停。请核对最后一条发言和未确认的操作后继续。'
         }
         this.save(m)
       })
@@ -1096,18 +1152,22 @@ export class Meetings {
     let binding = ''
     const saved = m.resuming ? this.recoveries.get(id) : undefined
     let secrets: string[] = []
+    let phase: 'runtime' | 'storage' | 'validation' = 'validation'
     const stage = (text: string) => {
       if (!signal.aborted) this.progress.set(id, { generation, text })
     }
     const live = () => {
       if (signal.aborted || this.store.get(rooms(id))?.version !== generation) throw new Error('stale meeting turn')
-      if (m.isolated && !m.conclusion_version && !this.recoveryCurrent?.(m))
-        conflict('原工作项、项目或授权已变化，已暂停受阻复核。')
+      this.checkRecovery(m)
       const current = this.project(m.project_id, m.owner)
       if (current.working_directory !== directory || digest(current.environment ?? {}) !== digest(environment ?? {}))
         conflict('会议期间项目目录或环境已变化。')
     }
     try {
+      if (this.failedSaves.get(id) === generation) {
+        phase = 'storage'
+        throw new Error(storageFailure)
+      }
       live()
       if (m.resuming && (!saved || !this.recovery(m)?.token)) conflict('续答已失效。')
       const chat = this.source(m), task = m.task_id ? this.engine.taskGroup(m.task_id, m.owner) : undefined
@@ -1118,6 +1178,7 @@ export class Meetings {
       if (m.finalizing) {
         stage('正在生成正式执行计划')
         secrets = settings.providerSecrets()
+        phase = 'runtime'
         return await this.finalize(m, settings, reasoner(agent.runtime, false), signal, live)
       }
       const scope = m.task_id ?? m.conversation_id ?? id, turn = randomUUID()
@@ -1129,24 +1190,34 @@ export class Meetings {
       }
       secrets = settings.providerSecrets()
       const evidence = completedEvidence = evidenceCollector(m.speaker, secrets)
-      const tools = this.tools(project!, m, task, () => new PlanningProbe(directory!, live, signal, secrets,
-        file => { live(); return this.store.cluster.attachments.importProject(file, scope, m.owner) }))
+      const checkRead = () => {
+        live()
+        if (!m.task_id || !task) return
+        const current = this.store.cluster.groups.get(m.task_id)
+        if (!current || current.deleted_at || current.owner !== m.owner || current.project_id !== m.project_id ||
+          current.permission_mode !== task.task.permission_mode || current.network_access !== task.task.network_access ||
+          current.envelope_id !== task.task.envelope_id || current.grant_id !== task.task.grant_id ||
+          current.grant_id && this.store.cluster.grants.get(current.grant_id)?.revoked_at !== task.grant?.revoked_at)
+          conflict('会议调查的任务或授权已变化。')
+      }
+      const tools = this.tools(project!, m, task, () => new PlanningProbe(directory!, checkRead, signal, secrets,
+        file => { checkRead(); return this.store.cluster.attachments.importProject(file, scope, m.owner) }))
       live()
       const { probe, capabilities } = tools
       if (!saved && 'reason' in tools) throw new Error(tools.reason)
       const networkAccess = capabilities.public_web.available
-      const native = directory && probe
-        ? await readonlyInvestigation(this.store, m, signal, live, (type, data) => {
+      const native = !saved && directory && probe
+        ? await readonlyInvestigation(this.store, m, signal, checkRead, (type, data) => {
           if (type === 'session.started') stage('正在准备会话')
           if (type === 'session.permissions') stage('正在分析')
-          if (type === 'native.tool' || type === 'item/started') {
+          if (type === 'native.tool' && data.status !== 'started' || type === 'item/started') {
             const item = data.item as Record<string, unknown> | undefined
             const name = String(data.name ?? data.title ?? data.tool ?? item?.type ?? '')
             if (name && !['userMessage', 'agentMessage', 'reasoning', 'plan'].includes(name))
               turnReceipts.push({ kind: 'native', tool: name.slice(0, 120), at: now() })
           }
         }, { network_access: networkAccess, scope_id: `${m.id}:${m.speaker}` }) : undefined
-      const web = networkAccess ? new PlanningWeb(live, signal, secrets) : undefined
+      const web = networkAccess ? new PlanningWeb(checkRead, signal, secrets) : undefined
       const historyEnabled = !saved && hasProjectHistory(this.store, { id: scope, owner: m.owner, project_id: m.project_id })
       const memoryOpt = !saved && (historyEnabled || !!task || !!chat)
         ? { history: new ProjectHistory(this.store, projectMemory, m.id), id: scope, owner: m.owner, search: historyEnabled } : undefined
@@ -1245,15 +1316,21 @@ export class Meetings {
       let inspected = 0
       const capture: Reasoner = { ...withAttachments, run: (...args) => {
         const rows = JSON.parse(args[1]).inspection_results as { request: { action: string }; result: unknown }[]
-        for (const row of rows.slice(inspected)) evidence.inspect(row.request.action, row.result)
+        const added = rows.slice(inspected)
+        for (const row of added) evidence.inspect(row.request.action, row.result)
         inspected = rows.length
-        investigation = rows.filter(row => row.request.action !== 'meeting_test').slice(-4)
-          .map(row => JSON.stringify(redactValue(row, { secrets, maxLength: 1800, maxArrayItems: 10 })).slice(0, 2500))
+        investigation = [...investigation, ...added.filter(row => row.request.action !== 'meeting_test')
+          .map(row => JSON.stringify(redactValue(row, { secrets, maxLength: 1800, maxArrayItems: 10 })).slice(0, 2500))].slice(-4)
         return withAttachments.run(...args)
       } }
       const adapter = saved ? base : inspectionReasoner(capture, probe, web, memoryOpt, {
         check: unavailable ? undefined : check,
         instruction: MEETING_READONLY_INSTRUCTIONS,
+        onToolReceipt(action, result) {
+          evidence.inspect(action, result)
+          const receipt = JSON.stringify(redactValue({ request: { action }, result }, { secrets, maxLength: 1800, maxArrayItems: 10 })).slice(0, 2500)
+          investigation = [...investigation, receipt].slice(-4)
+        },
         onAction: action => {
           stage({ probe: '正在查看项目', web: '正在检索公开资料', history: '正在查阅项目历史' }[action.kind])
           turnReceipts.push({ kind: action.kind, tool: action.action, at: now() })
@@ -1268,7 +1345,10 @@ export class Meetings {
       const peerAvailable = agents.some(a => a.id === peer && a.enabled)
       const seen = m.draft ? m.draft_version ?? 1 : null
       const pending = pendingObjections(m)
+      const reviewItems = m.isolated && !m.conclusion_version ? m.recovery_items : undefined
       const input = { purpose: 'meeting', phase: m.summary ? 'summary' : m.draft ? 'review' : 'discussion',
+        ...(reviewItems?.length ? { recovery_items: reviewItems, blocked_items: task?.task.blocked_items?.filter(b =>
+          reviewItems.some(item => item.ticket_id === b.ticket_id && item.assignment_id === b.assignment_id)) } : {}),
         reporting_instruction: USER_REPLY_INSTRUCTIONS + '讨论时聚焦新增发现、分歧和依据，避免重复已确认的事实。',
         available_agents: executionTeam(settings), shared_evidence: m.evidence,
         project_memory: projectMemory?.context(m),
@@ -1295,8 +1375,10 @@ export class Meetings {
         ...(m.draft_version ? { current_draft_version: m.draft_version } : {}),
         ...(m.draft_author ? { current_draft_author: m.draft_author } : {}),
         ...(saved ? { recovered_results: saved.results } : {}),
-        instruction: saved ? '仅依据已有结果续答，禁止重跑或调用工具。概述发现，勿复制原始输出。'
-          : '首条为议题，用户最新决定优先。共享证据仅供参考，可按位置复核。' + contextTail }
+        instruction: (reviewItems?.length ? '仅只读核查 recovery_items 中的工作项，逐项列明证据、风险和恢复条件。结论仅供总控参考，不得派工、恢复执行或变更授权。' : '') +
+          (saved ? '仅依据已有结果续答，禁止重跑或调用工具。概述发现，勿复制原始输出。'
+          : '首条为议题，用户最新决定优先。共享证据仅供参考，可按位置复核。' + contextTail) }
+      phase = 'runtime'
       const result = await taskSteering(this.store).run(
         m.id,
         { agent_id: agent.id, label: `${agent.name} · 会议发言`, runtime: agent.runtime },
@@ -1314,6 +1396,7 @@ export class Meetings {
           },
           attachments: inputs }, native],
       )
+      phase = 'validation'
       await this.settleTurnSteering(id, turn)
       live()
       this.source(m)
@@ -1326,10 +1409,12 @@ export class Meetings {
       const repeated = m.entries.slice(-2).some(entry => entry.author === speaker && entry.text.trim() === output.text.trim())
       const at = now()
       const submittedDraft = output.next !== 'done' && output.draft ? output.draft : undefined
+      phase = 'storage'
       this.store.atomic(() => {
         const latest = this.store.get(rooms(id))
         if (signal.aborted || !latest || latest.version !== generation || latest.state !== 'discussing' || closed(latest))
           throw new Error('stale meeting turn')
+        this.checkRecovery(latest)
         let steeredBoth = false
         for (const row of this.queuedRows(id)) {
           if (row.state !== 'steered') continue
@@ -1448,11 +1533,15 @@ export class Meetings {
         this.save(m)
       })
     } catch (error) {
+      if (!signal.aborted) this.failedSaves.set(id, generation)
       const turnId = this.activeTurns.get(id)?.generation === generation ? this.activeTurns.get(id)?.turnId : undefined
       if (turnId && !signal.aborted) await this.settleTurnSteering(id, turnId)
-      this.store.atomic(() => {
+      this.persistPause(() => {
         const latest = this.store.get(rooms(id))
-        if (signal.aborted || !latest || latest.version !== generation || latest.state !== 'discussing' || closed(latest)) return
+        if (signal.aborted || !latest || latest.version !== generation || latest.state !== 'discussing' || closed(latest)) {
+          this.failedSaves.delete(id)
+          return
+        }
         if (turnId) {
           for (const row of this.queuedRows(id)) {
             if (row.state !== 'steered') continue
@@ -1471,10 +1560,16 @@ export class Meetings {
         delete latest.finalizing
         latest.end_reason = 'turn_failed'
         delete latest.resuming
-        latest.error = meetingErrorMessage(latest.speaker, error, secrets)
+        latest.error_kind = error instanceof ClusterError && error.code === 'meeting_review_invalid' ? 'review_invalid'
+          : databaseError(error) ? 'storage'
+          : error instanceof ClusterError || error instanceof z.ZodError || error instanceof OutputFormatError || error instanceof AttachmentError
+            ? 'validation' : phase
+        latest.error = latest.error_kind === 'storage' ? storageFailure
+          : latest.error_kind === 'review_invalid' && error instanceof ClusterError ? redactText(error.message, { secrets, maxLength: 640 })
+          : meetingErrorMessage(latest.speaker, error, secrets)
         if (completedEvidence) latest.evidence = completedEvidence.merge(latest.evidence)
         if (queuedDuringFinalization) this.consumeQueued(latest, queuedDuringFinalization)
-        const results = [...investigation, ...tests.slice(-4)]
+        const results = latest.error_kind === 'review_invalid' ? [] : [...investigation, ...tests.slice(-4)]
         if (results.length) latest.recovery_until = Date.now() + recoveryTTL
         if (results.length) latest.failed_summary = turnReceipts.filter(r => r.kind !== 'native').slice(-8)
           .map(r => redactText(r.tool, { secrets, maxLength: 280 })).join('；')

@@ -29,8 +29,8 @@ export function evidenceCollector(author: Meeting['speaker'], secrets: string[])
       if (action === 'project_search' && Array.isArray(data.matches)) {
         for (const item of data.matches.slice(0, 5)) add('probe', item.path + '#' + item.line, '检索命中，请按行核对', item.text)
       }
-      if (action === 'project_list' && Array.isArray(data.entries))
-        add('probe', String(data.path || '.'), '已列出 ' + data.entries.length + ' 项' + (data.truncated ? '（截断）' : ''), data.entries)
+      if (['project_list', 'project_find'].includes(action) && Array.isArray(data.entries))
+        add('probe', String(data.path || '.'), (action === 'project_list' ? '已列出 ' : '文件名匹配 ') + data.entries.length + ' 项' + (data.truncated ? '（截断）' : ''), data.entries)
     } else if (data.trust === 'untrusted_public_search' && Array.isArray(data.sources)) {
       for (const item of data.sources.slice(0, 4)) {
         try {

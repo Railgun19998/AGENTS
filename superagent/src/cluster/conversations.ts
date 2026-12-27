@@ -4,6 +4,7 @@ import { runtimePool } from './runtime-pool.ts'
 import { purgeTurnRecords } from './store.ts'
 import { z } from 'zod'
 import type { Store } from '../app/store.ts'
+import { childRecords } from './child-records.ts'
 import type { Effects } from '../app/effects.ts'
 import type { EngineForCluster } from '../core/engine.ts'
 import type { Reasoner } from '../executor/adapters/codex-reasoner.ts'
@@ -26,6 +27,7 @@ import { CHAT_VISUAL_PROTOCOL, type VisualBlock } from './visual-model.ts'
 import { prepareVisuals, purgeVisuals } from './visuals.ts'
 import { AgyNativeImageCapture } from '../executor/adapters/agy-native-images.ts'
 import { ChatTools, type ChatToolAnswer, type ChatToolState } from './chat-tools.ts'
+import { bindProjectCompatibility } from './investigation-routing.ts'
 import { MASTER_CHAT_INSTRUCTIONS, HISTORY_PROTOCOL, RESULT_REPORTING_INSTRUCTIONS } from './master-prompts.ts'
 import { hasProjectHistory, persistentReasoner, pinChatRules } from './runtime-session.ts'
 import { markHostEnvelope } from '../executor/adapters/host-envelope.ts'
@@ -75,6 +77,7 @@ export interface ConversationMessage {
   reference_attachment_ids?: string[]; delivery?: 'auto' | 'queue' | 'steer'; delivery_hint?: 'next_turn'; steered_into?: string
 }
 export interface ConversationPage { conversation: Conversation; messages: ConversationMessage[]; has_older: boolean; tools?: ChatToolState
+  native_children?: import('./model.ts').ClusterEvent[]
   sent_message_id?: string
   guidance?: { targets: SteeringTarget[]; receipts: SteeringReceipt[] }
   consultations?: Consultation[]
@@ -271,7 +274,7 @@ export class Conversations {
     const participants = this.saved(id) && !conversation.task_id ? this.consultations?.participants(id) ?? [] : []
     return { conversation, messages: expanded, has_older: !incremental && rows.length > 50,
       tools: { requests: tools.requests, events: tools.events.slice(resetTools ? 0 : afterTool ?? 0) },
-      consultations, participants,
+      consultations, participants, native_children: childRecords(this.store, id),
       next_revision: incremental && rows.length > 50 ? selected.at(-1)!.revision : revision,
       next_tool: tools.events.length, incremental, has_more: incremental && rows.length > 50, ...(resetTools ? { reset_tools: true } : {}),
       ...this.saved(id) && !conversation.task_id ? { guidance: taskSteering(this.store).view(id, owner, targetsOnly) } : {} }
@@ -423,12 +426,19 @@ export class Conversations {
       this.store.cluster.attachments.selected(request.reference_attachment_ids ?? [], chat.id, chat.owner)
       this.store.cluster.attachments.bind(request.attachment_ids ?? [], chat.id, chat.owner)
       request.network_access ??= this.latestNetwork(chat)
-      const context = this.context(chat).filter(row => !('meeting_id' in row && row.meeting_id))
+      const context = this.context(chat, undefined, undefined, request.source_message_id).filter(row => !('meeting_id' in row && row.meeting_id))
+      const goalIndex = context.findIndex(row => 'message_id' in row && row.message_id === request.source_message_id)
+      const source = goalIndex < 0 ? undefined : { message_id: request.source_message_id, index: goalIndex }
+      const messages = context.map(row => {
+        if (!('message_id' in row)) return row
+        const { message_id, ...original } = row
+        return original
+      })
       const result = this.engine.submitTaskGoal({ goal: request.text, mode: 'plan', project_id: chat.project_id, permission_mode: request.permission_mode, network_access: request.network_access },
         { ...identity, idempotency_key: 'chat-plan:' + digest(identity.idempotency_key) }, this.defaultPermission?.())
       const taskId = result.task.id
       appendMemory(this.store.memory, { task_group_id: taskId, scope: MASTER_MEMORY_SCOPE, key: 'source-conversation', kind: 'conversation.context',
-        actor: chat.owner, trust: 'context', content: JSON.stringify({ conversation_id: id, messages: context }), at: new Date().toISOString(), source_ids: [] })
+        actor: chat.owner, trust: 'context', content: JSON.stringify({ conversation_id: id, goal_source: source, messages }), at: new Date().toISOString(), source_ids: [] })
       const planningInputs: string[] = []
       if (chat.history_task_id) {
         for (const entry of this.store.memory.entries.list(chat.history_task_id, undefined, 0, Number.MAX_SAFE_INTEGER).filter(entry => !entry.scope && !entry.superseded_by && !entry.key.startsWith('chat-') && (entry.kind.startsWith('user.') || entry.kind === 'agent.reply')))
@@ -502,7 +512,7 @@ export class Conversations {
     chat.updated_at = at
     this.store.set(chats(chat.id), chat)
   }
-  private context(chat: Conversation, before = Number.MAX_SAFE_INTEGER, receipts?: { runtime: RuntimeId; origins: (string | undefined)[] }) {
+  private context(chat: Conversation, before = Number.MAX_SAFE_INTEGER, receipts?: { runtime: RuntimeId; origins: (string | undefined)[] }, goalMessage?: string) {
     const legacy = chat.history_task_id ? this.store.memory.entries.list(chat.history_task_id, undefined, 0, Number.MAX_SAFE_INTEGER).filter(entry => !entry.scope && !entry.superseded_by && !entry.key.startsWith('chat-') && (entry.kind.startsWith('user.') || entry.kind === 'agent.reply'))
       .map(entry => ({ role: entry.kind.startsWith('user.') ? 'user' : 'assistant', text: entry.content })) : []
     if (receipts) receipts.origins.length = legacy.length
@@ -524,7 +534,8 @@ export class Conversations {
         : []
       if (final.length) receipts?.origins.push(thread)
       return [
-        { role: message.meeting_id ? 'assistant' : 'user', text: message.text, ...(message.meeting_id ? { meeting_id: message.meeting_id, conclusion_version: message.conclusion_version ?? 1 } : {}) },
+        { role: message.meeting_id ? 'assistant' : 'user', text: message.text, ...(message.id === goalMessage ? { message_id: goalMessage } : {}),
+          ...(message.meeting_id ? { meeting_id: message.meeting_id, conclusion_version: message.conclusion_version ?? 1 } : {}) },
         ...intermediate, ...final,
       ]
     })]
@@ -607,6 +618,7 @@ export class Conversations {
           return review.decision === 'approve' && review.risk !== 'high'
         } : undefined, { network_access: networkAccess, runtime: master.runtime })
       finishFiles = native.finish_files
+      if (isApiRuntime(master.runtime) || native.agy_search) bindProjectCompatibility(this.store, chat, native, reasoning(), signal, settings.providerSecrets())
       const window = isApiRuntime(master.runtime) ? chatWindow(context) : undefined
       const history = new ProjectHistory(this.store, projectMemory), historyResults: { request: unknown; result: unknown }[] = []
       const skillResults: { request: unknown; result: unknown }[] = []
@@ -672,7 +684,7 @@ export class Conversations {
         ...(team.length || plannerAvailable ? { collaboration_capabilities: capabilities } : {}),
         ...(existingConsultations.length || consultationNotices.length ? { consultation_results: [...existingConsultations, ...consultationNotices] } : {}),
         ...(masterNotes ? { master_parallel_notes: masterNotes } : {}),
-        ...(team.length ? { available_agents: team, delegation: '按 available_agents 中的成员职责与专长选人。并行协作后用 action=wait_consultations 回收结果。禁止调用运行时原生子 Agent 工具。' } : {}),
+        ...(team.length ? { available_agents: team, delegation: '按 available_agents 中的成员职责与专长选人。并行协作后用 action=wait_consultations 回收结果。原生子运行仅限本轮单独开放的工具，遵守用户的独立完成要求。' } : {}),
         instruction: MASTER_CHAT_INSTRUCTIONS, reporting_instruction: RESULT_REPORTING_INSTRUCTIONS,
         }), schema, signal, { ...reasoning(), on_progress: progress.push, input_id: message.id, output_finalized_by_host: true, mode: 'agent', prompt_purpose: 'chat',
           context_protocol: [CURRENT_MEMORY_PROTOCOL, enabled ? HISTORY_PROTOCOL : '', SKILL_PROTOCOL, CHAT_VISUAL_PROTOCOL,

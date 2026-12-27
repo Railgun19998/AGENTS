@@ -94,7 +94,7 @@ export const ConsultationOutputSchema = z.object({
   clarification: z.string().trim().max(4000).optional(),
 }).strict()
 
-export const CONSULTATION_PROTOCOL = '临时协作协议：当你需要已启用的子 Agent 协助只读调查、文献检索、代码审阅、数据分析或交叉验证时，可返回 action=consult_agents（requests 填写成员 agent_id、question、必要 context/expected_output/attachment_ids；针对同一成员追问或答复澄清时填写 follow_up_of）。不需要开启规划模式或创建正式计划。若你要在子 Agent 并行工作期间同步继续自己的分析，设置 mode="continue"，宿主会立即启动成员并把控制权交还给你，等你完成自己的工作后再返回 action=wait_consultations（可在 master_notes 保留你的阶段分析）收集结果并综合答复用户；若直接等待成员完成，设置 mode="wait"。临时成员仅具只读权限且不可递归委派，每轮最多并行 2 名、累计最多 4 次。若需子 Agent 修改项目文件或承担正式交付，改用 action=request_team。'
+export const CONSULTATION_PROTOCOL = '临时协作协议，当你需要已启用的成员协助只读调查、文献检索、代码审阅、数据分析或交叉验证时，可返回 action=consult_agents（requests 填写成员 agent_id、question、必要 context/expected_output/attachment_ids；针对同一成员追问或答复澄清时填写 follow_up_of）。不需要开启规划模式或创建正式计划。若你要在成员并行工作期间同步继续自己的分析，设置 mode="continue"，宿主会立即启动成员并把控制权交还给你，等你完成自己的工作后再返回 action=wait_consultations（可在 master_notes 保留你的阶段分析）收集结果并综合答复用户。若直接等待成员完成，设置 mode="wait"。临时成员仅具只读权限且不可另邀其他正式成员，每轮最多并行 2 名、累计最多 4 次。若需其他正式成员修改项目文件或承担正式交付，改用 action=request_team。'
 
 const records = family<Consultation, [string, string]>('consultation:')
 const notes = family<string, [string, string]>('master-chat-consult-notes:')
@@ -375,14 +375,17 @@ export class Consultations {
     const live = () => {
       if (signal.aborted) throw new Error('临时协作已取消。')
       const fresh = this.store.get(key)
-      if (!fresh || fresh.state !== 'running') throw new Error('临时协作状态已变更。')
+      if (!fresh || fresh.state !== 'running' || fresh.network_access !== initial.network_access ||
+        fresh.agent_id !== initial.agent_id || fresh.project_id !== initial.project_id ||
+        digest(fresh.attachment_ids) !== digest(initial.attachment_ids)) throw new Error('临时协作状态已变更。')
       const msg = this.store.get<ConversationMessage>('master-chat-message:' + conversationId + ':' + messageId)
       const chat = this.store.get<Conversation>('master-chat:' + conversationId)
       if (!msg || msg.state !== 'running' || !chat || chat.task_id || chat.project_id !== initial.project_id)
         throw new Error('原对话状态或项目归属已变更。')
       if (initial.project_id) {
         const bound = this.store.cluster.projects.get(initial.project_id)
-        if (!bound || bound.deleted_at || bound.owner !== initial.owner || bound.working_directory !== directory)
+        if (!bound || bound.deleted_at || bound.owner !== initial.owner || bound.working_directory !== directory ||
+          JSON.stringify(bound.environment) !== JSON.stringify(project?.environment))
           throw new Error('项目或工作目录已变更。')
       }
     }
@@ -405,7 +408,7 @@ export class Consultations {
       const sessionScope = `${conversationId}:consult:${agent.id}:${initial.id}`
       const native = directory ? await readonlyInvestigation(this.store, { project_id: initial.project_id, owner: initial.owner }, signal, live,
         (type, data) => {
-          if (type === 'native.tool' || type === 'item/started') {
+          if (type === 'native.tool' && data.status !== 'started' || type === 'item/started') {
             const item = data.item as Record<string, unknown> | undefined
             const name = String(data.name ?? data.title ?? data.tool ?? item?.type ?? '')
             if (name && !['userMessage', 'agentMessage', 'reasoning', 'plan'].includes(name)) {
@@ -437,11 +440,11 @@ export class Consultations {
         ...(initial.context ? { context: initial.context } : {}),
         ...(initial.expected_output ? { expected_output: initial.expected_output } : {}),
         ...(prior ? { prior_consultation: { id: prior.id, question: prior.question, reply: prior.reply, clarification: prior.clarification } } : {}),
-        project: project ? { name: project.name, files_available: !!directory } : { files_available: false },
+        project: project ? { name: project.name, files_available: !!probe } : { files_available: false },
         ...(native ? { working_directory: native.environment?.kind === 'docker' ? native.environment.directory : native.directory } : {}),
         read_only: true,
         network_access: initial.network_access,
-        instruction: '你正在协助总控完成一项临时只读调查或分析。仅基于本轮提供的文字、附件、授权项目只读内容及当前允许的公开检索作答，不要修改文件、执行业务命令、委派子 Agent 或批准权限。如信息不足需要总控澄清，返回 state="needs_clarification" 并在 clarification 中写清具体问题；如当前范围或工具受限无法核实，返回 state="blocked" 或在 limitations 中如实说明。evidence 列出实际依据/来源，read_scope 列出实际查看过的文件或范围。',
+        instruction: '你正在协助总控完成一项临时只读调查或分析。仅基于本轮提供的文字、附件、授权项目只读内容及当前允许的公开检索作答，不要修改文件、执行业务命令、向其他正式成员派工或批准权限。如信息不足需要总控澄清，返回 state="needs_clarification" 并在 clarification 中写清具体问题；如当前范围或工具受限无法核实，返回 state="blocked" 或在 limitations 中如实说明。evidence 列出实际依据/来源，read_scope 列出实际查看过的文件或范围。',
       }
       const result = await adapter.run(agent.role, JSON.stringify(payload), z.toJSONSchema(ConsultationOutputSchema), signal, {
         ...settings.reasoning(agent),

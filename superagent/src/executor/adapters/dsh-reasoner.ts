@@ -21,6 +21,7 @@ import { GuidanceInbox, guidanceAccepted, type GuidanceInput } from './guidance-
 import { attachmentText, rejectImages } from '../../cluster/attachments.ts'
 import { disjointTokens } from '../../cluster/token-usage.ts'
 import { SINGLE_AGENT_INSTRUCTIONS } from './single-agent.ts'
+import { investigationCapability, markInvestigation } from '../../cluster/investigation-tools.ts'
 import { formattedRun } from './output-format.ts'
 import { runtimeTimeout } from '../execution-clock.ts'
 import { visibleText } from './visible-output.ts'
@@ -59,7 +60,7 @@ export async function dshModels(runtime: RuntimeConfiguration, proxy?: Reasoning
 /** Official loop implementation owned by dsh-worker; it never changes the parent process transport. */
 export class DshInProcess implements Reasoner {
   readonly supportsSteering = true
-  readonly capabilities = { steer: 'next_step', intermediate: 'native', attribution: 'unknown', streaming: false } as const
+  readonly capabilities = { steer: 'next_step', intermediate: 'native', attribution: 'unknown', streaming: false, investigation: investigationCapability(this.run) } as const
   constructor(private readonly options: { apiKey: (runtime: RuntimeConfiguration) => string | undefined; sessionsDirectory?: string; timeout_ms?: number }) {}
   async run(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal,
     configuration?: ReasoningConfiguration, session?: NativeSession, observe?: Parameters<Reasoner['run']>[6]): Promise<ReasoningResult> {
@@ -148,7 +149,8 @@ export class DshInProcess implements Reasoner {
       })
       ctx.on('tools/pre-execute', (exec, next) => {
         session?.activity?.('progress')
-        session?.event('native.tool', safe({ call_id: exec.callId, name: exec.name, status: 'started', arguments: exec.arguments }), handle?.agent.id)
+        session?.event('native.tool', safe({ call_id: exec.callId, name: exec.name, status: 'started',
+          ...session.investigation_tools ? {} : { arguments: exec.arguments } }), handle?.agent.id)
         return next()
       })
       ctx.on('tools/result', (exec, result) => {
@@ -158,7 +160,8 @@ export class DshInProcess implements Reasoner {
         const value = (result as any).value
         if (proof && !result.isError && !value?.timedOut && !value?.aborted && (value?.exitCode === undefined || value.exitCode === 0)) proof.tools++
         session?.event('native.tool', safe({ call_id: exec.callId, name: exec.name,
-          status: combined.aborted ? 'cancelled' : result.isError || value?.timedOut || value?.aborted || value?.exitCode ? 'failed' : 'completed', result: JSON.stringify(safe(result)).slice(0, 48000) }), handle?.agent.id)
+          status: combined.aborted ? 'cancelled' : result.isError || value?.timedOut || value?.aborted || value?.exitCode ? 'failed' : 'completed',
+          ...session.investigation_tools ? {} : { result: JSON.stringify(safe(result)).slice(0, 48000) } }), handle?.agent.id)
       })
       const maxTokens = !session && configuration?.auxiliary_instruction ? configuration.auxiliary_output_tokens ?? 16384 : 16384
       const options = { agentOptions: { provider: PROVIDER, model, maxTokens,
@@ -222,7 +225,7 @@ export class DshInProcess implements Reasoner {
 /** A dedicated owned host keeps DSH's process-global proxy transport and credential scope off the workbench. */
 export class DshReasoner implements Reasoner {
   readonly supportsSteering = true
-  readonly capabilities = { steer: 'next_step', intermediate: 'native', attribution: 'unknown', streaming: false } as const
+  readonly capabilities = { steer: 'next_step', intermediate: 'native', attribution: 'unknown', streaming: false, investigation: investigationCapability(this.run) } as const
   constructor(private readonly options: ConstructorParameters<typeof DshInProcess>[0]) {}
   async run(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal,
     configuration?: ReasoningConfiguration, session?: NativeSession, observe?: Parameters<Reasoner['run']>[6]): Promise<ReasoningResult> {
@@ -280,7 +283,14 @@ export class DshReasoner implements Reasoner {
             else if (message.type === 'activity' && message.runId === runId && ['running', 'progress', 'report'].includes(message.kind))
               session?.activity?.(message.kind)
             else if (message.type === 'request' && session) {
-              void session.request(message.method, message.params).then(value => {
+              const investigate = message.method === 'agents/investigate'
+              const bundle = session.investigation_tools
+              const action = investigate
+                ? bundle && message.runId === runId && !signal.aborted && !failure &&
+                    bundle.definitions.some(tool => tool.name === message.params?.name)
+                  ? bundle.execute(message.params.name, message.params.args, message.params.owner) : Promise.reject(new Error('调查工具未获准。'))
+                : session.request(message.method, message.params)
+              void action.then(value => {
                 if (!ended && child.connected) child.send({ type: 'request-response', runId, id: message.id, value }, () => {})
               }, () => { if (!ended && child.connected) child.send({ type: 'request-response', runId, id: message.id, error: true }, () => {}) })
             }
@@ -334,11 +344,12 @@ export class DshReasoner implements Reasoner {
       if (signal.aborted) { stop(); onClose() }
       else if (!child.connected) onClose()
       else child.send({ type: 'run', runId, keep: lease.managed, role, input, schema, hostEnvelope: isHostEnvelope(schema),
-        peerText: !!configuration.on_peer_text, configuration: { ...configuration, on_peer_text: undefined, wait_for_peer: undefined, on_token_usage: undefined, on_runtime_text: undefined, on_progress: undefined, on_thought_boundary: undefined,
+        peerText: !!configuration.on_peer_text, configuration: { ...configuration, on_peer_text: undefined, wait_for_peer: undefined, on_token_usage: undefined, on_tool_receipt: undefined, on_runtime_text: undefined, on_progress: undefined, on_thought_boundary: undefined,
         visible_output: configuration.visible_output ? { input_id: configuration.visible_output.input_id } : undefined,
         text_session: configuration.text_session ? { id: configuration.text_session.id, key: configuration.text_session.key } : undefined },
         key, sessionsDirectory: this.options.sessionsDirectory, timeout_ms: this.options.timeout_ms, timedWorker: !!session?.activity,
-        ...session ? { session: { peer_answer: session.peer_answer, directory: session.directory, read_only: session.read_only, network_access: session.network_access, permission_mode: session.permission_mode, resumed_thread: session.resumed_thread, environment: session.environment, no_subagents: session.no_subagents, formal_worker: session.formal_worker, purpose: session.purpose, read_paths: session.read_paths, scope_id: session.scope_id, worker_tools: session.worker_tools } } : {},
+        ...session ? { session: { peer_answer: session.peer_answer, directory: session.directory, read_only: session.read_only, network_access: session.network_access, permission_mode: session.permission_mode, resumed_thread: session.resumed_thread, environment: session.environment, no_subagents: session.no_subagents, formal_worker: session.formal_worker, purpose: session.purpose, read_paths: session.read_paths, scope_id: session.scope_id, worker_tools: session.worker_tools,
+          investigation_tools: session.investigation_tools && { identity: session.investigation_tools.identity, definitions: session.investigation_tools.definitions } } } : {},
       }, error => { if (error && !ended) { failure = new Error('DSH 启动请求未确认送达，没有自动重发。'); stop() } })
       const answer = await completed
       if (!failure && !signal.aborted && completedTool) recordWorkerTool(session, true)
@@ -358,3 +369,5 @@ export class DshReasoner implements Reasoner {
     }
   }
 }
+markInvestigation(DshInProcess.prototype.run)
+markInvestigation(DshReasoner.prototype.run)

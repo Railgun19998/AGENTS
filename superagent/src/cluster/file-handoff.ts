@@ -2,8 +2,20 @@
 import { lstatSync, realpathSync } from 'node:fs'
 export { writePaths } from './model.ts'
 import { isAbsolute, posix, relative, resolve } from 'node:path'
-import { canonical, isWithin, normalizeFilePath } from './file-storage.ts'
+import { canonical, fileRootId, isWithin, normalizeFilePath } from './file-storage.ts'
+import type { DeliveryArtifact } from './delivery-model.ts'
+import { independentVerification, writePaths, type ExecutionEnvelope, type PlanStep } from './model.ts'
 import { ClusterError, type ProjectEnvironment } from './model.ts'
+
+/** Carry only the registered input identity, never an absolute host path or file contents. */
+export class HandoffFileError extends ClusterError {
+  readonly relative_path?: string
+  constructor(failure: ClusterError, path: string, readonly artifact_id: string) {
+    super(failure.status, failure.code, failure.message)
+    try { this.relative_path = normalizeFilePath(path) }
+    catch { /* Keep the original error code even when a legacy locator is unsafe to display. */ }
+  }
+}
 
 /** Validate existing ancestors too: missing outputs must not bypass junction/alias checks. */
 export function projectFileScope(directory: string, source: string): string {
@@ -21,6 +33,21 @@ export function projectFileScope(directory: string, source: string): string {
   return canonical(target)
 }
 export const pathsOverlap = (a: string, b: string): boolean => isWithin(a, b) || isWithin(b, a)
+
+/** Working bytes are only for a declared input edited in place under the same output and write grant. */
+export function editableInputs(step: PlanStep, envelope: ExecutionEnvelope, inputs: DeliveryArtifact[]) {
+  if (!step.input_files?.length || !step.output_files?.length || independentVerification(step) ||
+    envelope.tools.includes('native-read-only')) return []
+  const root = envelope.working_directory, scope = (path: string) => projectFileScope(root, path)
+  const declared = new Set(step.input_files.map(i => scope(i.path)))
+  const outputs = new Set(step.output_files.map(scope)), writes = writePaths(step).map(scope)
+  return inputs.filter(file => {
+    if (!file.path || !file.file || file.file.relative_path !== file.path || file.file.root_id !== fileRootId(root, 'project') ||
+      step.reference_artifact_ids?.includes(file.id) || step.reuse_artifact_ids?.includes(file.id)) return false
+    const path = scope(file.path)
+    return declared.has(path) && outputs.has(path) && writes.some(write => isWithin(write, path))
+  })
+}
 export interface FileClaim { path: string; write: boolean }
 /** Compare canonical host paths, including directory prefixes and Windows case/short-name aliases. */
 export class FileWriteCoordinator {

@@ -59,6 +59,25 @@ export class HarnessTools {
     const environmentCalls = new Set<string>()
     const escalations = new Set<string>(), full = session.permission_mode === 'full' && session.purpose !== 'master_readonly'
     try {
+      const investigation = session.investigation_tools
+      if (investigation) {
+        if (session.purpose !== 'master_readonly' || full || !session.read_only) throw new Error('调查权限与调用不匹配。')
+        // The DSH agent reads its registry directly. Do not mount file, shell, web or sub-session plugins here.
+        await mountDsh(ctx, [['dsh-session', {}], ['dsh-session-projection', {}],
+          ['dsh-system-prompt', { includeHarnessIdentity: false, includeRuntimeContext: false }], ['dsh-tools', { mode: 'native' }]])
+        for (const { name, description, parameters } of investigation.definitions) ctx.tools.register({
+          name, description, parameters: { ...parameters, type: 'object' },
+          output: { schema: { type: 'object' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+          execute: async args => {
+            signal.throwIfAborted()
+            if (tools.closed || ++tools.calls > 128) throw new Error('调查调用已结束或超过预算。')
+            const result = await investigation.execute(name, args)
+            signal.throwIfAborted()
+            return redact(result)
+          },
+        })
+        return tools
+      }
       const LocalSubprocess = await dshPlugin('dsh-subprocess-local')
       /** Adds project boundaries to the official search process without changing native search tools. */
       class ScopedSubprocess extends LocalSubprocess {
@@ -192,7 +211,9 @@ export class HarnessTools {
       return tools
     } catch (error) { await ctx.fiber.dispose(); throw error }
   }
-  schemas() { return this.ctx.tools.schemas().filter(tool => BASIC_TOOLS.includes(tool.name) && !(this.session.no_subagents && delegationTool(tool.name))
+  schemas() { return this.ctx.tools.schemas().filter(tool => this.session.investigation_tools
+    ? this.session.investigation_tools.definitions.some(item => item.name === tool.name)
+    : BASIC_TOOLS.includes(tool.name) && !(this.session.no_subagents && delegationTool(tool.name))
     && !(this.session.purpose === 'master_readonly' && ['write', 'edit', ...COMMAND_TOOLS, 'request_user_input', 'ask_user_question', ...(!this.session.network_access ? ['web_fetch'] : [])].includes(tool.name))
     && (!this.session.environment || this.session.environment.kind === 'local' || !['pwsh', 'bash'].includes(tool.name))) }
   async execute(callId: string, name: string, args: unknown) {

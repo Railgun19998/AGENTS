@@ -183,7 +183,7 @@ function ConversationView({ id, outbox }: { id: string; outbox: MessageOutbox })
                 <QueuedMessage key={message.id} id={id} message={message} images={messageImages(message, images)} targets={page.data?.guidance?.targets ?? []} masterName={masterName} conversation changed={page.reload} />)}</ol>}
               stop={() => { void action.mutate('POST conversations/:id/stop', { id, body: {} }) }} />
           </div>
-          <HybridContextDrawer open={drawerOpen} scopeId={id} scopeTitle={chat.title} profiles={profiles} participants={page.data?.participants} masterStatus={masterStatus} conversation toolEvents={page.data?.tools?.events}
+          <HybridContextDrawer open={drawerOpen} scopeId={id} scopeTitle={chat.title} profiles={profiles} participants={page.data?.participants} nativeChildren={page.data?.native_children} masterStatus={masterStatus} conversation toolEvents={page.data?.tools?.events}
             onReference={file => { if (!references.some(item => item.id === file.id)) setReferences([...references, file]) }} />
         </div>}
       {chat.history_task_id && !chat.task_id && <ChatComposer id={id} projectId={chat.project_id} latest={rows.at(-1)} busy={busy} outbox={outbox} masterName={masterName} references={references} setReferences={setReferences} beforeSend={() => { follow.current = true }} created={() => {}} changed={page.reload}

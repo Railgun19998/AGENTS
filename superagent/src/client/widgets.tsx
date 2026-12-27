@@ -99,17 +99,18 @@ function CodeBlock({ text, language }: { text: string; language: string }) {
     : <code data-language={language || undefined}>{text}</code>}</pre></div></>
 }
 /** Renders Markdown safely; only the local highlighter generates markup inside fenced code. */
-export function MarkdownLite({ text, className = '', scopeId }: { text: string; className?: string; scopeId?: string }) {
+export function MarkdownLite({ text, className = '', scopeId, staticText }: { text: string; className?: string; scopeId?: string; staticText?: boolean }) {
   const { t } = usePanel()
   const blocks = useMemo(() => markdownBlocks(text), [text])
-  const inline = (value: string) => <Inlines parts={inlines(value).map(part => ['text', 'bold', 'link'].includes(part.kind)
+  const inline = (value: string) => <Inlines parts={inlines(value, staticText).map(part => !staticText && ['text', 'bold', 'link'].includes(part.kind)
     ? { ...part, text: readableMarkers(t, part.text) } : part)} scopeId={scopeId} />
   return <div className={'dt-md ' + className}>{blocks.map((block, index) => {
+    if (staticText && block.kind === 'code') return <pre key={index} className="dt-md-code"><code>{block.text}</code></pre>
     if (block.kind === 'code' && block.language === 'mermaid') return <Diagram key={index} code={block.text} />
     if (block.kind === 'math' || block.kind === 'code' && ['math', 'latex'].includes(block.language)) return <MathText key={index} code={block.text} display />
     if (block.kind === 'code') return <CodeBlock key={index} text={block.text} language={block.language} />
     if (block.kind === 'rule') return <hr key={index} />
-    if (block.kind === 'quote') return <blockquote key={index}><MarkdownLite text={block.text} scopeId={scopeId} /></blockquote>
+    if (block.kind === 'quote') return <blockquote key={index}><MarkdownLite text={block.text} scopeId={scopeId} staticText={staticText} /></blockquote>
     if (block.kind === 'table') return <div key={index} className="dt-md-table" role="region" aria-label="表格" tabIndex={0}><table>
       <thead><tr>{block.headers.map((header, column) => <th key={column} scope="col" style={{ textAlign: block.align[column] }}>{inline(header)}</th>)}</tr></thead>
       <tbody>{block.rows.map((row, at) => <tr key={at}>{block.headers.map((_, column) => <td key={column} style={{ textAlign: block.align[column] }}>{inline(row[column] ?? '')}</td>)}</tr>)}</tbody>

@@ -5,6 +5,7 @@ import { ChildProcess } from 'node:child_process'
 import { DEFAULT_RESIDENCY, type ReasoningConfiguration, type RuntimeResidency } from './configuration-model.ts'
 import type { Store } from '../app/store.ts'
 import { record } from '../kv.ts'
+import { excludeWait } from './work-time.ts'
 
 interface HttpTransport { close(): Promise<void> }
 export interface Resident {
@@ -55,6 +56,13 @@ export function enableRuntimePool(owner: Partial<Pick<Store, 'get' | 'db'>>, ttl
 }
 function runtimeFingerprint(value: unknown) {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex')
+}
+/** Ephemeral child threads can never be resumed as parents, even after the native process exits. */
+export function childThreadKey(runtime: string, thread: string) {
+  return 'cluster-native-child:' + runtimeFingerprint([runtime, thread])
+}
+export function nativeOwnerKey(runtime: string, thread: string) {
+  return 'cluster-native-owner:' + runtimeFingerprint([runtime, thread])
 }
 const context = Symbol('host runtime lease')
 type HostConfiguration = ReasoningConfiguration & { [context]?: {
@@ -126,7 +134,7 @@ export async function useNativeRuntime<T extends Resident>(config: HostConfigura
   for (;;) {
     const waiting = host.pool.retiring(host.scope, thread, key)
     if (!waiting) break
-    await waitFor(waiting, signal)
+    await excludeWait(config, () => waitFor(waiting, signal))
   }
   const lease = host.pool.acquire(host.scope, key, host.thread, create)
   host.observeExit = lease.observeExit
@@ -258,8 +266,8 @@ export class RuntimePool {
     if (!this.idle.size) { clearInterval(this.pressureTimer); this.pressureTimer = undefined }
   }
   private ownerKey(identity: string, thread: string) {
-    const provider = identity.includes(':') ? identity.split(':', 1)[0] : 'native'
-    return 'cluster-native-owner:' + runtimeFingerprint([provider, thread])
+    const provider = identity.includes(':') ? identity.split(':', 1)[0]! : 'native'
+    return nativeOwnerKey(provider, thread)
   }
   exitPending(runtime: string, thread: string) {
     const key = this.ownerKey(runtime + ':', thread)
@@ -273,6 +281,8 @@ export class RuntimePool {
     const key = this.ownerKey(identity, thread), token = randomUUID()
     if (this.owners.has(key)) unknownExit()
     if (this.db) {
+      const runtime = identity.includes(':') ? identity.split(':', 1)[0]! : 'native'
+      if (this.db.prepare('SELECT 1 FROM kv WHERE key=?').get(childThreadKey(runtime, thread))) unknownExit()
       const previous = this.db.prepare('SELECT value FROM kv WHERE key=?').get(key)
       if (previous) {
         const priorPid = JSON.parse(String(previous.value))?.pid

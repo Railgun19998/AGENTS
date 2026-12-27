@@ -1,9 +1,13 @@
 import { ClusterError, independentVerification, type ExecutionBinding, type PlanStep } from './model.ts'
 import type { DeliveryArtifact } from './delivery-model.ts'
+import { planError } from './plan-correction.ts'
 
-function conflict(step: PlanStep, agent: string, target: string): never {
-  throw new ClusterError(409, 'verification_not_independent',
-    `成果制作成员不能验收自己的成果。步骤 ${step.id} 的成员 ${agent} 同时制作了 ${target}。真正的验收对象须另选独立验证成员。仅作背景的历史版本可在规划时改列 reference_artifact_ids，不得删减交付要求。`)
+function conflict(step: PlanStep, agent: string, kind: '步骤' | '成果' | '本轮复用成果', id: string): never {
+  const identifier = (value: string) => /^[a-zA-Z0-9_-]{1,100}$/.test(value) ? value : '（标识已省略）'
+  const source = kind === '步骤' ? '上游步骤' : '历史版本'
+  throw planError(new ClusterError(409, 'verification_not_independent',
+    `成果制作成员不能验收自己的成果。步骤 ${step.id} 的成员 ${agent} 同时制作了 ${kind} ${id}。真正的验收对象须另选独立验证成员。仅作背景的历史版本可在规划时改列 reference_artifact_ids，不得删减交付要求。`),
+    { stepId: step.id, field: 'agent_id', message: `验收成员 ${identifier(agent)} 同时是${source} ${identifier(id)} 的制作者，验收不独立。` })
 }
 
 /** Check known producers before approval. An independent predecessor produces evidence, not a new candidate. */
@@ -20,11 +24,11 @@ export function checkPlanReviewers(steps: PlanStep[], artifacts: DeliveryArtifac
     for (const producer of steps) {
       if (producer === step || independentVerification(producer) || member(producer) !== reviewer) continue
       if (direct.has(producer.id) || step.depends_on.includes(producer.id) && (!step.input_files || !producer.output_files?.length))
-        conflict(step, reviewer, '步骤 ' + producer.id)
+        conflict(step, reviewer, '步骤', producer.id)
     }
     for (const id of step.reuse_artifact_ids ?? []) {
       const file = artifacts.find(f => f.id === id)
-      if (file?.agent_id === reviewer) conflict(step, reviewer, '成果 ' + file.id)
+      if (file?.agent_id === reviewer) conflict(step, reviewer, '成果', file.id)
     }
   }
   // Explicit reuse enrolls the version for final delivery even on a non-review step.
@@ -32,12 +36,13 @@ export function checkPlanReviewers(steps: PlanStep[], artifacts: DeliveryArtifac
   if (reviewers.length) for (const id of new Set(steps.flatMap(s => s.reuse_artifact_ids ?? []))) {
     const file = artifacts.find(f => f.id === id)
     if (file && reviewers.every(s => member(s) === file.agent_id))
-      conflict(reviewers[0]!, file.agent_id, '本轮复用成果 ' + file.id)
+      conflict(reviewers[0]!, file.agent_id, '本轮复用成果', file.id)
   }
 }
 
 export function emptyReview(step: PlanStep) {
-  return new ClusterError(409, 'verification_empty', `步骤 ${step.id} 没有实际验收对象。请声明上游文件、文字成果来源或待复验版本。历史参考与其他验收结论不能替代被测成果。`)
+  return planError(new ClusterError(409, 'verification_empty', `步骤 ${step.id} 没有实际验收对象。请声明上游文件、文字成果来源或待复验版本。历史参考与其他验收结论不能替代被测成果。`),
+    { stepId: step.id, message: '独立验收步骤没有实际验收对象。' })
 }
 
 export function rejectReference(step: PlanStep, id: string) {
@@ -50,6 +55,6 @@ export function checkReviewTargets(step: PlanStep, reviewer: string, ticket: str
   for (const file of files) {
     rejectReference(step, file.id)
     if (file.agent_id === reviewer || file.ticket_id === ticket)
-      conflict(step, reviewer, '成果 ' + file.id)
+      conflict(step, reviewer, '成果', file.id)
   }
 }

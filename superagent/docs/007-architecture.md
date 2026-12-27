@@ -230,13 +230,17 @@ The isolated Windows host uses `TaskSteering` (`src/cluster/steering.ts`) to reg
 
 `Conversations` stores owner-scoped chat metadata, per-message originals, frozen permission modes, idempotency receipts and history/Skill audits in the existing KV. The `conversation_message` Effect keeps each conversation serial while independent scopes share up to seven master-call slots, including background memory; no formal task is created. Codex uses App Server, AGY uses ACP, Claude uses its native CLI, DSH uses its official host and direct API retains the compatible tool bridge. Project directories/environments apply; unassigned chats receive application-local workspaces. `ChatTools` stores message-bound permission/input requests and tool summaries in KV. `POST conversations/:id/tool-requests/:request/respond` checks ownership, liveness and idempotency. Stops, failures and restart recovery invalidate pending requests; stale approvals cannot release a later turn. DSH/API auto mode consults a separate tool-free risk reviewer before falling back to an inline request.
 
-Every ordinary chat session sets `no_subagents`. Codex disables only its multi_agent feature, Claude disallows Agent/Task/team tools, and AGY uses a scoped Agent tool allowlist to restrict delegation. Project/global configurations are preserved. DSH/API filter delegation definitions and reject those calls before execution, including full-access sessions. Ordinary chat receives no child-member roster for dispatch. Planning, diagnostics, reachability, permission review, communication and memory retain their tool-free paths; formal work retains existing grants and dispatch behavior.
+Ordinary chat sets `no_subagents` to exclude uncontrolled native dispatch. Codex disables built-in multi-agent tools. The Codex adapter exposes only authorized investigation functions as dynamic tools. It rejects stale `delegate_agent` calls, including on resumed threads. Claude denies Agent/Task and team tools separately. AGY uses scoped profiles and ACP permission checks. DSH/API filter delegation definitions and reject those calls before execution. Project and global configuration are preserved.
+
+The invocation's investigation route selects one transport for each authorized operation. Planning, revisions, task discussions, meeting contributions and consultations can use restricted project functions or individual host actions for missing capabilities. Codex uses isolated dynamic tools, Claude and AGY use a per-invocation MCP relay, DSH binds its registry to a scoped IPC request, and compatible APIs use tool-role messages. History, attachment originals, page selection and meeting tests remain host operations. Denials never enable a retry on another transport. Diagnostics, self-checks, risk reviews, memory, report-only and original-thread answer paths receive no additional delegation authority.
+
+New formal grants record delegation as disabled. Older approvals and environment variables cannot restore the removed Codex tool. Historical child reservations block conflicting reuse or delivery until exits are confirmed. Native context deltas, input references and read receipts are scoped to confirmed deliveries. Historical parent and child counters remain distinct.
 
 AGY ACP checks image capabilities before sending actual image blocks. Its guarded planning and task-message reasoner reuses this same adapter, with a verified native hook denying every tool and host-side refusal of tool/permission events. Tool-free inference can receive image bytes and PDF pages without granting execution. Codex ordinary-chat output schemas adapt optional properties and visual unions to strict output requirements and restore only transport-introduced optional nulls. API final-format correction retains original tool receipts and disables tools for the correction round; supplemental image payloads are counted separately from text context. Local/Conda chat artifacts may snapshot real files inside the current workspace; Docker artifacts remain inline. `GET conversations` combines independent and read-only legacy records, suppressing duplicate linked tasks and sorting by last exchange. Fifty rounds load per page with older originals available; contexts beyond 180,000 characters are explicitly refused without deleting history. Recovery resumes only queued messages, never replays interrupted native side effects.
 
 An explicit `POST conversations/:id/plan` creates a formal task, copies source context into master-only memory and binds attachments atomically. Legacy source records and their attachment bindings remain intact. The conversation links that task and continues through existing approval, inbox and steering routes in the same group chat. `GroupChatMessages` renders both ordinary chat and TaskConversation with the same avatars, Markdown, masks and original dialogs. Same-project history and explicit Skill management remain host-mediated; project soft deletion preserves chats while permanent purge rejects busy chats and removes their records. Schema 14 and existing task approval/grant contracts remain unchanged.
 
-`POST task-groups/:id/messages` is the current-task master inbox during execution, blocked work and pending approvals. Enqueueing alone does not change execution. The existing event table retains `conversation.queued/running/replied/failed/unknown/cancelled` records and the `master_message` Effect serializes processing behind the same task's current master invocation. Other conversations can run concurrently within the shared seven-call limit. The configured master performs a tool-free reasoning turn using the TaskGroup mode, current work items, plan/scope hashes and master-only memory. Each message's attachment IDs resolve to actual text, original image bytes or PDF pages through the selected runtime adapter; DSH rejects image input explicitly. It returns a reply, one fixed-target forward or a control action from the host-provided `available_controls`; forwarding and control are mutually exclusive. Ordinary progress questions do not alter the task. Direct steering uses no routing-model call, while master messages invoke the configured model.
+`POST task-groups/:id/messages` is the current-task master inbox during execution, blocked work and pending approvals. Enqueueing alone does not change execution. The existing event table retains `conversation.queued/running/replied/failed/unknown/cancelled` records and the `master_message` Effect serializes processing behind the same task's current master invocation. Other conversations can run concurrently within the shared seven-call limit. The configured master uses the TaskGroup mode, current work items, plan/scope hashes and master-only memory. Scoped read-only investigation tools follow the same per-operation checks as planning. Each message's attachment IDs resolve to actual text, original image bytes or PDF pages through the selected runtime adapter; DSH rejects image input explicitly. It returns a reply, one fixed-target forward or a control action from the host-provided `available_controls`; forwarding and control are mutually exclusive. Ordinary progress questions do not alter the task. Direct steering uses no routing-model call, while master messages invoke the configured model.
 
 Queued cards appear above the composer in both task conversations and ordinary chats. `GET task-groups/:id/messages` reads the complete latest task queue in original arrival order; `GET conversations/:id` also returns ordinary-chat messages and live `guidance.targets/receipts`. Task and conversation `messages/:messageId/steer` routes claim only queued originals, pausing normal inbox processing for that scope before fixed-target delivery. An immediate explicit rejection restores the original queue position; accepted guidance or unknown delivery removes the normal reply Effect to prevent duplication. Message state `steered` records this handoff, while its receipt can still be `queued` pending confirmation. Asynchronous confirmations update that message and forwarded master replies. The matching `withdraw` routes retain originals as withdrawn only before processing. Task instruction memory and native undelivered-input acknowledgement wait for delivered; ordinary-chat contexts exclude withdrawn, unknown, in-transfer and unconfirmed guided input. Same-key retries retain the target; interruption never replays uncertain delivery.
 
@@ -562,6 +566,11 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 
 | Path | Responsibility |
 | --- | --- |
+| `src/cluster/investigation-tools.ts`, `investigation-routing.ts` | Per-operation project and web permissions, function definitions, fallback actions, thread-local receipts and shared budgets |
+| `src/cluster/native-delegation.ts`, `child-records.ts` | Disabled delegation snapshots, outstanding exit checks and owner-scoped historical receipts |
+| `src/executor/adapters/codex-tools.ts`, `investigation-mcp.ts` | Isolated Codex investigation functions, per-invocation stdio relay for AGY and Claude |
+| `src/client/native-children.tsx` | Expandable child evidence grouped by parent and attempt |
+| `src/client/plan-step-details.tsx` | Read-only plan step and acceptance text layout without changes to the approved snapshot |
 | `src/client/plan-history.tsx` | Revision browser, step details and two-version comparison |
 | `src/client/harness-settings.css`, `qq-settings.css` | Workbench settings and QQ configuration styling |
 | `src/cluster/plan-history.ts` | Owner-scoped revision summaries, progress and immutable attempt links |
@@ -608,6 +617,7 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `src/cluster/file-storage.ts`, `stable-read.ts` | Host-generated root identities, canonical path guards, bounded fingerprinting, pinned current-work reads and Windows sharing-protected hash/stream transfer |
 | `src/cluster/file-handoff.ts` | Canonical project declarations, overlapping writer exclusion and approved project-path mapping between host, Conda and Docker surfaces |
 | `src/cluster/planning-error.ts` | Bounded planning failure metadata with secret redaction, phase and source runtime |
+| `src/cluster/plan-correction.ts` | Bounded, redacted validation facts for new plans, merged revisions and meeting finalization without business repair suggestions |
 | `src/cluster/redaction.ts` | Shared text/object secret redaction, encrypted-field removal, control cleanup and bounded strings, arrays and depth |
 | `src/cluster/progress-broadcast.ts` | Runtime-only progress payloads, paragraph/time-window merging, complete-span redaction, per-invocation budgets and summary previews; display callbacks cannot alter results |
 | `src/client/task-delivery.tsx` | File-menu result downloads and isolated previews, independent-check evidence and historical versions; verification feedback and rework use the existing master chat |
@@ -636,6 +646,7 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `src/cluster/prompt-references.ts` | Exact duplicate references within one host prompt, including complete split memory entries and worker steps |
 | `src/cluster/consultations.ts` | Read-only temporary collaboration, follow-ups, activity checks and cleanup when deleting a chat |
 | `src/cluster/meetings.ts` | Speaker routing, versioned drafts, preflight, single-use review and transactional plan adoption |
+| `src/cluster/recovery-review.ts` | Binds a controller-selected review to blocked attempts, checks changes to authority and evidence, and defers only the matching result notices through one durable handoff |
 | `src/cluster/meeting-evidence.ts` | Bounded, sanitized investigation and test locators for both meeting participants |
 | `src/cluster/formal-plan.ts` | Shared formal proposal checks, team projection and concrete member resolution |
 | `src/client/meetings.tsx`, `meetings.css` | Meeting navigation, discussion and plan review in the project workbench |
@@ -689,6 +700,7 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `src/cluster/runtime-models.ts` | Model catalogs from the selected native CLI, with no static cross-provider fallback |
 | `src/cluster/usage-model.ts`, `runtime-usage.ts` | Read-only Codex account metadata, Claude subscription usage, concurrent Antigravity quota and credit queries, and official DeepSeek balances |
 | `src/cluster/token-usage.ts` | AGENTS-only token normalization, invocation metering, cumulative thread cursors and persistent overall/provider totals in the existing SQLite KV |
+| `src/cluster/work-time.ts` | Per-conversation work time from overlapping Agent calls, excluding pauses and waits |
 | `src/client/token-usage.tsx` | Overall daily/cumulative token consumption and provider breakdown with missing-usage and stale-read feedback |
 | `src/cluster/runtime-account.ts` | Allowlisted CLI login identity and subscription metadata, with explicit unavailable, logged-out and unsupported states |
 | `src/cluster/agy-metadata.ts` | Official AGY zero-turn quota/credits commands and owned hidden terminal account-banner collection; no credential-file reads |
@@ -705,6 +717,8 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `src/cluster/runtime-pool.ts` | Native transport leases |
 | `src/executor/adapters/agy-schema.ts` | AGY schema compatibility |
 | `src/executor/adapters/agy-tool-policy.ts` | Restricted AGY tool profiles |
+| `src/executor/adapters/agy-tool-receipts.ts` | Bind AGY ACP frames to one authorized MCP call and its result inside the current session, turn and attempt |
+| `src/cluster/working-version.ts`, `handoff-history.ts` | Check interrupted editor versions and historical handoff evidence before resumption |
 | `src/executor/adapters/resident-cli.ts` | Resident CLI lifecycle |
 | `src/cluster/planning-probe.ts` | Guarded ordinary-file discovery, shared attachment conversion/import and extracted-text search; snapshots enter existing task-scoped attachment batches, without native commands or project writes |
 | `src/cluster/planning-web.ts` | Host-selected bounded public search for planning, with anonymous requests and fixed endpoint policy |
@@ -837,6 +851,9 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 
 | Test | Covers |
 | --- | --- |
+| `tests/native-delegation.spec.ts`, `native-independent.spec.ts` | Disabled Codex delegation, legacy exit checks and independent verification |
+| `tests/native-cli-exit.spec.ts` | Draining completed CLI output and confirming process exit, including stalled stdin shutdown |
+| `tests/codex-tools.spec.ts`, `investigation-tools.spec.ts`, `native-tool-integration.spec.tsx` | Native protocols, mixed P6 investigation, scoped reads, prompt identity, telemetry and child display |
 | `tests/plan-history.spec.ts` | Version listing, per-version reads and conservative progress |
 | `tests/checkout-decisions.spec.ts` | Synthetic checkout through controller decisions, adverse reports, version conflicts, scope, directed rework, retest and user reply |
 | `tests/checkout-boundaries.spec.ts` | Pre-delivery report queries, stale decisions, execution authority, command retries and supplemental verification limits |
@@ -917,6 +934,7 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `tests/provider-usage.spec.ts`, `tests/provider-usage-ui.spec.tsx` | Provider grouping, quota/balance parsing and UI, AGY parallel reads and partial failures, automatic quota refresh and cooldowns, credential isolation, persistent CLI identity without identity polling, stale feedback, logout replacement, late responses and integration badges independent of connection results |
 | `tests/agy-metadata.spec.ts` | AGY version gating, zero-turn envelopes, account banner updates, proxy propagation and terminal cleanup |
 | `tests/token-usage.spec.ts`, `tests/token-usage-ui.spec.tsx` | Token normalization, provider attribution, duplicate/cumulative events, resume baselines, SQLite persistence, midnight boundaries, failure coverage, HTTP and native/master entry points, aggregate UI |
+| `tests/work-time.spec.ts` | Concurrent work, approvals, pauses, blocked workers, task isolation, restarts and legacy timing records |
 | `tests/cli-models.spec.ts` | Claude capability handshake, AGY account-derived levels and fixed / unknown states, legacy-version gating and metadata child cleanup |
 | `tests/provider-reasoner.spec.ts`, `tests/provider-orchestrator.spec.ts` | API HTTP contracts, nested schema and bounded text correction, shared timeout/cancellation and per-response usage, model selection, single-job planning approval boundaries, inference probes, mixed-runtime checks and project-local secret routing |
 | `tests/local-runtime.spec.ts` | Multiple named local OpenAI-compatible endpoints, durable creation, endpoint validation, persistence, isolated optional credentials and catalogs, direct local requests, model selection and token attribution |
@@ -960,6 +978,8 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `tests/agy-worker-followup.spec.ts` | Real dispatcher/chat diagnostic persistence and private-field exclusion, native chat errors, exact worker blockers, duplicate-reference mixed-report budgets, current-plan identity deduplication and original retention |
 | `tests/agy-schema.spec.ts` | AGY schema compatibility |
 | `tests/agy-tool-policy.spec.ts` | AGY tool isolation |
+| `tests/agy-audit-independent.spec.ts` | Independent formal AGY read, recovery, delivery, cancellation and reassignment checks through the MCP relay |
+| `tests/working-version.spec.ts`, `handoff-history.spec.ts`, `handoff-preflight.spec.ts` | Interrupted file edits, handoff review and preflight recovery limits |
 | `tests/formal-plan.spec.ts` | Common proposal and meeting finalization contracts, member selection and tool scope |
 | `tests/independent-meeting.spec.ts` | Independent A1–A9 exercises with isolated SQLite, native dispatch and failure injection |
 | `tests/meeting-check.spec.ts` | Command sandbox and diagnostics |
@@ -973,6 +993,8 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `tests/chat-memory.spec.ts` | Ordinary-chat 5000-character eligibility, six-hour idle extraction, backfill, history references, race rejection, retries, batching and deletion with and without a project |
 | `tests/consultations.spec.ts`, `managed-collaboration-ui.spec.tsx` | Consultation lifecycle, isolation, membership and chat controls |
 | `tests/meetings.spec.ts`, `managed-meetings.spec.ts`, `meetings-autonomy.spec.ts`, `meetings-ui.spec.tsx` | Meeting lifecycle, autonomous turn-taking, draft history, planner invitations, independent probes and confirmation in the workbench |
+| `tests/p6-recovery.spec.ts`, `review-resume.spec.ts`, `meeting-errors.spec.ts` | Five concurrent blockers, partial agendas, single handoff, restart and cancellation, failed saves, version checks and per-attempt recovery guards |
+| `tests/item-resume.spec.ts`, `item-resume-ui.spec.tsx` | Explicit confirmation for a single blocked assignment, stale review rejection and isolation from sibling attempts |
 | `tests/runtime-prompt-alignment.spec.ts` | Runtime prompt consistency, read-only operation and network permissions |
 | `tests/cluster-history.spec.ts` | Master history response loop, same-title project separation, original-ID and reference checks, scoped worker handoff, legacy assignment/reopen and zero-query direct replies |
 | `tests/cluster-project-purge.spec.ts` | Permanent archived-project deletion, complete record and cached-original cleanup, other-project preservation, confirmation, active-work guard, idempotency and rollback |

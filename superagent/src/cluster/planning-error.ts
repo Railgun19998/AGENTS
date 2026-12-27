@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import type { RuntimeId } from './model.ts'
 import { redactText } from './redaction.ts'
+import { displayIssue } from './plan-correction.ts'
 
 /** Persist only bounded, redacted error metadata, never provider responses or tool output. */
 export interface PlanningDiagnostic {
@@ -30,7 +31,7 @@ export function planningError(error: unknown, phase: PlanningDiagnostic['phase']
   }
   if (error instanceof z.ZodError) {
     diagnostic.issues = error.issues.slice(0, 12).map(issue => ({ path: clean(issue.path.map(String).join('.'), 200),
-      code: issue.code, message: clean(issue.message, 300) }))
+      code: issue.code, message: clean(displayIssue(issue), 300) }))
     // Zod's aggregate message may include rejected values; retain field-level validation metadata instead.
     diagnostic.message = '返回结果未通过结构或依赖校验。'
   }

@@ -6,6 +6,7 @@ import { acceptanceText, resumptionLabel, type TaskGroupDetail } from '../cluste
 import { approvalDetail, PlanChanges, PlanOverview, PlanReview, Scope } from './task-approvals.tsx'
 import { usePanel } from './provider.tsx'
 import { Message } from './cluster-actions.tsx'
+import { Icon } from './controls.tsx'
 
 type Snapshot = ClusterApi['GET task-groups/:id/plans/:plan']['response']
 type Version = ClusterApi['GET task-groups/:id/plans']['response']['items'][number]
@@ -135,7 +136,7 @@ export function PlanHistory({ detail }: { detail: TaskGroupDetail }) {
 export function StepHistory({ detail, ticket }: { detail: TaskGroupDetail; ticket: string }) {
   const [open, setOpen] = useState(false)
   return <details className="fc-plan-modal-report" onToggle={e => setOpen(e.currentTarget.open)}>
-    <summary>展开执行记录</summary>
+    <summary><Icon name="history" />执行记录</summary>
     {open && detail.plan && <RevisionView key={detail.plan.id + ticket + detail.task.version} id={detail.task.id} selected={detail.plan.id} ticket={ticket} />}
   </details>
 }

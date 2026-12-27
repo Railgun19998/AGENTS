@@ -5,6 +5,9 @@ import { decideDelivery, deliveryHost, deliveryIdentity } from './fixtures/task-
 import { Orchestrator } from '../src/cluster/orchestrator.ts'
 import { TaskDelivery } from '../src/cluster/delivery.ts'
 import { ClusterError, type PlanStep } from '../src/cluster/model.ts'
+import { correctionProblem } from '../src/cluster/plan-correction.ts'
+import { checkPlanReviewers } from '../src/cluster/verification-scope.ts'
+import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
 
 const hosts: ReturnType<typeof deliveryHost>[] = []
 afterEach(async () => {
@@ -44,6 +47,19 @@ async function seed(action?: (ctx: any, root: string) => void) {
   return { ...h, id, ids, own, actual, revised, run: (step: PlanStep) => h.prepare([build, step], revised),
     detail: () => h.engine.taskGroup(id, 'local-owner') }
 }
+
+it('identifies both steps in a self-review without forwarding the host remedy or private member data', () => {
+  const member = 'worker_private'
+  let failure: unknown
+  try {
+    checkPlanReviewers([{ ...build, role: 'verifier', agent_id: member }, { ...verify, agent_id: member }], [])
+  } catch (error) { failure = error }
+  expect(failure).toMatchObject({ code: 'verification_not_independent', message: expect.stringContaining('成果制作成员不能验收自己的成果') })
+  const problem = correctionProblem(failure, [])
+  for (const expected of ['review', 'agent_id', member, '上游步骤', 'build']) expect(problem).toContain(expected)
+  expect(problem).not.toMatch(/另选|改列|历史版本|reference_artifact_ids/)
+  expect(correctionProblem(failure, [member])).not.toContain(member)
+})
 
 it('rejects a mixed historical self-review before approval, then hands off four inputs, two repeat targets and one reference', async () => {
   let received: any
@@ -107,11 +123,66 @@ it('repairs a rejected draft once without approving the changed scope or replayi
     const final = h.detail()
     expect(final.task.pending_revision?.stage, final.task.planning?.error).toBe('plan')
     expect(corrections).toHaveLength(1)
-    expect(corrections[0].validation_error).toContain('历史版本')
+    for (const expected of ['review', 'verifier', '历史版本', h.own])
+      expect(corrections[0].validation_error).toContain(expected)
+    expect(corrections[0].validation_error + corrections[0].instruction).not.toMatch(/另选|另列|改列|改由|reference_artifact_ids/)
     expect(corrections[0].artifact_sources).toContainEqual(expect.objectContaining({ id: h.own, agent_id: 'verifier' }))
     expect(final.pending_plan?.steps[1]?.reference_artifact_ids).toEqual([h.own])
     expect(final.work_items).toEqual(h.revised.work_items)
     expect(final.grant?.revoked_at).toBeTruthy()
+  } finally { orchestrator.close() }
+})
+
+it.each(['fixed', 'rejected', 'duplicate'])('ordinary revision preserves the active grant and only corrects eligible verifier errors (%s)', async mode => {
+  const worker = vi.fn<Reasoner['run']>(async () => { throw new Error('unexpected execution') })
+  const h = deliveryHost({ run: worker })
+  hosts.push(h)
+  const start = h.prepare([{ ...build, id: 'setup', output_files: [] }, build, verify])
+  const id = start.task.id, read = () => h.engine.taskGroup(id, 'local-owner')
+  h.engine.requestTaskPlan(id, { expected_version: start.task.version, feedback: '独立验收时记录检查结果到 checks.md' }, deliveryIdentity())
+  // The edit is at index 0, but it inherits its role and dependencies from steps[2].
+  const edit = { id: verify.id, output_files: ['checks.md'], write_paths: ['checks.md'] }
+  const run = vi.fn<Reasoner['run']>(async (_role, input) => ({
+    thread_id: 'master', turn_id: crypto.randomUUID(), output: {
+      revision_request: { reason: '保留独立验收报告' },
+      steps: mode === 'duplicate' ? [edit, edit]
+        : [mode === 'fixed' && JSON.parse(input).purpose === 'plan_correction' ? { ...edit, output_files: [] } : edit],
+    },
+  }))
+  const orchestrator = new Orchestrator(h.store, h.engine, { run }, { run }, h.effects, undefined, h.dispatcher)
+  try {
+    orchestrator.wake()
+    await vi.waitFor(() => expect(['completed', 'failed']).toContain(read().task.planning?.state))
+    const final = read()
+    expect(final.plan).toEqual(start.plan)
+    expect(final.grant).toEqual(start.grant)
+    expect(final.work_items).toEqual(start.work_items)
+    expect(final.approvals).toEqual(start.approvals)
+    expect(worker).not.toHaveBeenCalled()
+    if (mode === 'duplicate') {
+      expect(run).toHaveBeenCalledTimes(1)
+      expect(final.task.planning).toMatchObject({ state: 'failed', diagnostic: { code: 'revision_conflict' } })
+      expect(final.task.planning?.error).toContain('第 1、2 步')
+      expect(final.pending_plan).toBeUndefined()
+      return
+    }
+    expect(run, final.task.planning?.error).toHaveBeenCalledTimes(2)
+    const correction = JSON.parse(run.mock.calls[1]![1])
+    expect(correction).toMatchObject({ purpose: 'plan_correction', rejected_plan: { steps: [edit] }, revision_instruction: expect.any(String) })
+    expect(run.mock.calls[1]![5]).toBeUndefined()
+    expect(correction.previous_plan.map((step: PlanStep) => step.id)).toEqual(['setup', 'build', 'review'])
+    if (mode === 'fixed') {
+      expect(final.task.pending_revision?.stage, final.task.planning?.error).toBe('plan')
+      expect(final.pending_plan?.changes).toMatchObject({ base_hash: start.plan!.hash, changed: ['review'] })
+      expect(final.pending_plan?.steps[2]).toMatchObject({ ...verify, output_files: [], write_paths: ['checks.md'] })
+    } else {
+      expect(final.task.planning?.state).toBe('failed')
+      expect(final.pending_plan).toBeUndefined()
+    }
+    for (const expected of ['review', 'output_files[0]', 'write_paths[0]'])
+      expect(correction.validation_error).toContain(expected)
+    expect(correction.validation_error).not.toContain('setup')
+    expect(correction.validation_error + correction.instruction).not.toMatch(/制作步骤|请修正独立验收步骤|若属正式交付|改由独立成员/)
   } finally { orchestrator.close() }
 })
 

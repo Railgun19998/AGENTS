@@ -96,7 +96,7 @@ it('uses a file-only AGY profile for local offline chat and legacy agent goals w
       expect(JSON.parse(raw)).toMatchObject({ network_access: false, read_only: true })
       expect(session).toMatchObject({ network_access: false, read_only: true, no_subagents: true })
       const tools = agyTools(session!)
-      expect(tools).toEqual(['read_file', 'list_dir', 'grep_search', 'find_by_name'])
+      expect(tools).toEqual(['read_file'])
       const profile = agyProfile('offline-chat', tools, '')
       expect(profile).toContain('commandExecutionPolicy: off')
       expect(profile).not.toMatch(/shell|pwsh|run_command|command_status|send_command_input|search_web|read_url_content/)

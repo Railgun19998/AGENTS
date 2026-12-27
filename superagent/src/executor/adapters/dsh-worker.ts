@@ -59,6 +59,11 @@ if (process.send) process.on('message', async (message: any) => {
     // JSON IPC does not carry the host envelope symbol. Restore it only from the parent's explicit marker.
     const schema = message.hostEnvelope === true ? markHostEnvelope(message.schema) : message.schema
     let lastProgress = -Infinity
+    let thread: string | undefined
+    const request = (method: string, params: Record<string, unknown>) => new Promise((resolve, reject) => {
+      if (abort.signal.aborted) { reject(new Error('权限请求已取消')); return }
+      const id = randomUUID(); requests.set(id, { resolve, reject }); send({ type: 'request', id, method, params })
+    })
     const result = await adapter.run(message.role, message.input, schema, abort.signal,
       { ...message.configuration,
         on_progress: progress.push,
@@ -71,7 +76,12 @@ if (process.send) process.on('message', async (message: any) => {
           emit: (action: unknown, source: unknown) => send({ type: 'visible-message', action, source }) } } : {}),
         ...(message.configuration?.text_session ? { text_session: { ...message.configuration.text_session, started: (id: string) => send({ type: 'text-session', id }) } } : {}),
         on_token_usage: (usage: unknown) => send({ type: 'usage', usage }) },
-      message.session ? { ...message.session, event: (event: string, data: unknown, thread_id?: string) => send({ type: 'event', event, data, thread_id }),
+      message.session ? { ...message.session, event: (event: string, data: Record<string, unknown>, thread_id?: string) => {
+          if (event === 'session.started' && typeof data.thread_id === 'string') thread = data.thread_id
+          send({ type: 'event', event, data, thread_id })
+        },
+        investigation_tools: message.session.investigation_tools && { ...message.session.investigation_tools,
+          execute: (name: string, args: unknown) => request('agents/investigate', { name, args, owner: thread }) },
         activity: message.timedWorker ? (kind: string) => {
           if (kind === 'progress') {
             if (performance.now() - lastProgress < 1000) return
@@ -79,10 +89,7 @@ if (process.send) process.on('message', async (message: any) => {
           }
           send({ type: 'activity', kind })
         } : undefined,
-        request: (method: string, params: Record<string, unknown>) => new Promise((resolve, reject) => {
-          if (abort.signal.aborted) { reject(new Error('权限请求已取消')); return }
-          const id = randomUUID(); requests.set(id, { resolve, reject }); send({ type: 'request', id, method, params })
-        }) } : undefined, live => {
+        request } : undefined, live => {
           turn = live
           send({ type: 'turn', turn: live ? { thread_id: live.thread_id, turn_id: live.turn_id, delivery: live.delivery } : undefined })
         })

@@ -55,12 +55,14 @@ interface Handler<K extends EffectKind> {
   ordered: boolean
   /** Ordered queues may run independent scopes concurrently, preserving FIFO and retry order within each scope. */
   scope?: (payload: EffectPayloads[K]) => string
+  /** A parked row keeps its place, generation and retry state, without claiming the scope's FIFO slot. */
+  deferred?: (payload: EffectPayloads[K]) => boolean
   /** Checked immediately before each dispatch, including after another handler has claimed shared capacity. */
   ready?: (payload: EffectPayloads[K]) => boolean
   /** When true, repeated failures do not mark the effect kind's health entry as `error` (used when failures are already surfaced on a ticket). */
   quiet: boolean
 }
-type Options<K extends EffectKind> = Partial<Pick<Handler<K>, 'limit' | 'retry' | 'ordered' | 'scope' | 'ready' | 'quiet'>>
+type Options<K extends EffectKind> = Partial<Pick<Handler<K>, 'limit' | 'retry' | 'ordered' | 'scope' | 'deferred' | 'ready' | 'quiet'>>
 /** `seq` preserves the row's queue position; `generation` increments on payload updates so a running attempt does not delete a newer payload. */
 interface Row { key: string; value: string; seq: number; generation: number; attempts: number; due: number }
 type Task = { kind: EffectKind; key: string; scope?: string; done: Promise<void> }
@@ -93,8 +95,8 @@ export class Effects {
   handle<K extends EffectKind>(kind: K, run: Handler<K>['run'], options: Options<K> = {}): void {
     if (this.handlers.has(kind)) throw new Error(`The ${kind} effects already have a handler`)
     this.health.set(kind, this.board.claim(kind))
-    const { limit = () => 1, retry = [2000, 60_000], ordered = false, scope, ready, quiet = false } = options
-    this.handlers.set(kind, { run, limit: ordered && !scope ? () => Math.min(1, limit()) : limit, retry, ordered, scope, ready, quiet } as unknown as Handler<never>)
+    const { limit = () => 1, retry = [2000, 60_000], ordered = false, scope, deferred, ready, quiet = false } = options
+    this.handlers.set(kind, { run, limit: ordered && !scope ? () => Math.min(1, limit()) : limit, retry, ordered, scope, deferred, ready, quiet } as unknown as Handler<never>)
     this.report(kind)
     this.kick()
   }
@@ -103,6 +105,10 @@ export class Effects {
   }
   /** Live execution state; unlike a persisted start marker, it cannot remain running after restart. */
   running(kind: EffectKind, key: string): boolean { return [...this.tasks].some(task => task.kind === kind && task.key === key) }
+  /** The scope stays claimed through the SQLite acknowledgement and FIFO handoff. */
+  runningScope(kind: EffectKind, scope: string): boolean {
+    return [...this.tasks].some(task => task.kind === kind && task.scope === scope)
+  }
   /** Move an already queued launch ahead of its ready siblings. Preserve other scopes,
    * due times, retry state and the exact assignments. Never mint an execution effect. */
   prioritizeLaunch(key: string, siblings: string[]) {
@@ -163,7 +169,9 @@ export class Effects {
         const scopes = new Set(tasks.flatMap(task => task.scope === undefined ? [] : [task.scope]))
         const ready = handler.ordered && !handler.scope && running.size ? [] : rows.filter(row => {
           if (handler.scope) {
-            const scope = handler.scope(JSON.parse(row.value) as never)
+            const payload = JSON.parse(row.value) as never
+            if (handler.deferred?.(payload)) return false
+            const scope = handler.scope(payload)
             if (scopes.has(scope)) return false
             scopes.add(scope)
           }

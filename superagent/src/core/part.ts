@@ -17,8 +17,10 @@ export interface EngineOptions {
   clusterExecution?: {
     active?(assignmentId: string): boolean
     canReplaceUnsent?(ticket: Ticket): boolean
-    prepare(plan: import('../cluster/model.ts').PlanRevision, scope: import('../cluster/model.ts').ExecutionScope): import('../cluster/model.ts').ExecutionBinding[]
+    prepare(plan: import('../cluster/model.ts').PlanRevision, scope: import('../cluster/model.ts').ExecutionScope,
+      task?: import('../cluster/model.ts').TaskGroup): import('../cluster/model.ts').ExecutionBinding[]
     validate(ticket: Ticket, envelope: import('../cluster/model.ts').ExecutionEnvelope): void
+    reviewResume?(ticket: Ticket, envelope: import('../cluster/model.ts').ExecutionEnvelope, manual?: boolean): import('../cluster/working-version.ts').ResumeReview
     validateResume?(ticket: Ticket, envelope: import('../cluster/model.ts').ExecutionEnvelope, thread: string, freshAfter?: string): void
     blocked?(task: import('../cluster/model.ts').TaskGroup): void
   }

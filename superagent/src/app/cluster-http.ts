@@ -28,6 +28,7 @@ import { readTranslations } from '../cluster/translation.ts'
 import type { AuxiliarySettings, SaveAuxiliary } from '../cluster/auxiliary-model.ts'
 import type { ProviderUsage } from '../cluster/usage-model.ts'
 import { tokenUsage, type TokenUsageReport, type UsageFilter } from '../cluster/token-usage.ts'
+import { taskWorkTime } from '../cluster/work-time.ts'
 import type { RuntimeAccount } from '../cluster/runtime-account.ts'
 import type { AgentFields, AgentProfile, RuntimeConfiguration, SaveRuntime, CreateLocalRuntime, SaveAgent, ProfileVersion, HarnessSettings, SaveHarness } from '../cluster/configuration-model.ts'
 import type { InstallSkill, ProjectSkill, SkillLibrary } from '../cluster/configuration-model.ts'
@@ -145,6 +146,8 @@ export interface ClusterApi {
   'POST task-groups/:id/approvals': Mutation & { body: ApproveStage; response: TaskGroupDetail }
   'POST task-groups/:id/stop': Mutation & { body: Versioned; response: TaskGroupDetail }
   'POST task-groups/:id/resume': Mutation & { body: Versioned; response: TaskGroupDetail }
+  'GET task-groups/:id/resume-review/:ticket': { response: ReturnType<EngineForCluster['reviewTaskResume']> }
+  'POST task-groups/:id/resume-item': Mutation & { body: Parameters<EngineForCluster['resumeTaskItem']>[1]; response: TaskGroupDetail }
   'POST task-groups/:id/native-requests/:request/respond': Mutation & { body: Versioned & { decision: 'approve' | 'reject'; answers?: Record<string, string[]> }; response: { answered: string } }
   'GET task-groups/:id/memory': { query?: { after_seq?: number; ticket_id?: string }; response: MemoryView }
   'GET task-groups/:id/memory/context': { query?: { ticket_id?: string }; response: MemoryContext }
@@ -337,7 +340,7 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
     'GET task-groups/:id': ({ params, query }) => {
       const detail = engine.taskGroup(params.id!, LOCAL_OWNER, query.view !== 'live')
       const job = detail.task.planning
-      return { ...detail, progress: planProgress(store, detail.task, detail.plan, detail.work_items),
+      return { ...detail, work_time: taskWorkTime(store, detail.task), progress: planProgress(store, detail.task, detail.plan, detail.work_items),
         worker_sessions: workerSessionStatus(store, detail, detail.work_items.length
           ? taskSteering(store).view(detail.task.id, LOCAL_OWNER, true).targets : []),
         participants: workerParticipation(store, detail.task, job?.state === 'running' ? orchestrator.checkingAgent(job.id) : undefined) }
@@ -425,6 +428,9 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
       return native.respond(params.id!, params.request!, await body(), identity(headers))
     },
     'POST task-groups/:id/resume': async ({ params, body, headers }) => engine.resumeTaskExecution(params.id!, await body() as Versioned, identity(headers)),
+    'GET task-groups/:id/resume-review/:ticket': ({ params }) => engine.reviewTaskResume(params.id!, params.ticket!, LOCAL_OWNER),
+    'POST task-groups/:id/resume-item': async ({ params, body, headers }) =>
+      engine.resumeTaskItem(params.id!, await body() as Parameters<EngineForCluster['resumeTaskItem']>[1], identity(headers)),
     'GET attachment-runs/:id': ({ params }) => { orchestrator.conversations.get(params.id!, LOCAL_OWNER); return listAttachmentRuns(store, params.id!, LOCAL_OWNER) },
     'POST attachment-runs/:id/:input/control': async ({ params, body, headers }) => orchestrator.controlAttachments(params.id!, params.input!, await body(), identity(headers).actor),
     'GET runtime-profiles': () => settings.profiles(),

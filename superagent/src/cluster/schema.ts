@@ -7,6 +7,7 @@ import { AttachmentIds } from './attachments.ts'
 import { PermissionModeSchema } from './workflow-permissions.ts'
 import { VisualBlocksSchema } from './visual-model.ts'
 import { normalizeFilePath } from './file-storage.ts'
+import { planIssue } from './plan-correction.ts'
 
 export const RuntimeIdSchema = z.union([z.enum(RUNTIME_IDS), z.templateLiteral(['local_api_', z.uuid()])])
 
@@ -29,9 +30,10 @@ export function chatOutputSchema(runtime: RuntimeId, kind: PlanningJob['kind'] =
 export const RequestPlanSchema = z.object({ expected_version: version, feedback: z.string().trim().max(16000), attachment_ids: AttachmentIds.optional(),
   intent: z.enum(['diagnose', 'retry']).optional() }).strict()
   .refine(value => value.intent !== 'diagnose' || !!value.feedback, { message: '请填写需要总控解释的问题。', path: ['feedback'] })
+const planConstraint = (message: string, fact = message) => ({ message, ...planIssue([{ message: fact }]) })
 /** The master proposes settings; only owner approval may turn them into an execution grant. */
 export const ExecutionProposalSchema = z.object({ runtime: z.literal('agent_profiles'),
-  working_directory: text(1024).refine(projectDirectory, '请选择具体项目绝对路径'),
+  working_directory: text(1024).refine(projectDirectory, planConstraint('请选择具体项目绝对路径', '工作目录必须是具体项目的绝对路径')),
   tools: z.array(z.enum(['native', 'native-read-only'])).length(1), network_access: z.boolean().default(true),
   external_data: text(2000), max_workers: z.number().int().min(1).max(MAX_PLAN_WORKERS),
 }).strict()
@@ -54,37 +56,73 @@ function normalizeRelease<T extends { release_after_verification?: string[] }>(s
   for (const step of steps) if (!step.release_after_verification?.length) delete step.release_after_verification
   return steps
 }
-export const PlanSchema = z.object({ expected_version: version, ...business.partial().shape, steps: z.array(z.object({
+const planFields = z.object({ expected_version: version, ...business.partial().shape, steps: z.array(z.object({
   phase: text(120).optional(), id: text(64).regex(/^[a-zA-Z0-9_-]+$/), role: AgentRoleSchema, agent_id: text(100).optional(), title: text(300), acceptance: text(4000),
   duty: z.literal('document').optional(),
   exclusive_resources: z.array(text(100).toLowerCase().refine(key =>
     /^(?:db|device):[\p{L}\p{N}_.-]+$/u.test(key) || /^port:[1-9]\d{0,4}$/.test(key) && Number(key.slice(5)) <= 65535,
-  '独占资源须用 db:别名、device:别名或 port:端口号，不可包含连接凭据')).max(24).optional(),
+  planConstraint('独占资源须用 db:别名、device:别名或 port:端口号，不可包含连接凭据'))).max(24).optional(),
   depends_on: z.array(text(64)).max(50),
   acceptance_items: z.array(acceptanceItem).max(100).optional(),
   requires_acceptance: z.array(acceptanceId).max(100).optional(),
   release_after_verification: z.array(text(64)).max(50).optional(),
   references: z.array(HistoryReferenceSchema).max(6).optional(),
-  reuse_artifact_ids: z.array(text(100)).max(100).refine(ids => new Set(ids).size === ids.length, '复用成果编号不能重复').optional(),
-  reference_artifact_ids: z.array(text(100)).max(100).refine(ids => new Set(ids).size === ids.length, '历史参考编号不能重复').optional(),
+  reuse_artifact_ids: z.array(text(100)).max(100).refine(ids => new Set(ids).size === ids.length, planConstraint('复用成果编号不能重复')).optional(),
+  reference_artifact_ids: z.array(text(100)).max(100).refine(ids => new Set(ids).size === ids.length, planConstraint('历史参考编号不能重复')).optional(),
   input_files: z.array(z.object({ path: text(1024), from_step: text(64) }).strict()).max(24).optional(),
   output_files: z.array(text(1024)).max(24).optional(),
   write_paths: z.array(text(1024)).max(64).optional(),
-}).strict()).min(1).max(50).overwrite(normalizeRelease), execution: ExecutionProposalSchema.optional() }).strict().superRefine(({ steps, execution }, ctx) => {
+}).strict()).min(1).max(50).overwrite(normalizeRelease), execution: ExecutionProposalSchema.optional() }).strict()
+
+// All three plan shapes validate their own fields. Check cross-step rules once per parse.
+function validateSteps({ steps, execution }: Pick<z.infer<typeof planFields>, 'steps' | 'execution'>, ctx: z.RefinementCtx) {
+  // Already rejected by the array limits. Do not traverse an unbounded graph or file cross-product.
+  if (steps.length > 50 || steps.some(s => s.depends_on.length > 50 || (s.output_files?.length ?? 0) > 24 ||
+    (s.input_files?.length ?? 0) > 24 || (s.write_paths?.length ?? 0) > 64)) return
   const byId = new Map(steps.map(step => [step.id, step]))
-  if (byId.size !== steps.length) ctx.addIssue({ code: 'custom', message: '步骤编号不能重复', path: ['steps'] })
-  const visiting = new Set<string>(), visited = new Set<string>()
-  const visit = (id: string): boolean => {
-    if (visiting.has(id)) return false
-    if (visited.has(id)) return true
-    visiting.add(id)
-    for (const dependency of byId.get(id)?.depends_on ?? []) if (!byId.has(dependency) || !visit(dependency)) return false
-    visiting.delete(id); visited.add(id)
-    return true
+  const indices = new Map(steps.map((step, index) => [step.id, index]))
+  const duplicates = new Set(steps.filter((step, i) => indices.get(step.id) !== i).map(step => step.id))
+  const validIds = steps.map(({ id }) => !duplicates.has(id) && stepId.safeParse(id).success ? id : undefined)
+  const label = (id: string) => {
+    const index = indices.get(id)
+    if (index === undefined) return stepId.safeParse(id).success ? id : '无效编号'
+    return validIds[index] ?? (duplicates.has(id) ? '重复编号的步骤' : '第 ' + (index + 1) + ' 步')
   }
-  if (steps.some(step => !visit(step.id))) ctx.addIssue({ code: 'custom', message: '依赖必须存在，且不能包含循环', path: ['steps'] })
-  const declared = new Map(steps.map(step => [step.id, step.output_files?.map(fileKey)]))
-  const products = [...new Set([...declared.values()].flatMap(list => list ?? []))]
+  // Keep the public field path and user-facing explanation separate from the model's evidence.
+  const report = (path: (string | number)[], message: string, fact = message) => {
+    const index = path[1]
+    ctx.addIssue({ code: 'custom', message, path, ...planIssue([{ message: fact,
+      stepId: typeof index === 'number' ? validIds[index] : undefined }]) })
+  }
+  for (const id of duplicates) {
+    const positions = steps.flatMap((step, i) => step.id === id ? [i + 1] : [])
+    report(['steps'], '步骤编号不能重复', '第 ' + positions.join('、') + ' 步的 id 相同，步骤编号必须唯一')
+  }
+  const visiting: string[] = [], visited = new Set<string>()
+  const visit = (id: string) => {
+    if (visited.has(id)) return
+    visiting.push(id)
+    const index = indices.get(id)!
+    for (const [i, dependency] of steps[index]!.depends_on.entries()) {
+      const path = ['steps', index, 'depends_on', i]
+      if (!byId.has(dependency) || duplicates.has(dependency)) continue
+      if (visiting.includes(dependency)) {
+        const cycle = [...visiting.slice(visiting.indexOf(dependency)), dependency]
+        const chain = cycle.map(label).join(' → ')
+        report(path, '依赖不能包含循环', '循环依赖 ' + (chain.length <= 130 ? chain : cycle.map(s => indices.get(s)! + 1).join('→')))
+      } else visit(dependency)
+    }
+    visiting.pop()
+    visited.add(id)
+  }
+  for (const [index, step] of steps.entries()) {
+    for (const [i, dependency] of step.depends_on.entries()) if (!byId.has(dependency))
+      report(['steps', index, 'depends_on', i], '依赖必须存在', '引用的步骤 ' + label(dependency) + ' 不存在')
+    if (!duplicates.has(step.id)) visit(step.id)
+  }
+  const declared = steps.map(step => step.output_files?.map(fileKey))
+  const products = declared.flatMap((files, index) => (files ?? []).map((file, j) =>
+    ({ file, index, input: false, field: 'output_files[' + j + ']' })))
   const owners = new Set(steps.map(step => step.agent_id ?? step.role))
   const itemSources = new Map<string, string>()
   const releaseTargets = new Set<string>()
@@ -92,23 +130,22 @@ export const PlanSchema = z.object({ expected_version: version, ...business.part
     for (const [i, id] of (step.release_after_verification ?? []).entries()) {
       const target = byId.get(id)
       if (!independentVerification(step) || !target || target.role === 'verifier' || !step.depends_on.includes(id) || releaseTargets.has(id))
-        ctx.addIssue({ code: 'custom', message: '只有独立验收步骤可指定释放直接依赖的非验证工作项，各目标在计划内只能声明一次',
-          path: ['steps', index, 'release_after_verification', i] })
+        report(['steps', index, 'release_after_verification', i], '只有独立验收步骤可指定释放直接依赖的非验证工作项，各目标在计划内只能声明一次')
       releaseTargets.add(id)
     }
     if (step.duty && [...ROLES, 'planner', 'reporter'].includes(step.role))
-      ctx.addIssue({ code: 'custom', message: '仅自定义文档制作角色可声明文档职责', path: ['steps', index, 'duty'] })
+      report(['steps', index, 'duty'], '仅自定义文档制作角色可声明文档职责')
     if (step.reference_artifact_ids?.some(id => step.reuse_artifact_ids?.includes(id)))
-      ctx.addIssue({ code: 'custom', message: '同一步骤不能将同一成果同时列为历史参考和交付复用', path: ['steps', index, 'reference_artifact_ids'] })
+      report(['steps', index, 'reference_artifact_ids'], '同一步骤不能将同一成果同时列为历史参考和交付复用')
     const items = step.acceptance_items ?? []
     const path = ['steps', index, 'acceptance_items']
     if (items.length && !independentVerification(step))
-      ctx.addIssue({ code: 'custom', message: '只有独立验收步骤可声明验收场景', path })
+      report(path, '只有独立验收步骤可声明验收场景')
     if (items.length && items.every(item => item.defer))
-      ctx.addIssue({ code: 'custom', message: '每组验收场景至少保留一个必要项', path })
+      report(path, '每组验收场景至少保留一个必要项')
     for (const [i, item] of items.entries()) {
-      if (itemSources.has(item.id))
-        ctx.addIssue({ code: 'custom', message: '验收场景编号须在整个计划内唯一', path: [...path, i, 'id'] })
+      const earlier = itemSources.get(item.id)
+      if (earlier) report([...path, i, 'id'], '验收场景编号须在整个计划内唯一', '场景编号已在步骤 ' + label(earlier) + ' 中声明')
       itemSources.set(item.id, step.id)
     }
   }
@@ -131,44 +168,89 @@ export const PlanSchema = z.object({ expected_version: version, ...business.part
   }
   for (const [index, step] of steps.entries()) {
     if (new Set(step.depends_on).size !== step.depends_on.length)
-      ctx.addIssue({ code: 'custom', message: '依赖编号不能重复', path: ['steps', index, 'depends_on'] })
+      report(['steps', index, 'depends_on'], '依赖编号不能重复')
     for (const [i, { defer }] of (step.acceptance_items ?? []).entries()) {
       if (!defer) continue
       const path = ['steps', index, 'acceptance_items', i, 'defer']
-      if (!owners.has(defer.owner)) ctx.addIssue({ code: 'custom', message: '补验负责人须为本计划成员', path: [...path, 'owner'] })
+      if (!owners.has(defer.owner)) report([...path, 'owner'], '补验负责人须为本计划成员')
       if (defer.due_step !== step.id && !dependsOn(defer.due_step, step.id))
-        ctx.addIssue({ code: 'custom', message: '补验节点须为当前验收步骤或其下游步骤', path: [...path, 'due_step'] })
+        report([...path, 'due_step'], '补验节点须为当前验收步骤或其下游步骤')
     }
     const required = step.requires_acceptance ?? []
-    if (new Set(required).size !== required.length || required.some(id => !itemSources.has(id) || !dependsOn(step.id, itemSources.get(id)!)))
-      ctx.addIssue({ code: 'custom', message: '所需验收场景必须来自上游步骤，且不能重复', path: ['steps', index, 'requires_acceptance'] })
-    for (const path of [...step.output_files ?? [], ...(step.input_files ?? []).map(file => file.path)]) {
-      try { normalizeFilePath(path) }
-      catch { ctx.addIssue({ code: 'custom', message: '文件声明必须使用项目内安全相对路径', path: ['steps', index] }) }
+    for (const [i, id] of required.entries()) {
+      const source = itemSources.get(id)
+      const path = ['steps', index, 'requires_acceptance', i]
+      if (required.indexOf(id) !== i) report(path, '所需验收场景不能重复', '与本步 requires_acceptance[' + required.indexOf(id) + '] 重复')
+      if (!source || !dependsOn(step.id, source)) report(path, '所需验收场景必须来自上游步骤',
+        source ? '场景来源 ' + label(source) + ' 不在本步上游' : '计划中未声明该验收场景')
     }
-    for (const path of step.write_paths ?? []) {
-      try { if (path !== '.') normalizeFilePath(path) } catch { ctx.addIssue({ code: 'custom', message: '写入声明必须使用项目内安全相对路径', path: ['steps', index, 'write_paths'] }) }
+    for (const [i, path] of (step.output_files ?? []).entries()) {
+      try { normalizeFilePath(path) }
+      catch { report(['steps', index, 'output_files', i], '文件声明必须使用项目内安全相对路径') }
+    }
+    for (const [i, path] of (step.write_paths ?? []).entries()) {
+      try { if (path !== '.') normalizeFilePath(path) }
+      catch { report(['steps', index, 'write_paths', i], '写入声明必须使用项目内安全相对路径') }
     }
     const writes = step.write_paths?.map(fileKey)
+    const verifying = independentVerification(step)
     if (execution?.tools.includes('native-read-only') && (writes?.length || step.output_files?.length))
-      ctx.addIssue({ code: 'custom', message: '只读工具与文件写入或输出声明冲突，请核对交付目标与授权范围', path: ['steps', index, 'write_paths'] })
-    if (independentVerification(step) && step.output_files?.length)
-      ctx.addIssue({ code: 'custom', message: '独立验收步骤的 output_files 必须为空，独立报告路径仅填入 write_paths', path: ['steps', index, 'output_files'] })
-    if (independentVerification(step)) {
-      const protectedFiles = [...products, ...step.input_files?.map(file => fileKey(file.path)) ?? []]
-      if (writes?.some(write => write === '.' || protectedFiles.some(file => containsPath(write, file) || containsPath(file, write))))
-        ctx.addIssue({ code: 'custom', message: '独立验证角色不能声明写入被验收成果', path: ['steps', index, 'write_paths'] })
+      report(['steps', index, 'write_paths'], '只读工具与文件写入或输出声明冲突，请核对交付目标与授权范围',
+        'execution.tools 为只读，声明写入 ' + (writes?.length ?? 0) + ' 项，output_files 有 ' + (step.output_files?.length ?? 0) + ' 项')
+    if (verifying && step.output_files?.length)
+      report(['steps', index, 'output_files'], '独立验收步骤的 output_files 必须为空，获准写入的独立报告路径仅填入 write_paths',
+        '有 ' + step.output_files.length + ' 项，独立验收步骤要求该列表为空')
+    if (verifying && writes?.length) {
+      // Retain indexed references, never the file names. Bound evidence even for broadly overlapping directories.
+      const facts: { field: string; message: string; stepId?: string }[] = []
+      let protectedWrite = false, count = 0
+      const conflict = (i: number, message: string) => {
+        if (++count <= 12) facts.push({ field: 'write_paths[' + i + ']', message, stepId: validIds[index] })
+      }
+      const inputs = (step.input_files ?? []).map((input, i) => ({ file: fileKey(input.path), index, input: true, field: 'input_files[' + i + ']' }))
+      const targets = [...products, ...inputs]
+      for (const [i, write] of writes.entries()) {
+        if (!write) continue
+        if (write === '.') { conflict(i, '声明整个项目目录，独立验收不允许该范围'); continue }
+        for (const target of targets) {
+          const { file, field } = target
+          if (!file || file === '.' || !(containsPath(write, file) || containsPath(file, write))) continue
+          if (target.index !== index || target.input) protectedWrite = true
+          if (count >= 12) { count++; continue }
+          const position = '第 ' + (target.index + 1) + ' 步'
+          const id = validIds[target.index]
+          const other = target.index === index ? '本步 ' + field : id ? id + '.' + field + '（' + position + '）' : position + '.' + field
+          conflict(i, file === write ? '与' + other + ' 指向同一路径'
+            : containsPath(write, file) ? '覆盖 ' + other : '位于 ' + other + ' 范围内')
+        }
+      }
+      if (facts.length) {
+        const message = protectedWrite ? '独立验证角色不能声明写入被验收成果'
+          : writes.includes('.') ? '独立验收不能声明写入整个项目目录'
+            : '独立验收的写入范围与本步骤声明的输出重叠'
+        ctx.addIssue({ code: 'custom', message, path: ['steps', index, 'write_paths'], ...planIssue(facts, count - facts.length) })
+      }
     }
-    if (writes && declared.get(step.id)?.some(file => !writes.some(write => containsPath(write, file))))
-      ctx.addIssue({ code: 'custom', message: '交付文件必须位于本步骤声明的写入范围内', path: ['steps', index, 'output_files'] })
-    for (const file of step.input_files ?? []) {
-      if (!byId.has(file.from_step) || !dependsOn(step.id, file.from_step)) ctx.addIssue({ code: 'custom', message: '输入文件来源必须是依赖中的上游步骤', path: ['steps', index, 'input_files'] })
-      const outputs = declared.get(file.from_step)
+    if (writes) for (const [i, file] of (declared[index] ?? []).entries()) {
+      if (!writes.some(write => containsPath(write, file)))
+        report(['steps', index, 'output_files', i], '交付文件必须位于本步骤声明的写入范围内', '不在本步 write_paths 声明的范围内')
+    }
+    for (const [i, file] of (step.input_files ?? []).entries()) {
+      const path = ['steps', index, 'input_files', i]
+      try { normalizeFilePath(file.path) }
+      catch { report([...path, 'path'], '文件声明必须使用项目内安全相对路径') }
+      if (duplicates.has(file.from_step) || duplicates.has(step.id)) continue
+      if (!byId.has(file.from_step) || !dependsOn(step.id, file.from_step))
+        report([...path, 'from_step'], '输入文件来源必须是依赖中的上游步骤', '来源 ' + label(file.from_step) + ' 不在本步上游')
+      const source = indices.get(file.from_step)
+      const outputs = source === undefined ? undefined : declared[source]
       // Two-stage manual plans may name a file before its producer has declared outputs. Delivery still requires actual registration.
-      if (execution && outputs && !outputs.includes(fileKey(file.path))) ctx.addIssue({ code: 'custom', message: '上游步骤未声明交付该输入文件', path: ['steps', index, 'input_files'] })
+      if (execution && outputs && !outputs.includes(fileKey(file.path)))
+        report(path, '上游步骤未声明交付该输入文件', '来源 ' + label(file.from_step) + ' 的 output_files 未声明该文件')
     }
   }
-})
+}
+export const PlanSchema = planFields.superRefine(validateSteps)
 const stepId = PlanSchema.shape.steps.element.shape.id
 const ids = z.array(stepId).max(50)
 const revisionAction = z.object({
@@ -195,11 +277,7 @@ export const RevisionInputSchema = RevisionOutputSchema.extend({
   }),
   blocks: VisualBlocksSchema,
 })
-function validateGenerated(value: Pick<z.infer<typeof PlanSchema>, 'steps' | 'execution'>, ctx: z.RefinementCtx) {
-  const result = PlanSchema.safeParse({ expected_version: 1, steps: value.steps, execution: value.execution })
-  if (!result.success) for (const issue of result.error.issues) ctx.addIssue({ code: 'custom', message: issue.message, path: issue.path })
-}
-export const GeneratedPlanSchema = z.object({ title: text(160), ...business.partial().shape, steps: PlanSchema.shape.steps, execution: ExecutionProposalSchema.optional(), blocks: VisualBlocksSchema }).strict().superRefine(validateGenerated)
+export const GeneratedPlanSchema = z.object({ title: text(160), ...business.partial().shape, steps: PlanSchema.shape.steps, execution: ExecutionProposalSchema.optional(), blocks: VisualBlocksSchema }).strict().superRefine(validateSteps)
 /** Required legacy fields remain strict. The Codex adapter encodes optional stage contracts as nullable. */
 export const PlanningOutputSchema = z.object({ title: GeneratedPlanSchema.shape.title, blocks: VisualBlocksSchema, steps: z.array(PlanSchema.shape.steps.element.extend({
   agent_id: text(100),
@@ -212,8 +290,8 @@ export const PlanningOutputSchema = z.object({ title: GeneratedPlanSchema.shape.
 /** New plans explicitly declare their network scope. Only ordinary planning renders visual blocks. */
 const formalOutput = PlanningOutputSchema.extend({ ...business.shape,
   execution: ExecutionProposalSchema.extend({ network_access: z.boolean() }) })
-export const FormalOutputSchema = formalOutput.superRefine(validateGenerated)
-export const MeetingPlanSchema = formalOutput.omit({ blocks: true }).superRefine(validateGenerated)
+export const FormalOutputSchema = formalOutput.superRefine(validateSteps)
+export const MeetingPlanSchema = formalOutput.omit({ blocks: true }).superRefine(validateSteps)
 export const EnvelopeSchema = z.object({ expected_version: version, runtime: z.union([RuntimeIdSchema, z.literal('agent_profiles')]),
   working_directory: text(1024).refine(projectDirectory, '请使用 Windows 项目绝对路径，不能使用个人目录根、磁盘根或 AppData'),
   tools: z.array(text(120)).max(32), external_data: text(2000), max_workers: z.number().int().min(1).max(MAX_PLAN_WORKERS),

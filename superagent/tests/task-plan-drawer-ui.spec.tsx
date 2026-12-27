@@ -8,7 +8,7 @@ import { PlanReview } from '../src/client/task-approvals.tsx'
 import { buildDrawerPlanSteps, HybridContextDrawer } from '../src/client/context-drawer.tsx'
 import type { T } from '../src/client/text.ts'
 import type { AgentProfile } from '../src/cluster/configuration-model.ts'
-import type { TaskGroupDetail } from '../src/cluster/model.ts'
+import { acceptanceText, type TaskGroupDetail } from '../src/cluster/model.ts'
 import { clusterHost } from './fixtures/cluster.ts'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -159,6 +159,18 @@ it.each([false, true])('uses actual verifier inputs in the drawer and full plan 
   expect(dialog.textContent).toContain('historical-report · 不纳入本轮验收和交付')
 })
 
+it('labels past Codex delegation grants as historical in both the scope and step', async () => {
+  const detail = sampleDetail()
+  detail.envelope!.bindings = [{
+    step_id: 'step-gate',
+    configuration: { agent: profiles[1]!, runtime: { path: '', model: '', api_key_env: '', version: 1 } },
+    native_delegation: { version: 1, enabled: true, max_depth: 1, max_children: 2, read_only: true },
+  }]
+  await act(async () => root.render(<PlanReview detail={detail} />))
+  expect(container.querySelector('.fc-plan-modal-extra .fc-scope')?.textContent).toContain('AGENTS 已移除该工具')
+  expect(container.querySelector('.fc-plan-modal-steps')?.textContent).toContain('最多并行 2 个。AGENTS 已移除该工具')
+})
+
 it('distinguishes a prior report from a deliverable at review and shows the change of scope', async () => {
   const detail = sampleDetail(), plan = detail.plan!, step = plan.steps[1]!
   const report = { id: 'history', name: '以往核查.md', revision: 3, sha256: 'a'.repeat(64), bytes: 12, media_type: 'text/plain',
@@ -177,6 +189,7 @@ it('distinguishes a prior report from a deliverable at review and shows the chan
 
 it('renders the task work plan below members in the context drawer and opens full plan details on click', async () => {
   const detail = sampleDetail()
+  detail.work_time = { elapsed_ms: 5025876, active: true }
   Object.assign(detail.work_items[1]!, { resumption: 'confirmed', attempts: 2 })
   const projected = buildDrawerPlanSteps(detail, profiles)
   expect(projected).toMatchObject([
@@ -212,6 +225,10 @@ it('renders the task work plan below members in the context drawer and opens ful
   const badges = [...dialog.querySelectorAll('.fc-approval-pill')].map(badge => badge.textContent)
   expect(badges).toContain('计划 v2')
   expect(badges).toContain('进度 1 / 2')
+  const timer = dialog.querySelector('[role="timer"]')!
+  expect(timer.previousElementSibling?.textContent).toBe('进度 1 / 2')
+  expect(timer.nextElementSibling?.textContent).toContain('独立验收')
+  expect(timer.getAttribute('aria-label')).toBe('工作用时 01:23:45')
   expect(badges).not.toContain(`任务 v${detail.task.version}`)
   expect(dialog.textContent).toContain('核验 prepareVisuals 返回块包含有效 artifact_id 且全部单测通过。')
   expect(dialog.textContent).toContain('reports/gate.md')
@@ -219,6 +236,139 @@ it('renders the task work plan below members in the context drawer and opens ful
   expect(dialog.textContent).toContain('门禁实测已完成，无残留进程。')
   expect(dialog.textContent).toContain('第 2 次执行 · 已确认续接原会话')
   expect(dialog.querySelector('[data-plan-step="step-archive"]')?.getAttribute('data-focused')).toBe('true')
+})
+
+async function openArchiveStep(detail: TaskGroupDetail) {
+  await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}>
+    <HybridContextDrawer open scopeId={detail.task.id} profiles={profiles} detail={detail} />
+  </PanelProvider>))
+  await act(async () => container.querySelector<HTMLButtonElement>('.fc-drawer-plan-open')!.click())
+  return document.querySelector<HTMLElement>('[data-plan-step="step-archive"]')!
+}
+
+it('uses only confirmed work snapshots across pauses, stale polls and plan changes, including times over 24 hours', async () => {
+  const detail = sampleDetail()
+  await openArchiveStep(detail)
+  const timer = () => document.querySelector<HTMLElement>('[role="timer"]')!
+  const update = async (elapsed_ms: number, active: boolean, partial?: true) => {
+    const next = { ...detail, work_time: { elapsed_ms, active, partial } }
+    await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}>
+      <HybridContextDrawer open scopeId={detail.task.id} profiles={profiles} detail={next} />
+    </PanelProvider>))
+  }
+  expect(timer().textContent).toBe('—')
+  await update(0, false)
+  expect(timer().textContent).toBe('00:00:00')
+  await update(90061000, true)
+  expect(timer().textContent).toBe('25:01:01')
+  detail.task.paused = true
+  await update(90062000, false)
+  detail.task.updated_at = '2026-12-27T11:00:00Z'
+  await update(90062000, false)
+  expect(timer().textContent).toBe('25:01:02')
+  delete detail.task.paused
+  detail.plan!.revision++
+  await update(90063000, true, true)
+  expect(timer().textContent).toBe('25:01:03')
+  expect(timer().title).toContain('部分历史记录不完整')
+})
+
+it('previews long prose and restores every acceptance condition and the exact original text', async () => {
+  const detail = sampleDetail(), step = detail.plan!.steps[1]!
+  step.acceptance = '准备隔离环境。核对 tests/a.py 的 3.14 版本。\n保存断言。禁止修改业务实现。保留脱敏证据。'
+  step.acceptance_items = [{ id: 'probe', outcome: '回归通过', required_environment: 'device' }]
+  step.requires_acceptance = ['gate']
+  step.release_after_verification = ['step-gate']
+  const text = acceptanceText(step)
+  const row = await openArchiveStep(detail)
+  const acceptance = row.querySelector('.fc-step-acceptance')!
+  const toggle = acceptance.querySelector<HTMLButtonElement>('button[aria-expanded]')!
+  expect(toggle.getAttribute('aria-expanded')).toBe('false')
+  expect(acceptance.textContent).toContain('准备隔离环境。')
+  expect(acceptance.textContent).not.toContain('保留脱敏证据')
+  await act(async () => toggle.click())
+  const lines = [...acceptance.querySelectorAll('li')].map(li => li.textContent)
+  expect(lines).toContain('核对 tests/a.py 的 3.14 版本。')
+  expect(lines).toContain('禁止修改业务实现。')
+  expect(lines).toContain('probe · 回归通过 · 真机（必要）')
+  expect(lines).toContain('启动前须实测通过 gate')
+  expect(lines.join('')).toEqual(text.replaceAll('\n', ''))
+  await act(async () => acceptance.querySelector<HTMLButtonElement>('button[aria-pressed]')!.click())
+  expect(acceptance.querySelector('p')!.textContent).toBe(text)
+  await act(async () => toggle.click())
+  expect(toggle.getAttribute('aria-expanded')).toBe('false')
+  expect(acceptance.querySelector('button[aria-pressed]')?.getAttribute('aria-pressed')).toBe('false')
+  expect(acceptanceText(step)).toBe(text)
+})
+
+it('renders plan Markdown without loading images, activating links, translating markers, or executing markup', async () => {
+  const detail = sampleDetail(), step = detail.plan!.steps[1]!
+  step.acceptance = [
+    '### 场景', '- **必要** 检查 `test_due`。', '> ![证据](https://example.invalid/secret.png)',
+    '[链接](https://example.invalid/) [image]', '~~~mermaid', 'graph TD; A-->B', '~~~', '<img src=x onerror=alert(1)>',
+  ].join('\n')
+  const row = await openArchiveStep(detail)
+  const acceptance = row.querySelector('.fc-step-acceptance')!
+  expect(acceptance.textContent).toContain('必要 检查 test_due。')
+  await act(async () => acceptance.querySelector<HTMLButtonElement>('button[aria-expanded]')!.click())
+  expect(acceptance.querySelector('h3')?.textContent).toBe('场景')
+  expect(acceptance.querySelector('ul strong')?.textContent).toBe('必要')
+  expect(acceptance.querySelector('li code')?.textContent).toBe('test_due')
+  expect(acceptance.querySelector('blockquote')?.textContent).toContain('https://example.invalid/secret.png')
+  expect(acceptance.querySelector('pre')?.textContent).toBe('graph TD; A-->B')
+  expect(acceptance.textContent).toContain('[image]')
+  expect(acceptance.textContent).toContain('<img src=x onerror=alert(1)>')
+  expect(acceptance.querySelector('a, img, iframe, script')).toBeNull()
+})
+
+it('merges only identical file paths and retains input sources, outputs and directory scope separately', async () => {
+  const detail = sampleDetail(), step = detail.plan!.steps[1]!
+  const report = 'artifacts/p6/repro/before.md', directory = 'artifacts/p6/repro'
+  step.input_files = [{ path: 'a.py', from_step: 'inspect' }, { path: 'a.py', from_step: 'collect' }]
+  step.output_files = ['a.py', 'a.py', report]
+  step.write_paths = ['a.py', 'A.py', directory]
+  const row = await openArchiveStep(detail)
+  const files = row.querySelector<HTMLDetailsElement>('.fc-step-files')!
+  expect(files.open).toBe(false)
+  expect(files.querySelector('summary')?.textContent).toContain('输入 1 · 输出 2 · 写入 3')
+  await act(async () => files.querySelector('summary')!.click())
+  expect(files.open).toBe(true)
+  const entries = [...files.querySelectorAll('li')].map(li => [li.querySelector('code')!.textContent, li.querySelector('div')!.textContent])
+  expect(entries).toEqual([
+    ['a.py', '输入文件 · 来自 inspect、collect预期输出写入范围'],
+    [report, '预期输出'], ['A.py', '写入范围'], [directory, '写入范围'],
+  ])
+  expect(row.querySelector('.fc-step-acceptance button[aria-expanded]')).toBeNull()
+})
+
+it('uses the same default, verifier and read-only write scopes as the approval viewer', () => {
+  const detail = sampleDetail(), step = detail.plan!.steps[0]!
+  delete step.write_paths
+  expect(buildDrawerPlanSteps(detail).map(item => item.writePaths)).toEqual([['reports/gate.md'], []])
+  delete step.output_files
+  expect(buildDrawerPlanSteps(detail)[0]?.writePaths).toEqual(['.'])
+  step.write_paths = ['reports/']
+  detail.envelope!.tools = ['native-read-only']
+  expect(buildDrawerPlanSteps(detail)[0]?.writePaths).toEqual([])
+})
+
+it.each(['running', 'released'] as const)('keeps session details accessible and surfaces distinct %s state and rework', async state => {
+  const detail = sampleDetail()
+  detail.worker_sessions = [{ ticket_id: 'ticket-2', assignment_id: 'second', state, last_activity: detail.plan!.created_at,
+    resident: false, reworks: state === 'released' ? 1 : 0, answers: state === 'released' ? 1 : 0, session_action: 'new' }]
+  const row = await openArchiveStep(detail)
+  const session = row.querySelector<HTMLDetailsElement>('.fc-worker-session')!
+  expect(session.open).toBe(false)
+  const compact = session.querySelector('summary')!
+  expect(compact.textContent).not.toContain('验收员')
+  expect(compact.textContent).toContain('新建会话')
+  if (state === 'running') expect(compact.textContent).not.toMatch(/执行中|返工 0 次|成员答疑 0 次/)
+  else expect(compact.textContent).toMatch(/进程已释放.*执行 1 次 · 返工 1 次 · 成员答疑 1 次/)
+  await act(async () => compact.click())
+  expect(session.open).toBe(true)
+  expect(session.textContent).toContain('second')
+  expect(session.textContent).toContain('验收员')
+  if (state === 'running') expect(session.textContent).toContain('返工 0 次 · 成员答疑 0 次')
 })
 
 it('shows planning placeholder while orchestrator is drafting a plan and hides work plan in ordinary conversations', async () => {

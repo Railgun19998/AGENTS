@@ -48,6 +48,11 @@ export function migrateCluster(db: DatabaseSync): void {
       WHERE key GLOB 'qq-approval:*';
     CREATE INDEX IF NOT EXISTS token_call_task_time ON kv(json_extract(value,'$.task_id'),json_extract(value,'$.started_at'))
       WHERE key GLOB 'cluster-token-call:*';
+    CREATE INDEX IF NOT EXISTS chat_linked_task ON kv(value ->> '$.task_id',value ->> '$.owner')
+      WHERE key GLOB 'master-chat:*';
+    CREATE INDEX IF NOT EXISTS cluster_event_work_time ON cluster_event(group_id, seq)
+      WHERE value ->> '$.type' IN ('execution.paused','execution.resuming','task.cancelled','task.cancelling','plan.revised')
+        OR (value ->> '$.type'='native.native.tool' AND value ->> '$.data.request_id' IS NOT NULL);
   `)
 }
 export function clusterRepository(db: DatabaseSync, release?: (scope: string, keepWorkers?: boolean) => void): ClusterRepository {

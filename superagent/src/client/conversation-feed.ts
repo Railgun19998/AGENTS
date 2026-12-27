@@ -88,6 +88,7 @@ export function useConversationPage(id: string) {
       const hasOlder = update.incremental ? previous?.has_older ?? false : update.has_older
       feed.data = previous && previous.messages === messages && previous.tools === tools && previous.conversation === conversation
         && previous.guidance === guidance && previous.consultations === consultations && previous.participants === participants
+        && equal(previous.native_children, update.native_children)
         && previous.has_older === hasOlder && previous.next_revision === update.next_revision
         && previous.next_tool === update.next_tool ? previous : { ...update, conversation, messages, tools, guidance, consultations, participants, has_older: hasOlder }
     } while (update.has_more)

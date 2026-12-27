@@ -200,6 +200,8 @@ function eventMessages(event: ClusterEvent, profiles: AgentProfile[], images: Re
     const delivery = qqDeliveryLabel(message.qq?.delivery)
     const replyStatus = rejection
       ? ['未恢复执行', !host && !message.reply?.includes(rejection.reason) && rejection.reason, delivery].filter(Boolean).join(' · ')
+      : message.control?.action === 'resume' && message.control.review_ticket_ids?.length
+      ? ['已解除暂停，未派发工作。请在计划详情中逐项核对并接续。', delivery].filter(Boolean).join(' · ')
       : message.control?.action === 'resume' && message.control.fresh_ticket_ids?.length
       ? ['已申请在原计划内为原工作项新建会话，启动结果见工作项回执', delivery].filter(Boolean).join(' · ')
       : delivery ?? (message.control ? CONTROL_STATE[message.control.action]

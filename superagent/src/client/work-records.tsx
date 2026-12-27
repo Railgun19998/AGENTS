@@ -4,13 +4,14 @@ import { roleName, type AgentProfile } from '../cluster/configuration-model.ts'
 import type { ClusterEvent, TaskGroupDetail } from '../cluster/model.ts'
 import { usePoll } from './api.ts'
 import { usePanel } from './provider.tsx'
+import { NativeChildren } from './native-children.tsx'
 import { Button, Select } from './controls.tsx'
 import { sessionEventLabel, WorkerSession } from './worker-session.tsx'
 
 const EVENT_NAMES: Record<string, string> = { 'task.created': '已创建任务', 'task.project_assigned': '已关联项目',
   'file.write_waiting': '写入或独占资源冲突，已排队', 'file.write_acquired': '已取得文件使用责任', 'file.undeclared_observed': '观察到声明范围外的文件变化（未阻断）',
   'delivery.recorded': '已登记成果或验收证据', 'delivery.completed': '已完成交付', 'delivery.rejected': '用户已退回交付',
-  'native.session.started': '会话启动回执', 'native.session.turn': '会话回合回执', 'native.revision_session': '修订会话关联',
+  'native.child': '原生子运行回执', 'native.session.started': '会话启动回执', 'native.session.turn': '会话回合回执', 'native.revision_session': '修订会话关联',
   'native.rework_switched': '会话切换回执', 'native.recovery': '运行时恢复记录',
   'plan.revised': '已保存计划版本', 'execution.prepared': '已保存执行范围', 'execution.scheduled': '已安排执行',
   'revision.proposed': '主计划修订待确认', 'revision.cancelled': '已放弃本次修订', 'revision.rejected': '已拒绝本次修订',
@@ -18,6 +19,7 @@ const EVENT_NAMES: Record<string, string> = { 'task.created': '已创建任务',
   'revision.applied': '主计划修订已生效', 'execution.rework': '已安排返工',
   'execution.blocked': '执行等待处理', 'execution.finished': '工作项执行已结束', 'execution.resuming': '正在恢复执行',
   'execution.resume_rejected': '恢复请求被拒绝',
+  'execution.item_resume_requested': '已请求接续单个工作项的原会话',
   'steering.pending': '正在发送引导', 'steering.delivered': '引导已送达运行时', 'steering.rejected': '引导未送达',
   'steering.unknown': '引导结果未知', 'turn.steering_target': '已登记引导接收方',
   'approval.approved': '已确认阶段', 'approval.rejected': '已退回修改', 'task.cancelled': '已取消任务并撤销授权',
@@ -84,6 +86,7 @@ function records(detail: TaskGroupDetail, agents: AgentProfile[]) {
 function EventRow({ event, owner }: { event: ClusterEvent; owner?: Member }) {
   const stage = text(event.data.stage)
   const title = record(event.data.control_rejection).host_receipt ? '宿主已返回操作回执'
+    : event.type === 'execution.resuming' && event.data.dispatch === false ? '已解除暂停，等待逐项核对'
     : event.type === 'delivery.completed' && event.data.master_decision ? event.data.master_decision === 'deliver_with_issues' ? '总控决定带已知问题交付' : '总控决定正式交付'
     : event.type === 'collaboration.started' ? EVENT_NAMES[event.type] : sessionEventLabel(event) || EVENT_NAMES[event.type]
   return <li data-event-seq={event.seq}><span aria-hidden="true" /><div>
@@ -151,6 +154,7 @@ export function WorkRecords({ detail, agents = [], notice }: { detail: TaskGroup
         onChange={setView} />
     </label></div>
     {notice}
+    <NativeChildren events={detail.events} />
     {detail.worker_sessions?.map(session => <WorkerSession key={session.ticket_id} detail={detail} ticket={session.ticket_id} record />)}
     {!rows.length ? <p>暂无工作记录。</p> : view === 'time'
       ? <ol className="fc-timeline">{rows.map(({ event, owner }) => <EventRow key={event.seq} event={event} owner={owner} />)}</ol>

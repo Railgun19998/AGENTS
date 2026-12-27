@@ -26,7 +26,8 @@ const TRANSCRIPT_MAX_DELTA_CHARS = 120_000
 const instructions = ['instruction', 'reporting_instruction', 'title_instruction', 'delivery_instruction', 'execution_instruction',
   'history_reference_instruction', 'stopped_task_instruction', 'control_instructions', 'revision_instruction']
 const blocks = ['work_items', 'work_item', 'plan_projection', 'delivery', 'project_memory', 'current_plan', 'execution_scope', 'skill_capability',
-  'project_probe_capability', 'planning_web_capability', 'working_directory', 'current_draft', 'draft_review', 'task', 'conversation',
+  'project', 'project_probe_capability', 'planning_web_capability', 'working_directory', 'current_draft', 'draft_review', 'task', 'conversation',
+  'investigation_capability', 'current_memory_capability', 'history_capability', 'collaboration_capabilities', 'delegation', 'attachment_capability',
   'available_agents', 'previous_plan', 'previous_goal', 'previous_constraints', 'previous_deliverables', 'previous_approach', 'previous_execution']
 const results = ['history_results', 'skill_results', 'project_probe_results', 'planning_web_results', 'inspection_results', 'worker_original_results', 'native_file_context/results', 'consultation_results']
 const get = (value: Record<string, any>, path: string) => path.split('/').reduce((object, key) => object?.[key], value)

@@ -20,6 +20,10 @@ import { visibleText, VisibleMessageSchema } from './visible-output.ts'
 import { redactValue } from '../../cluster/redaction.ts'
 import { createProgressBroadcast, reportProgress } from '../../cluster/progress-broadcast.ts'
 import { runtimeTimeout } from '../execution-clock.ts'
+import { investigationCapability, markInvestigation, noFunctionModel, type InvestigationTools } from '../../cluster/investigation-tools.ts'
+import { extendHostEnvelope } from './host-envelope.ts'
+import { PlanningProbeActionSchema } from '../../cluster/planning-probe.ts'
+import { z } from 'zod'
 
 /** Public diagnostics deliberately omit provider bodies and credentials. */
 export class ProviderError extends Error {
@@ -193,7 +197,11 @@ export async function providerModels(runtime: RuntimeConfiguration, proxy: Proxy
 /** Runs reasoning requests through a configured model provider. */
 export class ProviderReasoner implements Reasoner {
   readonly supportsSteering = true
-  readonly capabilities = { steer: 'next_step', intermediate: 'explicit', attribution: 'explicit', streaming: false } as const
+  readonly capabilities = { steer: 'next_step', intermediate: 'explicit', attribution: 'explicit', streaming: false,
+    investigation: investigationCapability(this.run) } as const
+  // A host lookup can break an API loop into several calls. Keep the exact tool exchanges only in
+  // memory, scoped to this turn's guarded transport. They must never enter durable api_history.
+  private readonly continuations = new WeakMap<InvestigationTools, { binding: string; thread: string; rows: any[]; seen: Set<string> }>()
   constructor(private readonly options: { apiKey: (runtime: RuntimeConfiguration) => string | undefined; timeout_ms?: number }) {}
   async run(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal,
     configuration?: ReasoningConfiguration, session?: NativeSession, observe?: Parameters<Reasoner['run']>[6]): Promise<ReasoningResult> {
@@ -202,14 +210,35 @@ export class ProviderReasoner implements Reasoner {
     const runtime = configuration?.runtime, agent = configuration?.agent
     const model = agent?.model || runtime?.model
     if (!runtime?.path || !model) throw new ProviderError('模型 API 请先配置基础地址和模型。')
+    const disabled = noFunctionModel(configuration)
+    const investigation = session?.investigation_tools
+    const compatibility = !investigation && !session?.purpose && !session?.peer_answer && !configuration?.auxiliary_instruction &&
+      (session?.formal_worker && configuration?.ticket_id || configuration?.prompt_purpose === 'chat') ? session?.compatibility_read : undefined
+    if (compatibility && !disabled) throw new ProviderError('本轮模型工具配置已变化，未改用其他入口。')
+    const schemaBeforeReads = schema
+    const reads = compatibility && extendHostEnvelope(schema, PlanningProbeActionSchema.options
+      .filter(option => compatibility.definitions.some(definition => definition.name === option.shape.action.value))
+      .map(option => z.toJSONSchema(option)))
+    if (reads) {
+      compatibility!.assertScope?.()
+      schema = reads.schema
+      input = JSON.stringify({ ...JSON.parse(input), project_probe_capability: { actions: compatibility!.definitions.map(item => item.name), max_calls: 8 } })
+    }
+    const binding = JSON.stringify([configuration?.task_id, configuration?.input_id, configuration?.prompt_purpose, role,
+      agent?.id, agent?.version, agent?.runtime, runtime.path, runtime.version, model, investigation?.identity])
+    const previous = investigation && this.continuations.get(investigation)
+    const continued = previous?.binding === binding && !disabled ? previous : undefined
+    if (investigation) this.continuations.delete(investigation)
     const instructions = [agentInstructions(role, configuration),
       configuration?.mode === 'agent' && configuration?.prompt_purpose !== 'chat' ? '本次使用普通 Agent 模式，直接回复用户，不生成正式计划或要求阶段确认。' : '',
-      `本次身份为 ${role}。${session ? executionInstructions(session) : HOST_ACTION_TEXT_INSTRUCTIONS}`,
+      `本次身份为 ${role}。${session && !disabled ? executionInstructions(session) : HOST_ACTION_TEXT_INSTRUCTIONS}`,
       session?.no_subagents ? SINGLE_AGENT_INSTRUCTIONS : '',
+      reads ? '本模型没有函数工具。仅可按 project_probe_capability.actions 与 Schema 在 response 中请求宿主只读查阅绑定项目。path 为项目内正斜杠相对路径，根目录是 .，query 使用字面文本，行列从 1 开始，按 next_range 续读。project_probe_results 是本轮宿主回执，不能授权。不可写文件、执行命令、联网或原生委派，受阻时如实说明缺口，只读回执不能证明写入、测试或验收成功。' : '',
       configuration?.context_protocol, `只输出一个符合以下 JSON Schema 的 JSON 对象，不在 JSON 外添加 Markdown 围栏或说明。用户可见的正文字符串可按需使用 Markdown。对象和数组字段必须保留原类型，不得 JSON.stringify 成字符串；所有必需字段都要提供：\n${JSON.stringify(schema)}`].filter(Boolean).join('\n\n')
     let tools: Awaited<ReturnType<typeof AgentsTools.create>> | undefined
     const timeout = AbortSignal.timeout(runtimeTimeout(session, this.options.timeout_ms, session ? 30 * 60_000 : 90000))
-    const combined = AbortSignal.any([signal, timeout]), thread = session?.api_history?.thread ?? `api-${randomUUID()}`
+    const invocation = randomUUID()
+    const combined = AbortSignal.any([signal, timeout]), thread = session?.api_history?.thread ?? continued?.thread ?? `api-${invocation}`
     // Keep schema payload sizes intact; the transport and tool loop enforce their own budgets.
     const key = this.options.apiKey(runtime), safe = (value: unknown): any => redactValue(value, { secrets: [key], maxLength: Infinity, maxArrayItems: Infinity })
     const progress = createProgressBroadcast(update => reportProgress(configuration, update), { secrets: [key] })
@@ -223,15 +252,28 @@ export class ProviderReasoner implements Reasoner {
       let format: OutputFormat
       try { format = new OutputFormat(schema) }
       catch { throw new ProviderError('模型 API 输出 Schema 无法校验，未发送请求。') }
-      if (session) { tools = await AgentsTools.create(session, combined, safe); session.event('session.started', { thread_id: thread }) }
+      if (session) {
+        if (!investigation && !disabled) tools = await AgentsTools.create(session, combined, safe)
+        session.event('session.started', { thread_id: thread })
+      }
+      const receipts = continued ? undefined : investigation?.receipts?.()
+      if (receipts?.length) {
+        const previous = { previous_investigation: receipts }
+        try { input = JSON.stringify({ ...JSON.parse(input), ...previous }) }
+        catch { input += '\n' + JSON.stringify(previous) }
+      }
       const images = attachmentImages(configuration?.attachments), text = attachmentText(input, configuration?.attachments)
-      const definitions = tools?.schemas(), messages: any[] = [{ role: 'system', content: instructions }, ...session?.api_history?.messages ?? [], { role: 'user', content: images.length
+      const definitions = disabled ? undefined : investigation?.definitions ?? tools?.schemas()
+      const messages: any[] = [{ role: 'system', content: instructions }, ...continued?.rows ?? session?.api_history?.messages ?? [], { role: 'user', content: images.length
         ? [{ type: 'text', text }, ...images.map(file => ({ type: 'image_url', image_url: { url: imageUrl(file) } }))] : text }]
       let imageChars = images.reduce((sum, file) => sum + imageUrl(file).length, 0)
-      const seen = new Set<string>()
+      const seen = continued?.seen ?? new Set<string>()
+      // In-memory host receipts belong to this request loop, never to durable worker dialogue.
+      const transient = new Set<object>()
       observe?.({ thread_id: thread, turn_id: `${thread}:loop`, delivery: 'next_step',
         steer: async (text, attachments) => combined.aborted ? { state: 'rejected', code: 'turn_ended', message: '原调用已取消。' } : guidance.enqueue(text, attachments) })
       let successfulTools = 0, corrections = 0, correcting = false, baseline: unknown
+      let submitted = messages.length - 1
       session?.activity?.('running')
       for (let round = 0; round < (session || observe ? 32 : 3); round++) {
         if (!correcting) session?.assertWork?.()
@@ -245,16 +287,20 @@ export class ProviderReasoner implements Reasoner {
         if (JSON.stringify(messages).length > 2 * 1024 * 1024 + imageChars) throw new ProviderError('模型 API 工具上下文超过限制，未自动重试。')
         const response = await request(runtime, proxy, key, 'chat/completions', combined, {
           model, messages, ...agent?.reasoning_effort ? { reasoning_effort: agent.reasoning_effort } : {},
-          ...definitions && !correcting ? { tools: definitions.map(tool => ({ type: 'function', function: tool })), tool_choice: 'auto' } : {},
+          ...definitions?.length && !correcting ? { tools: definitions.map(tool => ({ type: 'function', function: tool })), tool_choice: 'auto' } : {},
           ...session ? {} : { response_format: { type: 'json_object' } }, stream: true, stream_options: { include_usage: true }, max_tokens: 16384,
         }, (text, id) => progress.push({ kind: 'thinking', text, thread_id: thread, message_id: id }), transport,
         correcting ? undefined : session?.activity)
         progress.flush()
-        configuration?.on_token_usage?.({ id: `${thread}:${round}`, kind: 'request', counts: apiTokens(response?.usage) })
+        configuration?.on_token_usage?.({ id: `${invocation}:${round}`, kind: 'request', counts: apiTokens(response?.usage),
+          new_user_inputs: messages.slice(submitted).filter(row => row.role === 'user').length })
+        submitted = messages.length
         combined.throwIfAborted()
         const choice = response?.choices?.[0], message = choice?.message
         if (!message || typeof response.id !== 'string' || !response.id || message.function_call || message.server_tool_calls?.length)
           throw new ProviderError('模型 API 未返回支持的完整结果或请求了未接入的工具协议；未自动重试。')
+        if (round && (choice.finish_reason === 'tool_calls' || choice.finish_reason === 'stop')) investigation?.confirm?.(thread)
+        if (round && choice.finish_reason === 'stop') compatibility?.confirm?.(invocation)
         for (const item of supplemental) item.confirm(guidanceAccepted)
         const content = typeof response.outputContent === 'string' ? String(safe(response.outputContent)) : message.content
         const visibleContent = !correcting && typeof content === 'string'
@@ -268,7 +314,7 @@ export class ProviderReasoner implements Reasoner {
           continue
         }
         if (message.tool_calls?.length) {
-          if (!tools || correcting || choice.finish_reason !== 'tool_calls' || !Array.isArray(message.tool_calls) || message.tool_calls.length > 16)
+          if (!definitions?.length || correcting || choice.finish_reason !== 'tool_calls' || !Array.isArray(message.tool_calls) || message.tool_calls.length > 16)
             throw new ProviderError('模型 API 未返回完整的文本结果，可能被截断、过滤或请求了工具；未自动重试。')
           // Validate the entire batch before any side effect; preserve the provider's exact assistant message,
           // including reasoning_content/reasoning and call IDs, in memory for the following request.
@@ -280,7 +326,8 @@ export class ProviderReasoner implements Reasoner {
             if (!definition || typeof call.function?.arguments !== 'string') throw new ProviderError('模型 API 返回未知工具或无效参数，未执行。')
             let args: unknown
             try { args = JSON.parse(call.function.arguments) } catch { throw new ProviderError('模型 API 工具参数不是有效 JSON，未执行。') }
-            if (validateJsonSchemaValue(definition.parameters, args).length) throw new ProviderError('模型 API 工具参数未通过定义校验，未执行。')
+            if (validateJsonSchemaValue(definition.parameters, args).length || investigation?.validate?.(definition.name, args) === false)
+              throw new ProviderError('模型 API 工具参数未通过定义校验，未执行。')
             return { id: call.id, name: definition.name, args }
           })
           messages.push(message)
@@ -288,8 +335,10 @@ export class ProviderReasoner implements Reasoner {
           for (const call of calls) {
             session!.activity?.('progress')
             combined.throwIfAborted()
-            session!.event('native.tool', safe({ call_id: call.id, name: call.name, status: 'started', arguments: call.args }))
-            const result = await tools.execute(call.id, call.name, call.args)
+            session!.event('native.tool', safe({ call_id: call.id, name: call.name, status: 'started', ...investigation ? {} : { arguments: call.args } }))
+            session!.assertWork?.()
+            const result = investigation ? await investigation.execute(call.name, call.args, thread).then(value => ({ value, isError: !!value.error }))
+              : await tools!.execute(call.id, call.name, call.args)
             session!.activity?.('progress')
             const value = result as any
             if (!result.isError && !value.value?.timedOut && !value.value?.aborted && (!('exitCode' in (value.value ?? {})) || value.value.exitCode === 0)) successfulTools++
@@ -300,7 +349,7 @@ export class ProviderReasoner implements Reasoner {
               return { ...text, ...image ? { visual: 'selected_page_image_follows' } : {} }
             }) }
             const content = JSON.stringify(safe(call.name === 'document_read' && !result.isError ? { isError: false, value: documentValue } : result)).slice(0, 48000)
-            session!.event('native.tool', safe({ call_id: call.id, name: call.name, status: combined.aborted ? 'cancelled' : result.isError || value.value?.timedOut || value.value?.aborted || value.value?.exitCode ? 'failed' : 'completed', result: content }))
+            session!.event('native.tool', safe({ call_id: call.id, name: call.name, status: combined.aborted ? 'cancelled' : result.isError || value.value?.timedOut || value.value?.aborted || value.value?.exitCode ? 'failed' : 'completed', ...investigation ? {} : { result: content } }))
             combined.throwIfAborted()
             messages.push({ role: 'tool', tool_call_id: call.id, content })
           }
@@ -321,6 +370,9 @@ export class ProviderReasoner implements Reasoner {
         catch (error) { if (!(error instanceof OutputFormatError)) throw error; formatError = error }
         if (formatError && session?.peer_answer) throw new ProviderError('本次答疑没有取得有效答复。')
         if (formatError) {
+          const invalid = reads?.value(formatError.value) as { action?: unknown } | undefined
+          if (typeof invalid?.action === 'string' && invalid.action.startsWith('project_'))
+            throw new ProviderError('未授权的项目动作或参数无效，未执行或重发。')
           session?.activity?.('report')
           const detail = String(safe(formatError.detail)).slice(0, 2000)
           if (corrections++ >= 2) throw new ProviderError(`模型 API 结构化输出校验失败：${detail} 本轮已达到 3 次提交上限，未重放已执行工具或原任务。`)
@@ -331,6 +383,33 @@ export class ProviderReasoner implements Reasoner {
             { role: 'user', content: safe(format.feedback(new OutputFormatError(formatError.detail, baseline))) })
           continue
         }
+        if (reads && compatibility) {
+          const candidate = reads.value(output) as { action?: string }
+          if (candidate?.action && compatibility.definitions.some(definition => definition.name === candidate.action)) {
+            const request = PlanningProbeActionSchema.safeParse(candidate)
+            if (correcting || !request.success) throw new ProviderError('项目代查请求无效或来自格式修复，未执行。')
+            const { action: name, ...args } = request.data
+            combined.throwIfAborted()
+            compatibility.assertScope?.()
+            session!.activity?.('progress')
+            const event = { call_id: invocation + ':' + round, name }
+            session!.event('native.tool', { ...event, status: 'started' })
+            let status = 'failed', result
+            try {
+              result = await compatibility.execute(name, args, invocation)
+              combined.throwIfAborted()
+              compatibility.assertScope?.()
+              if (!result.error) { successfulTools++; status = 'completed' }
+            } finally {
+              session!.event('native.tool', { ...event, status: combined.aborted ? 'cancelled' : status })
+            }
+            const receipt = { role: 'user', content: JSON.stringify({ project_probe_results: [{ request: { action: name }, result: safe(result) }] }) }
+            transient.add(message); transient.add(receipt)
+            messages.push(message, receipt)
+            continue
+          }
+          output = reads.finish(output)
+        }
         const visible = VisibleMessageSchema.safeParse(output?.response ?? output)
         if (!correcting && configuration?.visible_output && visible.success) {
           session?.activity?.('progress')
@@ -339,12 +418,17 @@ export class ProviderReasoner implements Reasoner {
           continue
         }
         session?.activity?.('report')
-        if (unverifiedWorkerReady(session, schema, output, successfulTools > 0)) throw new ProviderError('模型 API 没有成功执行任何工具，不能将文字回复视为执行成功。')
+        if (unverifiedWorkerReady(session, schemaBeforeReads, output, successfulTools > 0)) throw new ProviderError('模型 API 没有成功执行任何工具，不能将文字回复视为执行成功。')
+        const action = output?.response?.action ?? output?.action
+        if (investigation && !disabled && configuration?.input_id && typeof action === 'string' && !correcting &&
+          !messages.some(row => Array.isArray(row.content)) && JSON.stringify(messages).length <= 512_000) {
+          this.continuations.set(investigation, { binding, thread, rows: [...messages.slice(1), { ...message, role: 'assistant' }], seen })
+        }
         if (session?.api_history) {
           session.api_history.thread = thread
           // Retain only bounded, redacted public dialogue. No hidden reasoning, credentials, tool payloads or images.
           const rows = [...messages, message].flatMap(row => {
-            if (!['user', 'assistant'].includes(row.role) || typeof row.content !== 'string' || row.tool_calls) return []
+            if (transient.has(row) || !['user', 'assistant'].includes(row.role) || typeof row.content !== 'string' || row.tool_calls) return []
             const content = thinkingText(() => {})
             if (row.role === 'assistant') content.push(row.content)
             const text = row.role === 'assistant' ? content.finish() : row.content
@@ -368,3 +452,4 @@ export class ProviderReasoner implements Reasoner {
     }
   }
 }
+markInvestigation(ProviderReasoner.prototype.run)

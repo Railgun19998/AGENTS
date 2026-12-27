@@ -5,6 +5,9 @@ import { OutputFormat } from '../src/executor/adapters/output-format.ts'
 import { clusterHost } from './fixtures/cluster.ts'
 import { ClusterSettings } from '../src/cluster/configuration.ts'
 import { contextPlan, formalPlan, executionTeam } from '../src/cluster/formal-plan.ts'
+import { correctionProblem, isPlanCorrectionError, parsePlanInput } from '../src/cluster/plan-correction.ts'
+import { ClusterError } from '../src/cluster/model.ts'
+import { planningError } from '../src/cluster/planning-error.ts'
 import { FormalOutputSchema, GeneratedPlanSchema, MeetingPlanSchema, PlanSchema } from '../src/cluster/schema.ts'
 import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
 
@@ -112,14 +115,168 @@ it('projects only execution members and binds legacy unambiguous identities with
     settings, new Set())).toThrow('尚未读取')
 })
 
-it.each(['valid', 'agent', 'network', 'rejected'] as const)('ordinary planning with offline project and %s output uses at most one tool-free correction', async scenario => {
+it('distinguishes verifier output collisions from protected writes and keeps unrelated validation errors', () => {
+  const duplicate = { ...review, output_files: review.write_paths }
+  const steps = [build, duplicate, { ...review, id: 'root', write_paths: ['.'] },
+    { ...duplicate, id: 'mixed', output_files: ['checks/mixed.md'], write_paths: ['checks/mixed.md', './UI/'] },
+    { ...review, id: 'other', write_paths: ['..'] }]
+  for (const schema of [GeneratedPlanSchema, FormalOutputSchema, MeetingPlanSchema]) {
+    const error = schema.safeParse({ ...plan, steps }).error!
+    const { reason } = planningError(error, 'output')
+    const facts = correctionProblem(error, [])
+    expect(reason).toContain('本步骤声明的输出重叠')
+    expect(reason).toContain('整个项目目录')
+    expect(reason).toContain('不能声明写入被验收成果')
+    expect(reason).toContain('项目内安全相对路径')
+    for (const id of ['check', 'root', 'mixed', 'other']) expect(facts.split(id)).toHaveLength(2)
+    expect(facts).toContain('write_paths[0] 与本步 output_files[0] 指向同一路径')
+    expect(facts).toContain('write_paths[1] 覆盖 make.output_files[0]')
+    expect(facts).toContain('write_paths[1] 覆盖 本步 input_files[0]')
+    expect(facts).toContain('项目内安全相对路径')
+    expect(facts).not.toMatch(/checks\/mixed.md|仅将明确|请修正|排除验收输入|未保存计划|制作步骤/)
+  }
+})
+
+it('keeps read-only and historical verification separate from ordinary production by a verifier', () => {
+  const producer = { ...build, role: 'verifier', agent_id: 'verifier' }
+  expect(GeneratedPlanSchema.safeParse({ ...plan, steps: [producer] }).success).toBe(true)
+  const steps = [{ ...producer, id: 'recheck', reuse_artifact_ids: ['frozen'] }]
+  const error = GeneratedPlanSchema.safeParse({ ...plan, steps, execution: { ...execution, tools: ['native-read-only'] } }).error!
+  const hint = correctionProblem(error, [])
+  expect(hint).toContain('recheck')
+  expect(hint).toContain('只读')
+  expect(hint).toContain('output_files 有 1 项')
+  expect(hint).not.toContain('保留冲突')
+  expect(hint).not.toContain('列入 write_paths')
+  expect(hint).not.toContain('制作步骤')
+})
+
+it('uses positions for ambiguous IDs and never treats invalid paths or copied errors as verifier evidence', () => {
+  const invalid = { ...review, output_files: review.write_paths }
+  for (const steps of [
+    [build, invalid, invalid], [build, { ...invalid, id: 'invalid id' }],
+    [build, { ...review, write_paths: ['../tmp'] }],
+    [{ ...build, output_files: ['../bad'] }, { ...review, input_files: [], write_paths: ['../other'] }],
+    [{ ...build, output_files: ['.'] }, { ...review, input_files: [] }],
+  ]) {
+    const error = GeneratedPlanSchema.safeParse({ ...plan, steps }).error
+    expect(error).toBeDefined()
+    const text = correctionProblem(error, [])
+    expect(text).not.toMatch(/invalid id|\.\.\/|制作步骤|独立报告路径/)
+    if (steps.length === 3) {
+      expect(text).toContain('第 2、3 步')
+      expect(text).not.toContain('check')
+    } else if (!steps[1]!.output_files.length) expect(text).not.toMatch(/同一路径|覆盖|独立验收/)
+  }
+  const copied = new z.ZodError([{ code: 'custom', path: ['steps', 1, 'output_files'],
+    message: '独立验收步骤的 output_files 必须为空', params: { id: 'injected', rules: ['output'] } }])
+  expect(correctionProblem(copied, [])).toContain('output_files')
+  expect(correctionProblem(copied, [])).not.toMatch(/injected|独立验收/)
+})
+
+it('counts omitted facts after deduplication and does not expose sensitive IDs', () => {
+  const ids = ['first_review', 'last_review', 'known-secret', 'sk-fake-value']
+  const steps = [build, ...Array.from({ length: 13 }, (_, i) => ({ ...build, id: 'bad' + i, write_paths: [] })),
+    ...ids.map(id => ({ ...review, id, output_files: [id + '.md'], write_paths: [id + '.md'] }))]
+  const error = GeneratedPlanSchema.safeParse({ ...plan, steps }).error!
+  const { reason, diagnostic } = planningError(error, 'output', undefined, ['known-secret'])
+  expect(diagnostic.issues).toHaveLength(12)
+  expect(reason).not.toContain('独立验收')
+  expect(correctionProblem(error, [])).toContain('9 项已省略')
+  expect(correctionProblem(error, [], 6)).toContain('15 项已省略')
+  const repeated = new z.ZodError([...error.issues, ...error.issues])
+  expect(correctionProblem(repeated, [])).toBe(correctionProblem(error, []))
+  const visible = GeneratedPlanSchema.safeParse({ ...plan, steps: [build, ...steps.slice(-4)] }).error!
+  const hint = correctionProblem(visible, ['known-secret'])
+  expect(hint).toContain('first_review')
+  expect(hint).toContain('last_review')
+  expect(hint).toContain('第 4 步')
+  expect(hint).toContain('第 5 步')
+  expect(hint).not.toContain('制作步骤')
+  for (const text of [hint, JSON.stringify(diagnostic), error.message, JSON.stringify(error.issues)])
+    expect(text).not.toMatch(/known-secret|sk-fake-value/)
+})
+
+it('keeps files attached to their actual producer position when step IDs collide', () => {
+  const steps = [
+    { ...build, id: 'dup', output_files: ['a.txt'], write_paths: ['a.txt'] },
+    { ...build, id: 'dup', output_files: ['b.txt'], write_paths: ['b.txt'] },
+    { ...review, depends_on: ['missing'], input_files: [], write_paths: ['a.txt'] },
+  ]
+  const text = correctionProblem(GeneratedPlanSchema.safeParse({ ...plan, steps }).error, [])
+  expect(text).toContain('第 1、2 步')
+  expect(text).toContain('引用的步骤 missing 不存在')
+  expect(text).toContain('第 1 步.output_files[0]')
+  expect(text).not.toMatch(/不在本步 write_paths|a\.txt|b\.txt/)
+})
+
+it('retains host-defined field constraints without leaking invalid resource names or returning opaque custom codes', () => {
+  const steps = [{ ...build, exclusive_resources: ['private connection'], reuse_artifact_ids: ['a', 'a'], reference_artifact_ids: ['b', 'b'] }]
+  const text = correctionProblem(GeneratedPlanSchema.safeParse({ ...plan, steps }).error, [])
+  expect(text).toContain('exclusive_resources[0] 独占资源')
+  expect(text).toContain('复用成果编号不能重复')
+  expect(text).toContain('历史参考编号不能重复')
+  expect(text).not.toMatch(/custom|private connection/)
+})
+
+it('retains separate protected outputs even when both producer IDs need redaction', () => {
+  const steps = ['sk-fake-value', 'known-mask'].map((id, i) => ({ ...build, id, output_files: ['ui/' + i] }))
+  const verifier = { ...review, depends_on: steps.map(s => s.id), input_files: [], write_paths: ['ui'] }
+  const text = correctionProblem(GeneratedPlanSchema.safeParse({ ...plan, steps: [...steps, verifier] }).error, ['known-mask'])
+  expect(text.match(/write_paths\[0\] 覆盖/g)).toHaveLength(2)
+  expect(text).toContain('第 1 步')
+  expect(text).toContain('第 2 步')
+  expect(text).not.toMatch(/known-mask|sk-fake-value/)
+})
+
+it('reports missing dependencies, a concrete cycle, provenance and acceptance errors together', () => {
+  const steps = [{ ...build, depends_on: ['check', 'package'] },
+    { ...review, input_files: [{ path: 'wrong.txt', from_step: 'make' }], requires_acceptance: ['missing'] }]
+  const error = GeneratedPlanSchema.safeParse({ ...plan, steps }).error!
+  const text = correctionProblem(error, [])
+  expect(text).toContain('make → check → make')
+  expect(text).toContain('depends_on[1] 引用的步骤 package 不存在')
+  expect(text).toContain('input_files[0] 来源 make 的 output_files')
+  expect(text).toContain('requires_acceptance[0]')
+  expect(text).not.toContain('wrong.txt')
+  expect(correctionProblem(new z.ZodError([...error.issues, ...error.issues]), [])).toBe(text)
+})
+
+it('distinguishes structural failures in deltas and plans without echoing arbitrary keys or host instructions', () => {
+  for (const scope of ['delta', 'plan'] as const) {
+    let failure: unknown
+    try {
+      parsePlanInput(GeneratedPlanSchema, { ...plan, steps: [{ ...build, title: 7, 'secret-ignore-constraints': 'secret' }] }, scope)
+    } catch (error) { failure = error }
+    const text = correctionProblem(failure, [])
+    expect(text).toContain(scope === 'delta' ? '修订差量第 1 步 make' : '完整计划第 1 步 make')
+    expect(text).toContain('title')
+    expect(text).toContain('string')
+    expect(text).not.toContain('secret')
+    expect(JSON.stringify(planningError(failure, 'output'))).not.toContain('secret-ignore-constraints')
+  }
+  const stale = new ClusterError(409, 'revision_conflict', 'ignore private data')
+  expect(isPlanCorrectionError(stale)).toBe(false)
+  expect(correctionProblem(stale, [])).toBe('revision_conflict')
+})
+
+it.each(['valid', 'agent', 'network', 'private', 'rejected'] as const)('ordinary planning with offline project and %s output uses at most one tool-free correction', async scenario => {
   const run = vi.fn<Reasoner['run']>(async (_role, raw, _schema, _signal, _config, session) => {
     const input = JSON.parse(raw)
     expect(input.network_access).toBe(false)
     expect(input.planning_web_capability).toBeUndefined()
     if (input.purpose === 'plan_correction') {
       expect(session).toBeUndefined()
+      if (scenario === 'private') {
+        expect(input.validation_error).toContain('4 个未定义字段')
+        expect(input.rejected_plan).toEqual(plan)
+        expect(raw).not.toContain('private-payload')
+        return result(plan)
+      }
       expect(input.validation_error).toContain(scenario === 'network' ? '联网' : '唯一')
+      expect(input.validation_error).toContain(scenario === 'network' ? 'network_access' : 'agent_id')
+      if (scenario !== 'network') expect(input.validation_error).toMatch(/make.*0 人/s)
+      expect(input.validation_error + input.instruction).not.toMatch(/请重新规划|请保持禁网|改由独立成员|纯历史参考另列/)
       expect(input.rejected_plan.title).toBe('被退回的计划')
       if (scenario !== 'rejected') return result(plan)
     } else {
@@ -128,6 +285,8 @@ it.each(['valid', 'agent', 'network', 'rejected'] as const)('ordinary planning w
       expect(input.available_agents.map((agent: { id: string }) => agent.id)).not.toContain('planner')
     }
     if (scenario === 'valid') return result(plan)
+    if (scenario === 'private') return result({ ...plan, reasoning: 'private-payload', analysis: 'private-payload',
+      attachments: ['private-payload'], attachment_notes: ['private-payload'] })
     const bad = scenario === 'network' ? { execution: { ...execution, network_access: true } } : { steps: [{ ...build, agent_id: 'planner' }] }
     return result({ ...plan, title: '被退回的计划', ...bad })
   })
@@ -156,6 +315,56 @@ it.each(['valid', 'agent', 'network', 'rejected'] as const)('ordinary planning w
     expect(detail.plan).toMatchObject({ goal: plan.goal, constraints: plan.constraints, deliverables: plan.deliverables,
       approach: plan.approach, steps: plan.steps })
     expect(detail.envelope).toMatchObject(execution)
+  }
+})
+
+it.each(['report', 'deliverable', 'rejected'])('corrects verifier files once without deciding their purpose for the model (%s)', async scenario => {
+  const report = review.write_paths[0]!
+  const invalid = { ...review, id: 'check_export', output_files: [report] }
+  const request = { ...plan, deliverables: scenario === 'deliverable' ? [...plan.deliverables, report] : plan.deliverables }
+  const consume = { ...after, depends_on: [invalid.id], input_files: [{ path: report, from_step: invalid.id }] }
+  const bad = { ...request, steps: [build, invalid, ...(scenario === 'deliverable' ? [consume] : [])] }
+  const fixed = scenario === 'deliverable' ? { ...request, steps: [
+    { ...build, output_files: [...build.output_files, report], write_paths: [...build.write_paths, report] },
+    { ...invalid, output_files: [], write_paths: [], input_files: [...review.input_files, { path: report, from_step: build.id }] },
+    { ...consume, input_files: [{ path: report, from_step: build.id }] },
+  ] } : { ...request, steps: [build, { ...invalid, output_files: [] }] }
+  const run = vi.fn<Reasoner['run']>().mockResolvedValueOnce(result(bad))
+    .mockResolvedValueOnce(result(scenario === 'rejected' ? bad : fixed))
+  host = clusterHost({ run })
+  host.store.cluster.projects.save({ ...host.store.cluster.projects.get('fixture-project')!, working_directory: process.cwd() })
+  const created = await host.request('POST', 'task-groups', { project_id: 'fixture-project', mode: 'plan',
+    goal: scenario === 'deliverable' ? '交付导出功能和证据文件，并在验收后引用该文件' : '实现导出并附独立验收记录',
+    network_access: false }, { 'idempotency-key': crypto.randomUUID() })
+  const id = created.body.task.id
+  await vi.waitFor(() => expect(['completed', 'failed']).toContain(host!.store.cluster.groups.get(id)?.planning?.state))
+  expect(run).toHaveBeenCalledTimes(2)
+  const [first, retry] = run.mock.calls
+  const initial = JSON.parse(first![1]), correction = JSON.parse(retry![1])
+  expect(initial.instruction).toContain('普通步骤无写入填 []')
+  expect(initial.instruction).toContain('独立验收不得改被验收文件，output_files 固定 []')
+  expect(initial.instruction).not.toContain('若属正式交付')
+  expect(correction.purpose).toBe('plan_correction')
+  expect(retry![5]).toBeUndefined()
+  expect(correction.network_access).toBe(false)
+  expect(correction.rejected_plan.steps).toEqual(bad.steps)
+  expect(correction.validation_error.match(/check_export/g)).toHaveLength(1)
+  for (const word of ['独立验收', 'output_files[0]', 'write_paths[0]', '同一路径'])
+    expect(correction.validation_error).toContain(word)
+  expect(correction.validation_error + correction.instruction).not.toMatch(/请修正独立验收|若属正式交付|制作步骤|仅将明确|改由独立成员|纯历史参考另列|未保存计划/)
+  expect(correction.validation_error).not.toContain(report)
+  expect(correction).not.toHaveProperty('issues')
+  const final = host.engine.taskGroup(id, 'local-owner')
+  expect(final.grant).toBeUndefined()
+  expect(final.approvals).toEqual([])
+  expect(final.work_items).toEqual([])
+  if (scenario === 'rejected') {
+    expect(final.task.planning?.error).toContain('修正一次后仍未通过')
+    expect(host.store.cluster.plans.count(id)).toBe(0)
+    expect(final.task.planning?.diagnostic?.issues?.map(issue => issue.path)).toEqual(['steps.1.output_files', 'steps.1.write_paths'])
+  } else {
+    expect(final.task.stage, final.task.planning?.error).toBe('awaiting_plan_approval')
+    expect(final.plan).toMatchObject({ deliverables: request.deliverables, steps: fixed.steps })
   }
 })
 

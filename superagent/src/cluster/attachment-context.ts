@@ -3,6 +3,8 @@ import { z } from 'zod'
 import type { Store } from '../app/store.ts'
 import type { Reasoner, LiveTurn } from '../executor/adapters/codex-reasoner.ts'
 import { getOutputInput } from './assistant-messages.ts'
+import { isApiRuntime } from './model.ts'
+import { noFunctionModel } from './investigation-tools.ts'
 import { nativeFileReasoner, workerOriginal } from './native-file-context.ts'
 import { extendHostEnvelope } from '../executor/adapters/host-envelope.ts'
 import type { ModelAttachment } from './attachment-model.ts'
@@ -110,7 +112,9 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
     if (allowedIds && configuration?.attachments?.some(file => !visible.has(file.id)))
       throw new AttachmentError('附件不属于本轮读取范围。')
     const all = originals.filter(file => visible.has(file.id))
-    if (session && (configuration?.attachments?.some(file => file.file) || all.some(file => file.file)))
+    // Managed investigations cannot use arbitrary file paths. Preserve the authorized extraction/page protocol.
+    const pathsAvailable = !session?.investigation_tools && !(configuration && isApiRuntime(configuration.agent.runtime) && noFunctionModel(configuration))
+    if (session && pathsAvailable && (configuration?.attachments?.some(file => file.file) || all.some(file => file.file)))
       return native.run(role, input, schema, signal, configuration, session, observe)
     const resumePaths = configuration?.ticket_id && session?.resumed_thread !== undefined ? session.read_paths ?? [] : undefined
     const submittedCount = configuration?.attachments?.length ?? 0
@@ -131,7 +135,8 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
     }
     if (configuration?.attachments?.some(file => file.file)) configuration = { ...configuration, attachments: await resolveFiles(configuration.attachments) }
     const budget = attachmentBudget(configuration?.attachment_limits)
-    if (!configuration?.attachments?.length && !all.length) {
+    const dynamic = probe && session?.investigation_tools?.definitions.some(tool => ['project_snapshot', 'project_read'].includes(tool.name))
+    if (!configuration?.attachments?.length && !all.length && !dynamic) {
       let result
       try { result = await adapter.run(role, input, schema, signal, { ...configuration!, attachment_context: { turn, request: `${turn}:input`, archived: false } }, session,
         live => observe?.(live && { ...live, steer: (...args) => steerForBatch(store, scope, owner, turn, input, visible, budget, live, resumePaths, ...args) })) }
@@ -171,7 +176,7 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
       appendBatches(run, configuration?.attachments ?? [], budget); saveAttachmentRun(store, run)
     }
     const envelope = extendHostEnvelope(schema, query.options.map(option => z.toJSONSchema(option)), { attachment_notes: z.toJSONSchema(notes),
-      attachment_handoff: { type: 'string', maxLength: 3000, description: '批间交接：已有结论、完成工作、约束和待办；保留零/null与来源，不携带原件全文。' } }, ['attachment_notes'])
+      attachment_handoff: { type: 'string', maxLength: 3000, description: '批间交接：已有结论、完成工作、约束和待办；保留零/null与来源，不携带原件全文。' } }, dynamic && !all.length ? [] : ['attachment_notes'])
     const transport = envelope.schema
     currentFiles ??= run.batches.length === 1 && run.batches[0]!.state === 'pending' ? await materialize(run.batches[0]!) : []
     let files = currentFiles, request = currentRequest, active = run.batches.find(batch => batch.state === 'pending' && files.length && JSON.stringify(batch.files) === JSON.stringify(files.map(({ id, selection }) => ({ id, ...(selection ? { selection } : {}) }))))
@@ -211,6 +216,11 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
             ...live, steer: (...args) => steerForBatch(store, scope, owner, turn, input, visible, budget, live, resumePaths, ...args),
           }))
         signal.throwIfAborted()
+        // Only snapshots created by this bound probe during the call become visible.
+        if (dynamic && probe) for (const id of probe.snapshotIds) if (!visible.has(id)) {
+          const file = archive.list(scope, owner).find(item => item.id === id)
+          if (file) { visible.add(id); all.push(file) }
+        }
         const activeId = active?.id
         run = store.get<AttachmentRun>(attachmentRunKey(scope, turn)) ?? run
         active = activeId ? run.batches.find(batch => batch.id === activeId) : undefined
@@ -224,21 +234,21 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
         if (active) { active.state = 'unknown'; active.error = '本批调用已发出，但未确认读取结果；不会自动重跑。'; recordBatchAttempt(active) }
         run.state = signal.aborted ? 'cancelled' : 'paused'; saveAttachmentRun(store, run); throw error
       }
-      let output = result.output
+      // Batch metadata is a sibling of response in the host envelope. Only actions live inside response.
+      const output = result.output
       try { if (output && typeof output === 'object' && 'attachment_notes' in output) {
-        const value = output as { response: unknown; attachment_notes: unknown; attachment_handoff?: unknown }, loaded = new Set(files.map(file => file.id))
+        const value = output as { attachment_notes: unknown; attachment_handoff?: unknown }, loaded = new Set(files.map(file => file.id))
         if (typeof value.attachment_handoff === 'string') run.handoff = z.string().max(3000).parse(value.attachment_handoff)
         const observed = notes.parse(value.attachment_notes).filter(note => loaded.has(note.attachment_id))
         for (const note of observed) archive.observe(note.attachment_id, scope, owner, note.summary, turn,
           files.filter(file => file.id === note.attachment_id).flatMap(file => file.selection ? [file.selection] : []))
         if (active) active.notes = observed
-        output = envelope.value(value)
       } } catch {
         if (active) { active.state = 'failed'; active.error = '本批返回的摘要或交接不符合协议；原件和其他已完成批次保留。'; recordBatchAttempt(active) }
         run.state = 'paused'; saveAttachmentRun(store, run); throw new AttachmentError('附件批次摘要或交接无效，已暂停；可仅重试此批读取。')
       }
       if (active) { active.state = 'completed'; active.completed_at = new Date().toISOString(); recordBatchAttempt(active); saveAttachmentRun(store, run) }
-      const action = query.safeParse(output)
+      const action = query.safeParse(envelope.value(output))
       if (!action.success) {
         finishBatches(run)
         saveAttachmentRun(store, run); currentFiles = files; currentRequest = request; return { ...result, output: envelope.finish(result.output) }

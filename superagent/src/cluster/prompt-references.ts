@@ -26,7 +26,7 @@ export function projectRepeatedContext(packet: Record<string, any>, inputId?: st
     const groups = new Map<string, MemoryEntry[]>()
     for (const entry of memory.recent as MemoryEntry[]) {
       if (typeof entry.key !== 'string' || !/:\d+$/.test(entry.key) || typeof entry.content !== 'string') continue
-      if (!['user.goal', 'conversation.user', 'worker.report', 'file.handoff'].includes(entry.kind)) continue
+      if (!['user.goal', 'conversation.user', 'conversation.context', 'worker.report', 'file.handoff'].includes(entry.kind)) continue
       const key = entry.key.replace(/:\d+$/, '')
       const list = groups.get(key) ?? []
       list.push(entry)
@@ -42,6 +42,23 @@ export function projectRepeatedContext(packet: Record<string, any>, inputId?: st
         return true
       })) continue
       let ref: Record<string, unknown> | undefined
+      // Only the host records this identity when a specific user message is promoted.
+      // Legacy sources, partial JSON, revisions and even identical neighbouring rows stay intact.
+      if (first.kind === 'conversation.context' && key === 'source-conversation' && typeof packet.goal === 'string') {
+        let source
+        try { source = JSON.parse(text) } catch { continue }
+        const identity = source?.goal_source
+        if (typeof source?.conversation_id !== 'string' || !source.conversation_id || !Array.isArray(source.messages)
+            || !Number.isSafeInteger(identity?.index) || identity.index < 0 || typeof identity.message_id !== 'string' || !identity.message_id) continue
+        const message = source.messages[identity.index]
+        if (message?.role !== 'user' || message.text !== packet.goal) continue
+        delete message.text
+        message.text_from = 'goal'
+        first.content = JSON.stringify(source)
+        for (const entry of entries.slice(1)) Object.assign(entry, { content: '', part_of_seq: first.seq })
+        changed = true
+        continue
+      }
       if (first.kind === 'user.goal' && text === packet.goal) ref = { content_from: 'goal' }
       if (first.kind === 'conversation.user' && inputId && key === 'conversation-user:' + inputId && text === packet.message)
         ref = { content_from: 'message' }

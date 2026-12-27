@@ -69,6 +69,44 @@ it('separates evidence and failure and disables stale recovery', async () => {
   } finally { await act(async () => root.unmount()) }
 })
 
+it('shows recovery coverage and the exact host refusal after a user requests continuation', async () => {
+  const node = document.createElement('div'), root = createRoot(node)
+  const at = new Date().toISOString(), reason = '会议复核条件失效。执行授权已撤销，请重新核对授权和执行范围。'
+  const names = ['教学引擎', 'Android', '课堂', '命题', '周教研']
+  const meeting: MeetingView = { id: 'review', project_id: 'project', owner: 'local-owner', version: 3, updated_at: at,
+    state: 'paused', speaker: 'planner', both: false, summary: false, budget: 6, remaining: 5, attachment_ids: [],
+    title: '复核受阻工作项', isolated: true, entries: [{ author: 'orchestrator', text: '核查条件', at }],
+    recovery_items: names.map((title, i) => ({ title, ticket_id: 't' + i, assignment_id: 'a' + i, step_id: 's' + i })),
+    error: '服务重启，讨论已暂停。', error_kind: 'service_restart', end_reason: 'turn_failed' }
+  const requests: unknown[] = []
+  vi.stubGlobal('fetch', async (path: string, init?: RequestInit) => {
+    if (init?.method === 'POST') {
+      requests.push(JSON.parse(String(init.body)))
+      return Response.json({ error: reason, code: 'meeting_review_invalid' }, { status: 409 })
+    }
+    return Response.json(path.endsWith('/meetings/review') ? meeting : [])
+  })
+  try {
+    document.body.append(node)
+    await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}>
+      <MeetingNavigation.Provider value={{ room: vi.fn(), runtime: vi.fn() }}><MeetingsPage project="project" selected="review" /></MeetingNavigation.Provider>
+    </PanelProvider>))
+    await tick()
+    expect([...node.querySelectorAll('.fc-room-notice li')].map(li => li.textContent)).toEqual(names)
+    expect(node.querySelector('.fc-room-notice')?.textContent).toContain('待处理的阻塞通知不再等待本次会议')
+    expect(node.querySelector('.fc-room-notice')?.textContent).not.toContain('等待会议结论')
+    expect(node.querySelector('.fc-room-controls')?.textContent).toContain('服务重启中断')
+    await click('继续讨论')
+    expect(requests).toEqual([{ action: 'continue', expected_version: 3 }])
+    expect(node.querySelector('.fc-room-error [role="alert"]')?.textContent).toContain(reason)
+    expect(node.querySelector('.fc-room-status-row')).toBeNull()
+    for (const [error_kind, label] of [['review_invalid', '复核条件失效'], ['storage', '数据库保存失败'],
+      ['runtime', '运行时调用失败']] as const) {
+      expect(buildMeetingMembers(undefined, { ...meeting, error_kind }).find(m => m.id === 'planner')?.status).toBe(label)
+    }
+  } finally { await act(async () => root.unmount()); node.remove(); vi.unstubAllGlobals() }
+})
+
 it('matches old and new meeting images by position or explicit ID and preserves mixed attachments and queued images', async () => {
   const node = document.createElement('div'), root = createRoot(node), at = '2026-12-24T13:31:11Z'
   const meeting: MeetingView = {

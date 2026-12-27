@@ -3,9 +3,11 @@ import type { ExecutionEnvelope } from '../cluster/model.ts'
 import type { FileChangeSummary } from '../cluster/file-changes.ts'
 import { projectFileScope, projectHostPath } from '../cluster/file-handoff.ts'
 import { fileObjectId, fingerprint, isWithin, locateFile } from '../cluster/file-storage.ts'
+import { agyAttestation, mcpFrame } from './adapters/agy-tool-receipts.ts'
 
 type Fields = Record<string, unknown>
-interface Call { name: string; kind: 'readonly' | 'local' | 'unknown'; paths: Set<string>; ended: boolean; turn?: string }
+interface Call { name: string; kind: 'readonly' | 'local' | 'unknown'; paths: Set<string>; ended: boolean; turn?: string; managed?: symbol }
+const managedReads = new Set(['project_list', 'project_find', 'project_search', 'project_read'])
 const reads = new Set(['read_file', 'list_dir', 'grep_search', 'find_by_name', 'view_file', 'view_file_outline', 'view_code_item',
   'read', 'list_directory', 'search_files', 'glob', 'grep', 'read_bytes', 'search_file', 'file_inspect', 'document_read',
   'Read', 'Glob', 'Grep', 'NotebookRead', 'imageView', 'update_steps', 'update_plan', 'TodoWrite'])
@@ -29,10 +31,11 @@ export function unchangedProof(proof: RecoveryProof, scope?: ExecutionEnvelope) 
   } catch { return false }
 }
 
-export function observeTools() {
+export function observeTools(scope?: string) {
   const calls = new Map<string, Call>()
   const approvedWrites = new Set<string>()
   let malformed = false, denied = false, approvals = 0, opaque = false
+  let thread: unknown, turnId: unknown, acp = false
   function tool(prefix: string, id: unknown, raw: Fields, step: 'start' | 'progress' | 'end' | 'single' | 'summary', turn?: unknown) {
     if (typeof id !== 'string' || !id.trim() || calls.size > 4096) { malformed = true; return }
     const starts = step === 'start' || step === 'single', ends = step === 'end' || step === 'single'
@@ -44,6 +47,19 @@ export function observeTools() {
     const call: Call = prev ?? { name, ended: false, paths: new Set(),
       kind: reads.has(name) ? 'readonly' : edits.has(name) ? 'local' : 'unknown' }
     if (typeof turn === 'string') call.turn = turn
+    if (prefix === 'acp:' && (mcpFrame(raw) || call.managed)) {
+      const identity = agyAttestation(raw, scope)
+      const valid = identity && (starts || identity === call.managed) &&
+        raw.thread_id === thread && raw.turn_id === turnId
+      if (!valid) malformed = true
+      // The host only attests an end after the actual private relay response
+      // matches this ACP call. An execute frame or a tool name alone is opaque.
+      call.managed = identity
+      call.kind = valid && ends && managedReads.has(name) ? 'readonly' : 'unknown'
+      call.ended = ends
+      calls.set(key, call)
+      return
+    }
     if (raw.kind !== undefined && (call.kind === 'readonly' && (typeof raw.kind !== 'string' || !['read', 'search', 'think'].includes(raw.kind))
       || call.kind === 'local' && raw.kind !== 'edit')) call.kind = 'unknown'
     if (call.kind === 'local') {
@@ -66,6 +82,8 @@ export function observeTools() {
     calls.set(key, call)
   }
   function event(type: string, data: Fields) {
+    if (type === 'session.started') { thread = data.thread_id; turnId = undefined }
+    if (type === 'session.turn') turnId = data.turn_id
     if (type === 'permission.requested') approvals++
     if (type === 'permission.rejected' || type === 'tool.approval') {
       if (--approvals < 0) malformed = true
@@ -101,7 +119,8 @@ export function observeTools() {
       return
     }
     if (type !== 'native.tool' && type !== 'tool.call') return
-    const blocks = fields(data.message).content
+    const isAcp = 'toolCallId' in data || 'sessionUpdate' in data
+    const blocks = isAcp ? undefined : fields(data.message).content
     if (Array.isArray(blocks)) {
       if (!blocks.length) malformed = true
       for (const block of blocks.map(fields)) {
@@ -113,7 +132,8 @@ export function observeTools() {
       return
     }
     const terminal = data.status === 'completed' || data.status === 'failed' || data.status === 'cancelled'
-    if ('toolCallId' in data || 'sessionUpdate' in data) {
+    if (isAcp) {
+      acp = true
       const initial = data.sessionUpdate === 'tool_call'
       const active = data.status === 'started' || data.status === 'pending' || data.status === 'in_progress'
       if (!initial && data.sessionUpdate !== 'tool_call_update' || !terminal && !active && !(initial && data.status === undefined)) {
@@ -153,5 +173,6 @@ export function observeTools() {
       return { ...result, unsafe: false, proof }
     } catch { return { ...result, unsafe: true } }
   }
-  return { event, finish }
+  return { event, finish, incompleteAcp: () => acp && (malformed ||
+    [...calls].some(([key, call]) => key.startsWith('acp:') && !call.ended)) }
 }

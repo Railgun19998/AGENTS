@@ -242,6 +242,10 @@ export interface Assignment {
   input_reports?: { ticket_id: string; assignment_id: string }[]
   deferred?: boolean
   resumeThreadId?: string
+  /** Owner-reviewed continuation, bound to one preceding attempt and its exact file versions. */
+  resumeReviewToken?: string
+  /** Editor checkpoints never replace registered artifacts or count as independent checks. */
+  workingVersions?: import('../cluster/working-version.ts').WorkingVersion[]
   /** The producer attempt selected from an actual failing artifact or a confirmed step revision. */
   resumeSourceId?: string
   /** Previous, provably unsent load of a missing native session. Set only by an explicit owner resume. */

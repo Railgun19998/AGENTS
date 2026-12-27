@@ -53,12 +53,20 @@ export class PlanningWeb {
         const url = new URL('/search', origin); url.searchParams.set('format', 'rss'); url.searchParams.set('q', query)
         try {
           const candidate = await this.fetchPage(url.href, signal)
-          this.live(); this.signal.throwIfAborted()
+          this.live(); signal.throwIfAborted()
           if (new URL(candidate.url).origin === url.origin && candidate.statusCode === 200 && !candidate.truncated
             && candidate.body.content.length <= 128000 && /<rss\b/i.test(candidate.body.content) && /<channel\b/i.test(candidate.body.content)) {
             page = candidate; break
           }
-        } catch { this.live(); this.signal.throwIfAborted() }
+          // A status, truncated body or failed parse is terminal, never permission to send again.
+          break
+        } catch (error) {
+          this.live(); signal.throwIfAborted()
+          if (!(error instanceof Error)) break
+          const redirected = /^cross-origin redirect to https:\/\/cn\.bing\.com is not followed automatically/.test(error.message)
+            || error.name === 'Error' && /^redirect to https?:\/\/[^\s]+$/i.test(error.message)
+          if (!redirected) break
+        }
       }
       if (!page) throw new Error('search unavailable')
       const sources: { title: string; url: string; snippet: string }[] = [], seen = new Set<string>()

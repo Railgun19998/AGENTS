@@ -137,8 +137,8 @@ export function planSnapshot(store: Store, id: string, owner: string, planId: st
   const manifests = [...state?.previous_manifests ?? [], ...(state?.manifest ? [state.manifest] : [])]
     .filter(m => m.plan_hash === plan.hash)
   // Project only display fields. A frozen execution binding may contain private role text and runtime settings.
-  const scope = envelope && { ...envelope, bindings: envelope.bindings?.map(({ step_id, configuration: { agent, runtime } }) => ({
-    step_id, configuration: {
+  const scope = envelope && { ...envelope, bindings: envelope.bindings?.map(({ step_id, native_delegation, configuration: { agent, runtime } }) => ({
+    step_id, native_delegation, configuration: {
       agent: { id: agent.id, name: agent.name, role: agent.role, version: agent.version, runtime: agent.runtime,
         model: agent.model, enabled: agent.enabled, reasoning_effort: agent.reasoning_effort, service_tier: agent.service_tier,
         description: '', agent_md: '', prompts: [], skills: [], skill_ids: agent.skill_ids },

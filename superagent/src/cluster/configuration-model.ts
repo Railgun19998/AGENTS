@@ -81,6 +81,8 @@ export interface ReasoningConfiguration { runtime: RuntimeConfiguration; agent: 
   attachment_limits?: Partial<typeof import('./attachment-model.ts').ATTACHMENT_BATCH_BUDGET>
   /** Invocation-local callback; never persisted in approved configuration snapshots. */
   on_token_usage?: (update: import('./token-usage.ts').TokenUsageUpdate) => void
+  /** Child tools use a separate audit stream. Only the two opaque receipt IDs enter usage. */
+  on_tool_receipt?: (thread: string, call: string) => void
   /** Invocation-local process channel; never enters approved snapshots, results or memory. */
   /** Host routing of complete assistant messages only. Never inspect thought, progress or tool streams. */
   wait_for_peer?: () => Promise<void>

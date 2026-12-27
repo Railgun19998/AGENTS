@@ -5,15 +5,16 @@ import type { AgentProfile, ReasoningConfiguration } from './configuration-model
 import { randomUUID } from 'node:crypto'
 import type { Reasoner } from '../executor/adapters/codex-reasoner.ts'
 import { digest } from './engine.ts'
-import { agyTools } from '../executor/adapters/agy-tool-policy.ts'
+import { agyScopedProfile, agyTools } from '../executor/adapters/agy-tool-policy.ts'
 import { isApiRuntime, type RuntimeId } from './model.ts'
 import type { MemoryEntry, MemorySummary } from './memory-model.ts'
-import { attachmentDeliveryKey, inlineDelivery, NativeSessionUnavailable, NativeSessionMismatch, pendingAttachments, trackNativePrompt, trackNativeRuleScope, type AttachmentDelivery, type NativePromptDelivery, type NativePromptSummary, type NativeSession } from '../executor/adapters/native-session.ts'
+import { attachmentDeliveryKey, EphemeralLeaseMiss, inlineDelivery, NativeSessionUnavailable, NativeSessionMismatch, pendingAttachments, trackNativePrompt, trackNativeRuleScope, type AttachmentDelivery, type NativePromptDelivery, type NativePromptSummary, type NativeSession } from '../executor/adapters/native-session.ts'
 import { contextDeltaProtocol, prepareContextDelta, type ContextDelivery } from './native-context-delta.ts'
 import { memorySubject } from './memory-source.ts'
 import { projectToolAudit, TOOL_AUDIT_LIMIT } from './tool-audit-projection.ts'
 import { projectRepeatedContext } from './prompt-references.ts'
 import { previousWorkerBinding } from './worker-continuation.ts'
+import { assertDelegationSettled } from './native-delegation.ts'
 
 interface ResultHistory { input_id: string; history_results?: string[]; skill_results?: string[]; project_probe_results?: string[]; planning_web_results?: string[] }
 
@@ -107,7 +108,7 @@ export function pinChatRules(store: Store, scope: string, agent: ChatRules): Cha
   return rules
 }
 
-type BindingSession = Pick<NativeSession, 'directory' | 'environment' | 'read_only' | 'network_access' | 'no_subagents' | 'permission_mode' | 'purpose' | 'read_paths' | 'resumed_thread' | 'effective_plan' | 'peer_answer'>
+type BindingSession = Pick<NativeSession, 'directory' | 'environment' | 'read_only' | 'network_access' | 'no_subagents' | 'permission_mode' | 'purpose' | 'read_paths' | 'resumed_thread' | 'effective_plan' | 'peer_answer' | 'investigation_tools' | 'agy_search' | 'delegation_policy'>
 type SavedSession = { thread_id: string; assignment_id?: string; memory_delivery?: MemoryDelivery; completed?: boolean; attachment_policy?: number;
   attachment_history?: boolean; input_turn?: string; input_batch?: string; attachment_requests?: string[]; result_history?: ResultHistory;
   chat_prefix?: { length: number; hash: string }; delivered_attachments?: AttachmentDelivery[]; unconfirmed_attachments?: AttachmentDelivery[];
@@ -136,8 +137,8 @@ function resolveSessionBinding(store: Store, scope: string, role: Parameters<Rea
   session: BindingSession | undefined, value: Record<string, unknown> | undefined) {
   // AGY session/load can restore the old agent despite --agent. Never inherit a
   // pre-allowlist session or its context receipts. Other runtimes and workers keep their keys.
-  const agyProfile = configuration.agent.runtime === 'antigravity_cli' && (!session || session.no_subagents)
-    ? { version: 1, tools: session ? agyTools(session) : ['finish'] } : undefined
+  const agyProfile = configuration.agent.runtime === 'antigravity_cli' && (!session || agyScopedProfile(session))
+    ? { version: session?.agy_search ? 2 : 1, tools: session ? agyTools(session) : ['finish'] } : undefined
   // Reused native transcripts cannot retract notes and normally skip chat history.
   const conclusions = Array.isArray(value?.conversation)
     ? value.conversation.filter(row => row?.meeting_id).map(row => [row.meeting_id, row.conclusion_version])
@@ -163,6 +164,9 @@ function resolveSessionBinding(store: Store, scope: string, role: Parameters<Rea
     ...(meeting ? { meeting: configuration.prompt_purpose, profile: configuration.agent } : {}),
     runtime: configuration.agent.runtime, path: configuration.runtime.path, agent: configuration.agent.id,
     ...(agyProfile ? { agyProfile } : {}),
+    ...(session?.investigation_tools ? { investigation: session.investigation_tools.identity } : {}),
+    // Preserve the approved binding of existing workers without recreating executable child tools.
+    ...(session?.delegation_policy ? { delegation: session.delegation_policy } : {}),
     model: configuration.agent.model || configuration.runtime.model, directory: session?.directory, environment: session?.environment,
     read_only: session?.read_only, network_access: session?.network_access, no_subagents: session?.no_subagents, permission_mode: session?.permission_mode,
     purpose: session?.purpose, read_paths: emptyPaths ? undefined : session?.read_paths, text: !session,
@@ -207,7 +211,11 @@ function resolveSessionBinding(store: Store, scope: string, role: Parameters<Rea
   // must instead revalidate the exact thread and discard untrusted context optimizations.
   const rotate = !!(context && saved && (saved.attachment_history && (saved.input_turn !== context.turn || !!context.batch && saved.input_batch !== context.batch)
     || context.archived && saved.attachment_policy !== 1))
-  const retired = rotate && !(worker && explicit)
+  // Isolated dynamic tools require an ephemeral Codex thread. Never send a delta to a new process.
+  const ephemeral = configuration.agent.runtime === 'codex_app_server' && !!session?.investigation_tools
+  const warm = ephemeral && saved?.completed && configuration.input_id && saved.input_turn === configuration.input_id
+    && runtimePool(store)?.resident(scope, saved.thread_id)
+  const retired = ephemeral && !warm || rotate && !(worker && explicit)
   if (retired) saved = undefined
   const sameAttempt = attempt && saved?.assignment_id === attempt
   const requested = worker ? sameAttempt ? saved?.thread_id : session?.resumed_thread
@@ -263,6 +271,7 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
   const bound: Reasoner = { supportsSteering: reasoner.supportsSteering, capabilities: reasoner.capabilities, async run(role, input, schema, signal, configuration, session, observe) {
     const scopeTaskId = scope.split(':')[0]
     if (configuration && scopeTaskId && !configuration.task_id) configuration = { ...configuration, task_id: scopeTaskId }
+    if (store.db && session) assertDelegationSettled(store, scope)
     if (role === 'orchestrator' && configuration?.prompt_purpose === 'chat') {
       const agent = configuration.agent
       let rules = store.get<ChatRules>('cluster-chat-rules:' + scope)
@@ -348,6 +357,8 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
     let contextDelivery: ContextDelivery | undefined
     let chatPrefix: { length: number; hash: string } | undefined
     if (value) {
+      const investigations = session?.investigation_tools?.receipts?.()
+      if (!continued && investigations?.length) value.previous_investigation = investigations
       memoryDelivery = prepareMemory(store, scope.split(':')[0]!, value, previousMemory, configuration.agent.runtime, continued ? resumedThread : undefined)
       if (!meeting && value.purpose === 'chat' && Array.isArray(value.conversation)) {
         const history = value.conversation, prior = continued && saved?.chat_prefix
@@ -399,7 +410,7 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
     if (worker) stage(offered)
     attachmentHistory ||= !!attachments.length || worker && !!(unconfirmed.size || delivered.size)
     const attachmentSnapshot = () => ({
-      attachment_policy: 1, attachment_history: attachmentHistory, input_turn: context?.turn, input_batch: context?.batch,
+      attachment_policy: 1, attachment_history: attachmentHistory, input_turn: context?.turn ?? (session?.investigation_tools ? configuration?.input_id : undefined), input_batch: context?.batch,
       delivered_attachments: [...delivered.values()], unconfirmed_attachments: unconfirmed.size ? [...unconfirmed.values()] : undefined,
     })
     // Write the conservative state before submission. If a transport throws, aborts
@@ -456,7 +467,9 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
     }
     const retain = !scope.endsWith(':attachment-reader') &&
       !['format_correction', 'project_memory', 'self_check', 'memory', 'permission_review', 'attachment_read'].includes(config.prompt_purpose ?? '')
-    bindRuntime(store, config, scope, digest([transportBinding, answering && saved?.static_context || staticContext]), resumedThread, retain)
+    bindRuntime(store, config, scope, digest([transportBinding, answering && saved?.static_context || staticContext,
+      ...(session?.delegation_policy ? [null] : [])]), resumedThread,
+    retain)
     let reusable = false
     try {
       if (worker && resumedThread && offered.length && !signal.aborted && !checkpoint(resumedThread)) throw new NativeSessionMismatch()
@@ -508,6 +521,12 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
         expectedTurn && result.turn_id !== expectedTurn)
         throw new NativeSessionMismatch()
       if (signal.aborted) return result
+      if (session?.investigation_tools && result.native_output === false) {
+        // A host-composed denial or repair is not evidence for a subsequent context delta.
+        saveIfCurrent({ thread_id: result.thread_id, completed: false, ...attachmentSnapshot() })
+        return result
+      }
+      session?.investigation_tools?.confirm?.(result.thread_id)
       if (request && attachments?.length) requests.add(request)
       confirm(offered)
       completedThread = result.thread_id
@@ -525,15 +544,27 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
         ...(worker ? { transport_binding: transportBinding } : {}), static_context: staticContext, worker_context: workerContext })
       reusable = !!committed && result.native_output !== false && !attachmentHistory && !pathRefs.length
       return result
-    } finally { await finishRuntime(config, reusable && !signal.aborted) }
+    } finally {
+      await finishRuntime(config, reusable && !signal.aborted)
+    }
   } }
   return { ...bound, run(...args) {
     const [, , , signal, config, session] = args
     const pool = runtimePool(store)
     if (!pool || !config || isApiRuntime(config.agent.runtime)) return bound.run(...args)
-    return pool.turn(scope, config.input_id ?? session?.scope_id, signal, () => {
+    return pool.turn(scope, config.input_id ?? session?.scope_id, signal, async () => {
       session?.assertWork?.()
-      return bound.run(...args)
+      try { return await bound.run(...args) }
+      catch (error) {
+        // A lease can disappear between the idle check and acquisition. Only a positive
+        // pre-submission miss on this ephemeral thread permits rebuilding the full input.
+        if (!(error instanceof EphemeralLeaseMiss) || config.agent.runtime !== 'codex_app_server' ||
+            !session?.investigation_tools || session.formal_worker || session.peer_answer || session.resumed_thread ||
+            pool.resident(scope, error.thread)) throw error
+        signal.throwIfAborted()
+        session.assertWork?.()
+        return bound.run(...args)
+      }
     })
   } }
 }

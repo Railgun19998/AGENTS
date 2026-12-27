@@ -11,10 +11,11 @@ type Execution = NonNullable<NonNullable<Assignment['native']>['execution']>
 export function workerExecution(group: TaskGroup, envelope: ExecutionEnvelope, step: PlanStep): Execution {
   const { owner, project_id, memory_boundary } = group
   const { working_directory, environment, tools, permission_mode, network_access, external_data } = envelope
+  const native_delegation = envelope.bindings?.find(b => b.step_id === step.id)?.native_delegation
   const { id, role, depends_on, references, reuse_artifact_ids, reference_artifact_ids, input_files, output_files } = step
   return { plan_id: group.plan_id!, envelope_id: envelope.id, grant_id: group.grant_id!,
     effective_plan: memory_boundary === undefined ? undefined : envelope.plan_hash,
-    visibility: digest({ owner, project_id, memory_boundary, working_directory, environment, tools, permission_mode, network_access, external_data,
+    visibility: digest({ owner, project_id, memory_boundary, working_directory, environment, tools, permission_mode, network_access, external_data, native_delegation,
       id, role, duty: step.duty, exclusive_resources: step.exclusive_resources, depends_on, references, reuse_artifact_ids,
       reference_artifact_ids, input_files, output_files, write_paths: writePaths(step) }) }
 }
@@ -74,6 +75,8 @@ function compatible(store: Store, group: TaskGroup, plan: PlanRevision, envelope
     digest(executionBoundary(oldGrant.scope)) !== digest(executionBoundary(oldScope)) ||
     !oldStep || oldPlan.hash !== source.cluster.planHash && oldPlan.inherited_tickets?.[sourceId] !== source.id ||
     previous.visibility !== workerExecution(group, oldScope, oldStep).visibility ||
+    digest(oldScope.bindings?.find(b => b.step_id === sourceId)?.native_delegation ?? null) !==
+      digest(envelope.bindings?.find(b => b.step_id === step.id)?.native_delegation ?? null) ||
     digest(executionBoundary(oldScope)) !== digest(executionBoundary(envelope)) ||
     !coversHistory(store, group, oldStep, step) ||
     !config || !oldConfig || digest(config) !== native.configuration_hash || digest(oldConfig) !== native.configuration_hash ||

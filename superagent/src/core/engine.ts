@@ -10,6 +10,7 @@ import { Intake, type ReceiveResult } from './intake.ts'
 import { Replies, type Reply, type ReplyRequest } from './replies.ts'
 import { Tickets } from './tickets.ts'
 import { ClusterCommands, ExpiredRevision } from '../cluster/engine.ts'
+import { ClusterError } from '../cluster/model.ts'
 import type { ApproveStage, CommandIdentity, CreateTask, SaveEnvelope, SavePlan, Versioned, SubmitGoal, RequestPlan, PlanRevision, Reachability } from '../cluster/model.ts'
 
 export type { EngineOptions } from './part.ts'
@@ -105,6 +106,8 @@ export class Engine {
   canVerify(id: string) { return this.cluster.canVerify(id) }
   decisionOptions(...args: Parameters<ClusterCommands['decisionOptions']>) { return this.cluster.decisionOptions(...args) }
   taskResumeEligibility(id: string, actor: string) { return this.cluster.resumeEligibility(id, actor) }
+  reviewTaskResume(...args: Parameters<ClusterCommands['reviewItem']>) { return this.cluster.reviewItem(...args) }
+  resumeTaskItem(...args: Parameters<ClusterCommands['resumeItem']>) { return this.repo.atomic(() => this.cluster.resumeItem(...args)) }
   dispatchVerification(id: string, input: Parameters<ClusterCommands['verify']>[1], identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.verify(id, input, identity)) }
   resumeTaskExecution(id: string, input: Versioned, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.resume(id, input, identity)) }
   pauseTaskExecution(id: string, input: Versioned, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.pause(id, input, identity)) }
@@ -235,7 +238,18 @@ export class Engine {
    * Assignment ends and a new one starts under the same Mandate.
    * @throws UserError when the ticket is unknown, has ended, or is not retryable.
    */
-  retryTicket(ticketId: string): Ticket { return this.repo.atomic(() => this.tickets.retry(ticketId)) }
+  retryTicket(ticketId: string): Ticket {
+    return this.repo.atomic(() => {
+      const ticket = this.repo.tickets.get(ticketId)
+      // The generic ticket route cannot attach the reviewed thread or its
+      // working version. Only the task command can resume this editor.
+      if (ticket?.cluster && !ticket.ended && ticket.assignments.slice(ticket.assignments.findLastIndex(a => a.report?.state === 'ready') + 1)
+        .some(a => a.resumeReviewToken || a.workingVersions?.length || a.resumeThreadId &&
+          a.native?.diagnostic?.phase === 'handoff' && a.native.diagnostic.code === 'hash_mismatch'))
+        throw new ClusterError(409, 'resume_review_required', '请从任务计划核对工作版本并接续原会话。')
+      return this.tickets.retry(ticketId)
+    })
+  }
 
   // The Executor
 
@@ -336,6 +350,7 @@ export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivere
 /** What people ask of the Engine, through the panel or the main Session. */
 export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
 export type EngineForCluster = Pick<Engine, 'onTaskSettled' | 'createTaskGroup' | 'saveTaskPlan' | 'saveTaskEnvelope' | 'approveTaskStage' | 'stopTaskGroup' | 'deleteTaskGroup' | 'taskGroup' | 'assignTaskProject'
+  | 'reviewTaskResume' | 'resumeTaskItem'
   | 'deliverTask' | 'reworkSteps' | 'decisionOptions' | 'autoResumeStalled' | 'canAutoResumeStalled' | 'taskResumeEligibility' | 'previewMeetingPlan' | 'adoptMeetingPlan'
   | 'submitTaskGoal' | 'cancelRevision' | 'requestTaskPlan' | 'beginTaskPlanning' | 'finishTaskPlanning' | 'failTaskPlanning' | 'recordTaskCheck' | 'dispatchVerification' | 'canVerify' | 'resumeTaskExecution' | 'pauseTaskExecution' | 'dispatchTaskGroup'>
 /** What Settings tells the Engine. */

@@ -84,6 +84,27 @@ export class ChatTools {
     const directory = resolve(project?.working_directory ?? `.local-cluster/chat-workspaces/${id}`)
     mkdirSync(directory, { recursive: true })
     await verifyEnvironment(project?.environment ?? { kind: 'local' }, directory, readOnly, networkAccess, signal)
+    const chat = this.store.get<import('./conversations.ts').Conversation>('master-chat:' + id)
+    const task = chat ? undefined : this.store.cluster.groups.get(id)
+    const assertWork = () => {
+      signal.throwIfAborted()
+      const latest = projectId ? this.store.cluster.projects.get(projectId) : undefined
+      if (project && (!latest || latest.deleted_at || latest.owner !== owner || latest.working_directory !== project.working_directory ||
+          JSON.stringify(latest.environment) !== JSON.stringify(project.environment))) throw new Error('聊天项目或工具目录已失效。')
+      if (chat) {
+        const current = this.store.get<typeof chat>('master-chat:' + id)
+        const input = this.store.get<import('./conversations.ts').ConversationMessage>('master-chat-message:' + id + ':' + messageId)
+        if (!current || current.task_id || current.owner !== owner || current.project_id !== projectId || input?.state !== 'running' ||
+            (input.network_access ?? true) !== networkAccess || input.permission_mode && input.permission_mode !== selected)
+          throw new Error('原聊天消息或授权已失效。')
+      } else if (task) {
+        const current = this.store.cluster.groups.get(id)
+        if (!current || current.deleted_at || current.owner !== owner || current.project_id !== projectId ||
+            current.planning?.id !== messageId || current.planning.state !== 'running' ||
+            current.network_access !== task.network_access || current.permission_mode !== task.permission_mode)
+          throw new Error('原任务会话或授权已失效。')
+      }
+    }
     const files = observeFileChanges(this.store, id, owner, { directory, environment: project?.environment })
     const request: NativeSession['request'] = async (method, params) => {
       if (signal.aborted) return Promise.reject(new Error('本段对话已停止。'))
@@ -117,7 +138,9 @@ export class ChatTools {
         signal.addEventListener('abort', cancelled, { once: true }); if (signal.aborted) cancelled()
       })
     }
-    return { directory, permission_mode: selected, no_subagents: true, read_only: readOnly, network_access: networkAccess, finish_files: files.finish,
+    return { directory, permission_mode: selected, no_subagents: true, read_only: readOnly, network_access: networkAccess, finish_files: files.finish, assertWork,
+      ...options?.runtime === 'antigravity_cli' && project?.working_directory && (!project.environment || project.environment.kind === 'local')
+        && process.env.CLUSTER_INVESTIGATION_TOOLS !== '0' ? { agy_search: true as const } : {},
       environment: project?.environment, request,
       event: (type, data) => {
         signal.throwIfAborted()

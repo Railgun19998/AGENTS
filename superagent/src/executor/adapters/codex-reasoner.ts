@@ -1,14 +1,16 @@
-/** Text-only App Server sessions for planning and role reachability, not an execution adapter. */
+/** Codex App Server sessions, including scoped dynamic tools. */
 import { spawnEnvironment } from './environment-process.ts'
 import { mkdirSync } from 'node:fs'
-import { useNativeRuntime } from '../../cluster/runtime-pool.ts'
+import { NativeExitUnconfirmed, useNativeRuntime } from '../../cluster/runtime-pool.ts'
+import { investigationCapability, markInvestigation, type InvestigationCapability } from '../../cluster/investigation-tools.ts'
+import { codexAudit, codexBuiltInDelegation, codexCalls, codexItems, codexTools } from './codex-tools.ts'
 import { ResidentCli } from './resident-cli.ts'
 import { resolve } from 'node:path'
 import type { AgentRole } from '../../cluster/model.ts'
 import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
 import { runtimeEnvironment } from '../../cluster/network.ts'
 import { runtimeEntry } from '../../cluster/runtime-entry.ts'
-import { BeforePromptTimeout, NativeSessionMismatch, NativeSessionUnavailable, missingNativeSession, executionInstructions, inlineDelivery, nativePrompt, type AttachmentDelivery, type NativeSession } from './native-session.ts'
+import { BeforePromptTimeout, EphemeralLeaseMiss, NativeSessionMismatch, NativeSessionUnavailable, missingNativeSession, executionInstructions, inlineDelivery, nativePrompt, type AttachmentDelivery, type NativeSession } from './native-session.ts'
 import { agentInstructions, HOST_ACTION_TEXT_INSTRUCTIONS } from './agent-instructions.ts'
 import { attachmentImages, attachmentText, imageUrl, AttachmentError } from '../../cluster/attachments.ts'
 import { codexTokens } from '../../cluster/token-usage.ts'
@@ -32,7 +34,8 @@ export interface LiveTurn {
 }
 export interface Reasoner {
   readonly supportsSteering?: boolean
-  readonly capabilities?: { steer: 'native' | 'next_step' | 'next_turn' | 'unsupported' | 'unknown'; intermediate: 'native' | 'explicit' | 'unsupported' | 'unknown'; attribution: 'native' | 'explicit' | 'unknown'; streaming: boolean }
+  readonly capabilities?: { steer: 'native' | 'next_step' | 'next_turn' | 'unsupported' | 'unknown'; intermediate: 'native' | 'explicit' | 'unsupported' | 'unknown'; attribution: 'native' | 'explicit' | 'unknown'; streaming: boolean
+    investigation?: InvestigationCapability }
   run(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal, configuration?: ReasoningConfiguration, session?: NativeSession,
     observe?: (turn?: LiveTurn) => void): Promise<ReasoningResult>
 }
@@ -81,7 +84,8 @@ function errorReason(info: unknown, message?: unknown): string | undefined {
 /** Starts one owned stdio child per call, disables inherited tools, and always closes that child. */
 export class CodexReasoner implements Reasoner {
   readonly supportsSteering = true
-  readonly capabilities = { steer: 'native', intermediate: 'native', attribution: 'unknown', streaming: false } as const
+  readonly capabilities = { steer: 'native', intermediate: 'native', attribution: 'unknown', streaming: false,
+    investigation: investigationCapability(this.run) } as const
   constructor(private readonly options: { directory?: string; binary?: string; prefix?: string[]; timeout_ms?: number; steer_timeout_ms?: number;
     startup_timeout_ms?: number; idle_timeout_ms?: number } = {}) {}
   async run(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal, configuration?: ReasoningConfiguration, session?: NativeSession,
@@ -106,17 +110,38 @@ export class CodexReasoner implements Reasoner {
     const tier = agent?.runtime === 'codex_app_server' ? agent.service_tier : undefined
     // Standard must override even a global Fast default.
     const speed = tier ? { serviceTier: tier } : {}
-    const identity = [binary, this.options.prefix, hostDirectory, tier || '']
+    const tools = codexTools(session), calls = codexCalls(tools)
+    const isolated = !!tools.investigation
+    // A marketplace refresh can start git before thread/start applies its tool policy.
+    // Disable it at launch wherever integrations are already excluded.
+    const noIntegrations = isolated || !session || session.permission_mode !== 'full' && (!session.network_access || session.read_only)
+    const identity = [binary, this.options.prefix, hostDirectory, tier || '', tools.investigation?.identity,
+      tools.dynamicTools, session?.no_subagents, session?.formal_worker, noIntegrations]
     const resumed = session?.resumed_thread ?? configuration?.text_session?.id
+    if (isolated && !session?.read_only) throw new Error('隔离调查仅限原生只读线程。')
     const lease = await useNativeRuntime(configuration, 'codex', identity, signal, resumed, () => {
-      const child = spawnEnvironment(binary, [...(this.options.prefix ?? []), 'app-server', '--stdio', ...session ? [] : ['-c', 'features.hooks=false', '-c', 'notify=[]']],
-        { cwd: hostDirectory, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: runtimeEnvironment(configuration?.proxy) }, environment)
+      const env = { ...runtimeEnvironment(configuration?.proxy) }
+      if (isolated || !session) {
+        env.GIT_ALLOW_PROTOCOL = ''
+        env.GIT_TERMINAL_PROMPT = '0'
+      }
+      const child = spawnEnvironment(binary, [...(this.options.prefix ?? []), 'app-server', '--stdio',
+        '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false', '-c', 'features.multi_agent_v2_dynamic_tools=false',
+        ...noIntegrations ? ['-c', 'features.plugins=false', '-c', 'features.remote_plugin=false', '-c', 'features.apps=false'] : [],
+        ...session && !isolated ? [] : ['-c', 'features.hooks=false', '-c', 'notify=[]']],
+        { cwd: hostDirectory, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env }, environment)
       return Object.assign(new ResidentCli(child, undefined, !environment || environment.kind === 'local'), { started: undefined as any })
     })
+    if (isolated && resumed && !lease.warm) {
+      // The pool may have evicted this ephemeral thread after the host computed its delta.
+      // No handshake, request or input was sent. Require a fresh, complete context.
+      try { await lease.release() } catch { throw new NativeExitUnconfirmed() }
+      throw new EphemeralLeaseMiss(resumed)
+    }
     const conn = lease.resource, { child, lines } = conn
+    conn.isolatedTurnComplete = false
     let retain = false
     let threadId = '', turnId = '', terminal = false, bytes = 0
-    session?.submission?.('starting')
     let turnSubmitted = false
     const pendingUsage = new Map<string, any>()
     const messages = new Map<string, string>()
@@ -173,6 +198,20 @@ export class CodexReasoner implements Reasoner {
       let message: any
       try { message = JSON.parse(line) } catch { failure('Codex 返回了无效的协议数据。'); return }
       if (message.id !== undefined && message.method) {
+        if (message.method === 'item/tool/call' || message.method === 'tool/call') {
+          if (!session || !threadId || !turnId || terminal || signal.aborted || message.params?.threadId !== threadId ||
+              message.params.turnId !== turnId) { failure('Codex 动态工具会话或轮次不匹配。'); return }
+          try {
+            const reply = calls.call(message.params, { parent: threadId, signal, session })
+            nativeRequests++; clearTimeout(idleTimeout)
+            void reply.then(result => {
+              if (!terminal && !signal.aborted) send({ id: message.id, result })
+            }, () => failure('Codex 动态工具受阻，未自动重发。'))
+              .finally(() => { nativeRequests--; touch() })
+          } catch { failure('Codex 动态工具未授权或调用编号冲突。') }
+          return
+        }
+        if (isolated) { failure('Codex 隔离调查请求额外工具或权限，已阻止。'); return }
         if (session && (!lease.warm || !!turnId) && message.params?.threadId === threadId && (!turnId || !message.params.turnId || message.params.turnId === turnId) && !terminal) {
           nativeRequests++; clearTimeout(idleTimeout)
           void session.request(message.method, { ...message.params, native_request_id: String(message.id) }).then(result => {
@@ -241,11 +280,25 @@ export class CodexReasoner implements Reasoner {
         }
       }
       if (message.method === 'item/started' && params.item?.type !== 'reasoning') reportThoughtBoundary(configuration)
-      if (session) try { session.event(message.method, params, threadId) } catch { failure('原生事件保存失败，已停止调用。'); return }
-      if (session?.formal_worker && (['item/started', 'item/completed'].includes(message.method) && params.item?.type === 'collabAgentToolCall'
-        || message.method === 'turn/completed' && Array.isArray(params.turn.items) && params.turn.items.some((item: any) => item?.type === 'collabAgentToolCall'))) {
-        failure('工作项禁止原生子 Agent 委派，已停止调用。'); return
+      const items = codexItems(message.method, params)
+      if (items.some(codexBuiltInDelegation)) {
+        failure(session?.formal_worker ? '工作项禁止原生子 Agent 委派，已停止调用。'
+          : 'Codex 返回了未经授权的子运行事件，已停止调用。'); return
       }
+      if (isolated && items.some(item => !['userMessage', 'agentMessage', 'reasoning', 'plan', 'contextCompaction'].includes(item?.type)
+        && !(item?.type === 'dynamicToolCall' && item.namespace == null && tools.names.has(item.tool)))) {
+        failure('Codex 隔离调查出现未获授权的工具事件。'); return
+      }
+      if (message.method !== 'item/started' && items.some(item => item?.type === 'dynamicToolCall' && !calls.received(item))) {
+        failure('Codex 动态工具回执与实际调用不匹配。'); return
+      }
+      if (message.method === 'turn/completed' && calls.pending) { failure('Codex 尚有未收取的工具回执，已阻止交付。'); return }
+      if (session) try {
+        session.event(message.method, codexAudit(message.method, params), threadId)
+        if (tools.investigation && !calls.pending && items.some(item => item?.type === 'agentMessage') &&
+          (message.method === 'item/completed' || message.method === 'turn/completed' && params.turn.status === 'completed'))
+          tools.investigation.confirm?.(threadId)
+      } catch { failure('原生事件保存失败，已停止调用。'); return }
       if (message.method === 'item/started' && !['userMessage', 'agentMessage', 'reasoning', 'plan', 'contextCompaction'].includes(params.item?.type)) {
         if (!session) { failure('规划会话尝试使用未授权工具，已终止。'); return }
       }
@@ -296,39 +349,49 @@ export class CodexReasoner implements Reasoner {
     child.stderr.resume() // Host configuration, account details and raw diagnostics never enter the UI or logs.
     try {
       signal.throwIfAborted()
+      session?.submission?.('starting')
       if (!lease.warm) {
-        await rpc('initialize', { clientInfo: { name: 'windows_cluster_planner', version: '0.2.0' }, capabilities: { experimentalApi: !!session?.permission_mode } })
+        await rpc('initialize', { clientInfo: { name: 'windows_cluster_planner', version: '0.2.0' },
+          capabilities: { experimentalApi: !!session?.permission_mode || isolated } })
         send({ method: 'initialized', params: {} })
       }
-      const settings = lease.warm ? {} : await rpc('config/read', { includeLayers: false, cwd: directory })
+      const settings = lease.warm || isolated ? {} : await rpc('config/read', { includeLayers: false, cwd: directory })
       const mcp = Object.fromEntries(Object.keys(settings.config?.mcp_servers ?? {}).map(name => [name, { enabled: false }]))
       const plugins = Object.fromEntries(Object.keys(settings.config?.plugins ?? {}).map(name => [name, { enabled: false }]))
       const instructions = agentInstructions(role, configuration)
       const model = agent?.model || configuration?.runtime.model
       // MCP/plugin servers run outside the command sandbox. An offline/read-only grant cannot authorize those integrations.
-      const nativeConfig = session && session.permission_mode !== 'full' && (!session.network_access || session.read_only) ? {
+      const nativeConfig = session && noIntegrations ? {
         mcp_servers: mcp, plugins: { ...plugins, _default: { enabled: false } }, features: { apps: false },
         ...!session.network_access ? { web_search: 'disabled' } : session.purpose === 'master_readonly' ? { web_search: 'live' } : {},
         ...session.purpose === 'master_readonly' ? { notify: [], features: { apps: false, hooks: false, apply_patch_freeform: false, multi_agent: false } } : {},
       } : undefined
-      const full = session?.permission_mode === 'full'
-      const reviewer = session?.permission_mode === 'auto' ? 'auto_review' : 'user'
+      const full = !isolated && session?.permission_mode === 'full'
+      const reviewer = !isolated && session?.permission_mode === 'auto' ? 'auto_review' : 'user'
       const sandbox = full ? 'danger-full-access' : session && !session.read_only ? 'workspace-write' : 'read-only'
-      const policy = session && !full && session.purpose !== 'master_readonly' ? 'on-request' : 'never'
+      const policy = session && !isolated && !full && session.purpose !== 'master_readonly' ? 'on-request' : 'never'
       const nativePolicy = full ? { type: 'dangerFullAccess' } : sandbox === 'workspace-write' ? { type: 'workspaceWrite', writableRoots: [directory], networkAccess: session!.network_access,
-        excludeTmpdirEnvVar: true, excludeSlashTmp: true } : { type: 'readOnly', networkAccess: session?.network_access ?? false }
+        excludeTmpdirEnvVar: true, excludeSlashTmp: true } : { type: 'readOnly', networkAccess: !isolated && (session?.network_access ?? false) }
       // An omitted tier on resume restores the last turn's override, even after the
       // user switched back to "follow Codex". Restore config/read's tier, including
       // null (clear), on cold resume. Leave new threads and pre-tier CLIs alone.
       const threadSpeed = resumed && !tier && settings.config?.service_tier !== undefined
         ? { serviceTier: settings.config.service_tier } : speed
       const staticInstructions = !session && configuration?.auxiliary_instruction ? instructions : session
-        ? [executionInstructions(session), `本次身份为 ${role}。`, instructions, session.no_subagents ? SINGLE_AGENT_INSTRUCTIONS : '', configuration?.context_protocol].filter(Boolean).join('\n\n')
+        ? [executionInstructions(session), `本次身份为 ${role}。`, instructions,
+          session.no_subagents ? SINGLE_AGENT_INSTRUCTIONS : '', configuration?.context_protocol].filter(Boolean).join('\n\n')
         : `${HOST_ACTION_TEXT_INSTRUCTIONS}\n${instructions}\n${configuration?.mode === 'agent' && configuration?.prompt_purpose !== 'chat' ? '本次使用普通 Agent 模式，直接回复用户，不生成正式计划或要求阶段确认。' : ''}\n本次身份为 ${role}。只输出指定 JSON。\n${configuration?.context_protocol ?? ''}`
       const delivery = nativePrompt(configuration, resumed, staticInstructions, schema, { role, purpose: configuration?.prompt_purpose, mode: configuration?.mode, sandbox, policy, reviewer })
-      const disableDelegation = session?.no_subagents || session?.formal_worker
-      const started = conn.started ?? await rpc(resumed ? 'thread/resume' : 'thread/start', { cwd: directory, sandbox, approvalPolicy: policy, approvalsReviewer: reviewer, ephemeral: !session && !configuration?.text_session,
+      const disableDelegation = session?.no_subagents || session?.formal_worker || session?.peer_answer
+      // Isolated mode rejects inherited config and a cold resume. It must positively attest the
+      // restriction before receiving any input. All network/file operations flow through our functions.
+      const started = conn.started ?? await rpc(resumed ? 'thread/resume' : 'thread/start', isolated ? {
+        cwd: directory, sandbox, approvalPolicy: policy, approvalsReviewer: reviewer, ephemeral: true, environments: [],
+        ...(model ? { model } : {}), ...threadSpeed, isolatedDynamicTools: true, dynamicTools: tools.dynamicTools,
+        baseInstructions: '仅使用本轮明确提供的受管工具，按本次职责和输出格式完成任务。', developerInstructions: staticInstructions,
+      } : { cwd: directory, sandbox, approvalPolicy: policy, approvalsReviewer: reviewer, ephemeral: !session && !configuration?.text_session,
         ...resumed ? { threadId: resumed } : {},
+        ...!resumed && tools.dynamicTools.length ? { dynamicTools: tools.dynamicTools } : {},
         ...(model ? { model } : {}), ...threadSpeed,
         ...session ? { developerInstructions: staticInstructions,
           ...(nativeConfig || disableDelegation) ? { config: { ...nativeConfig,
@@ -338,6 +401,9 @@ export class CodexReasoner implements Reasoner {
           features: { shell_tool: false, apply_patch_freeform: false, multi_agent: false, apps: false, code_mode: false, hooks: false, view_image_tool: false },
           notify: [] } } })
       threadId = started.thread.id
+      if (isolated && (started.isolatedDynamicTools !== true || started.thread.ephemeral !== true ||
+        started.sandbox?.networkAccess !== false))
+        throw new Error('Codex 未确认动态工具隔离或只读限制，未发送任务。')
       if (resumed && threadId !== resumed) throw new NativeSessionMismatch()
       lease.confirm(threadId)
       const confirmed = started.serviceTier === 'fast' ? 'priority' : started.serviceTier === null ? 'default' : started.serviceTier
@@ -345,8 +411,9 @@ export class CodexReasoner implements Reasoner {
         throw new Error(`Codex 未确认${tier === 'priority' ? '快速' : '标准'}模式，尚未发送任务。请检查 Codex 版本和模型支持，或选择跟随 Codex 默认。`)
       if (!session) configuration?.text_session?.started(threadId)
       if (started.approvalPolicy !== policy || started.sandbox?.type !== nativePolicy.type || (!session && started.sandbox.networkAccess !== false)) throw new Error('Codex 未接受只读规划策略或批准的执行策略，已阻止调用。')
-      if (session?.permission_mode === 'auto' && started.approvalsReviewer !== 'auto_review') throw new Error('Codex 未接受自动风险审查，未改用完全访问或自动批准。请检查版本与托管权限设置。')
-      conn.started = { thread: { id: threadId }, model: started.model, serviceTier: started.serviceTier, sandbox: started.sandbox,
+      if (reviewer === 'auto_review' && started.approvalsReviewer !== 'auto_review') throw new Error('Codex 未接受自动风险审查，未改用完全访问或自动批准。请检查版本与托管权限设置。')
+      conn.started = { thread: { id: threadId, ephemeral: started.thread.ephemeral }, isolatedDynamicTools: started.isolatedDynamicTools,
+        model: started.model, serviceTier: started.serviceTier, sandbox: started.sandbox,
         approvalPolicy: started.approvalPolicy, approvalsReviewer: started.approvalsReviewer }
       session?.event('session.permissions', { mode: session.permission_mode ?? 'ask', sandbox, reviewer })
       session?.event('session.started', { thread_id: threadId, ...(lease.warm ? { resident: true } : {}) })
@@ -393,6 +460,7 @@ export class CodexReasoner implements Reasoner {
       } })
       const output = await finished
       delivery.confirm(threadId)
+      conn.isolatedTurnComplete = isolated && !nativeRequests && !pending.size && !signal.aborted
       retain = !nativeRequests && !pending.size && !signal.aborted
       return { output, thread_id: threadId, turn_id: turnId }
     } finally {
@@ -401,7 +469,12 @@ export class CodexReasoner implements Reasoner {
       conn.detach()
       for (const item of pending.values()) item.reject(new Error('Codex 会话已关闭。'))
       pending.clear()
-      try { observe?.(undefined) } finally { await lease.release(retain ? threadId : undefined) }
+      try { observe?.(undefined) } finally {
+        try { await calls.stop() } finally {
+          await lease.release(retain ? threadId : undefined)
+        }
+      }
     }
   }
 }
+markInvestigation(CodexReasoner.prototype.run)

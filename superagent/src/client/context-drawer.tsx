@@ -1,6 +1,7 @@
 /** Right-side Ant Design X Hybrid Context Drawer (Members / Files / Memory), Task Work Plan viewer, and per-task Member Telemetry modal. */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { usePanel } from './provider.tsx'
+import { NativeChildren } from './native-children.tsx'
 import { usePoll } from './api.ts'
 import { useMemberUsage } from './member-usage.ts'
 import { Button, Icon, Modal } from './controls.tsx'
@@ -12,10 +13,11 @@ import { AttachmentProgress } from './attachments.tsx'
 import { artifactUrl } from './visuals.tsx'
 import { Scope, PlanOverview, StepArtifacts } from './task-approvals.tsx'
 import { PlanHistory, StepHistory } from './plan-history.tsx'
+import { StepAcceptance, StepFiles, type StepFileProps } from './plan-step-details.tsx'
 import { WorkerSession } from './worker-session.tsx'
 import { HistoryReferences } from './task-projects.tsx'
 import { roleName, type AgentProfile } from '../cluster/configuration-model.ts'
-import { acceptanceText, resumptionLabel, RUNTIME_PROFILES, taskStatus, taskTitle, type HistoryReference, type TaskGroupDetail, type WorkerParticipation } from '../cluster/model.ts'
+import { acceptanceText, resumptionLabel, RUNTIME_PROFILES, taskStatus, taskTitle, writePaths, type HistoryReference, type TaskGroupDetail, type WorkerParticipation } from '../cluster/model.ts'
 import type { UsageTelemetry } from '../cluster/token-usage.ts'
 import type { AttachmentRef } from '../cluster/attachment-model.ts'
 import type { ChatToolEvent } from '../cluster/chat-tools.ts'
@@ -82,7 +84,7 @@ export function buildDrawerMembers(profiles: AgentProfile[] | undefined, detail?
 }
 
 export type PlanStepTone = 'active' | 'done' | 'waiting' | 'error' | 'idle'
-export interface DrawerPlanStep {
+export interface DrawerPlanStep extends StepFileProps {
   id: string
   index: number
   title: string
@@ -91,9 +93,6 @@ export interface DrawerPlanStep {
   acceptance: string
   dependsOn: string[]
   dependsOnLabels: string[]
-  inputFiles?: { path: string; from_step: string }[]
-  outputFiles?: string[]
-  writePaths?: string[]
   reuseArtifactIds?: string[]
   referenceArtifactIds?: string[]
   references?: HistoryReference[]
@@ -148,6 +147,7 @@ export function buildDrawerPlanSteps(detail?: TaskGroupDetail, profiles?: AgentP
   if (!detail || !plan) return []
   const idToIndex = new Map(plan.steps.map((step, i) => [step.id, i + 1]))
   const indexed = detail.work_items.some(item => item.step_id !== undefined)
+  const readOnly = (detail.envelope ?? plan.execution)?.tools.includes('native-read-only')
   const steps: DrawerPlanStep[] = plan.steps.map((step, i) => {
     const stepIndex = i + 1
     // Legacy live responses are ordered by the host. Never align historical versions by position.
@@ -171,7 +171,7 @@ export function buildDrawerPlanSteps(detail?: TaskGroupDetail, profiles?: AgentP
       dependsOnLabels: step.depends_on.map(depId => idToIndex.has(depId) ? `#${idToIndex.get(depId)}` : depId),
       inputFiles: step.input_files,
       outputFiles: step.output_files,
-      writePaths: step.write_paths,
+      writePaths: writePaths(step, readOnly),
       reuseArtifactIds: step.reuse_artifact_ids,
       referenceArtifactIds: step.reference_artifact_ids,
       references: step.references,
@@ -207,6 +207,19 @@ export function buildDrawerPlanSteps(detail?: TaskGroupDetail, profiles?: AgentP
     })
   }
   return steps
+}
+
+/** Use the live task snapshot. A stale tab or a disconnected host must never keep charging time. */
+function ConversationTimer({ time }: { time: TaskGroupDetail['work_time'] }) {
+  const seconds = Math.floor((time?.elapsed_ms ?? 0) / 1000)
+  const known = time && Number.isFinite(seconds) && seconds >= 0 && (!time.partial || time.elapsed_ms > 0 || time.active)
+  const value = known ? [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+    .map(part => String(part).padStart(2, '0')).join(':') : '—'
+  const hint = !known ? '工作用时记录不完整' : '工作用时仅累计有 Agent 工作的时段，并行只计一次。暂停、受阻和等待时不计时。'
+    + (time.partial ? '部分历史记录不完整，仅显示可确认的用时。' : '')
+  return <span className="fc-approval-pill fc-plan-timer" role="timer" aria-label={`工作用时 ${value}`} title={hint}>
+    <Icon name="clock" size={14} />{value}
+  </span>
 }
 
 function TaskPlanModal({ open, detail, scopeTitle, steps, focusStepId, onClose }: {
@@ -249,6 +262,7 @@ function TaskPlanModal({ open, detail, scopeTitle, steps, focusStepId, onClose }
         <div className="fc-approval-bar-pills">
           <span className="fc-approval-pill is-primary">计划 v{plan.revision}</span>
           <span className="fc-approval-pill">{detail.progress?.uncertain ? '整体进度待核对 · 本轮' : '进度'} {completedCount} / {plan.steps.length}</span>
+          <ConversationTimer time={detail.work_time} />
           <span className={'fc-approval-pill' + (hasVerifier ? ' is-verified' : '')}>{hasVerifier ? '已安排独立验收' : '未安排独立验收'}</span>
           {createdText && <span className="fc-approval-pill">生成于 {createdText}</span>}
         </div>
@@ -259,7 +273,7 @@ function TaskPlanModal({ open, detail, scopeTitle, steps, focusStepId, onClose }
       <PlanHistory detail={detail} />
       <ol ref={listRef} className="fc-plan-modal-steps" aria-label="工作计划步骤">
         {steps.map(step => <li
-          key={step.id}
+          key={plan.id + ':' + step.id}
           data-plan-step={step.id}
           data-work-color={(step.index - 1) % 6}
           data-focused={focusStepId === step.id || undefined}
@@ -267,39 +281,30 @@ function TaskPlanModal({ open, detail, scopeTitle, steps, focusStepId, onClose }
           <details open={step.tone !== 'done' || focusStepId === step.id || plan.changes?.changed.includes(step.id) || detail.pending_plan?.changes?.changed.includes(step.id)}>
           <summary className="fc-plan-modal-step-head">
             <span className="fc-drawer-plan-index"><i aria-hidden="true" />#{step.index}</span>
-            <strong>{step.phase && step.phase + ' · '}{step.title}</strong>
+            <span className="fc-step-title">{step.phase && <small>{step.phase}</small>}<strong>{step.title}</strong></span>
             <span className="fc-drawer-plan-status" data-tone={step.tone}>{step.status}</span>
           </summary>
-          <p className="fc-plan-modal-step-meta">
-            {step.assignee ? `${step.assignee} · ${roleName(step.role)}` : roleName(step.role)}
-            {!step.supplement && ` · ${step.id}`}
-            {step.dependsOnLabels.length > 0 ? ` · 依赖 ${step.dependsOnLabels.join('、')}` : ' · 无前置依赖'}
-            {step.attempts > 0 && ` · 第 ${step.attempts} 次执行`}
-            {step.resumption && ' · ' + step.resumption}
-            {step.supplement && ' · 补验，不计入总体步骤数'}
-            {plan.changes && !step.supplement && (plan.changes.changed.includes(step.id) ? ' · 本版调整' :
-              plan.changes.preserved.includes(step.id) ? ' · 保留' : ' · 关联下游')}
+          <p className="fc-plan-modal-step-meta fc-step-meta">
+            <span>{step.assignee && <><strong>{step.assignee}</strong> · </>}{roleName(step.role)}</span>
+            <span>{step.dependsOnLabels.length > 0 ? `依赖 ${step.dependsOnLabels.join('、')}` : '无前置依赖'}</span>
+            {(step.attempts > 0 || step.resumption) && <span>{[step.attempts > 0 && `第 ${step.attempts} 次执行`, step.resumption].filter(Boolean).join(' · ')}</span>}
+            {step.supplement && <span>补验，不计入总体步骤数</span>}
+            {plan.changes && !step.supplement && <span>{plan.changes.changed.includes(step.id) ? '本版调整' :
+              plan.changes.preserved.includes(step.id) ? '保留' : '关联下游'}</span>}
+            {!step.supplement && <code title="步骤 ID">ID {step.id}</code>}
           </p>
           {detail.delivery?.stages?.filter(s => s.ticket_id === step.ticket).map(s => <p key={s.ticket_id} className="fc-plan-modal-io">
             验收结论 · {stageLabels[s.conclusion]} · {s.reason}{!detail.delivery?.manifest?.master_decision && s.next && ' · ' + s.next}</p>)}
           {detail.task.blocked_items?.filter(h => h.ticket_id === step.ticket).map(h => <p key={h.kind} className="fc-plan-modal-wait">{h.reason} · {h.resume_when}</p>)}
           {detail.delivery?.artifacts.filter(a => a.ticket_id === step.ticket).map(a => <p key={a.id} className="fc-plan-modal-io">
             {a.name} · v{a.revision} · {currentDeliveryArtifacts(detail.delivery).some(f => f.id === a.id) ? '当前成果' : '历史成果'} · {a.id}</p>)}
-          <p className="fc-plan-modal-acceptance fc-preserve"><span>验收标准：</span>{step.acceptance}</p>
-          {step.inputFiles && step.inputFiles.length > 0 && <p className="fc-plan-modal-io">
-            <span>输入文件：</span>{step.inputFiles.map(file => `${file.path}（来自 ${file.from_step}）`).join('、')}
-          </p>}
+          <StepAcceptance text={step.acceptance} />
           <StepArtifacts delivery={detail.delivery} reused={step.reuseArtifactIds} references={step.referenceArtifactIds} />
-          {step.outputFiles && step.outputFiles.length > 0 && <p className="fc-plan-modal-io">
-            <span>预期输出：</span>{step.outputFiles.join('、')}
-          </p>}
-          {step.writePaths && step.writePaths.length > 0 && <p className="fc-plan-modal-io">
-            <span>写入范围：</span>{step.writePaths.join('、')}
-          </p>}
           {step.fileWait && <p className="fc-plan-modal-wait" role="status">文件排队：{step.fileWait}</p>}
-          {step.ticket && <WorkerSession detail={detail} ticket={step.ticket} />}
+          <StepFiles inputFiles={step.inputFiles} outputFiles={step.outputFiles} writePaths={step.writePaths} />
+          {step.ticket && <WorkerSession detail={detail} ticket={step.ticket} planStatus={step.status} />}
           {step.report && <details className="fc-plan-modal-report">
-            <summary>查看内部执行报告</summary>
+            <summary><Icon name="file" />内部执行报告</summary>
             <p className="fc-preserve">{step.report}</p>
           </details>}
           {step.ticket && step.attempts > 0 && <StepHistory detail={detail} ticket={step.ticket} />}
@@ -495,6 +500,8 @@ function MemberTelemetry({ member, scopeId, scopeTitle, scopeLabel = '任务', o
             <small>{counts?.reasoning_output_tokens !== undefined ? `含推理 ${fmt(counts.reasoning_output_tokens)}` : '含正文与推理'}</small>
           </div>
         </div>
+        {telemetry?.metrics && <p className="fc-field-note">新增用户输入 {telemetry.metrics.new_user_inputs ?? '未知'} · 工具调用 {telemetry.metrics.tool_calls ?? '未知'} · 模型请求 {telemetry.metrics.model_requests ?? '未知'}
+          <br />首轮回执 {telemetry.metrics.first_ms === null ? '未知' : telemetry.metrics.first_ms + ' ms'} · 累计调用耗时 {telemetry.metrics.elapsed_ms === null ? '未知' : telemetry.metrics.elapsed_ms + ' ms'}</p>}
         {unreported > 0 && <p className="fc-field-note">有 {unreported} 次调用未完整返回 Token 用量。总数包含已上报的部分，缺失的用量未估算。</p>}
       </section>
 
@@ -657,7 +664,8 @@ export function MemberListDrawer({ open, scopeId, scopeTitle, members, scopeLabe
   </>
 }
 
-export function HybridContextDrawer({ open, scopeId, scopeTitle, profiles, detail, participants, masterStatus, conversation = false, toolEvents = [], onReference, tabRequest }: {
+export function HybridContextDrawer({ open, scopeId, scopeTitle, profiles, detail, participants, nativeChildren, masterStatus, conversation = false, toolEvents = [], onReference, tabRequest }: {
+  nativeChildren?: import('../cluster/model.ts').ClusterEvent[]
   open: boolean
   scopeId: string
   scopeTitle?: string
@@ -716,6 +724,7 @@ export function HybridContextDrawer({ open, scopeId, scopeTitle, profiles, detai
 
       {tab === 'members' && <div className="fc-drawer-body" role="tabpanel" aria-label="团队成员列表">
         <DrawerMemberList members={members} usage={memberUsage.data?.agents} onSelect={setSelected} />
+        <NativeChildren events={nativeChildren ?? detail?.events} />
         {showTaskPlan && detail && <DrawerTaskPlan detail={detail} steps={planSteps} onOpenPlan={focusStepId => setPlanModal({ open: true, focusStepId })} />}
       </div>}
 

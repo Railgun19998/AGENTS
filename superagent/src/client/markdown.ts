@@ -22,10 +22,12 @@ export function linkify(text: string): Inline[] {
 export function isLocalFileLink(url: string): boolean {
   return /^file:\/\/(?:\/|localhost\/)/i.test(url) || /^[a-z]:[\\/]/i.test(url)
 }
-export function inlines(text: string): Inline[] {
+export function inlines(text: string, staticText = false): Inline[] {
   return text.split(/(\*\*[^*]+\*\*|`[^`]+`|!\[[^\]]*\]\([^\s)]+\)|\[[^\]]+\]\((?:<[^<>\n]+>|(?:[^()\n]|\([^()\n]*\))+)\)|\\\([^\n]+?\\\)|(?<![\\$])\$(?![\s$])[^$\n]*?[^\s$\n]\$(?!\d))/).flatMap((part): Inline[] => {
     if (/^\*\*[^*]+\*\*$/.test(part)) return [{ kind: 'bold', text: part.slice(2, -2) }]
     if (/^`[^`]+`$/.test(part)) return [{ kind: 'code', text: part.slice(1, -1) }]
+    // Preserve image syntax, links and bare URLs verbatim in read-only plan text.
+    if (staticText) return [{ kind: 'text', text: part }]
     const image = /^!\[([^\]]*)\]\(([^\s)]+)\)$/.exec(part)
     if (image) return [{ kind: 'image', text: image[1]!, url: image[2]! }]
     if (part.startsWith('\\(') && part.endsWith('\\)')) return [{ kind: 'math', text: part.slice(2, -2) }]

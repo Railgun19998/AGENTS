@@ -188,12 +188,15 @@ export function serveAgy(scenario, args, auditPath) {
       if (scenario === 'rpc-error') { send({ id: message.id, error: { code: -32603, message: 'secret=never-expose' } }); return }
       if (scenario === 'malformed') { process.stdout.write('not JSON\n'); return }
       if (scenario === 'mode-drift') { update({ sessionUpdate: 'current_mode_update', currentModeId: 'auto' }); return }
-      update({ sessionUpdate: 'tool_call', toolCallId: 'read-1', kind: 'read', title: 'Read fixture' })
+      update({ sessionUpdate: 'tool_call', toolCallId: 'read-1', name: 'read_file', kind: 'read', title: 'Read fixture', status: 'in_progress' })
+      update({ sessionUpdate: 'tool_call_update', toolCallId: 'read-1', status: 'completed', rawOutput: 'synthetic read' })
       if (scenario === 'worker-agent-event') {
         update({ sessionUpdate: 'tool_call', toolCallId: 'agent-1', kind: 'other', name: 'invoke_subagent', title: 'Ask member' })
         return
       }
       if (['approval', 'denied', 'denied-sensitive', 'missing-once', 'cancel', 'foreign-permission', 'read-only', 'worker-agent-request', 'worker-read'].includes(scenario)) {
+        if (scenario === 'approval') update({ sessionUpdate: 'tool_call', toolCallId: 'command-1', name: 'run_command',
+          kind: 'execute', status: 'pending', rawInput: { CommandLine: 'Write-Output fixture' } })
         audit('permission-request')
         send({ id: 'permission-1', method: 'session/request_permission', params: {
           sessionId: scenario === 'foreign-permission' ? 'wrong' : sessionId,

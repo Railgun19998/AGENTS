@@ -1,0 +1,124 @@
+import { afterEach, expect, it, vi } from 'vitest'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { CodexReasoner } from '../src/executor/adapters/codex-reasoner.ts'
+import type { NativeSession } from '../src/executor/adapters/native-session.ts'
+import { NativeSessionUnavailable } from '../src/executor/adapters/native-session.ts'
+import type { InvestigationTools } from '../src/cluster/investigation-tools.ts'
+import { codexTools } from '../src/executor/adapters/codex-tools.ts'
+
+const directories: string[] = []
+afterEach(() => {
+  vi.restoreAllMocks()
+  for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true })
+})
+
+function harness(scenario: string) {
+  const directory = mkdtempSync(join(tmpdir(), 'agents-codex-tools-'))
+  directories.push(directory)
+  const reasoner = new CodexReasoner({ binary: process.execPath, prefix: [resolve('tests/fixtures/codex-tools-server.mjs'), scenario], timeout_ms: 9000 })
+  const abort = new AbortController()
+  const execute = vi.fn<InvestigationTools['execute']>(async (_name, args) => ({ value: (args as any).path + '-checked' }))
+  const confirm = vi.fn<NonNullable<InvestigationTools['confirm']>>()
+  const tools: InvestigationTools = { identity: 'fixture',
+    definitions: [{ name: 'project_read', description: 'guarded read',
+      parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false } }],
+    execute, confirm, child() { return { ...tools } } }
+  const session: NativeSession = {
+    directory, no_subagents: true, permission_mode: 'ask', network_access: false, event: vi.fn(), request: vi.fn(async () => ({ decision: 'decline' })),
+    ...(scenario.startsWith('formal') ? { formal_worker: true, read_only: false } : { read_only: true, purpose: 'master_readonly', investigation_tools: tools }),
+  }
+  const configuration = { runtime: { version: 1, path: '', model: 'fixture-model', api_key_env: '' },
+    agent: { id: 'researcher', version: 1, role: 'researcher' as const, name: '研究', description: '', runtime: 'codex_app_server' as const,
+      model: 'fixture-model', enabled: true, agent_md: '', skills: [], prompts: [] }, on_token_usage: vi.fn() }
+  return { directory, execute, confirm, session, tools, configuration, abort, reasoner,
+    run: () => reasoner.run('researcher', 'self', {}, abort.signal, configuration, session) }
+}
+
+it('advertises only the scoped read functions and rejects injected delegation definitions', () => {
+  const h = harness('investigate')
+  expect(h.reasoner.capabilities).not.toHaveProperty('native_delegation')
+  expect([...codexTools(h.session).names]).toEqual(['project_read'])
+  expect(codexTools(harness('formal').session).dynamicTools).toEqual([])
+  h.tools.definitions.push({ ...h.tools.definitions[0]!, name: 'delegate_agent' })
+  expect(() => codexTools(h.session)).toThrow('动态工具名称冲突')
+})
+it.each(['formal', 'investigate'])('ignores stale delegation callbacks without disturbing %s tools', async scenario => {
+  const h = harness(scenario)
+  const reserve = vi.fn(), child = vi.fn()
+  Object.assign(h.session, { native_delegation: {
+    policy: { version: 1, enabled: true, max_depth: 1, max_children: 2, read_only: true }, reserve },
+    child_investigation_tools: child })
+  const result = await h.run()
+  expect(result.output).toEqual({ summary: scenario === 'formal' ? 'ready' : 'self-checked' })
+  expect(reserve).not.toHaveBeenCalled()
+  expect(child).not.toHaveBeenCalled()
+})
+it.each(['formal-stale', 'investigate-stale'])('rejects an obsolete delegation request before any dispatch (%s)', async scenario => {
+  const h = harness(scenario)
+  if (scenario === 'formal-stale') h.session.resumed_thread = 'formal-thread'
+  await expect(h.run()).rejects.toThrow(/动态工具未授权|隔离调查出现未获授权/)
+  expect(h.execute).not.toHaveBeenCalled()
+  expect(h.session.request).not.toHaveBeenCalled()
+  expect(vi.mocked(h.session.event).mock.calls.filter(([type]) => type === 'session.started')).toHaveLength(1)
+})
+it('resumes a formal thread without registering a delegation function', async () => {
+  const h = harness('formal')
+  h.session.resumed_thread = (await h.run()).thread_id
+  const result = await h.run()
+  expect(result.thread_id).toBe(h.session.resumed_thread)
+  expect(result.output).toEqual({ summary: 'ready' })
+})
+it('cancels an in-flight investigation without starting another process', async () => {
+  const h = harness('cancel')
+  h.session.event = vi.fn(type => { if (type === 'session.turn') h.abort.abort() })
+  await expect(h.run()).rejects.toThrow('取消')
+  expect(vi.mocked(h.session.event).mock.calls.filter(([type]) => type === 'session.started')).toHaveLength(1)
+  expect(h.execute).not.toHaveBeenCalled()
+})
+it('cannot restore ephemeral investigation state from disk or a replacement process', async () => {
+  const h = harness('cold')
+  h.session.resumed_thread = 'stale'
+  await expect(h.run()).rejects.toBeInstanceOf(NativeSessionUnavailable)
+  expect(h.session.event).not.toHaveBeenCalled()
+  expect(h.execute).not.toHaveBeenCalled()
+})
+it('executes a duplicate function call once and confirms the exact recipient', async () => {
+  const h = harness('repeated'), result = await h.run()
+  expect(result.output).toEqual({ summary: 'self-checked' })
+  expect(h.execute).toHaveBeenCalledExactlyOnceWith('project_read', { path: 'self' }, result.thread_id)
+  expect(h.confirm).toHaveBeenCalledWith(result.thread_id)
+})
+it.each(['no-isolation', 'foreign', 'conflict', 'fabricated', 'blocked-subAgentActivity', 'blocked-collabAgentToolCall', 'blocked-commandExecution'])(
+  'rejects missing isolation, foreign tool scope or unmanaged activity without an approval fallback (%s)', async scenario => {
+    const h = harness(scenario)
+    await expect(h.run()).rejects.toThrow(/隔离|轮次不匹配|编号冲突|未经授权的子运行|回执与实际调用不匹配/)
+    expect(h.execute).toHaveBeenCalledTimes(scenario === 'conflict' ? 1 : 0)
+    expect(h.session.request).not.toHaveBeenCalled()
+  })
+it('blocks a report before collecting a pending investigation function', async () => {
+  const h = harness('premature')
+  h.execute.mockImplementationOnce(() => new Promise(resolve => setTimeout(() => resolve({ value: 'delayed' }), 250)))
+  await expect(h.run()).rejects.toThrow('尚有未收取')
+})
+
+const loopbackBinary = process.env.AGENTS_CODEX_LOOPBACK_BINARY
+it('releases the process if authorization is revoked at the starting receipt', async () => {
+  const { ResidentCli } = await import('../src/executor/adapters/resident-cli.ts')
+  const close = vi.spyOn(ResidentCli.prototype, 'close')
+  const h = harness('investigate')
+  h.session.submission = state => { if (state === 'starting') throw new Error('scope revoked') }
+  await expect(h.run()).rejects.toThrow('scope revoked')
+  expect(h.execute).not.toHaveBeenCalled()
+  expect(close).toHaveBeenCalledTimes(1)
+  const cli = close.mock.contexts[0]
+  if (!(cli instanceof ResidentCli)) throw new Error('missing owned CLI instance')
+  expect(cli.child.exitCode != null || cli.child.signalCode != null).toBe(true)
+})
+
+if (loopbackBinary) it.each(['read', 'denied', 'cancel', 'formal-resume', 'warm'] as const)('real Codex CLI with a local Responses fixture (%s)', async scenario => {
+  const { verifyCodexLoopback } = await import('./fixtures/codex-loopback.ts')
+  const h = harness(scenario)
+  await verifyCodexLoopback(h.directory, loopbackBinary, h.configuration, scenario)
+}, 35000)

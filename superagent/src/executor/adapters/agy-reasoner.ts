@@ -11,6 +11,7 @@ import { runtimeEnvironment } from '../../cluster/network.ts'
 import { runtimeEntry } from '../../cluster/runtime-entry.ts'
 import { executionInstructions, nativePrompt, nativeRuleIdentity } from './native-session.ts'
 import { SINGLE_AGENT_INSTRUCTIONS } from './single-agent.ts'
+import { investigationCapability, markInvestigation } from '../../cluster/investigation-tools.ts'
 import { acquireAgyRules } from './agy-rule-cache.ts'
 import { attachmentImages, attachmentText, rejectImages } from '../../cluster/attachments.ts'
 import { agyProfile } from './agy-tool-policy.ts'
@@ -49,7 +50,7 @@ export function agySchemaDiagnostic() {
 
 /** Strict text agent with a native finish-only tool list. */
 export class AgyReasoner implements Reasoner {
-  readonly capabilities = { steer: 'next_turn', intermediate: 'native', attribution: 'unknown', streaming: false } as const
+  readonly capabilities = { steer: 'next_turn', intermediate: 'native', attribution: 'unknown', streaming: false, investigation: investigationCapability(this.run) } as const
   readonly supportsSteering = true
   constructor(private readonly options: { directory?: string; binary?: string; prefix?: string[]; timeout_ms?: number; startup_timeout_ms?: number; idle_timeout_ms?: number; environment?: ProjectEnvironment } = {}) {}
   async run(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal, configuration?: ReasoningConfiguration,
@@ -272,3 +273,4 @@ export class AgyReasoner implements Reasoner {
     } finally { if (!transferred) await pinned.close() }
   }
 }
+markInvestigation(AgyReasoner.prototype.run)

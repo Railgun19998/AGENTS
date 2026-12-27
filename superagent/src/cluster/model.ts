@@ -135,7 +135,11 @@ export interface ExecutionScope {
   network_access?: boolean
   environment?: ProjectEnvironment
 }
-export interface ExecutionBinding { step_id: string; configuration: import('./configuration-model.ts').ReasoningConfiguration }
+export interface ExecutionBinding {
+  step_id: string; configuration: import('./configuration-model.ts').ReasoningConfiguration
+  /** Absent in historical approvals. Never infer permission from the current runtime or role. */
+  native_delegation?: import('./native-delegation.ts').DelegationPolicy
+}
 export interface ExecutionEnvelope extends ExecutionScope {
   id: string; task_group_id: string; plan_hash: string; hash: string; created_at: string
   bindings?: ExecutionBinding[]
@@ -146,6 +150,7 @@ export interface StageApproval {
 }
 export interface ExecutionGrant {
   id: string; task_group_id: string; approval_id: string; plan_hash: string; envelope_hash: string; scope: ExecutionScope
+  native_delegation?: { step_id: string; policy: import('./native-delegation.ts').DelegationPolicy }[]
   created_at: string; revoked_at?: string
 }
 export interface ExecutionDiagnostic {
@@ -213,6 +218,8 @@ export interface TaskGroup {
 }
 export interface ClusterEvent {
   seq: number; task_group_id: string; type: string; at: string; version: number; data: Record<string, unknown>
+  /** Only the host operation that advanced the task version supplies this marker. */
+  version_impact?: 'display' | 'schedule' | 'work_item' | 'execution'
 }
 export interface WorkerParticipation {
   agent_id: string; agent_name: string; role: AgentRole; ticket_id: string; index: number; title: string
@@ -229,6 +236,8 @@ export function resumptionLabel(state: unknown): string {
   }
 }
 export interface TaskGroupDetail {
+  /** Union of Agent work intervals in this conversation, including any currently running interval. */
+  work_time?: { elapsed_ms: number; active: boolean; partial?: true }
   worker_sessions?: import('./worker-session-status.ts').WorkerSessionStatus[]
   progress?: import('./plan-history.ts').PlanProgress
   pending_plan?: PlanRevision
@@ -298,7 +307,7 @@ export interface TaskMessage {
   invited_meeting_topic?: string
   /** A denied request is separate from a committed control, even if the chat reply succeeded. */
   control_rejection?: { action: 'resume'; code: string; reason: string; version: number; host_receipt?: boolean }
-  control?: { action: 'deliver' | 'deliver_with_issues' | 'rework_steps' | 'dispatch_verification' | 'replan' | 'resume' | 'pause' | 'stop' | 'approve_plan' | 'approve_plan_and_execution' | 'approve_execution' | 'reject_plan' | 'reject_execution' | 'approve_delivery' | 'reject_delivery'; version: number; planning_id?: string; fresh_ticket_ids?: string[] }
+  control?: { action: 'deliver' | 'deliver_with_issues' | 'rework_steps' | 'dispatch_verification' | 'replan' | 'resume' | 'pause' | 'stop' | 'approve_plan' | 'approve_plan_and_execution' | 'approve_execution' | 'reject_plan' | 'reject_execution' | 'approve_delivery' | 'reject_delivery'; version: number; planning_id?: string; fresh_ticket_ids?: string[]; review_ticket_ids?: string[] }
 }
 interface CompletePlan extends PlanBusiness { revision_request?: RevisionRequest; steps: PlanStep[]; execution?: ExecutionScope }
 export type SavePlan = Versioned & (CompletePlan | (PlanBusiness & {

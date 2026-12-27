@@ -4,9 +4,9 @@ import { delegationTool } from '../src/executor/adapters/single-agent.ts'
 
 it.each([false, true])('keeps chat tools independent of delegation, network=%s', network_access => {
   const tools = agyTools({ read_only: false, network_access })
-  expect(tools).toEqual(['read_file', 'list_dir', 'grep_search', 'find_by_name',
+  expect(tools).toEqual(['read_file',
     'edit_file', 'write_to_file', 'run_command', 'command_status', 'send_command_input',
-    ...network_access ? ['generate_image', 'read_url_content', 'search_web'] : []])
+    ...network_access ? ['generate_image', 'search_web'] : []])
   const profile = agyProfile('fixture', tools, 'synthetic')
   expect(profile).toContain('excludeDefaultComponents: true')
   expect(profile).toContain('commandExecutionPolicy: sandbox')
@@ -14,10 +14,24 @@ it.each([false, true])('keeps chat tools independent of delegation, network=%s',
   expect(profile).toContain('inheritMcp: false')
   expect(profile).not.toMatch(/invoke_subagent|send_message|teamwork|run_workflow|hooks|call_mcp_tool|browser/)
   const read = agyTools({ read_only: true, network_access })
+  expect(read).toEqual(['read_file', ...network_access ? ['search_web'] : []])
   for (const name of ['edit_file', 'write_to_file', 'run_command', 'send_command_input', 'generate_image']) expect(read).not.toContain(name)
   expect(agyProfile('fixture', read, 'test')).toContain('commandExecutionPolicy: off')
   const masterRead = agyTools({ purpose: 'master_readonly', read_only: false, network_access })
-  expect(masterRead).not.toContain('generate_image')
+  expect(masterRead).toEqual(['read_file', ...network_access ? ['search_web'] : []])
+})
+
+it.each([undefined, true] as const)('never restores retired lookups or grants MCP implicitly, agy_search=%s', agy_search => {
+  const tools = agyTools({ read_only: true, network_access: false, agy_search })
+  expect(tools).toEqual(['read_file'])
+  const isolated = agyProfile('fixture', tools, 'test')
+  expect(isolated).toContain('mcpServers: []')
+  const hybrid = agyProfile('fixture', tools, 'test', ['agents_read'])
+  expect(hybrid).toContain('mcpServers: [agents_read]')
+  for (const profile of [isolated, hybrid]) {
+    expect(profile).toContain('tools: [read_file]')
+    expect(profile).not.toMatch(/list_dir|find_by_name|grep_search|project_|invoke_subagent/)
+  }
 })
 
 it('keeps generate_image outside delegationTool guards', () => {

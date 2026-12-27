@@ -15,12 +15,15 @@ import { condaRuntimeIdentity, spawnEnvironment } from './environment-process.ts
 import { BeforePromptFailure, BeforePromptTimeout, NativeProviderFailure, NativeSessionMismatch, NativeSessionUnavailable, missingNativeSession, NATIVE_SAFETY_INSTRUCTIONS, inlineDelivery, nativePrompt, nativeRuleIdentity, type NativeSession } from './native-session.ts'
 import { agyStartupLogDisconnected, isAgyConfigDisconnect } from './agy-startup-log.ts'
 import { acquireAgyRules, type RuleLease } from './agy-rule-cache.ts'
-import { AgyProfileError, agyProfile, agyTools } from './agy-tool-policy.ts'
+import { AgyProfileError, agyProfile, agyScopedProfile, agyTools } from './agy-tool-policy.ts'
+import { investigationServer, openInvestigationMcp } from './investigation-mcp.ts'
+import { agyMcpReceipts, agyToolFields, mcpFrame } from './agy-tool-receipts.ts'
 import { attachmentImages, attachmentText, AttachmentError } from '../../cluster/attachments.ts'
 import { delegationTool, workerDelegationTool } from './single-agent.ts'
 import { outputParser } from './visible-output.ts'
 import { OutputFormat } from './output-format.ts'
 import { nativeMessageText, reportAssistantText, reportProgress, reportThoughtBoundary } from '../../cluster/progress-broadcast.ts'
+import { excludeWait } from '../../cluster/work-time.ts'
 /** Represents a rejected AGY protocol request. */
 class AgyRpcRejection extends NativeProviderFailure {}
 
@@ -68,13 +71,16 @@ const configBackoffMs = [500, 1000, 2000] as const
 
 /** Single-agent sessions use explicit tools. Formal workers retain their native policy. */
 async function pinnedAgent(instructions: string, session: NativeSession, base: string | undefined, signal: AbortSignal, configuration?: ReasoningConfiguration) {
-  if (session.no_subagents) {
+  if (agyScopedProfile(session)) {
     const tools = agyTools(session)
     const cwd = session.environment?.kind === 'docker' ? session.environment.directory : session.directory
-    const prefix = session.purpose === 'master_readonly' ? 'cluster-read-' : 'cluster-chat-'
+    const prefix = session.purpose === 'master_readonly' ? 'cluster-read-' : session.formal_worker ? 'cluster-worker-' : 'cluster-chat-'
     // Keep the agent name stable for session/load. The immutable lease still hashes the whole body.
     const name = prefix + createHash('sha256').update(JSON.stringify([cwd, tools, nativeRuleIdentity(configuration, session)])).digest('hex').slice(0, 24)
-    const content = agyProfile(name, tools, instructions + '\n文件工具使用绝对路径。工作目录为 ' + JSON.stringify(cwd) + '。')
+    const content = agyProfile(name, tools, session.investigation_tools ? instructions
+      : instructions + '\n文件工具使用绝对路径。工作目录为 ' + JSON.stringify(cwd) + '。' +
+        (session.agy_lookup ? '目录、文件名和正文检索分别使用 agents_read 的 project_list、project_find、project_search。仅这些函数使用项目相对路径，根目录为 .，共 8 次。读取文件仍用 read_file。' : ''),
+    (session.investigation_tools ?? session.agy_lookup)?.definitions.length ? [investigationServer] : [])
     const lease = await acquireAgyRules(base, nativeRuleIdentity(configuration, session), { [`.agents/agents/${name}.md`]: content }, signal, session)
     return { ...lease, profile: name }
   }
@@ -136,7 +142,7 @@ export async function agyNative(input: string, schema: Record<string, unknown>, 
           throw new BeforePromptFailure(message + history + (wait === undefined ? '' : '剩余时间不足。') + '请检查网络或代理。', 'config_disconnect')
         reportProgress(configuration, { kind: 'progress', state: 'completed',
           text: message + `${wait / 1000} 秒后进行第 ${attempt}/${configBackoffMs.length} 次启动重试。` })
-        await delay(wait, undefined, { signal })
+        await excludeWait(configuration, () => delay(wait, undefined, { signal }))
         session = { ...session, resumed_thread: error.thread }
         continue
       }
@@ -162,19 +168,21 @@ async function attemptNative(input: string, schema: Record<string, unknown>, sig
     ? options.instructions ?? NATIVE_SAFETY_INSTRUCTIONS : [NATIVE_SAFETY_INSTRUCTIONS, options.instructions].filter(Boolean).join('\n\n')
   let transferred = false
   let pinned: (RuleLease & { profile?: string }) | undefined
+  const mcp = await openInvestigationMcp(session, signal)
   try {
     pinned = options.tool_free ? await options.tool_free.acquire() : await pinnedAgent(instructions, session, options.directory, signal, configuration)
     signal.throwIfAborted()
     const remaining = Math.floor(deadline - performance.now())
     if (remaining <= 0) throw new Error('原生 AGY 准备会话时已达总时限，未发送本轮内容。')
     return await runPinned(input, schema, signal, configuration, session, { ...options, timeout_ms: remaining }, observe,
-      instructions, pinned, mode, full, nativeMode, binary, attempt, () => { transferred = true })
-  } finally { if (!transferred) await pinned?.close() }
+      instructions, pinned, mode, full, nativeMode, binary, attempt, () => { transferred = true }, mcp)
+  } finally { mcp?.close(); if (!transferred) await pinned?.close() }
 }
 /** The outer lease guard covers setup failures before a native process has been created. */
 async function runPinned(input: string, schema: Record<string, unknown>, signal: AbortSignal, configuration: ReasoningConfiguration | undefined,
   session: NativeSession, options: Parameters<typeof agyNative>[5], observe: Parameters<typeof agyNative>[6], instructions: string,
-  pinned: RuleLease & { profile?: string }, mode: string, full: boolean, nativeMode: string, binary: string, attempt: number, transfer: () => void) {
+  pinned: RuleLease & { profile?: string }, mode: string, full: boolean, nativeMode: string, binary: string, attempt: number, transfer: () => void,
+  mcp?: Awaited<ReturnType<typeof openInvestigationMcp>>) {
   const investigation = session.purpose === 'master_readonly'
   const delivery = nativePrompt(configuration, session.resumed_thread, instructions, schema, {
     purpose: configuration?.prompt_purpose, mode: configuration?.mode, visible: !!configuration?.visible_output,
@@ -187,7 +195,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
   const prefix = options.tool_free?.prefix(pinned.directory) ?? options.prefix ?? []
   const startedAt = Date.now()
   const lease = await useNativeRuntime(configuration, 'agy-acp',
-    [binary, prefix, pinned.key, pinned.directory, agent, inputDirs, nativeMode, instructions], signal, session.resumed_thread, () => {
+    [binary, prefix, pinned.key, pinned.directory, agent, inputDirs, nativeMode, instructions, mcp?.config], signal, session.resumed_thread, () => {
       const child = spawnEnvironment(binary, [...prefix, 'acp', '--add-dir', pinned.directory, ...agent ? ['--agent', agent] : [],
         ...inputDirs, ...full ? ['--dangerously-skip-permissions'] : ['--sandbox']],
         { cwd: session.directory, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: runtimeEnvironment(configuration?.proxy) }, session.environment)
@@ -198,8 +206,13 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
   })
   const conn = lease.resource, { child, lines } = conn
   let retain = false
-  let bytes = 0, thread = session.resumed_thread ?? '', prompting = false, terminal = false, answer = '', messageId = ''
+  let bytes = 0, thread = session.resumed_thread ?? '', turnId = '', prompting = false, terminal = false, answer = '', messageId = ''
   const investigationKinds = new Set(session.network_access ? ['read', 'think', 'search'] : ['read', 'think'])
+  const forbiddenDelegation = (tool: Record<string, any>) =>
+    [tool.name ?? tool.title ?? tool.kind, tool.name === 'call_mcp_tool' ? tool.rawInput?.ToolName : undefined]
+      .some(name => session.formal_worker && workerDelegationTool(name) || session.no_subagents && delegationTool(String(name ?? '')))
+  const controlled = (tool: Record<string, any>) => !!session.investigation_tools || mcpFrame(tool) ||
+    !!session.agy_search && /^(?:list_dir|find_by_name|grep_search)$/.test(tool.name ?? '')
   const policyFailure = () => {
     options.on_guard_violation?.()
     if (prompting) return new Error('AGY 返回了超出当前授权范围的工具调用，已停止处理，未自动重试。')
@@ -289,6 +302,15 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
       else session.event(type, data)
     } catch { fail('原生 AGY 事件保存失败，已停止调用。') }
   }
+  const rejectReceipt = (tool?: Record<string, any>) => {
+    if (terminal) return
+    // A refused or orphaned call must never look like an empty, safe turn.
+    record('native.tool', { thread_id: thread, turn_id: turnId, name: !tool || mcpFrame(tool) ? 'call_mcp_tool' : 'unverified', kind: 'execute',
+      toolCallId: typeof tool?.toolCallId === 'string' ? tool.toolCallId : undefined,
+      sessionUpdate: tool?.sessionUpdate, status: 'failed', result_type: 'unverified' })
+    fail(policyFailure())
+  }
+  const receipts = mcp && agyMcpReceipts(session, signal, rejectReceipt)
   conn.listen(lines, 'line', line => {
     if (terminal) return
     bytes += Buffer.byteLength(line)
@@ -318,20 +340,25 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
         if (terminal || signal.aborted) return
         denied ||= !accepted
         if (!accepted) {
-          const operation = JSON.stringify({ tool: tool.name ?? tool.title ?? tool.kind, arguments: tool.rawInput ?? {}, locations: tool.locations ?? [] },
+          const privateInput = controlled(tool) || tool.name === 'read_file'
+          const details = privateInput ? {} : { arguments: tool.rawInput ?? {}, locations: tool.locations ?? [] }
+          const toolName = privateInput ? tool.name : tool.name ?? tool.title ?? tool.kind
+          const operation = JSON.stringify({ tool: toolName, ...details },
             (key, value) => /authorization|api.?key|password|secret|access.?token/i.test(key) ? '[redacted]' : value)
           denialSummary = `原因：${reason}\n操作：${operation.slice(0, 4000)}`
           record('permission.rejected', { native_request_id: String(message.id), tool_call_id: tool.toolCallId,
-            tool: tool.name ?? tool.title ?? tool.kind, kind: tool.kind, arguments: tool.rawInput ?? {}, locations: tool.locations ?? [], reason })
+            tool: toolName, kind: tool.kind, ...details, reason })
         }
         const option = accepted ? once : reject
         send({ id: message.id, result: { outcome: option ? { outcome: 'selected', optionId: option.optionId } : { outcome: 'cancelled' } } })
       }
       if (!once) { respond(false, '运行时未提供单次允许选项，不能替换为永久授权；未发起人工审批。'); return }
-      if (session.no_subagents && delegationTool(String(tool.name ?? tool.title ?? ''))
-        || session.formal_worker && workerDelegationTool(tool.name ?? tool.title ?? tool.kind)) {
+      if (forbiddenDelegation(tool)) {
         options.on_guard_violation?.()
         respond(false, '当前会话禁止子 Agent 委派；未发起人工审批。'); return
+      }
+      if (controlled(tool)) {
+        respond(!!mcp?.listed && !!receipts?.permits(tool), '本次只读调查仅允许登记的受管工具。'); return
       }
       if (investigation && !investigationKinds.has(tool.kind)) {
         respond(false, '本次只读调查未开放此工具，未发起人工审批。'); return
@@ -460,13 +487,30 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
           update.toolCallId, update.status ?? tools.get(update.toolCallId)?.status, update.content, update.rawOutput,
         ])).digest('hex'))
       }
-      const merged = typeof update.toolCallId === 'string' && update.toolCallId
-        ? { ...tools.get(update.toolCallId), ...update } : update
-      if ((investigation && merged.kind && !investigationKinds.has(merged.kind))
-        || (session.formal_worker && workerDelegationTool(merged.name ?? merged.title ?? merged.kind))
-        || (session.no_subagents && delegationTool(String(merged.name ?? '')))) { fail(policyFailure()); return }
-      if (typeof update.toolCallId === 'string' && update.toolCallId) tools.set(update.toolCallId, merged)
-      record('native.tool', merged)
+      const previous = tools.get(update.toolCallId)
+      const merged = { ...previous, ...update }
+      const managed = controlled(merged) || previous && controlled(previous)
+      if (forbiddenDelegation(merged) || !managed && investigation && merged.kind && !investigationKinds.has(merged.kind)) {
+        rejectReceipt(merged); return
+      }
+      let data: Record<string, unknown>
+      if (managed) {
+        if (!mcp?.listed || !receipts || previous && previous.name !== merged.name) { rejectReceipt(merged); return }
+        // Only this frame can supply the terminal result. Never inherit one
+        // from a previous progress notification with the same call id.
+        try { data = receipts.frame({ ...merged, rawOutput: update.rawOutput }) }
+        catch { rejectReceipt(merged); return }
+      } else {
+        const fields = agyToolFields(merged, thread, turnId)
+        // Keep edit paths and image capture metadata available to the host.
+        // File bodies and MCP parameters never enter the public event stream.
+        data = merged.name === 'read_file' ? fields : { ...merged, ...fields }
+      }
+      if (typeof update.toolCallId === 'string' && update.toolCallId) {
+        const { content: _content, rawOutput: _output, ...metadata } = merged
+        tools.set(update.toolCallId, managed || merged.name === 'read_file' ? metadata : merged)
+      }
+      record('native.tool', data)
     }
   })
   const onAbort = () => fail('原生调用已取消。')
@@ -523,7 +567,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
       record('session.permissions', { mode, native_mode: nativeMode })
     } else {
       const setup = await setupRpc(session.resumed_thread ? 'session/load' : 'session/new', { cwd: session.environment?.kind === 'docker'
-        ? session.environment.directory : session.directory, mcpServers: [],
+        ? session.environment.directory : session.directory, mcpServers: mcp ? [{ name: investigationServer, ...mcp.config, env: [] }] : [],
         ...append ? { _meta: { antigravity: { systemPrompt: { append: instructions } } } } : {},
         ...session.resumed_thread ? { sessionId: session.resumed_thread } : {} })
       // The targeted ACP session/load result may omit sessionId. An explicit
@@ -534,6 +578,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
       if (!session.resumed_thread) thread = setup?.sessionId
       if (typeof thread !== 'string' || !thread.trim()) throw new Error('原生 AGY 未返回有效会话编号。')
       lease.confirm(thread)
+      mcp?.bind(thread, receipts?.observer)
       record('session.started', { thread_id: thread })
       if (failure) throw failure
       configOptions = setup?.configOptions ?? configOptions
@@ -574,7 +619,8 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
     if (failure) throw failure
     if (conn.progressModel) reportThoughtBoundary(configuration, conn.progressModel)
     clearTimeout(startup); clearTimeout(slow); prompting = true
-    const turnId = `${thread}:${randomUUID()}`
+    turnId = `${thread}:${randomUUID()}`
+    receipts?.start(thread, turnId)
     const prompt: any[] = [{ type: 'text', text:
       [session.resumed_thread && !delivery.continued && !options.tool_free ? instructions : '',
         options.tool_free ? '' : delivery.schemaText, input].filter(Boolean).join('\n\n') },
@@ -630,12 +676,14 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
       return { state: 'queued', code: 'native_prompt_sent', message: '引导已提交原 ACP 连接，等待运行时确认。', confirmation }
     } })
     const result = await running
+    if (mcp && !mcp.listed) throw new Error('AGY 未确认加载本次调查工具，未改用其他入口。')
     acceptingGuidance = false
     if (failure) throw failure
     if (result?.sessionId !== undefined && result.sessionId !== thread) throw new NativeSessionMismatch()
     if (result?.stopReason !== 'end_turn') throw new Error('原生 AGY 本轮未成功结束，未自动重试。')
     await Promise.all([...guiding])
     if (failure) throw failure
+    if (receipts && !receipts.complete()) throw new Error('AGY 受管工具缺少终态回执，已停止处理，未自动重试。')
     const multiStep = tools.size > 0 || acceptedGuidance > 0
     const usageWindow = result?.usage?.contextWindow ?? result?.usage?.context_window ?? contextWindow
     const ctxWindow = typeof usageWindow === 'number' && Number.isSafeInteger(usageWindow) && usageWindow > 0 ? usageWindow : undefined
@@ -683,7 +731,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
     terminal = true
     delivery.confirm(thread)
     conn.contextWindow = contextWindow
-    retain = !denied && !approvals && !pending.size && guidanceCount === acceptedGuidance && !signal.aborted
+    retain = !mcp && !denied && !approvals && !pending.size && guidanceCount === acceptedGuidance && !signal.aborted
     return { output, thread_id: thread, turn_id: turnId, ...(denied ? { native_output: false as const } : {}) }
   } catch (error) {
     if (stderr) record('session.diagnostic', { category: 'stderr', hint: diagnostic(), truncated: stderrTruncated, prompt_sent: prompting })
@@ -700,6 +748,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
     for (const request of pending.values()) request.reject(new Error('原生 AGY 会话已结束。'))
     pending.clear()
     terminal = true; clearTimeout(timeout); clearTimeout(startup); clearTimeout(slow); signal.removeEventListener('abort', onAbort)
+    mcp?.close()
     conn.detach()
     try { observe?.(undefined) } finally {
       await lease.release(retain ? thread : undefined)

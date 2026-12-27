@@ -564,6 +564,71 @@ it('A9 reopening SQLite after unconfirmed native submission does not replay the 
   } finally { dispatcher.close(); await effects.drain(); store.close() }
 })
 
+it.each(['corrected', 'rejected', 'clarify'])('A4 finalizer receives one verifier file correction by step ID (%s)', async outcome => {
+  h = isolated()
+  const path = 'reports/export.md', question = '报告是否也要作为正式交付文件？'
+  const draft = await shortMeeting(goal + '独立验收记录保存至 ' + path)
+  const plan = prepare(h.directory)
+  const review = { ...plan.steps[1]!, id: 'verify_export_09', write_paths: [path] }
+  const corrected = { ...plan, steps: [plan.steps[0]!, review] }
+  const rejected = { ...plan, steps: [plan.steps[0]!, { ...review, output_files: [path] }] }
+  speak(rejected, outcome === 'clarify' ? { question } : outcome === 'corrected' ? corrected : rejected)
+  command(draft.id, { action: 'finalize', speaker: 'planner' })
+  await h.effects.idle('meeting')
+
+  expect(h.master.mock.calls.map(c => c[0])).toEqual(['orchestrator', 'planner', 'planner'])
+  const first = h.master.mock.calls[1]!, retry = h.master.mock.calls[2]!
+  expect(JSON.parse(first[1]).correction).toBeUndefined()
+  expect(retry[5]).toBeUndefined()
+  expect(retry[4]?.attachments).toBeUndefined()
+  expect(retry[2]).toEqual(first[2])
+  const { correction, network_access, meeting_user, permission_mode } = JSON.parse(retry[1])
+  expect(meeting_user).toEqual([goal + '独立验收记录保存至 ' + path])
+  expect(permission_mode).toBe('ask')
+  expect(network_access).toBe(false)
+  expect(correction.previous.response.steps[1]).toMatchObject({ id: review.id, output_files: [path], write_paths: [path] })
+  const latest = room(draft.id)
+  if (outcome === 'corrected') {
+    expect(latest.state, latest.error).toBe('ready')
+    expect(latest.candidate?.plan).toMatchObject({ generated_by: { role: 'planner' }, deliverables: plan.deliverables, steps: corrected.steps })
+  } else {
+    expect(latest).toMatchObject({ state: 'waiting', question_owner: 'planner', end_reason: 'waiting_user' })
+    expect(latest.candidate).toBeUndefined()
+    if (outcome === 'clarify') expect(latest.entries.at(-1)).toMatchObject({ author: 'planner', next: 'user', text: question })
+    else expect(latest.error).toContain('steps.1.output_files')
+  }
+  expect(h.store.cluster.groups.list()).toHaveLength(0)
+  expect(h.grants()).toEqual([])
+  expect(h.store.tickets.list()).toEqual([])
+  expect(h.workers).not.toHaveBeenCalled()
+  expect(Object.keys(correction).sort()).toEqual(['previous', 'problem'])
+  for (const term of [review.id, '独立验收', 'output_files[0]', 'write_paths[0]'])
+    expect(correction.problem).toContain(term)
+  expect(correction.problem).not.toMatch(/请修正|若属正式交付|制作步骤|独立报告路径|禁止改角色|发言失败/)
+})
+
+it('A4 limits meeting feedback to six facts and never promotes untrusted fields into correction instructions', async () => {
+  h = isolated()
+  const draft = await shortMeeting()
+  const plan = prepare(h.directory)
+  const steps = Array.from({ length: 8 }, (_, index) => ({ ...plan.steps[0]!, id: 'part_' + index, title: 42 }))
+  h.master.mockResolvedValueOnce(response({ response: { ...plan, steps }, reasoning: 'PRIVATE_NOTES', attachments: ['PRIVATE_TEXT'] }))
+  speak(plan)
+  command(draft.id, { action: 'finalize' })
+  await h.effects.idle('meeting')
+  expect(h.master.mock.calls.map(c => c[0])).toEqual(['orchestrator', 'orchestrator', 'orchestrator'])
+  const raw = h.master.mock.calls[2]![1]
+  const { correction, instruction } = JSON.parse(raw)
+  expect(correction.problem.match(/part_[0-9]/g)).toEqual(steps.slice(0, 6).map(step => step.id))
+  expect(correction.problem).toContain('另有 2 项已省略')
+  expect(correction.problem).toContain('title')
+  expect(instruction).not.toMatch(/part_|制作步骤|独立报告路径/)
+  expect(raw).not.toMatch(/PRIVATE_NOTES|PRIVATE_TEXT/)
+  expect(room(draft.id).candidate?.plan.steps).toMatchObject(plan.steps)
+  expect(h.grants()).toEqual([])
+  expect(h.workers).not.toHaveBeenCalled()
+})
+
 it.each([true, false])('A4 finalizer gets only one correction on copying a draft (valid=%s)', async valid => {
   h = isolated()
   const draft = await shortMeeting()
@@ -573,11 +638,56 @@ it.each([true, false])('A4 finalizer gets only one correction on copying a draft
   await h.effects.idle('meeting')
   expect(h.master.mock.calls.map(c => c[0])).toEqual(['orchestrator', 'planner', 'planner'])
   expect(h.master.mock.calls[2]![5]).toBeUndefined()
+  const { problem } = JSON.parse(h.master.mock.calls[2]![1]).correction
+  expect(problem).toContain('草稿')
+  expect(problem).not.toMatch(/请提取|发言失败|DRAFT_MARKER/)
   const m = room(draft.id)
   expect(m.state).toBe(valid ? 'ready' : 'waiting')
   expect(m.candidate?.plan.goal).toBe(valid ? goal : undefined)
   expect(h.store.cluster.groups.list()).toHaveLength(0)
   expect(h.grants()).toEqual([])
+})
+
+it.each(['duplicate', 'expired', 'permission', 'cancelled', 'late_change'])('A4 rechecks the bound task around a meeting revision correction (%s)', async kind => {
+  const first = await ordinary(), id = first.task.id
+  h.engine.approveTaskStage(id, approval(first), identity())
+  await checkExecution(first)
+  const cid = h.app.conversations.list(owner).find(c => c.task_id === id)!.id
+  const draft = await shortMeeting('复核上次计划', cid)
+  const start = h.master.mock.calls.length
+  const edit = { id: 'check' }
+  const revision_request = { reason: '复核上次计划', links: [] }
+  h.master.mockImplementationOnce(async () => {
+    const task = h.store.cluster.groups.get(id)!
+    if (kind === 'permission') h.store.cluster.groups.save({ ...task, permission_mode: task.permission_mode === 'full' ? 'ask' : 'full' })
+    if (kind === 'cancelled') h.store.cluster.groups.save({ ...task, stage: 'cancelled' })
+    return response({ response: kind === 'expired'
+      ? { revision_request: { ...revision_request, base_hash: 'sha256:' + '0'.repeat(64) }, steps: [] }
+      : { revision_request, steps: [edit, edit] } })
+  })
+  h.master.mockImplementationOnce(async () => {
+    if (kind === 'late_change') h.store.cluster.groups.save({ ...h.store.cluster.groups.get(id)!, stage: 'cancelling' })
+    return response({ response: { question: '本轮需要复核哪些项目？' } })
+  })
+  command(draft.id, { action: 'finalize' })
+  await h.effects.idle('meeting')
+  const latest = room(draft.id)
+  const calls = h.master.mock.calls.slice(start)
+  expect(calls.map(c => c[0])).toEqual(kind === 'duplicate' || kind === 'late_change' ? ['orchestrator', 'orchestrator'] : ['orchestrator'])
+  if (kind === 'duplicate') {
+    expect(latest).toMatchObject({ state: 'waiting', question_owner: 'orchestrator' })
+    const { correction, previous_plan } = JSON.parse(calls[1]![1])
+    expect(previous_plan).toEqual(first.plan!.steps)
+    for (const term of ['修订差量', 'steps[0].id', 'steps[1].id', '重复']) expect(correction.problem).toContain(term)
+  } else {
+    expect(latest.end_reason).toBe('turn_failed')
+    expect(latest.error).toBeTruthy()
+    expect(latest.entries).toEqual(draft.entries)
+  }
+  expect(latest.candidate).toBeUndefined()
+  expect(h.detail(id).plan!.hash).toBe(first.plan!.hash)
+  expect(h.grants()).toHaveLength(1)
+  expect(h.workers).toHaveBeenCalledTimes(2)
 })
 
 function speak(...lines: unknown[]) {

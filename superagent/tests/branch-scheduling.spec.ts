@@ -137,10 +137,18 @@ it('rechecks a verifier receipt withdrawn between enqueue and actual launch', as
   expect(h.detail().task.blocked_items?.[0]?.kind).toBe('acceptance')
 })
 
-it('can obtain a read-only planner opinion even when unsafe effects deny all replay, with a parallel completion', async () => {
+it.each(['planner', 'master'] as const)('can obtain a read-only planner opinion even when unsafe effects deny all replay, with a parallel completion during the %s call', async phase => {
   const controls: string[][] = []
+  const conclusions: string[] = []
   let finish!: () => void
   const delayed = new Promise<void>(resolve => { finish = resolve })
+  let versionBefore = 0, versionAfter = 0
+  const completeSibling = async () => {
+    versionBefore = h.detail().task.version
+    finish()
+    await h.effects.idle('launch')
+    versionAfter = h.detail().task.version
+  }
   const h = setup([step('review'), step('sibling')], async (_, input, _schema, _signal, _config, session) => {
     const id = JSON.parse(input).work_item.id
     session!.event('session.started', { thread_id: id })
@@ -150,13 +158,14 @@ it('can obtain a read-only planner opinion even when unsafe effects deny all rep
   }, async (role, input) => {
     const ctx = JSON.parse(input)
     if (role === 'planner') {
-      finish()
-      await vi.waitFor(() => expect(h.ticket('sibling').ended?.outcome).toBe('completed'))
+      if (phase === 'planner') await completeSibling()
       return reply('planner', { response: { text: '先确认原请求状态', next: 'done', draft: '', review: 'none', participation: 'auto' } })
     }
     if (!ctx.source_ticket_id) return reply('master', { reply: '等待核查', questions: [] })
     controls.push(ctx.available_controls)
     if (ctx.planner_invite_available) return reply('master', { reply: '邀请规划', questions: [], invite_planner: { topic: '请求状态' } })
+    conclusions.push(ctx.planner_conclusion)
+    if (phase === 'master') await completeSibling()
     return reply('master', { reply: ctx.planner_conclusion, questions: [] })
   })
   h.store.cluster.groups.save({ ...h.start.task, mode: 'plan' })
@@ -164,9 +173,50 @@ it('can obtain a read-only planner opinion even when unsafe effects deny all rep
     await vi.waitFor(() => expect(h.detail().task.reply).toBe('先确认原请求状态'), { timeout: 5000 })
   } finally { finish() }
   await h.effects.idle()
+  expect(versionAfter).toBeGreaterThan(versionBefore)
+  expect(h.ticket('sibling').ended?.outcome).toBe('completed')
+  expect(conclusions).toEqual(['先确认原请求状态'])
+  expect(h.detail().events.filter(e => ['orchestrator.reconsider', 'orchestrator.notice_failed'].includes(e.type))).toEqual([])
   expect(controls).toEqual([[], []])
   expect(h.ticket('review').assignments).toHaveLength(1)
   expect(h.detail().task.stage).toBe('waiting_input')
+}, 12000)
+
+it('reports an unrelated new blocker during planner review without losing or repeating the conclusion', async () => {
+  const sibling = Promise.withResolvers<void>(), planner = Promise.withResolvers<void>()
+  const calls: string[] = []
+  const h = setup([step('review'), step('sibling')], async (_, input, _schema, _signal, _config, session) => {
+    const id = JSON.parse(input).work_item.id
+    session!.event('session.started', { thread_id: id })
+    if (id === 'sibling') await sibling.promise
+    return reply(id, { state: 'blocked', summary: '需确认 ' + id })
+  }, async (role, input) => {
+    const ctx = JSON.parse(input)
+    if (role === 'planner') {
+      calls.push('planner')
+      sibling.resolve()
+      await planner.promise
+      return reply('planner', { response: { text: '先核对原回执', next: 'done', draft: '', review: 'none', participation: 'auto' } })
+    }
+    if (ctx.planner_conclusion) {
+      calls.push(ctx.planner_conclusion)
+      return reply('master', { reply: ctx.planner_conclusion, questions: [] })
+    }
+    calls.push(ctx.source_work_item)
+    if (ctx.source_ticket_id === h.ticket('sibling').id) return reply('master', { reply: '已核对独立阻塞', questions: [] })
+    return reply('master', { reply: '邀请规划', questions: [], invite_planner: { topic: '检查原回执' } })
+  })
+  h.store.cluster.groups.save({ ...h.start.task, mode: 'plan' })
+  try {
+    await vi.waitFor(() => expect(h.detail().task.reply).toBe('已核对独立阻塞'), { timeout: 5000 })
+    expect(h.detail().task.blocked_items?.map(b => b.step_id)).toEqual(['review', 'sibling'])
+    expect(h.effects.pending('meeting')).toBe(true)
+  } finally { sibling.resolve(); planner.resolve() }
+  await h.effects.idle()
+  expect(calls).toEqual([h.ticket('review').title, 'planner', h.ticket('sibling').title, '先核对原回执'])
+  expect(h.detail().task.reply).toBe('先核对原回执')
+  expect(h.detail().events.filter(e => ['orchestrator.reconsider', 'orchestrator.notice_failed'].includes(e.type))).toEqual([])
+  expect(h.effects.pending('communication')).toBe(false)
 }, 12000)
 
 it('reconsiders an expired control on a fresh sibling receipt and persists one recovery', async () => {

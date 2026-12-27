@@ -3,6 +3,7 @@ import type { Meeting, MeetingCommand, MeetingReceipt, MeetingView } from '../cl
 import type { AssistantMessage } from '../cluster/assistant-messages.ts'
 import type { AgentProfile } from '../cluster/configuration-model.ts'
 import { usePanel } from './provider.tsx'
+import { NativeChildren } from './native-children.tsx'
 import { ApiError, usePoll } from './api.ts'
 import type { ChatMessage } from './chat-message.ts'
 import { Button, Icon, Modal, Select, StateDot, type IconName } from './controls.tsx'
@@ -27,6 +28,10 @@ const reasons: Record<NonNullable<Meeting['end_reason']>, string> = {
   speaker_done: '发言方已收口', ready_for_review: '草稿可定稿', waiting_user: '等待用户回复',
   budget_exhausted: '已达到发言上限', paused_by_user: '用户暂停', turn_failed: '发言失败',
   repeated: '重复发言已暂停', ended_by_user: '用户结束',
+}
+const failureLabels: Record<NonNullable<Meeting['error_kind']>, string> = {
+  review_invalid: '复核条件失效', storage: '数据库保存失败', runtime: '运行时调用失败',
+  service_restart: '服务重启中断', validation: '会议校验失败',
 }
 
 /** Both surfaces pin the first reviewed revision. Polls can invalidate it but never swap in a newer plan. */
@@ -160,7 +165,7 @@ export function MeetingFailure({ meeting, busy, resume }: { meeting: MeetingView
   const token = meeting.recovery?.token
   return <section className="fc-room-notice">
     <p>测试与调查记录 · {meeting.failed_summary ?? '没有可用的结果摘要'}</p>
-    <Message error>发言失败 · {meeting.error}</Message>
+    <Message error>{meeting.error_kind === 'runtime' && '运行时调用失败 · '}{meeting.error}</Message>
     <Button size="sm" disabled={busy || !token} onClick={() => token && resume(token)}>{messageLabels.resume}</Button>
     <small>{token ? '仅使用暂存结果，不重跑测试。' : meeting.recovery?.reason ?? '历史输出不可恢复。'}</small>
   </section>
@@ -232,6 +237,7 @@ function meetingMemberStatus(id: 'orchestrator' | 'planner', m?: MeetingView): s
     return lastAgent === id ? '等待回复' : '待命'
   }
   if (m.state === 'paused') {
+    if (m.speaker === id && m.error_kind) return failureLabels[m.error_kind]
     if (m.speaker === id && m.error?.includes('失败')) return '发言失败'
     return m.speaker === id || spoke ? '已暂停' : '待命'
   }
@@ -618,6 +624,11 @@ function Room({ project, id, source, open, toggle, membersOpen, toggleMembers, p
       </article><IntermediateReplies items={item.assistant_messages} scopeId={scopeId} /></Fragment>)}
       <IntermediateReplies items={activeAssistant} scopeId={scopeId} />
       </div>}
+      {!!m?.recovery_items?.length && <div className="fc-room-notice" role="status">
+        <strong>本次复核范围{m.state === 'discussing' && !m.conclusion_version && ' · 等待会议结论'}</strong>
+        <ul>{m.recovery_items.map(item => <li key={item.ticket_id}>{item.title}</li>)}</ul>
+        <small>{!m.conclusion_version && ['paused', 'waiting', 'ended'].includes(m.state) && '待处理的阻塞通知不再等待本次会议。'}会议结论仅供总控参考，恢复前仍须逐项核验。</small>
+      </div>}
       {!!m?.unresolved?.length && <div className="fc-room-notice fc-room-unresolved" role="status">
         <strong>待决事项{m.draft_version ? ` · 草稿 v${m.draft_version}` : ''}</strong>
         <ul>{m.unresolved.map((item, i) => <li key={i}>{item}</li>)}</ul>
@@ -660,7 +671,7 @@ function Room({ project, id, source, open, toggle, membersOpen, toggleMembers, p
     <div className="fc-room-bottom">
       <div className="fc-room-bottom-inner">
         {m && <div className="fc-actions fc-room-controls">
-          <small>已发言 {m.spoken ?? Math.max(0, m.budget - m.remaining)}/{m.round_limit ?? m.budget} · {m.candidate ? '已定稿' : m.end_reason ? reasons[m.end_reason] : states[m.state]}</small>
+          <small>已发言 {m.spoken ?? Math.max(0, m.budget - m.remaining)}/{m.round_limit ?? m.budget} · {m.candidate ? '已定稿' : m.error_kind ? failureLabels[m.error_kind] : m.end_reason ? reasons[m.end_reason] : states[m.state]}</small>
           {m.draft && <Button variant="outline" size="sm" onClick={() => setReview(m)}>查看草稿</Button>}
           {m.candidate && !done && <Button variant="primary" size="sm" disabled={action.busy} onClick={() => setCandidateId(m.candidate!.id)}>审阅正式计划</Button>}
           {!done && <>
@@ -757,6 +768,7 @@ function Room({ project, id, source, open, toggle, membersOpen, toggleMembers, p
           <MeetingCapabilities member={member.name} value={capabilities[member.id]} preview={!id && member.id === 'orchestrator'} />
           {room && <MeetingReceipts member={member} entries={room.entries} />}
         </>}>
+        <NativeChildren events={room?.native_children} />
         {evidence.length > 0 && <InvestigationRow icon="review" title="共享调查证据" meta={evidence.length}>
           {() => <ol>{evidence.map(item => <li key={item.id}>
             <div className="fc-investigation-heading"><strong>{speakerName(item.author)}</strong>
