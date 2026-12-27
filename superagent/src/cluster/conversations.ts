@@ -13,6 +13,7 @@ import { digest } from './engine.ts'
 import { ClusterError, isApiRuntime, type CommandIdentity, type RuntimeId, type WorkerParticipation } from './model.ts'
 import { ClusterSettings } from './configuration.ts'
 import { claimTitle, cancelTitle } from './auxiliary-title.ts'
+import { progressTranslation } from './translation.ts'
 
 import { AttachmentError, AttachmentIds } from './attachments.ts'
 import { chatOutputSchema } from './schema.ts'
@@ -121,7 +122,7 @@ function purgeChatRecords(store: Store, owned: Conversation[], owner: string, wh
   if (owned.some(chat => store.memory.jobs.list(chat.id).some(job => job.state === 'running')))
     throw new ClusterError(409, 'project_busy', '项目仍有正在整理的对话记忆，请稍后再彻底删除。')
   for (const chat of owned) {
-    cancelTitle(store, chat.id)
+    cancelTitle(store, chats(chat.id))
     purgeConsultations(store, chat.id)
     for (const job of store.memory.jobs.list(chat.id)) {
       store.db.prepare("DELETE FROM effect WHERE kind='memory' AND key=?").run(job.id)
@@ -361,7 +362,7 @@ export class Conversations {
       const chat = this.get(id, identity.actor)
       if (!this.saved(id) || chat.task_id || chat.history_task_id) throw new ClusterError(409, 'task_conversation', '仅支持重命名独立普通对话。')
       this.store.set(chats(id), { ...chat, custom_title: true, title: request.title })
-      cancelTitle(this.store, id)
+      cancelTitle(this.store, chats(id))
       return id
     }))
     return this.get(id, identity.actor)
@@ -458,7 +459,7 @@ export class Conversations {
       const task = this.store.cluster.groups.get(taskId)!
       task.planning!.attachment_ids = planningInputs; this.store.cluster.groups.save(task)
       chat.task_id = taskId; chat.updated_at = new Date().toISOString(); this.store.set(chats(id), chat)
-      cancelTitle(this.store, id)
+      cancelTitle(this.store, chats(id))
       this.store.delete('cluster-memory-candidate:' + id)
       return id
     }))
@@ -493,7 +494,7 @@ export class Conversations {
       }
     } else this.store.db.prepare('UPDATE cluster_attachment SET group_id=? WHERE group_id=? AND owner=?').run(taskId, chat.id, chat.owner)
     this.store.set(chats(chat.id), { ...chat, task_id: taskId, updated_at: new Date().toISOString() })
-    cancelTitle(this.store, chat.id)
+    cancelTitle(this.store, chats(chat.id))
     this.store.delete('cluster-memory-candidate:' + chat.id)
   }
   meetingContext(chat: Conversation, excludeMeeting?: string) {
@@ -603,7 +604,14 @@ export class Conversations {
       const master = { ...current, ...rules }
       // Skills are already resolved at creation. Re-resolving IDs would append new library text.
       const reasoning = () => ({ ...settings.reasoning({ ...master, skill_ids: [] }), agent: master })
-      progress = this.tools.progress(id, message.id, master, signal, settings.providerSecrets())
+      const translation = progressTranslation(this.store, settings, {
+        kind: 'conversation', owner: chat.owner, project_id: chat.project_id, scope: id,
+        agent_id: master.id, runtime: master.runtime, signal, valid: () => {
+          const current = this.store.get(key)
+          return !!current && current.state !== 'cancelled'
+        },
+      })
+      progress = this.tools.progress(id, message.id, master, signal, settings.providerSecrets(), translation)
       const origins: (string | undefined)[] = []
       const context = this.context(chat, message.seq, { runtime: master.runtime, origins })
       const undelivered = this.undeliveredTurns(chat, message.seq)
@@ -686,7 +694,8 @@ export class Conversations {
         ...(masterNotes ? { master_parallel_notes: masterNotes } : {}),
         ...(team.length ? { available_agents: team, delegation: '按 available_agents 中的成员职责与专长选人。并行协作后用 action=wait_consultations 回收结果。原生子运行仅限本轮单独开放的工具，遵守用户的独立完成要求。' } : {}),
         instruction: MASTER_CHAT_INSTRUCTIONS, reporting_instruction: RESULT_REPORTING_INSTRUCTIONS,
-        }), schema, signal, { ...reasoning(), on_progress: progress.push, input_id: message.id, output_finalized_by_host: true, mode: 'agent', prompt_purpose: 'chat',
+        }), schema, signal, { ...reasoning(), on_progress: progress.push, ...(translation && { on_thought_boundary: progress.boundary }),
+          input_id: message.id, output_finalized_by_host: true, mode: 'agent', prompt_purpose: 'chat',
           context_protocol: [CURRENT_MEMORY_PROTOCOL, enabled ? HISTORY_PROTOCOL : '', SKILL_PROTOCOL, CHAT_VISUAL_PROTOCOL,
             consultEnabled ? CONSULTATION_PROTOCOL : '', plannerAvailable ? INVITE_PLANNER_PROTOCOL : ''].filter(Boolean).join('\n'),
           chat_origins: origins, attachments: inputs }, chatNative])

@@ -22,6 +22,7 @@ export interface AuxiliarySettings {
   default_model?: AuxiliaryTarget
   features: Record<AuxiliaryFeature, AuxiliaryRule>
   target_language: string
+  /** Legacy field retained for existing clients and persisted settings. Only AGY emits eligible summaries. */
   applicable_models: ModelFamily[]
   max_concurrency: number
   allow_cloud_fallback: boolean

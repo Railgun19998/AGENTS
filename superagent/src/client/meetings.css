@@ -619,12 +619,22 @@ button.fc-investigation-row:is(:hover, [aria-expanded='true']) > svg { color: va
 }
 .fc-invited-meeting-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   min-width: 0;
   font-size: 13px;
 }
-.fc-invited-meeting-meta strong { color: var(--fc-text); font-weight: 600; }
+.fc-invited-meeting-meta strong { color: var(--fc-text); font-weight: 600; overflow-wrap: anywhere; }
+.fc-invited-meeting-outcome {
+  flex-basis: 100%;
+  color: var(--fc-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.fc-workspace [data-review-state] > .fc-message-status { color: var(--fc-text); font-size: 13px; }
+.fc-workspace [data-review-state='processing'] > .fc-message-status { color: var(--fc-accent); }
+.fc-workspace :is([data-review-state='invalid'], [data-review-state='failed']) > .fc-message-status { color: var(--fc-danger, #c24141); }
 
 .fc-consultation-records {
   margin-top: 8px;

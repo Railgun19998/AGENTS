@@ -22,16 +22,22 @@ if (worker) {
 } else {
   assert.match(name, /^cluster-read-/)
   assert.match(profile, /tools: \[finish\]/)
-  assert.match(profile, /mcpServers: \[agents_read\]/)
+  assert.deepEqual(JSON.parse(/^mcpServers: (.+)$/m.exec(profile)[1]), [{name:'agents_read'}])
 }
 const send = value => process.stdout.write(JSON.stringify({ jsonrpc:'2.0', ...value }) + '\n')
 const sessionId = 'agy-investigation'
 const update = update => send({method:'session/update',params:{sessionId,update}})
 let child, rpc, seq=0, prompt, tool
+let listStarted=false
+async function list() {
+  listStarted=true
+  assert.deepEqual((await rpc('tools/list')).tools.map(t=>t.name).sort(),['project_find','project_list','project_read','project_search'])
+}
 for await (const line of createInterface({input:process.stdin})) {
   const {id,method,params,result} = JSON.parse(line)
-  if(method === 'initialize') send({id,result:{protocolVersion:1,agentCapabilities:{}}})
-  else if(method === 'session/new') {
+  if(method === 'initialize') send({id,result:{protocolVersion:1,agentCapabilities:{loadSession:true}}})
+  else if(method === 'session/new'||method === 'session/load') {
+    if(method === 'session/load') assert.equal(params.sessionId,sessionId)
     assert.equal(params.mcpServers.length,worker ? 0 : 1)
     if(!worker) {
       const config=params.mcpServers[0]
@@ -43,13 +49,16 @@ for await (const line of createInterface({input:process.stdin})) {
         return JSON.parse((await replies.next()).value).result
       }
       await rpc('initialize',{protocolVersion:'2025-06-18'})
-      assert.deepEqual((await rpc('tools/list')).tools.map(t=>t.name).sort(),['project_find','project_list','project_read','project_search'])
+      if(!scenario.startsWith('list-')) await list()
     }
     send({id,result:{sessionId,modes:{availableModes:[{id:'plan'}]}}})
   } else if(method==='session/set_mode') {
     assert.equal(params.modeId,'plan')
     send({id,result:{}})
+    if(scenario === 'list-late')setTimeout(()=>void list(),80)
+    if(scenario === 'list-exit')setTimeout(()=>process.exit(22),50)
   } else if(method==='session/prompt') {
+    assert.ok(worker || listStarted)
     prompt=id
     if(worker) {
       update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'{"marker":"scoped-worker"}'}})
@@ -63,8 +72,16 @@ for await (const line of createInterface({input:process.stdin})) {
     send({id:100,method:'session/request_permission',params:{sessionId,toolCall:tool,options:[{optionId:'once',kind:'allow_once'}]}})
   } else if(id===100) {
     assert.equal(result.outcome.optionId,'once')
-    assert.equal(scenario,'ok')
+    assert.ok(['ok','list-late','budget'].includes(scenario))
     const data=await rpc('tools/call',{name:tool.rawInput.ToolName,arguments:tool.rawInput.Arguments})
+    if (scenario==='budget') {
+      assert.equal(data.isError,true)
+      assert.deepEqual(JSON.parse(data.content[0].text),{error:'project_probe_budget',limit:'calls'})
+      update({sessionUpdate:'tool_call_update',toolCallId:tool.toolCallId,status:'failed',rawOutput:data})
+      update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'{"marker":"budget-reported"}'}})
+      send({id:prompt,result:{stopReason:'end_turn'}})
+      continue
+    }
     assert.match(data.content[0].text,/TAIL-27/)
     update({sessionUpdate:'tool_call_update',toolCallId:tool.toolCallId,status:'completed',rawOutput:data})
     update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'{"marker":"TAIL-27"}'}})

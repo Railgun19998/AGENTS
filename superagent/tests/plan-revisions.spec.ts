@@ -1,7 +1,10 @@
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
-import { decideDelivery, deliveryHost, deliveryIdentity as auth } from './fixtures/task-delivery.ts'
+import { decideDelivery, deliveryHost, deliveryIdentity as auth, deliveryRuntime } from './fixtures/task-delivery.ts'
+import { Store } from '../src/app/store.ts'
+import { digest } from '../src/cluster/engine.ts'
+import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import type { PlanStep } from '../src/cluster/model.ts'
 
 const cleanups: (() => Promise<void>)[] = []
@@ -138,6 +141,135 @@ it('does not present stopped work as preserved while silently scheduling replace
   expect(proposal.task.ticket_ids).toEqual(stopped.task.ticket_ids)
   expect(h.calls).toEqual([])
 })
+
+// The dispatcher evidence reader is covered by handoff-history.spec. Simulate
+// its two independent findings, keeping cancellation, approval and dispatch real.
+async function cancelledEditors(session: 'new' | 'resume' | 'prefer_resume' = 'new', proofCount = 2) {
+  const run = vi.fn<Reasoner['run']>(async (_, input, _schema, _signal, _config, session) => {
+    const thread_id = 'new-' + JSON.parse(input).work_item.id, turn_id = crypto.randomUUID()
+    session!.event('session.started', { thread_id })
+    session!.event('session.turn', { thread_id, turn_id })
+    return { thread_id, turn_id, output: { state: 'ready', summary: '已按新授权核对' } }
+  })
+  const h = deliveryHost({ run })
+  cleanups.push(() => h.close())
+  const ids = ['engine', 'weekly']
+  const start = h.prepare(ids.map(id => step(id)), undefined, ['native'], 2), id = start.task.id
+  const read = () => h.engine.taskGroup(id, start.task.owner)
+  const proofs = new Map<string, { evidence: string; pending: number; unknown: number }>()
+  for (const [index, key] of start.task.ticket_ids.entries()) {
+    const ticket = h.store.tickets.get(key)!, first = ticket.assignments[0]!, at = first.createdAt
+    const thread = 'old-' + ticket.cluster!.stepId
+    const native = { runtime: 'codex_app_server' as const, configuration_hash: digest(start.envelope!.bindings![index]!.configuration) }
+    const report = { state: 'blocked' as const, summary: '文件交接待核实', at }
+    ticket.assignments = [
+      { ...first, state: 'ended', startedAt: at, endedAt: at, endedReason: 'retried', report,
+        native: { ...native, state: 'stopped', thread_id: thread, turn_id: 'first' } },
+      { id: crypto.randomUUID(), state: 'running', createdAt: at, startedAt: at, report, resumeThreadId: thread,
+        native: { ...native, state: 'interrupted', resumption: 'unconfirmed' } },
+    ]
+    h.store.tickets.save(ticket)
+    if (index < proofCount) proofs.set(key, { evidence: digest(key), pending: 1 + index, unknown: 4 + index })
+  }
+  h.engine.stopTaskGroup(id, { expected_version: start.task.version }, auth())
+  h.effects.start()
+  await h.effects.idle()
+  const stopped = read()
+  expect(stopped.task.stage).toBe('cancelled')
+  expect(stopped.grant?.revoked_at).toBeTruthy()
+  expect(run).not.toHaveBeenCalled()
+  const inspect: NonNullable<typeof h.dispatcher.policy.reviewCancelledHandoff> = (ticket, envelope) =>
+    envelope.id === stopped.envelope!.id ? proofs.get(ticket.id) : undefined
+  h.dispatcher.policy.reviewCancelledHandoff = inspect
+  const proposal = h.engine.saveTaskPlan(id, { expected_version: stopped.task.version, steps: [],
+    revision_request: { base_hash: stopped.plan!.hash, links: [], reason: '按新授权逐项核查',
+      actions: ids.map(step_id => ({ step_id, action: 'modify' as const, session })) } }, auth())
+  return { ...h, run, id, read, stopped, proposal, inspect, proofs }
+}
+
+it('binds cancelled handoffs to a separate owner acknowledgement across SQLite reopen and starts only fresh tickets', async () => {
+  const h = await cancelledEditors(), { id, stopped, proposal } = h
+  const tickets = stopped.task.ticket_ids.map(key => h.store.tickets.get(key)!)
+  expect(proposal.pending_plan!.restart_review).toEqual(tickets.map(t => ({ step_id: t.cluster!.stepId, ...h.proofs.get(t.id) })))
+  const request = decision(proposal)
+  expect(() => h.engine.approveTaskStage(id, request, auth())).toThrow(expect.objectContaining({ code: 'restart_review_required' }))
+  expect(h.read()).toMatchObject({ task: proposal.task, grant: stopped.grant, approvals: stopped.approvals })
+  expect(h.run).not.toHaveBeenCalled()
+  h.dispatcher.close()
+  await h.effects.drain()
+  const store = new Store(h.filename), next = deliveryRuntime(store, { run: h.run })
+  try {
+    next.dispatcher.policy.reviewCancelledHandoff = h.inspect
+    next.dispatcher.recover()
+    next.effects.start()
+    await next.effects.idle()
+    const reopened = next.engine.taskGroup(id, stopped.task.owner)
+    expect(reopened.pending_plan).toEqual(proposal.pending_plan)
+    expect(h.run).not.toHaveBeenCalled()
+    const approved = { ...request, acknowledged_restart: true as const }, identity = auth()
+    const active = next.engine.approveTaskStage(id, approved, identity)
+    expect(next.engine.approveTaskStage(id, approved, identity)).toEqual(active)
+    expect(active.approvals).toHaveLength(stopped.approvals.length + 2)
+    expect(active.approvals.at(-1)).toMatchObject({ stage: 'execution', acknowledged_restart: true })
+    expect(active.grant!.id).not.toBe(stopped.grant!.id)
+    expect(active.grant!.revoked_at).toBeUndefined()
+    await next.effects.idle()
+    expect(h.run).toHaveBeenCalledTimes(tickets.length)
+    for (const [, body, , , , session] of h.run.mock.calls) {
+      const { work_item, worker_authorization } = JSON.parse(body)
+      expect(session!.resumed_thread).toBeUndefined()
+      expect(worker_authorization.grant_id).toBe(active.grant!.id)
+      const key = active.work_items.find(item => item.step_id === work_item.id)!.id
+      expect(worker_authorization.ticket_id).toBe(key)
+      expect(stopped.task.ticket_ids).not.toContain(key)
+      expect(store.tickets.get(key)!.assignments).toMatchObject([{ native: { state: 'completed', session_action: 'new' } }])
+    }
+    expect(store.cluster.grants.get(stopped.grant!.id)).toEqual(stopped.grant)
+    for (const ticket of tickets) {
+      expect(store.tickets.get(ticket.id)).toEqual(ticket)
+      expect(() => next.engine.authorizeTicketExecution(ticket)).toThrow()
+    }
+  } finally { next.dispatcher.close(); await next.effects.drain(); store.close() }
+})
+
+it('requires the restart decision when authorizing execution even after separate plan approval', async () => {
+  const h = await cancelledEditors()
+  const { execution_hash, ...plan } = decision(h.proposal)
+  const approved = h.engine.approveTaskStage(h.id, plan, auth())
+  expect(approved.task.pending_revision?.stage).toBe('execution')
+  expect(approved.grant).toEqual(h.stopped.grant)
+  const execution = { expected_version: approved.task.version, stage: 'execution' as const, decision: 'approve' as const,
+    target_hash: execution_hash }
+  expect(() => h.engine.approveTaskStage(h.id, execution, auth())).toThrow(expect.objectContaining({ code: 'restart_review_required' }))
+  const rejected = h.engine.approveTaskStage(h.id, { ...execution, decision: 'reject' }, auth())
+  await h.effects.idle()
+  expect(rejected.task.pending_revision).toBeUndefined()
+  expect(rejected.task.stage).toBe('cancelled')
+  expect(rejected.grant).toEqual(h.stopped.grant)
+  expect(h.run).not.toHaveBeenCalled()
+})
+
+it.each(['changed', 'lost', 'partial', 'missing', 'resume', 'prefer_resume'] as const)(
+  'rolls back the entire cancelled revision when one restart is unsafe (%s)', async mode => {
+    const h = await cancelledEditors(mode === 'resume' || mode === 'prefer_resume' ? mode : 'new',
+      mode === 'partial' ? 1 : mode === 'missing' ? 0 : 2)
+    const { proposal, stopped } = h
+    const key = stopped.task.ticket_ids[1]!
+    if (mode === 'lost') h.proofs.delete(key)
+    if (mode === 'changed') h.proofs.set(key, { ...h.proofs.get(key)!, evidence: digest('other receipt') })
+    const request = decision(proposal)
+    if (mode === 'resume' || mode === 'prefer_resume' || mode === 'missing') {
+      expect(proposal.pending_plan!.restart_review).toBeUndefined()
+      expect(() => h.engine.approveTaskStage(h.id, request, auth())).toThrow(expect.objectContaining({
+        code: 'previous_running', message: expect.stringMatching(/engine.*weekly/),
+      }))
+    } else expect(proposal.pending_plan!.restart_review).toHaveLength(mode === 'partial' ? 1 : 2)
+    expect(() => h.engine.approveTaskStage(h.id, { ...request, acknowledged_restart: true }, auth()))
+      .toThrow(expect.objectContaining({ code: mode === 'partial' ? 'previous_running' : 'target_conflict' }))
+    await h.effects.idle()
+    expect(h.read()).toMatchObject({ task: proposal.task, approvals: stopped.approvals, grant: stopped.grant })
+    expect(h.run).not.toHaveBeenCalled()
+  })
 
 it.each(['assignment', 'dependency', 'goal'])('uses one approval and a full version for a change of %s', mode => {
   const h = prepare()

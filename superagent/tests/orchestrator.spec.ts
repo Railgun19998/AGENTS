@@ -320,6 +320,9 @@ it('replans a stopped approved task in place without restoring its old grant or 
   for (const ticket of tickets) expect(host!.store.tickets.get(ticket)?.ended).toBeTruthy()
   expect(host.store.cluster.groups.list()).toHaveLength(1); expect(run).toHaveBeenCalledTimes(2)
   expect(run.mock.calls[1]![1]).toContain('唤醒实现并重新安排剩余工作')
+  const instruction = JSON.parse(run.mock.calls[1]![1]).revision_instruction
+  expect(instruction).toContain('session=new')
+  for (const step of oldPlan.steps) expect(instruction).toContain(step.id)
   expect(() => host!.engine.approveTaskStage(id, { expected_version: d.task.version, target_hash: oldPlan.hash, stage: 'plan', decision: 'approve' }, owner('stale-plan'))).toThrow()
 })
 

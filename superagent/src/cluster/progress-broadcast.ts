@@ -22,8 +22,6 @@ export interface ProgressBroadcast extends ProgressUpdate {
   message_id: string | null
 }
 export interface ProgressTranslation {
-  enabled(): boolean
-  identify(model: string): void
   submit(text: string, recorded: () => boolean): string | undefined
 }
 type ProgressOptions = Partial<ProgressLimits> & { secrets?: readonly (string | undefined)[]; translation?: ProgressTranslation }
@@ -105,9 +103,9 @@ export function createProgressBroadcast(emit: (update: ProgressBroadcast) => unk
       const native = update.kind === 'native_message'
       const remaining = limits.round_chars - (native ? nativeChars : chars)
       if ((native ? nativeCount : count) >= limits.round_messages || remaining <= 0) continue
-      const translated = update.kind === 'thinking' && options.translation?.enabled()
+      const translation = update.kind === 'thinking' ? options.translation : undefined
       const end = !final && update.state !== 'completed'
-        ? translated ? thoughtPrefix(update.text) : stablePrefix(update.text) : update.text.length
+        ? translation ? thoughtPrefix(update.text) : stablePrefix(update.text) : update.text.length
       if (end < update.text.length) retained.push({ ...update, text: update.text.slice(end) })
       // Redact the whole merged paragraph before either length limit. Never copy native objects.
       const safe = redactText(update.text.slice(0, end), { secrets: options.secrets, maxLength: Number.MAX_SAFE_INTEGER })
@@ -122,9 +120,9 @@ export function createProgressBroadcast(emit: (update: ProgressBroadcast) => unk
       if (native) { nativeCount++; nativeChars += text.length }
       else { count++; chars += text.length }
       let recorded = false
-      if (translated && !value.truncated) try {
+      if (translation && !value.truncated) try {
         // Preserve leading indentation for Markdown code detection before trimming the displayed event.
-        const id = options.translation!.submit(segment, () => recorded)
+        const id = translation.submit(segment, () => recorded)
         if (id) value.translation_id = id
       } catch { /* Keep the original event if the display service is unavailable. */ }
       try { recorded = emit(value) !== false } catch { /* Observability must not alter the result or acceptance state. */ }
@@ -134,9 +132,7 @@ export function createProgressBroadcast(emit: (update: ProgressBroadcast) => unk
   }
   return {
     boundary(model?: string) {
-      if (closed || !options.translation) return
-      if (model) options.translation.identify(model)
-      else if (pending.at(-1)?.kind === 'thinking' && options.translation.enabled()) flush()
+      if (!closed && !model && options.translation && pending.at(-1)?.kind === 'thinking') flush()
     },
     push(update: ProgressUpdate) {
       // Keep individual native messages separate, even when several arrive within the debounce window.
@@ -150,7 +146,7 @@ export function createProgressBroadcast(emit: (update: ProgressBroadcast) => unk
       if (closed || count >= limits.round_messages || chars >= limits.round_chars || !update
         || !['progress', 'thinking'].includes(update.kind) || typeof update.text !== 'string' || !update.text) return
       const last = pending.at(-1)
-      if (last?.kind === 'thinking' && options.translation?.enabled() && (update.kind !== 'thinking'
+      if (last?.kind === 'thinking' && options.translation && (update.kind !== 'thinking'
         || last.message_id && update.message_id && last.message_id !== update.message_id
         || last.thread_id && update.thread_id && last.thread_id !== update.thread_id)) {
         flush()
@@ -170,7 +166,7 @@ export function createProgressBroadcast(emit: (update: ProgressBroadcast) => unk
         thread_id: update.thread_id, message_id: update.message_id }
       if (previous) pending[pending.length - 1] = value
       else pending.push(value)
-      if (value.kind === 'thinking' && value.state === 'completed' && options.translation?.enabled()) { flush(); return }
+      if (value.kind === 'thinking' && value.state === 'completed' && options.translation) { flush(); return }
       timer ??= setTimeout(() => flush(false), limits.window_ms)
       timer.unref?.()
     },

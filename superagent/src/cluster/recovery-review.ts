@@ -1,7 +1,8 @@
 /** A recovery meeting borrows pending notices. It never owns an execution grant. */
 import type { Store } from '../app/store.ts'
 import type { EffectPayloads, Effects } from '../app/effects.ts'
-import type { Meeting } from './meetings.ts'
+import { pendingMeetingInput, recoveryReviewKind, type Meeting, type MeetingView } from './meetings.ts'
+import { redactText } from './redaction.ts'
 import type { ClusterEvent, NativeRecovery, TaskGroup } from './model.ts'
 import { ClusterError } from './model.ts'
 import { currentTicket } from './continuity.ts'
@@ -13,6 +14,26 @@ type Notice = EffectPayloads['communication']
 type ResultNotice = Extract<Notice, { ticketId: string }>
 type Item = NonNullable<Meeting['recovery_items']>[number]
 type Review = { group: TaskGroup; items: Item[] } | { reason: string }
+type ReviewNotice = NonNullable<ResultNotice['review']>
+
+function noticeKey(room: Meeting, failure: boolean) {
+  return (failure ? 'review-failure:' : 'review:') + room.id
+}
+
+// Use only public statements and evidence locators. Drafts, raw tool responses
+// and native events do not belong in the controller's execution context.
+export function reviewContext(room: Meeting, secrets: string[]) {
+  const kind = recoveryReviewKind(room)
+  if (kind === 'failure') return { planner_failure: { meeting_id: room.id, speaker: room.speaker,
+    error_kind: room.error_kind, message: redactText(room.error ?? '会议发言未完成。', { secrets, maxLength: 640 }) } }
+  const excerpt = (text: string) => redactText(text, { secrets, maxLength: 1600 })
+  const entries = room.entries.slice(Math.max(1, room.entries.length - 12))
+  return { planner_conclusion: redactText(room.entries.at(-1)!.text, { secrets, maxLength: 16000 }),
+    planner_review: { kind, meeting_id: room.id, end_reason: room.end_reason,
+      entries: entries.map(({ author, text, review }) => ({ author, text: excerpt(text), review })),
+      unresolved: (room.unresolved ?? []).slice(-12).map(excerpt),
+      evidence: room.evidence ?? [] } }
+}
 
 function ordinary(p: Notice): p is ResultNotice {
   return 'ticketId' in p && !p.requestId && !p.review && !p.decisionVersion
@@ -23,21 +44,74 @@ export class RecoveryReviews {
   constructor(private readonly store: Store, private readonly effects: Effects,
     private readonly audit: (assignment: string) => NativeRecovery | undefined) {}
 
-  // Derive holds from the durable turn or handoff, not a second queue. A pause, crash
-  // recovery, failed handoff or deletion releases the original rows without a replay.
+  // A budget stop with a queued opinion still owns the covered notices. A
+  // runtime fault only notifies the controller and releases the original rows.
   private holding(ticketId: string, assignmentId: string, except?: string) {
     return !!this.store.db.prepare(`SELECT 1 FROM effect e JOIN kv m ON m.key='meeting:' ||
       CASE e.kind WHEN 'meeting' THEN e.key ELSE e.value ->> '$.review.meetingId' END
       JOIN json_each(m.value, '$.recovery_items') i
       WHERE e.kind IN ('meeting','communication') AND m.value ->> '$.isolated'=1 AND m.key<>?
         AND ((e.kind='meeting' AND m.value ->> '$.state'='discussing' AND m.value ->> '$.conclusion_version' IS NULL)
-          OR (e.kind='communication' AND m.value ->> '$.state' IN ('ready','idle')))
+          OR (e.kind='communication' AND e.value ->> '$.review.failureVersion' IS NULL
+            AND (m.value ->> '$.state' IN ('ready','idle') OR (m.value ->> '$.state'='paused'
+              AND m.value ->> '$.end_reason' IN ('budget_exhausted','repeated')))))
         AND i.value ->> '$.ticket_id'=? AND i.value ->> '$.assignment_id'=? LIMIT 1`)
       .get('meeting:' + (except ?? ''), ticketId, assignmentId)
   }
 
   deferred(payload: Notice) {
     return ordinary(payload) && this.holding(payload.ticketId, payload.assignmentId)
+  }
+
+  /** Called inside the transaction saving either the first note or a failed turn. */
+  enqueue(room: Meeting) {
+    const kind = recoveryReviewKind(room)
+    if (!kind || (kind !== 'failure' && room.conclusion_version !== 1) || pendingMeetingInput(this.store, room.id)) return
+    const source = this.check(room)
+    if ('reason' in source) {
+      if (kind === 'failure') return
+      throw new ClusterError(409, 'meeting_review_invalid', '会议复核条件失效。' + source.reason)
+    }
+    const first = source.items[0]!
+    this.effects.enqueue('communication', noticeKey(room, kind === 'failure'), {
+      ticketId: first.ticket_id, assignmentId: first.assignment_id,
+      review: { meetingId: room.id, taskVersion: source.group.version, conclusion: room.conclusion_version ?? 0,
+        ...(kind === 'failure' && { failureVersion: room.version }) },
+    })
+  }
+
+  /** Independently revalidate before reading the opinion and before committing any action. */
+  opinion(group: TaskGroup, ticket: string, assignment: string, review: ReviewNotice) {
+    const room = this.store.get<Meeting>('meeting:' + review.meetingId)
+    if (!room || room.task_id !== group.id || room.owner !== group.owner || room.project_id !== group.project_id) return
+    const kind = recoveryReviewKind(room)
+    if (!kind || pendingMeetingInput(this.store, room.id)) return
+    if (kind === 'failure') {
+      if (review.failureVersion !== room.version || review.conclusion !== 0) return
+    } else if (review.failureVersion !== undefined || review.conclusion !== 1 || room.conclusion_version !== 1 ||
+      room.return_result?.mode !== 'auto' || room.return_result.status !== 'sent' ||
+      room.returned_entry_index !== room.entries.length - 1) return
+    const source = this.check(room)
+    if ('reason' in source || source.items[0]?.ticket_id !== ticket || source.items[0].assignment_id !== assignment) return
+    return { room, kind, items: source.items }
+  }
+
+  status(room: Meeting): MeetingView['recovery_review'] {
+    const kind = recoveryReviewKind(room)
+    if (!room.task_id || !kind || (kind !== 'failure' &&
+      (room.conclusion_version !== 1 || room.returned_entry_index !== room.entries.length - 1))) return
+    const failure = kind === 'failure'
+    const result = this.store.db.prepare(`SELECT value ->> '$.type' type, value ->> '$.data.action' action
+      FROM cluster_event WHERE group_id=? AND value ->> '$.type' IN ('orchestrator.message','orchestrator.review_failure_report','orchestrator.notice_failed')
+      AND value ->> ?=? AND (? IS NULL OR value ->> '$.data.review_failure_version'=?)
+      ORDER BY seq DESC LIMIT 1`).get(room.task_id,
+      failure ? '$.data.review_failure_id' : '$.data.review_meeting_id', room.id,
+      failure ? room.version : null, failure ? room.version : null)
+    if (result) return { kind, state: result.type === 'orchestrator.notice_failed' ? 'failed' : 'decided',
+      ...(typeof result.action === 'string' && { action: result.action }) }
+    const key = noticeKey(room, failure)
+    return { kind, state: this.effects.running('communication', key) ? 'processing'
+      : this.effects.pending('communication', key) ? 'queued' : 'invalid' }
   }
 
   resolved(groupId: string) {

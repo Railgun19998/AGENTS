@@ -24,6 +24,7 @@ import { ClusterError, isApiRuntime, taskStatus, type CommandIdentity, type Runt
 import type { ClusterSettings } from './configuration.ts'
 import type { ClusterConfiguration } from './configuration-model.ts'
 import type { Conversations } from './conversations.ts'
+import { claimMeetingTitle, cancelTitle } from './auxiliary-title.ts'
 import { AttachmentError, AttachmentIds } from './attachments.ts'
 import { messageAttachmentIds, type ModelAttachment } from './attachment-model.ts'
 import { attachmentReasoner } from './attachment-context.ts'
@@ -161,6 +162,8 @@ export interface Meeting {
 type Capability = { available: boolean; reason: string }
 type Capabilities = Record<'project_probe' | 'public_web' | 'meeting_test', Capability>
 export type MeetingView = Meeting & {
+  recovery_review?: { state: 'queued' | 'processing' | 'decided' | 'failed' | 'invalid'
+    kind: 'complete' | 'questions' | 'objections' | 'partial' | 'failure'; action?: string }
   native_children?: import('./model.ts').ClusterEvent[]
   member_capabilities?: Record<Speaker, Capabilities>
   capabilities?: Capabilities
@@ -174,6 +177,12 @@ export type MeetingView = Meeting & {
 const rooms = family<Meeting>('meeting:')
 const receipts = family<{ hash: string; id: string }, [string, string]>('meeting-command:', (...parts) => JSON.stringify(parts))
 const queuedMessages = family<MeetingQueuedMessage, [string, string]>('meeting-queued:')
+export function pendingMeetingInput(store: Store, id: string) {
+  return store.keys(queuedMessages.prefix + id + ':').some(key => {
+    const row = store.get<MeetingQueuedMessage>(key)!
+    return row.state !== 'consumed' && row.state !== 'withdrawn'
+  })
+}
 const queuedSeq = family<number>('meeting-queued-seq:')
 const answer = z.object({ text: z.string().trim().min(1).max(16000),
   next: z.enum(['peer', 'user', 'ready', 'done']), draft: z.string().trim().max(15000) }).strict()
@@ -200,6 +209,20 @@ function pendingObjections(m: Meeting): Objection[] {
     const entry_index = m.entries.findLastIndex(e => e.author === review.author && e.text === text)
     return entry_index < (m.topic_start ?? 0) ? [] : [{ author: review.author, version: review.version, entry_index }]
   })
+}
+
+// A report to the project controller is distinct from a vote to finalize a plan.
+// Only a host-created recovery room with no user intervention can send one.
+export function recoveryReviewKind(m: Meeting): NonNullable<MeetingView['recovery_review']>['kind'] | undefined {
+  if (!m.isolated || !m.auto_return || m.initiated_by !== 'orchestrator' || m.entries.some(e => e.author === 'user')) return
+  if (m.state === 'paused' && m.end_reason === 'turn_failed' && !m.conclusion_version &&
+    (m.error_kind === 'runtime' || m.error_kind === 'validation')) return 'failure'
+  if (!m.entries.some(e => e.author === 'planner')) return
+  const exhausted = m.state === 'paused' && (m.end_reason === 'budget_exhausted' || m.end_reason === 'repeated')
+  if (!exhausted && m.state !== 'ready' && m.state !== 'idle') return
+  if (pendingObjections(m).length) return 'objections'
+  if (m.unresolved?.length) return 'questions'
+  return exhausted ? 'partial' : 'complete'
 }
 
 function applyReview(m: Meeting, pending: Objection[], speaker: Speaker, verdict: Review, seen: number | null, entry: number) {
@@ -283,6 +306,7 @@ function meetingErrorMessage(speaker: Speaker, error: unknown, secrets: string[]
 function remove(store: Store, m: Meeting) {
   store.afterCommit(() => runtimePool(store)?.invalidate(m.id))
   if (m.state === 'discussing') conflict('请先暂停讨论再删除。')
+  cancelTitle(store, rooms(m.id))
   store.delete(rooms(m.id))
   store.delete(queuedSeq(m.id))
   purgeTurnRecords(store, m.id)
@@ -308,6 +332,7 @@ interface Recovery {
 export class Meetings {
   onAutoReturn?: (meeting: Meeting) => void
   onStateChange?: (meeting: Meeting) => void
+  reviewStatus?: (meeting: Meeting) => MeetingView['recovery_review']
   recoveryInvalidReason?: (meeting: Meeting) => string | undefined
   private checkRecovery(m: Meeting) {
     if (!m.isolated || m.conclusion_version) return
@@ -473,7 +498,8 @@ export class Meetings {
       try { if (m.candidate.source_hash !== this.sourceHash(m)) m.candidate.stale = true }
       catch { m.candidate.stale = true }
     }
-    return { ...m, capabilities, member_capabilities, native_children: childRecords(this.store, id), ...(m.error ? { recovery: this.recovery(m) } : {}), ...(task && task.owner === owner && task.project_id === m.project_id && !task.deleted_at ? { task_version: task.version,
+    return { ...m, ...(detail && m.isolated && { recovery_review: this.reviewStatus?.(m) }),
+      capabilities, member_capabilities, native_children: childRecords(this.store, id), ...(m.error ? { recovery: this.recovery(m) } : {}), ...(task && task.owner === owner && task.project_id === m.project_id && !task.deleted_at ? { task_version: task.version,
         linked_task: { status: taskStatus(task), stage: task.stage, blocker: task.blocker, dispatched: task.ticket_ids.length,
           authorized: !!task.grant_id && !!this.store.cluster.grants.get(task.grant_id) && !this.store.cluster.grants.get(task.grant_id)?.revoked_at,
           attempts: task.ticket_ids.reduce((n, ticket) => n + (this.store.tickets.get(ticket)?.assignments.length ?? 0), 0),
@@ -489,7 +515,10 @@ export class Meetings {
       AND (value ->> '$.conversation_id'=? OR value ->> '$.task_id'=?) LIMIT 1`).get(scope, scope)
   }
   private save(m: Meeting) {
-    if (closed(m)) this.store.afterCommit(() => runtimePool(this.store)?.invalidate(m.id))
+    if (closed(m)) {
+      cancelTitle(this.store, rooms(m.id))
+      this.store.afterCommit(() => runtimePool(this.store)?.invalidate(m.id))
+    }
     if (m.state === 'discussing') {
       delete m.end_reason
       m.spoken ??= Math.max(0, m.budget - m.remaining)
@@ -500,6 +529,11 @@ export class Meetings {
     this.store.set(rooms(m.id), m)
     if (m.state === 'discussing') this.effects.enqueue('meeting', m.id, { id: m.id, generation: m.version })
     if (this.failedSaves.has(m.id)) this.store.afterCommit(() => this.failedSaves.delete(m.id))
+  }
+  private saveNew(m: Meeting, topic: string) {
+    try { claimMeetingTitle(this.store, rooms(m.id), m, topic) } catch { /* Keep the excerpt even if the model configuration is unavailable. */ }
+    this.save(m)
+    return m.id
   }
   private mutate(identity: CommandIdentity, input: unknown, work: () => string) {
     return this.store.atomic(() => {
@@ -537,8 +571,7 @@ export class Meetings {
         budget: request.budget ?? DEFAULT_MEETING_BUDGET, speaker: 'orchestrator', remaining: 0, both: false, summary: false,
         entries: [], attachment_ids: [], permission_mode: request.permission_mode, network_access: networkAccess, initiated_by: 'user' }
       this.send(m, request)
-      this.save(m)
-      return m.id
+      return this.saveNew(m, request.text)
     })
     return this.get(id, owner)
   }
@@ -611,8 +644,7 @@ export class Meetings {
         entries: [{ author: 'orchestrator', name: '总控', text, at: now(), ...(refs.length ? { files: refs.map(f => f.name), attachment_ids: files } : {}) }],
         attachment_ids: files,
       }
-      this.save(m)
-      return m.id
+      return this.saveNew(m, input.topic)
     })
     return { meeting: this.get(id, owner), reused }
   }
@@ -628,7 +660,10 @@ export class Meetings {
         if (!task || task.deleted_at || task.owner !== m.owner || task.project_id !== m.project_id)
           return conflict('关联任务不可用。')
       }
-      const text = '会议「' + m.title + '」讨论结论（仅供参考）\n' + body
+      const kind = recoveryReviewKind(m)
+      const label = kind === 'questions' ? '阶段意见（有待核实问题）' : kind === 'objections' ? '阶段意见（仍有异议）'
+        : kind === 'partial' ? '阶段意见（讨论未完成）' : '讨论结论（仅供参考）'
+      const text = '会议「' + m.title + '」' + label + '\n' + body
       const key = 'meeting:' + m.id
       const previous = m.conclusion_version ?? (m.auto_returned ? 1 : 0)
       const previousKey = key + (previous > 1 ? ':v' + previous : '')
@@ -842,6 +877,7 @@ export class Meetings {
     if (reset) {
       this.archiveLegacyDraft(m)
       m.topic_start = m.entries.length - 1
+      if (m.topic_start > 0) cancelTitle(this.store, rooms(m.id))
       delete m.lead; delete m.question_owner; delete m.unresolved; delete m.pending_objections
       delete m.evidence
       delete m.draft; delete m.draft_author; delete m.draft_version
@@ -992,8 +1028,12 @@ export class Meetings {
   update(id: string, input: unknown, identity: CommandIdentity) {
     const request = command.parse(input), owner = identity.actor
     this.mutate(identity, { id, request }, () => {
-      const { member_capabilities: _members, capabilities: _capabilities, native_children: _children, task_version, linked_task: _linked, recovery, check, progress: _progress, guidance: _guidance, queued_messages: _queued, active_assistant_messages: _activeAssistant, ...m } = this.get(id, owner)
+      const { member_capabilities: _members, capabilities: _capabilities, native_children: _children, task_version, linked_task: _linked, recovery_review: _review, recovery, check, progress: _progress, guidance: _guidance, queued_messages: _queued, active_assistant_messages: _activeAssistant, ...m } = this.get(id, owner)
       if (m.version !== request.expected_version) conflict('会议已有新内容，请刷新后重试。')
+      if (m.isolated && !m.conclusion_version && (request.action === 'summarize' || request.action === 'return') &&
+        !m.entries.some(e => e.author === 'planner')) conflict('规划成员尚未发言，请等待规划复核或继续讨论。')
+      if (m.isolated && m.conclusion_version && this.effects.pending('communication', 'review:' + m.id) &&
+        !['pause', 'end', 'send'].includes(request.action)) conflict('项目总控正在处理本轮复核，请等处理完成后再操作。')
       if (request.action === 'decide_test') {
         const current = this.checks.get(id)
         if (check?.id !== request.request_id || check.state !== 'pending' || !current?.answer)
@@ -1157,7 +1197,10 @@ export class Meetings {
       if (!signal.aborted) this.progress.set(id, { generation, text })
     }
     const live = () => {
-      if (signal.aborted || this.store.get(rooms(id))?.version !== generation) throw new Error('stale meeting turn')
+      const latest = signal.aborted ? undefined : this.store.get(rooms(id))
+      if (latest?.version !== generation) throw new Error('stale meeting turn')
+      // An auxiliary title can arrive during a speaker turn or finalization without advancing its generation.
+      m.title = latest.title
       this.checkRecovery(m)
       const current = this.project(m.project_id, m.owner)
       if (current.working_directory !== directory || digest(current.environment ?? {}) !== digest(environment ?? {}))
@@ -1478,11 +1521,13 @@ export class Meetings {
           ...(turnReceipts.length ? { receipts: turnReceipts.slice(-32) } : {}),
           ...(rootIntermediate.length ? { assistant_messages: rootIntermediate } : {}),
         })
-        if (!saved && !m.summary) {
-          applyReview(m, pending, speaker, review, seen, entryIndex)
-          if (m.unresolved?.length && !solo && output.next !== 'user')
-            m.entries[entryIndex]!.next = output.next = 'peer'
-        }
+        if (!saved && !m.summary) applyReview(m, pending, speaker, review, seen, entryIndex)
+        // A factual follow-up can move back to the project with the speaker's answer.
+        // Do not clear the question or force the room to consume the remaining turns.
+        const reportQuestions = m.isolated && !m.conclusion_version && !pendingObjections(m).length &&
+          !m.entries.some(e => e.author === 'user') && review !== 'question' && (output.next === 'done' || output.next === 'ready')
+        if (!saved && !m.summary && m.unresolved?.length && !solo && output.next !== 'user' && !reportQuestions)
+          m.entries[entryIndex]!.next = output.next = 'peer'
         if (saved) {
           this.store.afterCommit(() => this.forget(id))
           delete m.resuming
@@ -1513,7 +1558,7 @@ export class Meetings {
         } else if (!m.remaining) {
           m.state = 'paused'
         }
-        if (m.unresolved?.length && m.state !== 'waiting') {
+        if (m.unresolved?.length && m.state !== 'waiting' && !(m.remaining && reportQuestions)) {
           if (!m.remaining) m.state = 'paused'
           else if (!wasSummary && !saved && !solo) m.state = 'discussing'
           else { m.state = 'waiting'; m.question_owner = speaker }
@@ -1527,7 +1572,9 @@ export class Meetings {
         const nextQueued = !m.question_owner && !m.error && this.queuedRows(id).find(row => row.state === 'queued')
         if (nextQueued) {
           this.consumeQueued(m, nextQueued)
-        } else if ((m.state === 'ready' || m.state === 'idle') && m.auto_return) {
+        } else if (m.auto_return && !(m.isolated && pendingMeetingInput(this.store, m.id)) &&
+          (m.state === 'ready' || m.state === 'idle' ||
+          (!m.conclusion_version && m.state === 'paused' && recoveryReviewKind(m)))) {
           this.postConclusionNote(m, 'auto')
         }
         this.save(m)

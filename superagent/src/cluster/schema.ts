@@ -298,6 +298,7 @@ export const EnvelopeSchema = z.object({ expected_version: version, runtime: z.u
   network_access: z.boolean().default(true),
 }).strict()
 export const ApprovalSchema = z.object({ expected_version: version, stage: z.enum(['plan', 'execution', 'delivery']),
+  acknowledged_restart: z.literal(true).optional(),
   target_hash: z.string().regex(/^sha256:[a-f0-9]{64}$/), decision: z.enum(['approve', 'reject']),
   execution_hash: z.string().regex(/^sha256:[a-f0-9]{64}$/).optional(),
 }).strict().refine(value => !value.execution_hash || value.stage === 'plan' && value.decision === 'approve', '合并授权只能用于确认计划并执行')

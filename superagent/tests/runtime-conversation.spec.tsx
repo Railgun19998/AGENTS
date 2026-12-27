@@ -4,6 +4,8 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { AgentsPage, TaskConversation } from '../src/client/agents.tsx'
+import { MeetingNavigation } from '../src/client/meetings.tsx'
+import type { MeetingView } from '../src/cluster/meetings.ts'
 import { PanelProvider } from '../src/client/provider.tsx'
 import type { T } from '../src/client/text.ts'
 import { clusterHost } from './fixtures/cluster.ts'
@@ -333,6 +335,48 @@ it.each([
     expect(document.querySelector('.fc-task-progress')).toBeNull()
     expect(document.querySelector('.fc-status-dots')).toBeNull()
   }
+})
+
+it('tracks a blocker review in project chat from the invitation through the controller decision without opening the room', async () => {
+  const id = await chat(), room = vi.fn(), runtime = vi.fn()
+  const meeting: MeetingView = { id: 'review', task_id: id, project_id: 'fixture-project', owner: 'local-owner', version: 1,
+    updated_at: new Date().toISOString(), state: 'discussing', speaker: 'planner', both: false, summary: false,
+    title: '复核本次阻塞', isolated: true, budget: 10, remaining: 9, attachment_ids: [], entries: [] }
+  const get = vi.spyOn(host.orchestrator.meetings, 'get').mockImplementation(() => meeting)
+  const communication = vi.spyOn(host.orchestrator, 'communicationStatus').mockReturnValue(undefined)
+  host.orchestrator.memory.record(id, { scope: '', key: 'communication-reply:blocked', kind: 'agent.reply',
+    actor: 'orchestrator', role: 'orchestrator', trust: 'context', content: '已邀请规划', recovery_meeting_id: meeting.id })
+  await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}>
+    <MeetingNavigation.Provider value={{ room, runtime }}><TaskConversation id={id} chatOnly approvals={false} /></MeetingNavigation.Provider>
+  </PanelProvider>))
+  await flush()
+  const refresh = async () => { await act(async () => document.dispatchEvent(new Event('visibilitychange'))); await flush() }
+  const card = container.querySelector('.fc-chat-log [data-meeting-id="review"]')!
+  expect(card.textContent).toContain('讨论中')
+  expect(card.textContent).toContain('复核本次阻塞')
+  meeting.state = 'idle'; meeting.end_reason = 'speaker_done'
+  meeting.return_result = { mode: 'auto', status: 'sent' }; meeting.conclusion_version = 1
+  meeting.recovery_review = { kind: 'complete', state: 'queued' }
+  await refresh()
+  expect(card.textContent).toContain('自动回传成功，结论 v1')
+  expect(card.textContent).toContain('规划复核完成 · 等待总控处理')
+  expect(card.textContent).not.toContain('已安排恢复')
+  communication.mockReturnValue({ task_id: id, kind: 'review', state: 'running' })
+  meeting.recovery_review.state = 'processing'
+  await refresh()
+  expect(card.querySelector('.fc-status-dots')).toBeTruthy()
+  expect(container.querySelector('.fc-task-progress')?.textContent).toBe('总控正在处理复核结果')
+  communication.mockReturnValue(undefined)
+  meeting.recovery_review.state = 'decided'; meeting.recovery_review.action = 'resume_stalled'
+  await refresh()
+  expect(card.textContent).toContain('总控已安排恢复，启动情况以工作项回执为准')
+  expect(card.querySelector('.fc-status-dots')).toBeNull()
+  expect(container.querySelector('.fc-task-progress')).toBeNull()
+  const reads = get.mock.calls.length
+  await refresh()
+  expect(get.mock.calls).toHaveLength(reads)
+  expect(room).not.toHaveBeenCalled(); expect(runtime).not.toHaveBeenCalled()
+  expect(sends).toHaveLength(0)
 })
 
 it('shows preflight reasons and master-unavailable fallbacks from the chat activity API', async () => {

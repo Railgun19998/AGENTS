@@ -6,7 +6,7 @@ import type { Store } from '../src/app/store.ts'
 import type { DeliveryArtifact } from '../src/cluster/delivery-model.ts'
 import { digest } from '../src/cluster/engine.ts'
 import { fileObjectId, fileRootId, fingerprint } from '../src/cluster/file-storage.ts'
-import { legacyHandoff } from '../src/cluster/handoff-history.ts'
+import { cancelledHandoff, legacyHandoff } from '../src/cluster/handoff-history.ts'
 import type { ExecutionEnvelope, NativeRecovery, PlanStep } from '../src/cluster/model.ts'
 import { reviewContinuation } from '../src/cluster/working-version.ts'
 import type { Ticket } from '../src/core/model.ts'
@@ -22,12 +22,16 @@ function fixture(edit?: { path: string; peer: boolean }) {
   db.exec('CREATE TABLE cluster_event(seq INTEGER PRIMARY KEY, group_id TEXT, value TEXT)')
   const kv = new Map<string, unknown>()
   const ids = { plan_id: 'plan', envelope_id: 'scope', grant_id: 'grant' }
-  const group = { id: 'group', ...ids, ticket_ids: ['ticket'] }
-  const grant = { task_group_id: group.id, plan_hash: 'hash', envelope_hash: 'scope-hash', revoked_at: undefined as string | undefined }
+  const group = { id: 'group', ...ids, ticket_ids: ['ticket'], owner: 'owner', stage: 'waiting_input', version: 29 }
+  const grant = { id: ids.grant_id, approval_id: 'approval', task_group_id: group.id,
+    plan_hash: 'hash', envelope_hash: 'scope-hash', revoked_at: undefined as string | undefined }
+  const approval = { id: grant.approval_id, task_group_id: group.id, actor: group.owner, stage: 'execution',
+    decision: 'approve', target_hash: grant.envelope_hash }
   const configuration = { agent: { id: 'editor', runtime: 'codex_app_server' } }
   const envelope = { id: ids.envelope_id, task_group_id: group.id, plan_hash: grant.plan_hash, hash: grant.envelope_hash,
     bindings: [{ step_id: 'step', configuration }] } as ExecutionEnvelope
-  const store = { db, get: (k: string) => kv.get(k), cluster: {
+  const store = { db, get: (k: string) => kv.get(k), keys: (prefix: string) => [...kv.keys()].filter(k => k.startsWith(prefix)), cluster: {
+    approvals: { list: () => [approval] },
     grants: { get: () => grant }, groups: { get: () => group }, plans: { get: () => ({ hash: grant.plan_hash }) },
   } } as unknown as Store
   const native = { runtime: 'codex_app_server', configuration_hash: digest(configuration), execution: { ...ids, visibility: 'scope' } }
@@ -49,7 +53,8 @@ function fixture(edit?: { path: string; peer: boolean }) {
   let tick = -8000
   function add(type: string, assignment_id?: string, data = {}) {
     db.prepare("INSERT INTO cluster_event(group_id,value) VALUES ('group',?)").run(JSON.stringify({
-      task_group_id: 'group', type, at: at(tick++), data: assignment_id ? { ticket_id: 'ticket', assignment_id, ...data } : data,
+      task_group_id: 'group', type, version: group.version, at: at(tick++),
+      data: assignment_id ? { ticket_id: 'ticket', assignment_id, ...data } : data,
     }))
   }
   for (const type of ['file.write_acquired', 'collaboration.command', 'native.session.permissions']) add(type, 'first')
@@ -81,7 +86,20 @@ function fixture(edit?: { path: string; peer: boolean }) {
   add('collaboration.reply', 'second', { host_receipt: true, state: 'blocked', attempt: 2, agent_id: 'editor', resumption: 'unconfirmed' })
   add('collaboration.progress', 'second', { role: 'orchestrator' })
   add('orchestrator.message', 'second', { thread_id: 'master' })
-  return { kv, grant, ticket, add, accepted, failed, envelope, store, at, inspect: () => legacyHandoff(store, ticket, envelope) }
+  function cancel() {
+    grant.revoked_at = at(19995)
+    ticket.ended = { at: at(19998), by: 'human', outcome: 'stopped' }
+    Object.assign(ticket.assignments[1]!, { state: 'ended', endedAt: ticket.ended.at })
+    tick = 20000
+    group.version++
+    add('task.cancelling')
+    group.version++
+    add('task.cancelled')
+    group.stage = 'cancelled'
+    group.version++ // A later plan revision does not modify the old receipts.
+  }
+  return { kv, group, grant, approval, ticket, add, accepted, failed, envelope, store, at, cancel,
+    inspect: () => legacyHandoff(store, ticket, envelope), cancelled: () => cancelledHandoff(store, ticket, envelope) }
 }
 
 it('binds the reviewed handoff to the stopped thread and never rewrites either recovery audit', () => {
@@ -94,6 +112,100 @@ it('binds the reviewed handoff to the stopped thread and never rewrites either r
   expect(h.inspect()).toEqual(proof)
   expect(JSON.stringify([...h.kv])).toBe(original)
   expect(h.accepted.audit.pending).toBe(1)
+})
+
+it('returns only review evidence and original risk counts after a clean user cancellation', () => {
+  const h = fixture()
+  expect(h.cancelled()).toBeUndefined()
+  h.cancel()
+  db.exec('PRAGMA query_only=ON')
+  const snapshot = () => JSON.stringify([h.ticket, h.grant, h.group, ...h.kv])
+  const original = snapshot()
+  expect(h.inspect()).toBeUndefined()
+  const result = h.cancelled()
+  expect(result).toEqual({ evidence: expect.stringMatching(/^sha256:/), pending: 1, unknown: 4 })
+  expect(h.cancelled()).toEqual(result)
+  expect(snapshot()).toEqual(original)
+  expect(h.failed).not.toHaveProperty('submission')
+})
+
+it.each(['correlated', 'no-marker', 'event-mismatch', 'missing-exit', 'unknown-effect', 'incomplete', 'tool-activity',
+  'conflicting-submission', 'child-lease', 'delegation-enabled', 'delegation-mismatch', 'activity', 'late-turn',
+  'wrong-marker', 'resume-not-dispatched'] as const)('requires complete corroboration of an unsent cancelled handoff (%s)', mode => {
+  const h = fixture()
+  const failed = { ...h.failed, submission: 'not_sent', tool_records_complete: true, side_effects: 'none',
+    audit: { ...h.failed.audit } }
+  const last = h.ticket.assignments[1]!
+  if (mode === 'unknown-effect') failed.side_effects = 'external_or_unknown'
+  if (mode === 'incomplete') failed.tool_records_complete = false
+  if (mode === 'tool-activity') failed.audit.readonly = 1
+  if (mode === 'conflicting-submission') failed.submission = 'sending'
+  if (mode === 'activity') last.native!.last_activity = h.at(10001)
+  if (mode === 'late-turn') h.add('native.session.turn', 'second', { turn_id: 'late' })
+  if (mode === 'child-lease') h.kv.set('cluster-native-child-lease:child', { assignment_id: 'first' })
+  if (mode === 'missing-exit') db.exec("DELETE FROM cluster_event WHERE value ->> '$.type'='native.session.released'")
+  h.kv.set('native-recovery:second', failed)
+  if (mode !== 'event-mismatch')
+    db.prepare(`UPDATE cluster_event SET value=json_set(value,'$.data',json(?))
+      WHERE value ->> '$.type'='native.recovery' AND value ->> '$.data.assignment_id'='second'`)
+      .run(JSON.stringify({ ...failed, ticket_id: 'ticket', assignment_id: 'second' }))
+  if (mode !== 'no-marker') {
+    const policy = { version: 1, enabled: mode === 'delegation-enabled', max_children: 0, read_only: true, max_depth: 1 } as const
+    h.envelope.bindings![0]!.native_delegation = policy
+    if (mode !== 'delegation-mismatch') Object.assign(h.grant, { native_delegation: [{ step_id: 'step', policy }] })
+    db.exec(`UPDATE cluster_event SET value=json_set(value,'$.version_impact','execution')
+      WHERE value ->> '$.type' IN ('execution.paused','execution.resuming')`)
+  }
+  if (mode === 'wrong-marker')
+    db.exec("UPDATE cluster_event SET value=json_set(value,'$.version_impact','display') WHERE value ->> '$.type'='execution.resuming'")
+  if (mode === 'resume-not-dispatched')
+    db.exec("UPDATE cluster_event SET value=json_set(value,'$.data.dispatch',json('false')) WHERE value ->> '$.type'='execution.resuming'")
+  expect(h.inspect()).toBeUndefined()
+  h.cancel()
+  db.exec('PRAGMA query_only=ON')
+  if (mode === 'correlated' || mode === 'no-marker')
+    expect(h.cancelled()).toEqual({ evidence: expect.stringMatching(/^sha256:/), pending: 1, unknown: 4 })
+  else expect(h.cancelled()).toBeUndefined()
+  expect(h.inspect()).toBeUndefined()
+})
+
+it.each(['live-task', 'live-grant', 'wrong-grant', 'wrong-owner', 'rejected', 'other-envelope', 'not-human',
+  'not-stopped', 'not-ended', 'retried', 'wrong-end-time', 'early-revocation', 'no-cancellation', 'unfinished-cancel',
+  'unconfirmed-exit', 'wrong-version', 'unexpected-resume', 'late-receipt', 'unknown-exit', 'pending-answer',
+  'missing-audit', 'tampered-recovery'] as const)('rejects unsafe cancelled history (%s)', mode => {
+  const h = fixture()
+  h.cancel()
+  const last = h.ticket.assignments[1]!
+  switch (mode) {
+    case 'live-task': h.group.stage = 'waiting_input'; break
+    case 'live-grant': h.grant.revoked_at = undefined; break
+    case 'wrong-grant': h.grant.id = 'other'; break
+    case 'wrong-owner': h.approval.actor = 'other'; break
+    case 'rejected': h.approval.decision = 'reject'; break
+    case 'other-envelope': h.approval.target_hash = 'other'; break
+    case 'not-human': h.ticket.ended!.by = 'executor'; break
+    case 'not-stopped': h.ticket.ended!.outcome = 'completed'; break
+    case 'not-ended': last.state = 'running'; break
+    case 'retried': last.endedReason = 'retried'; break
+    case 'wrong-end-time': last.endedAt = h.at(19996); break
+    case 'early-revocation': h.grant.revoked_at = h.at(-5000); break
+    case 'no-cancellation': db.exec("DELETE FROM cluster_event WHERE value ->> '$.type'='task.cancelling'"); break
+    case 'unfinished-cancel': db.exec("DELETE FROM cluster_event WHERE value ->> '$.type'='task.cancelled'"); break
+    case 'unconfirmed-exit':
+      db.exec("UPDATE cluster_event SET value=json_set(value,'$.data.interrupted',json_array('second')) WHERE value ->> '$.type'='task.cancelled'")
+      break
+    case 'wrong-version':
+      db.exec("UPDATE cluster_event SET value=json_set(value,'$.version',29) WHERE value ->> '$.type'='task.cancelling'")
+      break
+    case 'unexpected-resume': h.add('execution.resuming'); break
+    case 'late-receipt': last.native!.late_receipt = { at: h.at(21000), thread_id: 'thread', turn_id: 'late' }; break
+    case 'unknown-exit': last.native!.exit_unknown = true; break
+    case 'pending-answer': h.kv.set('native-peer-pending:second', true); break
+    case 'missing-audit': h.kv.delete('native-recovery:second'); break
+    case 'tampered-recovery': h.accepted.audit.pending = 0; break
+  }
+  expect(h.cancelled()).toBeUndefined()
+  expect(h.inspect()).toBeUndefined()
 })
 
 it.each(['wrong-process', 'no-exit', 'no-pause', 'no-resume', 'no-reply', 'no-write', 'late-result', 'after-start',
@@ -129,6 +241,10 @@ it.each(['wrong-process', 'no-exit', 'no-pause', 'no-resume', 'no-reply', 'no-wr
       case 'new-host': db.exec("UPDATE cluster_event SET value=json_set(value,'$.version_impact','execution') WHERE value ->> '$.type'='execution.paused'"); break
     }
     expect(h.inspect()).toBeUndefined()
+    if (mode !== 'changed-grant') {
+      h.cancel()
+      expect(h.cancelled()).toBeUndefined()
+    }
   })
 
 it.each(['review', 'no-start', 'other-editor', 'panel-only', 'missing-input', 'wrong-pair', 'late-refresh',

@@ -4,7 +4,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { expect, it, vi } from 'vitest'
 import { ProjectWorkbench } from '../src/client/project-workbench.tsx'
-import { MeetingCapabilities, MeetingFailure, TaskMeetingNotice, MeetingNavigation, MeetingsPage, applyMeetingMention, buildMeetingMembers, filterMeetingMentions, findMeetingMention } from '../src/client/meetings.tsx'
+import { InvitedMeetingCard, InvitedMeetings, MeetingCapabilities, MeetingFailure, MeetingLinks, TaskMeetingNotice, MeetingNavigation, MeetingsPage, applyMeetingMention, buildMeetingMembers, filterMeetingMentions, findMeetingMention } from '../src/client/meetings.tsx'
 import { PanelProvider } from '../src/client/provider.tsx'
 import type { T } from '../src/client/text.ts'
 import type { MeetingView } from '../src/cluster/meetings.ts'
@@ -265,6 +265,146 @@ it.each([true, false])('distinguishes newer drafts from ordinary discussion (%s)
     node.querySelector('button')!.click()
     expect(room).toHaveBeenCalledWith('project', 'room')
   } finally { await act(async () => root.unmount()); vi.unstubAllGlobals() }
+})
+
+it.each([true, false])('waits for a planner entry only in isolated reviews and refreshes paused and waiting invitations (%s)', async isolated => {
+  const node = document.createElement('div'), root = createRoot(node), at = new Date().toISOString()
+  const meeting: MeetingView = { id: 'review', project_id: 'project', task_id: 'task', owner: 'local-owner', version: 1, updated_at: at,
+    title: '核查条件', state: 'discussing', speaker: 'planner', both: false, summary: false, budget: 6, remaining: 6, attachment_ids: [],
+    isolated, initiated_by: 'orchestrator', auto_return: true, entries: [{ author: 'orchestrator', text: '请规划核查条件', at }] }
+  const invitation = { key: 'invite', order: 1, at, author: '总控', text: '已邀请规划', kind: 'reply', source: 'chat',
+    invitedMeeting: { projectId: 'project', id: meeting.id } }
+  const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+  vi.useFakeTimers()
+  vi.stubGlobal('fetch', async (path: string) => Response.json(path.endsWith('/meetings/review') ? meeting : []))
+  const control = (label: string) => [...node.querySelectorAll<HTMLButtonElement>('.fc-room-controls button')].find(item => item.textContent === label)!
+  async function transition(state: MeetingView['state']) {
+    meeting.state = state; meeting.version++
+    await act(async () => { await vi.advanceTimersByTimeAsync(15000) })
+    expect(node.querySelector('.fc-invited-meeting-card')?.getAttribute('data-meeting-state')).toBe(state)
+  }
+  try {
+    await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}>
+      <MeetingNavigation.Provider value={{ room: vi.fn(), runtime: vi.fn() }}>
+        <MeetingsPage project="project" selected="review" />
+        <InvitedMeetings messages={[invitation]}><InvitedMeetingCard project="project" meetingId="review" /></InvitedMeetings>
+      </MeetingNavigation.Provider>
+    </PanelProvider>))
+    expect(control('总结会议').disabled).toBe(isolated)
+    expect(node.textContent?.includes('发言后才能总结会议')).toBe(isolated)
+    expect(control('暂停讨论').disabled).toBe(false)
+    await transition('paused')
+    expect(control('继续讨论').disabled).toBe(false)
+    await transition('waiting')
+    meeting.entries.push({ author: 'orchestrator', text: '已有初步意见', at, next: 'done' })
+    await transition('idle')
+    expect(control('仅返回结论').disabled).toBe(isolated)
+    meeting.entries.push({ author: 'planner', text: '已核查', at, next: 'done' })
+    await transition('idle')
+    expect(control('总结会议').disabled).toBe(false)
+    expect(control('仅返回结论').disabled).toBe(false)
+    expect(node.textContent).not.toContain('发言后才能总结会议')
+  } finally { await act(async () => root.unmount()); hidden.mockRestore(); vi.useRealTimers(); vi.unstubAllGlobals() }
+})
+
+it.each([
+  ['partial', 'decided', '仅有阶段性结论 · 总控已回复'],
+  ['objections', 'queued', '仍有异议 · 等待总控处理'],
+  ['questions', 'invalid', '有问题待确认 · 本次复核已失效'],
+  ['failure', 'failed', '规划复核失败 · 总控处理失败'],
+  ['failure', 'decided', '规划复核失败 · 总控已回复'],
+] as const)('distinguishes %s from a restart in the room and the invitation', async (kind, state, expected) => {
+  const node = document.createElement('div'), root = createRoot(node), at = new Date().toISOString()
+  const meeting: MeetingView = { id: 'review', project_id: 'project', task_id: 'task', owner: 'local-owner', version: 3, updated_at: at,
+    state: 'paused', speaker: 'planner', both: false, summary: false, budget: 6, remaining: 0, attachment_ids: [],
+    title: '复核受阻工作项', isolated: true, entries: [{ author: 'orchestrator', text: '核查条件', at }],
+    recovery_review: { kind, state }, recovery_items: [{ title: '核对', ticket_id: 't', assignment_id: 'a', step_id: 's' }],
+    ...(kind === 'failure' ? { end_reason: 'turn_failed', error_kind: 'runtime', error: '调用失败' }
+      : { end_reason: 'budget_exhausted', return_result: { mode: 'auto', status: 'sent' }, conclusion_version: 1 }),
+    unresolved: kind === 'questions' ? ['待核对版本'] : [] }
+  const invitation = { key: 'invite', order: 1, at, author: '总控', text: '已邀请规划', kind: 'reply', source: 'chat',
+    invitedMeeting: { projectId: 'project', id: meeting.id } }
+  const commands: unknown[] = []
+  vi.stubGlobal('fetch', async (path: string, init?: RequestInit) => {
+    if (init?.method === 'POST') {
+      commands.push(JSON.parse(String(init.body)))
+      meeting.state = 'discussing'; meeting.version++
+      delete meeting.end_reason; delete meeting.error_kind; delete meeting.error; delete meeting.recovery_review
+    }
+    return Response.json(path.endsWith('/meetings/review') ? meeting : [])
+  })
+  try {
+    await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}>
+      <MeetingNavigation.Provider value={{ room: vi.fn(), runtime: vi.fn() }}>
+        <MeetingsPage project="project" selected="review" />
+        <InvitedMeetings messages={[invitation]}><InvitedMeetingCard project="project" meetingId="review" /></InvitedMeetings>
+      </MeetingNavigation.Provider>
+    </PanelProvider>))
+    await tick()
+    const outcomes = node.querySelectorAll('[data-review-state="' + state + '"]')
+    expect(outcomes).toHaveLength(2)
+    for (const outcome of outcomes) {
+      expect(outcome.textContent).toContain(expected)
+      expect(outcome.textContent?.includes('自动回传成功')).toBe(kind !== 'failure')
+    }
+    if (kind === 'questions') expect(node.querySelector('.fc-room-unresolved')?.textContent).toContain('待核对版本')
+    expect(node.textContent).not.toContain('已安排恢复')
+    expect(node.textContent).not.toContain('待处理的阻塞通知不再等待本次会议')
+    const control = (label: string) => [...node.querySelectorAll<HTMLButtonElement>('.fc-room-controls button')].find(item => item.textContent === label)!
+    expect(control('继续讨论').disabled).toBe(state === 'queued')
+    expect(control('总结会议').disabled).toBe(state === 'queued' || kind === 'failure')
+    expect(control('结束讨论').disabled).toBe(false)
+    expect(commands).toHaveLength(0)
+    if (kind === 'failure' && state === 'decided') {
+      await act(async () => control('继续讨论').click())
+      await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+      await tick()
+      expect(commands).toEqual([{ action: 'continue', expected_version: 3 }])
+      expect(node.querySelector('.fc-invited-meeting-card')?.textContent).toContain('讨论中')
+      expect(node.querySelector('[data-review-state]')).toBeNull()
+    }
+  } finally { await act(async () => root.unmount()); vi.unstubAllGlobals() }
+})
+
+it('refreshes a late title in the idle room, sidebar, invitation and records without a meeting revision', async () => {
+  const node = document.createElement('div'), root = createRoot(node), at = '2026-12-27T07:08:12Z'
+  const topic = '复核已批准的计划中为什么无法接收继承成果'
+  const meeting: MeetingView = { id: 'room', project_id: 'project', conversation_id: 'chat', owner: 'local-owner',
+    state: 'idle', version: 2, updated_at: at, title: topic, speaker: 'planner', both: false, summary: false,
+    budget: 2, remaining: 0, attachment_ids: [], entries: [{ author: 'orchestrator', text: topic, at }] }
+  const invitation = { key: 'invite', order: 1, at, author: '总控', text: topic, kind: 'reply', source: 'chat',
+    invitedMeeting: { projectId: 'project', id: meeting.id, topic } }
+  const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+  vi.useFakeTimers()
+  vi.stubGlobal('fetch', async (path: string) => {
+    const { id, conversation_id, title, state, updated_at } = meeting
+    if (path.endsWith('/projects/project/meetings')) return Response.json([{ id, conversation_id, title, state, updated_at }])
+    return Response.json(path.endsWith('/meetings/room') ? meeting : [])
+  })
+  try {
+    await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}>
+      <MeetingNavigation.Provider value={{ room: vi.fn(), runtime: vi.fn() }}>
+        <MeetingsPage project="project" selected="room" />
+        <InvitedMeetings messages={[invitation]}><InvitedMeetingCard project="project" meetingId="room" topic={topic} /></InvitedMeetings>
+        <MeetingLinks project="project" conversation="chat" />
+      </MeetingNavigation.Provider>
+    </PanelProvider>))
+    await act(async () => node.querySelector<HTMLButtonElement>('[aria-label="查看会议记录"]')!.click())
+    const checkTitles = (title: string) => {
+      expect(node.querySelector('.fc-room-heading .fc-chat-title')?.textContent).toBe(title)
+      expect(node.querySelector('#fc-meeting-sidebar li button')?.textContent).toContain(title)
+      expect(node.querySelector('.fc-invited-meeting-meta strong')?.textContent).toBe(title)
+      expect(node.querySelector('.fc-room-records-item-title')?.textContent).toBe(title)
+    }
+    checkTitles(topic)
+    meeting.title = '计划成果继承复核'
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+    checkTitles(meeting.title)
+    expect(node.querySelector('.fc-room-log')?.textContent).toContain(topic)
+  } finally {
+    await act(async () => root.unmount())
+    hidden.mockRestore(); vi.useRealTimers(); vi.unstubAllGlobals()
+  }
 })
 
 it('pins the linked candidate across polling and blocks approval of the old or replaced revision', async () => {

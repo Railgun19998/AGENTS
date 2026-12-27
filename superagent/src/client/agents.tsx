@@ -98,7 +98,7 @@ export function conclusionCards(rows: { id: string; version: number; text: strin
       text: latest.text, kind: '讨论结论 v' + latest.version, source: '会议结论', conclusionHistory: ordered }]
   })
 }
-function originalMessages(entries: MemoryEntry[], profiles: readonly AgentProfile[], images: ReturnType<typeof imageIndex>): ChatMessage[] {
+function originalMessages(entries: MemoryEntry[], profiles: readonly AgentProfile[], images: ReturnType<typeof imageIndex>, projectId?: string): ChatMessage[] {
   const messages: ChatMessage[] = [], plans = new Map<string, { entry: MemoryEntry; offset: number }[]>()
   messages.push(...conclusionCards(entries.flatMap(entry => {
     const id = entry.meeting_id ?? /^meeting:([^:]+):/.exec(entry.key)?.[1]
@@ -116,6 +116,8 @@ function originalMessages(entries: MemoryEntry[], profiles: readonly AgentProfil
     } else {
       const message = original(entry, profiles)
       if (message?.user) message.images = messageImages(entry, images)
+      if (message && entry.actor === 'orchestrator' && entry.recovery_meeting_id && projectId)
+        message.invitedMeeting = { projectId, id: entry.recovery_meeting_id }
       if (message) messages.push(message)
     }
   }
@@ -353,7 +355,8 @@ function TaskConversationContent({ id, chatOnly = false, compose = false, approv
   const task = detail?.task
   const planning = task?.stage === 'planning' && ['queued', 'running'].includes(task.planning?.state ?? '') ? task.planning : undefined
   const communication = data?.communication?.task_id === id && data.communication.state === 'running' ? data.communication : undefined
-  const progressText = communication ? communication.kind === 'delivery' ? '总控正在整理收尾答复' : '总控正在整理验收结果'
+  const progressText = communication ? communication.kind === 'delivery' ? '总控正在整理收尾答复'
+    : communication.kind === 'review' ? '总控正在处理复核结果' : '总控正在整理验收结果'
     : planning?.kind === 'plan' && !task?.plan_id ? planning.state === 'queued' ? '正在生成主计划…' : '正在生成主计划'
     : planning?.state === 'queued' ? '总控已接收 · 等待处理'
     : planning?.kind === 'diagnostic' ? '总控正在分析故障' : task ? taskStatus(task) : ''
@@ -435,7 +438,7 @@ function TaskConversationContent({ id, chatOnly = false, compose = false, approv
       return !indexed || !originals.has((indexed[1] === 'user' ? 'chat:' : 'reply:') + indexed[2])
     })
     const images = imageIndex(detail?.attachments)
-    for (const message of originalMessages(entries, profiles.data ?? [], images)) messages.set(message.key, message)
+    for (const message of originalMessages(entries, profiles.data ?? [], images, task?.project_id)) messages.set(message.key, message)
     const assignments = new Map<string, ClusterEvent['data']>()
     for (const event of data?.events ?? []) {
       if (event.type === 'assistant.message') {
@@ -475,7 +478,7 @@ function TaskConversationContent({ id, chatOnly = false, compose = false, approv
     }
     const combined = new Map([...intro, ...messages.values()].map(message => [message.sourceKey ?? message.key, message]))
     return outbox.merge([...combined.values()], id).filter(message => !message.pending)
-  }, [data, profiles.data, detail?.envelope?.bindings, detail?.attachments, intro, goalSourceMessageId, chatOnly, outbox.entries, task?.version])
+  }, [data, profiles.data, detail?.envelope?.bindings, detail?.attachments, intro, goalSourceMessageId, chatOnly, outbox.entries, task?.version, task?.project_id])
   return <section className={'fc-conversation' + (compose || chatOnly ? ' is-chat' : '')} aria-label={chatOnly ? 'Agent 对话' : '协作消息'}>
     <div className={'fc-section-heading' + (title ? ' fc-conversation-heading' : '')}>{title ? <h2>{title}</h2> : <h3>协作群聊</h3>}<div className="fc-actions">{headerActions}<Button variant="ghost" size="sm" className="fc-drawer-toggle" aria-label="概览面板" aria-expanded={drawerOpen} icon={<Icon name="team" size={14} />} onClick={() => setDrawerOpen(!drawerOpen)}>概览</Button></div></div>
     <div className="fc-chat-stage">

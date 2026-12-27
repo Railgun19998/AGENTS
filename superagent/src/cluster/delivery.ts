@@ -16,7 +16,8 @@ import { localFile } from './visuals.ts'
 import type { VisualBlock } from './visual-model.ts'
 import { fileError, fileIdentity, fileObjectId, fileRootId, fingerprint, isWithin, locateFile, normalizeFilePath, workingFile, type FileState } from './file-storage.ts'
 import { editableInputs, HandoffFileError, projectHostPath, projectRuntimePath, projectFileScope, pathsOverlap } from './file-handoff.ts'
-import type { PlanStep } from './model.ts'
+import type { PlanRevision, PlanStep } from './model.ts'
+import { planError } from './plan-correction.ts'
 import { readHandoff, stableRead } from './stable-read.ts'
 import { FileResponse, StreamFileResponse, fileHeaders } from '../app/file-response.ts'
 
@@ -26,6 +27,41 @@ const office: Record<string, string> = {
   '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
 }
+
+/** Handoffs offer one version per path. A historical reference must never hide a newer version. */
+function latestVersions(artifacts: DeliveryArtifact[], include: (file: DeliveryArtifact) => boolean) {
+  const latest = new Map<string, DeliveryArtifact>()
+  for (const file of artifacts) if (include(file))
+    latest.set(file.path?.toLowerCase() ?? file.source_key ?? 'report:' + file.ticket_id, file)
+  return latest
+}
+
+function checkInputReferences(steps: PlanStep[], latest: Map<string, DeliveryArtifact>,
+  matches: (file: DeliveryArtifact, from: string) => boolean) {
+  const conflicts: string[] = []
+  const label = (id: string) => /^[a-zA-Z0-9_-]{1,64}$/.test(id) ? id : '（标识已省略）'
+  let first: { step: string; source: string; path: string } | undefined
+  for (const step of steps) {
+    if (!step.reference_artifact_ids?.length || !step.input_files?.length) continue
+    const pairs: string[] = []
+    for (const [index, input] of step.input_files.entries()) {
+      const path = normalizeFilePath(input.path)
+      const file = latest.get(path.toLowerCase())
+      if (!file?.path) continue
+      const ref = step.reference_artifact_ids.indexOf(file.id)
+      if (ref < 0 || !matches(file, input.from_step)) continue
+      first ??= { step: label(step.id), source: label(input.from_step), path }
+      pairs.push(index + '/' + ref)
+    }
+    if (pairs.length) conflicts.push(label(step.id) + ' [' + pairs.join(', ') + ']')
+  }
+  if (!first) return
+  // Give the correction call indexed conflicts across steps without forwarding project paths or file contents.
+  throw planError(new ClusterError(409, 'handoff_reference_conflict',
+    `步骤 ${first.step} 要求从 ${first.source} 接收“${first.path}”，但同一版本也被列为仅供参考，无法交接。请核对输入和参考范围后重新确认计划。`),
+    { stepId: first.step, field: 'input_files', message: `必需输入与仅供参考指向同一成果版本，首项来源 ${first.source}。各步骤的 input_files/reference_artifact_ids 下标对为 ${conflicts.join('，')}` })
+}
+
 /** Registers immutable result versions and validates independently sourced acceptance before delivery. */
 export class TaskDelivery {
   constructor(private readonly repo: Repositories, private readonly now: () => string) {}
@@ -70,12 +106,28 @@ export class TaskDelivery {
     if (newRound) state.archived_artifact_ids = state.artifacts.filter(item => !reused.includes(item.id)).map(item => item.id)
     delete state.manifest; this.save(id, state)
   }
+  private latest(id: string) {
+    const state = this.state(id), archived = new Set(state.archived_artifact_ids)
+    return latestVersions(state.artifacts, file => !archived.has(file.id))
+  }
   /** Only latest versions are offered; old metadata/checks remain, without promising historical bytes. */
   candidates(id: string): DeliveryArtifact[] {
-    const latest = new Map<string, DeliveryArtifact>()
-    const state = this.state(id), archived = new Set(state.archived_artifact_ids)
-    for (const artifact of state.artifacts) if (!archived.has(artifact.id)) latest.set(artifact.path?.toLowerCase() ?? artifact.source_key ?? `report:${artifact.ticket_id}`, artifact)
-    return [...latest.values()]
+    return [...this.latest(id).values()]
+  }
+  /** Project the archive boundary in revise(). A replaced producer may publish a new file at the same path. */
+  checkRevisionInputs(group: TaskGroup, plan: PlanRevision, reused: string[]) {
+    if (!plan.steps.some(step => step.reference_artifact_ids?.length && step.input_files?.length)) return
+    const inherited = new Set(Object.values(plan.inherited_tickets ?? {})), reusedIds = new Set(reused)
+    const retained = (file: DeliveryArtifact) => inherited.has(file.ticket_id) && currentEvidence(group, plan.changes!.base_hash, file)
+    const latest = latestVersions(this.state(group.id).artifacts, file => retained(file) || reusedIds.has(file.id))
+    checkInputReferences(plan.steps, latest, (file, from) => retained(file) && plan.inherited_tickets?.[from] === file.ticket_id &&
+      this.repo.tickets.get(file.ticket_id)?.cluster?.stepId === from)
+  }
+  /** Older approved plans may predate the revision check. Keep their declarations immutable. */
+  checkStepReferences(group: TaskGroup, plan: PlanRevision, step: PlanStep, latest?: Map<string, DeliveryArtifact>) {
+    if (!step.reference_artifact_ids?.length || !step.input_files?.length) return
+    checkInputReferences([step], latest ?? this.latest(group.id), (file, from) => currentEvidence(group, plan.hash, file) &&
+      this.repo.tickets.get(file.ticket_id)?.cluster?.stepId === from)
   }
   completedSource(ticket: Ticket | undefined, file: DeliveryArtifact) {
     if (!ticket || ticket.ended?.outcome !== 'completed') return false
@@ -467,7 +519,9 @@ export class TaskDelivery {
     const upstream = new Set<string>()
     const visit = (id: string) => { for (const dependency of plan.steps.find(item => item.id === id)?.depends_on ?? []) if (!upstream.has(dependency)) { upstream.add(dependency); visit(dependency) } }
     visit(step.id)
-    const requested = step.input_files, candidates = this.candidates(taskId).filter(f => !step.reference_artifact_ids?.includes(f.id))
+    const latest = this.latest(taskId)
+    this.checkStepReferences(group, plan, step, latest)
+    const requested = step.input_files, candidates = [...latest.values()].filter(f => !step.reference_artifact_ids?.includes(f.id))
     const files = requested ? requested.flatMap(input => {
       const expected = normalizeFilePath(input.path).toLowerCase()
       const file = candidates.findLast(file => currentEvidence(group, plan.hash, file) && sourceStep(file) === input.from_step && file.path?.toLowerCase() === expected)

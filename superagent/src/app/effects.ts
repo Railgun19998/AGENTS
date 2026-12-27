@@ -26,7 +26,7 @@ export interface EffectPayloads {
   memory: { jobId: string }
   /** Let the master explain a native result or relay a worker question using a tool-free session. */
   communication: { ticketId: string; assignmentId: string; requestId?: string; reconsider?: number; decisionVersion?: number
-    review?: { meetingId: string; taskVersion: number; conclusion: number } }
+    review?: { meetingId: string; taskVersion: number; conclusion: number; failureVersion?: number } }
     | { taskId: string; version: number; planId: string; grantId: string; reason: string; sourceVersion?: number }
     | { taskId: string; planId: string; manifestHash: string; retryOf?: number }
   /** A user message to the master; claiming it never changes the approved worker execution. */

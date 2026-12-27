@@ -22,7 +22,7 @@
 | `features.translation / title / task_memory / project_memory` | 各自有 `enabled`、`source`、`target?`、`reasoning_effort`。旧库四项初始开启、跟随默认，默认模型为空，因此不会自动发送请求。 |
 | `source` | `default` 使用默认辅助模型。 `master` 使用总控所选模型、接口默认值或目录默认值，原生 CLI 可交由运行时决定。 `custom` 必须指定接口和模型。显式选择总控仍使用辅助提示、调度和单独计量。 |
 | `reasoning_effort` | 空字符串表示模型默认，API 省略该参数。非空值须有当前接口和模型目录声明。不会推定所有模型都能关思考。 |
-| `applicable_models`、`target_language` | 默认只匹配 Gemini，另可勾选 Codex、Claude、DeepSeek、其他。语言可选简体中文、繁體中文、日本語、한국어，默认简体中文。 |
+| `applicable_models`、`target_language` | 仅接收 AGY 的公开思考摘要。保留旧型号列表的读写兼容，列表不再决定翻译来源。语言可选简体中文、繁體中文、日本語、한국어，默认简体中文。 |
 | `max_concurrency` | 整数 1 至 16，默认 2。所有功能和接口共享这个上限。 |
 | `allow_cloud_fallback`、`fallback_model` | 默认关闭。开启时须明确指定回退接口与模型，界面提示内容可能转发至其他服务。回退使用目标模型的默认思考档位。直接选定云端模型或跟随云端总控本身就会让相应数据到达该服务。 |
 
@@ -42,7 +42,7 @@
 | 功能 | 限定输入 | 输出上限预算 | 单次超时 |
 | --- | --- | ---: | ---: |
 | P0 思考摘要翻译 | 固定翻译指令与本次可见、完整、脱敏的技术段落 | 2,048 | 12 秒 |
-| P1 会话标题生成 | 第一条有效正文，脱敏后最多 2,000 个 UTF-16 代码单元 | 128 | 20 秒 |
+| P1 会话标题生成 | 普通会话首条有效正文，或新会议首条正文、总控议题。脱敏后最多 2,000 个 UTF-16 代码单元 | 128 | 20 秒 |
 | P2 任务记忆整理 | 本批新增原文、必要出处与当前分段已有条目 | 8,192 | 120 秒 |
 | P3 项目记忆整理 | 变化的任务摘要段与合并需要的旧项目条目 | 8,192 | 120 秒 |
 
@@ -56,7 +56,7 @@
 
 ### 从公开思考摘要到时间线
 
-1. `src/executor/dispatcher.ts` 和 `src/cluster/consultations.ts` 在正式工作项或临时协作开始时确定子成员、任务或会话、项目、用户及路由。使用明确模型或运行时默认值，未指定时可由 ACP 在第一段之前确认。识别依据为有效模型名，AGY 名称本身不触发翻译。无法识别具体模型时不猜测。已经开始的工作保留原路由。
+1. `src/cluster/conversations.ts`、`orchestrator.ts`、`consultations.ts` 和 `src/executor/dispatcher.ts` 在总控聊天、规划、任务讨论、临时协作及正式工作项开始时绑定来源和授权范围。只接收 `antigravity_cli` 返回的公开思考摘要，AGY 使用何种型号均适用。翻译由辅助设置选择的目标模型执行。已经开始的工作保留原路由。
 2. `progress-broadcast.ts` 只允许公开 `thinking` 进入分支。在内存合并增量，750ms 时只取稳定的完整句或段，保留未完单词、跨片凭据及围栏。消息或线程切换、步骤切换、工具开始、明确完成或关闭时冲洗剩余文本。先整体脱敏，再限制展示长度。普通播报、原生消息、回复、日志、工具、审批及未获展示的事件均不作为翻译输入。
 3. `translation.ts` 跳过截断文本、纯中文和只含技术名的中文。中英混合段落有英文短语时可处理。围栏与缩进代码只在本地拼回。单事件若需翻译的分段超过 8 段，保留原文。生产播报仍执行每轮 40 条、48,000 个字符单位、单条 8,000 的既有限制。
 4. 原事件同步占位，原文不变。只有事件已记录、工作有效才异步提交。缓存按所有者、项目、任务或会话及 Agent 隔离，再计入原文、目标语言、提示版本、接口 ID、地址、配置版本、模型、思考强度和输出预算。同键请求共享传输，各自可取消。最后一个等待者退出时中止共享调用。未知原生型号时不写可复用的内容缓存。
@@ -68,6 +68,12 @@
 `auxiliary-title.ts` 在首次有效消息入队事务内标记 `claimed`，先保存最多 80 个 UTF-16 代码单元的临时标题。事务提交后才开始请求，首页列表和总控回复不等待。纯附件、默认图片提示、QQ 附件占位及无有效文字消息先标记 `waiting`，等第一条有效文字。不传文件、附件失败清单或历史消息。失败保留临时标题，打开旧会话不会补发。
 
 `conversations.ts` 在接管消息上省去总控标题要求。兼容旧版携标题的回复及拒权回执，依然校验回复结构。等待期间关闭接管则在有效正文到达时恢复原总控协议。自动标题变化不改会议审核来源。用户在 `workspace.tsx` 重命名经 `PUT conversations/:id/title` 写入 `custom_title`。回写前再次检查所有者、项目、会话、原消息状态、临时标题、人工命名及正式任务关联，晚到结果不能覆盖新的决定。正式计划标题、工作项名称和计划生成沿用原职责。
+
+### 会议室标题
+
+新建会议沿用“会话标题生成”的开关、模型、用量统计和失败处理。手动新建只提交开场正文，总控邀请（含独立复核）只提交议题，排除另附的关注点、附件和历史讨论。只有附件占位或无有效文字时不请求。关闭或未配置时沿用原来的截取标题。
+
+`meetings.ts` 在新建事务中保存临时标题，提交后异步生成。失败保留截取内容，重放创建命令、复用已有会议、追加消息、查看历史和服务重启都不另发请求。`auxiliary-title.ts` 核对项目归属、首条记录、关联来源、当前议题和临时标题，只在最新会议记录上替换 `title`，不改版本、排序时间或发言队列。发言与定稿保存时保留最新标题。另起议题、归档、移交或删除会取消尚未完成的旧请求。正式计划标题和审批摘要独立管理。
 
 ### 两阶段记忆
 
@@ -95,9 +101,9 @@
 | ---: | --- | --- |
 | 1 | auxiliary.spec.ts、auxiliary-settings.spec.tsx | 旧库无调用，保存、重开库、版本冲突、配置残缺可重试 |
 | 2 | auxiliary.spec.ts、auxiliary-memory.spec.ts | 默认、跟随总控、单项指定，同接口不同模型和跨接口均按配置解析 |
-| 3 | auxiliary-translation.spec.ts | 按有效型号识别，未知型号不猜测，变更设置不影响在途工作 |
-| 4 | auxiliary-translation.spec.ts、verify-auxiliary-translation-ui.mjs | AGY 受控 ACP 进程继承 Gemini 后触发 |
-| 5 | auxiliary-translation.spec.ts | AGY 显式使用其他模型时不误触发 |
+| 3 | auxiliary-translation.spec.ts | 按来源运行时识别，兼容旧设置，变更设置不影响在途工作 |
+| 4 | auxiliary-translation.spec.ts、verify-auxiliary-translation-ui.mjs | 总控和子成员使用 AGY 时均可翻译公开英文思考摘要 |
+| 5 | auxiliary-translation.spec.ts | AGY 切换型号仍可翻译，其他运行时不触发 |
 | 6 | auxiliary-translation.spec.ts | 短暂停顿、跨片凭据、工具与消息切换、无 completed 的尾段 |
 | 7 | auxiliary-translation.spec.ts、auxiliary.spec.ts | 英文、中英混合、中文、缩进及围栏代码、非法输出和数值单位 |
 | 8 | auxiliary-translation-ui.spec.tsx、翻译浏览器脚本 | 等待动画、英文零闪现、点击查看原文、失败原文 |
@@ -105,7 +111,7 @@
 | 10 | auxiliary-translation.spec.ts、auxiliary.spec.ts | 相同请求合并、单独取消、跨用户拒读、重启命中、刷新不重发 |
 | 11 | auxiliary-translation.spec.ts | 同一次工作真实发出 100 个请求，逐一核对 100 个唯一编号、固定前缀、每次仅两条消息、无工具、输入长度恒定、回执编号逐一对应。仅夹具将单轮条数放宽到 100 |
 | 12 | auxiliary-translation.spec.ts、auxiliary-native.spec.ts | 回读任务、事件、上下文、记忆、验收和通知无译文，私有字段不递归 |
-| 13 | auxiliary.spec.ts、设置浏览器脚本 | 一次认领、临时标题、纯附件与 QQ 占位、手动改名、删除或转任务、总控先返回 |
+| 13 | auxiliary.spec.ts、meeting-titles.spec.ts、meetings-ui.spec.tsx、设置浏览器脚本 | 一次认领、临时标题、附件占位、手动改名、删除或转任务、总控先返回。新会议两种入口、发言与定稿并发、迟到更新及各处标题刷新 |
 | 14 | auxiliary-memory.spec.ts | 分别抓取任务抽取和项目合并的请求体及模型 ID |
 | 15 | auxiliary-memory.spec.ts | 无关低额度不挡本地，混合路由按阶段挂起、恢复且复用已有摘要 |
 | 16 | auxiliary-memory.spec.ts | 越界引用、错误结构、超窗拆批、版本冲突、旧约束保留及失败恢复 |

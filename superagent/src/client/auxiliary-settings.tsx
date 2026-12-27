@@ -1,7 +1,7 @@
 /** Select model references only. Connection details and credentials stay in the runtime editor. */
 import { useState, type FormEvent } from 'react'
-import { AUXILIARY_FEATURES, AUXILIARY_LABELS, MAX_AUXILIARY_CONCURRENCY, MODEL_FAMILIES, TRANSLATION_LANGUAGES,
-  type AuxiliaryFeature, type AuxiliaryRule, type AuxiliarySettings, type AuxiliaryTarget, type ModelFamily } from '../cluster/auxiliary-model.ts'
+import { AUXILIARY_FEATURES, AUXILIARY_LABELS, MAX_AUXILIARY_CONCURRENCY, TRANSLATION_LANGUAGES,
+  type AuxiliaryFeature, type AuxiliaryRule, type AuxiliarySettings, type AuxiliaryTarget } from '../cluster/auxiliary-model.ts'
 import { isApiRuntime, type RuntimeProfile } from '../cluster/model.ts'
 import type { AgentModels } from '../cluster/configuration-model.ts'
 import { usePanel } from './provider.tsx'
@@ -10,7 +10,6 @@ import { Button, Input, Select, Switch } from './controls.tsx'
 import { Message, useMutation } from './cluster-actions.tsx'
 import { AgentReasoningEffort, RuntimeModelSelect, useRuntimeCatalog } from './cluster-profiles.tsx'
 
-const familyLabels: Record<ModelFamily, string> = { gemini: 'Gemini', codex: 'Codex', claude: 'Claude', deepseek: 'DeepSeek', other: '其他模型' }
 type Catalog = ReturnType<typeof useRuntimeCatalog>
 function runtimeOptions(profiles: RuntimeProfile[], selected?: AuxiliaryTarget, prefix = '') {
   const options = profiles.map(({ id, label, status }) => {
@@ -84,6 +83,8 @@ function FeatureFields({ feature, settings, profiles, defaults, master, update }
         <Switch label={label} checked={rule.enabled} onChange={enabled => change(!enabled && target && !target.model
           ? { enabled, source: 'default', target: undefined, reasoning_effort: '' } : { enabled })} /></span>
     </div>
+    {feature === 'title' && <small className="fc-field-note">普通会话和新建会议共用此设置。会议只提交首条正文或总控议题。</small>}
+    {feature === 'translation' && <small className="fc-field-note">仅翻译总控和子成员通过 AGY 返回的公开英文思考摘要。适用于 AGY 的所有模型，点击译文可查看原文。</small>}
     {rule.enabled && <>
       <div className="fc-aux-fields">
         <label>使用模型<Select ariaLabel={label + '使用模型'} value={target?.runtime ?? rule.source} onChange={choose}
@@ -98,13 +99,6 @@ function FeatureFields({ feature, settings, profiles, defaults, master, update }
       {rule.source === 'master' && <small className="fc-field-note">总控当前使用 {master?.current_model || '运行时默认模型'}
         {master && master.status !== 'available' && `。 ${master.detail}`}</small>}
       <CatalogNotice target={target} profiles={profiles} catalog={custom} />
-      {feature === 'translation' && <div className="fc-aux-families" role="group" aria-label="适用模型">
-        <span>适用模型</span>
-        {MODEL_FAMILIES.map(id => <label className="fc-checkbox" key={id}>
-          <input type="checkbox" checked={settings.applicable_models.includes(id)}
-            onChange={event => update({ applicable_models: event.target.checked ? [...settings.applicable_models, id] : settings.applicable_models.filter(m => m !== id) })} />
-          {familyLabels[id]}</label>)}
-      </div>}
     </>}
   </section>
 }

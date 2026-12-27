@@ -13,7 +13,7 @@ export function agyScopedProfile(session: Pick<NativeSession, 'no_subagents' | '
 }
 
 export function agyTools(session: Pick<NativeSession, 'purpose' | 'read_only' | 'network_access' | 'investigation_tools' | 'agy_search'>) {
-  if (session.investigation_tools) return ['finish']
+  if (session.investigation_tools) return session.investigation_tools.nativeRead ? ['read_file'] : ['finish']
   // AGY 1.6.4 still advertises retired lookups and URL reading at init.
   // Only a separately authorized agents_read binding supplies project lookups.
   const tools = ['read_file']
@@ -27,6 +27,9 @@ export function agyTools(session: Pick<NativeSession, 'purpose' | 'read_only' | 
 
 export function agyProfile(name: string, tools: string[], instructions: string, mcpServers: string[] = []) {
   if (!tools.length) throw new AgyProfileError('AGY 工具白名单不能为空。', '空白名单')
+  // AGY 1.6.4 silently skips the entire profile if a server is a bare string.
+  // Name-only references bind to session/new or session/load, never an inherited server list.
+  const servers = JSON.stringify(mcpServers.map(name => ({ name })))
   return `---
 name: ${name}
 description: Host-scoped AGY session
@@ -35,7 +38,7 @@ subagent: false
 excludeDefaultComponents: true
 tools: [${tools.join(', ')}]
 inheritMcp: false
-mcpServers: [${mcpServers.join(', ')}]
+mcpServers: ${servers}
 skills: []
 plugins: []
 commandExecutionPolicy: ${tools.includes('run_command') ? 'sandbox' : 'off'}

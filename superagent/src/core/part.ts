@@ -17,6 +17,8 @@ export interface EngineOptions {
   clusterExecution?: {
     active?(assignmentId: string): boolean
     canReplaceUnsent?(ticket: Ticket): boolean
+    reviewCancelledHandoff?(ticket: Ticket, envelope: import('../cluster/model.ts').ExecutionEnvelope):
+      { pending: number; unknown: number; evidence: string } | undefined
     prepare(plan: import('../cluster/model.ts').PlanRevision, scope: import('../cluster/model.ts').ExecutionScope,
       task?: import('../cluster/model.ts').TaskGroup): import('../cluster/model.ts').ExecutionBinding[]
     validate(ticket: Ticket, envelope: import('../cluster/model.ts').ExecutionEnvelope): void

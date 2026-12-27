@@ -27,7 +27,7 @@ it.each([undefined, true] as const)('never restores retired lookups or grants MC
   const isolated = agyProfile('fixture', tools, 'test')
   expect(isolated).toContain('mcpServers: []')
   const hybrid = agyProfile('fixture', tools, 'test', ['agents_read'])
-  expect(hybrid).toContain('mcpServers: [agents_read]')
+  expect(hybrid).toContain('mcpServers: [{"name":"agents_read"}]')
   for (const profile of [isolated, hybrid]) {
     expect(profile).toContain('tools: [read_file]')
     expect(profile).not.toMatch(/list_dir|find_by_name|grep_search|project_|invoke_subagent/)

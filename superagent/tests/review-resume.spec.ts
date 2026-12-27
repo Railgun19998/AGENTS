@@ -19,7 +19,8 @@ type Review = {
 
 // Queue all worker notices before starting the controller. The last ticket is
 // eligible for recovery in its own right but outside this specific invitation.
-async function batch(selected: Step[] | undefined, mode: 'unsafe' | 'budget' | 'file' = 'unsafe', fault?: 'mismatch' | 'save') {
+async function batch(selected: Step[] | undefined, mode: 'unsafe' | 'budget' | 'file' = 'unsafe', fault?: 'mismatch' | 'save',
+  questionBudget?: number) {
   const resumed: string[] = []
   const worker: Reasoner = { async run(_, input, _schema, _signal, _config, session) {
     const id = session!.resumed_thread ?? JSON.parse(input).work_item.id
@@ -64,13 +65,19 @@ async function batch(selected: Step[] | undefined, mode: 'unsafe' | 'budget' | '
   let invited = false
   const master: Reasoner = { async run(role, input) {
     const ctx = JSON.parse(input)
+    if (role === 'planner' && questionBudget) return answer({ response: {
+      text: '首项外部操作有回执吗？', next: 'peer', draft: '', review: 'question', participation: 'auto',
+    } }, 'planner')
     if (role === 'planner') return answer({ response: {
       text: '核实每项条件后再决定是否恢复', next: 'done', draft: '', review: 'none', participation: 'auto',
     } }, 'planner')
+    if (ctx.purpose === 'meeting') return answer({ response: {
+      text: '首项等待回执，另外两项独立核查。', next: 'done', draft: '', review: 'agree', participation: 'auto',
+    } })
     if (!invited && ctx.source_ticket_id) {
       invited = true
       return answer({ reply: '请复核前三项', questions: [],
-        invite_planner: { topic: '核查重试条件', covered_ticket_ids: steps.slice(0, 3).reverse().map(ticketId) } })
+        invite_planner: { topic: '核查重试条件', budget: questionBudget, covered_ticket_ids: steps.slice(0, 3).reverse().map(ticketId) } })
     }
     if (!ctx.planner_conclusion) return answer({ reply: '等待核实', questions: [] })
     reviews.push(ctx)
@@ -83,6 +90,16 @@ async function batch(selected: Step[] | undefined, mode: 'unsafe' | 'budget' | '
   await h.effects.idle()
   const events = h.store.cluster.events.list(0, id, 1000)
   const failures = events.filter(e => e.type === 'orchestrator.notice_failed')
+  if (questionBudget) {
+    const invitation = events.find(e => e.data.action === 'invite_planner')!
+    const room = controller.meetings.get(String(invitation.data.recovery_meeting_id), start.task.owner)
+    expect(room.entries).toHaveLength(3)
+    expect(room.remaining).toBe(questionBudget - 2)
+    expect(room.unresolved).toEqual(['首项外部操作有回执吗？'])
+    expect(room.recovery_review).toEqual({ kind: 'questions', state: 'decided', action: 'resume_stalled' })
+    expect(reviews[0]).toMatchObject({ planner_review: { kind: 'questions', unresolved: room.unresolved },
+      available_controls: ['resume_stalled'] })
+  }
   expect(reviews, JSON.stringify(failures)).toHaveLength(1)
   expect(reviews[0]!.source_ticket_id).toBe(ticketId('source'))
   expect(reviews[0]!.remaining_recoveries).toBe(mode === 'budget' ? 1 : 3)
@@ -96,6 +113,14 @@ async function batch(selected: Step[] | undefined, mode: 'unsafe' | 'budget' | '
     attempts: steps.map(step => ticket(step).assignments.length), recoveries: task().automation![hash]!.recoveries,
     actions: events.filter(e => e.type === 'execution.auto_resumed') }
 }
+
+it.each([2, 10])('hands off unresolved facts but only resumes independently safe siblings (budget %i)', async budget => {
+  const h = await batch(['two'], 'unsafe', undefined, budget)
+  expect(h.resumed, JSON.stringify(h.failures)).toEqual(['two'])
+  expect(h.attempts).toEqual([1, 1, 2, 1])
+  expect(h.recoveries).toEqual({ [h.ticketId('two')]: 1 })
+  expect(h.actions).toHaveLength(1)
+}, 15000)
 
 it('resumes just the selected siblings with confirmed threads while the unsafe source stays blocked', async () => {
   const h = await batch(['two', 'one'])

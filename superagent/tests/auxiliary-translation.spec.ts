@@ -3,12 +3,17 @@ import { createServer } from 'node:http'
 import { resolve } from 'node:path'
 import { Store } from '../src/app/store.ts'
 import { ClusterSettings } from '../src/cluster/configuration.ts'
-import { modelFamily, progressTranslation, readTranslations } from '../src/cluster/translation.ts'
+import { progressTranslation, readTranslations } from '../src/cluster/translation.ts'
+import { RUNTIME_IDS, type RuntimeId } from '../src/cluster/model.ts'
 import { createProgressBroadcast, type ProgressBroadcast } from '../src/cluster/progress-broadcast.ts'
 import { purgeTurnRecords } from '../src/cluster/store.ts'
 import { agyNative } from '../src/executor/adapters/agy-native.ts'
+import { AgyReasoner } from '../src/executor/adapters/agy-reasoner.ts'
+import { NativeCli } from '../src/executor/adapters/cli-native.ts'
+import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import { auxiliaryUsage } from '../src/cluster/auxiliary-usage.ts'
 import { identity, steeringHost } from './fixtures/steering.ts'
+import { deliveryHost } from './fixtures/task-delivery.ts'
 import { clusterHost } from './fixtures/cluster.ts'
 import { listenForFetch } from './fixtures/http-listener.ts'
 
@@ -17,6 +22,7 @@ const cleanup: (() => Promise<unknown> | void)[] = []
 afterEach(async () => {
   vi.useRealTimers()
   for (const close of cleanup.splice(0).reverse()) await close()
+  vi.restoreAllMocks()
 })
 
 interface RequestBody {
@@ -28,6 +34,13 @@ function configure(settings: ClusterSettings, model: string, enabled = true) {
   config.features.translation.enabled = enabled
   for (const feature of ['title', 'task_memory', 'project_memory'] as const) config.features[feature].enabled = false
   settings.saveAuxiliary({ ...config, expected_version: version, default_model: { runtime: 'local_api', model } }, identity())
+}
+function useAgy(settings: ClusterSettings, agents: string[]) {
+  settings.saveRuntime('antigravity_cli', { expected_version: 0, path: process.execPath, model: '', api_key_env: '' }, identity())
+  for (const agent of agents) {
+    const { id, version, ...profile } = settings.agents().find(item => item.id === agent)!
+    settings.saveAgent(id, { ...profile, expected_version: version, runtime: 'antigravity_cli', model: '' }, identity())
+  }
 }
 async function simulated(store: Store, reply: (body: RequestBody) => Promise<string> = async () => '检查公开摘要。') {
   const requests: RequestBody[] = []
@@ -57,35 +70,39 @@ async function fixture(reply?: (body: RequestBody) => Promise<string>) {
   const { store } = host
   const { requests, settings } = await simulated(store, reply)
   const scope = host.engine.createTaskGroup({ title: '测试', goal: 'PRIVATE-TASK' }, identity()).task.id
-  const begin = (model = 'gemini-fixture', agent_id = 'executor', controller = new AbortController()) =>
-    progressTranslation(store, settings, { owner, kind: 'task', agent_id, model, scope, signal: controller.signal, valid: () => true })
+  const begin = (runtime: RuntimeId = 'antigravity_cli', agent_id = 'executor', controller = new AbortController()) =>
+    progressTranslation(store, settings, { owner, kind: 'task', agent_id, runtime, scope, signal: controller.signal, valid: () => true })
   return { host, store, settings, requests, scope, begin }
 }
 
-it('classifies the effective model independently from AGY, avoids unknown models and snapshots the original route', async () => {
-  expect(['google/Gemini-4', 'gpt-5-codex', 'claude-4', 'DeepSeek-v3', 'notGemini', 'other'].map(modelFamily))
-    .toEqual(['gemini', 'codex', 'claude', 'deepseek', 'other', 'other'])
+it('uses only the source runtime for every role, preserves legacy settings and snapshots the selected translator', async () => {
   const { settings, requests, store, begin } = await fixture()
-  expect(begin('gemini', 'orchestrator')).toBeUndefined()
-  for (const model of ['', 'claude', 'other']) expect(begin(model)?.enabled()).toBe(false)
-  const first = begin()!
+  const { version, ...config } = settings.auxiliary()
+  settings.saveAuxiliary({ ...config, expected_version: version, applicable_models: ['codex'] }, identity())
+  for (const runtime of RUNTIME_IDS.filter(id => id !== 'antigravity_cli')) {
+    expect(begin(runtime, 'orchestrator')).toBeUndefined()
+    expect(begin(runtime)).toBeUndefined()
+  }
+  const first = begin('antigravity_cli', 'orchestrator')!
   configure(settings, 'new-translation')
   const second = begin()!
   configure(settings, 'new-translation', false)
   expect(begin()).toBeUndefined()
+  expect(begin('antigravity_cli', 'orchestrator')).toBeUndefined()
+  expect(settings.auxiliary().applicable_models).toEqual(['codex'])
   const ids = [first, second].map(target => target.submit('Translate this.', () => true)).join(',')
   await vi.waitFor(() => expect(Object.values(readTranslations(store, owner, ids))).toEqual(['检查公开摘要。', '检查公开摘要。']))
   expect(requests.map(request => request.model).sort()).toEqual(['fixture-local', 'new-translation'])
 })
 
 it.each([
-  { agent: '', runtime: 'gemini-default', translate: true },
-  { agent: 'claude-local', runtime: 'gemini-default', translate: false },
-  { agent: '', runtime: '', translate: true }, // ACP announces its actual inherited model.
-])('routes only AGY public thoughts for agent=$agent, runtime=$runtime, with a tool boundary', async ({ agent, runtime, translate }) => {
+  { agent: '', runtime: 'gemini-default' },
+  { agent: 'claude-local', runtime: 'gemini-default' },
+  { agent: '', runtime: '' },
+])('routes only AGY public thoughts for agent=$agent, runtime=$runtime, with a tool boundary', async ({ agent, runtime }) => {
   const { store, settings, host, requests, begin } = await fixture()
   const output: ProgressBroadcast[] = []
-  const progress = createProgressBroadcast(value => output.push(value), { translation: begin(agent || runtime) })
+  const progress = createProgressBroadcast(value => output.push(value), { translation: begin() })
   const profile = settings.agents().find(item => item.id === 'executor')!
   const config = { agent: { ...profile, model: agent, runtime: 'antigravity_cli' as const },
     runtime: { version: 0, path: process.execPath, model: runtime, api_key_env: '' },
@@ -97,11 +114,6 @@ it.each([
   progress.close()
   expect(JSON.parse(String(result.output))).toEqual({ state: 'ready', summary: 'final reply' })
   const translated = output.filter(item => item.translation_id)
-  if (!translate) {
-    expect(translated).toHaveLength(0)
-    expect(requests).toHaveLength(0)
-    return
-  }
   expect(translated.map(item => item.text)).toEqual(['Checking the file password=[REDACTED]', 'I will inspect again.'])
   const ids = translated.map(row => row.translation_id).join(',')
   await vi.waitFor(() => expect(Object.values(readTranslations(store, owner, ids))).toEqual(['检查公开摘要。', '检查公开摘要。']))
@@ -113,7 +125,7 @@ it('holds partial words across pauses, respects message changes and flushes the 
   vi.useFakeTimers()
   const submit = vi.fn(() => crypto.randomUUID()), events: ProgressBroadcast[] = []
   const stream = createProgressBroadcast(item => events.push(item), { window_ms: 100, secrets: ['fixture-secret'],
-    translation: { enabled: () => true, identify: () => {}, submit } })
+    translation: { submit } })
   stream.push({ kind: 'thinking', text: 'Start with fixture-sec', message_id: 'a' })
   vi.advanceTimersByTime(120)
   expect(submit).not.toHaveBeenCalled()
@@ -132,7 +144,7 @@ it('never treats punctuation inside a split credential as a completed sentence',
   vi.useFakeTimers()
   const submit = vi.fn((_text: string) => crypto.randomUUID()), events: ProgressBroadcast[] = []
   const stream = createProgressBroadcast(item => events.push(item), { window_ms: 100, secrets: ['fixture.secret-value'],
-    translation: { enabled: () => true, identify: () => {}, submit } })
+    translation: { submit } })
   stream.push({ kind: 'thinking', text: 'Read the key fixture.' })
   vi.advanceTimersByTime(120)
   expect(submit).not.toHaveBeenCalled()
@@ -231,7 +243,7 @@ it('ignores late success for a deleted task or aborted work, with no cached resu
   const gate = new Promise<void>(resolve => { release = resolve })
   const { store, scope, begin, requests } = await fixture(async () => { await gate; return '迟到的译文。' })
   const abort = new AbortController()
-  const first = begin('gemini', 'executor', abort)!.submit('First late result.', () => true)!
+  const first = begin('antigravity_cli', 'executor', abort)!.submit('First late result.', () => true)!
   const second = begin()!.submit('Second late result.', () => true)!
   await vi.waitFor(() => expect(requests).toHaveLength(2))
   abort.abort()
@@ -246,7 +258,7 @@ it('ignores late success for a deleted task or aborted work, with no cached resu
 
 it('does not block two native workers or write translated text into formal events, input, memory, acceptance or notifications', async () => {
   const inputs: string[] = []
-  const host = steeringHost('', { run: async (role, input, _schema, _signal, config, session) => {
+  const host = deliveryHost({ run: async (role, input, _schema, _signal, config, session) => {
     inputs.push(input)
     session!.event('session.started', { thread_id: role })
     config!.on_progress!({ kind: 'thinking', text: 'Independent worker thought.', state: 'completed' })
@@ -256,8 +268,11 @@ it('does not block two native workers or write translated text into formal event
   let release!: () => void
   const gate = new Promise<void>(done => { release = done })
   const { requests, settings } = await simulated(host.store, async () => { await gate; return '隔离译文。' })
-  settings.saveRuntime('codex_app_server', { expected_version: 1, path: process.execPath, model: 'gemini-test', api_key_env: '' }, identity())
-  const id = host.start(['executor', 'analyst'], true).task.id
+  useAgy(settings, ['executor', 'analyst'])
+  const id = host.prepare(['executor', 'analyst'].map(role => ({
+    id: role, role, title: role, acceptance: '完成', depends_on: [], write_paths: [],
+  })), undefined, ['native'], 2).task.id
+  host.effects.start()
   try {
     await vi.waitFor(() => expect(requests).toHaveLength(2))
     await vi.waitFor(() => expect(host.engine.taskGroup(id, owner).work_items.map(item => item.outcome)).toEqual(['completed', 'completed']))
@@ -273,31 +288,99 @@ it('does not block two native workers or write translated text into formal event
   } finally { release() }
 })
 
-it('translates only the temporary member in an ordinary conversation, never the master or its returned context', async () => {
+it.each([['orchestrator', 'analyst'], ['analyst'], ['orchestrator'], []].map(agents => ({ agents })))(
+  'translates only AGY summaries in ordinary chats when AGY agents are $agents', async ({ agents }) => {
   let round = 0
   const masterInputs: string[] = []
-  const host = clusterHost({ run: async (role, input, _schema, _signal, config) => {
-    config?.on_progress?.({ kind: 'thinking', text: 'Read public notes for ' + role, state: 'completed' })
+  const run: Reasoner['run'] = async (role, input, _schema, _signal, config) => {
+    config?.on_progress?.({ kind: 'thinking', text: 'Read public notes for ' + role })
+    config?.on_thought_boundary?.()
     if (role === 'orchestrator') masterInputs.push(input)
     const output = role !== 'orchestrator' ? { state: 'completed', reply: '已核验' }
       : { response: ++round === 1 ? { action: 'consult_agents', mode: 'wait', requests: [{ agent_id: 'analyst', question: '请独立检查' }] }
         : { reply: '已经检查', title: '检查结果' } }
     return { output, thread_id: role, turn_id: crypto.randomUUID() }
-  } })
+  }
+  vi.spyOn(NativeCli.prototype, 'run').mockImplementation(run)
+  vi.spyOn(AgyReasoner.prototype, 'run').mockImplementation(run)
+  const host = clusterHost({ run })
   cleanup.push(async () => { await host.orchestrator.closeAndDrain(); host.close() })
   const { settings, requests } = await simulated(host.store)
   settings.saveRuntime('codex_app_server', { expected_version: 0, path: process.execPath, model: 'gemini-test', api_key_env: '' }, identity())
+  useAgy(settings, agents)
   const { body } = await host.request('POST', 'conversations', { project_id: 'fixture-project', text: '检查', mode: 'chat' },
     { 'idempotency-key': crypto.randomUUID() })
   const id = body.conversation.id
   const page = () => host.orchestrator.conversations.page(id, owner)
   await vi.waitFor(() => expect(page().messages[0]?.state).toBe('replied'))
   const events = page().tools!.events.filter(event => event.progress?.translation_id)
-  expect(events.map(event => event.agent_id)).toEqual(['analyst'])
-  const link = events[0]!.progress!.translation_id!
-  await vi.waitFor(() => expect(readTranslations(host.store, owner, link)[link]).toBe('检查公开摘要。'))
-  expect(requests).toHaveLength(1)
-  expect(JSON.stringify(requests)).toContain('Read public notes for analyst')
-  expect(masterInputs.join('')).not.toMatch(/检查公开摘要|Read public notes for analyst/)
+  const roles = ['orchestrator', 'analyst', 'orchestrator'].filter(id => agents.includes(id))
+  expect(events.map(event => event.agent_id)).toEqual(roles)
+  const ids = events.map(event => event.progress!.translation_id!).join(',')
+  await vi.waitFor(() => expect(Object.values(readTranslations(host.store, owner, ids))).toEqual(roles.map(() => '检查公开摘要。')))
+  expect(requests.map(body => body.messages[1]!.content).sort()).toEqual(agents.map(id => 'Read public notes for ' + id).sort())
+  expect(masterInputs.join('')).not.toMatch(/检查公开摘要|Read public notes for/)
   expect(JSON.stringify(host.store.memory.entries.list(id))).not.toContain('检查公开摘要')
+})
+
+it('translates AGY planning and task discussion in place without delaying the plan or copying the transcript', async () => {
+  const host = clusterHost()
+  cleanup.push(async () => { await host.orchestrator.closeAndDrain(); host.close() })
+  let release!: () => void
+  const gate = new Promise<void>(ok => { release = ok })
+  const { settings, requests } = await simulated(host.store, async () => { await gate; return '检查公开摘要。' })
+  useAgy(settings, ['orchestrator'])
+  vi.spyOn(AgyReasoner.prototype, 'run').mockImplementation(async (role, input, _schema, _signal, config) => {
+    const discussion = JSON.parse(input).purpose === 'task_message'
+    config!.on_progress!({ kind: 'thinking', text: discussion ? 'Review task.' : 'Inspect files password=private-value' })
+    config!.on_thought_boundary!()
+    config!.on_progress!({ kind: 'progress', text: 'Plain progress.' })
+    const output = discussion ? { reply: '已核对', forward: null } : {
+      title: '测试计划', steps: [{ id: 'analysis', role: 'analyst', title: '分析数据', acceptance: '核对来源', depends_on: [] }],
+    }
+    return { output, thread_id: role, turn_id: crypto.randomUUID() }
+  })
+  try {
+    const { body } = await host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: 'PRIVATE-PLAN', mode: 'plan' },
+      { 'idempotency-key': crypto.randomUUID() })
+    const id = body.task.id
+    await vi.waitFor(() => expect(host.store.cluster.groups.get(id)?.stage).toBe('awaiting_plan_approval'))
+    await host.request('POST', 'task-groups/' + id + '/messages', { text: 'PRIVATE-DISCUSSION' }, { 'idempotency-key': crypto.randomUUID() })
+    await vi.waitFor(() => expect(requests).toHaveLength(2))
+    const events = host.store.cluster.events.list(0, id, 1000).filter(e => e.type === 'collaboration.progress' && e.data.translation_id)
+    expect(events.map(e => e.data.agent_id)).toEqual(['orchestrator', 'orchestrator'])
+    expect(events.map(e => e.data.text)).toEqual(['Inspect files password=[REDACTED]', 'Review task.'])
+    expect(requests.map(b => b.messages[1]!.content).sort()).toEqual(events.map(e => e.data.text))
+    expect(JSON.stringify(requests)).not.toMatch(/PRIVATE-|private-value|Plain progress/)
+    const ids = events.map(event => event.data.translation_id).join(',')
+    expect(readTranslations(host.store, owner, ids)).toEqual({})
+    release()
+    await vi.waitFor(() => expect(Object.values(readTranslations(host.store, owner, ids))).toEqual(['检查公开摘要。', '检查公开摘要。']))
+    expect(JSON.stringify([host.store.memory.entries.list(id), host.engine.taskGroup(id, owner),
+      host.store.cluster.events.list(0, id, 1000)])).not.toContain('检查公开摘要')
+  } finally { release() }
+})
+
+it('retains the AGY summary link when planning fails before a thought boundary and never retries the task', async () => {
+  const host = clusterHost()
+  cleanup.push(async () => { await host.orchestrator.closeAndDrain(); host.close() })
+  const { settings, requests } = await simulated(host.store)
+  useAgy(settings, ['orchestrator'])
+  const run = vi.spyOn(AgyReasoner.prototype, 'run').mockImplementation(async (_role, _input, _schema, _signal, config) => {
+    config!.on_progress!({ kind: 'thinking', text: 'Check the public notes.' })
+    throw new Error('AGY synthetic planning rejection')
+  })
+  const { body } = await host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: 'PRIVATE-GOAL', mode: 'plan' },
+    { 'idempotency-key': crypto.randomUUID() })
+  const id = body.task.id
+  await vi.waitFor(() => expect(host.store.cluster.groups.get(id)?.planning?.state).toBe('failed'))
+  const events = host.store.cluster.events.list(0, id, 1000)
+  const summary = events.find(e => e.type === 'collaboration.progress' && e.data.kind === 'thinking')!
+  expect(summary.data).toMatchObject({ agent_id: 'orchestrator', text: 'Check the public notes.', translation_id: expect.any(String) })
+  expect(events.find(e => e.type === 'planning.failed')!.seq).toBeGreaterThan(summary.seq)
+  const link = String(summary.data.translation_id)
+  await vi.waitFor(() => expect(readTranslations(host.store, owner, link)[link]).toBe('检查公开摘要。'))
+  expect(requests.map(row => row.messages[1]!.content)).toEqual([summary.data.text])
+  expect(run).toHaveBeenCalledTimes(1)
+  expect(host.store.cluster.groups.get(id)?.planning?.state).toBe('failed')
 })

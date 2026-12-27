@@ -62,6 +62,21 @@ it.each(['worker', 'master', ...process.platform === 'win32' ? ['conda' as const
     expect(JSON.stringify([h.progress.mock.calls, h.event.mock.calls])).not.toContain('private.invalid')
   }, 15_000)
 
+it.each(['profile-fallback', 'profile-missing'])('stops before session/prompt for a successful ACP response with %s', async scenario => {
+  const h = run('master', scenario)
+  await expect(h.result).rejects.toThrow('本轮内容尚未发送')
+  expect(h.trace('session/new')).toHaveLength(1)
+  expect(h.trace('session/set_model')).toEqual([])
+  expect(h.trace('session/prompt')).toEqual([])
+  expect(h.trace('spawn')).toHaveLength(1)
+})
+
+it.each(['profile-ready', 'profile-delayed'])('accepts the creating handler’s positive agent script marker despite unrelated CLI warnings (%s)', async scenario => {
+  const h = run('master', scenario)
+  await expect(h.result).resolves.toMatchObject({ output: { ok: true }, thread_id: 'original' })
+  expect(h.trace('session/prompt')).toHaveLength(1)
+})
+
 it('stops after three backed-off retries without ever submitting a prompt', async () => {
   const h = run('master', 'persistent')
   await expect(h.result).rejects.toMatchObject({ kind: 'config_disconnect', message: expect.stringContaining('已自动重试 3 次') })

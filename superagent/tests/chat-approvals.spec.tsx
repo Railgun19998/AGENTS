@@ -205,6 +205,44 @@ it.each(['accept', 'reject', 'cancel', 'pause', 'closed', 'revoked', 'wrong-mani
   if (decision !== 'cancel') expect(posts[0]!.body.target_hash).toBe(proposal.pending_plan!.hash)
 })
 
+it.each(['approve', 'reject', 'stale'] as const)('only acknowledges a reviewed fresh session through its own approval action (%s)', async mode => {
+  const { id, live } = requestRevision()
+  const stopped = host.engine.stopTaskGroup(id, { expected_version: host.store.cluster.groups.get(id)!.version }, identity('stop'))
+  const detail = host.engine.saveTaskPlan(id, { expected_version: stopped.task.version, steps: [],
+    revision_request: { base_hash: live.plan!.hash, reason: '核对现场', links: [],
+      actions: [{ step_id: 'one', action: 'modify', session: 'new' }] } }, identity('fresh'))
+  // Simulate only the evidence snapshot returned by the server. The real
+  // server must still refuse the flag if its own proposal has no evidence.
+  const real = host.request
+  host.request = async (...args) => {
+    const response = await real(...args)
+    if (args[0] === 'GET' && response.body.pending_plan)
+      response.body.pending_plan.restart_review = [{ step_id: 'one', pending: 2, unknown: 3, evidence: 'proof' }]
+    return response
+  }
+  await render(id)
+  expect(dialog()?.textContent).toContain('未结 2 · 结果未知 3')
+  expect(button('确认计划并开始执行')).toBeUndefined()
+  const label = '确认并新建会话执行'
+  expect(posts).toHaveLength(0)
+  if (mode === 'stale') {
+    host.engine.cancelRevision(id, { expected_version: detail.task.version }, identity('cancel'))
+    await refresh()
+    expect(button(label).disabled).toBe(true)
+    await click(label)
+    expect(posts).toHaveLength(0)
+    return
+  }
+  await click(mode === 'approve' ? label : '拒绝本次修订')
+  expect(posts).toHaveLength(1)
+  expect(posts[0]!.body).toMatchObject({ target_hash: detail.pending_plan!.hash, decision: mode })
+  if (mode === 'approve') {
+    expect(posts[0]!.body).toMatchObject({ execution_hash: detail.pending_envelope!.hash, acknowledged_restart: true })
+    expect(dialog()?.querySelector('[role="alert"]')?.textContent).toContain('停止记录不符')
+  } else expect(posts[0]!.body).not.toHaveProperty('acknowledged_restart')
+  expect(host.store.cluster.groups.get(id)?.stage).toBe('cancelled')
+})
+
 it('approves the reviewed plan and frozen execution scope with one confirmation and one request', async () => {
   const detail = planned(), id = detail.task.id
   await render(id)

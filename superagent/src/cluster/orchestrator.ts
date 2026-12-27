@@ -41,8 +41,8 @@ import { SkillActionSchema, SKILL_PROTOCOL } from './skills.ts'
 import { MessageSteeringCoordinator, checkReplay, shouldSteer, validateMessageKey, withdrawQueued } from './message-steering-coordinator.ts'
 import { taskSteering } from './steering.ts'
 import { meteredReasoner } from './token-usage.ts'
-import { Meetings, type Meeting } from './meetings.ts'
-import { RecoveryReviews } from './recovery-review.ts'
+import { Meetings } from './meetings.ts'
+import { RecoveryReviews, reviewContext } from './recovery-review.ts'
 import { Consultations } from './consultations.ts'
 import { Conversations, type ConversationMessage } from './conversations.ts'
 import { VisualBlocksSchema, VISUAL_PROTOCOL, CHAT_VISUAL_PROTOCOL } from './visual-model.ts'
@@ -60,6 +60,7 @@ import { PlanningWeb } from './planning-web.ts'
 import { bindProjectCompatibility, routeInvestigation } from './investigation-routing.ts'
 import { masterReadonly, readonlyInvestigation, inspectionReasoner, MASTER_READONLY_INSTRUCTIONS } from './master-readonly.ts'
 import { progressReasoner } from './progress-broadcast.ts'
+import { progressTranslation } from './translation.ts'
 
 // Legacy plans without an execution directory keep the original step contract. When the
 // owner requests a release, require its explicit list on that step. Neither branch adds defaults.
@@ -184,16 +185,21 @@ export class Orchestrator {
     finally { this.active.delete(id); this.wake(); this.memoryEffects.kick() }
   }
   private settings() { return new ClusterSettings(this.store, this.secretsFile) }
-  private taskReasoner(id: string, runtime: RuntimeId, chat = false, turn: string = randomUUID(), probe?: PlanningProbe) {
-    const master = this.settings().agents().find(agent => agent.id === 'orchestrator')!
-    return progressReasoner(attachmentReasoner(this.store, id, this.store.cluster.groups.get(id)!.owner, turn,
+  private taskReasoner(id: string, runtime: RuntimeId, signal: AbortSignal, chat = false, turn: string = randomUUID(), probe?: PlanningProbe) {
+    const settings = this.settings(), master = settings.agents().find(agent => agent.id === 'orchestrator')!
+    const task = this.store.cluster.groups.get(id)!
+    const translation = progressTranslation(this.store, settings, {
+      kind: 'task', owner: task.owner, project_id: task.project_id, scope: id, agent_id: master.id,
+      runtime, signal, valid: () => !this.closed,
+    })
+    return progressReasoner(attachmentReasoner(this.store, id, task.owner, turn,
       persistentReasoner(this.store, id + ':master', this.reasonerFor(runtime, chat)), probe), (progress, configuration) => {
       const group = this.store.cluster.groups.get(id)
-      if (!group || this.closed || this.active.get(id)?.abort.signal.aborted) return
+      if (!group || this.closed || signal.aborted) return false
       this.store.cluster.events.add({ task_group_id: id, at: new Date().toISOString(), version: group.version,
         type: 'collaboration.progress', data: { ...progress, agent_id: master.id, agent_name: master.name, role: 'orchestrator',
           input_id: configuration?.input_id ?? turn } })
-    }, { secrets: this.settings().providerSecrets() })
+    }, { secrets: settings.providerSecrets(), translation })
   }
   private reasonerFor(runtime: RuntimeId, chat = false): Reasoner {
     if (chat && (runtime === 'antigravity_cli' || runtime === 'claude_cli')) return meteredReasoner(this.store, new NativeCli(runtime))
@@ -214,13 +220,15 @@ export class Orchestrator {
     this.consultations = new Consultations(store, this.memoryEffects, this.conversations.tools, id => this.activeConsultations.get(id)?.abort())
     this.meetings = new Meetings(store, this.memoryEffects, engine, this.conversations, id => this.active.get(id)?.abort.abort())
     this.reviews = new RecoveryReviews(store, this.memoryEffects, id => native?.recovery(id))
-    this.meetings.onAutoReturn = meeting => this.afterRecoveryReview(meeting)
+    this.meetings.onAutoReturn = meeting => this.reviews.enqueue(meeting)
+    this.meetings.reviewStatus = meeting => this.reviews.status(meeting)
     this.meetings.recoveryInvalidReason = meeting => {
       const source = this.reviews.check(meeting)
       return 'reason' in source ? source.reason : undefined
     }
     this.meetings.onStateChange = meeting => {
       this.reviews.bindLegacy(meeting)
+      if (meeting.end_reason === 'turn_failed') this.reviews.enqueue(meeting)
       if (meeting.isolated) store.afterCommit(() => this.memoryEffects.kick())
     }
     this.conversations.bind({ consultations: this.consultations, meetings: this.meetings })
@@ -406,7 +414,7 @@ export class Orchestrator {
       WHERE group_id=? AND value ->> '$.type'='delivery.recorded' ORDER BY seq DESC LIMIT 1`).get(group.id)
     return !last?.attempt || last.attempt === assignmentId
   }
-  communicationStatus(id: string, actor: string): { task_id: string; kind: 'delivery' | 'result'; state: 'queued' | 'running' } | undefined {
+  communicationStatus(id: string, actor: string): { task_id: string; kind: 'delivery' | 'result' | 'review'; state: 'queued' | 'running' } | undefined {
     const group = this.store.cluster.groups.get(id)
     if (!group || group.deleted_at) throw new ClusterError(404, 'task_not_found', '任务不存在或已删除。')
     if (group.owner !== actor) throw new ClusterError(403, 'not_owner', '只有任务所有者可以读取汇报状态。')
@@ -416,7 +424,7 @@ export class Orchestrator {
     for (const row of rows) {
       const payload = JSON.parse(String(row.value)) as EffectPayloads['communication']
       if (this.reviews.deferred(payload)) continue
-      let kind: 'delivery' | 'result'
+      let kind: 'delivery' | 'result' | 'review'
       if ('manifestHash' in payload) {
         const manifest = this.store.cluster.deliveries.get(id)?.manifest
         if (group.stage !== 'completed' || group.plan_id !== payload.planId || !(manifest?.completed_at || manifest?.confirmed_at) || manifest.hash !== payload.manifestHash) continue
@@ -429,7 +437,7 @@ export class Orchestrator {
         if (payload.decisionVersion && payload.decisionVersion !== group.version) continue
         if (!payload.decisionVersion && !payload.review && ticket.assignments.at(-1)?.report?.state === 'ready' &&
           !this.needsReadyNotice(group, ticket.id, payload.assignmentId)) continue
-        kind = payload.decisionVersion ? 'delivery' : 'result'
+        kind = payload.decisionVersion ? 'delivery' : payload.review ? 'review' : 'result'
       } else continue
       return { task_id: id, kind, state: this.memoryEffects.running('communication', String(row.key)) ? 'running' : 'queued' }
     }
@@ -780,7 +788,7 @@ export class Orchestrator {
       let probe: PlanningProbe | undefined
       if (project?.working_directory) try { probe = new PlanningProbe(project.working_directory, inspectLive, signal, settings.providerSecrets(),
         file => { inspectLive(); return this.store.cluster.attachments.importProject(file, taskId, task.owner) }) } catch { inspectLive() }
-      const discussion = this.taskReasoner(taskId, master.runtime, false, message.id, probe)
+      const discussion = this.taskReasoner(taskId, master.runtime, signal, false, message.id, probe)
       const inspection = inspectionReasoner(task.plan_id
         ? executionRecordsReasoner(this.store, taskId, task.owner, inspectLive, discussion, settings.providerSecrets()) : discussion, probe,
         discussionNetwork ? new PlanningWeb(inspectLive, signal, settings.providerSecrets()) : undefined, { history: this.history, id: taskId, owner: task.owner })
@@ -988,7 +996,7 @@ export class Orchestrator {
       const schema = z.object({ reply: z.string().trim().min(1).max(8000), blocks: VisualBlocksSchema }).strict()
       const result = await taskSteering(this.store).run(group.id, { agent_id: master.id, label: `${master.name} · 故障说明`, runtime: master.runtime }, () => {
         if (this.closed || signal.aborted || !current()) throw new Error('故障说明已失效。')
-      }, this.taskReasoner(group.id, master.runtime), ['orchestrator', JSON.stringify({ purpose: 'execution_preflight_failure', goal: group.goal,
+      }, this.taskReasoner(group.id, master.runtime, signal), ['orchestrator', JSON.stringify({ purpose: 'execution_preflight_failure', goal: group.goal,
         reason: payload.reason, work_items: detail.work_items, blocked_items: detail.task.blocked_items,
         steps: detail.plan?.steps.map(({ id, agent_id, depends_on, input_files, reuse_artifact_ids, reference_artifact_ids }) =>
           ({ id, agent_id, depends_on, input_files, reuse_artifact_ids, reference_artifact_ids })),
@@ -1081,7 +1089,7 @@ export class Orchestrator {
         questions: z.array(z.object({ id: z.string(), question: z.string() }).strict()).max(0).default([]) }).strict()
       const result = await taskSteering(this.store).run(group.id, { agent_id: master.id, label: `${master.name} · 交付收尾`, runtime: master.runtime }, () => {
         if (this.closed || signal.aborted || !current()) throw new Error('交付收尾汇报已失效。')
-      }, this.taskReasoner(group.id, master.runtime), ['orchestrator', JSON.stringify({
+      }, this.taskReasoner(group.id, master.runtime, signal), ['orchestrator', JSON.stringify({
         purpose: 'master_communication', source: 'delivery.completed', goal: group.goal, stage: group.stage,
         work_items: detail.work_items, delivery: detail.delivery,
         delivery_instruction: MASTER_DELIVERY_STATUS_INSTRUCTIONS, reporting_instruction: RESULT_REPORTING_INSTRUCTIONS,
@@ -1127,17 +1135,6 @@ export class Orchestrator {
       ORDER BY seq DESC LIMIT 1`).get(groupId, since, ticketId)
     return evidence && Number(evidence.seq)
   }
-  private afterRecoveryReview(meeting: Meeting) {
-    if (!meeting.isolated || meeting.conclusion_version !== 1 || meeting.unresolved?.length ||
-      !meeting.entries.some(e => e.author === 'planner') || meeting.entries.some(entry => entry.author === 'user')) return
-    const source = this.reviews.check(meeting)
-    if ('reason' in source) throw new ClusterError(409, 'meeting_review_invalid', '会议复核条件失效。' + source.reason)
-    const data = source.items[0]!
-    this.memoryEffects.enqueue('communication', 'review:' + meeting.id, {
-      ticketId: data.ticket_id, assignmentId: data.assignment_id,
-      review: { meetingId: meeting.id, taskVersion: source.group.version, conclusion: meeting.conclusion_version },
-    })
-  }
   private async communicate(payload: Extract<EffectPayloads['communication'], { ticketId: string }>, signal: AbortSignal): Promise<void> {
     const ticket = this.store.tickets.get(payload.ticketId), assignment = ticket?.assignments.at(-1)
     const group = ticket?.cluster && this.store.cluster.groups.get(ticket.cluster.taskGroupId)
@@ -1145,17 +1142,10 @@ export class Orchestrator {
     const review = payload.review
     if (!review && !payload.requestId && !payload.decisionVersion && assignment.report?.state !== 'ready' &&
       this.reviews.resolved(group.id).has(assignment.id)) return
-    const conclusion = () => {
-      if (!review) return
-      const room = this.store.get<Meeting>('meeting:' + review.meetingId)
-      if (!room?.isolated || room.task_id !== group.id || room.owner !== group.owner || room.project_id !== group.project_id
-        || !['ready', 'idle'].includes(room.state) || room.return_result?.mode !== 'auto' || room.return_result.status !== 'sent'
-        || room.conclusion_version !== review.conclusion || room.returned_entry_index !== room.entries.length - 1
-        || room.unresolved?.length || !room.entries.some(entry => entry.author === 'planner') || room.entries.some(e => e.author === 'user')) return
-      const source = this.reviews.check(room)
-      if ('reason' in source || source.items[0]?.ticket_id !== ticket!.id || source.items[0].assignment_id !== assignment.id) return
-      return { text: room.entries.at(-1)!.text, items: source.items }
-    }
+    const failedReview = review?.failureVersion !== undefined
+    const reviewReceipt = review && (failedReview
+      ? { review_failure_id: review.meetingId, review_failure_version: review.failureVersion }
+      : { review_meeting_id: review.meetingId })
     const current = () => {
       const fresh = this.store.cluster.groups.get(group.id), source = this.store.tickets.get(ticket!.id)
       const grant = fresh?.grant_id && this.store.cluster.grants.get(fresh.grant_id)
@@ -1166,7 +1156,7 @@ export class Orchestrator {
         || !fresh.ticket_ids.includes(ticket!.id)
         || !['running', 'waiting_input', 'verifying', 'awaiting_delivery_approval', ...(payload.requestId ? [] : ['completed'])].includes(fresh.stage)
         || source?.assignments.at(-1)?.id !== assignment.id) return
-      const opinion = review ? conclusion() : undefined
+      const opinion = review && this.reviews.opinion(fresh, ticket!.id, assignment.id, review)
       if (review && (fresh.version < review.taskVersion || grant.revoked_at || !opinion)) return
       if (payload.decisionVersion && (fresh.stage !== 'verifying' || fresh.version !== payload.decisionVersion ||
           fresh.pending_revision || ['queued', 'running'].includes(fresh.planning?.state ?? ''))) return
@@ -1179,7 +1169,9 @@ export class Orchestrator {
     const initial = current()
     if (!initial || initial.group.stage === 'completed') return
     if (payload.decisionVersion && !this.engine.decisionOptions(group.id, group.owner, true).final) return
-    const sourceKey = payload.decisionVersion ? 'decision:' + group.id + ':' + payload.decisionVersion : review ? 'review-' + review.meetingId : payload.requestId ?? payload.assignmentId
+    const sourceKey = payload.decisionVersion ? 'decision:' + group.id + ':' + payload.decisionVersion
+      : review ? (failedReview ? 'review-failure-' + review.meetingId + ':' + review.failureVersion : 'review-' + review.meetingId)
+        : payload.requestId ?? payload.assignmentId
     const key = payload.reconsider ? sourceKey + ':reconsider:' + payload.reconsider : sourceKey
     const started = this.store.db.prepare('SELECT 1 FROM cluster_memory_entry WHERE group_id=? AND entry_key=?')
       .get(group.id, 'communication-start:' + key + ':0')
@@ -1250,23 +1242,27 @@ export class Orchestrator {
           !!replayProof(target, key => key === attemptId ? recovery : this.native?.recovery(key)) &&
           this.engine.canAutoResumeStalled(group.id, [id], group.owner)
       }
+      const openQuestions = pending.opinion?.kind === 'questions'
+      const investigateOnly = pending.opinion && !openQuestions && pending.opinion.kind !== 'complete'
       const reviewItems = pending.opinion?.items.map(item => {
         const recovery = this.native?.recovery(item.assignment_id)
-        return { ...item, recovery, can_resume: canResume(item.ticket_id, item.assignment_id, recovery) }
+        return { ...item, recovery, can_resume: !investigateOnly && canResume(item.ticket_id, item.assignment_id, recovery) }
       })
       const batchReview = !!reviewItems && reviewItems.length > 1
       const eligible = reviewItems?.filter(item => item.can_resume).map(item => item.ticket_id) ?? []
-      if (grant && !grant.revoked_at && !pending.group.paused) {
+      if (!investigateOnly && grant && !grant.revoked_at && !pending.group.paused) {
         if (pending.request) {
           if (this.native && pending.request.communication?.state === 'pending' && questions.length &&
             questions.every(technicalQuestion)) controls.push('answer_worker_questions')
         } else if (['waiting_input', 'verifying'].includes(pending.group.stage)) {
           if (reviewItems ? eligible.length > 0 : stalled && canResume(ticket!.id, assignment.id, audit)) controls.push('resume_stalled')
-          if (final && releases.every(r => r.exit_confirmed)) controls.push('deliver')
-          if (final) controls.push('deliver_with_issues')
-          if (reworkTargets.length) controls.push('rework_steps')
-          if (verificationSteps.length) controls.push('dispatch_verification')
-          if (ready.length > 1) controls.push('prioritize_ready')
+          if (!openQuestions) {
+            if (final && releases.every(r => r.exit_confirmed)) controls.push('deliver')
+            if (final) controls.push('deliver_with_issues')
+            if (reworkTargets.length) controls.push('rework_steps')
+            if (verificationSteps.length) controls.push('dispatch_verification')
+            if (ready.length > 1) controls.push('prioritize_ready')
+          }
         }
       }
       const settings = this.settings(), master = settings.agents().find(agent => agent.id === 'orchestrator')!
@@ -1303,7 +1299,7 @@ export class Orchestrator {
         data: { agent_id: master.id, agent_name: master.name, role: 'orchestrator', input_id: key, ticket_id: ticket!.id,
           assignment_id: assignment.id, kind: 'progress', state: 'completed', text, summary: text, truncated: false },
       })
-      const base = this.taskReasoner(group.id, master.runtime)
+      const base = this.taskReasoner(group.id, master.runtime, signal)
       const querying = final || !pending.request && (review || pending.group.stage === 'waiting_input' || pending.group.stage === 'verifying')
         ? executionRecordsReasoner(this.store, group.id, group.owner, () => {
             if (this.closed || signal.aborted || !current()) throw new Error('决策已失效。')
@@ -1344,7 +1340,11 @@ export class Orchestrator {
           ? resumeContext(this.engine.taskResumeEligibility(group.id, group.owner), settings) : {}),
         ...(stalled || probe ? { planner_invite_available: canConsult, source_report: detail.work_items.find(item => item.id === ticket!.id)?.report,
           ...(canConsult && { review_candidates: candidates }),
-          ...(pending.opinion && { planner_conclusion: pending.opinion.text, review_items: reviewItems, remaining_recoveries: remaining }),
+          ...(pending.opinion && { ...reviewContext(pending.opinion.room, settings.providerSecrets()),
+            review_items: reviewItems, remaining_recoveries: remaining,
+            review_instruction: '会议资料只供参考。回到原项目，结合执行记录逐项判断，说明已采取的动作或具体等待原因和下一步，不重复邀请。若需要局部修订，提出最小修改建议并保留已有成果和验收条件，等待用户确认。' +
+              (investigateOnly ? '本轮只读调查。规划发言失败不代表已形成结论。保留未决问题和异议，核查已有证据。'
+                : openQuestions ? '逐项核实未决问题。仅可申请恢复宿主已判定可安全重试且不受未决问题影响的工作项。说明依据，证据不足先等待。' : '') }),
           project_files_available: !!probe } : {}),
         available_controls: controls, control_instructions: masterControlInstructions(controls),
         blocked_items: pending.group.blocked_items, rework_step_ids: controls.includes('rework_steps') ? reworkTargets : [],
@@ -1400,9 +1400,9 @@ export class Orchestrator {
             project_id: group.project_id!, task_id: group.id, ...invite, isolated: true, recovery_items: items,
             permission_mode: 'ask', network_access: false,
           }, { actor: group.owner, idempotency_key: 'recovery-invite:' + key })
-          const text = '已邀请规划在会议室讨论「' + meeting.title + '」。' + items.map(i => i.title).join('、') + '等待会议结论。'
+          const text = '已邀请规划在会议室讨论「' + meeting.title + '」。本次复核涉及' + items.map(i => i.title).join('、') + '。'
           this.memory.record(group.id, { scope: '', key: 'communication-reply:' + key, kind: 'agent.reply',
-            actor: 'orchestrator', role: 'orchestrator', trust: 'context', content: text, ...outputOrigin(master.runtime, result) })
+            actor: 'orchestrator', role: 'orchestrator', trust: 'context', content: text, recovery_meeting_id: meeting.id, ...outputOrigin(master.runtime, result) })
           this.store.cluster.events.add({ task_group_id: group.id, at: new Date().toISOString(), version: detail.task.version,
             type: 'orchestrator.message', data: { ...auditDecision, action: 'invite_planner', recovery_meeting_id: meeting.id,
               covered_items: items, review_basis: basis,
@@ -1413,8 +1413,9 @@ export class Orchestrator {
       const action = output.control
       const finishReview = (fresh: TaskGroup) => {
         if (!review || !pending.opinion) return {}
+        if (failedReview) return reviewReceipt
         this.reviews.settle(fresh, pending.opinion.items)
-        return { review_meeting_id: review.meetingId, reviewed_assignments: pending.opinion.items.map(i => i.assignment_id),
+        return { ...reviewReceipt, reviewed_assignments: pending.opinion.items.map(i => i.assignment_id),
           resume_ticket_ids: output.resume_ticket_ids ?? undefined }
       }
       if ((action === 'rework_steps' || action === 'dispatch_verification') && basis !== delivery.decisionBasis(latest.group))
@@ -1511,15 +1512,16 @@ export class Orchestrator {
         if (latest.request) {
           latest.request.communication = { state: 'ready', reply: output.reply, questions: output.questions }
           this.store.tickets.save(latest.ticket)
-        } else {
+        } else if (!failedReview) {
           latest.group.reply = output.reply
           if (final && !output.control) latest.group.blocker = '总控已暂停交付，等待用户回复。'
           // Keep the worker's original failure independent of the controller's explanation.
           if (latest.group.stage === 'waiting_input') latest.group.blocker ??= output.reply
         }
-        latest.group.version++; this.store.cluster.groups.save(latest.group)
+        if (!failedReview) { latest.group.version++; this.store.cluster.groups.save(latest.group) }
         this.store.cluster.events.add({ task_group_id: group.id, at: new Date().toISOString(), version: latest.group.version,
-          type: 'orchestrator.message', version_impact: output.control || final ? 'execution' : 'display',
+          type: failedReview ? 'orchestrator.review_failure_report' : 'orchestrator.message',
+          version_impact: failedReview ? undefined : output.control || final ? 'execution' : 'display',
           data: { ...auditDecision, ...finishReview(latest.group), action: output.control, ticket_id: ticket!.id, assignment_id: assignment.id, request_id: payload.requestId,
             thread_id: result.thread_id, turn_id: result.turn_id } })
       })
@@ -1546,10 +1548,12 @@ export class Orchestrator {
           const { reason, diagnostic } = planningError(quota ? new Error('总控模型额度已用尽，未能整理工作项问题。') : error,
             'runtime', undefined, this.settings().providerSecrets())
           this.store.cluster.events.add({ task_group_id: group.id, at: new Date().toISOString(), version: latest.group.version,
-            type: 'orchestrator.notice_failed', version_impact: payload.decisionVersion ? 'execution' : 'display',
+            type: 'orchestrator.notice_failed', version_impact: failedReview ? undefined : payload.decisionVersion ? 'execution' : 'display',
             data: { reason, diagnostic, ticket_id: ticket!.id, assignment_id: assignment.id, request_id: payload.requestId,
+              ...reviewReceipt,
               ...(payload.decisionVersion && { source: 'delivery.decision', decision_version: payload.decisionVersion, grant_id: group.grant_id }) } })
         }
+        if (failedReview) { reportFailure(); return }
         if (latest.request?.method === 'item/tool/requestUserInput' && latest.request.communication?.state === 'pending' &&
             latest.request.ticket_id === ticket!.id && latest.request.assignment_id === assignment.id &&
             (quota || error instanceof ClusterError || (error instanceof z.ZodError && error.issues.some(issue => ['control', 'answers'].includes(String(issue.path[0])))))) {
@@ -1632,7 +1636,7 @@ export class Orchestrator {
         return this.store.cluster.attachments.importProject(file, group.id, group.owner)
       })) }
       catch { planningLive(); probeUnavailable = true }
-      const planner = this.taskReasoner(group.id, master.runtime, job.kind === 'chat', job.id, probe)
+      const planner = this.taskReasoner(group.id, master.runtime, signal, job.kind === 'chat', job.id, probe)
       const masterReasoner = formal && group.plan_id
         ? executionRecordsReasoner(this.store, group.id, group.owner, planningLive, planner, secrets) : planner
       if (formal && !probeUnavailable) native = await masterReadonly(this.store, group, signal, planningLive, nativeAudit)
@@ -1642,7 +1646,12 @@ export class Orchestrator {
       if (job.base_hash && job.base_hash !== prior?.hash) throw new Error('主计划基准不可见或已变化，请核实。')
       const planOutput = job.base_hash ? z.toJSONSchema(RevisionOutputSchema) : formal && directory ? FORMAL_OUTPUT : PLAN_OUTPUT
       const priorScope = job.base_hash && group.envelope_id ? this.store.cluster.envelopes.get(group.envelope_id) : undefined
-      const delivery = this.engine.taskGroup(group.id, group.owner).delivery
+      const { delivery, work_items } = this.engine.taskGroup(group.id, group.owner)
+      const stopped = group.stage === 'cancelled' ? work_items.filter(item => item.outcome === 'stopped' && !item.supplement)
+        .map(item => item.step_id).filter(Boolean) : []
+      const revisionInstruction = MASTER_REVISION_INSTRUCTIONS + (stopped.length
+        ? '原任务已取消。已停止且未完成的工作项为 ' + stopped.join('、') +
+          '。如需续做，保留原步骤编号，逐项明确 modify 或 reverify 和 session=new，先核查已有文件和未结操作，等待用户重新授权。不得重放旧操作。' : '')
       const input = { goal: group.goal, feedback: job.feedback, mode: job.kind, delivery: job.base_hash ? revisionDelivery(delivery) : delivery,
         reporting_instruction: job.kind === 'chat' ? RESULT_REPORTING_INSTRUCTIONS : job.kind === 'diagnostic' ? USER_REPLY_INSTRUCTIONS : undefined,
         ...(formal ? { delivery_instruction: MASTER_PLAN_DELIVERY_INSTRUCTIONS, history_reference_instruction: PLAN_HISTORY_INSTRUCTIONS } : {}),
@@ -1652,7 +1661,7 @@ export class Orchestrator {
         ...(native ? { working_directory: native.environment?.kind === 'docker' ? native.environment.directory : native.directory } : {}),
         ...(formal ? { previous_plan: prior?.steps ?? [], ...priorBusiness } : {}),
         ...(job.base_hash ? { previous_execution: revisionScope(priorScope ?? prior?.execution),
-          revision_instruction: MASTER_REVISION_INSTRUCTIONS } : {}),
+          revision_instruction: revisionInstruction } : {}),
         ...(project ? { project: { id: project.id, name: project.name, working_directory: directory } } : {}),
         ...route.capabilities,
         ...(probeUnavailable ? { project_probe_unavailable: '宿主未能验证安全的本机项目目录，文件探查未开放；可说明资料缺口后继续规划。' } : {}),
@@ -1790,7 +1799,7 @@ export class Orchestrator {
             mode: 'plan', purpose: 'plan_correction', goal: input.goal, feedback: input.feedback, project: input.project,
             available_agents: executionTeam(settings), network_access: input.network_access, validation_error: issue,
             artifact_sources: input.delivery?.artifacts.map(({ id, name, path, agent_id }) => ({ id, name, path, agent_id })),
-            ...priorBusiness, ...(job.base_hash ? { revision_instruction: MASTER_REVISION_INSTRUCTIONS, previous_plan: prior?.steps, previous_execution: input.previous_execution } : {}),
+            ...priorBusiness, ...(job.base_hash ? { revision_instruction: revisionInstruction, previous_plan: prior?.steps, previous_execution: input.previous_execution } : {}),
             rejected_plan: rejectedPlan(result.output, secrets),
             instruction: PLAN_CORRECTION_INSTRUCTION + (job.base_hash ? '返回主计划修订差量。' : '返回完整计划。')
           }), planOutput, signal, { ...settings.reasoning(master), task_id: group.id, input_id: job.id, mode: 'plan', prompt_purpose: 'plan' })

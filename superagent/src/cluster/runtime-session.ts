@@ -138,7 +138,8 @@ function resolveSessionBinding(store: Store, scope: string, role: Parameters<Rea
   // AGY session/load can restore the old agent despite --agent. Never inherit a
   // pre-allowlist session or its context receipts. Other runtimes and workers keep their keys.
   const agyProfile = configuration.agent.runtime === 'antigravity_cli' && (!session || agyScopedProfile(session))
-    ? { version: session?.agy_search ? 2 : 1, tools: session ? agyTools(session) : ['finish'] } : undefined
+    // session/load retains the old AGY Agent even if --agent selects a new profile.
+    ? { version: session?.agy_search || session?.investigation_tools ? 3 : 1, tools: session ? agyTools(session) : ['finish'] } : undefined
   // Reused native transcripts cannot retract notes and normally skip chat history.
   const conclusions = Array.isArray(value?.conversation)
     ? value.conversation.filter(row => row?.meeting_id).map(row => [row.meeting_id, row.conclusion_version])

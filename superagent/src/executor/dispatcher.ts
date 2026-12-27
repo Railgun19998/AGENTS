@@ -28,6 +28,7 @@ import { WorkerPeers } from '../cluster/worker-peers.ts'
 import { answerFromWorker } from '../cluster/peer-answer.ts'
 import { replayProof } from '../cluster/branch-scheduling.ts'
 import { priorWorker, workerExecution } from '../cluster/worker-continuation.ts'
+import { cancelledHandoff } from '../cluster/handoff-history.ts'
 import { sameWorkItem, ticketPlan } from '../cluster/continuity.ts'
 import { attachmentReasoner } from '../cluster/attachment-context.ts'
 import { CodexReasoner, type Reasoner } from './adapters/codex-reasoner.ts'
@@ -245,6 +246,8 @@ export class NativeDispatcher {
     this.policy = {
       active: assignmentId => this.active.has(assignmentId),
       canReplaceUnsent: ticket => this.canReplaceUnsent(ticket),
+      reviewCancelledHandoff: (ticket, envelope) => ticket.assignments.some(a =>
+        this.active.has(a.id) || store.get(exitHoldKey + a.id)) ? undefined : cancelledHandoff(store, ticket, envelope),
       reviewResume: (ticket, envelope, manual = true) => this.reviewEditor(ticket, envelope, manual).review,
       recovery: id => this.recovery(id),
       validateResume: (ticket, envelope, thread, freshAfter) => {
@@ -964,7 +967,7 @@ export class NativeDispatcher {
       const adapter = this.branchAdapter(this.adapter(configuration.agent.runtime)!, configuration.agent.runtime, ticketId, assignmentId)
       const translation = progressTranslation(this.store, this.settings, {
         kind: 'task', owner: group.owner, project_id: group.project_id, scope: group.id,
-        agent_id: configuration.agent.id, model: configuration.agent.model || configuration.runtime.model,
+        agent_id: configuration.agent.id, runtime: configuration.agent.runtime,
         signal: abort.signal, valid: () => {
           const current = this.store.tickets.get(ticketId)
           const source = current?.assignments.find(item => item.id === assignmentId)

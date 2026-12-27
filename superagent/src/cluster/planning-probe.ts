@@ -1,11 +1,12 @@
 /** One guarded project reader for function transports and narrowly scoped host actions. */
 import koffi from 'koffi'
 import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync, type Stats } from 'node:fs'
-import { extname, isAbsolute, join, parse, resolve, sep, win32 } from 'node:path'
+import { extname, isAbsolute, join, parse, relative, resolve, sep, win32 } from 'node:path'
 import { z } from 'zod'
 import { attachmentUtf8, prepareAttachment, structuredInput } from './attachment-input.ts'
 import { MAX_ATTACHMENT_BYTES, MAX_TEXT_BYTES, type AttachmentRef, type ModelAttachment } from './attachment-model.ts'
 import { ClusterError } from './model.ts'
+import { ProjectReadLimit } from './investigation-tools.ts'
 
 const path = z.string().min(1).max(512)
 export const PlanningProbeActionSchema = z.discriminatedUnion('action', [
@@ -43,6 +44,8 @@ function volumeApi() {
     query: kernel.func('uint32_t __stdcall QueryDosDeviceW(str16, void *, uint32_t)'),
     type: kernel.func('uint32_t __stdcall GetDriveTypeW(str16)'),
     attributes: kernel.func('uint32_t __stdcall GetFileAttributesW(str16)'),
+    open: kernel.func('intptr_t __stdcall CreateFileW(str16, uint32_t, uint32_t, void *, uint32_t, uint32_t, void *)'),
+    close: kernel.func('int __stdcall CloseHandle(intptr_t)'),
   }
 }
 let windows: ReturnType<typeof volumeApi> | undefined
@@ -83,6 +86,7 @@ export class PlanningProbe {
   private readonly root: string
   private readonly identity: Stats
   get scopeIdentity() { return [this.identity.dev, this.identity.ino, this.identity.birthtimeMs] }
+  boundTo(directory: string) { return isAbsolute(directory) && normalized(resolve(directory)) === normalized(this.root) }
   private calls = 0
   private bytes = 0
   private chars = 0
@@ -148,6 +152,50 @@ export class PlanningProbe {
     if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text) || SENSITIVE_CONTENT.test(text)
       || this.secrets.some(secret => secret.length > 0 && text.includes(secret))) deny()
   }
+  /** A native reader opens its own handle after approval. Pin the checked file
+   * against writes and replacement until ACP reports completion or disconnects. */
+  authorizeNativeText(absolute: string, first: number, last?: number) {
+    this.checkRoot()
+    if (++this.calls > this.capability.max_calls) throw new ProjectReadLimit('calls')
+    const api = windows
+    if (!api || process.platform !== 'win32' || !isAbsolute(absolute) || !/^[a-z]:[\\/]/i.test(absolute)
+      || normalized(resolve(absolute)) !== normalized(absolute.replaceAll('/', sep))) return deny()
+    const path = relative(this.root, absolute).split(sep).join('/')
+    if (!path || path.length > 512 || structuredInput(path)) return deny()
+    const selected = this.locate(path)
+    if (!selected.stat.isFile() || selected.stat.nlink !== 1 || selected.stat.size > FILE_BYTES) return deny()
+    if (this.bytes + selected.stat.size + 1 > TOTAL_BYTES) throw new ProjectReadLimit('bytes')
+    // GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT.
+    const handle = api.open(selected.absolute, 0x80000000, 1, null, 3, 0x00200000, null)
+    if (handle === -1 || handle === -1n) return deny()
+    let closed = false
+    const close = () => { if (!closed) { closed = true; api.close(handle) } }
+    try {
+      const { data, stat } = this.snapshot(path, FILE_BYTES)
+      if (!same(selected.stat, stat)) deny()
+      const text = attachmentUtf8(data)
+      this.checkText(text)
+      const lines = text.split(/\r?\n/), end = last ?? lines.length
+      if (!Number.isSafeInteger(first) || first < 1 || first > 100000 || !Number.isSafeInteger(end)
+        || end < first) deny()
+      if (end - first >= 200) throw new ProjectReadLimit('lines')
+      const section = lines.slice(first - 1, end)
+      const length = section.join('\n').length
+      // Include space for AGY's line numbers and range header. Do not expose the
+      // preflight text to the model or count it as a completed native read.
+      const cost = length + 16 * section.length + 128
+      // The native CLI cannot truncate an approved range. Reserve the whole
+      // range atomically; only project_read paginates at 8,000 characters.
+      if (this.chars + cost > RESULT_CHARS) throw new ProjectReadLimit('result')
+      this.chars += cost
+      this.checkRoot()
+      return { close, locator: { trust: 'untrusted_project_text', path, start_line: first, requested_end: end } }
+    } catch (error) {
+      close()
+      if (error instanceof ProjectReadLimit) throw error
+      return deny()
+    }
+  }
   private async content(path: string): Promise<ModelAttachment> {
     const { data, stat } = this.snapshot(path, structuredInput(path) ? MAX_ATTACHMENT_BYTES : FILE_BYTES)
     let file: ModelAttachment
@@ -165,7 +213,7 @@ export class PlanningProbe {
   async execute(input: unknown, options: { owner?: string; child?: boolean } = {}): Promise<Record<string, unknown>> {
     this.live()
     if (this.signal.aborted) throw new Error('规划探查已取消。')
-    if (++this.calls > this.capability.max_calls) throw new Error('规划只读探查次数超过上限。')
+    if (++this.calls > this.capability.max_calls) throw new ProjectReadLimit('calls')
     const request = PlanningProbeActionSchema.safeParse(input)
     if (!request.success || !this.capability.actions.includes(request.data.action) ||
       options.child && request.data.action === 'project_snapshot') return { error: 'project_probe_denied' }

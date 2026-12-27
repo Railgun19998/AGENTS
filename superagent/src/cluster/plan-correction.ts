@@ -12,7 +12,7 @@ export function rejectedPlan(output: unknown, secrets: string[], meeting = false
 export function isPlanCorrectionError(error: unknown): boolean {
   return error instanceof z.ZodError || error instanceof ClusterError && [
     'execution_required', 'project_directory_mismatch', 'agent_ambiguous', 'agent_unavailable', 'unread_reference',
-    'delivery_reuse_invalid', 'verification_not_independent', 'verification_empty', 'network_policy_unsupported', 'network_scope', 'permission_scope', 'tool_scope',
+    'delivery_reuse_invalid', 'handoff_reference_conflict', 'verification_not_independent', 'verification_empty', 'network_policy_unsupported', 'network_scope', 'permission_scope', 'tool_scope',
   ].includes(error.code)
 }
 

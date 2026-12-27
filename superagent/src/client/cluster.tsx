@@ -16,7 +16,7 @@ import { resolvePlanStepStatus } from './context-drawer.tsx'
 import { useMessageOutbox } from './message-outbox.ts'
 import STYLES from './fluent.css?raw'
 import { ProjectPicker, TaskProject, HistoryReferences } from './task-projects.tsx'
-import { approvalDetail, reviewChanged, RevisionStatus, EnvelopeEditor, Scope, NativeRequestCard, PlanOverview, PlanReview, StepArtifacts } from './task-approvals.tsx'
+import { approvalDetail, reviewChanged, RevisionStatus, EnvelopeEditor, Scope, NativeRequestCard, PlanApprovalButton, PlanOverview, PlanReview, StepArtifacts } from './task-approvals.tsx'
 import { PlanHistory } from './plan-history.tsx'
 import { messageLabels } from './steering-status.ts'
 import { GuidanceComposer } from './task-steering.tsx'
@@ -128,13 +128,14 @@ function TaskDetailContent({ id, back, showGuidance, chatApprovals }: { id: stri
     ['awaiting_plan_approval', 'preparing_execution', 'awaiting_execution_approval', 'waiting_input', 'running', 'verifying', 'awaiting_delivery_approval', 'completed', 'cancelled'].includes(task.stage)
   const approved = (stage: ApprovalStage) => approvals.some(item => item.stage === stage && item.decision === 'approve'
     && item.target_hash === (stage === 'plan' ? candidate.plan?.hash : stage === 'execution' ? candidate.envelope?.hash : data.delivery?.manifest?.hash))
-  async function decision(value: 'approve' | 'reject') {
+  async function decision(value: 'approve' | 'reject', acknowledged_restart?: true) {
     const selected = value === 'approve' ? review.current : candidate
     if (!selected || value === 'approve' && (stale || error)) return
     const stage = selected.task.pending_revision?.stage ?? (selected.task.stage === 'awaiting_plan_approval' ? 'plan' : selected.task.stage === 'awaiting_execution_approval' ? 'execution' : undefined)
     if (!stage) return
     const result = await action.mutate('POST task-groups/:id/approvals', { id, body: { expected_version: selected.task.version,
       stage, target_hash: (stage === 'plan' ? selected.plan!.hash : selected.envelope!.hash), decision: value,
+      acknowledged_restart,
       ...(stage === 'plan' && value === 'approve' ? { execution_hash: selected.envelope!.hash } : {}) } })
     if (result) { setConfirm(undefined); setEditing(false) }
   }
@@ -190,7 +191,9 @@ function TaskDetailContent({ id, back, showGuidance, chatApprovals }: { id: stri
     {actionable(task) && <div className="fc-task-footer"><span className="fc-muted">工作项 {data.work_items.length} 个 · 执行尝试 {data.work_items.reduce((sum, item) => sum + item.attempts, 0)} 个</span><StopTaskButton id={id} changed={reload} /></div>}
     {!actionable(task) && <div className="fc-task-footer"><DeleteTaskButton task={task} changed={async () => { back() }} /></div>}
     <Modal open={!!confirm} onClose={() => { if (!action.busy) setConfirm(undefined) }} title={`确认${confirm ? STAGE_NAMES[confirm] : ''}`} closeLabel="关闭" className="fc-dialog"
-      footer={<><Button variant="outline" disabled={action.busy} onClick={() => setConfirm(undefined)}>返回</Button><Button variant="primary" disabled={action.busy || !!error || stale} onClick={() => { void decision('approve') }}>{action.busy ? '正在提交…' : confirm === 'plan' ? '确认计划并开始执行' : '授权并开始执行'}</Button></>}>
+      footer={<><Button variant="outline" disabled={action.busy} onClick={() => setConfirm(undefined)}>返回</Button>
+        <PlanApprovalButton plan={reviewed.plan} busy={action.busy} disabled={!!error || stale} execution={confirm === 'execution'}
+          approve={restart => { void decision('approve', restart) }} /></>}>
       <p><strong>{reviewed.task.title}</strong> · 版本 {reviewed.task.version}</p>
       {confirm && stale && <Message error>任务版本已变化，请返回后重新审阅。当前弹窗保留了你打开时的版本。</Message>}
       {confirm && <PlanReview detail={reviewed} />}

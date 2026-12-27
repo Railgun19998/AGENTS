@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto'
 import type { Store } from '../app/store.ts'
 import { auxiliaryService } from './auxiliary.ts'
-import type { ModelFamily } from './auxiliary-model.ts'
+import type { RuntimeId } from './model.ts'
 import type { ClusterSettings } from './configuration.ts'
 import type { ProgressTranslation } from './progress-broadcast.ts'
 
@@ -10,25 +10,17 @@ interface Scope {
   owner: string
   project_id?: string
   scope: string
-  kind: 'task' | 'consultation'
+  kind: 'task' | 'conversation' | 'consultation'
 }
 interface TranslationWork extends Scope {
   agent_id: string
-  model?: string
+  runtime: RuntimeId
   signal: AbortSignal
   valid(): boolean
 }
 type Saved = Scope & { text: string }
 const pending = new WeakMap<Store, Map<string, Scope>>()
 const key = (id: string) => 'progress-translation:' + id
-
-export function modelFamily(model: string): ModelFamily {
-  if (/(?:^|[^a-z0-9])gemini(?=[^a-z]|$)/i.test(model)) return 'gemini'
-  if (/(?:^|[^a-z0-9])(?:codex|gpt)(?=[^a-z]|$)/i.test(model)) return 'codex'
-  if (/(?:^|[^a-z0-9])claude(?=[^a-z]|$)/i.test(model)) return 'claude'
-  if (/(?:^|[^a-z0-9])deepseek(?=[^a-z]|$)/i.test(model)) return 'deepseek'
-  return 'other'
-}
 
 /** Keep fenced blocks local, including unfinished fences. Technical names within Chinese prose are not English sentences. */
 function portions(text: string) {
@@ -67,21 +59,18 @@ function accessible(store: Store, record: Scope, owner: string, writing = false)
   return !!chat && chat.owner === owner && chat.project_id === record.project_id && (!writing || !chat.task_id)
 }
 
-/** Resolve once per logical work item. An unconfigured ACP default may be identified before the first delta. */
+/** Gate by the producing runtime, independent of the agent role, AGY model name and translator model. */
 export function progressTranslation(store: Store, settings: ClusterSettings, work: TranslationWork): ProgressTranslation | undefined {
   try {
-    if (work.agent_id === 'orchestrator') return
+    if (work.runtime !== 'antigravity_cli') return
     const service = auxiliaryService(store, settings), route = service.resolve('translation')
-    if (!route || route.error || !Array.isArray(route.applicable_models)) return
-    let model = work.model?.trim()
+    if (!route || route.error) return
     const scope: Scope = { owner: work.owner, project_id: work.project_id, scope: work.scope, kind: work.kind }
     const cacheScope = JSON.stringify([work.owner, work.project_id ?? '', work.scope, work.agent_id])
     const valid = () => !work.signal.aborted && accessible(store, scope, work.owner, true) && work.valid()
     return {
-      identify(observed) { model ||= observed.trim() },
-      enabled: () => !!model && route.applicable_models.includes(modelFamily(model)),
       submit(text, recorded) {
-        if (work.signal.aborted || !this.enabled()) return
+        if (work.signal.aborted) return
         const parts = portions(text)
         const count = parts.filter(part => part.translate).length
         if (!count || count > 8) return

@@ -35,6 +35,7 @@ export interface MemoryEntry {
   file_changes_ref?: string
   conversation_state?: string
   meeting_id?: string; conclusion_version?: number; superseded_by?: number
+  recovery_meeting_id?: string
   role?: AgentRole; agent_id?: string; ticket_id?: string; assignment_id?: string; plan_hash?: string; thread_id?: string; turn_id?: string
 }
 export interface MemorySummary extends MemoryOutput {

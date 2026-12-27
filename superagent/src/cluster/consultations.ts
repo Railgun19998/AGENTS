@@ -393,7 +393,7 @@ export class Consultations {
     const secrets = settings.providerSecrets()
     const translation = progressTranslation(this.store, settings, {
       kind: 'consultation', owner: initial.owner, project_id: initial.project_id, scope: conversationId,
-      agent_id: agent.id, model: initial.model, signal, valid: () => {
+      agent_id: agent.id, runtime: agent.runtime, signal, valid: () => {
         const current = this.store.get(key)
         const parent = this.store.get<ConversationMessage>('master-chat-message:' + conversationId + ':' + messageId)
         return !!parent && parent.state !== 'cancelled' && current?.agent_id === agent.id && current.state !== 'cancelled'

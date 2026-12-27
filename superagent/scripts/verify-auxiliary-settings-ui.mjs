@@ -111,8 +111,8 @@ try {
   await openSettings()
   assert.equal(await settings.locator('input[type=url],input[type=password]').count(), 0)
   assert.equal(await settings.getByRole('switch', { checked: true }).count(), 4)
-  assert.equal(await by('checkbox', 'Gemini').isChecked(), true)
-  assert.equal(await by('checkbox', 'Codex').isChecked(), false)
+  assert.equal(await settings.getByText(/仅翻译总控和子成员通过 AGY/).count(), 1)
+  assert.equal(await settings.getByRole('group', { name: '适用模型' }).count(), 0)
   assert.equal(await by('switch', '允许云端回退').isChecked(), false)
   assert.equal(await by('spinbutton', '最大并发请求').inputValue(), '2')
   online = false
@@ -134,7 +134,7 @@ try {
   assert.equal(await combo('任务记忆整理思考强度').isDisabled(), true)
   await choose('项目记忆整理使用模型', '指定 · 记忆服务')
   await choose('项目记忆整理指定模型', 'archive')
-  await by('checkbox', 'Codex').check()
+  await choose('目标语言', '繁體中文')
   await by('spinbutton', '最大并发请求').fill('3')
   await by('switch', '允许云端回退').click()
   await settings.getByText(/可能会发送至其他服务/).waitFor()
@@ -159,7 +159,7 @@ try {
   assert.equal(await combo('任务记忆整理指定模型').innerText(), 'memory')
   assert.equal(await combo('项目记忆整理指定模型').innerText(), 'archive')
   assert.equal(await combo('回退模型').innerText(), 'archive')
-  assert.equal(await by('checkbox', 'Codex').isChecked(), true)
+  assert.equal(await combo('目标语言').innerText(), '繁體中文')
   assert.equal(await by('spinbutton', '最大并发请求').inputValue(), '3')
   assert.equal(requests.length, 0)
   const service = auxiliaryService(host.store)
@@ -190,7 +190,7 @@ try {
       assert(await combo('目标语言').evaluate(el => el === document.activeElement))
       const metrics = await settings.evaluate(node => ({
         documentWidth: document.documentElement.scrollWidth, card: node.clientWidth, content: node.scrollWidth,
-        overflow: [...node.querySelectorAll('.fc-aux-fields, .fc-section-heading, .fc-aux-families, .fc-aux-toggle, .fc-actions')].filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.className),
+        overflow: [...node.querySelectorAll('.fc-aux-fields, .fc-section-heading, .fc-field-note, .fc-aux-toggle, .fc-actions')].filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.className),
       }))
       assert(metrics.documentWidth <= width + 1 && metrics.card >= 160 && metrics.content <= metrics.card + 1 && !metrics.overflow.length, JSON.stringify(metrics))
       layouts.push({ width, theme, ...metrics })

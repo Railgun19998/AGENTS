@@ -579,7 +579,7 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `src/cluster/continuity.ts` | Validation of current ticket and evidence provenance across revisions |
 | `src/cluster/worker-continuation.ts` | Original attempt resolution and cross-grant session compatibility |
 | `src/cluster/auxiliary-model.ts`, `auxiliary-config.ts`, `auxiliary.ts`, `auxiliary-scheduler.ts`, `auxiliary-native.ts` | Per-feature references, isolated requests, budget checks, priority, backoff and tool-free adapters |
-| `src/cluster/translation.ts`, `auxiliary-cache.ts`, `auxiliary-title.ts`, `auxiliary-usage.ts`, `memory-routing.ts` | Scoped display translations, coalescing, first-message titles, separate usage and independent extraction and merge routing |
+| `src/cluster/translation.ts`, `auxiliary-cache.ts`, `auxiliary-title.ts`, `auxiliary-usage.ts`, `memory-routing.ts` | Scoped display translations, coalescing, titles for ordinary chats and new meetings, separate usage and independent extraction and merge routing |
 | `src/client/auxiliary-settings.tsx` | Runtime and model references, declared capabilities, feature controls and explicit fallback consent |
 | `src/cluster/acceptance.ts` | Plan-bound stage decisions, retained check IDs, joint scenarios, independent supplements and unresolved incidents |
 | `src/cluster/branch-scheduling.ts` | Dependency and capability checks at dispatch and launch, branch holds, proof of safe recovery and concurrent rework rounds |
@@ -716,7 +716,8 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `src/cluster/meeting-check.ts` | Isolated meeting command execution |
 | `src/cluster/runtime-pool.ts` | Native transport leases |
 | `src/executor/adapters/agy-schema.ts` | AGY schema compatibility |
-| `src/executor/adapters/agy-tool-policy.ts` | Restricted AGY tool profiles |
+| `src/executor/adapters/agy-tool-policy.ts` | Restricted AGY tool profiles and explicit MCP server references |
+| `src/executor/adapters/agy-planning-read.ts` | Select isolated native AGY reads, correlate single-use approvals and release Windows file locks |
 | `src/executor/adapters/agy-tool-receipts.ts` | Bind AGY ACP frames to one authorized MCP call and its result inside the current session, turn and attempt |
 | `src/cluster/working-version.ts`, `handoff-history.ts` | Check interrupted editor versions and historical handoff evidence before resumption |
 | `src/executor/adapters/resident-cli.ts` | Resident CLI lifecycle |
@@ -866,7 +867,7 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `tests/p5-acceptance.spec.ts` | Synthetic P5 checks, scenarios, blocked evidence, repairs and retest |
 | `tests/independent-plan-revision.spec.ts` | Independent integration counterexamples, limits, history and migration |
 | `tests/settings-menu.spec.tsx` | Settings navigation and edit behavior |
-| `tests/auxiliary.spec.ts`, `auxiliary-native.spec.ts`, `auxiliary-memory.spec.ts` | Routing, deadlines, scheduling, titles, usage, native protocol isolation and incremental memory integrity |
+| `tests/auxiliary.spec.ts`, `meeting-titles.spec.ts`, `auxiliary-native.spec.ts`, `auxiliary-memory.spec.ts` | Routing, deadlines, scheduling, chat and meeting titles, usage, native protocol isolation and incremental memory integrity |
 | `tests/auxiliary-settings.spec.tsx`, `auxiliary-translation.spec.ts`, `auxiliary-translation-ui.spec.tsx` | Model controls, public thought boundaries, privacy, cache access, ordered steps and original text |
 | `tests/verification-window.spec.ts`, `verification-reuse.spec.ts` | P1 replay, parallel provenance, single-version review, replacement and restoration, retained checks and joint scenarios |
 | `tests/stage-acceptance.spec.ts` | Explicit deferral, required real evidence, conditional capability gates and supplements |
@@ -978,8 +979,10 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `tests/agy-worker-followup.spec.ts` | Real dispatcher/chat diagnostic persistence and private-field exclusion, native chat errors, exact worker blockers, duplicate-reference mixed-report budgets, current-plan identity deduplication and original retention |
 | `tests/agy-schema.spec.ts` | AGY schema compatibility |
 | `tests/agy-tool-policy.spec.ts` | AGY tool isolation |
+| `tests/agy-planning-native-read.spec.ts` | Native planning file reads, directory and content checks, shared budgets, single-use approvals and cleanup |
 | `tests/agy-audit-independent.spec.ts` | Independent formal AGY read, recovery, delivery, cancellation and reassignment checks through the MCP relay |
 | `tests/working-version.spec.ts`, `handoff-history.spec.ts`, `handoff-preflight.spec.ts` | Interrupted file edits, handoff review and preflight recovery limits |
+| `tests/handoff-reference.spec.ts` | Inherited inputs, reference-only conflicts, candidate correction, approvals and checks before launch or resumption |
 | `tests/formal-plan.spec.ts` | Common proposal and meeting finalization contracts, member selection and tool scope |
 | `tests/independent-meeting.spec.ts` | Independent A1–A9 exercises with isolated SQLite, native dispatch and failure injection |
 | `tests/meeting-check.spec.ts` | Command sandbox and diagnostics |
@@ -993,7 +996,7 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `tests/chat-memory.spec.ts` | Ordinary-chat 5000-character eligibility, six-hour idle extraction, backfill, history references, race rejection, retries, batching and deletion with and without a project |
 | `tests/consultations.spec.ts`, `managed-collaboration-ui.spec.tsx` | Consultation lifecycle, isolation, membership and chat controls |
 | `tests/meetings.spec.ts`, `managed-meetings.spec.ts`, `meetings-autonomy.spec.ts`, `meetings-ui.spec.tsx` | Meeting lifecycle, autonomous turn-taking, draft history, planner invitations, independent probes and confirmation in the workbench |
-| `tests/p6-recovery.spec.ts`, `review-resume.spec.ts`, `meeting-errors.spec.ts` | Five concurrent blockers, partial agendas, single handoff, restart and cancellation, failed saves, version checks and per-attempt recovery guards |
+| `tests/p6-recovery.spec.ts`, `review-resume.spec.ts`, `meeting-errors.spec.ts` | Five concurrent blockers, partial agendas, outstanding questions, disagreement, failed speakers, single handoff, restart and cancellation, failed saves, version checks and per-attempt recovery guards |
 | `tests/item-resume.spec.ts`, `item-resume-ui.spec.tsx` | Explicit confirmation for a single blocked assignment, stale review rejection and isolation from sibling attempts |
 | `tests/runtime-prompt-alignment.spec.ts` | Runtime prompt consistency, read-only operation and network permissions |
 | `tests/cluster-history.spec.ts` | Master history response loop, same-title project separation, original-ID and reference checks, scoped worker handoff, legacy assignment/reopen and zero-query direct replies |

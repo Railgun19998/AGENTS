@@ -100,6 +100,8 @@ export interface RevisionRequest {
   remove_acceptance_ids?: string[]
 }
 export interface PlanRevision extends PlanBusiness {
+  /** Host evidence for new work after cancellation. Never a retry or an input-file receipt. */
+  restart_review?: { step_id: string; pending: number; unknown: number; evidence: string }[]
   changes?: RevisionRequest & { changed: string[]; removed: string[]; downstream: string[]; preserved: string[] }
   inherited_tickets?: Record<string, string>
   prior_tickets?: Record<string, string>
@@ -145,6 +147,7 @@ export interface ExecutionEnvelope extends ExecutionScope {
   bindings?: ExecutionBinding[]
 }
 export interface StageApproval {
+  acknowledged_restart?: true
   id: string; task_group_id: string; stage: ApprovalStage; target_hash: string; decision: 'approve' | 'reject'
   actor: string; at: string; expected_version: number
 }
@@ -327,7 +330,9 @@ export interface MeetingPlanInput {
   proposal: CompletePlan & Required<PlanBusiness>
   source: NonNullable<PlanRevision['generated_by']>
 }
-export interface ApproveStage extends Versioned { stage: ApprovalStage; target_hash: string; decision: 'approve' | 'reject'; execution_hash?: string }
+export interface ApproveStage extends Versioned {
+  stage: ApprovalStage; target_hash: string; decision: 'approve' | 'reject'; execution_hash?: string; acknowledged_restart?: true
+}
 
 /** Historical seed titles must not look like live progress after the call has ended. */
 export const taskTitle = (task: TaskGroup): string => (task.title === '总控正在创建任务…' && !['queued', 'running'].includes(task.planning?.state ?? '')

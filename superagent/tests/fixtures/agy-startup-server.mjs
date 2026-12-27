@@ -16,17 +16,32 @@ const directory = join(root, '.gemini', 'antigravity-cli', 'log')
 const now = new Date()
 const stamp = new Date(+now - now.getTimezoneOffset() * 60000).toISOString().slice(0, 19).replace('T', '_').replace(/[-:]/g, '')
 const thread = 'original'
+const profileCheck = scenario.startsWith('profile-')
 let restored = false
 createInterface({ input: process.stdin }).on('line', line => {
   const { id, method, params } = JSON.parse(line)
   audit({ method, session: params.sessionId, mode: params.modeId })
   if (method === 'initialize') return send({ id, result: { protocolVersion: 1,
+    ...(profileCheck ? { agentInfo: { name: 'Antigravity ACP Server', version: '1.6.4' } } : {}),
     agentCapabilities: { loadSession: true, _meta: { antigravity: { systemPrompt: { append: true } } } } } })
   if (method === 'session/new' || method === 'session/load') {
     restored = method === 'session/load'
+    if (profileCheck && scenario !== 'profile-missing') {
+      mkdirSync(directory, { recursive: true })
+      const dropped = scenario === 'profile-fallback'
+      const prefix = 'I1227 15:21:37.207938      613 '
+      const record = () => writeFileSync(join(directory, 'acp-server-' + stamp + '-' + process.pid + '.log'), [
+        prefix + 'server.go:239] ACP Request received: ' + method,
+        prefix + 'launcher.go:291] Failed to resolve GeminiDir ".gemini": falling back to default',
+        ...(dropped ? [prefix + 'session_handlers.go:158] Agent "' + argument('--agent') + '" not found, falling back to default'] : []),
+        prefix + 'server.go:1511] Creating new cascade trajectory (agentScript=' + !dropped + ')',
+      ].join('\n'))
+      if (scenario === 'profile-delayed') setTimeout(record, 70)
+      else record()
+    }
     return send({ id, result: { sessionId: thread, modes: { availableModes: [{ id: 'plan' }, { id: 'auto' }] } } })
   }
-  if (method === 'session/set_model' && scenario !== 'submitted' && (!restored || scenario === 'persistent' || scenario === 'then-invalid')) {
+  if (method === 'session/set_model' && !profileCheck && scenario !== 'submitted' && (!restored || scenario === 'persistent' || scenario === 'then-invalid')) {
     if (!restored || scenario !== 'then-invalid') process.stdin.once('end', () => {
       mkdirSync(directory, { recursive: true })
       writeFileSync(join(directory, 'acp-server-' + stamp + '-' + process.pid + '.log'), [

@@ -82,8 +82,8 @@ it('keeps an incompatible response local to the card and can reload the valid co
 it('routes independent features, exposes only declared efforts and restores saved references without probing on mount', async () => {
   await render()
   expect(element.querySelectorAll('[role=switch][aria-checked=true]')).toHaveLength(4)
-  expect(element.querySelectorAll('input[type=checkbox]:checked')).toHaveLength(1)
-  expect(element.querySelector('input[type=checkbox]:checked')?.parentElement?.textContent).toBe('Gemini')
+  expect(element.querySelector('[aria-label="适用模型"]')).toBeNull()
+  expect(text()).toContain('仅翻译总控和子成员通过 AGY')
   expect(select('目标语言').value).toBe('简体中文')
   expect(toggle('允许云端回退').getAttribute('aria-checked')).toBe('false')
   expect(element.querySelector('input[type=password],input[type=url]')).toBeNull()
@@ -105,7 +105,6 @@ it('routes independent features, exposes only declared efforts and restores save
   expect(options('会话标题生成思考强度')).toEqual(['', 'low'])
   await choose('会话标题生成思考强度', 'low')
   await choose('目标语言', '繁體中文')
-  await click(element.querySelectorAll<HTMLInputElement>('input[type=checkbox]')[1]!)
   const number = element.querySelector<HTMLInputElement>('input[type=number]')!
   expect(number.value).toBe('2')
   await act(async () => {
@@ -122,7 +121,7 @@ it('routes independent features, exposes only declared efforts and restores save
       title: { enabled: true, source: 'master', reasoning_effort: 'low' },
       task_memory: { enabled: true, source: 'custom', target: { runtime: 'local_api', model: 'large' }, reasoning_effort: '' },
       project_memory: { enabled: true, source: 'custom', target: { runtime: other, model: 'remote' }, reasoning_effort: '' },
-    }, target_language: '繁體中文', applicable_models: ['gemini', 'codex'], max_concurrency: 3, allow_cloud_fallback: false })
+    }, target_language: '繁體中文', applicable_models: ['gemini'], max_concurrency: 3, allow_cloud_fallback: false })
   await act(async () => root.render(null))
   vi.mocked(providerModels).mockClear(); vi.mocked(runtimeModels).mockClear()
   await render()

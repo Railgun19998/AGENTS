@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
-import { agyStartupLogDisconnected, isAgyConfigDisconnect } from '../src/executor/adapters/agy-startup-log.ts'
+import { agyProfileEvidence, agyStartupLogDisconnected, agyStartupProfile, isAgyConfigDisconnect } from '../src/executor/adapters/agy-startup-log.ts'
 
 const request = 'I1223 22:44:07.432890     613 server.go:239] ACP Request received: session/set_model'
 const failure = 'E1223 22:44:07.432890     613 server.go:886] failed to get model config: failed to get load code assist response: Post "https://private.invalid/v1internal:loadCodeAssist": EOF'
@@ -25,6 +25,38 @@ function writeLog(content: string, child = pid, time = startedAt) {
   writeFileSync(file, content)
   return file
 }
+
+const agent = 'cluster-read-123456789abcdef012345678'
+const created = request.replace('set_model', 'new')
+const loaded = request.replace('set_model', 'load')
+const ready = 'I1227 15:21:37.208438      613 server.go:1511] Creating new cascade trajectory (agentScript=true)'
+const resumed = 'I1227 15:21:37.208438      613 session_handlers.go:826] Loading/Resuming session: same-id, cwd: synthetic'
+const fallback = 'W1227 15:21:37.207938      613 session_handlers.go:158] Agent "' + agent + '" not found, falling back to default'
+const unrelated = 'E1227 15:21:32.421069      613 launcher.go:291] Failed to resolve GeminiDir ".gemini": falling back to default'
+
+it.each([
+  ['valid new script', [created, unrelated, ready], undefined, 'confirmed'],
+  ['dropped agent', [created, fallback, ready.replace('true', 'false')], undefined, 'fallback'],
+  ['missing warning', [created, ready.replace('true', 'false')], undefined, 'fallback'],
+  ['different handler', [created, ready.replace('613', '777')], undefined, 'unknown'],
+  ['truncated', [created, unrelated], undefined, 'unknown'],
+  ['duplicate setup', [created, ready, created], undefined, 'unknown'],
+  ['previous turn', [created, ready, prompt], undefined, 'unknown'],
+  ['restored binding', [loaded, resumed], 'same-id', 'confirmed'],
+  ['different ID', [loaded, resumed], 'same', 'unknown'],
+  ['new script instead of load', [loaded, ready], 'same-id', 'unknown'],
+  ['restored fallback', [loaded, resumed, fallback], 'same-id', 'fallback'],
+] as const)('verifies startup metadata for %s', (_label, rows, thread, expected) => {
+  writeLog(rows.join('\r\n'))
+  expect(agyProfileEvidence(rows.join('\n'), agent, thread)).toBe(expected)
+  expect(agyStartupProfile(pid, startedAt, agent, thread, directory)).toBe(expected)
+  expect(agyStartupProfile(pid + 1, startedAt, agent, thread, directory)).toBe('unknown')
+})
+
+it('never confirms a wrapped AGY session from an empty or over-limit stderr stream', () => {
+  expect(agyProfileEvidence('', agent)).toBe('unknown')
+  expect(agyProfileEvidence([created, ready, 'x'.repeat(256 * 1024)].join('\n'), agent)).toBe('unknown')
+})
 
 it('accepts a model config EOF in the exact child and request, including a spawn across a second boundary', () => {
   writeLog([request.replace('set_model', 'new'), request, failure.replace('613', '479'), failure].join('\r\n'), pid, startedAt + 1000)

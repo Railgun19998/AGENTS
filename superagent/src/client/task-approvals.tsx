@@ -230,6 +230,16 @@ export function PlanChanges({ detail, plan }: { detail: ReviewData; plan: PlanRe
   </div>
 }
 
+/** Only a click on this revision's explicit new-session action may acknowledge a restart. */
+export function PlanApprovalButton({ plan, busy, disabled, execution, approve }: {
+  plan?: PlanRevision; busy: boolean; disabled: boolean; execution?: boolean; approve: (restart?: true) => void
+}) {
+  const fresh = !!plan?.restart_review?.length
+  return <Button variant="primary" disabled={busy || disabled} onClick={() => approve(fresh ? true : undefined)}>
+    {busy ? '正在提交…' : fresh ? '确认并新建会话执行' : execution ? '授权并开始执行' : '确认计划并开始执行'}
+  </Button>
+}
+
 /** Only render the snapshots that the review action submits, never live agent defaults. */
 export function PlanReview({ detail }: { detail: ReviewData }) {
   const { plan, envelope } = detail
@@ -237,6 +247,11 @@ export function PlanReview({ detail }: { detail: ReviewData }) {
   const readOnly = envelope.tools.includes('native-read-only')
   const generated = plan.generated_by
   return <section className="fc-plan-modal-body fc-plan-review">
+    {!!plan.restart_review?.length && <Message>
+      {plan.restart_review.map(row => row.step_id).join('、')} 的原进程已退出，后续尝试在文件交接时中断，未启动新回合。首次执行仍有操作结果待核实。确认后将为这些工作项签发新授权并新建会话，旧授权保持撤销。
+      <details><summary>查看历史操作记录</summary>{plan.restart_review.map(row =>
+        <p key={row.step_id}>{row.step_id} · 未结 {row.pending} · 结果未知 {row.unknown}</p>)}</details>
+    </Message>}
     <div className="fc-plan-modal-hero">
       <div className="fc-plan-modal-hero-title"><strong>正式执行计划 v{plan.revision}</strong>
         {generated && <span>{generated.role === 'planner' ? '规划 Agent ' : '总控'}定稿 · {generated.runtime}</span>}</div>
@@ -332,12 +347,13 @@ export function ChatApprovals({ id, changed }: { id: string; changed: () => Prom
   }, [data, review, childBusy])
   const busy = action.busy || childBusy
   const stale = !!review && (!current || !data || reviewChanged(data, review.detail))
-  async function decide(decision: 'approve' | 'reject') {
+  async function decide(decision: 'approve' | 'reject', acknowledged_restart?: true) {
     if (!review || busy || stale || error) return
     const { detail, item } = review
     if (item.kind !== 'plan' && item.kind !== 'execution') return
     const result = await action.mutate('POST task-groups/:id/approvals', { id, body: { expected_version: detail.task.version,
       stage: item.kind, target_hash: item.kind === 'plan' ? detail.plan!.hash : detail.envelope!.hash, decision,
+      acknowledged_restart,
       ...(item.kind === 'plan' && decision === 'approve' ? { execution_hash: detail.envelope!.hash } : {}) } })
     if (result) setReview(undefined)
   }
@@ -373,7 +389,8 @@ export function ChatApprovals({ id, changed }: { id: string; changed: () => Prom
         <Button variant="outline" disabled={busy} onClick={() => setReview(undefined)}>稍后处理</Button>
         {(review?.item.kind === 'plan' || review?.item.kind === 'execution') && <>
           <Button variant="outline" disabled={busy || stale || !!error} onClick={() => { void decide('reject') }}>{review.detail.task.pending_revision ? '拒绝本次修订' : '退回修改'}</Button>
-          <Button variant="primary" disabled={busy || stale || !!error} onClick={() => { void decide('approve') }}>{action.busy ? '正在提交…' : review.item.kind === 'plan' ? '确认计划并开始执行' : '授权并开始执行'}</Button>
+          <PlanApprovalButton plan={review.detail.plan} busy={busy} disabled={stale || !!error} execution={review.item.kind === 'execution'}
+            approve={restart => { void decide('approve', restart) }} />
         </>}
       </>}>
       {review && <><p><strong>{taskTitle(review.detail.task)}</strong> · 任务版本 {review.detail.task.version}</p>

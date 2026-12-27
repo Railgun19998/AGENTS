@@ -266,22 +266,53 @@ export function buildMeetingMembers(profiles: AgentProfile[] | undefined, meetin
   })
 }
 
-type Invitation = { meeting: Pick<Meeting, 'id' | 'state' | 'title' | 'version'> & { revision?: number } | null; reload: () => Promise<void> }
+type Review = NonNullable<MeetingView['recovery_review']>
+const reviewKinds: Record<Review['kind'], string> = {
+  complete: '规划复核完成', questions: '有问题待确认', objections: '仍有异议', partial: '仅有阶段性结论', failure: '规划复核失败',
+}
+const reviewActions: Record<string, string> = {
+  resume_stalled: '总控已安排恢复，启动情况以工作项回执为准', rework_steps: '总控已安排返工', dispatch_verification: '总控已安排补验',
+  prioritize_ready: '总控已调整执行顺序', answer_worker_questions: '总控已答复工作项提问',
+}
+function reviewStatus(review: Review) {
+  switch (review.state) {
+    case 'queued': return '等待总控处理'
+    case 'processing': return '总控正在处理复核结果'
+    case 'failed': return '总控处理失败，请核对任务状态'
+    case 'invalid': return '本次复核已失效，请核对任务状态'
+    case 'decided': return review.action ? reviewActions[review.action] ?? '总控已处理' : '总控已回复'
+  }
+}
+function reviewPending(review?: Review) {
+  return review?.state === 'queued' || review?.state === 'processing'
+}
+type Outcome = Pick<MeetingView, 'recovery_review' | 'return_result' | 'conclusion_version'>
+function MeetingOutcome({ meeting, compact }: { meeting: Outcome; compact?: boolean }) {
+  const { recovery_review: review, return_result: receipt, conclusion_version: version } = meeting
+  if (!review && !receipt) return null
+  return <div className={compact ? 'fc-invited-meeting-outcome' : 'fc-room-notice'} role="status" data-review-state={review?.state}>
+    {receipt && <span>{receipt.mode === 'auto' ? '自动回传' : '手动回传'}
+      {receipt.status === 'failed' ? '失败，' + (receipt.reason || '请核对原对话') : receipt.status === 'unchanged' ? '无新增变更' : '成功，结论 v' + version}</span>}
+    {review && <MessageStatus text={reviewKinds[review.kind] + ' · ' + reviewStatus(review)} active={review.state === 'processing'} />}
+  </div>
+}
+
+type Invitation = { meeting?: Pick<Meeting, 'id' | 'state' | 'title' | 'version' | 'error_kind' | 'end_reason'> & Outcome & { revision?: number } | null; error?: string; reload: () => Promise<void> }
 const Invitations = createContext<ReadonlyMap<string, Invitation>>(new Map())
 
 // Multiple replies can invite the user to the same meeting. Keep one poll per distinct room.
 function InvitationPoll({ id, save }: { id: string; save: (id: string, value: Invitation) => void }) {
   const { call } = usePanel()
-  const { data, reload } = usePoll(async () => {
+  const { data, reload, error } = usePoll(async () => {
     try {
-      const { title, state, version, candidate } = await call('GET meetings/:id', { id })
-      return { id, title, state, version, revision: candidate?.plan.revision }
+      const { title, state, version, candidate, return_result, conclusion_version, recovery_review, error_kind, end_reason } = await call('GET meetings/:id', { id })
+      return { id, title, state, version, revision: candidate?.plan.revision, return_result, conclusion_version, recovery_review, error_kind, end_reason }
     } catch (error) {
       if (error instanceof ApiError && error.missing) return null
       throw error
     }
-  }, [id], value => !value || value.state === 'discussing' ? 2000 : 15000)
-  useEffect(() => { if (data !== undefined) save(id, { meeting: data, reload }) }, [id, data, reload, save])
+  }, [id], value => !value || value.state === 'discussing' || reviewPending(value.recovery_review) ? 2000 : 15000)
+  useEffect(() => { if (data !== undefined || error) save(id, { meeting: data, error: error?.message, reload }) }, [id, data, error, reload, save])
   return null
 }
 
@@ -290,7 +321,13 @@ export function InvitedMeetings({ messages, children }: { messages: ChatMessage[
   const save = useCallback((id: string, value: Invitation) => setRooms(previous => new Map(previous).set(id, value)), [])
   const ids = useMemo(() => [...new Set(messages.flatMap(message => message.invitedMeeting ? [message.invitedMeeting.id] : []))], [messages])
   return <Invitations.Provider value={rooms}>
-    {ids.map(id => rooms.get(id)?.meeting === null ? null : <InvitationPoll key={id} id={id} save={save} />)}
+    {ids.map(id => {
+      const meeting = rooms.get(id)?.meeting
+      // A failure report can settle while the user can still resume the meeting.
+      if (meeting === null || meeting?.state === 'ended' || meeting?.state === 'transferred'
+        || meeting?.recovery_review && meeting.recovery_review.kind !== 'failure' && !reviewPending(meeting.recovery_review)) return null
+      return <InvitationPoll key={id} id={id} save={save} />
+    })}
     {children}
   </Invitations.Provider>
 }
@@ -305,13 +342,16 @@ export function InvitedMeetingCard({ project, meetingId, topic }: { project: str
       <Icon name="team" size={14} />
       <strong>{m?.title ?? topic ?? '会议室讨论'}</strong>
       {m === null && <span className="fc-badge">会议已删除</span>}
-      {state && <span className="fc-badge fc-room-state" data-room-state={state}>{m?.revision ? `正式计划 v${m.revision} 待审批` : states[state]}</span>}
+      {state && !room?.error && <span className="fc-badge fc-room-state" data-room-state={state}>{m?.revision ? `正式计划 v${m.revision} 待审批`
+        : m?.error_kind ? failureLabels[m.error_kind] : state === 'paused' && m?.end_reason ? reasons[m.end_reason]
+        : m?.recovery_review && (state === 'ready' || state === 'idle') ? '讨论完成' : states[state]}</span>}
     </div>
     <div className="fc-actions">
       {nav && m !== null && <Button variant="outline" size="sm" onClick={() => nav.room(project, meetingId)}>进入会议室</Button>}
-      {m && state === 'discussing' && <Button variant="ghost" size="sm" disabled={stop.busy}
+      {m && !room?.error && state === 'discussing' && <Button variant="ghost" size="sm" disabled={stop.busy}
         onClick={() => { void stop.mutate('POST meetings/:id', { id: m.id, body: { action: 'end', expected_version: m.version } }) }}>停止讨论</Button>}
     </div>
+    {room?.error ? <Message error>会议状态刷新失败，{room.error}</Message> : m && <MeetingOutcome meeting={m} compact />}
     {stop.error && <Message error>{stop.error}</Message>}
   </div>
 }
@@ -470,12 +510,14 @@ function Room({ project, id, source, open, toggle, membersOpen, toggleMembers, p
   membersOpen: boolean; toggleMembers: () => void; profiles?: AgentProfile[]; reload: () => Promise<unknown>
 }) {
   const nav = useContext(MeetingNavigation)!, { call } = usePanel()
-  const page = usePoll(async () => id ? call('GET meetings/:id', { id }) : undefined, [id], id ? value => value?.state === 'discussing' ? 1300 : 12000 : null)
+  const page = usePoll(async () => id ? call('GET meetings/:id', { id }) : undefined, [id], id ? value => value?.state === 'discussing' || reviewPending(value?.recovery_review) ? 1300 : 12000 : null)
   const preview = usePoll(async () => {
     const value = await call('GET projects/:id/meetings', { id: project, query: { view: 'capabilities', conversation_id: source } })
     return { project, source, value: Array.isArray(value) ? undefined : value }
   }, [project, source, id], id ? null : 12000)
   const m = page.data, done = m?.state === 'ended' || m?.state === 'transferred', running = m?.state === 'discussing'
+  const reviewingConclusion = !!m?.conclusion_version && reviewPending(m.recovery_review)
+  const awaitingPlanner = !!m?.isolated && !m.conclusion_version && !m.entries.some(entry => entry.author === 'planner')
   const taskStatus = m?.linked_task?.stage === 'running' && !m.linked_task.attempts ? '等待执行' : m?.linked_task?.status
   const members = useMemo(() => buildMeetingMembers(profiles, m), [profiles, m])
   const room = m?.id === id && m?.project_id === project ? m : undefined
@@ -571,7 +613,7 @@ function Room({ project, id, source, open, toggle, membersOpen, toggleMembers, p
           <Button size="sm" variant="ghost" disabled={!m.conversation_id} onClick={() => nav.runtime(project, m.conversation_id!)}>返回原任务</Button>
         </>}
         {m?.conversation_id && !m.linked_task && !done && <Button size="sm" variant="ghost" onClick={() => nav.runtime(project, m.conversation_id!)}>返回原对话</Button>}
-        {m && !running && <Button variant="ghost" size="sm" className="fc-room-delete-btn" aria-label="删除会议" title="删除会议" disabled={action.busy} icon={<Icon name="trash" size={14} />} onClick={() => setDeleting(true)} />}
+        {m && !running && <Button variant="ghost" size="sm" className="fc-room-delete-btn" aria-label="删除会议" title="删除会议" disabled={action.busy || reviewingConclusion} icon={<Icon name="trash" size={14} />} onClick={() => setDeleting(true)} />}
         <Button variant="ghost" size="sm" className="fc-drawer-toggle" aria-label="成员列表" aria-expanded={membersOpen} icon={<Icon name={membersOpen ? 'close' : 'team'} size={14} />} onClick={toggleMembers}>{membersOpen ? '收起' : '成员'}</Button>
       </div>
     </header>
@@ -627,7 +669,7 @@ function Room({ project, id, source, open, toggle, membersOpen, toggleMembers, p
       {!!m?.recovery_items?.length && <div className="fc-room-notice" role="status">
         <strong>本次复核范围{m.state === 'discussing' && !m.conclusion_version && ' · 等待会议结论'}</strong>
         <ul>{m.recovery_items.map(item => <li key={item.ticket_id}>{item.title}</li>)}</ul>
-        <small>{!m.conclusion_version && ['paused', 'waiting', 'ended'].includes(m.state) && '待处理的阻塞通知不再等待本次会议。'}会议结论仅供总控参考，恢复前仍须逐项核验。</small>
+        <small>{!m.recovery_review && !m.conclusion_version && ['paused', 'waiting', 'ended'].includes(m.state) && '待处理的阻塞通知不再等待本次会议。'}会议结论仅供总控参考，恢复前仍须逐项核验。</small>
       </div>}
       {!!m?.unresolved?.length && <div className="fc-room-notice fc-room-unresolved" role="status">
         <strong>待决事项{m.draft_version ? ` · 草稿 v${m.draft_version}` : ''}</strong>
@@ -646,7 +688,8 @@ function Room({ project, id, source, open, toggle, membersOpen, toggleMembers, p
       </section>}
       {running && !m?.check && <div className="fc-room-status-row" role="status" aria-live="polite"><MessageStatus text={`${m?.speaker === 'planner' ? plannerName : masterName} ${m?.progress ?? (m?.finalizing ? '正在制定正式执行计划' : '正在发言')}`} active /></div>}
       {m?.state === 'waiting' && <p className="fc-room-notice" role="status">{m.question_owner && speakerName(m.question_owner) + ' '}正在等待你的回复或决定，请直接在下方输入。</p>}
-      {m?.state === 'paused' && !m.remaining && <p className="fc-room-notice">已达到本轮发言上限，可继续讨论或请总控总结会议。</p>}
+      {awaitingPlanner && !done && <p className="fc-room-notice" role="status">{plannerName}发言后才能总结会议或返回结论。</p>}
+      {m?.state === 'paused' && !m.remaining && !awaitingPlanner && <p className="fc-room-notice">已达到本轮发言上限，{reviewingConclusion ? '请等总控处理完成后再继续讨论。' : '可继续讨论或请总控总结会议。'}</p>}
       {m?.candidate && <div className="fc-room-notice" role="status">
         <strong>正式执行计划 v{m.candidate.plan.revision} · {m.candidate.title}</strong>
         <p>{m.candidate.stale ? '此版本已失效，请返回讨论并重新定稿。' : '尚未授权。确认后将按此版本与范围执行。'}</p>
@@ -658,11 +701,7 @@ function Room({ project, id, source, open, toggle, membersOpen, toggleMembers, p
           {' · '}{m.linked_task.attempts ? `累计 ${m.linked_task.attempts} 次执行尝试` : '暂无执行尝试'}</p>
         {m.linked_task.blocker && <p>受阻原因 · {m.linked_task.blocker}</p>}
       </div>}
-      {m?.return_result && <div className="fc-room-notice" role="status">
-        {m.return_result.mode === 'auto' ? '自动回传' : '手动回传'}
-        {m.return_result.status === 'failed' ? '失败，' + m.return_result.reason
-          : m.return_result.status === 'unchanged' ? '无新增变更' : '成功，结论 v' + m.conclusion_version}
-      </div>}
+      {m && !page.error && <MeetingOutcome meeting={m} />}
       {m?.error && m.state === 'paused' && (m.end_reason === 'turn_failed' || !m.end_reason) && <MeetingFailure meeting={m} busy={action.busy}
         resume={token => void action.mutate('POST meetings/:id', { id: m.id, body: { action: 'resume_answer', expected_version: m.version, token } })} />}
       {m?.error && (m.state !== 'paused' || m.end_reason && m.end_reason !== 'turn_failed') && <div className="fc-room-notice"><Message error>{m.error}</Message></div>}
@@ -676,11 +715,11 @@ function Room({ project, id, source, open, toggle, membersOpen, toggleMembers, p
           {m.candidate && !done && <Button variant="primary" size="sm" disabled={action.busy} onClick={() => setCandidateId(m.candidate!.id)}>审阅正式计划</Button>}
           {!done && <>
             {!m.candidate && !m.finalizing && <>
-              {m.state === 'ready' && m.draft && !m.unresolved?.length && <Button variant="primary" size="sm" disabled={action.busy || !!page.error} onClick={() => void act('finalize')}>生成正式计划</Button>}
-              <Button variant="outline" size="sm" disabled={action.busy} onClick={() => void act('summarize')}>总结会议</Button>
+              {m.state === 'ready' && m.draft && !m.unresolved?.length && <Button variant="primary" size="sm" disabled={action.busy || reviewingConclusion || !!page.error} onClick={() => void act('finalize')}>生成正式计划</Button>}
+              <Button variant="outline" size="sm" disabled={action.busy || reviewingConclusion || awaitingPlanner} onClick={() => void act('summarize')}>总结会议</Button>
             </>}
-            <Button variant="outline" size="sm" disabled={action.busy} onClick={() => void act(running ? 'pause' : 'continue')}>{running ? '暂停讨论' : '继续讨论'}</Button>
-            {(m.state === 'ready' || m.state === 'idle' && m.entries.at(-1)?.next === 'done') && (m.conversation_id || m.task_id) && <Button variant="outline" size="sm" disabled={action.busy} onClick={() => void act('return')}>仅返回结论</Button>}
+            <Button variant="outline" size="sm" disabled={action.busy || reviewingConclusion && !running} onClick={() => void act(running ? 'pause' : 'continue')}>{running ? '暂停讨论' : '继续讨论'}</Button>
+            {(m.state === 'ready' || m.state === 'idle' && m.entries.at(-1)?.next === 'done') && (m.conversation_id || m.task_id) && <Button variant="outline" size="sm" disabled={action.busy || reviewingConclusion || awaitingPlanner} onClick={() => void act('return')}>仅返回结论</Button>}
             <Button variant="ghost" size="sm" disabled={action.busy} onClick={() => void act('end')}>结束讨论</Button>
           </>}
           {done && m.conversation_id && <Button variant="primary" size="sm" onClick={() => nav.runtime(project, m.conversation_id!)}>{m.state === 'transferred' ? '查看执行' : '返回原对话'}</Button>}
@@ -799,7 +838,7 @@ function Room({ project, id, source, open, toggle, membersOpen, toggleMembers, p
     <Modal open={deleting} closeLabel="关闭" title="删除会议" className="fc-dialog" onClose={() => { if (!action.busy) setDeleting(false) }}
       description="永久删除这场讨论和草稿，已移交的任务及原对话保留。"
       footer={<><Button variant="outline" disabled={action.busy} onClick={() => setDeleting(false)}>取消</Button>
-        <Button variant="primary" disabled={action.busy} onClick={() => void act('delete')}>{action.busy ? '正在删除…' : '确认删除'}</Button></>}>
+        <Button variant="primary" disabled={action.busy || reviewingConclusion} onClick={() => void act('delete')}>{action.busy ? '正在删除…' : '确认删除'}</Button></>}>
       {action.error && <Message error>{action.error}</Message>}
     </Modal>
   </>

@@ -69,6 +69,18 @@ it('does not turn a provider failure into a new submission or use a denied outpu
   } finally { await pool.close() }
 })
 
+it('pairs an exhausted project budget with the original AGY MCP request and keeps its final reply', async () => {
+  const { session, signal } = setup()
+  for (let i = 0; i < 8; i++) await session.investigation_tools!.execute('project_list', { path: '.' })
+  const events: Record<string, unknown>[] = []
+  const result = await agyNative('inspect', { type: 'object', properties: { marker: { type: 'string' } } }, signal, undefined,
+    { ...session, event(type, data) { if (type === 'native.tool') events.push(data) } },
+    { directory: session.directory, binary: process.execPath, prefix: [resolve('tests/fixtures/agy-investigation.mjs'), 'budget'], timeout_ms: 15000 })
+  expect(result.output).toContain('budget-reported')
+  expect(events.at(-1)).toMatchObject({ name: 'project_read', status: 'failed', result_type: 'error' })
+  expect(session.investigation_tools!.receipts!()).toHaveLength(8)
+})
+
 it.each(['ok', 'foreign', 'write', 'worker'])('verifies the AGY ACP server and function identity before accepting a managed read (%s)', async scenario => {
   const { session, signal } = setup()
   const events: unknown[] = []
@@ -100,6 +112,29 @@ it.each(['ok', 'foreign', 'write', 'worker'])('verifies the AGY ACP server and f
       expect(audit(other)).toMatchObject({ complete: false, unsafe: true, audit: { readonly: 0, unknown: 1 } })
   } else if (!worker) expect(audit(live)).toMatchObject({ complete: false, unsafe: true, audit: { readonly: 0 } })
 }, 20000)
+
+it.each(['new', 'load', 'never', 'exit', 'cancel'])('waits for AGY MCP discovery before submitting the first prompt (%s)', async scenario => {
+  const { session, signal, abort } = setup()
+  const submission = vi.fn()
+  const delayed = ['new', 'load'].includes(scenario)
+  const result = agyNative('inspect', {}, signal, undefined, {
+    ...session, submission, ...(scenario === 'load' ? { resumed_thread: 'agy-investigation' } : {}),
+    event(type) {
+      if (scenario === 'cancel' && type === 'session.permissions') setTimeout(() => abort.abort(), 50)
+    },
+  }, { directory: session.directory, binary: process.execPath,
+    prefix: [resolve('tests/fixtures/agy-investigation.mjs'), 'list-' + (delayed ? 'late' : scenario)],
+    startup_timeout_ms: scenario === 'never' ? 2200 : 10000, timeout_ms: 15000 })
+  if (delayed) {
+    expect((await result).output).toContain('TAIL-27')
+    expect(submission).toHaveBeenCalledWith('sending')
+  } else {
+    const reason = scenario === 'never' ? '未确认加载本次调查工具' : scenario === 'exit' ? '提前退出' : '已取消'
+    await expect(result).rejects.toThrow(reason)
+    expect(submission).not.toHaveBeenCalledWith('sending')
+  }
+  expect(session.investigation_tools?.receipts?.()).toHaveLength(delayed ? 1 : 0)
+}, 10000)
 
 it('loads only the four approved project functions in the actual DSH registry and executes through the scoped parser', async () => {
   const { session, signal } = setup()

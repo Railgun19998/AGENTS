@@ -1,6 +1,7 @@
 /** Per-invocation MCP stdio relay. The CLI receives no file handles, server credentials or host environment. */
 import { createServer, type Socket } from 'node:net'
 import { randomUUID } from 'node:crypto'
+import { ProjectReadLimit } from '../../cluster/investigation-tools.ts'
 import { chmodSync, mkdtempSync, rmdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -32,6 +33,7 @@ export async function openInvestigationMcp(session: NativeSession, signal: Abort
     annotations: { readOnlyHint: name !== 'project_snapshot', destructiveHint: false } }))
   const clients = new Set<Socket>()
   let closed = false, thread: string | undefined, listed = false
+  const ready = Promise.withResolvers<void>()
   let observer: McpObserver | undefined
   const seen = new Set<unknown>()
   const server = createServer(socket => {
@@ -58,7 +60,13 @@ export async function openInvestigationMcp(session: NativeSession, signal: Abort
           serverInfo: { name: investigationServer, version: '1' } } })
       }
       if (method === 'ping') return respond(id, { result: {} })
-      if (initialized && method === 'tools/list') { listed = true; return respond(id, { result: { tools: definitions } }) }
+      if (initialized && method === 'tools/list') {
+        if (closed || socket.destroyed || signal.aborted) return
+        respond(id, { result: { tools: definitions } })
+        listed = true
+        ready.resolve()
+        return
+      }
       if (!initialized || !listed || !thread || closed || method !== 'tools/call' || !definitions.some(t => t.name === params?.name)) {
         rejected()
         return respond(id, { error: { code: -32601, message: 'Tool unavailable' } })
@@ -67,7 +75,12 @@ export async function openInvestigationMcp(session: NativeSession, signal: Abort
         signal.throwIfAborted()
         session.assertWork?.()
         const finish = observer?.begin(thread, params.name, params.arguments, params._meta)
-        const value = await api.execute(params.name, params.arguments, thread)
+        const value = await api.execute(params.name, params.arguments, thread).catch(error => {
+          // A valid MCP request can exhaust the same budget as read_file.
+          // Finish the paired error receipt without reissuing the operation.
+          if (!observer || !(error instanceof ProjectReadLimit)) throw error
+          return { error: 'project_probe_budget', limit: error.limit }
+        })
         signal.throwIfAborted()
         session.assertWork?.()
         const text = JSON.stringify(value), isError = !!value.error
@@ -91,6 +104,7 @@ export async function openInvestigationMcp(session: NativeSession, signal: Abort
   const close = () => {
     if (closed) return
     closed = true
+    ready.resolve()
     signal.removeEventListener('abort', close)
     for (const client of clients) client.destroy()
     server.close()
@@ -102,7 +116,7 @@ export async function openInvestigationMcp(session: NativeSession, signal: Abort
     server.on('error', close)
     signal.throwIfAborted()
     signal.addEventListener('abort', close, { once: true })
-    return { close, get listed() { return listed },
+    return { close, ready: ready.promise, get listed() { return listed && !closed },
       bind(id: string, monitor?: McpObserver) {
         if (!id || closed || thread && (thread !== id || observer !== monitor)) throw new Error('调查工具会话已失效。')
         thread = id
