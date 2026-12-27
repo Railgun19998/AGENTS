@@ -527,6 +527,34 @@ it('honors an explicit read-only scope for the report-materials role', async () 
   const detail = h.approve(h.create(['document_builder'], 'native-read-only')); h.effects.start(); await h.effects.idle()
   expect(h.engine.taskGroup(detail.task.id, 'owner').task.stage).toBe('waiting_input')
 })
+it('accepts a relayed worker answer with an omitted optional field and rejects wrong IDs or invalid values', async () => {
+  const questions = [{ id: 'verify', question: '复核范围？', options: [{ label: '服务端' }], allow_custom: false },
+    { id: 'remarks', question: '补充说明', optional: true, supplement_for: 'verify', limits: { type: 'string', min: 2 } }]
+  const received = vi.fn()
+  const h = host({ run: async (_role, _input, _schema, _signal, _config, session) => {
+    received(await session!.request('item/tool/requestUserInput', { questions }))
+    return success()
+  } })
+  const master: Reasoner = { run: async (_role, input) => ({
+    thread_id: 'master', turn_id: 'relay', output: { reply: '请确认范围。', questions: JSON.parse(input).questions?.length
+      ? questions.map(({ id, question }) => ({ id, question })).reverse() : [] },
+  }) }
+  const orchestrator = new Orchestrator(h.store, h.engine, master, master, h.effects, undefined, h.dispatcher)
+  clean.push(() => orchestrator.close())
+  const { task } = h.approve(h.create(['executor'])); h.effects.start()
+  const detail = () => h.engine.taskGroup(task.id, 'owner')
+  await vi.waitFor(() => expect(detail().native_requests?.[0]?.communication?.state).toBe('ready'))
+  const current = detail(), request = current.native_requests![0]!
+  const respond = (answers: Record<string, string[]>) => h.dispatcher.respond(task.id, request.id,
+    { expected_version: current.task.version, decision: 'approve', answers }, identity())
+  const valid = { verify: ['服务端'] }
+  expect(() => respond({ ...valid, wrong: [] })).toThrow('完整回答')
+  expect(() => respond({ ...valid, remarks: ['短'] })).toThrow('完整回答')
+  expect(() => respond({ remarks: ['补充说明'] })).toThrow('完整回答')
+  respond(valid)
+  await h.effects.idle()
+  expect(received).toHaveBeenCalledExactlyOnceWith({ answers: { verify: { answers: ['服务端'] }, remarks: { answers: [] } } })
+})
 it('has the master relay a worker question and explain results, with owner replies bound to the original request', async () => {
   let release!: () => void
   const gate = new Promise<void>(resolve => { release = resolve })

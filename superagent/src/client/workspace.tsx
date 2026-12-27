@@ -177,7 +177,7 @@ function ConversationView({ id, outbox }: { id: string; outbox: MessageOutbox })
     {olderAvailable && !chat?.task_id && !chat?.history_task_id && <Button variant="ghost" disabled={loadingOlder} onClick={() => { void older() }}>加载更早消息</Button>}
     {!chat && messages.length > 0 && <section className="fc-conversation is-chat" aria-label="Agent 对话"><div className="fc-conversation-scroll" ref={scroll}><GroupChatMessages id={id} messages={messages} active={busy} /></div></section>}
     {chat && <>
-      {!chat.task_id && <ChatToolInbox id={id} tools={page.data?.tools} changed={page.reload} />}
+      {!chat.task_id && <ChatToolInbox id={id} tools={page.data?.tools} error={page.error} changed={page.reload} />}
       {chat.task_id || chat.history_task_id ? <TaskConversation key={chat.task_id ?? chat.history_task_id} id={(chat.task_id ?? chat.history_task_id)!} chatOnly compose={!!chat.task_id} approvals={!!chat.task_id} title={chat.title} headerActions={meetingLinks} intro={messages} toolEvents={page.data?.tools?.events}
         goalSourceMessageId={chat.task_id ? chat.task_source_message_id : undefined}
         originalHistory={{ has_older: !!olderAvailable, loading: loadingOlder, load: older }} />

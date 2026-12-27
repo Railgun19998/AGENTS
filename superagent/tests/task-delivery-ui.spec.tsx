@@ -51,6 +51,70 @@ beforeEach(() => {
   })
 })
 afterEach(() => { act(() => root.unmount()); container.remove(); h.close(); vi.unstubAllGlobals() })
+function pendingReview() {
+  detail.task.stage = 'verifying'
+  detail.task.grant_id = 'grant'
+  detail.grant = { id: 'grant', task_group_id: detail.task.id, approval_id: 'approval', plan_hash: detail.plan!.hash,
+    envelope_hash: 'approved', created_at: '', scope: { runtime: 'agent_profiles', working_directory: '', tools: [], external_data: '', max_workers: 1 } }
+  const state = detail.delivery!
+  delete state.manifest
+  state.progress = { completed: 14, total: 14, reported: 28, accepted: 0, required: 28, pending_receipts: 6,
+    pending_current: 4, pending_incidents: 3, blocked_stages: 4, delivered: false }
+  state.unresolved_incident_ids = ['one', 'two', 'three']
+  state.stages = Array.from({ length: 4 }, (_, i) => ({ ticket_id: 'step' + i, step_id: 'step' + i, title: '独立核查' + i,
+    conclusion: 'blocked', reason: '证据待复核', next: '复核', check_ids: [], scenario_ids: [], affected: [], gaps: [] }))
+  const base = { ...state.checks[0]!, id: 'receipt', review_reason: '工具记录待核查', report_state: 'ready' as const,
+    inputs: [], raw_report: { summary: '独立验证已完成' } }
+  state.receipts = [base, { ...base, id: 'historical', ticket_id: 'prior', assignment_id: 'prior-try' }]
+  return state
+}
+it('distinguishes reported passes, accepted scenarios, current and older receipts and explicit review without delivering', async () => {
+  const state = pendingReview()
+  const review = { id: 'review1', ticket_id: 'checker', assignment_id: 'check-attempt', receipt_id: 'receipt',
+    at: new Date().toISOString(), plan_id: detail.task.plan_id!, through_seq: 42, commands: 8, file_changes: 1, event_digest: 'event-digest',
+    receipt_digest: 'receipt-digest', outcome: 'supplement' as const, reason: '原结论未采信，只能补验对应场景。' }
+  state.evidence_reviews = [review, { ...review, id: 'review2', receipt_id: 'historical', outcome: 'historical', reason: '保留旧版记录。' }]
+  const command = vi.spyOn(h.engine, 'reviewTaskEvidence').mockReturnValue({
+    ...detail, task: { ...detail.task, version: detail.task.version + 1 }, delivery: {
+      ...state, unresolved_incident_ids: [], evidence_reviews: [...state.evidence_reviews, { ...review, id: 'review3' }],
+    },
+  })
+  await act(async () => root.render(<View />))
+  const summary = container.querySelector('.fc-acceptance')!
+  for (const line of ['工作项完成 14/14', '验证员报告通过 28/28', '宿主已采信 0/28', '不能据此判定功能测试失败',
+    '当前 4 份，历史 2 份', '待核查文件变化 3 条', '受阻验收阶段 4/4', '正式交付未完成', '原始报告',
+    '当前计划 · 仅可独立补验', '历史记录 · 已归档', '保留旧版记录。', 'event-digest', 'receipt-digest']) expect(summary.textContent).toContain(line)
+  const originals = [...container.querySelectorAll('summary')].filter(row => row.textContent?.includes('原始验收报告'))
+  expect(originals[0]?.textContent).not.toContain('历史记录')
+  expect(originals[0]?.textContent).toContain('原始结论未采信')
+  expect(originals[1]?.textContent).toContain('历史记录')
+  expect(posts).toEqual([])
+  await click('复核验收证据')
+  expect(command).toHaveBeenCalledOnce()
+  expect(posts).toEqual([{ url: expect.stringContaining('/task-groups/' + detail.task.id + '/evidence-review'),
+    body: { expected_version: detail.task.version }, key: expect.any(String) }])
+  expect(summary.textContent).toContain('新增 1 条回执复核记录，核实 3 条文件变化')
+  command.mockRestore()
+})
+it.each(['paused', 'revoked', 'cancelled', 'completed'])('retains evidence without a review action if %s', async condition => {
+  pendingReview()
+  if (condition === 'paused') detail.task.paused = true
+  if (condition === 'revoked') detail.grant!.revoked_at = new Date().toISOString()
+  if (condition === 'cancelled' || condition === 'completed') detail.task.stage = condition
+  await act(async () => root.render(<View />))
+  expect(container.textContent).toContain('验证员报告通过 28/28')
+  expect(container.textContent).not.toContain('复核验收证据')
+  expect(posts).toEqual([])
+})
+it('keeps the original reports and shows the host error if the evidence review is refused', async () => {
+  pendingReview()
+  await act(async () => root.render(<View />))
+  await click('复核验收证据')
+  expect(container.querySelector('.fc-acceptance [role="alert"]')).toBeTruthy()
+  expect(container.textContent).toContain('原始验收报告')
+  expect(container.textContent).not.toContain('证据复核完成')
+  expect(posts).toHaveLength(1)
+})
 it('keeps the registration error, observed paths, declared scope and recovery conditions separate', async () => {
   detail.task.stage = 'waiting_input'
   delete detail.delivery!.manifest

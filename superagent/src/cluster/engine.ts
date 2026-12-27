@@ -19,6 +19,9 @@ import { referenceEntries } from './history.ts'
 import { permissionMode, type PermissionMode } from './workflow-permissions.ts'
 import { checkPlanReviewers } from './verification-scope.ts'
 import { verifiedPartial } from './acceptance.ts'
+import { reviewReceipts } from './receipt-review.ts'
+import { saveVerifierReportReviews } from './verification-window.ts'
+import type { DeliveryPreflight } from './delivery-model.ts'
 import { TaskDelivery } from './delivery.ts'
 import { retestNumber, verificationStandard } from './verification-round.ts'
 import { explicitResumeThread, freshResumeThread, hold, mergeHolds, readiness, replayProof, rounds, stalled, upstream } from './branch-scheduling.ts'
@@ -914,6 +917,27 @@ export class ClusterCommands {
       return { step, binding, target_ids: targets.map(f => f.id), round }
     }
   }
+  reviewEvidence(id: string, input: Versioned, identity: CommandIdentity): TaskGroupDetail {
+    const request = VersionSchema.parse(input)
+    return this.command(identity, 'review-evidence:' + id, request, () => {
+      const group = this.require(id, identity.actor)
+      this.check(group, request.expected_version, ['verifying', 'waiting_input'])
+      this.currentAuthority(group)
+      const at = this.now()
+      const parallel = saveVerifierReportReviews(this.repo, group, at)
+      const state = this.delivery.state(id)
+      const reviews = reviewReceipts(this.repo, group, state, at)
+      if (!reviews.length && !parallel.length) return id
+      if (state.manifest) throw new ClusterError(409, 'stale_delivery', '已有交付记录，不能变更本轮复核依据。')
+      this.records.deliveries.save(id, state)
+      group.version++
+      this.event(group, 'verification.evidence_reviewed', { actor: identity.actor,
+        reviews: reviews.map(r => ({ id: r.id, receipt_id: r.receipt_id, assignment_id: r.assignment_id,
+          ticket_id: r.ticket_id, outcome: r.outcome, event_digest: r.event_digest })),
+        parallel_ids: parallel.map(i => i.id) })
+      return id
+    })
+  }
   canVerify(id: string): boolean {
     try {
       const group = this.records.groups.get(id)!
@@ -1244,7 +1268,11 @@ export class ClusterCommands {
   /** Eligibility is a projection of the command guards, independent of which
    * message woke the controller. Commands repeat all checks in their transaction. */
   decisionOptions(id: string, actor: string, finalOnly = false) {
-    const unavailable = { final: false, rework: [] as string[], verification: [] as string[] }
+    const denied = (reason: string): DeliveryPreflight => ({
+      deliver: { available: false, reason }, deliver_with_issues: { available: false, reason },
+    })
+    const unavailable = { final: false, rework: [] as string[], verification: [] as string[],
+      preflight: denied('当前阶段或工单终态不满足交付条件。') }
     try {
       const group = this.require(id, actor)
       if (group.mode === 'agent' || !['verifying', 'waiting_input'].includes(group.stage)) return unavailable
@@ -1257,6 +1285,22 @@ export class ClusterCommands {
             a.native?.state === 'completed' && !!a.native.thread_id && !!a.native.turn_id
         })
       if (finalOnly) return { ...unavailable, final }
+      let preflight = unavailable.preflight
+      if (final) {
+        try {
+          for (const ticket of tickets) this.execution!.validate(ticket, envelope)
+          const result = this.delivery.inspectDelivery(group)
+          if (typeof result === 'string') preflight = denied(result)
+          else {
+            const reason = verificationProcesses(this.repo, group, plan).some(r => !r.exit_confirmed)
+              ? '计划要求核实的工作进程尚缺退出回执，不能按全部通过交付。' : result.limitation
+            preflight = { deliver: reason ? { available: false, reason } : { available: true },
+              deliver_with_issues: { available: true } }
+          }
+        } catch (error) {
+          preflight = denied(error instanceof ClusterError ? error.message : '交付文件或执行回执无法核实。')
+        }
+      }
       const verification = this.supplement(group) ? this.delivery.supplementProposals(group).map(p => p.round.step_id) : []
       const { inspect } = this.reworkChecks(group, plan, envelope, tickets)
       const allowed = !this.reopen || (group.automation?.[plan.hash]?.reworks ?? 0) >= MAX_AUTO_REWORK ? [] :
@@ -1264,8 +1308,10 @@ export class ClusterCommands {
           try { return [inspect(s.id)] } catch { return [] }
         })
       const rework = allowed.some(s => !s.review) ? allowed.map(s => s.step.id) : []
-      return { final, verification, rework }
-    } catch { return unavailable }
+      return { final, verification, rework, preflight }
+    } catch (error) {
+      return error instanceof ClusterError ? { ...unavailable, preflight: denied(error.message) } : unavailable
+    }
   }
 
   reworkSteps(id: string, targets: ReworkTarget[], identity: CommandIdentity, sourceTicketId?: string) {

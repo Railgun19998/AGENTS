@@ -4,7 +4,7 @@ import { usePoll } from './api.ts'
 import { usePanel } from './provider.tsx'
 import { Button, Icon, Input, Modal, Select } from './controls.tsx'
 import { Message, useMutation } from './cluster-actions.tsx'
-import { QuestionForm, questionList } from './question-form.tsx'
+import { QuestionDialog, questionList } from './question-form.tsx'
 import { codexSpeedLabel } from './codex-speed.tsx'
 import { roleName } from '../cluster/configuration-model.ts'
 import { acceptanceText, independentVerification, MAX_PLAN_WORKERS, taskStatus, taskTitle, writePaths, type ExecutionScope, type NativeRequest, type PlanRevision, type TaskGroupDetail } from '../cluster/model.ts'
@@ -247,22 +247,11 @@ function ReviewSteps({ plan, envelope, delivery, previous }: { plan: PlanRevisio
     })}
   </ol>
 }
-export function NativeRequestCard({ request, detail, changed, onBusyChange }: { request: NativeRequest; detail: TaskGroupDetail; changed: () => Promise<unknown>; onBusyChange?: (busy: boolean) => void }) {
+function OperationCard({ request, detail, changed, onBusyChange }: { request: NativeRequest; detail: TaskGroupDetail; changed: () => Promise<unknown>; onBusyChange?: (busy: boolean) => void }) {
   const action = useMutation(changed)
   useEffect(() => { onBusyChange?.(action.busy) }, [action.busy, onBusyChange])
-  const respond = (decision: 'approve' | 'reject', answers?: Record<string, string[]>) => action.mutate('POST task-groups/:id/native-requests/:request/respond', { id: detail.task.id, request: request.id,
-    body: { expected_version: detail.task.version, decision, ...(answers ? { answers } : {}) } })
-  if (request.method === 'item/tool/requestUserInput') {
-    const notice = request.communication
-    return <section className="fc-card fc-question-card"><h3>总控需要你的补充</h3>
-      {notice?.state === 'ready' ? <>
-        {notice.reply && <p className="fc-preserve">{notice.reply}</p>}
-        <QuestionForm questions={questionList(request.params.questions, notice.questions ?? [])}
-          busy={action.busy} submitLabel="回复总控" respond={respond} />
-      </> : <p role="status">{notice?.state === 'failed' ? '总控暂时无法整理问题，请通过反馈调整继续。' : '总控正在整理工作项的问题…'}</p>}
-      {action.error && <Message error>{action.error}</Message>}
-    </section>
-  }
+  const respond = (decision: 'approve' | 'reject') => action.mutate('POST task-groups/:id/native-requests/:request/respond', {
+    id: detail.task.id, request: request.id, body: { expected_version: detail.task.version, decision } })
   return <section className="fc-card"><h3>操作权限确认</h3>
     <p>{request.method}</p><pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{JSON.stringify(request.params, null, 2)}</pre>
     <div className="fc-actions"><Button variant="outline" disabled={action.busy} onClick={() => { void respond('reject') }}>拒绝</Button>
@@ -273,7 +262,8 @@ export function NativeRequestCard({ request, detail, changed, onBusyChange }: { 
 
 type RequestKind = 'plan' | 'execution' | 'prepare' | 'native'
 interface ChatRequest { key: string; title: string; kind: RequestKind; request?: NativeRequest }
-export function pendingNativeRequests({ task, native_requests }: TaskGroupDetail) {
+const isQuestion = (item: ChatRequest) => item.request?.method === 'item/tool/requestUserInput'
+function pendingNativeRequests({ task, native_requests }: TaskGroupDetail) {
   if (task.stage === 'cancelling') return []
   const ended = !task.pending_revision && ['cancelled', 'completed', 'replied', 'self_checked'].includes(task.stage)
   return (native_requests ?? []).filter(request => request.state === 'pending' &&
@@ -310,20 +300,31 @@ function sameQuestion(before: NativeRequest | undefined, after: NativeRequest | 
     (before.communication?.state !== 'ready' || JSON.stringify(before.communication) === JSON.stringify(after.communication))
 }
 
-/** Only the selected conversation opens requests. Plan and operation approvals stay on the reviewed snapshot. */
-export function ChatApprovals({ id, changed }: { id: string; changed: () => Promise<unknown> }) {
+/** Task details already have their own plan and operation controls. Both views share the question queue. */
+export function ChatApprovals({ id, changed, taskDetail, suspended }: {
+  id: string; changed?: () => Promise<unknown>; taskDetail?: boolean; suspended?: boolean
+}) {
   const { data: active, error, reload } = useTaskLive(id)
   const data = active && approvalDetail(active)
   const [review, setReview] = useState<{ item: ChatRequest; detail: TaskGroupDetail }>()
   const [childBusy, setChildBusy] = useState(false), seen = useRef(new Set<string>())
-  const action = useMutation(async () => { await reload(); await changed() })
-  const requests = data?.task.id === id ? pendingRequests(data) : []
+  const action = useMutation(async () => { await reload(); await changed?.() })
+  const answer = useMutation(answered)
+  const pending = data?.task.id === id ? pendingRequests(data) : []
+  const requests = taskDetail ? pending.filter(isQuestion) : pending
   const current = requests.find(item => item.key === review?.item.key)
+  const busy = action.busy || childBusy || answer.busy
+  function open(item: ChatRequest) {
+    if (!data || busy || suspended) return
+    seen.current.add(item.key)
+    answer.clearError()
+    setReview({ item, detail: data })
+  }
   useEffect(() => {
     if (review) {
       // Native calls expire on completion, cancellation or a reply from another client.
-      if (review.item.kind === 'native' && !current && !childBusy) setReview(undefined)
-      else if (!childBusy && data && current && (review.detail.task.version !== data.task.version ||
+      if (review.item.kind === 'native' && !current && !busy) setReview(undefined)
+      else if (!busy && data && current && (review.detail.task.version !== data.task.version ||
         review.item.request?.communication?.state !== current.request?.communication?.state) &&
         sameQuestion(review.item.request, current.request) &&
         !reviewChanged(data, { ...review.detail, task: { ...review.detail.task, version: data.task.version } })) {
@@ -332,10 +333,10 @@ export function ChatApprovals({ id, changed }: { id: string; changed: () => Prom
       return
     }
     const item = requests.find(item => !seen.current.has(item.key))
-    if (item && data) { seen.current.add(item.key); setReview({ item, detail: data }) }
-  }, [data, review, childBusy])
-  const busy = action.busy || childBusy
-  const stale = !!review && (!current || !data || reviewChanged(data, review.detail))
+    if (item) open(item)
+  }, [data, review, busy, suspended])
+  const stale = !!review && (!current || !data || reviewChanged(data, review.detail) ||
+    isQuestion(review.item) && !sameQuestion(review.item.request, current.request))
   async function decide(decision: 'approve' | 'reject', acknowledged_restart?: true) {
     if (!review || busy || stale || error) return
     const { detail, item } = review
@@ -346,11 +347,30 @@ export function ChatApprovals({ id, changed }: { id: string; changed: () => Prom
       ...(item.kind === 'plan' && decision === 'approve' ? { execution_hash: detail.envelope!.hash } : {}) } })
     if (result) setReview(undefined)
   }
-  async function answered() { await reload(); await changed(); setChildBusy(false); setReview(undefined) }
+  async function answered() { await reload(); await changed?.(); setChildBusy(false); setReview(undefined) }
+  function question(item: ChatRequest) {
+    const selected = review?.item.key === item.key
+    const request = (selected ? review.item : item).request!
+    const task = (selected ? review.detail : data!).task
+    const notice = request.communication, ready = notice?.state === 'ready'
+    const questions = ready ? questionList(request.params.questions, notice.questions ?? []) : []
+    // Polling may bump the task version. Keep a draft only for the same invocation and form.
+    const formKey = JSON.stringify([item.key, request.source, request.ticket_id, request.assignment_id, request.created_at, questions])
+    return <QuestionDialog key={formKey} open={selected && !suspended} onOpen={() => open(item)} onClose={() => setReview(undefined)}
+      title={item.title} context={taskTitle(task) + ' · 任务版本 ' + task.version} reason={ready ? notice.reply : undefined}
+      status={ready ? undefined : notice?.state === 'failed' ? '总控暂时无法整理问题，请通过反馈调整继续。' : '总控正在整理工作项的问题…'}
+      questions={questions}
+      blocked={stale ? '任务版本或请求已变化，请关闭后重新审阅。' : error ? '刷新失败：' + error.message + '。恢复连接后才能确认。' : undefined}
+      error={answer.error} busy={busy} submitLabel="回复总控" respond={(decision, answers) => {
+        if (!selected || !ready || busy || stale || error) return
+        void answer.mutate('POST task-groups/:id/native-requests/:request/respond', { id, request: request.id,
+          body: { expected_version: task.version, decision, ...(answers ? { answers } : {}) } })
+      }} />
+  }
   let content: ReactNode
-  if (review) {
+  if (review && !isQuestion(review.item)) {
     const { detail, item } = review
-    if (item.kind === 'native') content = <NativeRequestCard key={item.key} request={item.request!} detail={detail} changed={answered} onBusyChange={setChildBusy} />
+    if (item.kind === 'native') content = <OperationCard key={item.key} request={item.request!} detail={detail} changed={answered} onBusyChange={setChildBusy} />
     else if (item.kind === 'prepare') content = <EnvelopeEditor key={item.key} detail={detail} changed={answered} onBusyChange={setChildBusy} />
     else if (item.kind === 'plan' || item.kind === 'execution') content = <>
       <p>{item.kind === 'plan' ? '本次同时确认计划与以下执行范围、Agent 配置。确认后开始执行。' : '本次授权以下执行范围与 Agent 配置。确认后将启动原生工具执行。'}</p>
@@ -358,13 +378,15 @@ export function ChatApprovals({ id, changed }: { id: string; changed: () => Prom
     </>
   }
   return <>
-    {active && !active.pending_plan && <RevisionStatus detail={active} changed={reload} />}
-    {!!requests.length && <div className="fc-chat-approvals" aria-label="群聊待确认请求">{requests.map(item => <div className="fc-approval-bar" key={item.key}>
+    {!taskDetail && active && !active.pending_plan && <RevisionStatus detail={active} changed={reload} />}
+    {taskDetail && active && pending.map(item => item.request && !isQuestion(item) &&
+      <OperationCard key={item.key} request={item.request} detail={active} changed={reload} />)}
+    {!!requests.length && <div className="fc-chat-approvals" aria-label="群聊待确认请求">{requests.map(item => isQuestion(item) ? question(item) : <div className="fc-approval-bar" key={item.key}>
       <div className="fc-approval-bar-head">
         <strong className="fc-approval-bar-title"><Icon name="shield" size={16} /> {active?.pending_plan && item.kind === 'plan' ? `主计划 v${active.pending_plan.revision} 待确认` : item.title}</strong>
         {active?.task.pending_revision && item.kind !== 'native' && <Button variant="outline" size="sm" disabled={busy || !!error}
           onClick={() => { void action.mutate('POST task-groups/:id/revision-cancel', { id, body: { expected_version: active.task.version } }) }}>放弃本次修订</Button>}
-        <Button variant="primary" size="sm" disabled={busy} onClick={() => { if (data) { seen.current.add(item.key); setReview({ item, detail: data }) } }}>{active?.pending_plan && item.kind === 'plan' ? '查看并确认' : '查看请求'}</Button>
+        <Button variant="primary" size="sm" disabled={busy} onClick={() => open(item)}>{active?.pending_plan && item.kind === 'plan' ? '查看并确认' : '查看请求'}</Button>
       </div>
       {data && (item.kind === 'plan' || item.kind === 'execution') && <div className="fc-approval-bar-pills">
         <span className="fc-approval-pill is-primary">{data.plan ? `计划 v${data.plan.revision}` : `任务 v${data.task.version}`}</span>
@@ -373,7 +395,7 @@ export function ChatApprovals({ id, changed }: { id: string; changed: () => Prom
         {data.envelope && <span className="fc-approval-pill">权限：{permissionLabel(data.envelope.permission_mode ?? data.task.permission_mode)}</span>}
       </div>}
     </div>)}{!review && action.error && <Message error>{action.error}</Message>}</div>}
-    <Modal open={!!review} title={review?.item.title ?? '权限请求'} closeLabel="稍后处理" className="fc-dialog"
+    <Modal open={!!review && !isQuestion(review.item)} title={review?.item.title ?? '权限请求'} closeLabel="稍后处理" className="fc-dialog"
       onClose={() => { if (!busy) setReview(undefined) }} footer={<>
         <Button variant="outline" disabled={busy} onClick={() => setReview(undefined)}>稍后处理</Button>
         {(review?.item.kind === 'plan' || review?.item.kind === 'execution') && <>

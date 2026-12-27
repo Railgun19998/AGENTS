@@ -11,7 +11,7 @@ import type { ApproveStage, CommandIdentity } from './model.ts'
 import { approvalPages, stageApprovalCard, toolApprovalCard, type QQApprovalCard } from './qq-approval-card.ts'
 
 interface Request {
-  key: string; target: QQTarget; body: unknown; card: QQApprovalCard; questions?: { id: string; question: string }[]
+  key: string; target: QQTarget; body: unknown; card: QQApprovalCard; questions?: { id: string; question: string; optional?: boolean }[]
   kind: 'stage' | 'native' | 'chat'; request_id?: string
 }
 interface Action { id: string; generation: string; snapshot: string; request: Request; expires: number; reviewable: boolean; pages: string[]; state: 'pending' | 'done' | 'expired'; answers?: Record<string, string[]>; result?: { decision: 'approve' | 'reject'; at: string } }
@@ -63,8 +63,11 @@ export class QQApprovals {
       for (const item of detail.native_requests ?? []) {
         if (item.state !== 'pending' || !this.native?.isRequestLive(item.id)) continue
         if (item.method === 'item/tool/requestUserInput' && item.communication?.state !== 'ready') continue
+        const originals = Array.isArray(item.params.questions) ? item.params.questions : []
         requests.push({ kind: 'native', key: 'native:' + item.id, target, request_id: item.id,
-          body: { expected_version: task.version, request: item }, questions: item.method === 'item/tool/requestUserInput' ? item.communication?.questions : undefined,
+          body: { expected_version: task.version, request: item }, questions: item.method === 'item/tool/requestUserInput'
+            ? item.communication?.questions?.map(q => originals.some(raw => raw?.id === q.id && raw.optional === true) ? { ...q, optional: true } : q)
+            : undefined,
           card: toolApprovalCard(item.method, item.params, detail.work_items.find(ticket => ticket.id === item.ticket_id)?.title ?? '工作项执行者', item.communication?.reply) })
       }
     }
@@ -139,11 +142,13 @@ export class QQApprovals {
       const answers = { ...action.answers }
       for (const field of match[3].split(/[；;]/)) {
         const offset = field.indexOf('=')
-        if (offset < 1 || !current.questions.some(question => question.id === field.slice(0, offset).trim()) || !field.slice(offset + 1).trim()) return '问题编号或答案无效，请重新填写。'
-        answers[field.slice(0, offset).trim()] = [field.slice(offset + 1).trim()]
+        const question = current.questions.find(q => q.id === field.slice(0, offset).trim())
+        const value = field.slice(offset + 1).trim()
+        if (offset < 1 || !question || !value && !question.optional) return '问题编号或答案无效，请重新填写。'
+        answers[question.id] = value ? [value] : []
       }
       action.answers = answers; this.store.set(actions(action.id), action)
-      const missing = current.questions.filter(question => !answers[question.id]?.length)
+      const missing = current.questions.filter(question => !question.optional && !answers[question.id]?.length)
       if (missing.length) return '已保存答案，仍需回答：' + missing.map(question => question.id).join('、')
     }
     const decision = match[1] === '拒绝' ? 'reject' : 'approve'

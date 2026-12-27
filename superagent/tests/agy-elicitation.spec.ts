@@ -10,7 +10,7 @@ import { AgyReasoner } from '../src/executor/adapters/agy-reasoner.ts'
 import { NativeCli } from '../src/executor/adapters/cli-native.ts'
 import { agyCanAsk, agyTools } from '../src/executor/adapters/agy-tool-policy.ts'
 import { agyForm } from '../src/executor/adapters/agy-elicitation.ts'
-import { validAnswers } from '../src/executor/adapters/user-questions.ts'
+import { checkedAnswers, validAnswers } from '../src/executor/adapters/user-questions.ts'
 import type { NativeSession } from '../src/executor/adapters/native-session.ts'
 
 const directories: string[] = []
@@ -44,6 +44,17 @@ it('returns explicit cancellation without approving any action', async () => {
   const { run, config } = fixture('cancel')
   config.ask_user = async () => ({ answers: {} })
   await expect(run()).resolves.toMatchObject({ output: { reply: 'cancel' } })
+})
+it('combines a generated Other field with its choice and omits it on the ACP connection', async () => {
+  const { run, config } = fixture('optional')
+  const ask = vi.fn(async () => ({ answers: { action: ['先复核（推荐）'] } }))
+  config.ask_user = ask
+  await expect(run()).resolves.toMatchObject({ output: { reply: 'accept' } })
+  expect(ask).toHaveBeenCalledExactlyOnceWith([
+    { id: 'action', question: '下一步怎么安排？', allow_custom: false, multi_select: false,
+      options: [{ label: '先复核（推荐）' }, { label: '等待' }] },
+    { id: 'action_other', question: '补充说明', optional: true, supplement_for: 'action' },
+  ])
 })
 it('suspends idle detection while waiting for a person', async () => {
   const { run, config } = fixture('success', 4000, 250)
@@ -156,12 +167,45 @@ it('retains the scoped worker process but never forwards user input in a peer tu
   } finally { await finishRuntime(config, false); await pool.close() }
 })
 
-const parse = (properties: Record<string, unknown>) => agyForm({ sessionId: 'live', message: '选择', mode: 'form',
-  requestedSchema: { type: 'object', properties } })
+const parse = (properties: Record<string, unknown>, required?: string[]) => agyForm({ sessionId: 'live', message: '选择', mode: 'form',
+  requestedSchema: { type: 'object', properties, required } })
+it('accepts omitted and blank optional fields while checking any values supplied, including wrapped replies', () => {
+  const form = parse({
+    one: { type: 'string', title: '第一题', enum: ['等待', '其他'] },
+    two: { type: 'string', title: '第二题', enum: ['重试 (Recommended)', 'Other'] },
+    note: { type: 'string', title: 'Other', description: 'Optional free-form answer to "第二题"', minLength: 2 },
+    checks: { type: 'array', minItems: 2, items: { enum: ['A', 'B'] } },
+  }, ['two'])
+  expect(form.questions[2]).toMatchObject({ question: '补充说明', optional: true, supplement_for: 'two' })
+  const valid = { two: ['重试（推荐）'] }
+  expect(validAnswers(form.questions, valid)).toBe(true)
+  expect(validAnswers(form.questions, { ...valid, note: [], checks: [] })).toBe(true)
+  expect(form.respond({ answers: valid })).toEqual({ action: 'accept', content: { two: '重试 (Recommended)' } })
+  expect(form.respond({ answers: { two: { answers: ['其他'] }, note: { answers: ['稍后'] } } }))
+    .toEqual({ action: 'accept', content: { two: 'Other', note: '稍后' } })
+  const invalidAnswers: Record<string, string[]>[] = [{ two: [] }, { two: ['未知'] }, { note: ['短'] }, { checks: ['A'] }, { unknown: [] }]
+  for (const invalid of invalidAnswers) {
+    expect(validAnswers(form.questions, { ...valid, ...invalid })).toBe(false)
+    expect(() => form.respond({ answers: { ...valid, ...invalid } })).toThrow()
+  }
+  expect(() => form.respond({ answers: { ...valid, note: { answers: [12] } } })).toThrow()
+  expect(() => form.respond({ answers: { note: ['稍后'] } })).toThrow()
+  expect(validAnswers([{ id: 'note', question: '旧版问题' }], {})).toBe(false)
+})
+it('distinguishes skipping all optional fields from rejecting the request and preserves false and zero', () => {
+  for (const required of [undefined, []]) {
+    const form = parse({ amount: { type: 'integer' }, want: { type: 'boolean', default: true } }, required)
+    const answers = checkedAnswers(form.questions, {})
+    expect(answers).toEqual({ amount: [], want: [] })
+    expect(form.respond({ answers })).toEqual({ action: 'accept', content: {} })
+    expect(form.respond({ answers: {} })).toEqual({ action: 'cancel' })
+    expect(form.respond({ answers: { amount: ['0'], want: ['否'] } })).toEqual({ action: 'accept', content: { amount: 0, want: false } })
+  }
+})
 it('validates scalar and array constraints and returns typed values without applying defaults', () => {
   const form = parse({ one: { type: 'string', enum: ['A', 'B'] }, many: { type: 'array', minItems: 1, maxItems: 2,
     items: { type: 'string', enum: ['A', 'B', 'C'] } }, on: { type: 'boolean', default: true },
-    price: { type: 'number', minimum: 0 }, count: { type: 'integer', maximum: 5 } })
+    price: { type: 'number', minimum: 0 }, count: { type: 'integer', maximum: 5 } }, ['one', 'many', 'on', 'price', 'count'])
   const valid = { one: ['B'], many: ['C', 'A'], on: ['否'], price: ['1.4'], count: ['4'] }
   expect(validAnswers(form.questions, valid)).toBe(true)
   expect(form.respond({ answers: valid })).toEqual({ action: 'accept', content: { one: 'B', many: ['C', 'A'], on: false, price: 1.4, count: 4 } })
@@ -189,5 +233,8 @@ it('rejects unsupported schema, ambiguous labels and unsafe identifiers', () => 
     { type: 'array', items: { type: 'number' } }, { type: 'array', items: { enum: [] } }])
     expect(() => parse({ test: prop })).toThrow()
   expect(() => parse({ constructor: { type: 'string' } })).toThrow()
+  expect(() => parse({ test: { type: 'string', enum: ['A (Recommended)', 'A（推荐）'] } })).toThrow()
+  expect(() => parse({ test: { type: 'string' } }, ['missing'])).toThrow()
+  expect(() => parse({ test: { type: 'string' } }, ['test', 'test'])).toThrow()
   expect(() => parse({})).toThrow()
 })

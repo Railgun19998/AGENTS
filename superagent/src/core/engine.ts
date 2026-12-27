@@ -88,6 +88,9 @@ export class Engine {
   authorizePeerQuestion(ticket: Ticket) { return this.cluster.authorizeAssignment(ticket) }
   deferTaskLaunch(ticketId: string, assignmentId: string, failure?: { error: unknown }) { this.repo.atomic(() => this.cluster.deferLaunch(ticketId, assignmentId, failure)) }
   dispatchTaskGroup(id: string) { this.repo.atomic(() => this.cluster.dispatch(id)) }
+  reviewTaskEvidence(...args: Parameters<ClusterCommands['reviewEvidence']>) {
+    return this.repo.atomic(() => this.cluster.reviewEvidence(...args))
+  }
   deliverTask(...args: Parameters<ClusterCommands['deliver']>) {
     return this.repo.atomic(() => this.cluster.deliver(...args))
   }
@@ -351,7 +354,7 @@ export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivere
 export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
 export type EngineForCluster = Pick<Engine, 'onTaskSettled' | 'createTaskGroup' | 'saveTaskPlan' | 'saveTaskEnvelope' | 'approveTaskStage' | 'stopTaskGroup' | 'deleteTaskGroup' | 'taskGroup' | 'assignTaskProject'
   | 'reviewTaskResume' | 'resumeTaskItem'
-  | 'deliverTask' | 'reworkSteps' | 'decisionOptions' | 'autoResumeStalled' | 'canAutoResumeStalled' | 'taskResumeEligibility' | 'previewMeetingPlan' | 'adoptMeetingPlan'
+  | 'deliverTask' | 'reviewTaskEvidence' | 'reworkSteps' | 'decisionOptions' | 'autoResumeStalled' | 'canAutoResumeStalled' | 'taskResumeEligibility' | 'previewMeetingPlan' | 'adoptMeetingPlan'
   | 'submitTaskGoal' | 'cancelRevision' | 'requestTaskPlan' | 'beginTaskPlanning' | 'finishTaskPlanning' | 'failTaskPlanning' | 'recordTaskCheck' | 'dispatchVerification' | 'canVerify' | 'resumeTaskExecution' | 'pauseTaskExecution' | 'dispatchTaskGroup'>
 /** What Settings tells the Engine. */
 export type EngineForSettings = Pick<Engine, 'policyChanged'>

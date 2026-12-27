@@ -35,6 +35,14 @@ const properties = {
 }
 if (scenario === 'delivery') properties.checks.minItems = 2
 const request = { sessionId, mode: 'form', message: '请选择', requestedSchema: { type: 'object', properties, required: Object.keys(properties) } }
+if (scenario === 'optional') {
+  request.message = 'The agent has a question.'
+  request.requestedSchema = { type: 'object', required: ['action'], properties: {
+    action: { type: 'string', title: '下一步怎么安排？', description: '下一步怎么安排？',
+      oneOf: [{ const: 'review', title: '先复核 (Recommended)' }, { const: 'wait', title: '等待' }] },
+    action_other: { type: 'string', title: 'Other', description: 'Optional free-form answer to: 下一步怎么安排？' },
+  } }
+}
 function ask(params) { send({ id: 'form-1', method: 'elicitation/create', params }) }
 createInterface({ input: process.stdin }).on('line', line => {
   const { id, method, params, result, error } = JSON.parse(line)
@@ -71,6 +79,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   } else if (!method && id === 'form-1') {
     if (scenario === 'url' || scenario === 'no-mode') { assert.equal(error.code, -32602); return finish('unsupported') }
     if (scenario === 'cancel') assert.deepEqual(result, { action: 'cancel' })
+    else if (scenario === 'optional') assert.deepEqual(result, { action: 'accept', content: { action: 'review' } })
     else assert.deepEqual(result, { action: 'accept', content: { action: 'again', checks: ['b', 'a'], note: '保留原版' } })
     if (scenario === 'duplicate') return ask(request)
     if (scenario !== 'standalone') update({ sessionUpdate: 'tool_call_update', toolCallId, status: 'completed', rawOutput: 'not-for-events' })

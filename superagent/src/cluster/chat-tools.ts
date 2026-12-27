@@ -9,7 +9,7 @@ import { permissionMode, type PermissionMode } from './workflow-permissions.ts'
 import { verifyEnvironment } from './project-environment.ts'
 import { sessionDiagnostic, type NativeSession } from '../executor/adapters/native-session.ts'
 import { delegationTool } from '../executor/adapters/single-agent.ts'
-import { UserQuestionsSchema, validAnswers } from '../executor/adapters/user-questions.ts'
+import { UserQuestionsSchema, checkedAnswers } from '../executor/adapters/user-questions.ts'
 import { observeFileChanges } from './file-changes.ts'
 import { createProgressBroadcast, type ProgressBroadcast, type ProgressTranslation } from './progress-broadcast.ts'
 
@@ -56,13 +56,14 @@ export class ChatTools {
     const pending = this.pending.get(requestId)
     if (!request || !pending || pending.conversation !== id || pending.owner !== owner || request.state !== 'pending')
       throw new ClusterError(409, 'chat_request_expired', '此工具请求已结束或不属于当前对话，未重复批准。')
-    if (request.method === 'item/tool/requestUserInput' && body.decision === 'approve' &&
-        !validAnswers(request.params.questions, body.answers ?? {}))
+    const answers = request.method === 'item/tool/requestUserInput' && body.decision === 'approve'
+      ? checkedAnswers(request.params.questions, body.answers ?? {}) : {}
+    if (!answers)
       throw new ClusterError(400, 'invalid_answers', '请完整回答当前对话的问题。')
     request.state = body.decision === 'approve' ? 'approved' : 'rejected'; this.store.set(prefix + id, state)
     this.store.afterCommit(() => {
       this.pending.delete(requestId)
-      pending.resolve(request.method === 'item/tool/requestUserInput' ? { answers: body.decision === 'approve' ? body.answers ?? {} : {} }
+      pending.resolve(request.method === 'item/tool/requestUserInput' ? { answers }
         : { decision: body.decision === 'approve' ? 'accept' : 'decline' })
     })
   }

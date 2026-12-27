@@ -349,6 +349,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET task-groups/:id/steering': { answer: () => ({ targets: [], receipts: [] }) },
   'POST task-groups/:id/steering': { body: true, answer: () => refuse(409, 'No active turn') },
   'POST task-groups/:id/delivery-summary': { body: true, answer: () => refuse(409, 'Use the cluster integration fixture') },
+  'POST task-groups/:id/evidence-review': { body: true, answer: () => refuse(409, 'Use the cluster integration fixture') },
   'POST task-groups/:id/messages': { body: true, answer: () => refuse(409, 'Use the cluster integration fixture') },
   'GET task-groups/:id/messages': { answer: () => ({ items: [] }) },
   'POST task-groups/:id/messages/:messageId/resend': { body: true, answer: () => refuse(409, 'No failed message') },

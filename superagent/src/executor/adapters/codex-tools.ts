@@ -67,8 +67,32 @@ export function codexBuiltInDelegation(item: any) {
   return item?.type === 'subAgentActivity' || item?.type === 'collabAgentToolCall'
 }
 
+export const isAutoReview = (method: string) =>
+  method === 'item/autoApprovalReview/started' || method === 'item/autoApprovalReview/completed'
+
+export const receiptId = (value: unknown) =>
+  typeof value === 'string' && /^[\w.:@/-]{1,256}$/.test(value) ? value : undefined
+
+/** Guardian actions contain command arguments, patch paths and sometimes stdin.
+ * Keep only the join keys and decision. Never transport its rationale to task history. */
+export function autoReviewMetadata(params: Record<string, unknown>) {
+  const type = (params.action as { type?: unknown } | undefined)?.type
+  const status = (params.review as { status?: unknown } | undefined)?.status
+  return {
+    threadId: receiptId(params.threadId), turnId: receiptId(params.turnId), reviewId: receiptId(params.reviewId),
+    targetItemId: params.targetItemId === null ? null : receiptId(params.targetItemId),
+    review: { status: typeof status === 'string' && ['inProgress', 'approved', 'denied', 'timedOut', 'aborted'].includes(status)
+      ? status : 'unknown' },
+    action: { type: typeof type === 'string' && ['command', 'execve', 'writeStdin', 'applyPatch', 'networkAccess', 'mcpToolCall', 'requestPermissions'].includes(type)
+      ? type : 'unknown' },
+    ...(Number.isSafeInteger(params.startedAtMs) ? { startedAtMs: Number(params.startedAtMs) } : {}),
+    ...(Number.isSafeInteger(params.completedAtMs) ? { completedAtMs: Number(params.completedAtMs) } : {}),
+  }
+}
+
 /** Function arguments, model-supplied subtask text and raw results stay only in the native transport. */
 export function codexAudit(method: string, params: any) {
+  if (isAutoReview(method)) return autoReviewMetadata(params)
   const clean = (item: any) => item?.type === 'dynamicToolCall'
     ? { type: item.type, id: item.id, tool: item.tool, status: item.status, success: item.success } : item
   if (method === 'item/started' || method === 'item/completed') return { ...params, item: clean(params.item) }

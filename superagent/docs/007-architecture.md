@@ -590,6 +590,8 @@ AGY text sessions include the requested JSON Schema in their instructions and us
 | `src/client/auxiliary-settings.tsx` | Runtime and model references, declared capabilities, feature controls and explicit fallback consent |
 | `src/cluster/acceptance.ts` | Plan-bound stage decisions, retained check IDs, joint scenarios, independent supplements and unresolved incidents |
 | `src/cluster/branch-scheduling.ts` | Dependency and capability checks at dispatch and launch, branch holds, proof of safe recovery and concurrent rework rounds |
+| `src/cluster/receipt-review.ts`, `verifier-report-review.ts` | Recheck legacy verifier grants, original tool records, frozen inputs and concurrent report writes. Old approvals are never inferred from successful tool execution. |
+| `src/cluster/delivery-notice.ts` | Distinguish transport, model, grant, evidence, delivery and save failures. Reconstruct a displayable receipt from committed state after a refused decision. |
 | `src/cluster/verification-window.ts` | Input identity and change observation, peer evidence, runtime claims and separately audited out-of-scope changes |
 | `src/cluster/verification-protocol.ts` | Host verification instructions for scratch isolation, functional evidence and individual version reviews |
 | `src/cluster/verification-scope.ts` | Checks reviewer independence and separates historical references from review targets |
@@ -881,6 +883,8 @@ AGY text sessions include the requested JSON Schema in their instructions and us
 | `tests/settings-menu.spec.tsx` | Settings navigation and edit behavior |
 | `tests/auxiliary.spec.ts`, `meeting-titles.spec.ts`, `auxiliary-native.spec.ts`, `auxiliary-memory.spec.ts` | Routing, deadlines, scheduling, chat and meeting titles, usage, native protocol isolation and incremental memory integrity |
 | `tests/auxiliary-settings.spec.tsx`, `auxiliary-translation.spec.ts`, `auxiliary-translation-ui.spec.tsx` | Model controls, public thought boundaries, privacy, cache access, ordered steps and original text |
+| `tests/codex-review-audit.spec.ts`, `verifier-report-review.spec.ts` | Verify approval event association and independent provenance for overlapping report writes, including stale versions. |
+| `tests/delivery-recovery.spec.ts` | Exercise preflight, review, refusal and rollback. |
 | `tests/verification-window.spec.ts`, `verification-reuse.spec.ts` | P1 replay, parallel provenance, single-version review, replacement and restoration, retained checks and joint scenarios |
 | `tests/stage-acceptance.spec.ts` | Explicit deferral, required real evidence, conditional capability gates and supplements |
 | `tests/branch-scheduling.spec.ts` | Local holds, read-only investigation, target selection, ordering, stale controls, recovery quotas and SQLite restart |

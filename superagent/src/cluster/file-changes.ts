@@ -27,6 +27,16 @@ interface Saved {
   partial: boolean; updated_at: string
 }
 const prefix = 'cluster-file-changes:'
+/** Historical verifier reports were not delivery artifacts. Read the observer's
+ * actual last version, never a model summary or the UI's truncated diff. */
+export function observedAdditions(store: Pick<Store, 'get'>, scope: string, owner: string, root: string) {
+  const saved = store.get<Saved>(prefix + scope)
+  return (path: string) => {
+    if (saved?.owner !== owner || canonical(saved.directory) !== canonical(root) ||
+        saved.base[path] !== null || saved.files[path]?.kind !== 'added') return
+    return saved.last?.[path]
+  }
+}
 const snapshots = 'cluster-file-change-snapshot:'
 interface ReplySnapshot extends FileChangeSummary { owner: string; directory?: string }
 const snapshotKey = (id: string, reply: string) => snapshots + id + ':' + encodeURIComponent(reply)

@@ -4,6 +4,8 @@ import type { Ticket } from '../core/model.ts'
 import { currentEvidence, currentTicket } from './continuity.ts'
 import { independentVerification, type TaskGroup, type PlanStep } from './model.ts'
 import { normalizeFilePath } from './file-storage.ts'
+import { digest } from './engine.ts'
+import { reviewedHandoff, stillReviewed } from './receipt-review.ts'
 import { verifiedRevision } from './delivery-model.ts'
 import type { DeliveryArtifact, DeliveryCheck, EvidenceSource, ScenarioResult, StageConclusion, TaskDeliveryState, VerificationReceipt } from './delivery-model.ts'
 
@@ -50,9 +52,16 @@ function earlierReview(ticket: Ticket | undefined, handoff: Handoff, receipt: Ve
     !!attempt.native.turn_id && !!attempt.native.thread_id && !attempt.native.requests?.some(r => r.state === 'pending')
 }
 
+// A reviewed historical failure remains a counterexample. This exception
+// applies only to negative findings and cannot make an old pass eligible.
+function retainedFailure(state: TaskDeliveryState, receipt: VerificationReceipt) {
+  const row = state.evidence_reviews?.findLast(r => r.receipt_id === receipt.id)
+  return row && row.outcome !== 'blocked' && row.assignment_id === receipt.assignment_id &&
+    row.ticket_id === receipt.ticket_id && row.receipt_digest === digest(receipt)
+}
 function recordedInputs(state: TaskDeliveryState, receipt: VerificationReceipt, item: EvidenceSource, ids: string[], strict: boolean) {
   return receipt.ticket_id === item.ticket_id && receipt.agent_id === item.agent_id &&
-    receipt.plan_hash === item.plan_hash && !item.review_reason && ids.every(id =>
+    receipt.plan_hash === item.plan_hash && (!item.review_reason || retainedFailure(state, receipt)) && ids.every(id =>
       receipt.inputs.some(i => i.artifact_id === id && (!strict || state.artifacts.some(a =>
         a.id === id && a.ticket_id === i.ticket_id && a.assignment_id === i.assignment_id &&
         a.plan_hash === i.plan_hash && a.revision === i.revision && a.sha256 === i.sha256))))
@@ -79,7 +88,7 @@ export function previousFailures(state: TaskDeliveryState, ticketId: string, ste
     r.ticket_id !== ticketId && (r.supplement_for.ticket_id === origin || prior.has(r.supplement_for.ticket_id))) prior.add(r.ticket_id)
   if (!prior.size) return { checks: [], scenarios: [] }
   const original = supplement && state.receipts?.find(r => r.ticket_id === origin && r.assignment_id === supplement.assignment_id)
-  const receipts = new Map(state.receipts?.filter(r => prior.has(r.ticket_id) && !r.review_reason &&
+  const receipts = new Map(state.receipts?.filter(r => prior.has(r.ticket_id) && (!r.review_reason || retainedFailure(state, r)) &&
     (!supplement || r.ticket_id !== origin || r.assignment_id === supplement.assignment_id ||
       r.agent_id === original?.agent_id && earlierReview(source, supplement, r)))
     .map(r => [r.assignment_id, r]))
@@ -112,9 +121,16 @@ export function evaluateAcceptance(repo: Repositories, group: TaskGroup, state: 
     return [[id, { step, ticket, agent, supplemental: !!link.supplement, round: link.supplement?.round }] as const]
   }))
   const byAssignment = new Map(state.receipts?.map(r => [r.assignment_id, r]))
-  const eligible = (record: EvidenceSource, previous = false, failure = false): boolean => {
+  const confirmed = new Map<string, boolean>()
+  const reviewed = (r: VerificationReceipt) => {
+    const review = reviewedHandoff(state, group, r)
+    if (!review) return
+    if (!confirmed.has(review.id)) confirmed.set(review.id, stillReviewed(repo, group, review))
+    return confirmed.get(review.id) ? review.id : undefined
+  }
+  const eligible = (record: EvidenceSource, previous = false, failure = false, handoffOnly = false): boolean => {
     const reviewer = reviewers.get(record.ticket_id)
-    if (!reviewer || record.review_reason || record.plan_hash !== reviewer.ticket.cluster.planHash || reviewer.agent?.role !== 'verifier'
+    if (!reviewer || !handoffOnly && record.review_reason || record.plan_hash !== reviewer.ticket.cluster.planHash || reviewer.agent?.role !== 'verifier'
       || reviewer.agent.id !== record.agent_id) return false
     const attempts = reviewer.ticket.assignments
     const receipt = byAssignment.get(record.assignment_id)
@@ -122,7 +138,9 @@ export function evaluateAcceptance(repo: Repositories, group: TaskGroup, state: 
       const round = reviewer.round, origin = reviewers.get(round.ticket_id)
       const original = byAssignment.get(round.assignment_id)
       if (!origin || origin.supplemental || origin.step.id !== round.step_id ||
-        !original || original.ticket_id !== round.ticket_id || !eligible(original) ||
+        !original || original.ticket_id !== round.ticket_id ||
+        (round.review_id ? reviewed(original) !== round.review_id || !eligible(original, false, false, true)
+          : !eligible(original)) ||
         receipt?.supplement_for?.ticket_id !== round.ticket_id || receipt.supplement_for.assignment_id !== round.assignment_id ||
         receipt.inputs.length !== round.inputs.length || original.inputs.length !== round.inputs.length ||
         round.inputs.some(i => !receipt.inputs.some(r => r.artifact_id === i.artifact_id && r.revision === i.revision &&
@@ -134,13 +152,13 @@ export function evaluateAcceptance(repo: Repositories, group: TaskGroup, state: 
         const old = state.checks.find(c => c.id === id) ?? state.scenarios?.find(s => s.id === id)
         if (!old || old.status !== 'failed') return false
         const failedReceipt = byAssignment.get(old.assignment_id)
-        if (!failedReceipt || failedReceipt.review_reason || !recordedInputs(state, failedReceipt, old,
+        if (!failedReceipt || failedReceipt.review_reason && !retainedFailure(state, failedReceipt) || !recordedInputs(state, failedReceipt, old,
             'artifact_id' in old ? [old.artifact_id] : old.artifact_ids, true) ||
           old.ticket_id === round.ticket_id && old.assignment_id !== round.assignment_id &&
             (old.agent_id !== original.agent_id || !earlierReview(origin.ticket, round, failedReceipt))) return false
       }
     }
-    if (receipt && (receipt.review_reason || receipt.ticket_id !== record.ticket_id ||
+    if (receipt && (!handoffOnly && receipt.review_reason || receipt.ticket_id !== record.ticket_id ||
       receipt.agent_id !== record.agent_id || receipt.plan_hash !== record.plan_hash)) return false
     if (receipt?.report_state === 'ready') {
       const attempt = attempts.find(a => a.id === record.assignment_id)
@@ -153,6 +171,7 @@ export function evaluateAcceptance(repo: Repositories, group: TaskGroup, state: 
       a.id === record.assignment_id && a.state === 'ended' && (a.report?.state === 'ready' || verifiedPartial(reviewer.ticket, receipt)))
   }
   const receipts = (state.receipts ?? []).filter(item => eligible(item))
+  // A quarantined receipt supplies only the input binding, never a passing result.
   const retained = new Set(receipts.flatMap(item => item.retained_check_ids ?? []))
   const usable = (id: string, record: EvidenceSource) => {
     const file = byId.get(id)
@@ -197,6 +216,16 @@ export function evaluateAcceptance(repo: Repositories, group: TaskGroup, state: 
     && item.artifact_ids.every(id => usable(id, item)))
   const retested = new Set(eligibleScenarios.flatMap(s => s.status === 'passed' ? s.resolves ?? [] : []))
   const scenarios = eligibleScenarios.filter(s => !retested.has(s.id))
+  const replaced = new Set(receipts.flatMap(r => {
+    const round = reviewers.get(r.ticket_id)?.round
+    if (!round?.review_id || r.report_state !== 'ready') return []
+    const items = reviewers.get(round.ticket_id)?.step.acceptance_items ?? []
+    if (round.inputs.some(input => !valid.some(c => c.assignment_id === r.assignment_id && c.artifact_id === input.artifact_id &&
+      (c.status === 'passed' || c.status === 'failed'))) ||
+      items.some(item => !scenarios.some(s => s.assignment_id === r.assignment_id && s.item_id === item.id &&
+        (s.status === 'passed' || s.status === 'failed')))) return []
+    return [round.assignment_id]
+  }))
   const stages: StageConclusion[] = [], failures: ScenarioResult[] = []
   for (const [ticket_id, { ticket, step, supplemental: extra }] of reviewers) {
     // Preserve the work item's interrupted state even when its defect is actionable.
@@ -241,7 +270,8 @@ export function evaluateAcceptance(repo: Repositories, group: TaskGroup, state: 
     const missing = inputIds.filter(id => !checks.some(c => c.artifact_id === id && c.status === 'passed'))
     const affected = new Set(missing.map(id => state.artifacts.find(f => f.id === id)?.name ?? id))
     let failed = unresolved.length > 0 || checks.some(c => c.status === 'failed')
-    let blocked = partial || !!receipt?.review_reason || !inputIds.length || !!missing.length || checks.some(c => c.status !== 'passed')
+    const pendingReview = receipt?.review_reason && !replaced.has(receipt.assignment_id) ? receipt.review_reason : undefined
+    let blocked = partial || !!pendingReview || !inputIds.length || !!missing.length || checks.some(c => c.status !== 'passed')
     const gaps: StageConclusion['gaps'] = [], scenario_ids: string[] = []
     for (const item of step.acceptance_items ?? []) {
       const facts = scenarios.filter(s => s.item_id === item.id && own(s)
@@ -265,12 +295,12 @@ export function evaluateAcceptance(repo: Repositories, group: TaskGroup, state: 
     }
     const conclusion = failed ? 'failed' : blocked ? 'blocked' : gaps.length ? 'conditional' : 'passed'
     const reason = unresolved.length ? '有历史失败记录尚无对应复验依据' :
-      failed ? '独立实测发现问题' : receipt?.review_reason ?? (blocked ? '部分检查未通过或缺少当前版本证据' :
+      failed ? '独立实测发现问题' : pendingReview ?? (blocked ? '部分检查未通过或缺少当前版本证据' :
       gaps.length ? '存在计划中列明的后补场景' : '本次记录覆盖了所列检查')
     const next = '由总控结合报告和用户要求决定'
     stages.push({ step_id: step.id, title: step.title, ticket_id, conclusion, reason, next, gaps,
       ...(unresolved.length && { unresolved_failure_ids: unresolved.map(item => item.id) }),
       affected: [...affected], check_ids: checks.map(c => c.id), scenario_ids })
   }
-  return { stages, selected, valid, incidents, failures, scenarios }
+  return { stages, selected, valid, incidents, failures, scenarios, replaced }
 }

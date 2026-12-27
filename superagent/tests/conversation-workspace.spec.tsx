@@ -204,7 +204,7 @@ it('shows ordinary-chat queued guidance above the composer and updates its deliv
   expect(host.store.cluster.groups.list()).toEqual([])
   finish(); await flush()
 })
-it.each(['提交答复', '取消回答'])('answers ordinary chat questions inline with %s and resumes the same turn', async action => {
+it.each(['提交答复', '取消回答'])('defers and reopens an ordinary chat question dialog, then resumes the same turn with %s', async action => {
   host.close()
   let received: unknown
   host = clusterHost({ run: async (_role, _input, _schema, _signal, _configuration, native) => {
@@ -218,26 +218,60 @@ it.each(['提交答复', '取消回答'])('answers ordinary chat questions inlin
   await render(); await type('核对报告格式'); await click('发送指令')
   await vi.waitFor(async () => { await refresh(); expect(button('提交答复')).toBeTruthy() })
   const inbox = document.querySelector('.fc-chat-tool-inbox')!
+  const dialog = () => document.querySelector('.fc-question-dialog[role="dialog"]')
+  const responses = () => posts.filter(path => path.includes('/tool-requests/') && path.endsWith('/respond'))
+  expect(inbox.querySelector('input')).toBeNull()
   expect(inbox.textContent).not.toContain('允许本次')
+  expect(dialog()?.getAttribute('aria-label')).toBe('总控需要补充信息')
+  expect(dialog()?.getAttribute('aria-modal')).toBe('true')
+  expect(dialog()?.textContent).not.toContain('允许本次')
   expect(button('提交答复').disabled).toBe(true)
-  for (const option of ['7 天', 'PDF', '图片']) {
-    await act(async () => inbox.querySelector<HTMLInputElement>('input[value="' + option + '"]')!.click())
-    if (option === 'PDF') expect(inbox.textContent).toContain('请至少选择 2 项')
-  }
-  expect(inbox.textContent).not.toContain('请至少选择 2 项')
+  await act(async () => dialog()!.querySelector<HTMLInputElement>('input[type="radio"][value="7 天"]')!.click())
+  const later = [...dialog()!.querySelectorAll('button')].find(item => item.textContent?.trim() === '稍后处理')!
+  await act(async () => later.click())
+  expect(dialog()).toBeNull()
   await refresh()
-  expect(inbox.querySelectorAll('input:checked')).toHaveLength(3)
-  const field = inbox.querySelector<HTMLInputElement>('input[aria-label="补充说明"]')!
+  expect(dialog()).toBeNull()
+  expect(responses()).toHaveLength(0)
+  expect(document.querySelector('.fc-chat-tool-inbox')?.contains(button('查看问题'))).toBe(true)
+  await click('查看问题')
+  expect(dialog()!.querySelector<HTMLInputElement>('input[type="radio"]:checked')?.value).toBe('7 天')
+  await act(async () => dialog()!.querySelector<HTMLInputElement>('input[type="checkbox"][value="PDF"]')!.click())
+  expect(dialog()!.textContent).toContain('请至少选择 2 项')
+  await act(async () => dialog()!.querySelector<HTMLInputElement>('input[type="checkbox"][value="图片"]')!.click())
+  expect(dialog()!.textContent).not.toContain('请至少选择 2 项')
+  await refresh()
+  expect(dialog()!.querySelectorAll('input:checked')).toHaveLength(3)
+  const field = dialog()!.querySelector<HTMLInputElement>('input[aria-label="补充说明"]')!
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, '保留原值')
     field.dispatchEvent(new Event('input', { bubbles: true }))
   })
+  const originalFetch = globalThis.fetch
+  let offline = true
+  vi.stubGlobal('fetch', async (path: string, init?: RequestInit) => {
+    if (offline && path.includes('/conversations/') && init?.method === 'GET') throw new TypeError('offline')
+    if (path.endsWith('/respond')) offline = true
+    return originalFetch(path, init)
+  })
+  await refresh()
+  expect(dialog()?.textContent).toContain('刷新失败')
+  expect(button('提交答复').disabled).toBe(true)
+  expect(button('取消回答').disabled).toBe(true)
+  offline = false
+  await refresh()
+  expect(button('提交答复').disabled).toBe(false)
   await click(action)
+  await refresh()
+  expect(dialog()).toBeNull()
+  expect(document.querySelector('.fc-chat-tool-inbox')).toBeNull()
+  offline = false
   await vi.waitFor(async () => { await refresh(); expect(document.body.textContent).toContain('已结束本次提问。') })
   expect(received).toEqual({ answers: action === '取消回答' ? {} : { days: ['7 天'], format: ['PDF', '图片'], note: ['保留原值'] } })
+  expect(dialog()).toBeNull()
   expect(document.querySelector('.fc-chat-tool-inbox')).toBeNull()
   expect(host.store.cluster.groups.list()).toEqual([])
-  expect(posts.filter(path => path.includes('/tool-requests/') && path.endsWith('/respond'))).toHaveLength(1)
+  expect(responses()).toHaveLength(1)
 })
 
 it('shows native chat approvals inline and resumes the same reply after one approval', async () => {

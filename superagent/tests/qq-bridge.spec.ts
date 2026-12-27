@@ -510,6 +510,17 @@ it('answers a live task-native request once through NativeDispatcher', async () 
   expect(card).toBeTruthy(); bridge.receive(event('允许 ' + card.approval_id)); bridge.receive(event('允许 ' + card.approval_id))
   await vi.waitFor(() => expect(h.engine.taskGroup(detail.task.id, 'local-owner').native_requests?.[0]?.state).toBe('answered'))
 })
+it('allows an optional AGY explanation to be skipped in the same chat request', async () => {
+  const h = host(); h.bind(); const chat = h.chat('补充说明'); await settle(h, chat.id)
+  const session = await h.orchestrator.conversations.tools.session(chat.id, 'question-message', 'local-owner', 'fixture-project', 'ask', new AbortController().signal)
+  const result = session.request!('item/tool/requestUserInput', { questions: [
+    { id: 'color', question: '颜色？' }, { id: 'note', question: '补充说明', optional: true }] })
+  h.bridge.reconcile(); const card = h.bridge.delivery.list().find(row => row.approval_id && row.text.includes('color'))!
+  await qqIdle(h)
+  expect(card.text).toContain('可选：是')
+  h.bridge.receive(event('回答 ' + card.approval_id + ' color=蓝'))
+  expect(await result).toEqual({ answers: { color: ['蓝'], note: [] } })
+})
 it('answers ordinary-chat questions by ID and preserves pending handles on transaction rollback', async () => {
   const h = host(); h.bind(); const chat = h.chat('工具问题'); await settle(h, chat.id)
   const abort = new AbortController(), session = await h.orchestrator.conversations.tools.session(chat.id, 'question-message', 'local-owner', 'fixture-project', 'ask', abort.signal)

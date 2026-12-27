@@ -104,12 +104,12 @@ export function StopTaskButton({ id, changed, compact = false }: { id: string; c
       pending.current = undefined; await reload(); await changed?.()
     } catch (failure) {
       if (failure instanceof ApiError && failure.status > 0 && failure.status < 500) pending.current = undefined
-      setError(failure instanceof Error ? failure.message : '终止请求未确认，请重试。'); void reload()
+      setError(failure instanceof Error ? failure.message : '取消请求尚未确认，请核对任务状态。'); void reload()
     } finally { locked.current = false; setBusy(false) }
   }
   return <><Button className={compact ? 'fc-composer-send fc-composer-stop' : undefined} variant={compact ? 'primary' : 'outline'}
-    title="终止任务" aria-label="终止任务" disabled={busy || stopping} onClick={() => { void stop() }}
+    title="取消任务将撤销执行授权，不会生成正式交付记录" aria-label="取消任务并撤销执行授权，不会正式交付" disabled={busy || stopping} onClick={() => { void stop() }}
     icon={<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><rect x="3" y="3" width="10" height="10" rx="1" fill="currentColor" /></svg>}>
-    <span className={compact ? 'fc-sr-only' : undefined}>{busy || stopping ? '正在终止…' : pending.current ? '重试终止' : '终止任务'}</span>
+    <span className={compact ? 'fc-sr-only' : undefined}>{busy || stopping ? '正在取消…' : pending.current ? '重试取消任务' : '取消任务并撤销授权'}</span>
   </Button>{error && <Message error>{error}</Message>}</>
 }

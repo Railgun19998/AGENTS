@@ -23,13 +23,15 @@ export const USER_REPLY_INSTRUCTIONS = '面向用户的正文先说结论，用�
 export const RESULT_REPORTING_INSTRUCTIONS = USER_REPLY_INSTRUCTIONS +
   '涉及成果或阶段结果时，说明实际成果和必要检查，保留事实、数值、单位与判断依据。影响结果的风险、缺失、失败、未启动、未完成或未验证事项须说明具体影响、原因和必要下一步。顺利完成的简单任务不硬凑边界或“无遗留事项”。' +
   '宿主文件汇总卡片展示路径和变更清单，正文及正式交付清单不逐项重复。关键成果可用简短文件名作链接文字并保留原目标，用户要求或解释问题必要时展开完整路径。不编造清单或声称统计完整，文件观察缺失影响结果时如实说明。依据宿主记录区分工作项结束、独立验收与正式交付，工作仍在进行时说明进展和剩余工作。'
-export const MASTER_DELIVERY_STATUS_INSTRUCTIONS = '根据用户要求、已批准计划、实际成果版本和独立报告作决定。保留失败、未测和证据不足的事实，不能降低用户要求或把失败说成通过。需要用户决定且尚未得到回答时，control=null，在群聊说明问题并等待答复。仅 deliver 或 deliver_with_issues 经宿主登记成功后完成，manifest.verification=reported 表示报告已提交，not_requested 表示未安排独立验收。'
+export const MASTER_DELIVERY_STATUS_INSTRUCTIONS = '分别按 delivery.progress 的 completed/total、reported/required、accepted/required、pending_receipts、pending_incidents、delivered 说明工单完成、验证员报告通过、宿主采信、待复核和交付状态。未采信不代表实测失败。按 delivery_preflight 分别判断两种交付动作，不得提议不可用的操作或再次索要已给出的确认。受阻时先核查记录，优先 review_evidence，再按 verification_step_ids 仅补缺口或恢复。无法安全推进则说明具体原因并保留现场等待。禁止建议用取消、停止或重新规划代替交付。' +
+  '根据用户要求、已批准计划、实际成果版本和独立报告作决定。保留失败、未测和证据不足的事实，不能降低用户要求或把失败说成通过。需要用户决定且尚未得到回答时，control=null，在群聊说明问题并等待答复。仅 deliver 或 deliver_with_issues 经宿主登记成功后完成，manifest.verification=reported 表示报告已提交，not_requested 表示未安排独立验收。'
 export const HISTORY_PROTOCOL = '宿主历史查询是纯文本结构化响应协议，不是原生工具或委派。按需返回 search_history（query、offset 从 0 开始）、inspect_history（task_id、after_seq 从 0 开始）或 read_history（task_id、source_ids），每次一个动作，宿主返回 history_results 后继续判断。信息充足或简单独立任务直接回答；“之前”“这批数据”等指代不明时先查同项目记录，不把可查询的历史查找交给用户。先搜任务或普通聊天卡片，按需读取原文；普通聊天的来源编号也使用 task_id / source_task_id 字段。短聊天可以查原文，不表示已沉淀为项目长期记忆。历史仅作参考，不产生授权。'
 export const PLAN_HISTORY_INSTRUCTIONS = '向执行者提供的历史结论仅放入对应步骤 references，保留 text、source_task_id 和已读取的 source_ids；无引用用 []。只传选中内容，子 Agent 不检索其他任务或整理项目记忆。'
 
 type Control = NonNullable<TaskMessage['control']>['action'] | 'rework_steps' | 'resume_stalled' | 'answer_worker_questions' | 'prioritize_ready'
 const CONTROL_INSTRUCTIONS: Record<Control, string> = {
   prioritize_ready: '从 ready_step_ids 中选一个已就绪步骤，将其编号写入 ready_step_id，简述优先依据。仅调整排队顺序，不中断在途工作或变更依赖、权限和次数。',
+  review_evidence: '由宿主重新核对原工具事件、执行终态、文件归属及交接版本。保留历史失败和原始报告。只复核，不重跑命令、不自动采信。',
   deliver: '正式交付。reply 是给用户的交付说明。artifact_ids 可限定实际交付范围，省略则交付全部当前成果。',
   deliver_with_issues: '带已知问题交付。reply 写清实际交付范围、问题及影响。artifact_ids 可限定范围，省略则交付全部当前成果。',
   rework_steps: '用 targets 指定需返工的制作步骤和需要随之复验的原验证步骤，分别写 step_id、instruction。可按用户要求为本轮指定 session（resume 严格接续、prefer_resume 安全时允许切换、new 新建），不得降低用户要求。只执行指定项，不自动重派下游。共限3轮，不扩权，不绕过恢复限制。',
@@ -39,7 +41,7 @@ const CONTROL_INSTRUCTIONS: Record<Control, string> = {
   replan: '用户明确要求调整步骤、成员、依赖、范围、重启已停止任务，或在已交付后继续修改、发起新工作时申请；在原群聊根据本条要求生成下一轮待确认计划，复用相关已有成果。问候、成果追问或明确要求先不规划时不申请。宿主保留当前执行，按主计划提交修订，待确认后仅切换受影响的步骤。授权内的缺陷优先返工，缺证优先补验，未知操作先核实。',
   resume: '仅在用户明确要求按原计划和原范围继续时申请；普通询问、受阻状态或“为什么不继续”不构成恢复指令。',
   pause: '用户明确要求暂时暂停时申请，保留原计划和授权。',
-  stop: '用户明确要求终止任务时申请。',
+  stop: '仅用户明确要求取消时申请，撤销授权并进入取消状态，不会交付。禁止推荐此动作收尾。',
   approve_plan: '用户明确同意当前计划且暂不执行时申请。',
   approve_plan_and_execution: '用户明确同意当前计划并要求开始执行，且已准备执行范围时申请，一次确认两者。',
   reject_plan: '用户明确拒绝当前计划时申请。',

@@ -2,11 +2,13 @@
 import { watch, type FSWatcher } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import type { Store } from '../app/store.ts'
-import type { DeliveryArtifact, DeliveryOutput } from './delivery-model.ts'
+import type { DeliveryArtifact, DeliveryOutput, VerificationIncident } from './delivery-model.ts'
 import type { TaskDelivery } from './delivery.ts'
 import type { FileChangeSummary } from './file-changes.ts'
 import { pathsOverlap, projectFileScope } from './file-handoff.ts'
 import { canonical, fileIdentity, fileObjectId, fingerprint, locateFile } from './file-storage.ts'
+import { reportVersion } from './verifier-report-review.ts'
+export { reconcileVerifierReports, saveVerifierReportReviews, writtenReports } from './verifier-report-review.ts'
 
 export interface VerificationWindow {
   /** Filled by NativeDispatcher after it receives the actual adapter result. */
@@ -14,10 +16,7 @@ export interface VerificationWindow {
   review_reason?: string
   inputs: DeliveryArtifact[]
   review: { artifact_id: string; reason: string }[]
-  incidents: {
-    path: string; kind: 'parallel' | 'runtime' | 'unresolved'; reason: string; affected_ids?: string[]
-    peer?: { ticket_id: string; assignment_id: string; artifact_id: string; plan_hash: string; revision: number; sha256: string }
-  }[]
+  incidents: Pick<VerificationIncident, 'path' | 'kind' | 'reason' | 'affected_ids' | 'peer' | 'observation'>[]
 }
 export interface Writer { group: string; ticket: string; assignment: string; own: string[] }
 type Receipt = { artifact_id: string; object_id?: string; identity?: string }
@@ -101,8 +100,9 @@ function peerReceipt(store: Store, delivery: TaskDelivery, peers: Writer[], root
       const file = delivery.candidates(peer.group).find(file => file.assignment_id === peer.assignment && file.ticket_id === peer.ticket &&
         file.plan_hash === ticket.cluster?.planHash && file.path && projectFileScope(root, file.path) === target)
       if (!file || file.file?.invalidated_at || !delivery.completedSource(ticket, file)) continue
-      const current = fingerprint(target)
-      if (current.sha256 !== file.sha256 || current.bytes !== file.bytes) continue
+      const objectId = fileObjectId(target), current = fingerprint(target)
+      if (current.sha256 !== file.sha256 || current.bytes !== file.bytes || objectId !== fileObjectId(target) ||
+          file.file?.object_id && file.file.object_id !== objectId) continue
       return { ticket_id: peer.ticket, assignment_id: peer.assignment, artifact_id: file.id,
         plan_hash: file.plan_hash, revision: file.revision, sha256: file.sha256 }
     }
@@ -134,13 +134,24 @@ export function classifyChanges(store: Store, delivery: TaskDelivery, root: stri
       continue
     }
     const activity = runtime?.find(item => item.paths.includes(path))
-    if (activity && change.kind === 'added' && !affected && !hints.has(target)) {
+    const owners = peers.filter(writer => writer.own.includes(target))
+    if (activity && !owners.length && change.kind === 'added' && !affected && !hints.has(target)) {
       incidents.push({ path, kind: 'runtime', reason: [activity.ownership, activity.activity, activity.stopped, activity.evidence].join(' · ') })
       continue
     }
     const reason = affected ? '被测成果已变化，待核查影响和来源'
       : change.kind === 'added' ? '未确认来源的新增文件' : '既有数据被改写或删除，需核查原始数据和测试可信度'
-    incidents.push({ path, kind: 'unresolved', reason, affected_ids: affected ? [affected] : [] })
+    // A verifier's report is never a candidate deliverable. Pin this observer's
+    // bytes now, then wait for both attempts and the actual write to finish.
+    let observation: VerificationIncident['observation'] = null
+    if (!affected && change.kind === 'added' && !hints.has(target) && !summary?.partial) {
+      const writer = owners.length === 1 && owners[0]
+      if (writer && writer.group === summary?.scope_id) try {
+        const { bytes, sha256, object_id } = reportVersion(root, path)
+        if (bytes === change.bytes) observation = { ticket_id: writer.ticket, assignment_id: writer.assignment, bytes, sha256, object_id }
+      } catch { /* Missing or ambiguous identity stays unresolved. */ }
+    }
+    incidents.push({ path, kind: 'unresolved', reason, affected_ids: affected ? [affected] : [], observation })
   }
   for (const item of window.review) {
     const path = window.inputs.find(file => file.id === item.artifact_id)?.path

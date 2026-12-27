@@ -144,6 +144,7 @@ export interface ClusterApi {
   'POST task-groups/:id/revision-cancel': Mutation & { body: Versioned; response: TaskGroupDetail }
   'PUT task-groups/:id/execution': Mutation & { body: SaveEnvelope; response: TaskGroupDetail }
   'POST task-groups/:id/approvals': Mutation & { body: ApproveStage; response: TaskGroupDetail }
+  'POST task-groups/:id/evidence-review': Mutation & { body: Versioned; response: TaskGroupDetail }
   'POST task-groups/:id/stop': Mutation & { body: Versioned; response: TaskGroupDetail }
   'POST task-groups/:id/resume': Mutation & { body: Versioned; response: TaskGroupDetail }
   'GET task-groups/:id/resume-review/:ticket': { response: ReturnType<EngineForCluster['reviewTaskResume']> }
@@ -419,6 +420,8 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
     },
     'PUT task-groups/:id/execution': async ({ params, body, headers }) => engine.saveTaskEnvelope(params.id!, await body() as SaveEnvelope, identity(headers)),
     'POST task-groups/:id/approvals': async ({ params, body, headers }) => engine.approveTaskStage(params.id!, await body() as ApproveStage, identity(headers)),
+    'POST task-groups/:id/evidence-review': async ({ params, body, headers }) =>
+      engine.reviewTaskEvidence(params.id!, await body() as Versioned, identity(headers)),
     'POST task-groups/:id/stop': async ({ params, body, headers }) => {
       const result = engine.stopTaskGroup(params.id!, await body() as Versioned, identity(headers))
       if (engine.taskGroup(params.id!, identity(headers).actor).task.version === result.task.version) orchestrator.cancel(params.id!)

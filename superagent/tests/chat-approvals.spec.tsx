@@ -9,6 +9,7 @@ import { PanelProvider } from '../src/client/provider.tsx'
 import type { T } from '../src/client/text.ts'
 import type { NativeRequest, PlanStep } from '../src/cluster/model.ts'
 import { clusterHost } from './fixtures/cluster.ts'
+import { agyForm } from '../src/executor/adapters/agy-elicitation.ts'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 let host: ReturnType<typeof clusterHost>, root: Root, container: HTMLDivElement
@@ -395,6 +396,59 @@ it('waits for master question wording and replies through the existing request',
   expect(posts[0]!.body).toEqual({ expected_version: task.version, decision: 'approve', answers: { condition: ['7 天'] } })
 })
 
+it('opens one question at a time and keeps deferred answers local to their pending request', async () => {
+  const task = planned().task
+  task.stage = 'waiting_input'; host.store.cluster.groups.save(task)
+  for (const [id, question] of [['scope', '范围'], ['format', '格式']] as const) {
+    const questions = [{ id: 'choice', question, options: [{ label: '默认（推荐）' }, { label: '自定义' }] }]
+    native.push({ ...request(id), method: 'item/tool/requestUserInput', params: { questions }, communication: { state: 'ready', questions } })
+  }
+  await render(task.id)
+  expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(1)
+  expect(dialog()?.querySelectorAll('.dt-modal-footer')).toHaveLength(1)
+  expect(dialog()?.querySelector('.dt-modal-footer')?.textContent).toBe('取消回答稍后处理回复总控')
+  expect(dialog()?.querySelector('legend')?.textContent).toContain('范围')
+  await answerOption('默认（推荐）')
+  await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })))
+  expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(1)
+  expect(dialog()?.querySelector('legend')?.textContent).toContain('格式')
+  expect(dialog()?.querySelector('input:checked')).toBeNull()
+  await answerText('格式', 'PDF')
+  await click('稍后处理'); await refresh()
+  expect(dialog()).toBeNull()
+  expect(posts).toEqual([])
+  expect([...document.querySelectorAll('.fc-question-entry > span')].map(el => el.textContent)).toEqual(['范围', '格式'])
+  await click('查看问题')
+  expect(dialog()?.querySelector<HTMLInputElement>('input:checked')?.value).toBe('默认（推荐）')
+  await click('回复总控')
+  expect(posts[0]?.body).toMatchObject({ decision: 'approve', answers: { choice: ['默认（推荐）'] } })
+  expect(dialog()).toBeNull()
+  await click('查看问题')
+  expect(dialog()?.querySelector<HTMLInputElement>('input[aria-label="格式"]')?.value).toBe('PDF')
+  native[1]!.state = 'expired'; await refresh()
+  expect(dialog()).toBeNull()
+  expect(button('查看问题')).toBeUndefined()
+  expect(posts).toHaveLength(1)
+})
+
+it('locks an edited question and drops its old draft on explicit re-open, even if its ID was reused', async () => {
+  const task = planned().task
+  task.stage = 'waiting_input'; host.store.cluster.groups.save(task)
+  const questions = [{ id: 'choice', question: '第一轮的回复' }]
+  native.push({ ...request('question'), method: 'item/tool/requestUserInput', params: { questions }, communication: { state: 'ready', questions } })
+  await render(task.id)
+  await answerText('第一轮的回复', '只属于第一轮')
+  native[0]!.communication = { state: 'ready', questions: [{ id: 'choice', question: '第二轮的回复' }] }
+  await refresh()
+  expect(dialog()?.textContent).toContain('任务版本或请求已变化')
+  expect(button('回复总控').disabled).toBe(true)
+  expect(button('取消回答').disabled).toBe(true)
+  await click('稍后处理'); await click('查看问题')
+  expect(dialog()?.querySelector<HTMLInputElement>('input[aria-label="第二轮的回复"]')?.value).toBe('')
+  expect(button('回复总控').disabled).toBe(true)
+  expect(posts).toEqual([])
+})
+
 it('keeps the original option sets when the controller reorders questions and submits one complete batch', async () => {
   const task = planned().task
   task.stage = 'waiting_input'; host.store.cluster.groups.save(task)
@@ -424,6 +478,53 @@ it('keeps the original option sets when the controller reorders questions and su
   expect(posts).toHaveLength(1)
   expect(posts[0]!.body).toEqual({ expected_version: task.version, decision: 'approve',
     answers: { format: ['HTML', 'CSV'], notes: ['原始值'], days: ['14 天'] } })
+})
+
+it.each(['', '补充内容'])('answers a required AGY radio question with an optional note through HTTP (%s)', async note => {
+  host.close()
+  const received = vi.fn()
+  const form = agyForm({ sessionId: 'fixture', mode: 'form', message: 'The agent has a question.',
+    requestedSchema: { type: 'object', required: ['choice'], properties: {
+      choice: { type: 'string', title: '选择复核范围', description: '选择复核范围', oneOf: [
+        { const: 'service', title: '服务端 (Recommended)' }, { const: 'web', title: '网页端' }] },
+      detail: { type: 'string', title: 'Other', description: 'Optional free-form answer to: 选择复核范围', minLength: 2 },
+    } } })
+  host = clusterHost({ run: async (_role, _input, _schema, _signal, config) => {
+    received(form.respond(await config!.ask_user!(form.questions)))
+    return { thread_id: 'test-controller', turn_id: 'planning-turn', output: { title: '核查计划', steps } }
+  } })
+  const response = await host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: '核查资料', mode: 'plan' },
+    { 'idempotency-key': 'master-ask' })
+  await render(response.body.task.id)
+  await vi.waitFor(async () => { await refresh(); expect(dialog()?.textContent).toContain('选择复核范围') })
+  expect(dialog()!.textContent?.match(/选择复核范围/g)).toHaveLength(1)
+  expect(dialog()!.textContent).not.toMatch(/The agent|Other|free-form|Recommended/)
+  expect(dialog()!.querySelectorAll('fieldset.fc-chat-question')).toHaveLength(1)
+  expect(dialog()!.textContent).toContain('补充说明（可选）')
+  expect(button('回复总控').disabled).toBe(true)
+  await answerOption('服务端（推荐）')
+  expect(button('回复总控').disabled).toBe(false)
+  await answerText('补充说明', '短')
+  expect(button('回复总控').disabled).toBe(true)
+  await answerText('补充说明', note)
+  expect(button('回复总控').disabled).toBe(false)
+  await click('回复总控')
+  await vi.waitFor(() => expect(received).toHaveBeenCalledExactlyOnceWith({
+    action: 'accept', content: { choice: 'service', ...(note && { detail: note }) },
+  }))
+})
+it('clears an optional radio selection without cancelling the form', async () => {
+  const task = planned().task
+  task.stage = 'waiting_input'; host.store.cluster.groups.save(task)
+  const questions = [{ id: 'action', question: '补充方向', allow_custom: false, optional: true, options: [{ label: '网页端' }] }]
+  native.push({ ...request(), method: 'item/tool/requestUserInput', params: { questions }, communication: { state: 'ready', questions } })
+  await render(task.id)
+  expect(button('回复总控').disabled).toBe(false)
+  await answerOption('网页端')
+  await click('清除选择')
+  expect(dialog()!.querySelector('input[type=radio]:checked')).toBeNull()
+  await click('回复总控')
+  expect(posts[0]!.body).toMatchObject({ decision: 'approve', answers: { action: [] } })
 })
 
 it('answers a live controller question during first planning through HTTP and awaits plan approval', async () => {

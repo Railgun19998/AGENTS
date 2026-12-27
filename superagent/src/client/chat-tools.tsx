@@ -1,19 +1,23 @@
+import { useState } from 'react'
 import type { ChatToolRequest, ChatToolState } from '../cluster/chat-tools.ts'
 import { Button } from './controls.tsx'
 import { Message, useMutation } from './cluster-actions.tsx'
-import { QuestionForm, questionList } from './question-form.tsx'
+import { QuestionDialog, questionList } from './question-form.tsx'
 
-function Request({ id, request, changed }: { id: string; request: ChatToolRequest; changed: () => Promise<unknown> }) {
+type QuestionState = 'open' | 'later' | 'answered'
+function Request({ id, request, changed, open, setState, error }: {
+  id: string; request: ChatToolRequest; changed: () => Promise<unknown>; open: boolean; setState: (state: QuestionState) => void; error?: Error
+}) {
   const action = useMutation(changed)
+  const question = request.method === 'item/tool/requestUserInput'
   const respond = (decision: 'approve' | 'reject', answers?: Record<string, string[]>) => action.mutate('POST conversations/:id/tool-requests/:request/respond', {
     id, request: request.id, body: { decision, ...(answers ? { answers } : {}) },
-  })
-  if (request.method === 'item/tool/requestUserInput') return <section className="fc-card" aria-label="普通对话提问">
-    <h3>总控需要补充信息</h3>
-    {typeof request.params.reason === 'string' && <p>{request.params.reason}</p>}
-    <QuestionForm questions={questionList(request.params.questions)} busy={action.busy} submitLabel="提交答复" respond={respond} />
-    {action.error && <Message error>{action.error}</Message>}
-  </section>
+  }, question ? () => setState('answered') : undefined)
+  if (question) return <QuestionDialog key={JSON.stringify(request.params.questions)} open={open} onOpen={() => setState('open')}
+    onClose={() => setState('later')} title="总控需要补充信息"
+    blocked={error && '刷新失败：' + error.message + '。恢复连接后才能回答。'}
+    reason={typeof request.params.reason === 'string' ? request.params.reason : undefined}
+    questions={questionList(request.params.questions)} busy={action.busy} error={action.error} submitLabel="提交答复" respond={respond} />
   return <section className="fc-stage" aria-label="普通对话工具请求"><h3>工具需要批准</h3>
     <p>{String(request.params.reason ?? request.params.tool ?? request.params.command ?? '当前运行时请求执行操作。')}</p>
     <details><summary>查看本次操作</summary><pre>{JSON.stringify(request.params, null, 2)}</pre></details>
@@ -22,9 +26,14 @@ function Request({ id, request, changed }: { id: string; request: ChatToolReques
     {action.error && <Message error>{action.error}</Message>}
   </section>
 }
-export function ChatToolInbox({ id, tools, changed }: { id: string; tools?: ChatToolState; changed: () => Promise<unknown> }) {
-  if (!tools?.requests.some(request => request.state === 'pending')) return null
-  return <div className="fc-chat-tool-inbox">{tools?.requests.filter(request => request.state === 'pending').map(request => <Request key={request.id} id={id} request={request} changed={changed} />)}
+export function ChatToolInbox({ id, tools, changed, error }: { id: string; tools?: ChatToolState; changed: () => Promise<unknown>; error?: Error }) {
+  // A successful response settles the form even if the subsequent conversation refresh fails.
+  const [states, setStates] = useState(new Map<string, QuestionState>())
+  const pending = tools?.requests.filter(request => request.state === 'pending' && states.get(request.id) !== 'answered')
+  if (!pending?.length) return null
+  const current = pending.find(request => request.method === 'item/tool/requestUserInput' && states.get(request.id) !== 'later')
+  return <div className="fc-chat-tool-inbox">{pending.map(request => <Request key={request.id} id={id} request={request}
+    changed={changed} error={error} open={request === current} setState={state => setStates(previous => new Map(previous).set(request.id, state))} />)}
   </div>
 }
 export function ChatToolRecords({ events }: { events: ChatToolState['events'] }) {

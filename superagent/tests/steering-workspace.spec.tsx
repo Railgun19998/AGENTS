@@ -126,7 +126,10 @@ it('stops the owned process directly from the composer while a draft remains edi
   expect(input.disabled).toBe(false)
   const protocol = readFileSync(join(h.directory, 'protocol.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
   const pid = protocol[0].pid
-  await act(async () => document.querySelector<HTMLButtonElement>('.fc-composer-stop')!.click()); await flush()
+  const cancel = document.querySelector<HTMLButtonElement>('.fc-composer-stop')!
+  expect(cancel.title).toContain('取消任务将撤销执行授权，不会生成正式交付记录')
+  expect(cancel.getAttribute('aria-label')).toContain('不会正式交付')
+  await act(async () => cancel.click()); await flush()
   await h.effects.idle('launch')
   await vi.waitFor(() => expect(h.store.cluster.groups.get(detail.task.id)?.stage).toBe('cancelled'))
   expect(() => process.kill(pid, 0)).toThrow()

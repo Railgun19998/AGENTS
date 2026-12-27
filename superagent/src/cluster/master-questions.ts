@@ -3,7 +3,7 @@
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import type { Store } from '../app/store.ts'
-import { UserQuestionsSchema, validAnswers, type AskUser } from '../executor/adapters/user-questions.ts'
+import { UserQuestionsSchema, checkedAnswers, type AskUser } from '../executor/adapters/user-questions.ts'
 import { digest } from './engine.ts'
 import { ClusterError, type CommandIdentity, type NativeRequest, type TaskGroup } from './model.ts'
 import { redactValue } from './redaction.ts'
@@ -126,15 +126,16 @@ export class MasterQuestions {
         task.stage === 'cancelling') throw expired()
       try { live?.check() } catch { throw expired() }
       const { request } = record, accepted = body.decision === 'approve'
-      const answers = accepted ? body.answers ?? {} : {}
-      if (accepted && !validAnswers(request.params.questions, answers))
+      const answers = accepted ? checkedAnswers(request.params.questions, body.answers ?? {}) : {}
+      if (!answers)
         throw new ClusterError(400, 'invalid_answers', '请按选项和题目要求完整回答总控的问题。')
       this.store.delete(prefix + id)
       this.store.set(receipt + id, hash)
       this.event(task, request, accepted ? 'answered' : 'cancelled')
       // The questions are context from the model. Only answers belong in the user message.
-      const text = accepted ? request.communication!.questions!.map((q, i) =>
-        '问题 ' + (i + 1) + ' 的回答：' + answers[q.id]!.join('、')).join('\n') : '用户取消回答本批问题。'
+      const text = accepted ? request.communication!.questions!.flatMap((q, i) =>
+        answers[q.id]?.length ? ['问题 ' + (i + 1) + ' 的回答：' + answers[q.id]!.join('、')] : []).join('\n')
+          || '用户已跳过本批可选问题。' : '用户取消回答本批问题。'
       if (text.length > 16000) throw new ClusterError(400, 'answer_too_long', '回答过长，请精简至 16000 字以内。')
       if (live) {
         this.memory.record(id, { scope: '', key: 'master-answer:' + requestId, kind: 'user.answer',

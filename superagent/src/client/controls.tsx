@@ -374,14 +374,14 @@ function trapTab(event: globalThis.KeyboardEvent, dialog: HTMLElement) {
   }
 }
 /** Accessible modal dialog with focus trapping, Escape/backdrop dismissal, and focus restoration. */
-export function Modal({ open, onClose, title, closeLabel, description, footer, className, children }: {
+export function Modal({ open, onClose, title, titleIcon, closeLabel, closeDisabled, description, footer, className, children }: {
   open: boolean; onClose: () => void; title: string; closeLabel: string; description?: string; footer?: ReactNode; className?: string
-  children?: ReactNode
+  titleIcon?: ReactNode; closeDisabled?: boolean; children?: ReactNode
 }) {
   const dialog = useRef<HTMLDivElement>(null)
   // Keep `onClose` in a ref so parent re-renders (e.g., background polls) do not re-run the effect and reset focus.
   const close = useRef(onClose)
-  close.current = onClose
+  close.current = closeDisabled ? () => {} : onClose
   useEffect(() => {
     if (!open) return
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : undefined
@@ -396,11 +396,11 @@ export function Modal({ open, onClose, title, closeLabel, description, footer, c
   }, [open])
   if (!open) return null
   return createPortal(<div className="dt-modal-root" role="presentation">
-    <div className="dt-modal-mask" aria-hidden="true" onClick={onClose} />
+    <div className="dt-modal-mask" aria-hidden="true" onClick={closeDisabled ? undefined : onClose} />
     <div ref={dialog} className={cx('dt-modal', className)} role="dialog" aria-modal="true" aria-label={title} tabIndex={-1}>
       <div className="dt-modal-header">
-        <h2>{title}</h2>
-        <button type="button" className="dt-modal-close" aria-label={closeLabel} onClick={onClose}><Icon name="close" size={14} /></button>
+        <h2>{titleIcon}{title}</h2>
+        <button type="button" className="dt-modal-close" aria-label={closeLabel} disabled={closeDisabled} onClick={onClose}><Icon name="close" size={14} /></button>
       </div>
       {description && <p className="dt-modal-description">{description}</p>}
       {children !== undefined && <div className="dt-modal-body">{children}</div>}

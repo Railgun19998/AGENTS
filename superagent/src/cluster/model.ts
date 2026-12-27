@@ -310,8 +310,8 @@ export interface TaskMessage {
   invited_meeting_id?: string
   invited_meeting_topic?: string
   /** A denied request is separate from a committed control, even if the chat reply succeeded. */
-  control_rejection?: { action: 'resume'; code: string; reason: string; version: number; host_receipt?: boolean }
-  control?: { action: 'deliver' | 'deliver_with_issues' | 'rework_steps' | 'dispatch_verification' | 'replan' | 'resume' | 'pause' | 'stop' | 'approve_plan' | 'approve_plan_and_execution' | 'approve_execution' | 'reject_plan' | 'reject_execution' | 'approve_delivery' | 'reject_delivery'; version: number; planning_id?: string; fresh_ticket_ids?: string[]; review_ticket_ids?: string[] }
+  control_rejection?: { action: 'resume' | 'deliver' | 'deliver_with_issues'; code: string; reason: string; version: number; host_receipt?: boolean }
+  control?: { action: 'review_evidence' | 'deliver' | 'deliver_with_issues' | 'rework_steps' | 'dispatch_verification' | 'replan' | 'resume' | 'pause' | 'stop' | 'approve_plan' | 'approve_plan_and_execution' | 'approve_execution' | 'reject_plan' | 'reject_execution' | 'approve_delivery' | 'reject_delivery'; version: number; planning_id?: string; fresh_ticket_ids?: string[]; review_ticket_ids?: string[] }
 }
 interface CompletePlan extends PlanBusiness { revision_request?: RevisionRequest; steps: PlanStep[]; execution?: ExecutionScope }
 export type SavePlan = Versioned & (CompletePlan | (PlanBusiness & {

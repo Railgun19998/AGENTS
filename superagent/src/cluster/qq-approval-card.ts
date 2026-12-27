@@ -80,6 +80,7 @@ export function stageApprovalCard(detail: TaskGroupDetail, stage: 'plan' | 'exec
 
 const labels: Record<string, string> = { command: '完整命令', cwd: '工作目录', reason: '申请原因', justification: '申请理由',
   questions: '补充问题', question: '问题', header: '主题', options: '可选答案', label: '选项', description: '说明', id: '问题编号',
+  optional: '可选', supplement_for: '补充说明对应的问题编号', multi_select: '多选', allow_custom: '允许自填',
   path: '路径', paths: '路径', changes: '文件变更', diff: '变更内容', grantRoot: '授权目录', permissions: '申请权限',
   additionalPermissions: '附加权限', network: '网络', fileSystem: '文件系统', read: '读取', write: '写入', tool: '工具',
   toolName: '工具', toolInput: '工具参数', input: '输入', arguments: '参数', availableDecisions: '可用决定', proposedExecpolicyAmendment: '建议命令规则' }

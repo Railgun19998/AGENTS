@@ -217,6 +217,8 @@ function records(store: RecordStore, group: TaskGroup, request: Query, verifier:
     }
     return output
   }
+  const audits = new Map(kind === 'verification' && detail
+    ? events(store, group.id, ['native.tool_audit']).map(({ data }) => [data.assignment_id, data]) : [])
   const starts = new Map(kind === 'attempts' ? events(store, group.id, ['native.session.started']).reverse().map(e => [e.data.assignment_id, e]) : [])
   // A long handoff is stored as several ordered memory entries. Retaining only its
   // final fragment loses all source versions; missing/interleaved pieces are unknown.
@@ -280,10 +282,17 @@ function records(store: RecordStore, group: TaskGroup, request: Query, verifier:
         const scenarios = state?.scenarios?.filter(s => s.ticket_id === ticket.id && s.assignment_id === attempt.id) ?? []
         if (artifact_id && !receipt?.inputs.some(f => f.artifact_id === artifact_id) && !checks.some(c => c.artifact_id === artifact_id)
           && !scenarios.some(s => s.artifact_ids.includes(artifact_id))) continue
+        const audit = audits.get(attempt.id)
+        const tool_audit = audit?.ticket_id === ticket.id ? {
+          complete: audit.complete, denied: audit.denied, issues: audit.issues, audit: audit.audit,
+          thread_id: audit.thread_id, turn_id: audit.turn_id, artifact_ids: audit.artifact_ids,
+          item_ids: audit.item_ids, resume_when: audit.resume_when,
+        } : undefined
         output.push({ ...base, receipt_id: receipt?.id ?? null, report_state: receipt?.report_state ?? attempt.report?.state,
           checks: detail && !receipt?.raw_report ? checks : checks.map(({ id, artifact_id, status }) => ({ id, artifact_id, status })),
           scenarios: detail && !receipt?.raw_report ? scenarios : scenarios.map(({ id, item_id, status }) => ({ id, item_id, status })),
           ...detail && { inputs: checked ?? null, summary: receipt?.raw_report ? undefined : attempt.report?.summary,
+            tool_audit, reviews: state?.evidence_reviews?.filter(r => r.receipt_id === receipt?.id),
             raw_report: receipt?.raw_report ?? null, supplement_for: receipt?.supplement_for, review_reason: receipt?.review_reason } })
       }
     }

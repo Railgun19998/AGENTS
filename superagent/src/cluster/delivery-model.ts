@@ -62,6 +62,8 @@ export interface VerificationRound {
   standard: string
   requirements: string[]
   inputs: VerificationReceipt['inputs']
+  /** Only a new, independently audited report may replace a quarantined result. */
+  review_id?: string
   missing_checks: string[]
   incident_ids: string[]
 }
@@ -77,6 +79,16 @@ export interface VerificationReceipt extends EvidenceSource {
 }
 export interface VerificationIncident extends EvidenceSource {
   path: string; kind: 'parallel' | 'runtime' | 'unresolved'; reason: string; affected_ids?: string[]
+  /** null means the new observer explicitly could not establish a safe candidate.
+   * Only pre-upgrade records omit this field on an unresolved addition. */
+  observation?: { ticket_id: string; assignment_id: string; sha256: string; bytes: number; object_id: string } | null
+  original?: { kind: 'unresolved'; reason: string }
+  peer?: {
+    ticket_id: string; assignment_id: string; plan_hash: string; sha256: string
+    artifact_id?: string; revision?: number
+    receipt_id?: string; object_id?: string; bytes?: number; observed_identity?: string
+    writes?: { ticket_id: string; assignment_id: string; item_id: string; at: string; sha256: string; bytes: number }[]
+  }
 }
 export interface StageConclusion {
   step_id: string; title: string; ticket_id: string
@@ -108,7 +120,34 @@ export interface DeliveryManifest {
 }
 /** In-memory lookup only. Neither an artifact claim nor serialized state authorizes a retest. */
 export const verifiedRevision = Symbol('verifiedRevision')
+export interface EvidenceReview {
+  id: string
+  receipt_id: string
+  ticket_id: string
+  assignment_id: string
+  plan_id: string
+  at: string
+  outcome: 'blocked' | 'historical' | 'supplement'
+  reason: string
+  commands: number
+  file_changes: number
+  through_seq: number
+  event_digest: string
+  receipt_digest: string
+}
+export interface DeliveryPreflight {
+  deliver: { available: boolean; reason?: string }
+  deliver_with_issues: { available: boolean; reason?: string }
+}
+export interface AcceptanceProgress {
+  completed: number; total: number
+  reported: number; accepted: number; required: number
+  pending_receipts: number; pending_current: number; pending_incidents: number
+  blocked_stages: number; delivered: boolean
+}
 export interface TaskDeliveryState {
+  evidence_reviews?: EvidenceReview[]
+  progress?: AcceptanceProgress
   [verifiedRevision]?: (version: DeliveryArtifact) => string | undefined
   artifacts: DeliveryArtifact[]; checks: DeliveryCheck[]; manifest?: DeliveryManifest; rejection?: string
   scenarios?: ScenarioResult[]

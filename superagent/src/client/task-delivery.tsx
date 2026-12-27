@@ -3,7 +3,8 @@ import { useState } from 'react'
 import { independentVerification, type TaskGroupDetail } from '../cluster/model.ts'
 import { currentEvidence } from '../cluster/continuity.ts'
 import { Button, Modal } from './controls.tsx'
-import { Message } from './cluster-actions.tsx'
+import { Message, useMutation } from './cluster-actions.tsx'
+import { useTaskLive } from './task-live.tsx'
 import type { DeliveryArtifact, MasterDecision, TaskDeliveryState } from '../cluster/delivery-model.ts'
 
 export function resultUrl(taskId: string, artifactId: string, action: 'preview' | 'download' | 'working', revision?: number, accepted = false) {
@@ -23,21 +24,88 @@ export function artifactLabel(state: TaskDeliveryState | undefined, id: string) 
   const artifact = state?.artifacts.find(a => a.id === id)
   return artifact ? `${artifact.name}（版本 ${artifact.revision}）` : id
 }
+const reviewLabels = { blocked: '复核受阻', historical: '已归档', supplement: '仅可独立补验' }
+
+/** Review only the displayed version. The host keeps the original receipts and decides what still needs verification. */
+function EvidenceReview({ detail }: { detail: TaskGroupDetail }) {
+  const { task, delivery, grant } = detail
+  const { reload } = useTaskLive(task.id)
+  const action = useMutation(reload)
+  const [result, setResult] = useState<{ version: number; text: string }>()
+  const pending = !!(delivery?.progress?.pending_receipts || delivery?.progress?.pending_incidents)
+  const available = pending && grant && grant.id === task.grant_id && !grant.revoked_at && !task.paused &&
+    !task.pending_revision && !task.draining_assignments?.length && !['queued', 'running'].includes(task.planning?.state ?? '')
+  function review() {
+    setResult(undefined)
+    void action.mutate('POST task-groups/:id/evidence-review', { id: task.id, body: { expected_version: task.version } }, next => {
+      const added = next.delivery?.evidence_reviews?.filter(row => !delivery?.evidence_reviews?.some(old => old.id === row.id)) ?? []
+      const resolved = delivery?.unresolved_incident_ids?.filter(id => next.delivery?.unresolved_incident_ids?.includes(id) === false) ?? []
+      const text = added.length || resolved.length
+        ? '新增 ' + added.length + ' 条回执复核记录，核实 ' + resolved.length + ' 条文件变化。'
+        : '未发现新的复核依据。'
+      setResult({ version: next.task.version, text })
+    })
+  }
+  return <>
+    {available && <>
+      <p>核对工具记录、文件归属和执行终态。保留原始报告，不会自动补验、交付或取消任务。</p>
+      <Button size="sm" variant="outline" disabled={action.busy} onClick={review}>{action.busy ? '正在复核…' : '复核验收证据'}</Button>
+    </>}
+    {result && task.version <= result.version && <Message>证据复核完成。{result.text}</Message>}
+    {action.error && <Message error>{action.error}</Message>}
+  </>
+}
+
 /** Shared host-owned summary for the task overview, task details and file results. */
 export function AcceptanceSummary({ detail, defaultOpen = true }: { detail: TaskGroupDetail; defaultOpen?: boolean }) {
   const state = detail.delivery, holds = detail.task.blocked_items ?? []
   const stages = state?.stages?.length ? state.stages : state?.manifest?.stages ?? []
   const events = state?.incidents?.filter(i => currentEvidence(detail.task, detail.plan?.hash ?? '', i)) ?? []
   const open = state?.unresolved_incident_ids ?? []
-  if (!stages.length && !holds.length && !events.length) return null
+  const progress = state?.progress, reviews = state?.evidence_reviews ?? []
+  if (!stages.length && !holds.length && !events.length && !reviews.length && !progress?.total && !progress?.pending_receipts) return null
   const stale = currentDeliveryArtifacts(state).some(unavailableFile)
   const scope = stale && state?.manifest ? '历史交付 · 当前版本待复核' :
     state?.manifest?.master_decision ? '总控决定' + decisionLabel(state.manifest.master_decision) :
     state?.manifest?.scope === 'engineering_candidate' ? '工程候选版本 · 尚待补验' :
-    state?.manifest?.scope === 'full' ? '完整验收版本' : state?.manifest ? '历史交付' : detail.task.stage === 'verifying' ? '待总控决定' : '尚未交付'
+    state?.manifest?.scope === 'full' ? '完整验收版本' : state?.manifest ? '历史交付' :
+    detail.task.stage === 'verifying' ? progress?.pending_current || open.length ? '交付暂未完成' : '待总控决定' : '尚未交付'
   const title = (id: string) => detail.plan?.steps.find(s => s.id === id)?.title ?? id
   return <details className="fc-card fc-acceptance" open={defaultOpen}>
-    <summary><strong>阶段验收 · {scope}</strong>{!!open.length && <span> · {open.length} 处待核查</span>}</summary>
+    <summary><strong>阶段验收 · {scope}</strong>{!!open.length && <span> · {open.length} 处待核查</span>}
+      {!!progress?.pending_receipts && <span> · {progress.pending_receipts} 份回执待复核</span>}</summary>
+    {progress && <div aria-label="验收与交付进度">
+      {!!progress.total && <p>工作项完成 {progress.completed}/{progress.total}</p>}
+      {!!progress.required && <>
+        <p>验证员报告通过 {progress.reported}/{progress.required} 个场景</p>
+        <p>宿主已采信 {progress.accepted}/{progress.required} 个场景的通过记录</p>
+        {progress.reported > progress.accepted && <p>未采信的通过记录不计入当前结论，不能据此判定功能测试失败。</p>}
+      </>}
+      {!!progress.blocked_stages && <p>受阻验收阶段 {progress.blocked_stages}/{stages.length}</p>}
+      {!!(progress.pending_receipts || progress.pending_incidents) && <p>
+        待复核回执 {progress.pending_receipts} 份（当前 {progress.pending_current} 份，历史 {progress.pending_receipts - progress.pending_current} 份）
+        · 待核查文件变化 {progress.pending_incidents} 条</p>}
+      <p><strong>{progress.delivered ? stale ? '历史版本已正式交付，当前文件需重新核查'
+        : state?.manifest?.master_decision?.action === 'deliver_with_issues' ? '已带已知问题交付' : '正式交付已完成'
+        : '正式交付未完成'}</strong></p>
+      {!state?.manifest && ['verifying', 'waiting_input'].includes(detail.task.stage) &&
+        <EvidenceReview key={detail.task.id} detail={detail} />}
+    </div>}
+    {!!reviews.length && <details><summary>验收回执复核记录 · {reviews.length} 条</summary>
+      {reviews.map(row => {
+        const historical = row.plan_id !== detail.task.plan_id || !detail.task.ticket_ids.includes(row.ticket_id) || row.outcome === 'historical' ||
+          reviews.findLast(item => item.receipt_id === row.receipt_id) !== row
+        return <section key={row.id}>
+          <strong>{historical ? '历史记录' : '当前计划'} · {reviewLabels[row.outcome]}</strong>
+          <p>{row.reason}</p>
+          <p>已核对命令 {row.commands} 次 · 文件操作 {row.file_changes} 次</p>
+          <small>{new Date(row.at).toLocaleString('zh-CN', { hour12: false })} · 工单 {row.ticket_id} · 尝试 {row.assignment_id}</small>
+          <details><summary>复核依据</summary>
+            <p>原始回执 {row.receipt_id} · 摘要 <code>{row.receipt_digest}</code></p>
+            <p>事件摘要 <code>{row.event_digest}</code></p>
+          </details>
+        </section>
+      })}</details>}
     {stages.map(stage => <section key={stage.ticket_id}>
       <strong>{stage.title} · {stageLabels[stage.conclusion]}</strong>
       <p>{stage.reason}{!state?.manifest?.master_decision && stage.next && ' · ' + stage.next}</p>
@@ -65,7 +133,8 @@ export function AcceptanceSummary({ detail, defaultOpen = true }: { detail: Task
       <p>恢复条件 {h.resume_when}</p></section>)}
     {!!events.length && <details><summary>验收期间的文件变化 · {events.length} 项</summary>
       {events.map(i => <p key={i.id}>{i.kind === 'parallel' ? '并行产出' : i.kind === 'runtime' ? '运行记录' :
-        open.includes(i.id) ? '待核查' : '已复核'} · {i.path} · {i.reason}</p>)}</details>}
+        open.includes(i.id) ? '待核查' : '已复核'} · {i.path} · {i.reason}
+        {i.original && <> · 原始记录 {i.original.reason}</>}</p>)}</details>}
   </details>
 }
 export function currentDeliveryArtifacts(state?: TaskDeliveryState): DeliveryArtifact[] {
@@ -97,9 +166,11 @@ export function DeliveryResults({ detail, compact = false, showAcceptance = true
   const stale = artifacts.some(unavailableFile)
   const reported = state.manifest?.verification === 'reported'
   const message = finished && stale ? '任务历史上已完成，当前文件已变更或移除，旧验收不适用于当前文件。'
+    : finished && decision?.action === 'deliver_with_issues' ? '已带已知问题交付。具体限制见总控交付决定和验收记录。'
     : state.manifest?.scope === 'engineering_candidate' ? '工程成果已有独立通过记录，待补验能力不在本次通过范围内。'
     : finished && reported ? '任务已完成，独立验收结果见各项记录。'
     : finished ? independent ? '以下成果已通过独立验收，任务已完成。' : '任务已完成 · 未独立验收。自检情况见工作报告。'
+    : state.progress?.pending_current || state.progress?.pending_incidents ? '成果已保存，验收证据待核查，正式交付未完成。'
     : detail.task.stage === 'verifying' ? '成果已保存，等待总控决定。'
     : !artifacts.length && state.artifacts.length ? '本轮尚未登记新成果，历史成果保留如下。'
     : independent ? '本轮已安排独立验收，尚未交付。' : '本轮计划未安排独立验收。'
@@ -115,9 +186,11 @@ export function DeliveryResults({ detail, compact = false, showAcceptance = true
     </section>}
     {showAcceptance && <AcceptanceSummary detail={detail} />}
     {state.receipts?.map(r => r.raw_report && <details key={r.id} className="fc-card">
-      <summary>原始验收报告 · {r.agent_id}{!current(r) || r.review_reason || r.inputs.some(input =>
-        !artifacts.some(a => a.id === input.artifact_id && a.sha256 === input.sha256 && a.revision === input.revision && !unavailableFile(a))) ? ' · 历史记录' : ''}</summary>
+      <summary>原始验收报告 · {r.agent_id}{!current(r) || r.inputs.some(input =>
+        !artifacts.some(a => a.id === input.artifact_id && a.sha256 === input.sha256 && a.revision === input.revision && !unavailableFile(a))) ? ' · 历史记录' : ''}
+        {r.review_reason && ' · 原始结论未采信'}</summary>
       <p>工单 {r.ticket_id} · 尝试 {r.assignment_id}</p>
+      {r.review_reason && <p>原始复核原因 {r.review_reason}</p>}
       <p className="fc-preserve">{r.raw_report.summary}</p>
       {r.inputs.map(input => <p key={input.artifact_id}>{artifactLabel(state, input.artifact_id)} · {input.sha256}</p>)}
       {r.raw_report.delivery && <details><summary>查看原始检查及证据</summary>
@@ -134,8 +207,9 @@ export function DeliveryResults({ detail, compact = false, showAcceptance = true
       {visibleScenarios.map(s => <details key={s.id}>
         <summary>
           <strong>{(current(s) && outcomes.get(s.item_id)) || s.method || s.item_id}</strong>
-          <span>{environments[s.environment]} · {s.cases} 个用例 · {status[s.status]}</span>
-          {!scenarios.has(s.id) && <span>未用于当前结论</span>}
+          <span>验证员报告 · {environments[s.environment]} · {s.cases} 个用例 · {status[s.status]}</span>
+          <span>{!scenarios.has(s.id) || s.review_reason ? '未用于当前结论' :
+            s.artifact_ids.some(id => artifacts.some(a => a.id === id && unavailableFile(a))) ? '历史结论' : '用于当前结论'}</span>
         </summary>
         <p>场景编号 {s.item_id}</p>
         <p>{s.agent_id} · {s.method}</p>
@@ -184,7 +258,8 @@ export function DeliveryResults({ detail, compact = false, showAcceptance = true
             {file && <a href={resultUrl(detail.task.id, artifact.id, 'working')} download={artifact.name}>下载当前工作版<span>（未验收）</span></a>}
           </div>
         </div>
-        {checks.map(item => <details key={item.id}><summary>验收记录 · {status[item.status]}{unavailable || item.review_reason ? '（历史记录，当前文件未沿用）' : selected.has(item.id) ? '' : '（未用于当前结论）'}</summary>
+        {checks.map(item => <details key={item.id}><summary>验收记录 · {status[item.status]}{unavailable ? '（历史记录，当前文件未沿用）'
+          : item.review_reason ? '（原始结论未采信）' : selected.has(item.id) ? '' : '（未用于当前结论）'}</summary>
           <p>验证成员 {item.agent_id} · 检查编号 {item.id}</p><p className="fc-preserve">方法 {item.method}</p><p className="fc-preserve">证据 {item.evidence}</p>
           {item.review_reason && <p>复核原因 {item.review_reason}</p>}
           {item.resolution && <p>复验说明 · {item.resolution}</p>}

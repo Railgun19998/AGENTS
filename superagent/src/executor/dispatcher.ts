@@ -1,6 +1,7 @@
 /** Local native execution: existing Engine/Assignment/Effects remain the authority. */
 import { randomUUID } from 'node:crypto'
 import { observeTools, unchangedProof, type RecoveryProof } from './tool-audit.ts'
+import { autoReviewMetadata, isAutoReview, receiptId } from './adapters/codex-tools.ts'
 import { workerDelegationTool } from './adapters/single-agent.ts'
 import { acceptanceText, independentVerification, type ExecutionDiagnostic, type NativeRecovery, type PlanStep, type TaskGroup } from '../cluster/model.ts'
 import { scratchArea } from './verify-scratch.ts'
@@ -47,14 +48,14 @@ import { TaskDelivery } from '../cluster/delivery.ts'
 import { reviewContinuation, workingEdits, type WorkingVersion } from '../cluster/working-version.ts'
 import { WorkerOutput as OUTPUT, workerSchema, parseWorkerResult } from '../cluster/worker-output.ts'
 import type { DeliveryOutput } from '../cluster/delivery-model.ts'
-import { classifyChanges, monitorInputs, type VerificationWindow, type Writer } from '../cluster/verification-window.ts'
+import { classifyChanges, monitorInputs, saveVerifierReportReviews, writtenReports, type VerificationWindow, type Writer } from '../cluster/verification-window.ts'
 import { verificationProtocol } from '../cluster/verification-protocol.ts'
 import { executionClock, ExecutionTimeout } from './execution-clock.ts'
 import { observeFileChanges, observeDeliveryFiles } from '../cluster/file-changes.ts'
 import { FileWriteCoordinator, HandoffFileError, projectFileScope, projectHostPath, writePaths, pathsOverlap, type FileClaim } from '../cluster/file-handoff.ts'
 import { canonical, fingerprint } from '../cluster/file-storage.ts'
 import { redactValue } from '../cluster/redaction.ts'
-import { validAnswers } from './adapters/user-questions.ts'
+import { checkedAnswers } from './adapters/user-questions.ts'
 import { progressReasoner, type ProgressBroadcast } from '../cluster/progress-broadcast.ts'
 import { progressTranslation } from '../cluster/translation.ts'
 
@@ -169,7 +170,7 @@ function toolAudit(scope: string, requestedThread?: string) {
         submission: (before || preflight) && tool_records_complete ? 'not_sent' : submission,
         side_effects: !tool_records_complete || facts.unsafe ? 'external_or_unknown' : facts.proof ? 'local_verifiable' : 'none' }
     },
-    finish: tools.finish, incompleteAcp: tools.incompleteAcp,
+    finish: tools.finish, incompleteAcp: tools.incompleteAcp, completedEdits: tools.completedEdits,
   }
 }
 
@@ -528,14 +529,14 @@ export class NativeDispatcher {
       // A host receipt follows actual runtime startup; it is not a model-generated acknowledgement.
       if (started)
         this.collaboration(ticketId, assignmentId, 'started', JSON.stringify({ type, ...data }, null, 2))
-      if (['item/started', 'item/completed', 'session.started', 'session.turn', 'session.permissions', 'session.diagnostic', 'native.tool', 'native.result', 'permission.rejected'].includes(type)) {
+      if (isAutoReview(type) || ['item/started', 'item/completed', 'session.started', 'session.turn', 'session.permissions', 'session.diagnostic', 'native.tool', 'native.result', 'permission.rejected'].includes(type)) {
         const group = this.store.cluster.groups.get(ticket.cluster.taskGroupId)!
         // Preserve full edit hints for the in-memory file monitor only. ACP
         // payloads can include file bodies, command output and model arguments.
         const publicData = type === 'native.tool' && assignment.native.runtime === 'antigravity_cli' && 'sessionUpdate' in data
           ? Object.fromEntries(['toolCallId', 'name', 'server', 'sessionUpdate', 'kind', 'status', 'result_type', 'thread_id', 'turn_id']
             .filter(key => typeof data[key] === 'string').map(key => [key, data[key]]))
-          : type === 'session.diagnostic' ? sessionDiagnostic(data) : data
+          : type === 'session.diagnostic' ? sessionDiagnostic(data) : isAutoReview(type) ? autoReviewMetadata(data) : data
         const safe = this.visible(publicData) as Record<string, unknown>
         // Full reasoning and host/account configuration are deliberately not copied to the public task record.
         if ((data.item as { type?: string } | undefined)?.type === 'reasoning') return
@@ -667,13 +668,15 @@ export class NativeDispatcher {
           throw new ClusterError(409, 'master_review_required', '问题尚未由总控整理，请等待总控处理。')
         if (pending.method === 'item/tool/requestUserInput' && request.decision === 'approve') {
           const questions = internal ? z.array(z.object({ id: z.string().min(1), question: z.string().min(1) })).min(1).parse(pending.params.questions) : pending.communication!.questions!
-          const ids = questions.map(item => item.id), answers = request.answers ?? {}
+          const ids = questions.map(item => item.id), answers = checkedAnswers(pending.params.questions, request.answers ?? {})
           if (internal && (new Set(ids).size !== ids.length || questions.some(q =>
             !/命令|路径|文件|目录|字段|接口|规范|测试|command|path|file|field|interface|convention|test/i.test(q.question) ||
             /授权|允许|批准|确认|凭据|密码|密钥|业务|风险|发布|删除|扩权|登录|偏好|需求|approve|permission|credential|password|confirm|publish|delete|secret|token/i.test(q.question))))
             throw new ClusterError(409, 'user_required', '该批问题需要交由用户决定。')
-          if (Object.keys(answers).length !== ids.length || ids.some(id => !answers[id]?.length) || !validAnswers(pending.params.questions, answers))
+          if (!answers || new Set(ids).size !== ids.length || Object.keys(answers).length !== ids.length ||
+            ids.some(id => !Object.hasOwn(answers, id) || (internal && !answers[id]?.length)))
             throw new ClusterError(400, 'invalid_answers', '请完整回答总控转达的问题。')
+          request.answers = answers
         }
         pending.answered_by = internal ? 'orchestrator' : 'user'
         pending.state = 'answered'; pending.response_key = identity.idempotency_key; pending.response_hash = hash; this.store.tickets.save(ticket)
@@ -925,6 +928,22 @@ export class NativeDispatcher {
     const finishWrites = () => {
       for (const finish of writes.splice(0)) finish()
     }
+    let auditSaved = false
+    const recordAudit = (facts: ReturnType<typeof audit.finish>, source: { thread_id?: string; turn_id?: string }, code?: string) => {
+      if (auditSaved) return
+      const { complete, denied, unsafe, issues } = facts
+      const failed = code || !complete || denied
+      const resume_when = failed ? '先核实本轮会话、工具与审批终态及文件影响。仅补验缺证项，未确认的操作不得重放。' : undefined
+      // Allow only host-bound IDs, counts and issue codes. No tool arguments, output, rationale or paths.
+      record('native.tool_audit', this.visible({
+        step_id: step.id, thread_id: receiptId(source.thread_id), turn_id: receiptId(source.turn_id),
+        complete: !failed, denied, unsafe, audit: facts.audit, resume_when,
+        issues: code ? [...issues, { event: 'verification.report', code, turn_id: receiptId(source.turn_id) }] : issues,
+        artifact_ids: verification?.inputs.map(file => file.id) ?? [],
+        item_ids: step.acceptance_items?.map(item => item.id) ?? [],
+      }, Infinity) as Record<string, unknown>)
+      auditSaved = true
+    }
     const saveRecovery = (error: unknown, workerReport = false) => {
       const observed = files?.finish()
       const facts = audit.finish(envelope, this.concurrentWrites.get(assignmentId)?.writer.own ?? [], observed)
@@ -998,6 +1017,10 @@ export class NativeDispatcher {
       }
       this.store.set('native-recovery:' + assignmentId, { ...recovery, proof: facts.proof })
       record('native.recovery', { ...recovery })
+      if (!workerReport && facts.issues.length) {
+        const source = this.store.tickets.get(ticketId)?.assignments.find(row => row.id === assignmentId)?.native
+        recordAudit(facts, source ?? {})
+      }
       return recovery
     }
     try {
@@ -1360,10 +1383,19 @@ export class NativeDispatcher {
       if (verification) {
         verification.report_state = output.state
         const receipts = audit.finish(envelope, own, changes)
-        if (!result.thread_id?.trim() || !result.turn_id?.trim() || !receipts.complete || receipts.denied ||
-          interruption && (!interruption.tool_records_complete || interruption.error_class !== 'unknown'
-            || interruption.side_effects === 'external_or_unknown'))
-          verification.review_reason = '会话、操作终态或副作用尚未核实，已保留原始检查，不放行或自动重试。'
+        const code = !result.thread_id?.trim() || !result.turn_id?.trim() ? 'session_missing'
+          : ticket.cluster.supplement?.round?.review_id && !receipts.audit.readonly && !receipts.audit.local && !receipts.audit.unknown
+            ? 'independent_observation_missing'
+          : interruption && (!interruption.tool_records_complete || interruption.error_class !== 'unknown'
+            || interruption.side_effects === 'external_or_unknown') ? 'interruption_unverified' : undefined
+        recordAudit(receipts, result, code)
+        if (code || !receipts.complete || receipts.denied) {
+          const reason = receipts.denied ? '授权已被拒绝' : code === 'session_missing' ? '会话或轮次编号缺失'
+            : code === 'independent_observation_missing' ? '独立补验缺少新的工具实测记录'
+            : receipts.issues.some(row => row.code.startsWith('review_')) ? '自动审批与工具调用的对应关系或终态尚未核实'
+            : '操作终态或副作用尚未核实'
+          verification.review_reason = reason + '，已保留原始检查，待独立复核，不自动重试。'
+        }
       }
       if (output.state !== 'ready') {
         reportDiagnostic = diagnostic(output.summary, '先核实报告、相关路径和已有操作，仅按当前授权和恢复资格处置。', true)
@@ -1428,6 +1460,10 @@ export class NativeDispatcher {
         }
         this.store.tickets.save(fresh)
         this.collaboration(ticketId, assignmentId, 'reply', summary, output.state, false, blocks)
+        if (verification && output.state === 'ready' && !verification.review_reason) {
+          for (const write of writtenReports(envelope, own, audit.completedEdits(), changes))
+            record('verification.report_written', { ...write, path: String(this.visible(write.path)) })
+        }
         this.engine.turnEnded(ticketId, assignmentId)
         this.engine.report(ticketId, { state: output.state, summary: savedSummary, ...(blocks ? { blocks } : {}) })
         if (output.state !== 'ready') this.blockGroup(group.id, ticketId, assignmentId, summary)
@@ -1441,6 +1477,13 @@ export class NativeDispatcher {
       })
       phase = 'scheduling'
       submission = undefined
+      // Whichever verifier finishes last can now reconcile the pair. An
+      // unavailable observation must not roll back a completed worker report.
+      if (verification && output.state === 'ready' && !verification.review_reason) {
+        try {
+          this.store.atomic(() => saveVerifierReportReviews(this.store, this.store.cluster.groups.get(group.id)!, new Date().toISOString(), true))
+        } catch { record('verification.parallel_review_failed', { code: 'report_evidence_unavailable' }) }
+      }
       this.fileReview.sync()
       if (output.state === 'ready') this.engine.dispatchTaskGroup(group.id)
       const scheduled = this.store.cluster.groups.get(group.id)

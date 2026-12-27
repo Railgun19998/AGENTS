@@ -4,6 +4,7 @@ import { z } from 'zod'
 export const UserQuestionSchema = z.object({
   id: z.string().min(1).max(256).refine(id => id.trim() === id && !Object.hasOwn(Object.prototype, id)),
   question: z.string().min(1).max(4000).refine(s => !!s.trim()),
+  optional: z.boolean().optional(), supplement_for: z.string().min(1).max(256).optional(),
   options: z.array(z.object({ label: z.string().min(1).max(4000), description: z.string().max(4000).optional() })).max(64).nullish(),
   multi_select: z.boolean().optional(), allow_custom: z.boolean().optional(), isOther: z.boolean().optional(),
   limits: z.object({ type: z.enum(['array', 'string', 'integer', 'number']),
@@ -16,6 +17,7 @@ export type AskUser = (questions: UserQuestion[]) => Promise<{ answers: Record<s
 
 /** Apply the same limits before submitting a draft and before settling a pending request. */
 export function answerError(q: UserQuestion, values: string[]) {
+  if (q.optional && values?.length === 0) return
   if (!values?.length || values.some(v => !v.trim())) return '请填写答案。'
   if (values.length > 64) return '每题最多可提交 64 项，请减少选项或清空自填内容。'
   if (values.some(v => v.length > 4000)) return '单项回答不能超过 4000 字。'
@@ -34,11 +36,20 @@ export function answerError(q: UserQuestion, values: string[]) {
   if (max != null && n > max) return type === 'array' ? `最多选择 ${max} 项。` : type === 'string' ? `最多填写 ${max} 字。` : `请输入不大于 ${max} 的数。`
 }
 
-/** Validate exactly the displayed batch before completing a live request. */
-export function validAnswers(originals: unknown, answers: Record<string, string[]>) {
+/** Keep an explicit empty list for a skipped field. An empty answer map means cancellation on the native bridge. */
+export function checkedAnswers(originals: unknown, answers: Record<string, string[]>) {
   const batch = UserQuestionsSchema.safeParse(originals)
-  if (!batch.success || Object.keys(answers).length !== batch.data.length) return false
-  return batch.data.every(q => Object.hasOwn(answers, q.id) && !answerError(q, answers[q.id]!))
+  if (!batch.success || Object.keys(answers).some(id => !batch.data.some(q => q.id === id))) return
+  const result: Record<string, string[]> = {}
+  for (const q of batch.data) {
+    const values = Object.hasOwn(answers, q.id) ? answers[q.id] : []
+    if (!Array.isArray(values) || values.some(v => typeof v !== 'string') || answerError(q, values)) return
+    result[q.id] = values
+  }
+  return result
+}
+export function validAnswers(originals: unknown, answers: Record<string, string[]>) {
+  return !!checkedAnswers(originals, answers)
 }
 
 /** App Server wraps each answer, chat sessions use the flat representation. */

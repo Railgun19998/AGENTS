@@ -39,8 +39,8 @@ const EVENTS: Record<string, string> = { 'planning.queued': '已收到指令', '
   'revision.proposed': '主计划修订待确认', 'revision.cancelled': '已放弃本次修订，保留原计划',
   'revision.expired': '修订确认已失效，保留原计划',
   'revision.rejected': '本次修订已拒绝，保留原计划', 'revision.applied': '主计划修订已生效', 'execution.rework': '已安排返工',
-  'execution.blocked': '执行启动检查受阻', 'orchestrator.notice_failed': '总控故障说明暂不可用',
-  'approval.approved': '已确认阶段', 'approval.rejected': '已退回修改', 'task.cancelling': '正在终止任务', 'task.cancelled': '已终止任务并撤销授权' }
+  'execution.blocked': '执行启动检查受阻', 'orchestrator.notice_failed': '总控未能完成本轮汇报',
+  'approval.approved': '已确认阶段', 'approval.rejected': '已退回修改', 'task.cancelling': '正在取消任务', 'task.cancelled': '已取消任务并撤销授权，未交付' }
 export function orchestratorName(profiles?: readonly AgentProfile[]): string {
   return profiles?.find(profile => profile.id === 'orchestrator')?.name.trim() || roleName('orchestrator')
 }
@@ -55,10 +55,10 @@ export function assistantChatMessage(message: AssistantMessage): ChatMessage {
     status: message.state === 'interrupted' ? '答复生成已中断，已产生正文保留' : undefined }
 }
 const MESSAGE_STATE = { queued: messageLabels.queued, running: '总控正在处理', replied: '总控已回复', failed: '总控回复失败', unknown: messageLabels.unknown, cancelled: '已停止处理', steering: messageLabels.steering, steered: '已转为引导', withdrawn: messageLabels.withdrawn }
-const CONTROL_STATE = { dispatch_verification: '已按原授权申请独立补验', replan: '已提交计划调整请求', resume: '已通过原授权校验并提交恢复',
+const CONTROL_STATE = { review_evidence: '宿主已核对验收记录', dispatch_verification: '已按原授权申请独立补验', replan: '已提交计划调整请求', resume: '已通过原授权校验并提交恢复',
   deliver: '总控决定正式交付', deliver_with_issues: '总控决定带已知问题交付', rework_steps: '总控已指定返工工作项',
   approve_plan_and_execution: '已确认计划与执行范围并提交执行',
-  pause: '已暂停任务，保留原计划与授权', stop: '已提交终止任务', approve_plan: '已确认当前计划', approve_execution: '已确认当前执行范围',
+  pause: '已暂停任务，保留原计划与授权', stop: '已请求取消任务，撤销授权后不再交付', approve_plan: '已确认当前计划', approve_execution: '已确认当前执行范围',
   reject_plan: '已退回当前计划', reject_execution: '已退回当前执行范围', approve_delivery: '已确认交付并完成任务', reject_delivery: '已退回交付，等待修改要求' }
 function original(entry: MemoryEntry, profiles: readonly AgentProfile[], content = entry.content): ChatMessage | undefined {
   if (entry.scope || !(entry.kind.startsWith('user.') || entry.kind === 'plan' || entry.kind === 'agent.reply' && entry.role === 'orchestrator')) return
@@ -223,7 +223,7 @@ function eventMessages(event: ClusterEvent, profiles: AgentProfile[], images: Re
     const rejection = message.control_rejection, host = rejection?.host_receipt
     const delivery = qqDeliveryLabel(message.qq?.delivery)
     const replyStatus = rejection
-      ? ['未恢复执行', !host && !message.reply?.includes(rejection.reason) && rejection.reason, delivery].filter(Boolean).join(' · ')
+      ? [rejection.action === 'resume' ? '未恢复执行' : '交付暂未完成', !host && !message.reply?.includes(rejection.reason) && rejection.reason, delivery].filter(Boolean).join(' · ')
       : message.control?.action === 'resume' && message.control.review_ticket_ids?.length
       ? ['已解除暂停，未派发工作。请在计划详情中逐项核对并接续。', delivery].filter(Boolean).join(' · ')
       : message.control?.action === 'resume' && message.control.fresh_ticket_ids?.length
@@ -281,7 +281,7 @@ function eventMessages(event: ClusterEvent, profiles: AgentProfile[], images: Re
     + (diagnostic.name ? ' · ' + diagnostic.name : '') + (diagnostic.code ? ' · ' + diagnostic.code : '') : ''
   const text = event.type === 'orchestrator.notice_failed' && data.source === 'delivery.completed' && typeof data.reason === 'string'
     ? data.reason : ['execution.blocked', 'orchestrator.notice_failed'].includes(event.type)
-    ? (typeof data.reason === 'string' ? `${EVENTS[event.type]}：${data.reason}` : `${EVENTS[event.type]}，请查看任务阻塞原因。`)
+    ? (typeof data.reason === 'string' ? `${typeof data.category === 'string' ? data.category : EVENTS[event.type]}：${data.reason}` : `${EVENTS[event.type]}，请查看任务阻塞原因。`)
     : event.type === 'planning.failed' && data.revision === true
     ? '修订失败，原计划仍然有效。' + (data.reason ?? '') + failureDetails
     : event.type === 'planning.failed' && typeof data.reason === 'string'

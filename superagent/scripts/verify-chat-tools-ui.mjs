@@ -57,7 +57,7 @@ try {
   request.id = 'synthetic-question'; request.method = 'item/tool/requestUserInput'; request.params = { questions: [{ id: 'q1', question: '选择哪个合成结果？', options: [{ label: 'First' }, { label: 'Second' }] }] }
   tools = { requests: [request], events: [] }
   await page.getByRole('heading', { name: '总控需要补充信息', exact: true }).waitFor()
-  await page.getByLabel('选择哪个合成结果？').selectOption('First')
+  await page.getByRole('dialog', { name: '总控需要补充信息' }).getByRole('radio', { name: 'First' }).check()
   await page.getByRole('button', { name: '提交答复', exact: true }).click()
   await page.getByText('已收到你的选择。', { exact: true }).waitFor()
   assert.equal(answerCount, 2); evidence.approval_and_question = true; evidence.passed = true
