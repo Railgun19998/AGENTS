@@ -1,3 +1,4 @@
+import { textFileApi } from './fixtures/file-api.ts'
 import { afterEach, expect, it, vi } from 'vitest'
 import { writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -92,6 +93,7 @@ it('rechecks the invitation before accepting a cached answer and never repeats a
     return { ...done(), output: { response: { action: 'project_read', path: 'fixture.txt', start_line: 1, lines: 3 } } }
   })
   const id = review(run, () => invalid)
+  textFileApi(host.store, { run }, ['planner'])
   const directory = dirname(host.store.path)
   writeFileSync(join(directory, 'fixture.txt'), 'test')
   host.store.cluster.projects.save({ ...host.store.cluster.projects.get(project_id)!, working_directory: directory })

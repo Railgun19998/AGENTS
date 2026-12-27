@@ -96,6 +96,8 @@ export interface NativeSession {
   read_paths?: string[]
   /** Planning/discussion cannot escalate to writes or business execution. */
   purpose?: 'master_readonly'
+  /** Bound only to an authorized investigation. Never inherited by chat or a work item. */
+  readonly_commands?: true
   /** Host-owned file observation is finalized even when the native call fails. */
   finish_files?: () => import('../../cluster/file-changes.ts').FileChangeSummary | undefined
   /** Chat/readonly profile selector. Also determines the native refusal envelope. */
@@ -103,10 +105,12 @@ export interface NativeSession {
   /** Host-only dispatch policy. Keep the approved worker binding, profile and output protocol. */
   formal_worker?: true
   /** Only the host binds executable tools. No serialized callbacks, model-chosen grants or ambient authority. */
+  /** A transport without dynamic tools still needs a versioned, non-executable scope identity. */
+  investigation_policy?: string
   investigation_tools?: import('../../cluster/investigation-tools.ts').InvestigationTools
-  /** Scoped AGY profiles retain native read_file and use MCP only for unavailable directory/search operations. */
-  agy_search?: true
-  agy_lookup?: import('../../cluster/investigation-tools.ts').InvestigationTools
+  /** Native policy callbacks carry no project contents. */
+  dsh_files?: import('../../cluster/investigation-tools.ts').InvestigationTools['dsh']
+  agy_read?: import('../../cluster/investigation-tools.ts').InvestigationTools['nativeRead']
   /** Explicit API text-only model, scoped to this chat turn or approved work attempt. */
   compatibility_read?: import('../../cluster/investigation-tools.ts').InvestigationTools
   /** Historical approval metadata for binding and recovery only. No executable child control. */
@@ -176,7 +180,7 @@ export function nativeRuleIdentity(configuration?: ReasoningConfiguration, sessi
     runtime: configuration?.agent.runtime, path: configuration?.runtime.path, agent: configuration?.agent.id,
     model: configuration?.agent.model || configuration?.runtime.model, directory: session?.directory, environment: session?.environment,
     read_only: session?.read_only, permission_mode: session?.permission_mode, network_access: session?.network_access, no_subagents: session?.no_subagents,
-    tools: session?.investigation_tools?.identity ?? session?.agy_lookup?.identity }
+    tools: session?.investigation_tools?.identity ?? session?.investigation_policy ?? session?.compatibility_read?.identity ?? (session?.agy_read ? 'agy-pin' : session?.dsh_files ? 'dsh-pin' : undefined) }
 }
 type PromptConfiguration = ReasoningConfiguration & { [promptDeliveryKey]?: NativePromptDelivery }
 export function trackNativePrompt(configuration: ReasoningConfiguration, delivery: NativePromptDelivery) {

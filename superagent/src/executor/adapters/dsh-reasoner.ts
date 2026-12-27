@@ -12,6 +12,8 @@ import type { AgentRole } from '../../cluster/model.ts'
 import type { ReasoningConfiguration, RuntimeConfiguration, RuntimeModels } from '../../cluster/configuration-model.ts'
 import { runtimeEnvironment } from '../../cluster/network.ts'
 import { HarnessTools, dshPackagePath, dshPlugin, mountDsh, mountDshQuestions } from './dsh-runtime.ts'
+import { dshFileLeases, dshFileRequest, dshHostTools, dshReadPreset, dshReads } from './dsh-files.ts'
+import { dshCommandAvailable } from './dsh-command.ts'
 import { UserQuestionsSchema } from './user-questions.ts'
 import { agentInstructions, HOST_ACTION_TEXT_INSTRUCTIONS } from './agent-instructions.ts'
 import { executionInstructions, recordWorkerTool, stopOwnedProcess, unverifiedWorkerReady, type NativeSession } from './native-session.ts'
@@ -22,7 +24,7 @@ import { GuidanceInbox, guidanceAccepted, type GuidanceInput } from './guidance-
 import { attachmentText, rejectImages } from '../../cluster/attachments.ts'
 import { disjointTokens } from '../../cluster/token-usage.ts'
 import { SINGLE_AGENT_INSTRUCTIONS } from './single-agent.ts'
-import { investigationCapability, markInvestigation } from '../../cluster/investigation-tools.ts'
+import { commandPurpose, investigationCapability, markInvestigation } from '../../cluster/investigation-tools.ts'
 import { formattedRun } from './output-format.ts'
 import { runtimeTimeout } from '../execution-clock.ts'
 import { visibleText } from './visible-output.ts'
@@ -30,6 +32,12 @@ import { redactValue } from '../../cluster/redaction.ts'
 import { createProgressBroadcast, reportAssistantText, reportProgress } from '../../cluster/progress-broadcast.ts'
 
 const PROVIDER = 'deepseek-official' // Official Harness route ID, not a model name.
+function checkCommandScope(config?: ReasoningConfiguration, session?: NativeSession) {
+  const tools = session?.investigation_tools
+  if ((tools?.command || tools?.commandAsync) && (config?.agent.runtime !== 'dsh' || !commandPurpose(config) || !dshCommandAvailable(session))) {
+    throw new Error('DSH 只读命令与本次接入或任务用途不匹配。')
+  }
+}
 function checkHost(runtime: RuntimeConfiguration) {
   if (runtime.path && resolve(runtime.path) !== resolve(dshPackagePath)) throw new Error('DSH 当前工作台使用项目内官方宿主；自定义外部可执行入口尚未支持，请核对接入路径。')
 }
@@ -65,6 +73,7 @@ export class DshInProcess implements Reasoner {
   constructor(private readonly options: { apiKey: (runtime: RuntimeConfiguration) => string | undefined; sessionsDirectory?: string; timeout_ms?: number }) {}
   async run(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal,
     configuration?: ReasoningConfiguration, session?: NativeSession, observe?: Parameters<Reasoner['run']>[6]): Promise<ReasoningResult> {
+    checkCommandScope(configuration, session)
     const proof = { tools: 0 }
     const result = await formattedRun(schema, signal, runtimeTimeout(session, this.options.timeout_ms, session ? 30 * 60000 : 90000), configuration, session,
       abort => this.runRaw(role, input, schema, abort, configuration, session, observe, proof),
@@ -159,23 +168,35 @@ export class DshInProcess implements Reasoner {
       })
       ctx.on('tools/result', (exec, result) => {
         session?.activity?.('progress')
-        bytes += JSON.stringify(result).length
-        if (bytes > 2 * 1024 * 1024) { failure = new Error('DSH 工具结果超过限制'); stop() }
         const value = (result as any).value
-        if (proof && exec.name !== 'ask_user_question' && !result.isError && !value?.timedOut && !value?.aborted && (value?.exitCode === undefined || value.exitCode === 0)) proof.tools++
+        const success = !combined.aborted && !result.isError && !value?.timedOut && !value?.aborted && (value?.exitCode === undefined || value.exitCode === 0)
+        const size = JSON.stringify(result).length
+        const nativeRead = dshReads.has(exec.name) || exec.name === 'pwsh' && dshCommandAvailable(session)
+        if (!success || !nativeRead) bytes += size
+        if (Math.max(size, bytes) > 2 * 1024 * 1024) { failure = new Error('DSH 工具结果超过限制'); stop() }
+        if (proof && exec.name !== 'ask_user_question' && success) proof.tools++
+        // Successful native reads are governed by DSH's own windows and
+        // compaction. Failed/no-tool steps still consume the loop guard.
+        if (success && nativeRead) steps = Math.max(0, steps - 1)
         session?.event('native.tool', safe({ call_id: exec.callId, name: exec.name,
           status: combined.aborted ? 'cancelled' : result.isError || value?.timedOut || value?.aborted || value?.exitCode ? 'failed' : 'completed',
-          ...session.investigation_tools ? {} : { result: JSON.stringify(safe(result)).slice(0, 48000) } }), handle?.agent.id)
+          ...session.investigation_tools ? exec.name === 'read' && success && value?.lines?.length ? {
+            first_line: value.lines[0].number, last_line: value.lines.at(-1).number,
+            line_truncated: value.lines.some((line: { text: string }) => /\.\.\. \(line truncated to \d+ chars\)$/.test(line.text)),
+          } : {} : { result: JSON.stringify(safe(result)).slice(0, 48000) } }), handle?.agent.id)
       })
       const maxTokens = !session && configuration?.auxiliary_instruction ? configuration.auxiliary_output_tokens ?? 16384 : 16384
       const options = { agentOptions: { provider: PROVIDER, model, maxTokens,
         ...agent?.reasoning_effort ? { reasoningEffort: ReasoningEffortId(agent.reasoning_effort) } : {} }, signal: combined }
       const resumed = session?.resumed_thread ?? configuration?.text_session?.id
+      const agentPreset = dshReadPreset(session, ctx)
       handle = resumed ? await ctx.agents.resume({ ...options, resumeSessionId: resumed as SessionId })
-        : await ctx.agents.create({ ...options, sessionId: `workbench-${randomUUID()}` as SessionId, meta: { cwd: session?.directory ?? resolve('.local-cluster/planning') } })
+        : await ctx.agents.create({ ...options, sessionId: `workbench-${randomUUID()}` as SessionId,
+          meta: { cwd: session?.directory ?? resolve('.local-cluster/planning'), ...agentPreset ? { agentPreset } : {} } })
       combined.throwIfAborted()
       const native = handle.agent
-      if (resumed && native.id !== resumed) throw new Error('DSH 未恢复指定的原生会话。')
+      if (resumed && (native.id !== resumed || native.session.header.agentPreset !== agentPreset ||
+        session && native.session.header.cwd !== session.directory)) throw new Error('DSH 未恢复匹配的原生会话和工具配置。')
       session?.event('session.started', { thread_id: native.id })
       if (!session) configuration?.text_session?.started?.(native.id)
       const beforeSequence = native.session.snapshotEvents().at(-1)?.seq ?? 0
@@ -284,13 +305,15 @@ export class DshReasoner implements Reasoner {
     configuration?: ReasoningConfiguration, session?: NativeSession, observe?: Parameters<Reasoner['run']>[6]): Promise<ReasoningResult> {
     signal.throwIfAborted()
     if (!configuration) throw new Error('DSH 缺少接入配置')
+    checkCommandScope(configuration, session)
     rejectImages(configuration.attachments, 'DSH')
     checkHost(configuration.runtime)
     const source = import.meta.url.endsWith('.ts')
     const key = this.options.apiKey(configuration.runtime)
     const ask = !configuration.auxiliary_instruction && !session?.formal_worker && !session?.peer_answer ? configuration.ask_user : undefined
     const runId = randomUUID()
-    const lease = await useNativeRuntime(configuration, 'dsh', [this.options.sessionsDirectory, key],
+    const lease = await useNativeRuntime(configuration, 'dsh', [this.options.sessionsDirectory, key, 'native-files-v1',
+      !!session?.dsh_files, session?.investigation_tools?.identity, session?.environment],
       signal, session?.resumed_thread ?? configuration.text_session?.id, () => {
       const child = fork(fileURLToPath(new URL(source ? './dsh-worker.ts' : './dsh-worker.js', import.meta.url)), [], {
         execArgv: source ? ['--experimental-transform-types'] : [], ...{ windowsHide: true }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
@@ -317,6 +340,12 @@ export class DshReasoner implements Reasoner {
     let ended = false, retain = false, completedTool = false
     let receive!: (message: any) => void, onError!: () => void, onClose!: () => void
     let result: ReasoningResult | undefined, failure: Error | undefined, kill: ReturnType<typeof setTimeout> | undefined
+    const command = dshCommandAvailable(session) ? session?.investigation_tools?.command : undefined
+    const files = dshFileLeases(session?.purpose ? session.investigation_tools?.dsh : session?.dsh_files, () => {
+      if (ended || failure || !child.connected || !session) throw new Error('DSH 文件请求已失效。')
+      signal.throwIfAborted()
+      session.assertWork?.()
+    }, command)
     const steering = new Map<string, ReturnType<typeof dshReceipt>>()
     let activeTurn: DshTurn | undefined, unconfirmedAtClose = false
     const closeSteering = () => {
@@ -365,11 +394,14 @@ export class DshReasoner implements Reasoner {
             else if (message.type === 'request' && (session || ask)) {
               const investigate = message.method === 'agents/investigate'
               const bundle = session?.investigation_tools
-              const action = ask && message.method === 'item/tool/requestUserInput'
+              const action = message.method === dshFileRequest
+                ? message.runId === runId && session ? files.request(message.params) : Promise.reject(new Error('DSH 文件请求已失效。'))
+                : ask && message.method === 'item/tool/requestUserInput'
                 ? message.runId === runId && !signal.aborted && !failure ? ask(UserQuestionsSchema.parse(message.params?.questions))
                   : Promise.reject(new Error('本轮提问已失效。'))
                 : investigate
-                ? bundle && message.runId === runId && !signal.aborted && !failure &&
+                  ? bundle && message.runId === runId && !signal.aborted && !failure && dshHostTools.has(message.params?.name) &&
+                    (message.params.name !== 'planning_web_search' || session?.network_access) &&
                     bundle.definitions.some(tool => tool.name === message.params?.name)
                   ? bundle.execute(message.params.name, message.params.args, message.params.owner) : Promise.reject(new Error('调查工具未获准。'))
                 : session ? session.request(message.method, message.params) : Promise.reject(new Error('未授权的原生请求。'))
@@ -421,7 +453,12 @@ export class DshReasoner implements Reasoner {
         text_session: configuration.text_session ? { id: configuration.text_session.id, key: configuration.text_session.key } : undefined },
         key, sessionsDirectory: this.options.sessionsDirectory, timeout_ms: this.options.timeout_ms, timedWorker: !!session?.activity,
         ...session ? { session: { peer_answer: session.peer_answer, directory: session.directory, read_only: session.read_only, network_access: session.network_access, permission_mode: session.permission_mode, resumed_thread: session.resumed_thread, environment: session.environment, no_subagents: session.no_subagents, formal_worker: session.formal_worker, purpose: session.purpose, read_paths: session.read_paths, scope_id: session.scope_id, worker_tools: session.worker_tools,
-          investigation_tools: session.investigation_tools && { identity: session.investigation_tools.identity, definitions: session.investigation_tools.definitions } } } : {},
+          dsh_files: !!session.dsh_files,
+          readonly_commands: command ? true : undefined,
+          investigation_tools: session.investigation_tools && { identity: session.investigation_tools.identity, dsh: !!session.investigation_tools.dsh,
+            command: !!command,
+            dsh_tools: session.investigation_tools.dsh_tools,
+            definitions: session.investigation_tools.definitions.filter(tool => dshHostTools.has(tool.name) && (tool.name !== 'planning_web_search' || session.network_access)) } } } : {},
       }, error => { if (error && !ended) { failure = new Error('DSH 启动请求未确认送达，没有自动重发。'); stop() } })
       const answer = await completed
       if (!failure && !signal.aborted && completedTool) recordWorkerTool(session, true)
@@ -430,6 +467,7 @@ export class DshReasoner implements Reasoner {
     } finally {
       ended = true
       child.off('message', receive).off('error', onError).off('close', onClose)
+      await files.close()
       closeSteering()
       clearTimeout(timer); clearTimeout(kill); signal.removeEventListener('abort', stop)
       try { observe?.(undefined) } finally { await lease.release(retain ? result?.thread_id : undefined) }

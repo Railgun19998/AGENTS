@@ -1,3 +1,4 @@
+import { NativeCli } from '../src/executor/adapters/cli-native.ts'
 /** Meeting room incremental context delta: unit, persistent-session recovery, end-to-end Meetings, and 1/5/10/20 round payload comparison. */
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -324,7 +325,7 @@ describe('Meetings end-to-end dual-speaker delta & provider_api fallback', () =>
       const ctx = JSON.parse(input)
       calls.push({ role, input: ctx })
       if (role === 'orchestrator' && calls.filter(c => c.role === 'orchestrator').length === 1) {
-        return { thread_id: 'th-master', turn_id: 't1', output: { response: { action: 'project_read', path: 'note.md', start_line: 1, lines: 20 } } }
+        return { thread_id: 'th-master', turn_id: 't1', output: { response: { action: 'project_snapshot', path: 'note.md' } } }
       }
       if (role === 'orchestrator' && calls.filter(c => c.role === 'orchestrator').length === 2) {
         return { thread_id: 'th-master', turn_id: 't1b', output: { response: { text: '总控初稿', next: 'peer', draft: '初版草稿' } } }
@@ -339,6 +340,15 @@ describe('Meetings end-to-end dual-speaker delta & provider_api fallback', () =>
       return { thread_id: 'th-master', turn_id: 't3', output: { text: '总控定稿', next: 'ready', draft: '初版草稿' } }
     })
     const host = clusterHost({ run })
+    // A mock cannot claim an isolated Codex resident. Test native resume on a persistent CLI profile.
+    const settings = new ClusterSettings(host.store)
+    for (const entry of settings.read().agents.filter(row => ['orchestrator', 'planner'].includes(row.id))) {
+      const { id, version, ...fields } = entry
+      settings.saveAgent(id, { ...fields, runtime: 'claude_cli', expected_version: version },
+        { actor: 'local-owner', idempotency_key: crypto.randomUUID() })
+    }
+    const cli = vi.spyOn(NativeCli.prototype, 'run').mockImplementation(run)
+    cleanup.push(async () => { cli.mockRestore() })
     const dir = mkdtempSync(join(resolve('.cache'), 'meeting-delta-e2e-'))
     mkdirSync(dir, { recursive: true })
     writeFileSync(join(dir, 'note.md'), '# hello\n', 'utf8')
@@ -346,7 +356,7 @@ describe('Meetings end-to-end dual-speaker delta & provider_api fallback', () =>
     host.store.cluster.projects.save({ ...project, working_directory: dir })
     cleanup.push(async () => { await host.orchestrator.closeAndDrain(); host.close(); rmSync(dir, { recursive: true, force: true }) })
 
-    const res = await host.request('POST', 'meetings', { project_id: 'fixture-project', text: '讨论增量上下文' }, { 'idempotency-key': 'start-e2e' })
+    const res = await host.request('POST', 'meetings', { project_id: 'fixture-project', text: '固定 note.md 原件证据并讨论增量上下文' }, { 'idempotency-key': 'start-e2e' })
     expect(res.status).toBe(200)
     await vi.waitFor(() => expect(host.orchestrator.meetings.get(res.body.id, 'local-owner').state).not.toBe('discussing'))
     const done = host.orchestrator.meetings.get(res.body.id, 'local-owner')

@@ -626,7 +626,7 @@ export class Conversations {
           return review.decision === 'approve' && review.risk !== 'high'
         } : undefined, { network_access: networkAccess, runtime: master.runtime })
       finishFiles = native.finish_files
-      if (isApiRuntime(master.runtime) || native.agy_search) bindProjectCompatibility(this.store, chat, native, reasoning(), signal, settings.providerSecrets())
+      bindProjectCompatibility(this.store, chat, native, reasoning(), signal, settings.providerSecrets())
       const window = isApiRuntime(master.runtime) ? chatWindow(context) : undefined
       const history = new ProjectHistory(this.store, projectMemory), historyResults: { request: unknown; result: unknown }[] = []
       const skillResults: { request: unknown; result: unknown }[] = []

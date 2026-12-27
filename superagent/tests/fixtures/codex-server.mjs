@@ -64,10 +64,10 @@ createInterface({ input: process.stdin }).on('line', line => {
     }
     if (scenario === 'planning-host-action') {
       const variants = params.outputSchema?.properties?.response?.anyOf
-      if (!['project_read', 'planning_web_search'].every(action => variants?.some(branch => branch.properties?.action?.const === action))
+      if (JSON.stringify(variants).includes('project_read') || !['planning_web_search'].every(action => variants?.some(branch => branch.properties?.action?.const === action))
         || params.effort !== 'high') { send({ id, error: { code: -32031 } }); return }
       const action = params.input[0].text.includes('"phase":"web"') ? { action: 'planning_web_search', query: 'public docs' }
-        : { action: 'project_read', path: 'README.md', start_line: 1, lines: 10 }
+        : { action: 'planning_web_search', query: 'initial reference' }
       send({ id, result: { turn: { id: 'turn-test' } } })
       send({ method: 'turn/completed', params: { threadId: 'thread-test', turn: { id: 'turn-test', status: 'completed', items: [
         { id: 'answer', type: 'agentMessage', phase: 'final_answer', text: JSON.stringify({ response: action }) }] } } }); return

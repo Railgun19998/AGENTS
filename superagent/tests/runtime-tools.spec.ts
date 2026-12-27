@@ -184,7 +184,8 @@ it('enforces read-only, canonical directory boundaries, secret paths and offline
     ['pwsh', { description: 'Escalation', command: 'echo denied', sandbox_permissions: 'danger-full-access' }],
   ] as [string, object][]) expect((await tools.execute(name, name, args)).isError).toBe(true)
   expect(existsSync(join(directory, 'no.txt'))).toBe(false)
-  expect((await tools.execute('list', 'list_directory', { path: '.' })).isError).toBe(false)
+  expect((await tools.execute('list', 'list_directory', { path: '.' })).isError).toBe(true)
+  expect((await tools.execute('discover', 'glob', { pattern: '*', path: '.' })).isError).toBe(false)
 })
 it('proves the actual Windows command sandbox denies a sibling write outside the writable root', async () => {
   const { directory, root } = workspace(), tools = await registry(session(directory))
@@ -228,7 +229,7 @@ it('requires a real API tool for wrapped ready and shares its receipt only acros
   await expect(run({ ...scope, worker_tools: { scope_id: 'first' } })).rejects.toThrow('没有成功执行')
   expect((scope.event as any).mock.calls.filter(([type, data]: any[]) => type === 'native.tool' && data.status === 'completed')).toHaveLength(1)
 })
-it('removes a synthetic host credential from canonical tool values before provider receipts and public events', async () => {
+it.each(['project', 'exact-input'])('denies a secret-bearing project source and redacts separately granted originals before API receipts and events (%s)', async mode => {
   const { directory } = workspace(), secret = 'fixture-credential-never-returned', scope = session(directory)
   writeFileSync(join(directory, 'input.txt'), secret)
   const requests: any[] = []
@@ -236,13 +237,18 @@ it('removes a synthetic host credential from canonical tool values before provid
     requests.push(body)
     return requests.length === 2 ? completion(1) : completion(0, ['read', { file_path: 'input.txt' }])
   })
-  await new ProviderReasoner({ apiKey: () => secret }).run('executor', '', {}, new AbortController().signal, config(url), scope)
+  if (mode === 'exact-input') scope.read_paths = [join(directory, 'input.txt')]
+  const run = new ProviderReasoner({ apiKey: () => secret }).run('executor', '', {}, new AbortController().signal, config(url), scope)
+  if (mode === 'project') await expect(run).rejects.toThrow('没有成功执行任何工具')
+  else await run
   expect(requests).toHaveLength(2)
   expect(JSON.stringify(requests).includes(secret)).toBe(false)
-  expect(requests[1].messages.at(-1)).toMatchObject({ role: 'tool', tool_call_id: 'call-0', content: expect.stringContaining('[REDACTED]') })
+  expect(requests[1].messages.at(-1)).toMatchObject({ role: 'tool', tool_call_id: 'call-0',
+    content: expect.stringContaining(mode === 'project' ? '"isError":true' : '[REDACTED]') })
   const events = vi.mocked(scope.event).mock.calls
   expect(JSON.stringify(events).includes(secret)).toBe(false)
-  expect(events.find(([type, data]) => type === 'native.tool' && data.status === 'completed')?.[1].result).toContain('[REDACTED]')
+  if (mode === 'project') expect(events.find(([type, data]) => type === 'native.tool' && data.status === 'failed')).toBeDefined()
+  else expect(events.find(([type, data]) => type === 'native.tool' && data.status === 'completed')?.[1].result).toContain('[REDACTED]')
   expect(readFileSync(join(directory, 'input.txt'), 'utf8')).toBe(secret)
 })
 it('cancellation terminates the command descendant created by this task', async () => {
@@ -260,6 +266,7 @@ it.each([['DSH', registry], ['API local', localRegistry]] as const)('%s allows f
   const { directory, root } = workspace(), scope = { ...session(directory), permission_mode: 'full' as const }, tools = await create(scope)
   expect((await tools.execute('full-write', 'write', { file_path: '../outside/full.txt', content: 'explicit full access' })).isError).not.toBe(true)
   expect(readFileSync(join(root, 'outside', 'full.txt'), 'utf8')).toBe('explicit full access')
+  if (_name === 'API local') expect(await tools.execute('full-read', 'read', { file_path: '../outside/full.txt' })).toMatchObject({ value: { text: 'explicit full access' } })
   const result = await tools.execute('full-command', 'pwsh', { description: 'Check explicit full access', command: "Set-Content -LiteralPath '../outside/command.txt' -Value checked" })
   expect((result as any).value?.sandbox?.mode).toBe('danger-full-access')
   expect(readFileSync(join(root, 'outside', 'command.txt'), 'utf8')).toContain('checked')
@@ -274,6 +281,21 @@ it.each([['DSH', registry], ['API local', localRegistry]] as const)('%s waits fo
   expect((await tools.execute('denied-outside', 'write', { file_path: '../outside/twice.txt', content: 'denied' })).isError).toBe(true)
   expect(existsSync(join(root, 'outside', 'twice.txt'))).toBe(false)
   expect(request).toHaveBeenCalledTimes(2)
+})
+it('retains single-call API read grants, binding both the file and the configured sensitive value check', async () => {
+  const { directory, root } = workspace()
+  const request = vi.fn().mockResolvedValueOnce({ decision: 'accept' }).mockResolvedValueOnce({ decision: 'decline' }).mockResolvedValue({ decision: 'accept' })
+  const tools = await AgentsTools.create({ ...session(directory), permission_mode: 'ask', request }, new AbortController().signal, undefined, ['DENIED-MARKER'])
+  clean.push(() => tools.close())
+  const file_path = '../outside/once.txt'
+  writeFileSync(join(root, 'outside/once.txt'), 'read once')
+  expect(await tools.execute('approved', 'read', { file_path })).toMatchObject({ value: { text: 'read once' } })
+  expect((await tools.execute('denied', 'read', { file_path })).isError).toBe(true)
+  writeFileSync(join(root, 'outside/once.txt'), 'DENIED-MARKER')
+  const restricted = await tools.execute('restricted', 'read', { file_path })
+  expect(restricted.isError).toBe(true)
+  expect(JSON.stringify(restricted)).not.toContain('DENIED-MARKER')
+  expect(request).toHaveBeenCalledTimes(3)
 })
 
 it.each([['DSH', registry], ['API local', localRegistry]] as const)('%s routes automatic command review through the current permission request', async (_name, create) => {
@@ -359,7 +381,7 @@ it.each([['DSH', registry], ['API local', localRegistry]] as const)('%s enforces
 it('uses local read windows and refuses ambiguous edits, traversal and offline commands', async () => {
   const { directory, root } = workspace(), tools = await localRegistry(session(directory, false, false))
   writeFileSync(join(directory, 'sample.txt'), 'alpha\nbeta\nalpha')
-  expect((await tools.execute('read-window', 'read', { file_path: 'sample.txt', offset: 2, limit: 1 })).value).toMatchObject({ text: 'beta', offset: 2 })
+  expect((await tools.execute('read-window', 'read', { file_path: 'sample.txt', offset: 2, limit: 1 })).value).toMatchObject({ text: 'beta\n', offset: 2, next_byte_offset: 11 })
   expect((await tools.execute('ambiguous', 'edit', { file_path: 'sample.txt', old_string: 'alpha', new_string: 'changed' })).isError).toBe(true)
   expect(readFileSync(join(directory, 'sample.txt'), 'utf8')).toBe('alpha\nbeta\nalpha')
   expect((await tools.execute('outside', 'write', { file_path: '../outside/no.txt', content: 'no' })).isError).toBe(true)

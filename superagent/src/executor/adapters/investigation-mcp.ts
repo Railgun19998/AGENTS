@@ -1,7 +1,7 @@
 /** Per-invocation MCP stdio relay. The CLI receives no file handles, server credentials or host environment. */
 import { createServer, type Socket } from 'node:net'
 import { randomUUID } from 'node:crypto'
-import { ProjectReadLimit } from '../../cluster/investigation-tools.ts'
+import { projectFileOperation } from '../../cluster/investigation-tools.ts'
 import { chmodSync, mkdtempSync, rmdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -16,13 +16,9 @@ export interface McpObserver {
   reject(): void
 }
 export async function openInvestigationMcp(session: NativeSession, signal: AbortSignal) {
-  const api = session.investigation_tools ?? session.agy_lookup
+  const api = session.investigation_tools
   if (!api) return
-  const lookup = session.agy_lookup
-  if (lookup ? !session.agy_search || session.investigation_tools || session.purpose || session.peer_answer || !session.assertWork ||
-      (!session.no_subagents && !(session.formal_worker && session.delegation_policy)) || session.environment && session.environment.kind !== 'local' ||
-      lookup.definitions.some(tool => !['project_list', 'project_find', 'project_search'].includes(tool.name))
-    : session.purpose !== 'master_readonly' || !session.read_only || session.permission_mode === 'full')
+  if (api.definitions.some(tool => projectFileOperation(tool.name)) || session.purpose !== 'master_readonly' || !session.read_only || session.permission_mode === 'full')
     throw new Error('只读工具与当前调用范围不匹配。')
   if (!api.definitions.length) return
   if (session.environment?.kind === 'docker') throw new Error('只读工具不允许跨容器连接宿主管道。')
@@ -75,12 +71,7 @@ export async function openInvestigationMcp(session: NativeSession, signal: Abort
         signal.throwIfAborted()
         session.assertWork?.()
         const finish = observer?.begin(thread, params.name, params.arguments, params._meta)
-        const value = await api.execute(params.name, params.arguments, thread).catch(error => {
-          // A valid MCP request can exhaust the same budget as read_file.
-          // Finish the paired error receipt without reissuing the operation.
-          if (!observer || !(error instanceof ProjectReadLimit)) throw error
-          return { error: 'project_probe_budget', limit: error.limit }
-        })
+        const value = await api.execute(params.name, params.arguments, thread)
         signal.throwIfAborted()
         session.assertWork?.()
         const text = JSON.stringify(value), isError = !!value.error

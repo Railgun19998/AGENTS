@@ -37,7 +37,11 @@ export function serveAgy(scenario, args, auditPath) {
         promptCapabilities: { image: scenario !== 'no-image' } } } })
     }
     else if (message.method === 'session/new' || message.method === 'session/load') {
-      if (args[args.indexOf('--agent') + 1]?.startsWith('cluster-chat-')) {
+      if (scenario === 'read-only') {
+        const name = args[args.indexOf('--agent') + 1], dir = args[args.indexOf('--add-dir') + 1]
+        const rule = readFileSync(join(dir, '.agents/agents', name + '.md'), 'utf8')
+        if (!rule.includes('tools: [search_web]') || !rule.includes('commandExecutionPolicy: off') || p.mcpServers.length) process.exit(59)
+      } else if (args[args.indexOf('--agent') + 1]?.startsWith('cluster-chat-')) {
         const name = args[args.indexOf('--agent') + 1], dir = args[args.indexOf('--add-dir') + 1]
         if (existsSync(join(dir, '.agents/hooks.json'))) process.exit(58)
         const rule = readFileSync(join(dir, '.agents/agents', name + '.md'), 'utf8')
@@ -55,7 +59,7 @@ export function serveAgy(scenario, args, auditPath) {
         const name = args[args.indexOf('--agent') + 1]
         if (!/^cluster-read-[0-9a-f]{24}$/.test(name)) process.exit(54)
         const rule = readFileSync(join(args[args.indexOf('--add-dir') + 1], '.agents/agents', name + '.md'), 'utf8')
-        const tools = scenario === 'investigate-offline' ? 'read_file' : 'read_file, search_web'
+        const tools = scenario === 'investigate-offline' ? 'finish' : 'search_web'
         if (!rule.includes('excludeDefaultComponents: true') || !rule.includes('不能改变授权')
           || !rule.includes('tools: [' + tools + ']') || !rule.includes('inheritMcp: false')) process.exit(55)
         const names = ['plan', 'learn', 'usage']
@@ -203,8 +207,10 @@ export function serveAgy(scenario, args, auditPath) {
       if (scenario === 'rpc-error') { send({ id: message.id, error: { code: -32603, message: 'secret=never-expose' } }); return }
       if (scenario === 'malformed') { process.stdout.write('not JSON\n'); return }
       if (scenario === 'mode-drift') { update({ sessionUpdate: 'current_mode_update', currentModeId: 'auto' }); return }
-      update({ sessionUpdate: 'tool_call', toolCallId: 'read-1', name: 'read_file', kind: 'read', title: 'Read fixture', status: 'in_progress' })
-      update({ sessionUpdate: 'tool_call_update', toolCallId: 'read-1', status: 'completed', rawOutput: 'synthetic read' })
+      if (scenario !== 'read-only') {
+        update({ sessionUpdate: 'tool_call', toolCallId: 'read-1', name: 'read_file', kind: 'read', title: 'Read fixture', status: 'in_progress' })
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'read-1', status: 'completed', rawOutput: 'synthetic read' })
+      }
       if (scenario === 'worker-agent-event') {
         update({ sessionUpdate: 'tool_call', toolCallId: 'agent-1', kind: 'other', name: 'invoke_subagent', title: 'Ask member' })
         return

@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { z } from 'zod'
+import { formattedRun } from '../src/executor/adapters/output-format.ts'
 import { CodexReasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import { NativeCli } from '../src/executor/adapters/cli-native.ts'
 import { VisualBlocksSchema } from '../src/cluster/visual-model.ts'
@@ -53,4 +54,11 @@ it.each(['codex', 'claude', 'agy'])('%s refuses business tool requests during re
   const h = setup(runtime, 'repair-tool')
   await expect(h.run()).rejects.toThrow(/工具|协议事件/)
   expect(h.submissions()).toHaveLength(2)
+})
+
+it.each(['project_list', 'project_read', 'project_find', 'project_search'])('does not resubmit a rejected %s as a formatting error', async action => {
+  let submissions = 0
+  const submit = async () => ({ thread_id: 'fixture', turn_id: String(++submissions), output: { response: { action, path: 'file' } } })
+  await expect(formattedRun(schema, new AbortController().signal, 10000, undefined, undefined, submit, submit)).rejects.toThrow('未授权')
+  expect(submissions).toBe(1)
 })

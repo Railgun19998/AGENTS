@@ -3,6 +3,7 @@ import { redactText } from '../../cluster/redaction.ts'
 import { DshInProcess } from './dsh-reasoner.ts'
 import { markHostEnvelope } from './host-envelope.ts'
 import { dshPlugin } from './dsh-runtime.ts'
+import { dshHostTools, dshWorkerCommand, dshWorkerPermissions } from './dsh-files.ts'
 import { randomUUID } from 'node:crypto'
 import type { LiveTurn } from './codex-reasoner.ts'
 import { finishWorker } from '../../infra/worker-reply.ts'
@@ -85,8 +86,13 @@ if (process.send) process.on('message', async (message: any) => {
           if (event === 'session.started' && typeof data.thread_id === 'string') thread = data.thread_id
           send({ type: 'event', event, data, thread_id })
         },
+        dsh_files: message.session.dsh_files === true ? dshWorkerPermissions(request) : undefined,
         investigation_tools: message.session.investigation_tools && { ...message.session.investigation_tools,
-          execute: (name: string, args: unknown) => request('agents/investigate', { name, args, owner: thread }) },
+          command: undefined,
+          commandAsync: message.session.investigation_tools.command === true ? dshWorkerCommand(request) : undefined,
+          dsh: message.session.investigation_tools.dsh === true ? dshWorkerPermissions(request) : undefined,
+          execute: (name: string, args: unknown) => dshHostTools.has(name)
+            ? request('agents/investigate', { name, args, owner: thread }) : Promise.reject(new Error('调查工具未获准。')) },
         activity: message.timedWorker ? (kind: string) => {
           if (kind === 'progress') {
             if (performance.now() - lastProgress < 1000) return

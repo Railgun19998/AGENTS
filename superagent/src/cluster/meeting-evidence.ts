@@ -25,8 +25,10 @@ export function evidenceCollector(author: Meeting['speaker'], secrets: string[])
     const data = value as Record<string, unknown>
     if (data.trust === 'untrusted_project_text') {
       if (action === 'read_file' && typeof data.path === 'string' && Number.isSafeInteger(data.start_line))
-        add('probe', data.path + '#' + data.start_line, '原生读取已返回，可按行复核', data)
-      if (action === 'project_read' && typeof data.content === 'string' && typeof data.path === 'string')
+        add('probe', data.path + '#' + data.start_line, data.partial
+          ? '原生读取只返回部分显示字节 [' + data.display_start_byte + ', ' + data.display_end_byte_exclusive + ')，不能据此确认整段已读'
+          : '原生读取已返回，可按行复核', data)
+      if (action === 'project_read' && typeof data.content === 'string' && data.content.length > 0 && typeof data.path === 'string')
         add('probe', data.path + '#' + data.start_line, '已读取片段' + (data.truncated ? '（截断）' : '') + '，可按行复核', data.content)
       if (action === 'project_search' && Array.isArray(data.matches)) {
         for (const item of data.matches.slice(0, 5)) add('probe', item.path + '#' + item.line, '检索命中，请按行核对', item.text)

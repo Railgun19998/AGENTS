@@ -1,3 +1,4 @@
+import { textFileApi } from './fixtures/file-api.ts'
 import { afterEach, expect, it, vi } from 'vitest'
 import { Store } from '../src/app/store.ts'
 import { join } from 'node:path'
@@ -15,8 +16,9 @@ const step = (id: string, depends_on: string[] = [], role = 'executor'): PlanSte
   ({ id, title: id, role, depends_on, acceptance: '功能正常', write_paths: [] })
 const reply = (thread_id: string, output: object) => ({ thread_id, turn_id: crypto.randomUUID(), output })
 const ready = (id: string) => reply(id, { state: 'ready', summary: id + ' 已完成' })
-function setup(steps: PlanStep[], worker: Reasoner['run'], master?: Reasoner['run']) {
+function setup(steps: PlanStep[], worker: Reasoner['run'], master?: Reasoner['run'], textApi = false) {
   const host = deliveryHost({ run: worker })
+  if (textApi && master) textFileApi(host.store, { run: master })
   const controller = master && new Orchestrator(host.store, host.engine, { run: master }, { run: master }, host.effects, undefined, host.dispatcher)
   cleanups.push(async () => { controller?.close(); await host.close() })
   const start = host.prepare(steps, undefined, ['native'], 3), id = start.task.id
@@ -307,7 +309,7 @@ it.each(['stored', 'unknown', 'quota'] as const)('investigates the same unfamili
     return reply('master', { response: { reply: '回执 ' + fact, questions: [], ...(fact === 'stored' ? {
       control: 'rework_steps', targets: [{ step_id: 'sync', instruction: '校对已保存的状态，补齐报告。' }],
     } : {}) } })
-  })
+  }, true)
   writeFileSync(join(h.directory, 'trace.txt'), kind)
   await h.effects.idle()
   expect(receipts).toEqual([kind])

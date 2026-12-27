@@ -14,15 +14,17 @@ it.each([false, true])('keeps chat tools independent of delegation, network=%s',
   expect(profile).toContain('inheritMcp: false')
   expect(profile).not.toMatch(/invoke_subagent|send_message|teamwork|run_workflow|hooks|call_mcp_tool|browser/)
   const read = agyTools({ read_only: true, network_access })
-  expect(read).toEqual(['read_file', ...network_access ? ['search_web'] : []])
+  expect(read).toEqual(network_access ? ['search_web'] : ['finish'])
   for (const name of ['edit_file', 'write_to_file', 'run_command', 'send_command_input', 'generate_image']) expect(read).not.toContain(name)
   expect(agyProfile('fixture', read, 'test')).toContain('commandExecutionPolicy: off')
   const masterRead = agyTools({ purpose: 'master_readonly', read_only: false, network_access })
-  expect(masterRead).toEqual(['read_file', ...network_access ? ['search_web'] : []])
+  expect(masterRead).toEqual(network_access ? ['search_web'] : ['finish'])
 })
 
 it.each([undefined, true] as const)('never restores retired lookups or grants MCP implicitly, agy_search=%s', agy_search => {
-  const tools = agyTools({ read_only: true, network_access: false, agy_search })
+  const legacy = { read_only: true, network_access: false, agy_search }
+  expect(agyTools(legacy)).toEqual(['finish'])
+  const tools = agyTools({ ...legacy, agy_read: () => ({ close() {}, completed() { return true } }) })
   expect(tools).toEqual(['read_file'])
   const isolated = agyProfile('fixture', tools, 'test')
   expect(isolated).toContain('mcpServers: []')

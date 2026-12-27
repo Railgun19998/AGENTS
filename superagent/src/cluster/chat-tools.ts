@@ -143,8 +143,6 @@ export class ChatTools {
       })
     }
     return { directory, permission_mode: selected, no_subagents: true, read_only: readOnly, network_access: networkAccess, finish_files: files.finish, assertWork,
-      ...options?.runtime === 'antigravity_cli' && project?.working_directory && (!project.environment || project.environment.kind === 'local')
-        && process.env.CLUSTER_INVESTIGATION_TOOLS !== '0' ? { agy_search: true as const } : {},
       environment: project?.environment, request,
       event: (type, data) => {
         signal.throwIfAborted()

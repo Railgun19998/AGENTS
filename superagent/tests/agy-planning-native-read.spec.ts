@@ -1,4 +1,5 @@
-/** Exercise the host adapter, its actual MCP relay and the planning probe without an AGY account. */
+/** Exercise the real AGY adapter and file locks with a scripted ACP child. */
+import { createHash } from 'node:crypto'
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -7,6 +8,8 @@ import { routeInvestigation } from '../src/cluster/investigation-routing.ts'
 import { PlanningProbe } from '../src/cluster/planning-probe.ts'
 import { evidenceCollector } from '../src/cluster/meeting-evidence.ts'
 import { agyNative } from '../src/executor/adapters/agy-native.ts'
+import { agyPlanningReads } from '../src/executor/adapters/agy-planning-read.ts'
+import { verifyAgyRead } from '../src/executor/adapters/agy-read-evidence.ts'
 import { agyTools } from '../src/executor/adapters/agy-tool-policy.ts'
 import type { NativeSession } from '../src/executor/adapters/native-session.ts'
 
@@ -42,7 +45,13 @@ function setup(scenario = 'ok') {
     const chapter = Array.from({ length: 80 }, () => '文'.repeat(200)).join('\n')
     for (const name of ['chapter-a.txt', 'chapter-b.txt']) writeFileSync(join(directory, name), chapter)
   }
-  writeFileSync(join(directory, 'notes.txt'), 'CONFIDENTIAL-MARKER\nordinary second line')
+  if (scenario === 'million') {
+    const lines = Array.from({ length: 4500 }, (_, i) => String(i + 1) + '🌍' + '测'.repeat(224) + (i === 4499 ? 'LAST-MARKER' : ''))
+    writeFileSync(join(directory, 'entry.txt'), lines.join('\r\n'))
+  }
+  if (scenario === 'long-line') writeFileSync(join(directory, 'entry.txt'), 'header\n' + '🌍文'.repeat(335000) + 'LAST-MARKER')
+  const prefix = scenario === 'boundary-secret' ? 'a'.repeat(262144 - 6) : ''
+  writeFileSync(join(directory, 'notes.txt'), prefix + 'CONFIDENTIAL-MARKER\nordinary second line')
   writeFileSync(join(root, 'outside.txt'), 'OUTSIDE\nOFF-LIMITS')
   if (scenario === 'hardlink') linkSync(join(root, 'outside.txt'), join(directory, 'alias.txt'))
   if (scenario === 'linked') symlinkSync(root, join(directory, 'linked'), 'junction')
@@ -55,11 +64,17 @@ function setup(scenario = 'ok') {
   }
   const request = vi.fn(async () => ({ decision: 'decline' }))
   const scope: NativeSession = {
-    directory, environment: { kind: 'local' }, scope_id: 'planning', purpose: 'master_readonly', read_only: true,
+    directory, environment: { kind: 'local' }, scope_id: 'planning', purpose: 'master_readonly', read_only: true, readonly_commands: true,
     no_subagents: true, permission_mode: 'ask', network_access: false, assertWork, request,
+    resumed_thread: scenario === 'stale' ? 'planning-read-fixture' : undefined,
     event(type, data) {
       events.push({ type, data })
-      if (type !== 'native.tool' || data.sessionUpdate !== 'tool_call') return
+      if (type !== 'native.tool') return
+      if (data.status === 'in_progress' && data.sessionUpdate === 'tool_call_update') {
+        if (scenario === 'cancel-approved') abort.abort()
+        if (scenario === 'revoke-approved') live = false
+      }
+      if (data.sessionUpdate !== 'tool_call') return
       if (scenario === 'cancel') abort.abort()
       if (scenario === 'revoked') live = false
     },
@@ -82,15 +97,17 @@ function setup(scenario = 'ok') {
   return { root, scope, probe, run, route, session, tools, permission, events, privateEvents, evidence, prompts }
 }
 
-native('selects a single native read entry and shares the project budget with MCP lookups', async () => {
+native('selects a single native read entry and never publishes or executes the four host file functions', async () => {
   const h = setup()
   expect(h.tools.nativeRead).toBeTypeOf('function')
   expect(h.route.capabilities.native_project_read).toBe('read_file')
   expect(agyTools(h.session)).toEqual(['read_file'])
-  expect(h.tools.definitions.map(t => t.name).sort()).toEqual(['project_find', 'project_list', 'project_search'])
-  expect(h.route.permits('project_read')).toBe(false)
-  expect(await h.tools.execute('project_read', { path: 'entry.txt', start_line: 2, lines: 1 })).toEqual({ error: 'investigation_denied' })
-  for (let i = 0; i < 7; i++) await h.tools.execute('project_list', { path: '.' })
+  expect(h.tools.definitions).toEqual([])
+  for (const name of ['project_list', 'project_read', 'project_find', 'project_search']) {
+    expect(h.route.permits(name)).toBe(false)
+    expect(await h.tools.execute(name, { path: 'entry.txt', start_line: 2, lines: 1 })).toEqual({ error: 'investigation_denied' })
+  }
+  expect(h.route.capabilities.unavailable_project_operations).toEqual(['列目录', '按文件名查找', '跨文件检索正文'])
   expect((await h.run()).output).toContain('read-completed')
   expect(h.permission()).toBe('once')
   expect(h.evidence.merge().at(-1)?.source).toBe('entry.txt#2')
@@ -104,8 +121,32 @@ native('selects a single native read entry and shares the project budget with MC
     expect.objectContaining({ name: 'read_file', toolCallId: 'read-1', status: 'completed', result_type: 'success' }),
   ])
   h.privateEvents()
-  await expect(h.tools.execute('project_list', { path: '.' })).rejects.toThrow('次数超过上限')
+  expect(h.prompts()).toHaveLength(1)
 }, 16000)
+
+native.each(['plan', 'meeting', 'consultation', 'task_message'] as const)(
+  'keeps the isolated AGY workspace in %s even with a generic read-only command grant', prompt_purpose => {
+    const h = setup()
+    const route = routeInvestigation(['project_read', 'readonly_command'], { ...config, prompt_purpose }, h.scope, h.probe)
+    expect(route.capabilities).not.toHaveProperty('readonly_command')
+    expect(route.session!.investigation_tools?.command).toBeUndefined()
+    expect(route.session!.investigation_tools?.commandAsync).toBeUndefined()
+    expect(agyTools(route.session!)).toEqual(['read_file'])
+    expect(route.capabilities.unavailable_project_operations).toEqual(['列目录', '按文件名查找', '跨文件检索正文'])
+  })
+
+native.each(['unexpected-command-approval', 'unexpected-command-receipt'])(
+  'refuses an unlisted AGY command without reading or promoting its output (%s)', async scenario => {
+    const h = setup(scenario)
+    await expect(h.run()).rejects.toThrow(/校验|超出当前授权范围/)
+    expect(h.prompts()).toHaveLength(1)
+    expect(h.permission()).toBe(scenario.endsWith('approval') ? 'reject' : undefined)
+    expect(h.evidence.merge()).toEqual([])
+    expect(h.tools.receipts?.()).toEqual([])
+    expect(h.events.some(row => row.type === 'native.tool' && row.data.status === 'completed')).toBe(false)
+    expect(JSON.stringify(h.events)).not.toContain('Get-Content')
+    h.privateEvents()
+  }, 16000)
 
 native.each(['wide', 'parallel'])('delivers all 105 lines of an 8594-character Chinese document in one 1–200 read (%s)', async scenario => {
   const h = setup(scenario)
@@ -125,99 +166,64 @@ native.each(['wide', 'parallel'])('delivers all 105 lines of an 8594-character C
   h.privateEvents()
 }, 16000)
 
-native('charges each approved range to the same 24000-character budget even while other reads are in flight', () => {
-  const h = setup('wide')
-  expect(h.probe.capability.max_result_chars).toBe(24000)
-  const path = join(h.scope.directory, 'guide.txt')
-  const first = h.tools.nativeRead!(path, 1, 200)
-  try {
-    const second = h.tools.nativeRead!(path, 1, 200)
-    try { expect(() => h.tools.nativeRead!(path, 1, 200)).toThrow(/字符预算/) }
-    finally { second.close() }
-  } finally { first.close() }
+native('reproduces the legacy 24000-character rejection and permits all three requests without preflight evidence', () => {
+  const h = setup('wide'), path = join(h.scope.directory, 'guide.txt')
+  const raw = readFileSync(path, 'utf8')
+  const rendered = raw.split('\n').map((row, i) => (i + 1) + ': ' + row).join('\n')
+  expect(2 * rendered.length).toBeLessThan(24000)
+  expect(3 * rendered.length).toBeGreaterThan(24000)
+  const held = Array.from({ length: 3 }, () => h.tools.nativeRead!(path, 1, 200))
+  try { expect(() => writeFileSync(path, 'replacement')).toThrow() }
+  finally { held.forEach(call => call.close()) }
   expect(h.tools.receipts?.()).toEqual([])
   expect(h.evidence.merge()).toEqual([])
-  writeFileSync(path, 'unlocked after budget check')
+  writeFileSync(path, 'unlocked after all three')
 })
 
-native('preserves a concurrent approved read and only its evidence after the other read exceeds the shared budget', async () => {
+native('keeps two concurrent reads that formerly exceeded the project budget and does not request a summary', async () => {
   const h = setup('parallel-limit')
   expect((await h.run()).output).toContain('read-completed')
   expect(h.prompts()).toHaveLength(1)
   expect(h.permission()).toBe('once')
-  expect(readFileSync(join(h.root, 'permission-2.txt'), 'utf8')).toBe('reject')
-  expect(h.events.filter(row => row.type === 'permission.rejected').map(row => row.data))
-    .toEqual([expect.objectContaining({ tool_call_id: 'read-2', reason: expect.stringMatching(/字符预算/) })])
+  expect(readFileSync(join(h.root, 'permission-2.txt'), 'utf8')).toBe('once')
   const terminal = h.events.filter(e => e.type === 'native.tool' && e.data.result_type !== 'pending')
   expect(terminal.map(e => e.data)).toEqual([
-    expect.objectContaining({ toolCallId: 'read-2', status: 'failed', result_type: 'error', read_limit: 'result' }),
+    expect.objectContaining({ toolCallId: 'read-2', status: 'completed', result_type: 'success' }),
     expect.objectContaining({ toolCallId: 'read-1', status: 'completed', result_type: 'success' }),
   ])
-  expect(terminal[1]?.data).not.toHaveProperty('read_limit')
-  expect(h.evidence.merge().map(e => e.source)).toEqual(['guide.txt#1'])
-  expect(h.tools.receipts?.()).toMatchObject([{ action: 'read_file', result: { path: 'guide.txt', start_line: 1 } }])
+  expect(h.events.some(e => e.type === 'permission.rejected' || 'read_limit' in e.data)).toBe(false)
+  expect(h.evidence.merge().map(e => e.source).sort()).toEqual(['entry.txt#2', 'guide.txt#1'])
+  expect(h.tools.receipts?.()).toHaveLength(2)
   expect(JSON.stringify(h.tools.receipts?.())).not.toMatch(/教材教材|文{20}/)
   h.privateEvents()
 }, 16000)
 
-native.each(['summary', 'empty', 'tool'])('closes an empty planning turn with at most one text-only prompt (%s)', async ending => {
+native.each(['summary', 'empty', 'tool', 'discussion'])('never sends a follow-up summary or tools after empty ACP termination (%s)', async ending => {
   const h = setup('parallel-limit-' + ending)
-  if (ending === 'summary') expect((await h.run()).output).toContain('finalized-from-accepted-evidence')
-  else if (ending === 'empty') await expect(h.run()).rejects.toThrow(/字符预算.*未返回最终结果/)
-  else await expect(h.run()).rejects.toThrow(/AGY 无工具推理(?:请求了业务工具|返回了业务工具调用)，已终止/)
-  const prompts = h.prompts()
-  expect(prompts).toHaveLength(2)
-  expect(prompts[0]).toMatchObject({ original: true, session: 'planning-read-fixture' })
-  expect(prompts[1]).toMatchObject({ original: false, forbidsTools: true, includesBody: false,
-    session: prompts[0].session, pid: prompts[0].pid })
-  expect(prompts[1].id).not.toBe(prompts[0].id)
+  await expect(h.run()).rejects.toThrow(/空响应.*未自动重试/)
+  expect(h.prompts()).toEqual([expect.objectContaining({ original: true, includesBody: false, session: 'planning-read-fixture' })])
   expect(h.permission()).toBe('once')
-  expect(readFileSync(join(h.root, 'permission-2.txt'), 'utf8')).toBe('reject')
-  expect(h.events.some(e => e.type === 'native.tool' && e.data.toolCallId === 'read-2'
-    && e.data.status === 'failed' && e.data.read_limit === 'result')).toBe(true)
-  const third = join(h.root, 'permission-3.txt')
-  if (existsSync(third)) expect(readFileSync(third, 'utf8')).toMatch(/^(cancelled|reject)$/)
-  expect(h.events.some(e => e.type === 'native.tool' && e.data.toolCallId === 'read-3' && e.data.status === 'completed')).toBe(false)
-  expect(h.evidence.merge().map(e => e.source)).toEqual(['guide.txt#1'])
-  expect(h.tools.receipts?.()).toMatchObject([{ action: 'read_file', result: { path: 'guide.txt', start_line: 1 } }])
+  expect(readFileSync(join(h.root, 'permission-2.txt'), 'utf8')).toBe('once')
+  expect(existsSync(join(h.root, 'permission-3.txt'))).toBe(false)
+  expect(h.evidence.merge().map(e => e.source).sort()).toEqual(['entry.txt#2', 'guide.txt#1'])
   h.privateEvents()
 }, 16000)
 
-native('never prompts again for a task discussion even with both a verified read and a terminal budget rejection', async () => {
-  const h = setup('parallel-limit-discussion')
-  await expect(h.run()).rejects.toThrow(/字符预算.*未返回最终结果/)
-  expect(h.prompts()).toHaveLength(1)
-  expect(h.evidence.merge().map(e => e.source)).toEqual(['guide.txt#1'])
-  h.privateEvents()
-}, 16000)
-
-native.each(['complete', 'incomplete', 'unrelated'])('handles the first refusal cancelling two concurrent over-budget reads (%s receipts)', async state => {
+native.each(['complete', 'incomplete', 'unrelated'])('correlates two sets of parallel receipts, independent of the former budget (%s)', async state => {
   const h = setup('parallel-double-' + state)
-  const complete = state === 'complete'
-  if (complete) expect((await h.run()).output).toContain('finalized-from-accepted-evidence')
-  else if (state === 'unrelated') await expect(h.run()).rejects.toThrow()
+  if (state === 'complete') expect((await h.run()).output).toContain('read-completed')
+  else if (state === 'unrelated') await expect(h.run()).rejects.toThrow(/校验|回执|授权范围/)
   else await expect(h.run()).rejects.toThrow(/原生读取缺少终态回执/)
-  const prompts = h.prompts()
-  expect(prompts).toHaveLength(complete ? 2 : 1)
-  expect(prompts[0]).toMatchObject({ original: true, session: 'planning-read-fixture' })
-  if (complete) expect(prompts[1]).toMatchObject({ original: false, forbidsTools: true, includesBody: false,
-    session: prompts[0].session, pid: prompts[0].pid })
-
-  // Request 130 is deferred while 131 is waiting. After AGY cancels the group there
-  // must be no second permission reply, including during the text-only conclusion.
+  expect(h.prompts()).toHaveLength(1)
   const replies = readFileSync(join(h.root, 'batch-replies.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
-  expect(replies).toEqual([{ id: 131, option: 'reject' }])
+  expect(replies).toEqual([{ id: 130, option: 'once' }, { id: 131, option: 'once' }])
   const tools = h.events.filter(row => row.type === 'native.tool').map(row => row.data)
-  expect(tools.filter(e => e.sessionUpdate === 'tool_call').map(e => e.toolCallId))
-    .toEqual(['list-200', 'read-1', 'read-2', 'list-201', 'read-3', 'read-4'])
-  expect(tools.filter(e => e.status === 'completed' && e.result_type === 'success').map(e => e.toolCallId))
-    .toEqual(['list-200', 'read-2', 'read-1', 'list-201'])
-  expect(tools.filter(e => e.read_limit === 'result').map(e => [e.toolCallId, e.status])).toEqual(
-    complete ? [['read-4', 'failed'], ['read-3', 'failed']] : state === 'unrelated'
-      ? [['read-3', 'failed'], ['read-4', 'cancelled']] : [['read-4', 'failed']])
-  expect(h.tools.receipts?.().map(r => r.action)).toEqual(['project_list', 'read_file', 'read_file', 'project_list'])
-  expect(h.evidence.merge().map(e => e.source).sort()).toEqual(['.', 'entry.txt#2', 'guide.txt#1'])
+  expect(tools.filter(e => e.sessionUpdate === 'tool_call').map(e => e.toolCallId)).toEqual(['read-1','read-2','read-3','read-4'])
+  const successful = ['read-2', 'read-1', ...state === 'unrelated' ? [] : ['read-4'], ...state === 'complete' ? ['read-3'] : []]
+  expect(tools.filter(e => e.status === 'completed' && e.result_type === 'success').map(e => e.toolCallId)).toEqual(successful)
+  expect(h.tools.receipts?.().map(r => r.action)).toEqual(successful.map(() => 'read_file'))
   expect(JSON.stringify(h.tools.receipts?.())).not.toMatch(/教材教材|PRIVATE-LINE-27|文{20}/)
+  for (const name of ['chapter-a.txt', 'chapter-b.txt']) writeFileSync(join(h.scope.directory, name), 'unlocked')
   h.privateEvents()
 }, 16000)
 
@@ -231,34 +237,150 @@ native('uses the same read gate for a Windows Conda project without publishing a
   expect(scoped.permits('project_read')).toBe(false)
 })
 
-native.each(['budget', 'too-many-lines', 'too-long'])('keeps the final AGY answer after a %s refusal with a Windows failed location', async scenario => {
+native.each(['budget', 'too-many-lines', 'too-long', 'long-line', 'million'])('leaves %s read coverage and repetition to the runtime', async scenario => {
   const h = setup(scenario)
-  if (scenario === 'budget') for (let i = 0; i < 8; i++) await h.tools.execute('project_list', { path: '.' })
+  const original = readFileSync(join(h.scope.directory, 'entry.txt'), 'utf8')
   const result = await h.run()
-  expect(result.output).toContain('denied')
-  expect(h.permission()).toBe('reject')
-  const refusal = h.events.find(e => e.type === 'permission.rejected')
-  expect(refusal?.data.reason).toMatch(scenario === 'too-many-lines' ? /行/ : /预算/)
-  expect(JSON.stringify(h.events)).not.toMatch(/超出当前授权范围|unverified/)
-  expect(h.events.filter(e => e.type === 'native.tool').at(-1)?.data).toMatchObject({
-    name: 'read_file', toolCallId: 'read-1', status: 'failed', result_type: 'error',
-    read_limit: scenario === 'budget' ? 'calls' : scenario === 'too-many-lines' ? 'lines' : 'result',
-  })
-  expect(h.tools.receipts?.().some(entry => entry.action === 'read_file')).toBe(false)
-  expect(h.evidence.merge().some(e => e.source.startsWith('entry.txt'))).toBe(false)
-  expect(h.events.some(e => e.type === 'native.tool' && e.data.status === 'completed')).toBe(false)
+  expect(result.output).toContain('read-completed')
+  expect(h.permission()).toBe('once')
+  expect(h.prompts()).toHaveLength(1)
+  const count = scenario === 'budget' ? 9 : scenario === 'million' ? 16 : 1
+  expect(h.events.filter(row => row.type === 'native.tool' && row.data.result_type === 'success')).toHaveLength(count)
+  expect(h.events.some(row => row.type === 'permission.rejected' || 'read_limit' in row.data)).toBe(false)
+  expect(h.tools.receipts?.()).toHaveLength(count)
+  if (scenario === 'million') {
+    expect(original.length).toBeGreaterThan(1_000_000)
+    expect(Buffer.byteLength(original) * count).toBeGreaterThan(24 * 1024 * 1024)
+    const ranges = readFileSync(join(h.root, 'ranges.jsonl'), 'utf8').trim().split('\n').map(row => JSON.parse(row))
+    expect(ranges).toHaveLength(16)
+    expect(ranges.at(-1)).toEqual(ranges[1])
+    expect(ranges.slice(0, 15).flatMap(row => row.selected).join('\n')).toBe(original)
+    expect(original.endsWith('LAST-MARKER')).toBe(true)
+  }
+  expect(readFileSync(join(h.scope.directory, 'entry.txt'), 'utf8')).toBe(original)
+  writeFileSync(join(h.scope.directory, 'entry.txt'), 'unlocked')
   h.privateEvents()
 }, 16000)
 
-native('reports the specific character budget when a failed Windows read has no final answer', async () => {
+native('does not synthesize a budget failure for an empty final answer after a long line', async () => {
   const h = setup('no-final')
-  await expect(h.run()).rejects.toThrow(/字符预算.*未返回最终结果/)
+  await expect(h.run()).rejects.toThrow(/空响应.*未自动重试/)
   expect(h.prompts()).toHaveLength(1)
-  expect(h.permission()).toBe('reject')
-  expect(h.evidence.merge()).toEqual([])
-  expect(h.tools.receipts?.()).toEqual([])
+  expect(h.permission()).toBe('once')
+  expect(h.evidence.merge().map(item => item.source)).toEqual(['entry.txt#2'])
   h.privateEvents()
 }, 16000)
+
+native.each(['truncated', 'forged'])('does not attest to an unmatched %s body, or send any replacement request', async scenario => {
+  const h = setup(scenario)
+  await h.run()
+  expect(h.prompts()).toHaveLength(1)
+  expect(h.tools.receipts?.()).toEqual([])
+  expect(h.evidence.merge()).toEqual([])
+  expect(h.events.filter(row => row.type === 'native.tool').at(-1)?.data).toMatchObject({ result_type: 'unverified' })
+  h.privateEvents()
+})
+
+it('matches an observed AGY 1.6.4 numbered receipt including carriage returns and detects changed or omitted text', () => {
+  const raw = 'first\r\nabc\r\nhello\r\n世界🥭\r\n'
+  const output = 'Showing lines 2-4 of 4\n2: abc\r\n3: hello\r\n4: 世界🥭\r'
+  expect(verifyAgyRead(output, raw, 2, 4)).toBe(true)
+  expect(verifyAgyRead(output + '\n(no newline at end of file)', raw.slice(0, -1), 2, 4)).toBe(true)
+  expect(verifyAgyRead(output + '\n(no newline at end of file)', raw, 2, 4)).toBe(false)
+  for (const bad of [output.replace('hello', 'HELLO'), output.replace('2-4', '2-3'), output.slice(0, -1), output + '\n'])
+    expect(verifyAgyRead(bad, raw, 2, 4)).toBe(false)
+})
+
+native('identifies each confirmed receipt with the version actually locked for that call', () => {
+  const h = setup(), path = join(h.scope.directory, 'entry.txt')
+  const expected = ['first version', 'other version'].map(text => {
+    writeFileSync(path, text)
+    const lock = h.tools.nativeRead!(path, 1)
+    try { expect(lock.completed(text)).toBe(true) }
+    finally { lock.close() }
+    return createHash('sha256').update(text).digest('hex')
+  })
+  expect(h.tools.receipts?.().map(row => row.result.sha256)).toEqual(expected)
+  expect(JSON.stringify(h.tools.receipts?.())).not.toContain('version')
+})
+
+native('validates observed AGY byte continuation on a long line without combining the two receipts', () => {
+  const h = setup()
+  const path = join(h.scope.directory, 'entry.txt')
+  const marker = '9abc'.repeat(9)
+  writeFileSync(path, 'head\n' + 'n'.repeat(60000) + marker + '\n')
+  const reader = agyPlanningReads(h.session, new AbortController().signal)!
+  const first = 'Partial read (lines 2-2 of 2). Showing bytes 0-46080 of 60039 in this line range, truncated at the 46080-byte limit. To read the rest of this line range, call this tool again with the same StartLine and EndLine and ByteOffset=46080.\n2: ' + 'n'.repeat(46077)
+  const last = 'Partial read (lines 2-2 of 2). Showing bytes 46080-60039 of 60039 in this line range.\n' + 'n'.repeat(13923) + marker
+  try {
+    for (const [index, rawOutput] of [first, last].entries()) {
+      const rawInput = { Path: path, StartLine: 2, EndLine: 2, ...index ? { ByteOffset: 46080 } : {} }
+      const tool = { toolCallId: 'slice-' + index, name: 'read_file', kind: 'read', rawInput }
+      reader.frame({ ...tool, sessionUpdate: 'tool_call', status: 'pending' })
+      expect(reader.permit(tool)).toBe(true)
+      expect(reader.frame({ ...tool, sessionUpdate: 'tool_call_update', status: 'completed', rawOutput })).toBe(true)
+    }
+  } finally { reader.close() }
+  expect(h.tools.receipts?.()).toMatchObject([
+    { action: 'read_file', result: { partial: true, display_start_byte: 0, display_end_byte_exclusive: 46080, display_total_bytes: 60039 } },
+    { action: 'read_file', result: { partial: true, display_start_byte: 46080, display_end_byte_exclusive: 60039, display_total_bytes: 60039 } },
+  ])
+  const text = readFileSync(path, 'utf8')
+  expect(verifyAgyRead(last, text, 2, 2, 46081)).toBe(false)
+  expect(verifyAgyRead(last.replace(marker, 'x'.repeat(36)), text, 2, 2, 46080)).toBe(false)
+  expect(verifyAgyRead(first.replace('ByteOffset=46080', 'ByteOffset=46079'), text, 2, 2)).toBe(false)
+  expect(verifyAgyRead(last, text, 2, 2)).toBe(false)
+  writeFileSync(path,'unlocked')
+  expect(JSON.stringify(h.tools.receipts?.())).not.toContain(marker)
+})
+
+native.each([{ByteOffset:-1}, {ByteOffset: '1'}, {ByteOffset: 1.5}, {ByteOffset: null}, {StartLine:0}, {EndLine: -1},
+  {StartLine:3, EndLine:2}, {Offset: 5}])('rejects invalid native arguments %j before approval', args => {
+  const h = setup(), reader = agyPlanningReads(h.session, new AbortController().signal)!
+  const tool = { toolCallId: 'bad-range', name: 'read_file', kind: 'read', status: 'pending', sessionUpdate: 'tool_call',
+    rawInput: {Path: join(h.scope.directory, 'entry.txt'), ...args} }
+  expect(() => reader.frame(tool)).toThrow('校验')
+  expect(h.tools.receipts?.()).toEqual([])
+})
+
+native.each(['cancel-approved', 'revoke-approved', 'disconnect'])('releases an approved in-flight lock on %s', async scenario => {
+  const h = setup(scenario)
+  await expect(h.run()).rejects.toThrow(/取消|校验|提前退出|project revoked/)
+  expect(h.permission()).toBe('once')
+  expect(h.evidence.merge()).toEqual([])
+  writeFileSync(join(h.scope.directory, 'entry.txt'), 'unlocked')
+  h.privateEvents()
+})
+
+native('preserves the independent 256-call protocol limit', () => {
+  const h = setup()
+  const reader = agyPlanningReads(h.session, new AbortController().signal)!
+  const frame = (i: number) => ({ sessionUpdate: 'tool_call', toolCallId: 'read-'+i, status: 'pending', name: 'read_file',
+    kind: 'read', rawInput: { Path: join(h.scope.directory, 'entry.txt') } })
+  try {
+    for (let i=0; i<256; i++) reader.frame(frame(i))
+    expect(() => reader.frame(frame(256))).toThrow(/协议校验记录超过 256 条/)
+  } finally { reader.close() }
+})
+
+native('rejects changes to the approved origin, stale declarations and settings before publication', async () => {
+  const h = setup()
+  const old = { name: 'project_read', description: 'stale', parameters: {} }
+  h.tools.definitions.push(old)
+  await expect(h.run()).rejects.toThrow('已失效的项目工具')
+  h.tools.definitions.pop()
+  vi.stubEnv('CLUSTER_INVESTIGATION_TOOLS', '0')
+  await expect(h.run()).rejects.toThrow('未发送')
+  expect(h.events.some(e => e.type === 'session.turn')).toBe(false)
+  expect(existsSync(join(h.root, 'prompts.jsonl'))).toBe(false)
+})
+
+native('rejects replayed retired MCP tool records before sending the new request', async () => {
+  const h = setup('stale')
+  await expect(h.run()).rejects.toThrow(/已失效的项目工具/)
+  expect(h.events.some(e => e.type === 'session.turn')).toBe(false)
+  expect(existsSync(join(h.root,'prompts.jsonl'))).toBe(false)
+})
 
 native.each(['failed-location', 'denied-completion'])('refuses a forged terminal frame after a denied read (%s)', async scenario => {
   const h = setup(scenario)
@@ -271,7 +393,7 @@ native.each(['failed-location', 'denied-completion'])('refuses a forged terminal
   h.privateEvents()
 }, 16000)
 
-native.each(['secret', 'outside', 'hardlink', 'linked', 'no-once', 'changed-input', 'changed-location', 'revoked', 'cancel'])(
+native.each(['secret', 'boundary-secret', 'outside', 'hardlink', 'linked', 'no-once', 'changed-input', 'changed-location', 'revoked', 'cancel'])(
   'never issues an AGY read grant on %s', async scenario => {
     const h = setup(scenario)
     const result = await h.run().then(v => JSON.stringify(v.output), (error: Error) => error.message)
@@ -279,7 +401,7 @@ native.each(['secret', 'outside', 'hardlink', 'linked', 'no-once', 'changed-inpu
       ? /回执|校验|project revoked/ : /未获批准/)
     expect(h.events.some(e => e.type === 'native.tool' && e.data.toolCallId === 'read-1')).toBe(true)
     expect([undefined, 'cancelled', 'reject']).toContain(h.permission())
-    if (['secret', 'outside', 'hardlink', 'linked', 'no-once'].includes(scenario)) {
+    if (['secret', 'boundary-secret', 'outside', 'hardlink', 'linked', 'no-once'].includes(scenario)) {
       expect(h.permission()).toBe('reject')
       expect(h.events.some(e => e.type === 'permission.rejected')).toBe(true)
     }
@@ -297,24 +419,27 @@ native.each(['no-permission', 'changed-receipt', 'unfinished', 'empty-receipt'])
   h.privateEvents()
 }, 16000)
 
-it('keeps the managed reader when any prerequisite for an isolated native read is missing', () => {
+it('keeps ordinary file access closed when a native reader prerequisite is missing', () => {
   const h = setup()
   for (const patch of [{ directory: h.root }, { assertWork: undefined }, { no_subagents: false }, { permission_mode: 'full' as const }]) {
-    const managed = routeInvestigation(true, config, { ...h.scope, ...patch }, h.probe).session!.investigation_tools!
-    expect(managed.nativeRead).toBeUndefined()
-    expect(managed.definitions.map(t => t.name)).toContain('project_read')
-    if (h.tools.nativeRead) expect(managed.identity).not.toBe(h.tools.identity)
+    const route = routeInvestigation(true, config, { ...h.scope, ...patch }, h.probe)
+    const managed = route.session!.investigation_tools
+    expect(managed?.nativeRead).toBeUndefined()
+    expect(managed?.definitions ?? []).toEqual([])
+    expect(route.permits('project_read')).toBe(false)
+    if (h.tools.nativeRead) expect(managed?.identity).not.toBe(h.tools.identity)
   }
 })
 
-native('falls back before dispatch when the CLI can grant reads without asking, and rejects a stale native binding', async () => {
+native('leaves ordinary files unavailable before dispatch when the CLI can grant reads without asking, and rejects a stale native binding', async () => {
   const h = setup()
   const dir = join(h.root, '.gemini', 'antigravity-cli')
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, 'settings.json'), JSON.stringify({ permissions: { allow: ['read_file(*)'] } }))
   const fallback = routeInvestigation(true, config, h.scope, h.probe)
   expect(fallback.session!.investigation_tools!.nativeRead).toBeUndefined()
-  expect(fallback.session!.investigation_tools!.definitions.map(t => t.name)).toContain('project_read')
+  expect(fallback.session!.investigation_tools!.definitions).toEqual([])
+  expect(agyTools(fallback.session!)).toEqual(['finish'])
   await expect(h.run()).rejects.toThrow('未发送')
   expect(h.events.some(e => e.type === 'session.turn')).toBe(false)
   expect(h.permission()).toBeUndefined()

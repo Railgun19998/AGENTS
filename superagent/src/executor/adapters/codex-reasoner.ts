@@ -2,7 +2,7 @@
 import { spawnEnvironment } from './environment-process.ts'
 import { mkdirSync } from 'node:fs'
 import { NativeExitUnconfirmed, useNativeRuntime } from '../../cluster/runtime-pool.ts'
-import { investigationCapability, markInvestigation, type InvestigationCapability } from '../../cluster/investigation-tools.ts'
+import { commandPurpose, investigationCapability, markInvestigation, type InvestigationCapability } from '../../cluster/investigation-tools.ts'
 import { codexAudit, codexBuiltInDelegation, codexCalls, codexItems, codexTools } from './codex-tools.ts'
 import { ResidentCli } from './resident-cli.ts'
 import { resolve } from 'node:path'
@@ -54,6 +54,8 @@ export interface Reasoner {
 }
 /** Represents a rejected Codex protocol request. */
 class RpcRejection extends Error {}
+/** Detected before thread creation. Never transition a running thread to a different sandbox. */
+class ConfiguredSandboxRequired extends Error {}
 
 /** Read only public App Server reasoning text, never encrypted reasoning state. */
 export function codexProgress(method: string, params: any, streamed?: ReadonlySet<'summary' | 'text'>): ProgressUpdate[] {
@@ -104,12 +106,19 @@ export class CodexReasoner implements Reasoner {
   async run(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal, configuration?: ReasoningConfiguration, session?: NativeSession,
     observe?: (turn?: LiveTurn) => void): Promise<ReasoningResult> {
     const result = await formattedRun(schema, signal, runtimeTimeout(session, this.options.timeout_ms, 15 * 60000), configuration, session,
-      abort => this.runRaw(role, input, schema, abort, configuration, session, observe),
+      async abort => {
+        try { return await this.runRaw(role, input, schema, abort, configuration, session, observe) }
+        catch (error) {
+          if (!(error instanceof ConfiguredSandboxRequired)) throw error
+          return this.runRaw(role, input, schema, abort, configuration, session, observe, undefined, true)
+        }
+      },
       (report, abort, config) => this.runRaw(role, report, schema, abort, config, undefined, undefined, session))
     return result
   }
   private async runRaw(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal, configuration?: ReasoningConfiguration, session?: NativeSession,
-    observe?: (turn?: LiveTurn) => void, textContext?: Pick<NativeSession, 'directory' | 'environment'>): Promise<ReasoningResult> {
+    observe?: (turn?: LiveTurn) => void, textContext?: Pick<NativeSession, 'directory' | 'environment'>,
+    configuredSandbox = false): Promise<ReasoningResult> {
     if (signal.aborted) throw new Error('总控请求已取消。')
     input = attachmentText(input, configuration?.attachments)
     const images = attachmentImages(configuration?.attachments)
@@ -124,7 +133,11 @@ export class CodexReasoner implements Reasoner {
     // Standard must override even a global Fast default.
     const speed = tier ? { serviceTier: tier } : {}
     const inquiry = new AbortController()
+    // Without isolation Codex's file-access path also exposes command execution.
+    // A missing bundle must not select the business execution profile.
     const bundle = session?.investigation_tools
+    if (session?.purpose === 'master_readonly' && !bundle)
+      throw new Error('Codex 缺少本轮隔离工具配置，未开放命令或项目文件读取。')
     const askIsolated = bundle && session?.purpose === 'master_readonly' && !session.formal_worker && !session.peer_answer && !configuration?.auxiliary_instruction
       ? configuration?.ask_user : undefined
     // Isolated App Server sessions expose only explicitly registered dynamic tools.
@@ -135,6 +148,8 @@ export class CodexReasoner implements Reasoner {
         ? requestInput(askIsolated, args, AbortSignal.any([inquiry.signal, signal])) : bundle.execute(name, args, owner),
     } } : session), calls = codexCalls(tools)
     const isolated = !!tools.investigation
+    if (tools.command && (agent?.runtime !== 'codex_app_server' || !commandPurpose(configuration) || directory !== session?.directory))
+      throw new Error('Codex 只读命令未获本轮授权。')
     // A peer reply borrows its producer's process. Keep the process policy stable
     // and reject attempts to request a user decision in that particular turn.
     const ask = !isolated && !configuration?.auxiliary_instruction
@@ -153,6 +168,7 @@ export class CodexReasoner implements Reasoner {
         env.GIT_TERMINAL_PROMPT = '0'
       }
       const child = spawnEnvironment(binary, [...(this.options.prefix ?? []), 'app-server', '--stdio',
+        ...tools.command && !configuredSandbox ? ['-c', 'windows.sandbox=unelevated'] : [],
         '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false', '-c', 'features.multi_agent_v2_dynamic_tools=false',
         '-c', 'features.default_mode_request_user_input=' + !!ask,
         ...noIntegrations ? ['-c', 'features.plugins=false', '-c', 'features.remote_plugin=false', '-c', 'features.apps=false'] : [],
@@ -188,6 +204,7 @@ export class CodexReasoner implements Reasoner {
         pendingGuidanceReplies = Math.max(0, pendingGuidanceReplies - 1)
     }
     const pending = new Map<number, { method: string; resolve: (value: any) => void; reject: (error: Error) => void }>()
+    const commands = new Set<string>()
     let complete!: (value: unknown) => void, fail!: (error: Error) => void
     const finished = new Promise<unknown>((yes, no) => { complete = yes; fail = no })
     // A protocol failure may arrive before the setup RPCs finish.
@@ -196,6 +213,8 @@ export class CodexReasoner implements Reasoner {
       if (terminal) return
       terminal = true
       const error = typeof message === 'string' ? new Error(message) : message
+      for (const processId of commands)
+        send({ id: ++conn.sequence, method: 'command/exec/terminate', params: { processId } })
       for (const item of pending.values()) item.reject(error)
       pending.clear(); fail(error)
     }
@@ -236,7 +255,17 @@ export class CodexReasoner implements Reasoner {
           if (!session || !threadId || !turnId || terminal || signal.aborted || message.params?.threadId !== threadId ||
               message.params.turnId !== turnId) { failure('Codex 动态工具会话或轮次不匹配。'); return }
           try {
-            const reply = calls.call(message.params, { parent: threadId, signal, session })
+            const reply = calls.call(message.params, { parent: threadId, signal, session, exec: tools.command ? async params => {
+              commands.add(params.processId)
+              try { return await rpc('command/exec', params) }
+              catch (error) {
+                // A cancelled RPC does not attest process exit. Retire the owned
+                // process tree before releasing the command's file reservations.
+                if (terminal) await conn.close()
+                throw error
+              }
+              finally { commands.delete(params.processId) }
+            } : undefined })
             nativeRequests++; clearTimeout(idleTimeout)
             void reply.then(result => {
               if (!terminal && !signal.aborted) send({ id: message.id, result })
@@ -420,11 +449,29 @@ export class CodexReasoner implements Reasoner {
     child.stderr.resume() // Host configuration, account details and raw diagnostics never enter the UI or logs.
     try {
       signal.throwIfAborted()
-      session?.submission?.('starting')
+      if (!configuredSandbox) session?.submission?.('starting')
       if (!lease.warm) {
         await rpc('initialize', { clientInfo: { name: 'windows_cluster_planner', version: '0.2.0' },
           capabilities: { experimentalApi: !!session?.permission_mode || isolated || !!ask } })
         send({ method: 'initialized', params: {} })
+      }
+      if (tools.command) {
+        // Windows command/exec accepts readOnly even if the OS sandbox is off.
+        // Verify the process-local setting before any input, respecting stricter
+        // settings from active user/managed layers without changing config.toml.
+        const settings = await rpc('config/read', { includeLayers: true, cwd: directory })
+        const mode = settings?.config?.windows?.sandbox
+        const layers = settings?.layers
+        if (!Array.isArray(layers) || !['elevated', 'unelevated'].includes(mode))
+          throw new Error('Codex 未确认 Windows 只读沙箱，未发送任务。')
+        const stronger = layers.some(layer => !layer.disabledReason && layer.config?.windows?.sandbox === 'elevated')
+        if (stronger && mode !== 'elevated') {
+          if (!configuredSandbox && !lease.warm) throw new ConfiguredSandboxRequired()
+          throw new Error('Codex 只读沙箱与当前安全配置不符，未发送任务。')
+        }
+        if (configuredSandbox && mode !== 'elevated' ||
+          mode === 'unelevated' && !layers.some(layer => layer.name?.type === 'sessionFlags' && layer.config?.windows?.sandbox === mode))
+          throw new Error('Codex 未确认 Windows 只读沙箱，未发送任务。')
       }
       const settings = lease.warm || isolated ? {} : await rpc('config/read', { includeLayers: false, cwd: directory })
       const mcp = Object.fromEntries(Object.keys(settings.config?.mcp_servers ?? {}).map(name => [name, { enabled: false }]))
@@ -456,7 +503,7 @@ export class CodexReasoner implements Reasoner {
       const delivery = nativePrompt(configuration, resumed, staticInstructions, schema, { role, purpose: configuration?.prompt_purpose, mode: configuration?.mode, sandbox, policy, reviewer })
       const disableDelegation = session?.no_subagents || session?.formal_worker || session?.peer_answer
       // Isolated mode rejects inherited config and a cold resume. It must positively attest the
-      // restriction before receiving any input. All network/file operations flow through our functions.
+      // restriction before receiving any input. No shell or ordinary project functions may enter this thread.
       const started = conn.started ?? await rpc(resumed ? 'thread/resume' : 'thread/start', isolated ? {
         cwd: directory, sandbox, approvalPolicy: policy, approvalsReviewer: reviewer, ephemeral: true, environments: [],
         ...(model ? { model } : {}), ...threadSpeed, isolatedDynamicTools: true, dynamicTools: tools.dynamicTools,

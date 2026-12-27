@@ -1,6 +1,7 @@
 /** Correlate AGY's ACP stream with this invocation's private MCP pipe. */
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
+import { projectFileOperation } from '../../cluster/investigation-tools.ts'
 import { investigationServer, type McpObserver } from './investigation-mcp.ts'
 import type { NativeSession } from './native-session.ts'
 
@@ -29,6 +30,12 @@ export function mcpFrame(tool: Frame) {
 const digest = (text: string) => createHash('sha256').update(text).digest('hex')
 const invalid = () => { throw new Error('AGY 受管工具回执与本轮实际调用不一致。') }
 const terminal = new Set(['completed', 'failed', 'cancelled'])
+/** A framing safeguard, independent from native reading or context limits. */
+export class AgyProtocolLimit extends Error {
+  constructor(source: 'read_file' | 'MCP') {
+    super('AGY ' + source + ' 协议校验记录超过 256 条，已停止处理。未完成的操作无法确认，未自动重试。')
+  }
+}
 export function agyToolFields(tool: Frame, thread_id: string, turn_id: string) {
   return { toolCallId: tool.toolCallId, sessionUpdate: tool.sessionUpdate, name: tool.name, kind: tool.kind,
     status: tool.status, thread_id, turn_id, result_type: tool.status === 'completed' ? 'success'
@@ -36,13 +43,13 @@ export function agyToolFields(tool: Frame, thread_id: string, turn_id: string) {
 }
 
 export function agyMcpReceipts(session: NativeSession, signal: AbortSignal, reject: () => void) {
-  const api = session.investigation_tools ?? session.agy_lookup
+  const api = session.investigation_tools
   const calls = new Map<string, Call>()
   let thread = '', turn = ''
   function check(name: string) {
     signal.throwIfAborted()
     session.assertWork?.()
-    if (!thread || !turn || !api || api !== (session.investigation_tools ?? session.agy_lookup)
+    if (!thread || !turn || !api || api !== session.investigation_tools || projectFileOperation(name)
       || !api.definitions.some(tool => tool.name === name)) invalid()
     api?.assertScope?.()
   }
@@ -94,7 +101,8 @@ export function agyMcpReceipts(session: NativeSession, signal: AbortSignal, reje
     frame(tool: Frame) {
       if (tool.sessionUpdate === 'tool_call') {
         const identity = identify(tool)
-        if (calls.has(tool.toolCallId) || calls.size >= 256 || terminal.has(tool.status)) invalid()
+        if (calls.has(tool.toolCallId) || terminal.has(tool.status)) invalid()
+        if (calls.size >= 256) throw new AgyProtocolLimit('MCP')
         calls.set(tool.toolCallId, { ...identity, key: Symbol(), claimed: false, ended: false })
       }
       const call = match(tool)

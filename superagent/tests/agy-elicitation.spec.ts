@@ -134,8 +134,8 @@ it('permits only the controller callback alongside approved read-only tools', as
   config.prompt_purpose = 'plan'
   const session: NativeSession = { directory: options.directory, purpose: 'master_readonly', read_only: true, network_access: false,
     no_subagents: true, request: vi.fn(), event: vi.fn() }
-  expect(agyTools(session, config)).toEqual(['read_file', 'ask_question'])
-  expect(agyTools(session, { ...config, ask_user: undefined })).toEqual(['read_file'])
+  expect(agyTools(session, config)).toEqual(['finish', 'ask_question'])
+  expect(agyTools(session, { ...config, ask_user: undefined })).toEqual(['finish'])
   await expect(run(session)).resolves.toMatchObject({ output: { reply: 'accept' } })
   expect(ask).toHaveBeenCalledExactlyOnceWith(questions)
   expect(session.request).not.toHaveBeenCalled()

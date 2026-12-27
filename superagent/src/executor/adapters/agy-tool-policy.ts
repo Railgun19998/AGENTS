@@ -1,4 +1,5 @@
 /** Host-generated AGY profiles. Empty tool arrays can implicitly select defaults. */
+import { canAskForAgyRead } from './agy-planning-read.ts'
 import type { NativeSession } from './native-session.ts'
 import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
 
@@ -10,11 +11,10 @@ export class AgyProfileError extends Error {
 /** Interactive writable workers use the ACP approval channel and systemPrompt.append.
  * Read-only and skip-permission grants need an explicit tool inventory before dispatch. */
 export function agyScopedProfile(session: Pick<NativeSession, 'no_subagents' | 'delegation_policy' | 'permission_mode' | 'read_only'>) {
-  return !!(session.no_subagents || session.delegation_policy && (session.read_only || session.permission_mode === 'full'))
+  return !!(session.no_subagents || session.read_only || session.delegation_policy && session.permission_mode === 'full')
 }
 
-type ProfileSession = Pick<NativeSession, 'purpose' | 'read_only' | 'network_access' | 'investigation_tools'
-  | 'agy_search' | 'peer_answer' | 'formal_worker' | 'no_subagents'>
+type ProfileSession = Pick<NativeSession, 'read_only' | 'network_access'> & Partial<NativeSession>
 /** Negotiation belongs to the ACP connection. A peer turn reuses its producer's profile and process. */
 export function agyFormCapability(session?: ProfileSession, config?: ReasoningConfiguration) {
   if (config?.auxiliary_instruction || session?.peer_answer && !session.formal_worker) return false
@@ -28,18 +28,18 @@ export function agyCanAsk(session?: ProfileSession, config?: ReasoningConfigurat
   return !session?.peer_answer && agyFormCapability(session, config)
 }
 
-export function agyTools(session: ProfileSession, config?: ReasoningConfiguration) {
+export function agyTools(session: ProfileSession, config?: ReasoningConfiguration, previewRead = false) {
   const ask = agyFormCapability(session, config) ? ['ask_question'] : []
-  if (session.investigation_tools) return [session.investigation_tools.nativeRead ? 'read_file' : 'finish', ...ask]
-  // AGY 1.6.4 still advertises retired lookups and URL reading at init.
-  // Only a separately authorized agents_read binding supplies project lookups.
-  const tools = ['read_file']
-  if (session.purpose !== 'master_readonly' && !session.read_only) {
-    tools.push('edit_file', 'write_to_file', 'run_command', 'command_status', 'send_command_input')
-    if (session.network_access) tools.push('generate_image')
+  // AGY 1.6.4 still advertises retired lookup names at init. Its registry
+  // explicitly rejects all three. Never add an MCP substitute for them.
+  if (session.investigation_tools || session.purpose === 'master_readonly' || session.read_only) {
+    const archive = session.read_paths?.length && session.directory && canAskForAgyRead({ ...session, directory: session.directory })
+    const native = !!(previewRead || session.investigation_tools?.nativeRead || session.agy_read || archive)
+    const web = !session.investigation_tools && session.network_access
+    return [...native ? ['read_file'] : [], ...web ? ['search_web'] : [], ...!native && !web ? ['finish'] : [], ...ask]
   }
-  if (session.network_access) tools.push('search_web')
-  return [...tools, ...ask]
+  return ['read_file', 'edit_file', 'write_to_file', 'run_command', 'command_status', 'send_command_input',
+    ...session.network_access ? ['generate_image', 'search_web'] : [], ...ask]
 }
 
 export function agyProfile(name: string, tools: string[], instructions: string, mcpServers: string[] = []) {

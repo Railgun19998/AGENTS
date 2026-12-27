@@ -41,7 +41,7 @@ function setup() {
   const config = { ...settings.reasoning(settings.agents()[0]!), task_id: 'scope', input_id: 'i' }
   const base: NativeSession = { directory, purpose: 'master_readonly', read_only: true, network_access: false,
     no_subagents: true, permission_mode: 'ask', event: vi.fn(), request: async () => ({ decision: 'decline' }) }
-  const probe = new PlanningProbe(directory, () => {}, signal)
+  const probe = new PlanningProbe(directory, () => {}, signal, [], file => host.store.cluster.attachments.importProject(file, 'scope', 'local-owner'))
   const route = routeInvestigation(true, config, base, probe)
   return { ...host, config, signal, abort, session: route.session!, route }
 }
@@ -69,19 +69,20 @@ it('does not turn a provider failure into a new submission or use a denied outpu
   } finally { await pool.close() }
 })
 
-it('pairs an exhausted project budget with the original AGY MCP request and keeps its final reply', async () => {
+it('pairs an obsolete snapshot version with the original AGY MCP request and keeps its final reply', async () => {
   const { session, signal } = setup()
-  for (let i = 0; i < 8; i++) await session.investigation_tools!.execute('project_list', { path: '.' })
+  for (let i = 0; i < 8; i++) expect(await session.investigation_tools!.execute('project_list', { path: '.' }))
+    .toEqual({ error: 'investigation_denied' })
   const events: Record<string, unknown>[] = []
   const result = await agyNative('inspect', { type: 'object', properties: { marker: { type: 'string' } } }, signal, undefined,
     { ...session, event(type, data) { if (type === 'native.tool') events.push(data) } },
-    { directory: session.directory, binary: process.execPath, prefix: [resolve('tests/fixtures/agy-investigation.mjs'), 'budget'], timeout_ms: 15000 })
-  expect(result.output).toContain('budget-reported')
-  expect(events.at(-1)).toMatchObject({ name: 'project_read', status: 'failed', result_type: 'error' })
-  expect(session.investigation_tools!.receipts!()).toHaveLength(8)
+    { directory: session.directory, binary: process.execPath, prefix: [resolve('tests/fixtures/agy-investigation.mjs'), 'obsolete'], timeout_ms: 15000 })
+  expect(result.output).toContain('version-reported')
+  expect(events.at(-1)).toMatchObject({ name: 'project_snapshot', status: 'failed', result_type: 'error' })
+  expect(session.investigation_tools!.receipts!()).toMatchObject([{ action: 'project_snapshot', result: { error: 'project_version_changed' } }])
 })
 
-it.each(['ok', 'foreign', 'write', 'worker'])('verifies the AGY ACP server and function identity before accepting a managed read (%s)', async scenario => {
+it.each(['ok', 'foreign', 'write', 'worker', 'project_list', 'project_find', 'project_search', 'project_read'])('verifies the AGY ACP server and function identity before accepting a snapshot (%s)', async scenario => {
   const { session, signal } = setup()
   const events: unknown[] = []
   const live = observeTools('attempt'), copy = observeTools('attempt'), previous = observeTools('previous')
@@ -97,17 +98,18 @@ it.each(['ok', 'foreign', 'write', 'worker'])('verifies the AGY ACP server and f
       no_subagents: undefined, investigation_tools: undefined } : {},
   }, { directory: session.directory, binary: process.execPath, prefix: [resolve('tests/fixtures/agy-investigation.mjs'), scenario], timeout_ms: 15000 })
   if (scenario !== 'ok' && !worker) await expect(result).rejects.toThrow('超出当前授权范围')
-  else expect((await result).output).toContain(worker ? 'scoped-worker' : 'TAIL-27')
+  else expect((await result).output).toContain(worker ? 'scoped-worker' : 'snapshot-verified')
   expect(session.investigation_tools?.receipts?.()).toHaveLength(scenario === 'ok' ? 1 : 0)
   expect(JSON.stringify(events)).not.toMatch(/TAIL-27|entry.txt|rawInput|rawOutput/)
   const audit = (tools: typeof live) => tools.finish({} as never, [], { scope_id: 'attempt', files: [], partial: false })
   if (scenario === 'ok') {
     expect(events).toEqual([
-      expect.objectContaining({ sessionUpdate: 'tool_call', toolCallId: 'm1', name: 'project_read', server: 'agents_read', status: 'pending' }),
-      expect.objectContaining({ sessionUpdate: 'tool_call_update', toolCallId: 'm1', name: 'project_read', server: 'agents_read',
+      expect.objectContaining({ sessionUpdate: 'tool_call', toolCallId: 'm1', name: 'project_snapshot', server: 'agents_read', status: 'pending' }),
+      expect.objectContaining({ sessionUpdate: 'tool_call_update', toolCallId: 'm1', name: 'project_snapshot', server: 'agents_read',
         thread_id: 'agy-investigation', turn_id: expect.any(String), status: 'completed', result_type: 'success' }),
     ])
-    expect(audit(live)).toMatchObject({ complete: true, unsafe: false, audit: { readonly: 1, unknown: 0 } })
+    // A genuine snapshot is auditable, but creates an archive entry, so it is not a pure read.
+    expect(audit(live)).toMatchObject({ complete: true, unsafe: true, audit: { readonly: 0, unknown: 1 } })
     for (const other of [copy, previous])
       expect(audit(other)).toMatchObject({ complete: false, unsafe: true, audit: { readonly: 0, unknown: 1 } })
   } else if (!worker) expect(audit(live)).toMatchObject({ complete: false, unsafe: true, audit: { readonly: 0 } })
@@ -126,7 +128,7 @@ it.each(['new', 'load', 'never', 'exit', 'cancel'])('waits for AGY MCP discovery
     prefix: [resolve('tests/fixtures/agy-investigation.mjs'), 'list-' + (delayed ? 'late' : scenario)],
     startup_timeout_ms: scenario === 'never' ? 2200 : 10000, timeout_ms: 15000 })
   if (delayed) {
-    expect((await result).output).toContain('TAIL-27')
+    expect((await result).output).toContain('snapshot-verified')
     expect(submission).toHaveBeenCalledWith('sending')
   } else {
     const reason = scenario === 'never' ? '未确认加载本次调查工具' : scenario === 'exit' ? '提前退出' : '已取消'
@@ -136,17 +138,22 @@ it.each(['new', 'load', 'never', 'exit', 'cancel'])('waits for AGY MCP discovery
   expect(session.investigation_tools?.receipts?.()).toHaveLength(delayed ? 1 : 0)
 }, 10000)
 
-it('loads only the four approved project functions in the actual DSH registry and executes through the scoped parser', async () => {
-  const { session, signal } = setup()
-  const tools = await HarnessTools.create(session, signal)
+it('loads only native file tools in the actual DSH registry and rejects the four legacy project actions', async () => {
+  const { session, signal, config } = setup()
+  const route = routeInvestigation(true, { ...config, agent: { ...config.agent, runtime: 'dsh' } },
+    { ...session, no_subagents: true, permission_mode: 'ask', assertWork: () => signal.throwIfAborted() },
+    new PlanningProbe(session.directory, () => {}, signal))
+  const tools = await HarnessTools.create(route.session!, signal)
   try {
-    const names = ['project_find', 'project_list', 'project_read', 'project_search']
+    const names = ['glob', 'grep', 'read']
     expect(tools.ctx.tools.schemas().map(t => t.name).sort()).toEqual(names)
     expect(tools.schemas().map(t => t.name).sort()).toEqual(names)
-    const result = await tools.execute('read', 'project_read', read)
+    const result = await tools.execute('read', 'read', { file_path: 'entry.txt', offset: 2, limit: 1 })
     expect(result.isError, JSON.stringify(result)).toBeFalsy()
     expect(JSON.stringify(result)).toContain('TAIL-27')
-    expect(JSON.stringify(await tools.execute('out', 'project_read', { ...read, path: '../entry.txt' }))).toContain('project_probe_denied')
+    expect((await tools.execute('out', 'read', { file_path: '../entry.txt' })).isError).toBe(true)
+    for (const name of ['project_find', 'project_list', 'project_read', 'project_search'])
+      expect((await tools.execute(name, name, read)).isError).toBe(true)
   } finally { await tools.close() }
 })
 
@@ -164,17 +171,17 @@ it('uses a single scoped stdio relay, requires binding, rejects repeats and unre
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
     return JSON.parse((await replies.next()).value!)
   }
-  const call = { name: 'project_read', arguments: read }
+  const call = { name: 'project_snapshot', arguments: { path: read.path } }
   try {
     expect((await rpc(1, 'initialize', { protocolVersion: '2025-06-18' })).result.capabilities).toHaveProperty('tools')
     const listed = await rpc(2, 'tools/list')
-    expect(listed.result.tools.map((t: { name: string }) => t.name).sort()).toEqual(['project_find', 'project_list', 'project_read', 'project_search'])
+    expect(listed.result.tools.map((t: { name: string }) => t.name).sort()).toEqual(['project_snapshot'])
     expect((await rpc(3, 'tools/call', call)).error).toBeTruthy()
     bridge.bind('thread')
     expect(() => bridge.bind('other')).toThrow()
-    expect((await rpc(4, 'tools/call', call)).result.content[0].text).toContain('TAIL-27')
+    expect((await rpc(4, 'tools/call', call)).result.content[0].text).toContain('entry.txt')
     expect((await rpc(4, 'tools/call', call)).error).toBeTruthy()
-    for (const [index, name] of ['write', 'read_file', 'delegate_agent', 'planning_web_search'].entries())
+    for (const [index, name] of ['write', 'read_file', 'delegate_agent', 'planning_web_search', 'project_list', 'project_read', 'project_search', 'project_find'].entries())
       expect((await rpc(5 + index, 'tools/call', { ...call, name })).error).toBeTruthy()
     abort.abort()
     await closed

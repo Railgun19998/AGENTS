@@ -12,6 +12,7 @@ import type { LiveTurn } from '../src/executor/adapters/codex-reasoner.ts'
 import { z } from 'zod'
 import { VisualBlocksSchema } from '../src/cluster/visual-model.ts'
 import { MemoryOutputSchema } from '../src/cluster/memory-model.ts'
+import { PlanningProbe } from '../src/cluster/planning-probe.ts'
 
 // Replace only the model transport. The official Agent loop, tool plugins and filesystem execute normally.
 vi.mock('../src/executor/adapters/dsh-runtime.ts', async original => {
@@ -167,8 +168,11 @@ it.each([...ROLES, '材料工程师'])('lets DSH act as %s through its official 
   const directory = mkdtempSync(join(tmpdir(), 'dsh-role-')); directories.push(directory)
   writeFileSync(join(directory, 'sample.ts'), 'role-marker')
   const event = vi.fn(), request = vi.fn(), signal = new AbortController().signal
+  const probe = new PlanningProbe(directory, () => signal.throwIfAborted(), signal)
   const result = await new DshInProcess({ apiKey: () => undefined, sessionsDirectory: join(directory, 'sessions'), timeout_ms: 10000 })
-    .run(role, 'Complete the role work', {}, signal, configuration(role), { directory, read_only: false, network_access: true, no_subagents: true, event, request })
+    .run(role, 'Complete the role work', {}, signal, configuration(role), { directory, read_only: false, network_access: true,
+      no_subagents: true, event, request, dsh_files: { check: path => probe.checkNativePath(path),
+        pin: path => probe.authorizeNativeText(path, 1, undefined, false) } })
   expect(result.output).toMatchObject({ state: 'ready' }); expect(observed).toHaveLength(4)
   expect(observed.every(options => options.model === 'selected-role-model')).toBe(true)
   expect(JSON.stringify(observed[0]?.messages)).toContain(role)

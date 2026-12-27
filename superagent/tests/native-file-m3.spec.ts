@@ -12,6 +12,8 @@ import type { NativeSession } from '../src/executor/adapters/native-session.ts'
 import { docx, pptx, xlsx } from './fixtures/office.ts'
 import { scanPdf } from './fixtures/scan-pdf.ts'
 import { clusterHost } from './fixtures/cluster.ts'
+import { textFileApi } from './fixtures/file-api.ts'
+import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import { attachmentReasoner } from '../src/cluster/attachment-context.ts'
 import { createCanvas } from '@napi-rs/canvas'
 import { PlanningWeb } from '../src/cluster/planning-web.ts'
@@ -44,6 +46,46 @@ it('reads beyond 2MiB and resumes long UTF-8 lines at exact original byte bounda
   expect(matches.matches).toEqual([{ byte_offset: Buffer.byteLength(prefix) }]); expect(matches.complete).toBe(false)
   expect(await searchFile(file, 'Strength=0', matches.next_byte_offset!, 10, signal())).toMatchObject({ matches: [], complete: true })
 })
+it('preserves CRLF, UTF-8 BOMs in the middle of text and rejects stale byte continuations', async () => {
+  const { project } = fixture(), file = join(project, 'segments.txt')
+  const original = '边界🙂\r\n\ufeff第二段\n末尾'
+  writeFileSync(file, original)
+  const first = await readRange(file, { offset: 1, limit: 1 }, signal())
+  const next = await readRange(file, { byte_offset: first.next_byte_offset!, version: first.version }, signal())
+  expect(first.text + next.text).toBe(original)
+  writeFileSync(file, 'changed')
+  await expect(readRange(file, { byte_offset: first.next_byte_offset!, version: first.version }, signal())).rejects.toThrow('project_version_changed')
+  await expect(searchFile(file, '末尾', 0, 1, signal(), first.version)).rejects.toThrow('project_version_changed')
+})
+it('uses real API regex and directory tools through the registry with version-bound continuation', async () => {
+  const { project } = fixture()
+  const scope = { ...session(project), purpose: undefined }
+  const tools = await AgentsTools.create(scope, signal()); cleanup.push(() => tools.close())
+  const file = join(project, 'checked.txt')
+  writeFileSync(file, '中'.repeat(12000) + 'hit-0\r\n' + Array.from({ length: 220 }, (_, i) => 'hit-' + (i + 1)).join('\n'))
+  writeFileSync(join(project, 'excluded.txt'), 'x'.repeat(65533) + 'password=hidden')
+  const args = { pattern: 'hit-[0-9]+', include: '*.txt' }
+  const query = (cursor?: string) => tools.execute(crypto.randomUUID(), 'grep', { ...args, ...cursor ? { cursor } : {} })
+  const result: any = await query()
+  expect(result.isError, JSON.stringify(result.error)).toBe(false)
+  expect(result.value.truncated).toBe(true)
+  let found = result.value.text, cursor = result.value.next_cursor
+  while (cursor) {
+    const more: any = await query(cursor)
+    expect(more.isError, JSON.stringify(more.error)).toBe(false)
+    found += more.value.text; cursor = more.value.next_cursor
+  }
+  expect(found.match(/hit-\d+/g)).toEqual(Array.from({ length: 221 }, (_, i) => 'hit-' + i))
+  const page: any = await query()
+  writeFileSync(file, 'replacement')
+  expect((await query(page.value.next_cursor)).isError).toBe(true)
+  for (const [name, args] of [['list_directory', { path: '.' }], ['glob', { pattern: '*.txt' }]] as const) {
+    const result = await tools.execute(crypto.randomUUID(), name, args)
+    expect(result.isError).toBe(false)
+    expect(JSON.stringify(result.value)).toContain('checked.txt')
+    expect(JSON.stringify(result.value)).not.toContain('excluded.txt')
+  }
+}, 20000)
 it.each(['docx', 'xlsx', 'pptx'] as const)('extracts selected %s positions in the owned worker', async format => {
   const { project } = fixture(), file = join(project, 'source.' + format)
   writeFileSync(file, await ({ docx, xlsx, pptx })[format]())
@@ -127,13 +169,15 @@ it('lets task discussion read a project and search without changing its pending 
   const { project } = fixture(); writeFileSync(join(project, 'README.md'), 'Strength=0')
   let calls = 0
   vi.spyOn(PlanningWeb.prototype, 'execute').mockResolvedValue({ sources: [{ title: 'public', url: 'https://example.com' }] })
-  const h = clusterHost({ run: async (_role, input, _schema, _signal, _config, scope) => {
+  const model: Reasoner = { run: async (_role, input, _schema, _signal, _config, scope) => {
     expect(scope).toMatchObject({ purpose: 'master_readonly', read_only: true, network_access: true })
     const data = JSON.parse(input)
     if (++calls === 1) return { thread_id: 'discussion', turn_id: '1', output: { response: { action: 'project_read', path: 'README.md', start_line: 1, lines: 10 } } }
     if (calls === 2) { expect(JSON.stringify(data.inspection_results)).toContain('Strength=0'); return { thread_id: 'discussion', turn_id: '2', output: { response: { action: 'planning_web_search', query: 'public source' } } } }
     return { thread_id: 'discussion', turn_id: '3', output: { response: { reply: '已读取资料，计划保持待确认。', forward: null, control: null } } }
-  } }); cleanup.push(() => h.close())
+  } }
+  const h = clusterHost(model); cleanup.push(() => h.close())
+  textFileApi(h.store, model)
   h.store.cluster.projects.save({ ...h.store.cluster.projects.get('fixture-project')!, working_directory: project })
   let task = h.engine.createTaskGroup({ title: '讨论', goal: '查看', project_id: 'fixture-project' }, { actor: 'local-owner', idempotency_key: crypto.randomUUID() })
   task = h.engine.saveTaskPlan(task.task.id, { expected_version: task.task.version, steps: [{ id: 'one', role: 'analyst', title: '核对', acceptance: '证据', depends_on: [] }] }, { actor: 'local-owner', idempotency_key: crypto.randomUUID() })

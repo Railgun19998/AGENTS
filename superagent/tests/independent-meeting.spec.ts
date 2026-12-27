@@ -1,3 +1,4 @@
+import { textFileApi } from './fixtures/file-api.ts'
 /** Independent acceptance. Only model completions are scripted. The SQLite store,
  * orchestrator, command transactions, grant checks, worker and delivery paths run normally. */
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -173,6 +174,7 @@ const command = (id: string, body: object) =>
 const marker = 'DRAFT_MARKER 当前只读，不得执行命令，等待用户确认。'
 async function discussion() {
   h = isolated()
+  textFileApi(h.store, { run: h.master })
   const line = 'export const value = "' + 'x'.repeat(70) + '";\n'
   writeFileSync(join(h.directory, 'spec.ts'), '// LARGE_CODE_MARKER\n' + line.repeat(2000))
   const firstDraft = marker + '草稿 v1。' + '核对商定的数据保护范围，保留原始数据。'.repeat(500)
@@ -482,6 +484,29 @@ it('A7 completed output is reused by revision and rechecked without re-running i
   expect(latest.delivery!.manifest!.verification).toBe('reported')
 })
 
+it('A7 recomputes continuation evidence once and rejects a changed finding even with the original approval hashes', async () => {
+  const first = await ordinary(), id = first.task.id
+  h.engine.approveTaskStage(id, approval(first), identity())
+  await checkExecution(first)
+  const cid = h.app.conversations.list(owner).find(c => c.task_id === id)!.id
+  const draft = await shortMeeting('复核已有成果', cid)
+  let finding = '接续来源待核对'
+  h.dispatcher.policy.previewContinuation = (_group, _plan, _envelope, step) => step.id === 'check' ? finding : undefined
+  const reason = '再次检查交付结果'
+  const candidate = await finalize(draft, {
+    revision_request: { reason, links: [], actions: [{ step_id: 'check', action: 'reverify', session: 'prefer_resume', reason }] },
+    steps: [{ id: 'check' }],
+  })
+  const reviewed = candidate.candidate!
+  expect(reviewed.revision_request?.actions?.[0]?.reason).toBe(reason)
+  expect(reviewed.plan.changes?.actions?.[0]?.reason).toBe(reason + '\n宿主接续预检（check）' + finding)
+  finding = '接续来源已经变化'
+  expect(() => command(draft.id, confirmation(candidate))).toThrow(/计划、执行范围或成员已变化/)
+  expect(h.grants()).toHaveLength(1)
+  expect(h.workers).toHaveBeenCalledTimes(2)
+  expect(h.detail(id).plan?.hash).toBe(first.plan!.hash)
+})
+
 it('A4 historical meeting goal and a derived summary are retained for audit but absent from adopted worker inputs', async () => {
   h = isolated()
   const legacyGoal = '会议「旧版」已确认规划\n' + marker
@@ -710,6 +735,7 @@ it.each(members)('A3 %s reads originals, handles its answer, summarizes and swit
   h = isolated()
   const att = await h.store.cluster.attachments.save({ name: 'choice.txt', data: Buffer.from('ATTACHMENT-CHOICE').toString('base64') }, owner)
   writeFileSync(join(h.directory, 'choice.ts'), 'export const choice = "SOURCE-CHOICE"')
+  textFileApi(h.store, { run: h.master }, [member])
   speak({ action: 'project_read', path: 'choice.ts', start_line: 1, lines: 3 }, promptChoice, choiceB, publicAnswer, publicAnswer, publicAnswer)
   const { id } = h.app.meetings.start({ project_id, text: at + ' 根据附件和源码核查两种方案', attachment_ids: [att.id], network_access: false }, identity())
   const update = async (body: object) => { command(id, body); await h.effects.idle('meeting') }

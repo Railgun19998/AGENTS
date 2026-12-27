@@ -29,6 +29,7 @@ import { AttachmentError, AttachmentIds } from './attachments.ts'
 import { messageAttachmentIds, type ModelAttachment } from './attachment-model.ts'
 import { attachmentReasoner } from './attachment-context.ts'
 import { hasProjectHistory, persistentReasoner } from './runtime-session.ts'
+import { projectFileOperation } from './investigation-tools.ts'
 import { inspectionReasoner, MEETING_READONLY_INSTRUCTIONS, readonlyInvestigation } from './master-readonly.ts'
 import { PlanningProbe } from './planning-probe.ts'
 import { PlanningWeb } from './planning-web.ts'
@@ -118,6 +119,8 @@ interface Objection {
 export interface MeetingCandidate {
   id: string; title: string; plan: PlanRevision; envelope: ExecutionEnvelope; source_hash: string; task_version?: number
   previous_plan?: PlanRevision; previous_envelope?: ExecutionEnvelope; active_work?: number; stale?: boolean
+  /** Original validated delta. plan.changes also contains host-generated continuation findings. */
+  revision_request?: import('./model.ts').RevisionRequest
 }
 export interface Meeting {
   lead?: Speaker
@@ -449,7 +452,8 @@ export class Meetings {
         digest(task.envelope.environment ?? { kind: 'local' }) !== digest(environment ?? { kind: 'local' }))
         ? '原任务执行范围不允许项目测试' : m.summary ? '本轮仅总结' : undefined
     return { probe, capabilities: {
-      project_probe: probe ? enabled(environment?.kind === 'docker' ? '受管只读，执行前核验 Docker 只读挂载和网络' : '受管只读') : blocked('项目没有工作目录'),
+      project_probe: probe ? enabled((environment?.kind === 'docker' ? '执行前核验 Docker 只读挂载和网络。' : '') +
+        '可按授权固定原件版本。普通文件能力以本轮工具清单为准，缺少的操作不可代查。') : blocked('项目没有工作目录'),
       public_web,
       meeting_test: unavailable ? blocked(unavailable) : enabled((environment?.kind === 'conda' ? 'Conda' : checkShell) +
         ' · 按审批设置申请，执行时检查沙箱与工具链'),
@@ -808,8 +812,10 @@ export class Meetings {
           { message: '正式计划包含完整会议草稿，草稿仅供讨论参考。' })
         const source = { role: m.speaker, meeting_id: m.id, draft_version: m.draft_version ?? 1, runtime: agent.runtime,
           thread_id: result.thread_id, turn_id: result.turn_id, native_output: result.native_output }
+        const submitted = revision_request && structuredClone(revision_request)
         const { plan, envelope } = this.engine.previewMeetingPlan(this.planInput(m, taskId, task?.task.version, title, proposal, source))
         m.candidate = { id: randomUUID(), title, plan, envelope, source_hash: sourceHash, task_version: task?.task.version,
+          ...submitted ? { revision_request: submitted } : {},
           previous_plan: task?.plan, previous_envelope: task?.envelope, active_work: task?.work_items.filter(item => !item.outcome).length }
         m.state = 'ready'
         m.end_reason = 'ready_for_review'
@@ -1122,9 +1128,11 @@ export class Meetings {
             return conflict('正式计划来源不完整。')
           const auth = { actor: owner, idempotency_key: 'meeting-approval:' + c.id }
           const edit = c.plan.changes
+          // Recompute host findings from the same submitted reasons and actions.
+          // Never feed a previous preflight note back into its own hash input.
           const input = this.planInput(m, c.plan.task_group_id, task_version, c.title,
             { goal, constraints, deliverables, approach, execution, steps,
-              ...(edit ? { revision_request: { base_hash: edit.base_hash, reason: edit.reason, links: edit.links,
+              ...(edit ? { revision_request: c.revision_request ?? { base_hash: edit.base_hash, reason: edit.reason, links: edit.links,
                 actions: edit.actions, remove_acceptance_ids: edit.remove_acceptance_ids } } : {}) }, generated_by)
           const task = this.engine.adoptMeetingPlan(input, c, auth).task
           if (!m.task_id) {
@@ -1359,9 +1367,10 @@ export class Meetings {
       let inspected = 0
       const capture: Reasoner = { ...withAttachments, run: (...args) => {
         const rows = JSON.parse(args[1]).inspection_results as { request: { action: string }; result: unknown }[]
-        const added = rows.slice(inspected)
+        const independent = rows.filter(row => !projectFileOperation(row.request.action))
+        const added = independent.slice(inspected)
         for (const row of added) evidence.inspect(row.request.action, row.result)
-        inspected = rows.length
+        inspected = independent.length
         investigation = [...investigation, ...added.filter(row => row.request.action !== 'meeting_test')
           .map(row => JSON.stringify(redactValue(row, { secrets, maxLength: 1800, maxArrayItems: 10 })).slice(0, 2500))].slice(-4)
         return withAttachments.run(...args)

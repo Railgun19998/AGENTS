@@ -1,39 +1,129 @@
-/** Codex dynamic tools are limited to the current turn's host investigation functions. */
+/** Isolated Codex turns only expose explicitly scoped functions. */
+import { randomUUID } from 'node:crypto'
+import { basename, isAbsolute } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
+import { CommandScopeError, projectFileOperation } from '../../cluster/investigation-tools.ts'
+import { commandExamples } from '../../cluster/readonly-command.ts'
 import type { NativeSession } from './native-session.ts'
+
+const commandName = 'readonly_command'
+function commandApproval(session?: NativeSession) {
+  return process.platform === 'win32' && session?.purpose === 'master_readonly' && session.readonly_commands === true &&
+    session.read_only && session.no_subagents && session.assertWork && !session.formal_worker && !session.peer_answer &&
+    session.permission_mode === 'ask' && (!session.environment || session.environment.kind === 'local')
+    ? session.investigation_tools?.command : undefined
+}
 
 export function codexTools(session?: NativeSession) {
   const investigation = session?.investigation_tools
   const definitions = investigation?.definitions ?? []
   const names = new Set(definitions.map(tool => tool.name))
-  if (names.size !== definitions.length || names.has('delegate_agent')) throw new Error('Codex 动态工具名称冲突。')
-  return { investigation, names,
-    dynamicTools: definitions.map(({ name, description, parameters }) => ({ type: 'function', name, description, inputSchema: parameters })) }
+  if (definitions.some(tool => projectFileOperation(tool.name)) || names.size !== definitions.length ||
+    names.has('delegate_agent') || names.has(commandName)) throw new Error('Codex 动态工具名称冲突。')
+  const command = commandApproval(session)
+  const dynamicTools = definitions.map(({ name, description, parameters }) => ({ type: 'function', name, description, inputSchema: parameters }))
+  if (command) {
+    names.add(commandName)
+    dynamicTools.push({ type: 'function', name: commandName, description: '仅限授权项目的一条只读命令。支持 ' + commandExamples.join('、'),
+      inputSchema: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'], additionalProperties: false } })
+  }
+  return { investigation, names, command, dynamicTools }
 }
 
 type CallParams = { tool: string; arguments: unknown; callId: string; namespace?: unknown }
 type ToolReply = { success: boolean; contentItems: { type: 'inputText'; text: string }[] }
-type Turn = { parent: string; signal: AbortSignal; session: NativeSession }
+type Turn = { parent: string; signal: AbortSignal; session: NativeSession
+  exec?(params: { command: string[]; processId: string; cwd: string; timeoutMs: number
+    sandboxPolicy: { type: 'readOnly'; networkAccess: false } }): Promise<unknown> }
+
+// Windows PowerShell can lose Unicode when redirecting to a pipe. Decode only
+// complete decimal UTF-16 records, preserving blank lines and terminal newlines.
+function decodeRecords(stdout: string) {
+  if (!stdout) return ''
+  if (!stdout.endsWith('\n')) throw new Error('只读命令传输不完整。')
+  return stdout.split(/\r?\n/).map(line => {
+    if (!line) return ''
+    let value = ''
+    for (const code of line.split(',')) {
+      if (!/^\d{1,5}$/.test(code) || +code > 65535 || +code < 32 && +code !== 9)
+        throw new Error('只读命令传输无效。')
+      value += String.fromCharCode(Number(code))
+    }
+    if (/[\uD800-\uDFFF]/u.test(value)) throw new Error('只读命令传输无效。')
+    return value
+  }).join('\n')
+}
+
+async function runCommand(tools: ReturnType<typeof codexTools>, input: unknown, turn: Turn) {
+  const { session, signal, exec } = turn
+  const { command, investigation } = tools
+  const check = () => {
+    signal.throwIfAborted()
+    session.assertWork?.()
+    investigation?.assertScope?.()
+    if (!command || commandApproval(session) !== command) throw new Error('Codex 只读命令授权已失效。')
+  }
+  check()
+  if (!command || !exec || !input || typeof input !== 'object' || Array.isArray(input) ||
+    Object.keys(input).length !== 1 || !('command' in input) || typeof input.command !== 'string')
+    return { error: 'readonly_command_denied' }
+  let approved
+  try { approved = command(input.command) }
+  catch (error) {
+    check()
+    if (error instanceof CommandScopeError) return { error: 'readonly_command_' + error.code, message: error.message }
+    return { error: 'readonly_command_denied' }
+  }
+  let reply: unknown
+  try {
+    check()
+    if (!isAbsolute(approved.executable) || !isAbsolute(session.directory)) throw new Error('命令路径未固定。')
+    reply = await exec({ command: [approved.executable, ...approved.args], processId: randomUUID(),
+      cwd: session.directory, timeoutMs: 30000, sandboxPolicy: { type: 'readOnly', networkAccess: false } })
+  } finally { approved.close() }
+  check()
+  if (!reply || typeof reply !== 'object' || !('exitCode' in reply) || !Number.isSafeInteger(reply.exitCode) ||
+    !('stdout' in reply) || typeof reply.stdout !== 'string' || !('stderr' in reply) || typeof reply.stderr !== 'string')
+    throw new Error('Codex 未确认只读命令终态。')
+  const { exitCode, stdout, stderr } = reply
+  // rg exits 1 with no matches. Never forward stderr, which can contain the command or local paths.
+  if (stderr || exitCode !== 0 && !(exitCode === 1 && !stdout && basename(approved.executable).toLowerCase() === 'rg.exe'))
+    return { error: 'readonly_command_failed', exitCode }
+  // The Windows App Server silently caps each stream at 1 MiB and has no truncation bit.
+  const atLimit = Buffer.byteLength(stdout) >= 1024 * 1024
+  if (approved.transport && atLimit) return { error: 'readonly_command_incomplete', exitCode, truncated: true }
+  const value = approved.transport === 'utf16-codes' ? decodeRecords(stdout) : stdout
+  // Put coverage first. Codex may independently trim the middle of a dynamic
+  // tool result for model context, even when command/exec returned all bytes.
+  return { exitCode, coverage: 'returned_output_only', truncated: atLimit ? true : null,
+    stdout_bytes: Buffer.byteLength(value), stdout: value }
+}
 
 export function codexCalls(tools: ReturnType<typeof codexTools>) {
   const calls = new Map<string, { params: CallParams; reply: Promise<ToolReply> }>()
   const results = new Map<string, boolean>()
+  const awaitingReceipt = new Set<string>()
   const pending = new Set<Promise<ToolReply>>()
   const cancellation = new AbortController()
   async function execute(params: CallParams, turn: Turn): Promise<ToolReply> {
     turn.signal.throwIfAborted()
     turn.session.assertWork?.()
-    const result = await tools.investigation!.execute(params.tool, params.arguments, turn.parent)
+    const result = params.tool === commandName ? await runCommand(tools, params.arguments, turn)
+      : await tools.investigation!.execute(params.tool, params.arguments, turn.parent)
     turn.signal.throwIfAborted()
     const success = !Object.hasOwn(result, 'error')
     results.set(params.callId, success)
+    if (params.tool === commandName) awaitingReceipt.add(params.callId)
     return { success, contentItems: [{ type: 'inputText', text: JSON.stringify(result) }] }
   }
   return {
-    get pending() { return pending.size },
+    get pending() { return pending.size + awaitingReceipt.size },
     received(item: any) {
-      return typeof item.id === 'string' && results.has(item.id) && calls.get(item.id)?.params.tool === item.tool &&
-        item.success === results.get(item.id)
+      const matches = typeof item.id === 'string' && results.has(item.id) && calls.get(item.id)?.params.tool === item.tool &&
+        item.success === results.get(item.id) &&
+        (item.tool !== commandName || item.status === (item.success ? 'completed' : 'failed'))
+      if (matches) awaitingReceipt.delete(item.id)
+      return matches
     },
     call(params: CallParams, turn: Turn) {
       if (params.namespace != null || !tools.names.has(params.tool) || typeof params.callId !== 'string' ||

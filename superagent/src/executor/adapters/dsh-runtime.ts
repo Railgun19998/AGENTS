@@ -3,7 +3,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
-import { existsSync, realpathSync, readdirSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import type { NativeSession } from './native-session.ts'
 import { condaShellCommand } from './environment-process.ts'
@@ -12,12 +12,16 @@ import { delegationTool, workerDelegationTool } from './single-agent.ts'
 import { registerLocalTools } from './local-tools.ts'
 import { answerValues, UserQuestionsSchema, type AskUser } from './user-questions.ts'
 import { waitForAnswer } from './request-input.ts'
+import { applyDshReads, dshHostTools, dshReads, guardDshFiles, guardedDshSearch } from './dsh-files.ts'
+import { applyDshCommand, dshCommandAvailable, dshCommandSpawn, dshSystemShell } from './dsh-command.ts'
 
 const cli = createRequire(import.meta.resolve('@deepseek-ai/dsh/package.json'))
 const base = createRequire(cli.resolve('@deepseek-ai/dsh-base/package.json'))
 const FILE_TOOLS = ['read', 'write', 'edit', 'list_directory', 'glob', 'grep', 'read_bytes', 'search_file', 'file_inspect', 'document_read']
 const COMMAND_TOOLS = ['pwsh', 'bash', 'run_command']
 const BASIC_TOOLS = [...FILE_TOOLS, ...COMMAND_TOOLS, 'web_fetch', 'request_user_input', 'ask_user_question']
+const fileQueries = new Set([...dshReads, 'read_bytes', 'list_directory', 'search_file'])
+const searchConfig = { sampleOverCapGlobResults: false, globMaxResults: 100, grepMaxMatches: 100, grepMaxLineBytes: 1000, rawOutputMaxBytes: 262144 }
 export const dshPackagePath = cli.resolve('@deepseek-ai/dsh/package.json')
 export async function dshPlugin(name: string): Promise<any> {
   let path: string
@@ -73,29 +77,76 @@ export class HarnessTools {
   private calls = 0
   private closed = false
   private constructor(readonly ctx: Context, readonly session: NativeSession, private readonly signal: AbortSignal, private readonly ask?: AskUser) {}
-  static async create(session: NativeSession, signal: AbortSignal, redact: (value: any) => any = value => value, surface: 'dsh' | 'agents' = 'dsh', ask?: AskUser): Promise<HarnessTools> {
+  static async create(session: NativeSession, signal: AbortSignal, redact: (value: any) => any = value => value, surface: 'dsh' | 'agents' = 'dsh',
+    ask?: AskUser, secrets: readonly string[] = []): Promise<HarnessTools> {
     const ctx = new Context(), tools = new HarnessTools(ctx, session, signal, ask)
     const environmentCalls = new Set<string>()
     const escalations = new Set<string>(), full = session.permission_mode === 'full' && session.purpose !== 'master_readonly'
     try {
       const investigation = session.investigation_tools
-      if (investigation) {
-        if (session.purpose !== 'master_readonly' || full || !session.read_only) throw new Error('调查权限与调用不匹配。')
-        // The DSH agent reads its registry directly. Do not mount file, shell, web or sub-session plugins here.
+      const readonly = surface === 'dsh' && session.purpose === 'master_readonly'
+      const commands = readonly && dshCommandAvailable(session)
+      const scope = surface === 'dsh' && session.environment?.kind !== 'docker' && !session.peer_answer
+        ? readonly ? investigation?.dsh : session.dsh_files : undefined
+      if (surface === 'dsh' && session.peer_answer) {
         await mountDsh(ctx, [['dsh-session', {}], ['dsh-session-projection', {}],
           ['dsh-system-prompt', { includeHarnessIdentity: false, includeRuntimeContext: false }], ['dsh-tools', { mode: 'native' }]])
+        return tools
+      }
+      if (scope || commands) {
+        const LocalSubprocess = await dshPlugin('dsh-subprocess-local')
+        class FileSearch extends LocalSubprocess {
+          constructor(context: Context) { super(context) }
+          spawn(spec: any) {
+            const approved = commands && dshCommandSpawn(spec)
+            if (approved) return super.spawn(approved)
+            if (!readonly && !/^rg(?:\.exe)?$/i.test(basename(spec.argv[0]))) return super.spawn(spec)
+            return super.spawn({ ...spec, cwd: session.directory, argv: guardedDshSearch(spec.argv, session.directory),
+              signal: AbortSignal.any([signal, spec.signal, AbortSignal.timeout(30000)]) })
+          }
+        }
+        await ctx.plugin(FileSearch)
+      }
+      if (investigation || readonly) {
+        if (session.purpose !== 'master_readonly' || full || !session.read_only) throw new Error('调查权限与调用不匹配。')
+        await mountDsh(ctx, [['dsh-session', {}], ['dsh-session-projection', {}],
+          ['dsh-system-prompt', { includeHarnessIdentity: false, includeRuntimeContext: false }], ['dsh-tools', { mode: 'native' }]])
+        if (readonly && (scope || commands || session.read_paths?.length) && !session.peer_answer) {
+          await mountDsh(ctx, [
+            ['dsh-sandbox-policy', { mode: 'read-only', workspaceRoot: session.directory }],
+            ['dsh-fs-sandbox', { cwd: session.directory }], ['dsh-working-directory', { defaultDirectory: session.directory }],
+          ])
+          const selected = scope ? investigation?.dsh_tools ?? [] : []
+          if (selected.includes('read') || session.read_paths?.length) await applyDshReads(ctx, await dshPlugin('dsh-tool-fs'), ['read'])
+          const search = ['glob', 'grep'].filter(name => selected.includes(name))
+          if (search.length) await applyDshReads(ctx, await dshPlugin('dsh-tool-fs-search'), search, searchConfig)
+          guardDshFiles(ctx, session, scope, scope && await dshPlugin('dsh-tool-fs-search'), signal, () => tools.closed)
+          if (commands) {
+            await mountDsh(ctx, [['dsh-shell-env', {}], ['dsh-sandbox-local', {}],
+              ['dsh-pwsh-sandbox', { cwd: session.directory, pwshPath: dshSystemShell(), timeoutMs: 30000,
+                maxTimeoutMs: 30000, maxOutputBytes: 32768, maxSpillBytes: 32768, graceMs: 1000 }]])
+            await applyDshCommand(ctx, session, await dshPlugin('dsh-tool-pwsh'), signal, () => tools.closed)
+          }
+        }
+        if (readonly && !investigation && session.network_access && !session.peer_answer) await mountDsh(ctx, [
+          ['dsh-web', {}], ['dsh-web-fetch-http', { maxResponseBytes: 1024 * 1024, maxBodyChars: 24000, timeoutMs: 30000 }],
+          ['dsh-tool-web', { search: false, fetchMaxOutputChars: 24000 }],
+        ])
         if (ask && !session.peer_answer) await mountDshQuestions(ctx, signal, ask)
-        for (const { name, description, parameters } of investigation.definitions) ctx.tools.register({
-          name, description, parameters: { ...parameters, type: 'object' },
-          output: { schema: { type: 'object' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
-          execute: async args => {
-            signal.throwIfAborted()
-            if (tools.closed || ++tools.calls > 128) throw new Error('调查调用已结束或超过预算。')
-            const result = await investigation.execute(name, args)
-            signal.throwIfAborted()
-            return redact(result)
-          },
-        })
+        if (investigation) for (const { name, description, parameters } of investigation.definitions) {
+          if (surface === 'dsh' && (!dshHostTools.has(name) || name === 'planning_web_search' && !session.network_access)) continue
+          ctx.tools.register({
+            name, description, parameters: { ...parameters, type: 'object' },
+            output: { schema: { type: 'object' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+            execute: async args => {
+              signal.throwIfAborted()
+              if (tools.closed || !fileQueries.has(name) && ++tools.calls > 128) throw new Error('调查调用已结束或超过预算。')
+              const result = await investigation.execute(name, args)
+              signal.throwIfAborted()
+              return redact(result)
+            },
+          })
+        }
         return tools
       }
       const LocalSubprocess = await dshPlugin('dsh-subprocess-local')
@@ -104,6 +155,7 @@ export class HarnessTools {
         constructor(context: Context) { super(context) }
         spawn(spec: any) {
           if (/^rg(?:\.exe)?$/i.test(basename(spec.argv[0])) && spec.argv[1] === '--no-config') {
+            if (surface === 'agents' && spec.argv.at(-1) === '-' && typeof spec.stdio.stdin?.data === 'string') return super.spawn(spec)
             const separator = spec.argv.indexOf('--'), flags = spec.argv.slice(0, separator < 0 ? undefined : separator)
             const target = scopedPath(session.directory, separator < 0 ? '.' : spec.argv[separator + 1], full)
             const exclusions = full ? [] : ['.git', '.aws', '.codex', '.agents', '.env', '.env.*']
@@ -114,7 +166,7 @@ export class HarnessTools {
           return super.spawn(spec)
         }
       }
-      await ctx.plugin(ScopedSubprocess)
+      if (!scope) await ctx.plugin(ScopedSubprocess)
       await mountDsh(ctx, [
         ['dsh-session', {}], ['dsh-session-projection', {}],
         ['dsh-system-prompt', { includeHarnessIdentity: false, includeRuntimeContext: false }], ['dsh-tools', { mode: 'native' }],
@@ -124,22 +176,17 @@ export class HarnessTools {
         [process.platform === 'win32' ? 'dsh-pwsh-sandbox' : 'dsh-bash-sandbox', { cwd: session.directory, timeoutMs: 60000, maxTimeoutMs: 120000,
           maxOutputBytes: 32768, maxSpillBytes: 32768, graceMs: 1000 }],
         ...surface === 'dsh' ? [
-          ['dsh-tool-fs', { readMaxBytes: 32768, readLimit: 400 }],
+          ['dsh-tool-fs', {}],
           [process.platform === 'win32' ? 'dsh-tool-pwsh' : 'dsh-tool-bash', { enableRunInBackground: false, promoteOnTimeout: false }],
-          ['dsh-tool-fs-search', { sampleOverCapGlobResults: false, globMaxResults: 100, grepMaxMatches: 100, grepMaxLineBytes: 1000, rawOutputMaxBytes: 262144 }],
+          ['dsh-tool-fs-search', searchConfig],
         ] as [string, object][] : [],
         ['dsh-web', {}], ['dsh-web-fetch-http', { maxResponseBytes: 1024 * 1024, maxBodyChars: 24000, timeoutMs: 30000 }],
         ...surface === 'dsh' ? [['dsh-tool-web', { search: false, fetchMaxOutputChars: 24000 }]] as [string, object][] : [],
       ])
-      ctx.tools.register({ name: 'list_directory', description: 'List immediate entries in an approved directory.',
-        parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false },
-        output: { schema: { type: 'array', items: { type: 'string' } }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
-        execute: async args => {
-          const directory = scopedPath(session.directory, (args as { path: string }).path, full)
-          return readdirSync(directory).filter(name => { try { scopedPath(session.directory, resolve(directory, name), full); return true } catch { return false } }).slice(0, 500)
-        } })
+      if (scope || surface === 'dsh' && !full && (session.formal_worker || session.no_subagents))
+        guardDshFiles(ctx, session, scope, scope && await dshPlugin('dsh-tool-fs-search'), signal, () => tools.closed)
       if (surface === 'agents') registerLocalTools(ctx, session, input => scopedPath(session.directory, input, full),
-        () => createRequire(base.resolve('@deepseek-ai/dsh-tool-fs-search/package.json'))('@vscode/ripgrep').rgPath, input => sessionReadPath(session, input))
+        () => createRequire(base.resolve('@deepseek-ai/dsh-tool-fs-search/package.json'))('@vscode/ripgrep').rgPath, input => sessionReadPath(session, input), signal, secrets)
       else if (!session.peer_answer && (ask || session.purpose !== 'master_readonly'))
         await mountDshQuestions(ctx, signal, ask ?? (questions => session.request('item/tool/requestUserInput', { questions })))
       if (session.environment && session.environment.kind !== 'local') ctx.tools.register({ name: 'run_command',
@@ -186,7 +233,7 @@ export class HarnessTools {
       ctx.tools.guard(exec => {
         try {
           signal.throwIfAborted()
-          if (tools.closed || ++tools.calls > 128) return '工具调用已结束或超过 128 次限制'
+          if (tools.closed || !fileQueries.has(exec.name) && ++tools.calls > 128) return '工具调用已结束或超过 128 次限制'
           if (!BASIC_TOOLS.includes(exec.name)) return '工具未获授权'
           if (session.purpose === 'master_readonly' && readonlyBlocked().includes(exec.name)) return '只读调查与讨论禁止业务执行、写入或未授权联网'
           if (session.environment && session.environment.kind !== 'local' && ['pwsh', 'bash'].includes(exec.name) && !environmentCalls.has(exec.callId)) return '项目已选择执行环境，请使用 run_command；禁止直接在宿主执行命令'
@@ -212,7 +259,7 @@ export class HarnessTools {
       ctx.on('tools/execute', async (exec, next) => {
         if (escalations.delete(exec.callId)) {
           // A grant applies to this call only; the standing sandbox remains unchanged.
-          const granted = await HarnessTools.create({ ...session, permission_mode: 'full', read_only: false, network_access: true }, signal, redact, surface)
+          const granted = await HarnessTools.create({ ...session, permission_mode: 'full', read_only: false, network_access: true }, signal, redact, surface, undefined, secrets)
           const { sandbox_permissions: _, justification: __, ...args } = exec.arguments as Record<string, unknown>
           try { return redact(await granted.execute(exec.callId, exec.name, args)) } finally { await granted.close() }
         }
@@ -222,7 +269,8 @@ export class HarnessTools {
     } catch (error) { await ctx.fiber.dispose(); throw error }
   }
   schemas() { return this.ctx.tools.schemas().filter(tool => this.session.investigation_tools
-    ? this.session.investigation_tools.definitions.some(item => item.name === tool.name) || this.ask && tool.name === 'ask_user_question'
+    ? this.session.investigation_tools.definitions.some(item => item.name === tool.name) || dshReads.has(tool.name)
+      || tool.name === 'pwsh' && dshCommandAvailable(this.session) || this.ask && tool.name === 'ask_user_question'
     : BASIC_TOOLS.includes(tool.name) && !(this.session.no_subagents && delegationTool(tool.name))
     && !(this.session.purpose === 'master_readonly' && ['write', 'edit', ...COMMAND_TOOLS, 'request_user_input', ...this.ask ? [] : ['ask_user_question'], ...(!this.session.network_access ? ['web_fetch'] : [])].includes(tool.name))
     && (!this.session.environment || this.session.environment.kind === 'local' || !['pwsh', 'bash'].includes(tool.name))) }
@@ -234,7 +282,7 @@ export class HarnessTools {
 
 /** Model APIs receive AGENTS-owned definitions independently of Harness native tool plugins. */
 export class AgentsTools {
-  static create(session: NativeSession, signal: AbortSignal, redact?: (value: any) => any) {
-    return HarnessTools.create(session, signal, redact, 'agents')
+  static create(session: NativeSession, signal: AbortSignal, redact?: (value: any) => any, secrets?: readonly string[]) {
+    return HarnessTools.create(session, signal, redact, 'agents', undefined, secrets)
   }
 }

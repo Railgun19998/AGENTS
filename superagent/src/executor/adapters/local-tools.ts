@@ -1,30 +1,86 @@
 /** AGENTS-owned tool definitions for model API sessions; shared services supply sandboxed execution. */
 import type { Context } from '@deepseek-ai/cordis'
-import { mkdir, open, readFile, writeFile } from 'node:fs/promises'
-import { dirname } from 'node:path'
-import { stat } from 'node:fs/promises'
-import { extname } from 'node:path'
-import { readRange, searchFile } from './file-read-tools.ts'
+import { mkdir, open, readFile, stat, writeFile } from 'node:fs/promises'
+import { dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path'
+import { lstatSync } from 'node:fs'
+import { fileVersion, readRange, searchFile } from './file-read-tools.ts'
+import { apiSearch } from './api-file-search.ts'
+import { PlanningProbe } from '../../cluster/planning-probe.ts'
 import { readDocument } from '../../cluster/document-read.ts'
 import type { NativeSession } from './native-session.ts'
 import { answerValues, UserQuestionsSchema } from './user-questions.ts'
 import { requestInputTool, waitForAnswer } from './request-input.ts'
 
-export function registerLocalTools(ctx: Context, session: NativeSession, path: (input: string) => string, rg: () => string, readPath = path): void {
+export function registerLocalTools(ctx: Context, session: NativeSession, path: (input: string) => string, rg: () => string, readPath = path,
+  signal = new AbortController().signal, secrets: readonly string[] = []): void {
   const output = { schema: { type: 'object' as const }, render: (_args: unknown, value: unknown) => [{ type: 'text' as const, text: JSON.stringify(value) }] }
+  const version = { type: 'string', pattern: '^[0-9a-f]{64}$' }
+  let guarded: PlanningProbe | undefined
+  const authorizedRoot = (file: string) => {
+    const delta = relative(session.directory, file)
+    if (session.permission_mode === 'full' && session.purpose !== 'master_readonly' &&
+      (isAbsolute(delta) || delta === '..' || delta.startsWith('..' + sep))) return lstatSync(file).isDirectory() ? file : dirname(file)
+    return session.directory
+  }
+  const project = (file: string) => {
+    const root = authorizedRoot(file)
+    if (!guarded?.boundTo(root)) guarded = new PlanningProbe(root, () => session.assertWork?.(), signal, secrets)
+    return guarded
+  }
+  const target = (input: string, read = false) => {
+    const selected = (read ? readPath : path)(input)
+    if (resolve(session.directory, input) !== selected) throw new Error('文件或目录路径经过链接，未读取。')
+    return selected
+  }
+  const positions = new Map<string, string>()
+  function approved(args: { file_path: string; byte_offset?: number; version?: string }, operation: string) {
+    const file = target(args.file_path, true)
+    const key = JSON.stringify([operation, file, args.byte_offset])
+    const prior = args.version ?? positions.get(key)
+    const input = session.read_paths?.some(p => resolve(p) === file)
+    const stamp = input ? prior : fileVersion(project(file).apiText(file).stat)
+    if (prior && stamp !== prior) throw new Error('project_version_changed: 文件版本已变化，旧定位已失效。')
+    return { file, stamp, remember(value: { version: string; next_byte_offset: number | null }) {
+      signal.throwIfAborted()
+      session.assertWork?.()
+      if (!input && fileVersion(project(file).apiText(file).stat) !== value.version) throw new Error('project_version_changed: 文件已变化，未交付。')
+      if (value.next_byte_offset !== null) positions.set(JSON.stringify([operation, file, value.next_byte_offset]), value.version)
+    } }
+  }
+  async function readPage(args: { file_path: string; offset?: number; limit?: number; byte_offset?: number; byte_length?: number; version?: string }, signal: AbortSignal) {
+    const approval = approved(args, 'read')
+    const page = await readRange(approval.file, { ...args, version: approval.stamp }, signal)
+    approval.remember(page)
+    return { path: args.file_path, ...page }
+  }
   ctx.tools.register({ name: 'read', description: 'Read a UTF-8 file in the project, with one-based line offset and bounded output.',
     parameters: { type: 'object', properties: { file_path: { type: 'string' }, offset: { type: 'integer', minimum: 1 },
       limit: { type: 'integer', minimum: 1, maximum: 400 } }, required: ['file_path'], additionalProperties: false }, output,
-    execute: async (args, exec) => {
-      const value = args as { file_path: string; offset?: number; limit?: number }
-      return { path: value.file_path, ...await readRange(readPath(value.file_path), value, exec.signal) }
-    } })
-  ctx.tools.register({ name: 'read_bytes', description: 'Read a bounded UTF-8 byte range. Continue at next_byte_offset, including very long single lines.',
-    parameters: { type: 'object', properties: { file_path: { type: 'string' }, byte_offset: { type: 'integer', minimum: 0 }, byte_length: { type: 'integer', minimum: 4, maximum: 96000 } }, required: ['file_path', 'byte_offset'], additionalProperties: false }, output,
-    execute: async (args, exec) => { const value = args as { file_path: string; byte_offset: number; byte_length?: number }; return { path: value.file_path, ...await readRange(readPath(value.file_path), value, exec.signal) } } })
+    execute: (args, exec) => readPage(args as Parameters<typeof readPage>[0], exec.signal) })
+  ctx.tools.register({ name: 'read_bytes', description: 'Read a bounded UTF-8 byte range. Continue with version and next_byte_offset from read or read_bytes, including very long single lines.',
+    parameters: { type: 'object', properties: { file_path: { type: 'string' }, version, byte_offset: { type: 'integer', minimum: 0 }, byte_length: { type: 'integer', minimum: 4, maximum: 96000 } }, required: ['file_path', 'byte_offset'], additionalProperties: false }, output,
+    execute: (args, exec) => readPage(args as Parameters<typeof readPage>[0], exec.signal) })
   ctx.tools.register({ name: 'search_file', description: 'Literal UTF-8 search across a file, with exact byte offsets and explicit coverage/continuation. Budget or match caps do not mean no matches in the unsearched remainder.',
-    parameters: { type: 'object', properties: { file_path: { type: 'string' }, query: { type: 'string', minLength: 1, maxLength: 4096 }, byte_offset: { type: 'integer', minimum: 0 }, max_matches: { type: 'integer', minimum: 1, maximum: 100 } }, required: ['file_path', 'query'], additionalProperties: false }, output,
-    execute: async (args, exec) => { const value = args as { file_path: string; query: string; byte_offset?: number; max_matches?: number }; return searchFile(readPath(value.file_path), value.query, value.byte_offset ?? 0, value.max_matches ?? 100, exec.signal) } })
+    parameters: { type: 'object', properties: { file_path: { type: 'string' }, version, query: { type: 'string', minLength: 1, maxLength: 4096 }, byte_offset: { type: 'integer', minimum: 0 }, max_matches: { type: 'integer', minimum: 1, maximum: 100 } }, required: ['file_path', 'query'], additionalProperties: false }, output,
+    execute: async (args, exec) => {
+      const value = args as { file_path: string; query: string; version?: string; byte_offset?: number; max_matches?: number }
+      const approval = approved(value, 'search:' + value.query)
+      const result = await searchFile(approval.file, value.query, value.byte_offset ?? 0, value.max_matches ?? 100, exec.signal, approval.stamp)
+      approval.remember(result)
+      return result
+    } })
+  const cursor = { type: 'string', maxLength: 64 }
+  ctx.tools.register({ name: 'list_directory', description: 'List an approved directory. Continue with the returned next_cursor as cursor.',
+    parameters: { type: 'object', properties: { path: { type: 'string' }, cursor }, required: ['path'], additionalProperties: false }, output,
+    execute: async (args, exec) => {
+      const value = args as { path: string; cursor?: string }
+      const directory = target(value.path)
+      const path = relative(authorizedRoot(directory), directory).split(sep).join('/') || '.'
+      exec.signal.throwIfAborted()
+      const result = await project(directory).execute({ action: 'project_list', path, cursor: value.cursor })
+      if (result.error) throw new Error(String(result.error))
+      return result
+    } })
   ctx.tools.register({ name: 'file_inspect', description: 'Inspect format, size and range extraction indexes. Metadata is not a full-document read.',
     parameters: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'], additionalProperties: false }, output,
     execute: async (args, exec) => { const target = readPath((args as { file_path: string }).file_path), info = await stat(target), format = extname(target).toLowerCase()
@@ -62,24 +118,13 @@ export function registerLocalTools(ctx: Context, session: NativeSession, path: (
       await writeFile(path(value.file_path), updated, { encoding: 'utf8', signal: exec.signal })
       return { path: value.file_path, replacements: value.replace_all ? count : 1 }
     } })
+  const search = apiSearch(ctx, session.directory, project, rg, target)
   for (const name of ['glob', 'grep'] as const) ctx.tools.register({ name,
-    description: name === 'glob' ? 'Find project files matching a glob pattern. Output is bounded.' : 'Search project text with a ripgrep regular expression; returns filenames and line numbers.',
-    parameters: { type: 'object', properties: { pattern: { type: 'string', minLength: 1, maxLength: 4096 }, path: { type: 'string' },
+    description: (name === 'glob' ? 'Find project files matching a glob pattern.' : 'Search approved text with a ripgrep regular expression.') +
+      ' Continue with the original arguments and cursor=next_cursor. Skipped entries remain unverified.',
+    parameters: { type: 'object', properties: { pattern: { type: 'string', minLength: 1, maxLength: 4096 }, path: { type: 'string' }, cursor,
       ...name === 'grep' ? { include: { type: 'string', minLength: 1, maxLength: 4096 } } : {} }, required: ['pattern'], additionalProperties: false }, output,
-    execute: async (args, exec) => {
-      const value = args as { pattern: string; path?: string; include?: string }
-      if (name === 'glob' && value.pattern.startsWith('!') || value.include?.startsWith('!')) throw new Error('只支持正向文件匹配模式')
-      const argv = [rg(), '--no-config', '--hidden', '--no-ignore',
-        ...name === 'glob' ? [`--glob=${value.pattern}`, '--files'] : [`--regexp=${value.pattern}`, '--line-number', '--with-filename', '--max-count=100', '--max-columns=1000',
-          ...value.include ? [`--glob=${value.include}`] : []], '--', path(value.path ?? '.')]
-      const signal = AbortSignal.any([exec.signal, AbortSignal.timeout(30000)])
-      const handle = ctx.subprocess.spawn({ argv, cwd: session.directory, signal, graceMs: 1000,
-        stdio: { stdin: 'ignore', stdout: { maxBytes: 24000 }, stderr: { maxBytes: 4000 } } })
-      const outcome = await handle.done; signal.throwIfAborted()
-      if (outcome.signal || outcome.exitCode === null || outcome.exitCode > 1) throw new Error(handle.collected.stderr?.readFrom(0).text || '文件搜索失败')
-      const result = handle.collected.stdout!.readFrom(0)
-      return { text: result.text, truncated: result.lossy, per_file_match_limit: name === 'grep' ? 100 : null }
-    } })
+    execute: (args, exec) => search(name, args as Parameters<typeof search>[1], exec.signal) })
   ctx.tools.register({ name: process.platform === 'win32' ? 'pwsh' : 'bash', description: 'Run a bounded project command using the selected host shell and the approved sandbox.',
     parameters: { type: 'object', properties: { command: { type: 'string', minLength: 1, maxLength: 65536 }, description: { type: 'string' },
       workdir: { type: 'string' }, timeoutMs: { type: 'integer', minimum: 1, maximum: 120000 },

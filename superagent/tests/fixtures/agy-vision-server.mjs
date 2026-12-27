@@ -43,9 +43,9 @@ createInterface({ input: process.stdin }).on('line', line => {
     const finish = () => {
       const instructions = scenario === 'planning-host-action' ? readFileSync(join(rules, '.agents/agents/cluster-text.md'), 'utf8') : ''
       if (scenario === 'planning-host-action' && (!instructions.includes('宿主结构化动作') || !instructions.includes('规划联网搜索')
-        || !instructions.includes('planning_web_search') || !instructions.includes('project_read'))) process.exit(12)
+        || !instructions.includes('planning_web_search') || instructions.includes('project_read'))) process.exit(12)
       const output = scenario === 'planning-host-action' ? { response: p.prompt[0].text.includes('"phase":"web"')
-        ? { action: 'planning_web_search', query: 'public docs' } : { action: 'project_read', path: 'README.md', start_line: 1, lines: 10 } }
+        ? { action: 'planning_web_search', query: 'public docs' } : { action: 'planning_web_search', query: 'initial reference' } }
         : { reply: 'vision accepted', images: [...p.prompt.filter(block => block.type === 'image').map(block => block.data), ...guidedImages], turns }
       send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify(output) } } } })
       send({ id: m.id, result: { stopReason: 'end_turn' } })

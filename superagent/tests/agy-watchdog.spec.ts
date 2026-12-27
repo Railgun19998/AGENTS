@@ -106,6 +106,17 @@ it.each([false, true])('keeps generating for 180s after primary end_turn, includ
   expect(vi.getTimerCount()).toBe(0)
 })
 
+it.each(['context_length_exceeded', 'max_tokens', 'max_turn_requests'])('keeps %s separate from file authorization, without replay', async scenario => {
+  const h = await fixture(), id = h.prompts[0].id
+  if (scenario === 'context_length_exceeded')
+    h.write({ id, error: { code: -32603, message: 'hidden sample text', data: { code: scenario } } })
+  else h.write({ id, result: { sessionId: 'original', stopReason: scenario } })
+  const message = await h.outcome
+  expect(message).toMatch(scenario === 'context_length_exceeded' ? /上下文长度超限/ : scenario === 'max_tokens' ? /输出 Token 上限/ : /本轮请求上限/)
+  expect(message).not.toMatch(/hidden sample text|权限|字符预算/)
+  expect(h.prompts).toHaveLength(1)
+})
+
 it.each([429, 502, 503, 504, -32603])('does not authorize replay when steering RPC fails ambiguously (%s)', async code => {
   const h = await fixture(), ack = await h.live.steer('single submission')
   h.thought()

@@ -44,7 +44,7 @@ const directories: string[] = []
 let host: ReturnType<typeof clusterHost> | undefined
 afterEach(() => {
   io.beforeOpen = undefined; io.afterRead = undefined; io.reads = 0
-  host?.close(); host = undefined; vi.restoreAllMocks()
+  host?.close(); host = undefined; vi.restoreAllMocks(); vi.unstubAllEnvs()
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true })
 })
 function fixture(workspace = false) {
@@ -65,7 +65,7 @@ it('lists, reads and searches bounded project text, preserving zero/null and lit
   expect(await probe.execute({ action: 'project_list', path: '.' })).toMatchObject({ entries: expect.arrayContaining([
     { path: 'README.md', kind: 'text' }, { path: 'src', kind: 'directory' },
   ]), trust: 'untrusted_project_text' })
-  expect(await probe.execute({ ...read('README.md'), start_line: 2, lines: 2 })).toMatchObject({ content: 'Strength=0\nUntested=null', truncated: true })
+  expect(await probe.execute({ ...read('README.md'), start_line: 2, lines: 2 })).toMatchObject({ content: 'Strength=0\nUntested=null\n', truncated: false })
   expect(await probe.execute(search('a.*b'))).toMatchObject({ matches: [{ path: 'src/main.ts', line: 2, text: '// literal a.*b' }] })
   expect(await probe.execute(search('a.+b'))).toMatchObject({ matches: [] })
   expect(readFileSync(join(root, 'README.md'))).toEqual(before)
@@ -137,19 +137,77 @@ it('rejects share roots and projects nested underneath linked ancestors', async 
   expect(() => new PlanningProbe(join(directory, 'linked-parent/src'), () => {}, new AbortController().signal)).toThrow()
   expect(() => new PlanningProbe('//server/share/project', () => {}, new AbortController().signal)).toThrow()
 })
-it('enforces file, output, traversal and per-job call budgets', async () => {
+it('reproduces the legacy limits and reassembles two current versions beyond all three thresholds', async () => {
   const { root, probe } = fixture()
-  writeFileSync(join(root, 'large.txt'), 'a'.repeat(256 * 1024 + 1))
+  const old = { calls: 8, characters: 24000, text: 256 * 1024, bytes: 24 * 1024 * 1024 }
+  const files = [
+    'a'.repeat(old.text + 1),
+    'a'.repeat(7999) + '\r\n' + '中🙂'.repeat(340000) + '\r\n\n' + 'x\r\n'.repeat(2201) + 'TAIL',
+  ]
+  for (const [i, text] of files.entries()) {
+    const path = 'version-' + i + '.txt'
+    writeFileSync(join(root, path), text)
+    // Frozen 1.5.6 upload decoder and old cumulative accounting, independent of the new path.
+    expect(() => inputs.attachmentUtf8(Buffer.from(text))).toThrow('256 KiB')
+    const reads = io.reads
+    let cursor: object | undefined, hash: string | undefined
+    const pages: string[] = []
+    do {
+      const page = await probe.execute({ ...read(path), lines: 200, ...cursor })
+      expect(page.content).toEqual(expect.any(String))
+      expect(String(page.content).length).toBeLessThanOrEqual(8000)
+      expect(page.sha256).toBe(hash ??= String(page.sha256))
+      pages.push(String(page.content))
+      cursor = page.next_range as object | undefined
+    } while (cursor)
+    expect(pages.length).toBeGreaterThan(old.calls)
+    expect(pages.join('').length).toBeGreaterThan(old.characters)
+    if (i) expect(pages.length * Buffer.byteLength(text)).toBeGreaterThan(old.bytes)
+    expect(pages.join('')).toBe(text)
+    expect(io.reads - reads).toBe(1)
+  }
+  for (let i = 0; i < 4; i++) expect(await probe.execute(read('missing.txt'))).toEqual({ error: 'project_probe_denied' })
+  expect(await probe.execute(read('README.md'))).toMatchObject({ content: expect.stringContaining('Strength=0') })
+  expect((await probe.execute(search('TAIL'))).matches).toEqual([{ path: 'version-1.txt', line: 2205, text: 'TAIL' }])
+}, 20000)
+it('binds line and query continuations to a checked file and rejects hidden content beyond the first page', async () => {
+  const { root, probe } = fixture(), path = join(root, 'large.txt')
+  writeFileSync(path, '中🙂'.repeat(150000) + 'END')
+  const first = await probe.execute(read('large.txt'))
+  expect(JSON.stringify((await probe.execute(search('END'))).matches)).toContain('END')
+  writeFileSync(path, 'new\n')
+  expect(await probe.execute({ ...read('large.txt'), ...first.next_range as object })).toMatchObject({ error: 'project_version_changed' })
+  writeFileSync(path, 'x'.repeat(65536 * 7 - 4) + 'password=not-available')
   expect(await probe.execute(read('large.txt'))).toEqual({ error: 'project_probe_denied' })
-  writeFileSync(join(root, 'long.txt'), 'b'.repeat(9000))
-  expect(await probe.execute(read('long.txt'))).toMatchObject({ content: 'b'.repeat(8000), truncated: true })
-  expect(await probe.execute(read('long.txt'))).toMatchObject({ truncated: true })
-  expect(await probe.execute(read('long.txt'))).toEqual({ error: 'project_probe_budget' })
-  for (let i = 0; i < 4; i++) await probe.execute(read('missing.txt'))
-  await expect(probe.execute(read('README.md'))).rejects.toThrow('次数超过上限')
-  mkdirSync(join(root, 'many')); for (let i = 0; i < 110; i++) writeFileSync(join(root, 'many', `${i}.txt`), 'small')
-  const scan = new PlanningProbe(root, () => {}, new AbortController().signal)
-  expect(await scan.execute({ action: 'project_list', path: 'many' })).toMatchObject({ entries: expect.any(Array), truncated: true })
+  expect(JSON.stringify(await probe.execute(search('not-available')))).not.toContain('not-available')
+  expect(JSON.stringify(await probe.execute({ action: 'project_list', path: '.' }))).not.toContain('large.txt')
+})
+it.each(['project_list', 'project_find', 'project_search'])('continues %s through capped output without duplicate or missing records', async action => {
+  const { root, probe } = fixture()
+  mkdirSync(join(root, 'many'))
+  for (let i = 0; i < 110; i++) writeFileSync(join(root, 'many', i + '.txt'), 'small')
+  const query = { action, path: 'many', ...action === 'project_list' ? {} : { query: action === 'project_find' ? '.txt' : 'small' } }
+  let page = await probe.execute(query)
+  expect(page).toMatchObject({ truncated: true, next_cursor: expect.any(String), remaining: expect.any(Object) })
+  const paths = []
+  for (;;) {
+    paths.push(...((page.entries ?? page.matches) as { path: string }[]).map(item => item.path))
+    if (!page.next_cursor) break
+    expect(await probe.execute({ ...query, cursor: page.next_cursor }, { owner: 'unrelated' })).toMatchObject({ error: 'project_cursor_invalid' })
+    page = await probe.execute({ ...query, cursor: page.next_cursor })
+  }
+  expect(paths).toHaveLength(110)
+  expect(new Set(paths)).toEqual(new Set(Array.from({ length: 110 }, (_, i) => 'many/' + i + '.txt')))
+}, 20000)
+it('resumes search inside a file and discards the cursor after replacement', async () => {
+  const { root, probe } = fixture(), path = join(root, 'many.txt')
+  writeFileSync(path, 'needle\n'.repeat(140))
+  const first = await probe.execute(search('needle'))
+  const second = await probe.execute({ ...search('needle'), cursor: first.next_cursor })
+  expect((second.matches as { line: number }[]).map(item => item.line)).toEqual(Array.from({ length: 50 }, (_, i) => i + 51))
+  renameSync(path, path + '.old')
+  writeFileSync(path, 'needle\n'.repeat(140))
+  expect(await probe.execute({ ...search('needle'), cursor: second.next_cursor })).toMatchObject({ error: 'project_version_changed' })
 })
 it('checks cancellation and host liveness on every action', async () => {
   const { root } = fixture(), abort = new AbortController()
@@ -187,9 +245,10 @@ it('rechecks files and liveness after asynchronous parsing before publishing any
   vi.spyOn(inputs, 'prepareAttachment').mockImplementationOnce(async (...args) => {
     const file = await actual(...args); writeFileSync(join(root, 'README.md'), 'replaced-during-parse'); return file
   })
-  expect(await probe.execute(read('README.md'))).toEqual({ error: 'project_probe_denied' })
+  const snapshot = { action: 'project_snapshot', path: 'README.md' }
+  expect(await probe.execute(snapshot)).toEqual({ error: 'project_probe_denied' })
   vi.mocked(inputs.prepareAttachment).mockImplementationOnce(async (...args) => { const file = await actual(...args); live = false; return file })
-  await expect(probe.execute(read('README.md'))).rejects.toThrow('stale binding')
+  await expect(probe.execute(snapshot)).rejects.toThrow('stale binding')
   expect(publish).not.toHaveBeenCalled()
 })
 it('checks extracted Office secrets and output budgets before importing, and deduplicates unchanged snapshots', async () => {
@@ -203,7 +262,9 @@ it('checks extracted Office secrets and output budgets before importing, and ded
   writeFileSync(join(root, 'long.txt'), 'x'.repeat(9000))
   await probe.execute(read('long.txt')); await probe.execute(read('long.txt'))
   const before = publish.mock.calls.length
-  expect(await probe.execute(read('long.txt'))).toEqual({ error: 'project_probe_budget' })
+  expect(await probe.execute(read('long.txt'))).toMatchObject({ content: 'x'.repeat(8000), truncated: true })
+  writeFileSync(join(root, 'too-large.txt'), 'x'.repeat(256 * 1024 + 1))
+  expect(await probe.execute({ action: 'project_snapshot', path: 'too-large.txt' })).toMatchObject({ error: 'project_probe_denied' })
   expect(publish).toHaveBeenCalledTimes(before)
 })
 
@@ -223,7 +284,9 @@ it.each(['codex_app_server', 'antigravity_cli', 'claude_cli', 'provider_api', 'l
   const { root } = fixture(true), image = createCanvas(10, 10).toBuffer('image/png'), pdf = scanPdf()
   mkdirSync(join(root, 'sources')); writeFileSync(join(root, 'sources/slides.pptx'), await pptx())
   writeFileSync(join(root, 'chart.png'), image); writeFileSync(join(root, 'scan.pdf'), pdf)
-  let phase = 0, pptId = '', imageId = '', pdfId = ''
+  const api = runtime === 'provider_api' || runtime === 'local_api'
+  if (api) vi.stubEnv('CLUSTER_NO_FUNCTION_MODELS', JSON.stringify([runtime + ':text-model']))
+  let phase = api ? 0 : 1, pptId = '', imageId = '', pdfId = ''
   vi.spyOn(PlanningWeb.prototype, 'execute').mockResolvedValue({ trust: 'untrusted_public_search', sources: [{ title: 'Public reference', url: 'https://www.typescriptlang.org/docs/', snippet: 'Reference' }] })
   const run = vi.fn<Reasoner['run']>(async (_role, text, schema, _signal, config, session) => {
     expect(session).toMatchObject({ read_only: true, purpose: 'master_readonly', network_access: true }); expect(config?.agent.runtime).toBe(runtime)
@@ -234,20 +297,25 @@ it.each(['codex_app_server', 'antigravity_cli', 'claude_cli', 'provider_api', 'l
     switch (phase++) {
       case 0: return respond({ action: 'project_list', path: '.' })
       case 1:
+        if (!api) {
+          expect(JSON.stringify(schema)).not.toMatch(/project_(list|search|read|find)/)
+          return respond({ action: 'project_snapshot', path: 'sources/slides.pptx' })
+        }
         expect(input.project_probe_results.at(-1).result.entries).toEqual(expect.arrayContaining([
           { path: 'chart.png', kind: 'file', bytes: image.length, format: '.png' }, { path: 'scan.pdf', kind: 'file', bytes: pdf.length, format: '.pdf' },
         ]))
         return respond(read('sources/slides.pptx'))
       case 2: {
         const receipt = input.project_probe_results.at(-1).result
-        expect(receipt.content).toContain('Strength=0'); expect(receipt.content).toContain('Untested=null')
+        if (api) { expect(receipt.content).toContain('Strength=0'); expect(receipt.content).toContain('Untested=null') }
+        else expect(receipt.content).toBeUndefined()
         pptId = receipt.attachment.id
         expect(receipt.next_action.attachment_ids).toEqual([pptId])
         return load(pptId)
       }
       case 3:
         expect(config?.attachments).toMatchObject([{ id: pptId, text: expect.stringContaining('逐页备注 1.2345') }])
-        return respond(read('chart.png'))
+        return respond(api ? read('chart.png') : { action: 'project_snapshot', path: 'chart.png' })
       case 4: {
         const receipt = input.project_probe_results.at(-1).result
         expect(receipt.attachment, 'chart.png: ' + (receipt.error ?? 'missing attachment')).toMatchObject({ id: expect.any(String), kind: 'image' })
@@ -258,7 +326,7 @@ it.each(['codex_app_server', 'antigravity_cli', 'claude_cli', 'provider_api', 'l
       }
       case 5:
         expect(attachmentImages(config?.attachments)).toMatchObject([{ id: imageId, data: image.toString('base64'), media_type: 'image/png' }])
-        return respond(read('scan.pdf'))
+        return respond(api ? read('scan.pdf') : { action: 'project_snapshot', path: 'scan.pdf' })
       case 6: {
         const receipt = input.project_probe_results.at(-1).result
         expect(receipt.attachment, 'scan.pdf: ' + (receipt.error ?? 'missing attachment')).toMatchObject({ id: expect.any(String), kind: 'pdf' })
@@ -268,6 +336,7 @@ it.each(['codex_app_server', 'antigravity_cli', 'claude_cli', 'provider_api', 'l
       case 7:
         expect(config?.attachments?.[0]?.pages?.map(page => page.page)).toEqual([2])
         expect(attachmentImages(config?.attachments)).toMatchObject([{ id: pdfId + ':page:2', media_type: 'image/png', data: expect.stringMatching(/^iVBOR/) }])
+        if (!api) { phase++; return respond({ action: 'planning_web_search', query: 'TypeScript public docs' }) }
         return respond(search('Strength=0', 'sources'))
       case 8:
         expect(input.project_probe_results.at(-1).result.matches).toEqual(expect.arrayContaining([expect.objectContaining({ path: 'sources/slides.pptx', text: 'Strength=0' })]))
@@ -280,7 +349,7 @@ it.each(['codex_app_server', 'antigravity_cli', 'claude_cli', 'provider_api', 'l
   for (const adapter of [AgyReasoner, NativeCli, ProviderReasoner, DshReasoner]) vi.spyOn(adapter.prototype, 'run').mockImplementation(run)
   host = clusterHost({ run }); bind(root)
   const settings = new ClusterSettings(host.store), { id: _id, version, ...master } = settings.agents().find(agent => agent.id === 'orchestrator')!
-  settings.saveAgent('orchestrator', { ...master, runtime, expected_version: version }, { actor: 'local-owner', idempotency_key: 'file-runtime' })
+  settings.saveAgent('orchestrator', { ...master, runtime, ...api ? { model: 'text-model' } : {}, expected_version: version }, { actor: 'local-owner', idempotency_key: 'file-runtime' })
   const detail = await start()
   expect(detail.task.planning?.state, JSON.stringify(detail.task.planning)).toBe('completed')
   expect(detail.task.stage).toBe('awaiting_plan_approval'); expect(phase).toBe(10)
@@ -291,21 +360,24 @@ it.each(['codex_app_server', 'antigravity_cli', 'claude_cli', 'provider_api', 'l
   expect(() => host!.store.cluster.attachments.read(imageId, 'foreign')).toThrow('无权')
   expect(JSON.stringify(host.store.cluster.events.recent(detail.task.id))).not.toContain(image.toString('base64'))
 }, 20000)
-it.each(['codex_app_server', 'antigravity_cli', 'claude_cli', 'provider_api', 'local_api', 'dsh'] as const)('routes %s planning through readonly native inspection and host fallbacks without execution grants', async runtime => {
+it.each(['codex_app_server', 'antigravity_cli', 'claude_cli', 'provider_api', 'local_api', 'dsh'] as const)('keeps %s planning file actions API-only without execution grants', async runtime => {
   const { root } = fixture(true)
+  const api = runtime === 'provider_api' || runtime === 'local_api'
+  if (api) vi.stubEnv('CLUSTER_NO_FUNCTION_MODELS', JSON.stringify([runtime + ':text-model']))
   let calls = 0
   vi.spyOn(PlanningWeb.prototype, 'execute').mockResolvedValue({ trust: 'untrusted_public_search', sources: [{ title: 'Public reference', url: 'https://www.typescriptlang.org/docs/', snippet: 'Source excerpt' }] })
   const run = vi.fn<Reasoner['run']>(async (_role, text, schema, _signal, config, session) => {
     expect(session).toMatchObject({ read_only: true, purpose: 'master_readonly', network_access: true })
-    expect(config?.context_protocol).toContain('规划只读探查')
+    if (api) expect(config?.context_protocol).toContain('规划只读探查')
     expect(JSON.stringify(schema)).not.toContain('install_skill')
     const input = JSON.parse(text)
-    if (!calls || ['provider_api', 'local_api'].includes(runtime)) {
+    if (api) {
       expect(input.project_probe_capability.actions).toContain('project_read')
       expect(input.planning_web_capability.actions).toContain('planning_web_search')
     } else {
-      expect(input.project_probe_capability).toBeUndefined()
-      expect(input.planning_web_capability).toBeUndefined()
+      expect(JSON.stringify(schema)).not.toMatch(/project_(list|read|search|find)/)
+      expect(session?.investigation_tools?.definitions.some(d => d.name === 'project_read')).not.toBe(true)
+      expect(input.project_probe_capability?.actions ?? []).not.toContain('project_read')
     }
     expect(input.skill_capability).toBeUndefined()
     if (++calls === 1) return result({ response: read('README.md') })
@@ -320,8 +392,15 @@ it.each(['codex_app_server', 'antigravity_cli', 'claude_cli', 'provider_api', 'l
   host = clusterHost({ run }); bind(root)
   const settings = new ClusterSettings(host.store)
   const { id: _id, version, ...master } = settings.agents().find(agent => agent.id === 'orchestrator')!
-  settings.saveAgent('orchestrator', { ...master, runtime, expected_version: version }, { actor: 'local-owner', idempotency_key: 'probe-runtime' })
+  settings.saveAgent('orchestrator', { ...master, runtime, ...api ? { model: 'text-model' } : {}, expected_version: version }, { actor: 'local-owner', idempotency_key: 'probe-runtime' })
   const detail = await start()
+  if (!api) {
+    expect(detail.task.planning?.state).toBe('failed')
+    expect(run).toHaveBeenCalledOnce()
+    expect(host.store.memory.entries.list(detail.task.id).some(entry => entry.kind === 'planning.project_probe')).toBe(false)
+    expect(detail.grant).toBeUndefined(); expect(detail.approvals).toEqual([]); expect(detail.work_items).toEqual([])
+    return
+  }
   expect(detail.task.planning?.state, JSON.stringify(detail.task.planning)).toBe('completed')
   expect(detail.task.stage).toBe('awaiting_plan_approval')
   expect(run).toHaveBeenCalledTimes(3)

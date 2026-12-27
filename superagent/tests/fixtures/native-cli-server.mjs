@@ -68,11 +68,11 @@ createInterface({ input: process.stdin }).on('line', line => {
     if (scenario === 'planning-host-action') {
       const instructions = args[args.indexOf('--append-system-prompt') + 1], variants = JSON.parse(args[args.indexOf('--json-schema') + 1]).properties.response.anyOf
       if (!instructions.includes('宿主结构化动作') || !instructions.includes('规划联网搜索')
-        || !['project_read', 'planning_web_search'].every(action => variants.some(branch => branch.properties?.action?.const === action))
+        || JSON.stringify(variants).includes('project_read') || !['planning_web_search'].every(action => variants.some(branch => branch.properties?.action?.const === action))
         || args[args.indexOf('--model') + 1] !== 'selected-vision-model' || args[args.indexOf('--effort') + 1] !== 'high') process.exit(44)
       const content = typeof input.message.content === 'string' ? input.message.content : input.message.content[0].text
       send({ type: 'result', session_id: 'native-cli', subtype: 'success', structured_output: { response: content.includes('"phase":"web"')
-        ? { action: 'planning_web_search', query: 'public docs' } : { action: 'project_read', path: 'README.md', start_line: 1, lines: 10 } } }); return
+        ? { action: 'planning_web_search', query: 'public docs' } : { action: 'planning_web_search', query: 'initial reference' } } }); return
     }
     send({ type: 'result', session_id: 'native-cli', subtype: 'success', structured_output: { reply: 'tool-free text' } }); return
   }

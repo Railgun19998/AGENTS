@@ -193,6 +193,7 @@ export function observeTools(scope?: string) {
     const terminal = data.status === 'completed' || data.status === 'failed' || data.status === 'cancelled'
     if (isAcp) {
       acp = true
+      if (data.result_type === 'unverified') problem('tool_identity_mismatch', data.toolCallId)
       const initial = data.sessionUpdate === 'tool_call'
       const active = data.status === 'started' || data.status === 'pending' || data.status === 'in_progress'
       if (!initial && data.sessionUpdate !== 'tool_call_update' || !terminal && !active && !(initial && data.status === undefined)) {

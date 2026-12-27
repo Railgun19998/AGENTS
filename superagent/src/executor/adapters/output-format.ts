@@ -1,4 +1,5 @@
 /** Normalize unambiguous representation differences before asking a model to repair a report. */
+import { rejectedProjectAction } from '../../cluster/investigation-tools.ts'
 import { z } from 'zod'
 import { isDeepStrictEqual } from 'node:util'
 import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
@@ -359,6 +360,8 @@ export async function formattedRun(schema: Schema, signal: AbortSignal, timeoutM
       } catch (error) {
         if (session?.peer_answer || configuration?.auxiliary_instruction || !(error instanceof OutputFormatError)) throw error
         if (!error.repairable) throw error
+        if (rejectedProjectAction(error.value))
+          throw new Error('本轮未授权此项目文件动作或参数无效，未重试或切换工具。')
         if (!captured) { baseline = error.value; captured = true }
         if (attempt >= 2) throw new OutputFormatError(`${error.detail} 本轮已达到 3 次提交上限，未重放已执行工具或原任务。`, undefined)
         combined.throwIfAborted()

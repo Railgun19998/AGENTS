@@ -1,3 +1,4 @@
+import { textFileApi } from './fixtures/file-api.ts'
 import { afterEach, expect, it, vi } from 'vitest'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -99,6 +100,7 @@ it('6, 8, 10, 11) lets master proactively invite planner, both independently pro
   const { id: pid, version, ...fields } = planner
   settings.saveAgent(pid, { ...fields, model: 'planner-independent-model', expected_version: version }, { actor: owner, idempotency_key: 'set-planner-model' })
 
+  textFileApi(host.store, { run }, ['planner', 'orchestrator'])
   const { body } = await post('conversations', { project_id, text: '这个设计有两种路线，我还没想好', mode: 'chat' })
   const convId = body.conversation.id
 

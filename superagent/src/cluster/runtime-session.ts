@@ -108,7 +108,7 @@ export function pinChatRules(store: Store, scope: string, agent: ChatRules): Cha
   return rules
 }
 
-type BindingSession = Pick<NativeSession, 'directory' | 'environment' | 'read_only' | 'network_access' | 'no_subagents' | 'permission_mode' | 'purpose' | 'read_paths' | 'resumed_thread' | 'effective_plan' | 'peer_answer' | 'formal_worker' | 'investigation_tools' | 'agy_search' | 'delegation_policy'>
+type BindingSession = Pick<NativeSession, 'directory' | 'environment' | 'read_only' | 'network_access' | 'no_subagents' | 'permission_mode' | 'purpose' | 'read_paths' | 'resumed_thread' | 'effective_plan' | 'peer_answer' | 'formal_worker' | 'investigation_policy' | 'investigation_tools' | 'compatibility_read' | 'agy_read' | 'dsh_files' | 'delegation_policy'> & { preview_read_policy?: 'agy' | 'dsh' }
 type SavedSession = { thread_id: string; turn_id?: string; assignment_id?: string; memory_delivery?: MemoryDelivery; completed?: boolean; attachment_policy?: number;
   attachment_history?: boolean; input_turn?: string; input_batch?: string; attachment_requests?: string[]; result_history?: ResultHistory;
   chat_prefix?: { length: number; hash: string }; delivered_attachments?: AttachmentDelivery[]; unconfirmed_attachments?: AttachmentDelivery[];
@@ -137,10 +137,11 @@ function resolveSessionBinding(store: Store, scope: string, role: Parameters<Rea
   session: BindingSession | undefined, value: Record<string, unknown> | undefined) {
   // AGY session/load can restore the old agent despite --agent. Never inherit a
   // pre-allowlist session or its context receipts. Other runtimes and workers keep their keys.
+  const guardedRead = session?.agy_read ? 'agy' : session?.dsh_files ? 'dsh' : session?.preview_read_policy
   const agyProfile = configuration.agent.runtime === 'antigravity_cli' && (!session || agyScopedProfile(session))
     // session/load retains the old AGY Agent even if --agent selects a new profile.
-    ? { version: session?.agy_search || session?.investigation_tools ? 3 : 1,
-      tools: session ? agyTools(session, configuration) : agyCanAsk(undefined, configuration) ? ['finish', 'ask_question'] : ['finish'] } : undefined
+    ? { version: 4,
+      tools: session ? agyTools(session, configuration, guardedRead === 'agy') : agyCanAsk(undefined, configuration) ? ['finish', 'ask_question'] : ['finish'] } : undefined
   // Reused native transcripts cannot retract notes and normally skip chat history.
   const conclusions = Array.isArray(value?.conversation)
     ? value.conversation.filter(row => row?.meeting_id).map(row => [row.meeting_id, row.conclusion_version])
@@ -166,7 +167,10 @@ function resolveSessionBinding(store: Store, scope: string, role: Parameters<Rea
     ...(meeting ? { meeting: configuration.prompt_purpose, profile: configuration.agent } : {}),
     runtime: configuration.agent.runtime, path: configuration.runtime.path, agent: configuration.agent.id,
     ...(agyProfile ? { agyProfile } : configuration.ask_user ? { interactive: true } : {}),
+    ...(guardedRead ? { guardedRead } : {}),
+    ...(session?.compatibility_read ? { compatibility: session.compatibility_read.identity } : {}),
     ...(session?.investigation_tools ? { investigation: session.investigation_tools.identity } : {}),
+    ...(session?.investigation_policy ? { investigation_policy: session.investigation_policy } : {}),
     // Preserve the approved binding of existing workers without recreating executable child tools.
     ...(session?.delegation_policy ? { delegation: session.delegation_policy } : {}),
     model: configuration.agent.model || configuration.runtime.model, directory: session?.directory, environment: session?.environment,

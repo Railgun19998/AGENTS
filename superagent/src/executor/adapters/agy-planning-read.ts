@@ -6,18 +6,28 @@ import { homedir, tmpdir } from 'node:os'
 import { isAbsolute, join, resolve, sep } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import type { NativeSession } from './native-session.ts'
-import { ProjectReadLimit } from '../../cluster/investigation-tools.ts'
-import { mcpFrame } from './agy-tool-receipts.ts'
+import { AgyProtocolLimit, mcpFrame } from './agy-tool-receipts.ts'
 
 const key = (path: string) => resolve(path).toLowerCase()
-export function canAskForAgyRead(session: NativeSession) {
+type AgyReadScope = Pick<NativeSession, 'directory' | 'environment' | 'read_only' | 'peer_answer' |
+  'permission_mode' | 'purpose' | 'no_subagents' | 'formal_worker' | 'delegation_policy'>
+
+export function canAskForAgyRead(session: AgyReadScope & Pick<NativeSession, 'assertWork'>) {
+  return !!session.assertWork && canGuardAgyRead(session)
+}
+
+/** Static eligibility for reconstructing a binding key. Never grants a read. */
+export function canGuardAgyRead(session: AgyReadScope) {
   // Windows Conda launches the same local binary and supplies its PID via
   // the per-launch runner. Container paths cannot be checked with host handles.
   if (process.platform !== 'win32' || session.environment?.kind === 'docker' ||
-      session.purpose !== 'master_readonly' || !session.read_only || !session.no_subagents ||
-      session.permission_mode !== 'ask' || !session.assertWork || session.formal_worker || session.peer_answer) return false
+      !session.read_only || session.peer_answer ||
+      session.permission_mode !== undefined && session.permission_mode !== 'ask' && session.permission_mode !== 'auto') return false
+  if (session.purpose === 'master_readonly'
+    ? !session.no_subagents || session.permission_mode !== 'ask' || session.formal_worker
+    : session.formal_worker ? !session.delegation_policy : !session.no_subagents) return false
   // Temp areas and preapproved user resources can bypass an outside-workspace
-  // prompt. Select the managed route before dispatch in those environments.
+  // prompt. Leave reading unavailable in those environments.
   const root = key(session.directory) + sep
   const temporary = [tmpdir(), process.env.TEMP, process.env.TMP, process.env.SystemRoot && join(process.env.SystemRoot, 'Temp')]
   if (temporary.some(folder => folder && root.startsWith(key(folder) + sep))) return false
@@ -33,8 +43,7 @@ export function canAskForAgyRead(session: NativeSession) {
 
 type Frame = Record<string, any>
 type Call = { args: Record<string, any>; state: 'started' | 'approved' | 'denied' | 'ended'
-  limit?: ProjectReadLimit['limit']
-  lock?: { close(): void; completed(): void } }
+  lock?: { close(): void; completed(output: string, byteOffset?: number): boolean } }
 const invalid = (): never => { throw new Error('AGY 原生读取未通过本轮单次授权校验。') }
 const terminal = new Set(['completed', 'failed', 'cancelled'])
 
@@ -50,19 +59,23 @@ function matchesLocation(tool: Frame, location: unknown, rendered: boolean) {
  * Raw paths and bodies stay out of public tool events. */
 export function agyPlanningReads(session: NativeSession, signal: AbortSignal) {
   const api = session.investigation_tools
-  if (!api?.nativeRead) return
-  const approve = api.nativeRead
+  const approve = api?.nativeRead ?? session.agy_read
+  const originals = session.read_paths?.slice()
+  if (!approve && !(originals?.length && canAskForAgyRead(session))) return
   const calls = new Map<string, Call>()
-  let completedRead = false
   function check(tool: Frame, rendered = false) {
     signal.throwIfAborted()
     session.assertWork?.()
-    api!.assertScope?.()
+    api?.assertScope?.()
     const args = tool.rawInput
-    if (session.investigation_tools !== api || !session.assertWork || tool.name !== 'read_file' ||
+    if (session.investigation_tools !== api || (api?.nativeRead ?? session.agy_read) !== approve ||
+        !isDeepStrictEqual(session.read_paths, originals) || !canAskForAgyRead(session) || tool.name !== 'read_file' ||
         tool.kind !== 'read' || mcpFrame(tool) || typeof tool.toolCallId !== 'string' || !tool.toolCallId.trim() ||
         !args || typeof args !== 'object' || Array.isArray(args) || typeof args.Path !== 'string' || !isAbsolute(args.Path) ||
-        Object.keys(args).some(k => !['Path', 'StartLine', 'EndLine'].includes(k)) ||
+        Object.keys(args).some(k => !['Path', 'StartLine', 'EndLine', 'ByteOffset'].includes(k)) ||
+        args.ByteOffset !== undefined && (!Number.isSafeInteger(args.ByteOffset) || args.ByteOffset < 0) ||
+        args.StartLine !== undefined && (!Number.isSafeInteger(args.StartLine) || args.StartLine < 1) ||
+        args.EndLine !== undefined && (!Number.isSafeInteger(args.EndLine) || args.EndLine < (args.StartLine ?? 1)) ||
         tool.args !== undefined && !isDeepStrictEqual(tool.args, args) ||
         tool.locations !== undefined && (!Array.isArray(tool.locations) ||
           tool.locations.some((item: Frame) => !matchesLocation(tool, item?.path, rendered)))) invalid()
@@ -72,13 +85,12 @@ export function agyPlanningReads(session: NativeSession, signal: AbortSignal) {
   }
   return {
     owns(id: string) { return calls.has(id) },
-    pendingRead() { return [...calls.values()].some(call => call.state === 'started' || call.state === 'approved') },
-    hasResult() { return completedRead },
     frame(tool: Frame) {
       const done = terminal.has(tool.status)
       let call = check(tool, done && tool.sessionUpdate === 'tool_call_update')
       if (tool.sessionUpdate === 'tool_call') {
-        if (done || call || calls.size >= 256) invalid()
+        if (done || call) invalid()
+        if (calls.size >= 256) throw new AgyProtocolLimit('read_file')
         call = { state: 'started', args: tool.rawInput }
         calls.set(tool.toolCallId, call)
       }
@@ -88,13 +100,10 @@ export function agyPlanningReads(session: NativeSession, signal: AbortSignal) {
       if (call.state !== 'approved' && (tool.status === 'completed' ||
           !done && (tool.rawOutput != null || tool.content?.length))) invalid()
       if (done) {
-        call.lock?.close()
-        if (tool.status === 'completed' && call.lock) {
-          call.lock.completed()
-          completedRead = true
-        }
         call.state = 'ended'
-        return call.limit
+        try {
+          if (tool.status === 'completed' && call.lock) return call.lock.completed(tool.rawOutput, call.args.ByteOffset)
+        } finally { call.lock?.close(); call.lock = undefined }
       }
     },
     permit(tool: Frame) {
@@ -104,17 +113,19 @@ export function agyPlanningReads(session: NativeSession, signal: AbortSignal) {
       const { Path, StartLine, EndLine } = call.args
       try {
         // Exact archive inputs are already verified and locked by guardInputs.
-        if (!session.read_paths?.some(path => path === Path))
-          call.lock = approve(Path, StartLine === undefined ? 1 : StartLine, EndLine)
-        call.state = 'approved'
-        return true
-      } catch (error) {
-        if (!(error instanceof ProjectReadLimit)) return false
+        if (!originals?.includes(Path)) {
+          if (!approve || process.env.CLUSTER_INVESTIGATION_TOOLS === '0') return false
+          call.lock = approve(Path, StartLine ?? 1, EndLine)
+        }
         signal.throwIfAborted()
         session.assertWork!()
-        api!.assertScope?.()
-        call.limit = error.limit
-        return error
+        api?.assertScope?.()
+        call.state = 'approved'
+        return true
+      } catch {
+        call.lock?.close()
+        call.lock = undefined
+        return false
       }
     },
     complete() { return [...calls.values()].every(call => call.state === 'ended') },

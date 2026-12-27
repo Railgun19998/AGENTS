@@ -73,7 +73,8 @@ it.each(['chat', 'meeting', 'consultation'])('keeps %s on the original member wi
       observed = role
       if (scene !== 'chat') {
         const value = await session!.investigation_tools!.execute('project_read', { path: 'source.md', start_line: 2, lines: 1 }, parent.thread_id)
-        expect(JSON.stringify(value)).toContain('QA-TAIL-48933')
+        expect(value).toEqual({ error: 'investigation_denied' })
+        expect(JSON.stringify(_schema)).not.toContain('project_read')
       }
     }
     const response = scene === 'meeting' ? { text: '核实完毕', next: 'done', draft: '' }
@@ -115,7 +116,7 @@ it('keeps real hidden files and verifier scratch out of child reads, search and 
     const ids = start(session!)
     assertNoDispatch(session!)
     // Check the restricted reader directly without granting Codex a child or exposing this factory.
-    const tools = childInvestigationTools(host.store, { owner, project_id }, host.directory, _signal, session!.assertWork!)!
+    const tools = childInvestigationTools('provider_api', host.store, { owner, project_id }, host.directory, _signal, session!.assertWork!)!
     for (const path of paths) observations.push(await tools.execute('project_read', { path, start_line: 1, lines: 1 }, 'qa'))
     observations.push(await tools.execute('project_search', { path: '.', query: 'NONPUBLIC' }, 'qa'))
     observations.push(await tools.execute('project_find', { path: '.', query: 'restricted' }, 'qa'))
@@ -265,7 +266,7 @@ it('never loads a legacy AGY allowlist or previous MCP functions after a tool po
     },
   })
   const run = (session: NativeSession) => adapter.run('orchestrator', JSON.stringify({ goal: '固定调查' }), {}, signal, config, session)
-  expect(agyTools(scope)).toEqual(['read_file'])
+  expect(agyTools(scope)).toEqual(['finish'])
   const legacy = await run(scope)
   expect(agyTools(managed.session!)).toEqual(['finish'])
   const current = await run(managed.session!)
@@ -276,7 +277,7 @@ it('never loads a legacy AGY allowlist or previous MCP functions after a tool po
   expect(resumed.thread_id).toBe(current.thread_id)
   expect(new Set([legacy.thread_id, current.thread_id, changed.thread_id]).size).toBe(3)
   expect(reduced.permits('project_read')).toBe(false)
-  expect(reduced.session!.investigation_tools?.definitions.map(tool => tool.name)).toEqual(['project_read'])
+  expect(reduced.session!.investigation_tools?.definitions).toEqual([])
 })
 
 function chooseAgy(settings: ClusterSettings, agent: string) {
@@ -286,28 +287,21 @@ function chooseAgy(settings: ClusterSettings, agent: string) {
 }
 
 async function lookup(session: NativeSession, signal: AbortSignal) {
-  const tools = session.agy_lookup!
   const bridge = await openInvestigationMcp(session, signal)
   bridge?.close()
-  return {
-    native: agyTools(session), managed: tools.definitions.map(t => t.name).sort(), bridge: !!bridge,
-    read: await tools.execute('project_read', { path: 'source.md', start_line: 1, lines: 1 }),
-    list: await tools.execute('project_list', { path: '.' }),
-    find: await tools.execute('project_find', { path: '.', query: 'source.md' }),
-    search: await tools.execute('project_search', { path: '.', query: 'QA-TAIL' }),
-  }
+  expect(session).not.toHaveProperty('agy_lookup')
+  expect(session).not.toHaveProperty('agy_search')
+  expect(session.compatibility_read).toBeUndefined()
+  expect(session.investigation_tools).toBeUndefined()
+  return { native: agyTools(session), bridge: !!bridge }
 }
 
 function verifyLookup(r: Awaited<ReturnType<typeof lookup>>) {
-  expect(r).toMatchObject({ native: expect.arrayContaining(['read_file']), managed: ['project_find', 'project_list', 'project_search'],
-    bridge: true, read: { error: 'investigation_denied' } })
+  expect(r.bridge).toBe(false)
   for (const name of ['list_dir', 'find_by_name', 'grep_search', 'run_command']) expect(r.native).not.toContain(name)
-  expect(JSON.stringify(r.list)).toContain('source.md')
-  expect(JSON.stringify(r.find)).toContain('source.md')
-  expect(JSON.stringify(r.search)).toContain('QA-TAIL-48933')
 }
 
-it('binds three AGY lookup functions in project chat and invalidates them after the message', async () => {
+it('keeps AGY chat native only and invalidates its authority after the message', async () => {
   const host = workspace(async () => { throw new Error('unexpected runtime') })
   chooseAgy(new ClusterSettings(host.store), 'orchestrator')
   let observed!: Awaited<ReturnType<typeof lookup>>
@@ -322,17 +316,22 @@ it('binds three AGY lookup functions in project chat and invalidates them after 
     verifyLookup(observed)
     expect(observed.native).toEqual(['read_file', 'ask_question'])
     const session = cli.mock.calls[0]![5]!
-    await expect(session.agy_lookup!.execute('project_list', { path: '.' })).rejects.toThrow()
+    expect(() => session.assertWork!()).toThrow()
   } finally { cli.mockRestore() }
 })
 
-it('binds AGY lookup to the approved read-only worker and stops lookup on grant revocation', async () => {
-  let observed!: Awaited<ReturnType<typeof lookup>>, stopped = false
+it('keeps AGY worker reads native and stops on grant revocation', async () => {
+  let observed!: Awaited<ReturnType<typeof lookup>>, read = false, stopped = false
   const host = deliveryHost({ capabilities, async run(_role, _input, _schema, signal, _config, session) {
     const ids = start(session!)
     observed = await lookup(session!, signal)
+    const path = join(session!.directory, 'source.md')
+    const authorize = session!.agy_read!
+    const permission = authorize(path, 1)
+    try { read = permission.completed('Showing lines 1-2 of 2\n1: line one\n2: QA-TAIL-48933') }
+    finally { permission.close() }
     host.store.cluster.grants.revoke(initial.grant!.id, new Date().toISOString())
-    try { await session!.agy_lookup!.execute('project_find', { path: '.', query: 'source.md' }) }
+    try { authorize(path, 1).close() }
     catch { stopped = true }
     return { ...ids, output: { state: 'ready', summary: '迟到结果' } }
   } })
@@ -344,6 +343,8 @@ it('binds AGY lookup to the approved read-only worker and stops lookup on grant 
   host.effects.start()
   await host.effects.idle()
   verifyLookup(observed)
+  expect(observed.native).toContain('read_file')
+  expect(read).toBe(true)
   expect(stopped).toBe(true)
   expect(host.engine.taskGroup(initial.task.id, owner).work_items[0]?.outcome).not.toBe('completed')
 })

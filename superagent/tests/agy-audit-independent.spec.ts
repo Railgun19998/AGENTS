@@ -1,11 +1,9 @@
-/** Independent acceptance through the real task engine, SQLite, ACP adapter and MCP pipe.
- * Only the AGY child process is scripted. Its ACP and MCP frames can fail independently. */
+/** Independent acceptance through the real task engine, SQLite, ACP adapter and Windows file lock.
+ * Only the AGY child process is scripted. The child must obtain single-use approval before each read. */
 import { afterEach, expect, it, vi } from 'vitest'
 import { EventEmitter } from 'node:events'
 import { readFileSync, writeFileSync } from 'node:fs'
-import { connect } from 'node:net'
 import { join } from 'node:path'
-import { createInterface } from 'node:readline'
 import { PassThrough } from 'node:stream'
 import { NativeCli } from '../src/executor/adapters/cli-native.ts'
 import { cleanupEnvironmentProcess, spawnEnvironment } from '../src/executor/adapters/environment-process.ts'
@@ -24,7 +22,7 @@ afterEach(async () => {
 })
 
 type Frame = Record<string, unknown>
-type Channel = { update(value: Frame, thread?: string): void; call(name: string, args: Frame, thread?: string): Promise<string> }
+type Channel = { update(value: Frame, thread?: string): void; permit(tool: Frame, thread?: string): Promise<string> }
 type Run = { session: NativeSession; agent: string; thread: string; methods: string[]; calls: string[] }
 type Inspect = (channel: Channel, run: Run, index: number) => Promise<string | void>
 const step: PlanStep = { id: 'inspect', title: '读取合成文件', depends_on: [], acceptance: '核对合成结论', role: 'executor', write_paths: [] }
@@ -37,22 +35,18 @@ function transport(run: Run, script: (channel: Channel) => Promise<string>, erro
   const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough()
   const child = Object.assign(new EventEmitter(), { stdin, stdout, stderr, exitCode: null })
   const send = (frame: Frame) => stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n')
-  let seq = 0, pipe: ReturnType<typeof connect> | undefined, lines: AsyncIterator<string>
-  async function request(method: string, params: Frame) {
-    const id = ++seq
-    pipe!.write(JSON.stringify({ jsonrpc: '2.0', method, id, params }) + '\n')
-    const frame = JSON.parse((await lines.next()).value)
-    if (frame.id !== id || frame.error) throw new Error('MCP request failed: ' + method)
-    return frame.result
-  }
+  let seq = 0
+  const responses = new Map<number, (option: string) => void>()
   const channel: Channel = {
     update(update, sessionId = run.thread) { send({ method: 'session/update', params: { sessionId, update } }) },
-    async call(name, args, thread = run.thread) {
-      run.calls.push(name)
-      const result = await request('tools/call', { name, arguments: args, _meta: { 'antigravity.google/conversation_id': thread,
-        'antigravity.google/root_conversation_id': run.thread, progressToken: seq + 1 } })
-      if (result.isError) throw new Error('Unexpected MCP execution failure: ' + name)
-      return result.content[0].text
+    permit(toolCall, sessionId = run.thread) {
+      const id = ++seq
+      run.calls.push(String(toolCall.name))
+      return new Promise(resolve => {
+        responses.set(id, resolve)
+        send({ id, method: 'session/request_permission', params: { sessionId, toolCall,
+          options: [{ kind: 'allow_once', optionId: 'once' }, { kind: 'reject_once', optionId: 'reject' }] } })
+      })
     },
   }
   async function processFrame({ id, method, params }: { id: number; method: string; params: any }) {
@@ -61,15 +55,8 @@ function transport(run: Run, script: (channel: Channel) => Promise<string>, erro
       loadSession: true, _meta: { antigravity: { systemPrompt: { append: true } } },
     } } })
     if (method === 'session/new' || method === 'session/load') {
-      if (params.mcpServers.length) {
-        const server = params.mcpServers[0]
-        expect(server.name).toBe('agents_read')
-        pipe = connect(server.args.at(-1))
-        lines = createInterface({ input: pipe })[Symbol.asyncIterator]()
-        await request('initialize', { protocolVersion: '2025-03-26', capabilities: {} })
-        const listing = await request('tools/list', {})
-        expect(listing.tools.map((tool: Frame) => tool.name).sort()).toEqual(['project_find', 'project_list', 'project_search'])
-      }
+      expect(params.mcpServers).toEqual([])
+      if (run.session.read_only) expect(params.cwd).not.toBe(run.session.directory)
       if (method === 'session/load') expect(params.sessionId).toBe(run.thread)
       return send({ id, result: { sessionId: run.thread, modes: { availableModes: [{ id: 'plan' }, { id: 'default' }] } } })
     }
@@ -82,9 +69,11 @@ function transport(run: Run, script: (channel: Channel) => Promise<string>, erro
   }
   stdin.on('data', data => {
     // A real child cannot dispatch an ACP response synchronously inside the host's stdin.write().
-    queueMicrotask(() => void processFrame(JSON.parse(data.toString())).catch(error => { errors.push(error); child.emit('error', error) }))
+    const message = JSON.parse(data.toString())
+    if (message.result?.outcome) return responses.get(message.id)?.(message.result.outcome.optionId)
+    queueMicrotask(() => void processFrame(message).catch(error => { errors.push(error); child.emit('error', error) }))
   })
-  vi.mocked(cleanupEnvironmentProcess).mockImplementationOnce(async target => { pipe?.destroy(); target.emit('close', 0) })
+  vi.mocked(cleanupEnvironmentProcess).mockImplementationOnce(async target => { responses.forEach(resolve => resolve('cancelled')); target.emit('close', 0) })
   return child as unknown as ReturnType<typeof spawnEnvironment>
 }
 
@@ -139,48 +128,51 @@ function first(name: string, args: Frame, id = name) {
 }
 function frame(toolCallId: string, status: string) { return { sessionUpdate: 'tool_call_update', toolCallId, status } }
 
-async function hybrid({ call, update }: Channel, run: Run) {
-  expect(run.session).toMatchObject({ formal_worker: true, read_only: true, agy_search: true })
+function nativeCall(run: Run, id = 'native') {
+  return { sessionUpdate: 'tool_call', toolCallId: id, name: 'read_file', kind: 'read', status: 'in_progress',
+    rawInput: { Path: join(run.session.directory, source), StartLine: 1, EndLine: 1 } }
+}
+async function nativeReads({ permit, update }: Channel, run: Run) {
+  expect(run.session).toMatchObject({ formal_worker: true, read_only: true })
   expect(run.session.native_delegation).toBeUndefined()
-  for (const [name, args, needle] of [
-    ['project_list', list, source], ['project_find', { path: '.', query: 'audit-fixture' }, source],
-    ['project_search', { path: '.', query: 'SYNTHETIC-PRIVATE' }, marker],
-  ] as const) {
-    update(first(name, args))
-    update(frame(name, 'pending'))
-    update(frame(name, 'in_progress'))
-    const output = await call(name, args)
-    expect(output).toContain(needle)
-    update({ ...frame(name, 'completed'), rawOutput: output, content: [{ type: 'content', content: { type: 'text', text: output } }] })
+  expect(run.session.agy_read).toBeTypeOf('function')
+  expect(run.session).not.toHaveProperty('agy_lookup')
+  expect(run.session).not.toHaveProperty('agy_search')
+  for (const id of ['first', 'second', 'third', 'native']) {
+    const call = nativeCall(run, id)
+    update(call)
+    update(frame(id, 'pending'))
+    expect(await permit(call)).toBe('once')
+    expect(() => writeFileSync(call.rawInput.Path, 'substitution')).toThrow()
+    update(frame(id, 'in_progress'))
+    const output = readFileSync(call.rawInput.Path, 'utf8')
+    expect(output).toBe(marker)
+    update({ ...frame(id, 'completed'), rawOutput: output })
   }
-  const path = join(run.session.directory, source)
-  update({ sessionUpdate: 'tool_call', toolCallId: 'native', name: 'read_file', kind: 'read', status: 'in_progress',
-    rawInput: { Path: path } })
-  update({ ...frame('native', 'completed'), rawOutput: readFileSync(path, 'utf8') })
 }
 
 const clean = { tool_records_complete: true, submission: 'accepted', side_effects: 'none',
   audit: { readonly: 4, local: 0, unknown: 0, pending: 0 } }
-it('records three MCP reads plus a native read, then stops for quota without requesting replay', async () => {
-  const h = fixture(async (channel, run) => { await hybrid(channel, run); return 'Individual quota exceeded.' })
+it('records four native reads and no host file calls, then stops for quota without requesting replay', async () => {
+  const h = fixture(async (channel, run) => { await nativeReads(channel, run); return 'Individual quota exceeded.' })
   await h.launch()
   expect(h.audit()).toMatchObject({ ...clean, error_class: 'quota' })
   await expect(h.resume()).rejects.toMatchObject({ code: 'not_transient' })
   expect(h.runs).toHaveLength(1)
   const events = h.detail().events.filter(row => row.type === 'native.native.tool').map(row => row.data)
-  expect(events).toHaveLength(14)
+  expect(events).toHaveLength(16)
   expect(events.filter(row => row.sessionUpdate === 'tool_call')).toHaveLength(4)
   expect(events.filter(row => row.sessionUpdate === 'tool_call_update' && row.status === 'completed')).toHaveLength(4)
   expect(events.every(row => row.assignment_id === h.attempts()[0]!.id && row.ticket_id === h.ticket)).toBe(true)
   expect(events.every(row => row.thread_id === h.runs[0]!.thread && row.turn_id === h.attempts()[0]!.native!.turn_id)).toBe(true)
-  expect(events.filter(row => row.server === 'agents_read')).toHaveLength(12)
+  expect(events.filter(row => row.server === 'agents_read')).toHaveLength(0)
   expect(events.filter(row => row.status === 'completed').every(row => !!row.result_type)).toBe(true)
   expect(JSON.stringify(events)).not.toMatch(/SYNTHETIC-PRIVATE|rawInput|rawOutput|"content"|audit-fixture/)
 })
 
 it('resumes the original thread through the recovery gate after a network failure, without repeating completed reads', async () => {
   const h = fixture(async (channel, run, index) => {
-    if (index === 0) { await hybrid(channel, run); return 'Network error' }
+    if (index === 0) { await nativeReads(channel, run); return 'Network error' }
   })
   await h.launch()
   expect(h.audit()).toMatchObject({ ...clean, error_class: 'transient' })
@@ -190,12 +182,12 @@ it('resumes the original thread through the recovery gate after a network failur
   expect(h.attempts()[1]?.native).toMatchObject({ resumption: 'confirmed', state: 'completed', thread_id: h.runs[0]!.thread })
   expect(h.runs.map(run => run.methods.filter(method => ['session/new', 'session/load', 'session/prompt'].includes(method))))
     .toEqual([['session/new', 'session/prompt'], ['session/load', 'session/prompt']])
-  expect(h.runs.flatMap(run => run.calls)).toEqual(['project_list', 'project_find', 'project_search'])
+  expect(h.runs.flatMap(run => run.calls)).toEqual(Array(4).fill('read_file'))
   expect(h.detail().events.filter(row => row.type === 'execution.auto_resumed')).toHaveLength(1)
 }, 15000)
 
-it('accepts independent MCP checks on the exact producer revision with overlapping ACP call IDs across attempts', async () => {
-  const h = fixture(hybrid, true)
+it('accepts independent native checks on the exact producer revision with overlapping ACP call IDs across attempts', async () => {
+  const h = fixture(nativeReads, true)
   await h.launch()
   expect(h.runs.map(run => run.agent)).toEqual(['executor', 'verifier'])
   expect(h.runs[1]!.thread).not.toBe(h.runs[0]!.thread)
@@ -208,34 +200,40 @@ it('accepts independent MCP checks on the exact producer revision with overlappi
 
 const damage = ['missing-end', 'missing-output', 'wrong-output', 'wrong-id', 'duplicate-end', 'wrong-thread', 'foreign-server',
   'forged-pair', 'switched-name', 'mismatched-arguments', 'foreign-mcp-thread', 'no-acp'] as const
-async function damaged({ update, call }: Channel, mode: typeof damage[number]) {
-  const name = 'project_list', start = first(name, list)
-  if (mode === 'foreign-server') start.rawInput.ServerName = 'other_server'
-  if (mode !== 'no-acp') update(start, mode === 'wrong-thread' ? 'some-other-thread' : undefined)
-  if (mode === 'wrong-thread' || mode === 'foreign-server') return
-  let rawOutput = '{"synthetic":true}'
-  if (mode !== 'forged-pair') {
-    try { rawOutput = await call(name, mode === 'mismatched-arguments' ? { path: './' } : list,
-      mode === 'foreign-mcp-thread' ? 'another-conversation' : undefined) }
-    catch (error) {
-      // The adapter may stop the request before dispatch when there is no matching ACP start.
-      if (mode !== 'no-acp' && mode !== 'mismatched-arguments' && mode !== 'foreign-mcp-thread') throw error
-      return
-    }
+async function damaged({ update, permit }: Channel, run: Run, mode: typeof damage[number]) {
+  const call = nativeCall(run)
+  const name = call.toolCallId
+  if (mode === 'foreign-server' || mode === 'foreign-mcp-thread' || mode === 'forged-pair') {
+    const fake = first('project_list', list)
+    if (mode === 'foreign-server') fake.rawInput.ServerName = 'foreign'
+    update(fake, mode === 'foreign-mcp-thread' ? 'foreign' : undefined)
+    update({ ...frame(fake.toolCallId, 'completed'), rawOutput: marker })
+    return
   }
-  if (mode === 'missing-end' || mode === 'no-acp') return
+  if (mode === 'no-acp') {
+    update({ ...frame(name, 'completed'), name: call.name, kind: 'read', rawInput: call.rawInput, rawOutput: marker })
+    return
+  }
+  update(call, mode === 'wrong-thread' ? 'some-other-thread' : undefined)
+  if (mode === 'wrong-thread') return
+  if (mode === 'mismatched-arguments') {
+    await permit({ ...call, rawInput: { ...call.rawInput, EndLine: 2 } })
+    return
+  }
+  expect(await permit(call)).toBe('once')
+  if (mode === 'missing-end') return
   const end = { ...frame(mode === 'wrong-id' ? 'foreign' : name, 'completed'),
-    rawOutput: mode === 'missing-output' ? undefined : mode === 'wrong-output' ? 'different data' : rawOutput }
-  if (mode === 'switched-name') Object.assign(end, { rawInput: { ...start.rawInput, ToolName: 'project_search' } })
+    rawOutput: mode === 'missing-output' ? undefined : mode === 'wrong-output' ? 'different data' : marker }
+  if (mode === 'switched-name') Object.assign(end, { name: 'project_search' })
   update(end)
   if (mode === 'duplicate-end') update(end)
 }
 
-it.each(damage)('refuses automatic recovery with damaged ACP/MCP evidence (%s)', async mode => {
-  const h = fixture(async channel => {
+it.each(damage)('refuses automatic recovery with damaged ACP or retired MCP evidence (%s)', async mode => {
+  const h = fixture(async (channel, run) => {
     // Establish provider acceptance independently even if the invalid tool event is rejected before emission.
     channel.update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '核查中' } })
-    await damaged(channel, mode)
+    await damaged(channel, run, mode)
     return 'Network error'
   })
   await h.launch()
@@ -245,10 +243,10 @@ it.each(damage)('refuses automatic recovery with damaged ACP/MCP evidence (%s)',
   expect(h.attempts()).toHaveLength(1)
 })
 
-it.each(['producer', 'verifier'])('blocks a claimed pass when a %s fabricates a call on a listed but unused MCP server', async actor => {
+it.each(['producer', 'verifier'])('blocks a claimed pass when a %s fabricates a call on a retired MCP server', async actor => {
   const h = fixture(async (channel, run) => {
-    if ((run.agent === 'verifier') === (actor === 'verifier')) await damaged(channel, 'forged-pair')
-    else await hybrid(channel, run)
+    if ((run.agent === 'verifier') === (actor === 'verifier')) await damaged(channel, run, 'forged-pair')
+    else await nativeReads(channel, run)
   }, true)
   await h.launch()
   expect(h.runs.map(row => row.agent)).toContain(actor === 'verifier' ? 'verifier' : 'executor')
@@ -258,7 +256,7 @@ it.each(['producer', 'verifier'])('blocks a claimed pass when a %s fabricates a 
 
 it.each(['read_file', 'project_list'])('preserves unverified MCP provenance after filtering a writable worker’s %s event', async name => {
   const h = fixture(async ({ update }, run) => {
-    expect(run.session.agy_lookup).toBeUndefined()
+    expect(run.session).not.toHaveProperty('agy_lookup')
     update({ sessionUpdate: 'tool_call', toolCallId: 'unbound', name, kind: 'read', status: 'in_progress',
       rawInput: { ServerName: 'foreign', ToolName: name, Arguments: { path: marker } } })
     update({ ...frame('unbound', 'completed'), rawOutput: marker })
@@ -270,11 +268,11 @@ it.each(['read_file', 'project_list'])('preserves unverified MCP provenance afte
   expect(JSON.stringify(h.detail().events.filter(row => row.type === 'native.native.tool'))).not.toContain(marker)
 })
 
-it.each(['edit', 'command'])('preserves existing side-effect checks for a writable AGY %s outside the hybrid scope', async kind => {
+it.each(['edit', 'command'])('preserves existing side-effect checks for a writable AGY %s outside the read-only scope', async kind => {
   const edit = kind === 'edit'
   const h = fixture(async ({ update }, run) => {
     expect(run.session.read_only).toBe(false)
-    expect(run.session.agy_lookup).toBeUndefined()
+    expect(run.session).not.toHaveProperty('agy_lookup')
     const path = join(run.session.directory, 'edit.txt')
     update({ sessionUpdate: 'tool_call', name: edit ? 'edit_file' : 'run_command', kind: edit ? 'edit' : 'execute',
       toolCallId: 'project_list', status: 'in_progress', rawInput: edit ? { TargetFile: path } : { CommandLine: 'project_list' } })
@@ -295,14 +293,15 @@ it.each(['edit', 'command'])('preserves existing side-effect checks for a writab
 it.each(['cancel', 'revoke'])('prevents stale tools and results after %s during an active read', async mode => {
   let withdraw!: () => void
   let denied = false
-  const h = fixture(async ({ update, call }, run) => {
-    const name = 'project_list'
-    update(first(name, list))
-    const rawOutput = await call(name, list)
+  const h = fixture(async ({ update, permit }, run) => {
+    const call = nativeCall(run)
+    update(call)
+    expect(await permit(call)).toBe('once')
+    const rawOutput = readFileSync(call.rawInput.Path, 'utf8')
     withdraw()
-    try { await run.session.agy_lookup!.execute('project_find', { path: '.', query: source }, run.thread) }
+    try { run.session.agy_read!(call.rawInput.Path, 1, 1).close() }
     catch { denied = true }
-    update({ ...frame(name, 'completed'), rawOutput })
+    update({ ...frame(call.toolCallId, 'completed'), rawOutput })
   })
   withdraw = () => {
     if (mode === 'cancel') h.engine.stopTaskGroup(h.id, { expected_version: h.detail().task.version }, deliveryIdentity())
@@ -316,7 +315,7 @@ it.each(['cancel', 'revoke'])('prevents stale tools and results after %s during 
 })
 
 it('isolates a reassigned ticket from the first worker and its late receipt with a reused ACP ID', async () => {
-  const h = fixture(hybrid)
+  const h = fixture(nativeReads)
   await h.launch()
   const done = decideDelivery(h, h.id), previous = h.runs[0]!
   const { id: _id, version: _version, ...profile } = h.settings.agents().find(agent => agent.id === 'executor')!
@@ -331,11 +330,11 @@ it('isolates a reassigned ticket from the first worker and its late receipt with
   expect(next).not.toBe(h.ticket)
   expect(h.runs.map(row => row.agent)).toEqual(['executor', replacement.id])
   expect(h.runs[1]!.thread).not.toBe(previous.thread)
-  await expect(previous.session.agy_lookup!.execute('project_list', list, previous.thread)).rejects.toThrow()
+  expect(() => previous.session.agy_read!(join(h.directory, source), 1, 1).close()).toThrow()
   previous.session.event('native.tool', { ...frame('project_list', 'completed'), name: 'project_list',
     server: 'agents_read', kind: 'execute', assignment_id: before!.assignments[0]!.id }, previous.thread)
   expect(h.store.tickets.get(next)).toEqual(before)
   const events = h.detail().events.filter(row => row.type === 'native.native.tool' && row.data.ticket_id === next)
-  expect(events).toHaveLength(14)
+  expect(events).toHaveLength(16)
   expect(events.every(row => row.data.assignment_id === before!.assignments[0]!.id)).toBe(true)
 })

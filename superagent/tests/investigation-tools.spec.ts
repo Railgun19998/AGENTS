@@ -9,6 +9,7 @@ import { deliveryHost } from './fixtures/task-delivery.ts'
 import { ProviderReasoner } from '../src/executor/adapters/provider-reasoner.ts'
 import { listenForFetch } from './fixtures/http-listener.ts'
 import { ClusterSettings } from '../src/cluster/configuration.ts'
+import { FileActionWindow } from '../src/cluster/investigation-tools.ts'
 import { childInvestigationTools, routeInvestigation } from '../src/cluster/investigation-routing.ts'
 import { inspectionReasoner, readonlyInvestigation } from '../src/cluster/master-readonly.ts'
 import { PlanningProbe } from '../src/cluster/planning-probe.ts'
@@ -45,7 +46,7 @@ function fixture() {
   const abort = new AbortController(), live = vi.fn(), signal = abort.signal
   const session: NativeSession = { purpose: 'master_readonly', read_only: true, directory, network_access: false,
     event: vi.fn(), request: async () => ({ decision: 'decline' }) }
-  const config = { ...settings.reasoning(agent), prompt_purpose: 'plan' as const }
+  const config = { ...settings.reasoning(agent), agent: { ...agent, runtime: 'provider_api' as const }, prompt_purpose: 'plan' as const }
   const probe = new PlanningProbe(directory, live, signal, ['CONFIDENTIAL-MARKER'], file => host!.store.cluster.attachments.importProject(file, 'scope', project.owner))
   return { root, directory, session, settings, agent, config, abort, signal, live, probe, store: host.store }
 }
@@ -231,7 +232,7 @@ function checkTextReads(requests: any[]) {
     expect(req.messages[0].content).toContain('"const":"project_read"')
     expect(req.messages[0].content).not.toMatch(/project_snapshot|project_write|planning_web_search/)
     expect(JSON.parse(req.messages[1].content).project_probe_capability).toEqual({
-      actions: ['project_list', 'project_read', 'project_search', 'project_find'], max_calls: 8 })
+      actions: ['project_list', 'project_read', 'project_search', 'project_find'] })
   }
   return JSON.parse(requests[1].messages.at(-1).content).project_probe_results[0].result
 }
@@ -336,7 +337,7 @@ it('chooses each operation once and refuses unregistered, offline and injected a
   const route = routeInvestigation(['project_read'], config, session, probe, web)
   const managed = route.session!.investigation_tools!
   expect(managed.definitions.map(t => t.name)).toEqual(['project_read'])
-  expect(route.capabilities.project_probe_capability?.actions).toEqual(['project_list', 'project_search', 'project_find', 'project_snapshot'])
+  expect(route.capabilities.project_probe_capability?.actions).toEqual(['project_snapshot'])
   expect(JSON.stringify(route.schemas)).not.toMatch(/project_read|planning_web_search/)
   expect(route.permits('project_read')).toBe(false)
   for (const tool of ['project_list', 'project_write', 'run_command', 'planning_web_search', 'read_attachments'])
@@ -350,31 +351,38 @@ it('chooses each operation once and refuses unregistered, offline and injected a
   vi.stubEnv('CLUSTER_INVESTIGATION_TOOLS', '0')
   const rollback = routeInvestigation(true, config, session, probe, web)
   expect(rollback.session!.investigation_tools!.definitions).toEqual([])
-  expect(rollback.permits('project_read')).toBe(true)
+  expect(rollback.permits('project_read')).toBe(false)
 })
 
-it('exposes only managed DSH reads plus the explicitly bound question callback in a controller turn', async () => {
-  const { session, config, probe, signal } = fixture()
-  const route = routeInvestigation(true, config, session, probe)
+it('exposes scoped native DSH reads plus the explicitly bound question callback in a controller turn', async () => {
+  const { session, config, probe, signal, live } = fixture()
+  const route = routeInvestigation(true, { ...config, agent: { ...config.agent, runtime: 'dsh' } },
+    { ...session, no_subagents: true, assertWork: live, permission_mode: 'ask' }, probe)
   const ask = vi.fn(async () => ({ answers: { scope: ['Only P6'] } }))
   const tools = await HarnessTools.create(route.session!, signal, undefined, 'dsh', ask)
   try {
-    expect(tools.ctx.tools.schemas().map(tool => tool.name).sort()).toEqual(['ask_user_question', 'project_find', 'project_list', 'project_read', 'project_search', 'project_snapshot'])
+    expect(tools.ctx.tools.schemas().map(tool => tool.name).sort()).toEqual(['ask_user_question', 'glob', 'grep', 'project_snapshot', 'read'])
     const result = await tools.execute('one', 'ask_user_question', { questions: [{ id: 'scope', question: 'Scope?' }] })
     expect(JSON.stringify(result)).toContain('Only P6')
     expect(ask).toHaveBeenCalledTimes(1)
     expect(route.session!.investigation_tools!.definitions.map(t => t.name)).not.toContain('ask_user_question')
   } finally { await tools.close() }
 })
-it('mounts actual DSH plugins with exactly the managed definitions and no shell, web or write tools', async () => {
-  const { config, session, probe, signal } = fixture()
-  const route = routeInvestigation(true, { ...config, agent: { ...config.agent, runtime: 'dsh' } }, session, probe)
+it('mounts actual DSH read and search plugins with no shell, web, writes or project function bridge', async () => {
+  const { config, session, probe, signal, live } = fixture()
+  const route = routeInvestigation(true, { ...config, agent: { ...config.agent, runtime: 'dsh' } },
+    { ...session, no_subagents: true, assertWork: live, permission_mode: 'ask' }, probe)
+  const host = vi.spyOn(probe, 'execute')
   const tools = await HarnessTools.create(route.session!, signal)
   try {
-    expect(tools.ctx.tools.schemas().map(tool => tool.name).sort()).toEqual(['project_find', 'project_list', 'project_read', 'project_search', 'project_snapshot'])
-    const result = await tools.execute('one', 'project_read', read('requirements.md', 22, 1))
-    expect(result).toMatchObject({ value: { content: 'TAIL-EVIDENCE-27' } })
-    expect(await tools.execute('two', 'project_read', read('../outside.md'))).toMatchObject({ value: { error: 'project_probe_denied' } })
+    expect(tools.ctx.tools.schemas().map(tool => tool.name).sort()).toEqual(['glob', 'grep', 'project_snapshot', 'read'])
+    const result = await tools.execute('one', 'read', { file_path: 'requirements.md', offset: 22, limit: 1 })
+    expect(result).toMatchObject({ value: { lines: [{ number: 22, text: 'TAIL-EVIDENCE-27' }] } })
+    expect(await tools.execute('two', 'read', { file_path: '../outside.md' })).toMatchObject({ isError: true })
+    expect(JSON.stringify(await tools.execute('three', 'glob', { pattern: '*.kt' }))).toContain('State.kt')
+    expect(JSON.stringify(await tools.execute('four', 'grep', { pattern: 'restoreState', include: '*.kt' }))).toContain('restoreState()')
+    for (const [name, args] of pure) expect(await tools.execute(name, name, args)).toMatchObject({ isError: true })
+    expect(host).not.toHaveBeenCalled()
   } finally { await tools.close() }
 })
 
@@ -407,7 +415,7 @@ it('checks root, links, content, hidden paths and abort before returning project
   await expect(tools.execute('project_read', read('criteria.md'))).rejects.toThrow('取消')
 })
 
-it('deduplicates only confirmed ranges for the same owner and version, sharing the budget across child scopes', async () => {
+it('deduplicates only confirmed ranges for the same owner and version, without blocking later reads across child scopes', async () => {
   const { directory, config, session, probe } = fixture()
   const parent = routeInvestigation(true, config, session, probe).session!.investigation_tools!
   const child = parent.child()
@@ -422,7 +430,7 @@ it('deduplicates only confirmed ranges for the same owner and version, sharing t
   expect((await parent.execute('project_read', args, 'new-thread')).content).toContain('goal-20')
   writeFileSync(join(directory, args.path), 'NEW-VERSION')
   expect((await parent.execute('project_read', args, 'master')).content).toBe('NEW-VERSION')
-  await expect(child.execute('project_read', args, 'child-2')).rejects.toThrow('次数超过上限')
+  expect((await child.execute('project_read', args, 'child-2')).content).toBe('NEW-VERSION')
 })
 it('continues a single long line without dropping a UTF-16 surrogate pair and refuses stale snapshots', async () => {
   const { directory, probe } = fixture(), original = 'a'.repeat(7999) + '😀tail'
@@ -442,10 +450,10 @@ it.each([1, 2, 3])('advances a %i-line cursor through CRLF, blank lines and a fi
   const collected: string[] = []
   for (let start_line = 1; start_line <= expected.length; start_line += lines) {
     const page = await probe.execute({ action: 'project_read', ...read('pages.txt', start_line, lines) })
-    collected.push(...String(page.content).split('\n'))
-    expect(page.next_range).toEqual(start_line + lines <= expected.length ? { start_line: start_line + lines, start_column: 1 } : undefined)
+    collected.push(String(page.content))
+    expect(page.next_range).toEqual(start_line + lines <= expected.length ? { start_line: start_line + lines, start_column: 1, sha256: page.sha256 } : undefined)
   }
-  expect(collected).toEqual(expected)
+  expect(collected.join('')).toBe(expected.join('\r\n'))
 })
 
 it('returns one immutable version to simultaneous snapshot requests and keeps cold receipts private to the parent', async () => {
@@ -463,12 +471,12 @@ it('returns one immutable version to simultaneous snapshot requests and keeps co
 
 it('fails closed for missing or changed ownership and shell requests reporting a read kind', async () => {
   const { store, directory, root, signal, live } = fixture()
-  expect(childInvestigationTools(store, { owner: project.owner }, directory, signal, live)).toBeUndefined()
-  expect(childInvestigationTools(store, { ...project, owner: 'different' }, directory, signal, live)).toBeUndefined()
-  expect(childInvestigationTools(store, project, root, signal, live)).toBeUndefined()
+  expect(childInvestigationTools('provider_api', store, { owner: project.owner }, directory, signal, live)).toBeUndefined()
+  expect(childInvestigationTools('provider_api', store, { ...project, owner: 'different' }, directory, signal, live)).toBeUndefined()
+  expect(childInvestigationTools('provider_api', store, project, root, signal, live)).toBeUndefined()
   const session = await readonlyInvestigation(store, project, signal, live, vi.fn())
   expect(await session.request('item/commandExecution/requestApproval', { tool: 'pwsh', kind: 'read' })).toEqual({ decision: 'decline' })
-  const child = childInvestigationTools(store, project, directory, signal, live)!
+  const child = childInvestigationTools('provider_api', store, project, directory, signal, live)!
   store.cluster.projects.save({ ...store.cluster.projects.get(project.project_id)!, working_directory: root })
   expect(() => session.assertWork!()).toThrow('变更')
   await expect(child.execute('project_read', read('requirements.md'))).rejects.toThrow('失效')
@@ -482,4 +490,57 @@ it.each([401, 403, 429, 503, 'timeout'] as const)('does not resend a public quer
   const web = new PlanningWeb(() => {}, new AbortController().signal, [], fetch)
   expect(await web.execute({ action: 'planning_web_search', query: 'reference' })).toMatchObject({ error: 'planning_web_unavailable' })
   expect(fetch).toHaveBeenCalledOnce()
+})
+
+it('keeps explicit text-only inspection moving across 132 pages with bounded context', async () => {
+  const { config, directory, signal, session, probe } = fixture()
+  const original = 'x'.repeat(7999) + '😀中文'.repeat(260000) + 'END'
+  writeFileSync(join(directory, 'text.txt'), original)
+  vi.stubEnv('CLUSTER_NO_FUNCTION_MODELS', JSON.stringify(['provider_api:' + (config.agent.model || config.runtime.model)]))
+  const received: string[] = []
+  const adapter = inspectionReasoner({
+    async run(_role, input, _schema, _signal, _cfg, actual) {
+      const rows = JSON.parse(input).inspection_results
+      expect(rows).toHaveLength(Math.min(4, received.length + (rows.length ? 1 : 0)))
+      expect(actual?.investigation_tools?.definitions).toHaveLength(0)
+      const last = rows.at(-1)?.result
+      if (last) { expect(last.error).toBeUndefined(); received.push(last.content) }
+      const response = last && !last.next_range ? { reply: 'done' }
+        : { action: 'project_read', ...read('text.txt'), ...last?.next_range }
+      return { thread_id: 'text-only', turn_id: String(received.length), output: { response } }
+    },
+  }, probe, undefined)
+  const answer = await adapter.run('orchestrator', '{}', { type: 'object' }, signal, { ...config, prompt_purpose: 'meeting' }, session)
+  expect(answer.output).toEqual({ reply: 'done' })
+  expect(received).toHaveLength(132)
+  expect(received.join('') === original).toBe(true)
+})
+
+it('does not confuse newly issued cursors with progress while allowing empty continuation pages', () => {
+  const window = new FileActionWindow(), rows: unknown[] = []
+  const action = 'project_search'
+  for (let i = 0; i < 10; i++) window.record(rows, { action }, { matches: [], next_cursor: String(i) }, { action, cursor: String(i - 1) })
+  expect(rows).toHaveLength(4)
+  expect(() => { for (let i = 0; i < 5; i++) window.record(rows, { action }, { matches: [], next_cursor: String(i) }) }).toThrow('无新进展')
+})
+
+it.each(['diagnostic', 'preflight_failure', 'self_check', 'meeting_plan', 'memory', 'project_memory', 'permission_review', 'format_correction'] as const)
+  ('removes stale investigation callbacks from a tool-free %s', prompt_purpose => {
+    const { config, session, probe } = fixture()
+    const previous = routeInvestigation(true, config, session, probe)
+    const next = routeInvestigation(true, { ...config, prompt_purpose }, previous.session, probe)
+    expect(next.session?.investigation_tools).toBeUndefined()
+    expect(next.capabilities.project_files_available).toBe(false)
+    expect(next.schemas).toEqual([])
+    expect(next.permits('project_read')).toBe(false)
+  })
+
+it('keeps a consultation with a missing reader consistent in both capability fields', async () => {
+  const { config, session, probe, signal } = fixture()
+  const adapter = inspectionReasoner({ async run(_role, input) {
+    expect(JSON.parse(input)).toMatchObject({ project: { files_available: false }, project_files_available: false })
+    return { thread_id: 'fixture', turn_id: 'cold', output: { response: { reply: 'missing' } } }
+  } }, probe, undefined)
+  await adapter.run('researcher', JSON.stringify({ purpose: 'consultation', project: { files_available: true } }),
+    { type: 'object' }, signal, { ...config, prompt_purpose: 'consultation' }, session)
 })

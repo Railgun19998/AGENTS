@@ -15,6 +15,7 @@ import { agentInstructions, HOST_ACTION_TEXT_INSTRUCTIONS } from './agent-instru
 import { executionInstructions, nativePrompt, NativeSessionMismatch, type NativeSession } from './native-session.ts'
 import { attachmentImages, attachmentText } from '../../cluster/attachments.ts'
 import { cliTokenReporter } from '../../cluster/token-usage.ts'
+import { claudePlanningRead } from './claude-planning-read.ts'
 import { claudeOfflineEnvironment, claudeOfflinePolicy } from './claude-offline.ts'
 import { answerValues, UserQuestionsSchema } from './user-questions.ts'
 import { agyNative } from './agy-native.ts'
@@ -24,7 +25,7 @@ import { formattedRun, OutputFormat, OutputFormatError } from './output-format.t
 import { runtimeTimeout } from '../execution-clock.ts'
 import { visibleText } from './visible-output.ts'
 import { AgyReasoner } from './agy-reasoner.ts'
-import { investigationCapability, markInvestigation } from '../../cluster/investigation-tools.ts'
+import { commandPurpose, investigationCapability, markInvestigation } from '../../cluster/investigation-tools.ts'
 import { investigationServer, openInvestigationMcp } from './investigation-mcp.ts'
 import { nativeMessageText, reportAssistantText, reportProgress, reportThoughtBoundary, type ProgressUpdate } from '../../cluster/progress-broadcast.ts'
 
@@ -91,21 +92,24 @@ export class NativeCli implements Reasoner {
     if (agy) return agyNative(`本次身份：${role}\n${input}`, schema, signal, configuration, session, { ...this.options, instructions }, observe)
     const delivery = nativePrompt(configuration, session.resumed_thread, instructions, schema, { role, purpose: configuration?.prompt_purpose, textOnly })
     const reportUsage = cliTokenReporter(configuration, 'claude')
+    if (session.purpose === 'master_readonly' && !managed) throw new Error('Claude 缺少本轮隔离工具配置。')
+    if (managed?.command && (agent?.runtime !== 'claude_cli' || !commandPurpose(configuration)))
+      throw new Error('Claude 只读命令未获本轮授权。')
+    const reads = claudePlanningRead(session, signal)
     const mcp = await openInvestigationMcp(session, signal)
-    const masterTools = managed ? managed.definitions.map(t => 'mcp__' + investigationServer + '__' + t.name)
-      : session.network_access ? ['Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch'] : ['Read', 'Glob', 'Grep']
-    if (canAsk) masterTools.push('AskUserQuestion')
-    const textMode = canAsk ? 'default' : 'dontAsk'
+    const mcpTools = managed?.definitions.map(t => 'mcp__' + investigationServer + '__' + t.name) ?? []
+    const builtins = [...reads?.tools ?? [], ...canAsk ? ['AskUserQuestion'] : []]
+    const masterTools = [...mcpTools, ...builtins]
+    const textMode = canAsk || reads ? 'default' : 'dontAsk'
     const args = ['--print', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json', '--json-schema', JSON.stringify(schema),
-        ...textOnly || managed ? ['--tools', canAsk ? 'AskUserQuestion' : '', '--strict-mcp-config', '--mcp-config', JSON.stringify({ mcpServers: mcp ? { [investigationServer]: mcp.config } : {} }),
-          ...mcp ? ['--allowedTools', ...masterTools.filter(name => name !== 'AskUserQuestion')] : [], '--setting-sources=',
-          '--settings', '{"disableAllHooks":true,"autoMemoryEnabled":false}', '--no-chrome', '--disable-slash-commands', '--permission-mode', textMode] : offline ? offline.args : ['--permission-mode', full ? 'bypassPermissions' : session.read_only ? 'plan' : mode === 'auto' ? 'auto' : 'default',
+        ...textOnly || managed ? ['--tools', builtins.join(','), '--strict-mcp-config', '--mcp-config', JSON.stringify({ mcpServers: mcp ? { [investigationServer]: mcp.config } : {} }),
+          ...mcp ? ['--allowedTools', ...mcpTools] : [], '--setting-sources=',
+          '--settings', JSON.stringify({ disableAllHooks: true, autoMemoryEnabled: false,
+            ...reads ? { permissions: { ask: reads.tools } } : {} }), '--no-chrome', '--disable-slash-commands', '--permission-mode', textMode] : offline ? offline.args : ['--permission-mode', full ? 'bypassPermissions' : session.read_only ? 'plan' : mode === 'auto' ? 'auto' : 'default',
           ...full ? ['--dangerously-skip-permissions'] : session.permission_mode ? ['--permission-prompt-tool', 'stdio'] : []],
         ...textOnly && configuration?.auxiliary_instruction ? ['--no-session-persistence', '--system-prompt'] : ['--append-system-prompt'],
         instructions, ...session.resumed_thread ? ['--resume', session.resumed_thread] : []]
-    if (canAsk && !args.includes('--permission-prompt-tool')) args.push('--permission-prompt-tool', 'stdio')
-    if (session.purpose === 'master_readonly' && !offline && !managed) args.push('--tools', masterTools.join(','), '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
-      '--setting-sources=', '--settings', '{"disableAllHooks":true,"autoMemoryEnabled":false}', '--no-chrome', '--disable-slash-commands')
+    if ((canAsk || reads) && !args.includes('--permission-prompt-tool')) args.push('--permission-prompt-tool', 'stdio')
     for (const directory of new Set((session.read_paths ?? []).map(path => dirname(path)))) args.push('--add-dir', directory)
     if (session.no_subagents || session.formal_worker) args.push('--disallowedTools', ...CLAUDE_DELEGATION_TOOLS)
     const forbidden = (name: string) => session.formal_worker ? workerDelegationTool(name) : session.no_subagents && delegationTool(name)
@@ -117,9 +121,13 @@ export class NativeCli implements Reasoner {
     const environment = runtimeEnvironment(configuration?.proxy)
     const env = offline || managed ? claudeOfflineEnvironment(environment) : environment
     if (managed) env.ENABLE_TOOL_SEARCH = 'false'
+    if (reads?.tools.includes('Bash')) {
+      env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = '1'
+      for (const key of Object.keys(env)) if (/^(BASH_ENV|ENV|PSModulePath)$/i.test(key)) delete env[key]
+    }
     let transferred = false
     try {
-      const lease = await useNativeRuntime(configuration, 'claude', [binary, this.options.prefix, instructions, offline?.source, !!observe, env, mcp?.config],
+      const lease = await useNativeRuntime(configuration, 'claude', [binary, this.options.prefix, instructions, offline?.source, !!observe, env, mcp?.config, managed?.identity, builtins],
         signal, session.resumed_thread, () => {
         const child = spawnEnvironment(binary, [...this.options.prefix ?? [], ...args],
           { cwd: session.directory, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env }, session.environment)
@@ -131,7 +139,7 @@ export class NativeCli implements Reasoner {
       let finish!: (code: number | null) => void
       const closed = new Promise<number | null>(resolve => { finish = resolve })
       conn.listen(child, 'close', finish)
-      let retain = false, requests = 0, policyConfirmed = lease.warm || !session.permission_mode
+      let retain = false, requests = 0, policyConfirmed = lease.warm || !managed && !session.permission_mode
       let failure: Error | undefined, bytes = 0, thread = '', initialized = lease.warm && !!offline, initSeen = false
       const primaryId = observe ? randomUUID() : undefined
       const guidance = new GuidanceInbox()
@@ -172,9 +180,14 @@ export class NativeCli implements Reasoner {
               failure: event.is_error || event.error ? claudeFailure(event) : undefined })
           if (session.purpose === 'master_readonly' && event.type === 'system' && event.subtype === 'init'
             && (!Array.isArray(event.tools) || event.tools.some((tool: string) => ![...masterTools, 'StructuredOutput'].includes(tool))
+              || reads && (!Array.isArray(event.mcp_servers) || !reads.tools.every(name => event.tools.includes(name)))
               || (mcp ? !mcp.listed || !masterTools.every(name => event.tools.includes(name)) || event.mcp_servers?.length !== 1
                 || event.mcp_servers[0].name !== investigationServer || event.mcp_servers[0].status !== 'connected' : event.mcp_servers?.length))) {
             fail('Claude 未接受总控只读工具白名单。'); return
+          }
+          if (reads) {
+            try { reads.observe(event, thread) }
+            catch (error) { fail(error instanceof Error ? error : 'Claude 文件工具核验失败。'); return }
           }
           if (managed && !policyConfirmed && ['assistant', 'result', 'control_request'].includes(event.type)) {
             fail('Claude 未确认调查工具权限。'); return
@@ -199,7 +212,7 @@ export class NativeCli implements Reasoner {
           }
           if (event.type === 'assistant' && event.message?.content?.some((block: { type?: string; name?: string }) =>
             block.type === 'tool_use' && forbidden(block.name ?? ''))) { fail(prohibition + '，已停止调用。'); return }
-          if (!offline && session.permission_mode && event.type === 'system' && event.subtype === 'init') {
+          if (!offline && (managed || session.permission_mode) && event.type === 'system' && event.subtype === 'init') {
             const expected = managed ? textMode : full ? 'bypassPermissions' : session.read_only ? 'plan' : mode === 'auto' ? 'auto' : 'default'
             if (event.permissionMode !== expected) { fail('Claude 未接受所选工作流权限档位，未降级或扩大权限。'); return }
             policyConfirmed = true
@@ -358,10 +371,18 @@ export class NativeCli implements Reasoner {
               sequence: ++resultCount, attribution, status: denied ? 'blocked' : 'success', pending_guidance: pendingResults.size })
             closeIfFinished()
           } else if (event.type === 'control_request') {
-            if (managed && !allowedQuestion(event.request?.tool_name)) { fail('只读调查不能临时申请其他工具。'); return }
+            if (managed && !reads?.tools.includes(event.request?.tool_name) && !allowedQuestion(event.request?.tool_name)) { fail('只读调查不能临时申请其他工具。'); return }
             if (inputClosed || session.resumed_thread && !thread || event.session_id && event.session_id !== thread) { fail('Claude 权限请求不属于当前轮次。'); return }
             if (event.request?.subtype !== 'can_use_tool' || typeof event.request_id !== 'string') { fail('CLI 请求了未支持的交互协议。'); return }
             const request = event.request
+            if (reads?.tools.includes(request.tool_name)) {
+              if (!thread || !policyConfirmed || inputClosed) { fail('Claude 尚未确认只读会话。'); return }
+              try {
+                const response = reads.decide(event.request_id, request)
+                child.stdin.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: event.request_id, response } }) + '\n')
+              } catch (error) { fail(error instanceof Error ? error : 'Claude 文件工具未获授权。') }
+              return
+            }
             if (forbidden(request.tool_name ?? '')) {
               if (session.formal_worker) denied = true
               child.stdin.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: event.request_id,
@@ -413,6 +434,8 @@ export class NativeCli implements Reasoner {
         if (!denied && result === malformed && typeof result.output === 'string' && nativeMessageText(result.output)
           && !/^\s*"/.test(result.output)) throw new Error('Claude 仅返回无法归属的中间消息，原任务缺少最终结果。')
         delivery.confirm(thread)
+        if (denied && managed && configuration?.prompt_purpose === 'plan')
+          throw new Error('Claude 原生权限策略拒绝了项目操作，未读取被拒资料或重新发送请求。')
         if (denied) {
           const refused = 'Claude 原生权限策略拒绝了部分工具；被拒绝的操作未执行，请核对工具记录。'
           const output = configuration?.prompt_purpose === 'meeting' ? { text: refused, next: 'user', draft: '' }
@@ -428,7 +451,7 @@ export class NativeCli implements Reasoner {
         guidance.close(); clearTimeout(timeout); signal.removeEventListener('abort', onAbort); conn.detach()
         try { observe?.(undefined) } finally { await lease.release(retain ? thread : undefined) }
       }
-    } finally { mcp?.close(); if (!transferred) offline?.close() }
+    } finally { reads?.close(); mcp?.close(); if (!transferred) offline?.close() }
   }
 }
 markInvestigation(NativeCli.prototype.run)

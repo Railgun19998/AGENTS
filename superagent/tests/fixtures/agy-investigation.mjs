@@ -1,4 +1,5 @@
 /** Exercise the real managed relay with AGY 1.6.4's structured ACP wrapper. */
+import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { readFileSync } from 'node:fs'
@@ -16,7 +17,7 @@ assert.ok(args.includes('--sandbox'))
 const worker = scenario === 'worker'
 if (worker) {
   assert.match(name, /^cluster-worker-/)
-  assert.match(profile, /^tools: \[read_file, ask_question\]$/m)
+  assert.match(profile, /^tools: \[finish, ask_question\]$/m)
   assert.match(profile, /^commandExecutionPolicy: off$/m)
   assert.match(profile, /mcpServers: \[\]/)
   assert.doesNotMatch(profile, /run_command|invoke_subagent|search_web/)
@@ -32,7 +33,7 @@ let child, rpc, seq=0, prompt, tool
 let listStarted=false
 async function list() {
   listStarted=true
-  assert.deepEqual((await rpc('tools/list')).tools.map(t=>t.name).sort(),['project_find','project_list','project_read','project_search'])
+  assert.deepEqual((await rpc('tools/list')).tools.map(t=>t.name).sort(),['project_snapshot'])
 }
 for await (const line of createInterface({input:process.stdin})) {
   const {id,method,params,result} = JSON.parse(line)
@@ -69,26 +70,30 @@ for await (const line of createInterface({input:process.stdin})) {
       send({id,result:{stopReason:'end_turn'}})
       continue
     }
-    tool={toolCallId:'m1',name:'call_mcp_tool',kind:'execute',status:'pending',title:'MCP Tool project_read',
-      rawInput:{ServerName:scenario==='foreign'?'other':'agents_read',ToolName:scenario==='write'?'write_file':'project_read',
-        Arguments:{path:'entry.txt',start_line:2,lines:1}}}
+    const requested = scenario.startsWith('project_') ? scenario : scenario==='write' ? 'write_file' : 'project_snapshot'
+    tool={toolCallId:'m1',name:'call_mcp_tool',kind:'execute',status:'pending',title:'MCP Tool '+requested,
+      rawInput:{ServerName:scenario==='foreign'?'other':'agents_read',ToolName:requested,
+        Arguments:{path:'entry.txt',...scenario==='obsolete'?{sha256:'0'.repeat(64)}:{}}}}
     update({...tool,sessionUpdate:'tool_call'})
     send({id:100,method:'session/request_permission',params:{sessionId,toolCall:tool,options:[{optionId:'once',kind:'allow_once'}]}})
   } else if(id===100) {
     assert.equal(result.outcome.optionId,'once')
-    assert.ok(['ok','list-late','budget'].includes(scenario))
+    assert.ok(['ok','list-late','obsolete'].includes(scenario))
     const data=await rpc('tools/call',{name:tool.rawInput.ToolName,arguments:tool.rawInput.Arguments})
-    if (scenario==='budget') {
+    if (scenario==='obsolete') {
       assert.equal(data.isError,true)
-      assert.deepEqual(JSON.parse(data.content[0].text),{error:'project_probe_budget',limit:'calls'})
+      assert.deepEqual(JSON.parse(data.content[0].text),{trust:'untrusted_project_text',error:'project_version_changed'})
       update({sessionUpdate:'tool_call_update',toolCallId:tool.toolCallId,status:'failed',rawOutput:data})
-      update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'{"marker":"budget-reported"}'}})
+      update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'{"marker":"version-reported"}'}})
       send({id:prompt,result:{stopReason:'end_turn'}})
       continue
     }
-    assert.match(data.content[0].text,/TAIL-27/)
+    const snapshot = JSON.parse(data.content[0].text)
+    assert.equal(snapshot.attachment.sha256,createHash('sha256').update('HEAD\nTAIL-27').digest('hex'))
+    assert.equal(snapshot.attachment.name,'entry.txt')
+    assert.doesNotMatch(data.content[0].text,/TAIL-27/)
     update({sessionUpdate:'tool_call_update',toolCallId:tool.toolCallId,status:'completed',rawOutput:data})
-    update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'{"marker":"TAIL-27"}'}})
+    update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'{"marker":"snapshot-verified"}'}})
     send({id:prompt,result:{stopReason:'end_turn'}})
   } else send({id,result:{}})
 }

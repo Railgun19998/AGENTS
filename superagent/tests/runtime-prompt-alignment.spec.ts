@@ -83,7 +83,7 @@ it('12, 13) keeps both DSH tool surfaces read-only and gates web access during i
   for (const factory of [HarnessTools, AgentsTools]) for (const online of [true, false]) {
     const tools = await factory.create({
       directory: dir, purpose: 'master_readonly', permission_mode: online ? 'full' : 'ask',
-      read_only: true, network_access: online, no_subagents: true,
+      read_only: true, network_access: online, no_subagents: true, read_paths: [join(dir, 'readme.txt')],
       event: () => {}, request: async () => ({ decision: 'decline' }),
     }, new AbortController().signal)
     try {
@@ -111,7 +111,7 @@ it.each([false, true])('12, 13) restricts AGY investigations via native tools on
   expect(profile).toContain('excludeDefaultComponents: true')
   expect(profile).toContain('commandExecutionPolicy: off')
   expect(profile).toContain('subagent: false')
-  expect(profile.match(/^tools: .*$/gm)).toEqual([network_access ? 'tools: [read_file, search_web]' : 'tools: [read_file]'])
+  expect(profile.match(/^tools: .*$/gm)).toEqual([network_access ? 'tools: [search_web]' : 'tools: [finish]'])
   expect(profile).not.toMatch(/write_file|run_command|invoke_subagent|read_url/)
 })
 

@@ -1,3 +1,4 @@
+import { textFileApi } from './fixtures/file-api.ts'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -99,10 +100,12 @@ describe('meeting autonomous speaking and termination', () => {
   })
 
   it.each(['restart', 'expiry', 'configuration', 'permission'])('rejects cached project evidence after %s', async mode => {
-    host = clusterHost({ run: async (_role, input) => {
+    const run: Reasoner['run'] = async (_role, input) => {
       if (JSON.parse(input).inspection_results?.length) throw new Error('failed speech')
       return reply({ response: { action: 'project_read', path: 'README.md', start_line: 1, lines: 10 } })
-    } })
+    }
+    host = clusterHost({ run })
+    textFileApi(host.store, { run })
     makeProjectDir({ 'README.md': 'private fixture' })
     const { body } = await post('meetings', { project_id, text: '检查', permission_mode: 'full' })
     const m = await waitState(body.id, 'paused')
@@ -638,6 +641,7 @@ describe('meeting autonomous speaking and termination', () => {
       throw new Error('unexpected call')
     })
     host = clusterHost({ run })
+    textFileApi(host.store, { run }, ['planner'])
     makeProjectDir({ 'metrics.txt': 'p99=35ms\n' })
 
     const { body } = await post('conversations', { project_id, text: '帮我核查一下延迟够不够用', mode: 'chat' })
@@ -794,6 +798,7 @@ describe('meeting autonomous speaking and termination', () => {
       return reply({ response: { text: '已核查 README.md 并完成规划。', next: 'ready', draft: '核查后规划' } })
     })
     host = clusterHost({ run })
+    textFileApi(host.store, { run })
     makeProjectDir({ 'README.md': '# Demo Project\n' })
 
     const { body } = await post('meetings', { project_id, text: '核查项目并给出规划' })

@@ -1,3 +1,4 @@
+import { textFileApi } from './fixtures/file-api.ts'
 import { afterEach, expect, it, vi } from 'vitest'
 import { Store } from '../src/app/store.ts'
 import { Orchestrator } from '../src/cluster/orchestrator.ts'
@@ -173,8 +174,9 @@ it.each([{ ready_step_id: 'build' }, { targets: [{ step_id: 'build', instruction
 })
 
 // Use the real dispatcher, effect queue, plan and probe. Only native calls are synthetic.
-function incident(worker: Reasoner, master: Reasoner) {
+function incident(worker: Reasoner, master: Reasoner, textApi = false) {
   const h = deliveryHost(worker)
+  if (textApi) textFileApi(h.store, master)
   const controller = new Orchestrator(h.store, h.engine, master, master, h.effects, undefined, h.dispatcher)
   close.push(async () => { controller.close(); await h.close() })
   const path = resolve(h.directory, 'validation.txt')
@@ -206,7 +208,7 @@ it.each([false, true])('checks project evidence after an AGY disconnect without 
   } }, { async run(_, input, _schema, _signal, _config, session) {
     const ctx = JSON.parse(input)
     if (ctx.source === 'delivery.decision') return reply({ control: 'deliver', reply: '已完成', questions: [] })
-    expect(session).toBeUndefined()
+    expect(session).toMatchObject({ purpose: 'master_readonly', network_access: false, read_only: true })
     expect(ctx.recovery).toMatchObject({ tool_records_complete: true, error_class: 'transient',
       side_effects: commands ? 'external_or_unknown' : 'none' })
     expect(ctx.available_controls).toEqual(commands ? [] : ['resume_stalled'])
@@ -220,16 +222,16 @@ it.each([false, true])('checks project evidence after an AGY disconnect without 
       expect(ctx.after_inspection).toBeUndefined()
     }
     if (!seen.length) return reply({ response: { action: 'project_read', path: '../outside', start_line: 1, lines: 2 } })
-    // The same native thread only receives the new receipt after each probe.
-    const offset = ctx.native_context_delta?.results?.['/inspection_results']?.offset ?? 0
+    // The explicitly text-only API sees the two distinct receipts.
+    const offset = seen.length - 1
     if (offset === 0) {
       expect(seen[0].result.error).toBe('project_probe_denied')
       return reply({ response: { action: 'project_read', path: 'validation.txt', start_line: 1, lines: 2 } })
     }
     expect(offset).toBe(1)
-    checks.push(seen[0].result.content)
+    checks.push(seen[1].result.content)
     return reply({ response: { ...resume(ctx.available_controls), reply: '核查完成', questions: [] } })
-  } })
+  } }, true)
   await h.effects.idle()
   expect(checks, JSON.stringify(h.events().find(e => e.type === 'orchestrator.notice_failed'))).toEqual(['missing field: local_evidence'])
   expect(readFileSync(h.path, 'utf8')).toBe('missing field: local_evidence')

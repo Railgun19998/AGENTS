@@ -13,8 +13,13 @@ export const structuredInput = (name: string) => !!imageTypes[extname(name).toLo
 
 export function attachmentUtf8(data: Buffer): string {
   if (data.length > MAX_TEXT_BYTES) throw new ClusterError(400, 'attachment_text_size', '文本文件不能超过 256 KiB，请拆分后读取。')
+  return decodeUtf8(data)
+}
+
+/** Project readers validate an independently bounded input. Uploads always use attachmentUtf8. */
+export function decodeUtf8(data: Buffer, preserveBOM = false): string {
   let text: string
-  try { text = new TextDecoder('utf-8', { fatal: true }).decode(data) }
+  try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: preserveBOM }).decode(data) }
   catch { throw new ClusterError(400, 'attachment_encoding', '文本文件需要 UTF-8 编码，请转换后读取。') }
   if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text)) throw new ClusterError(400, 'attachment_binary', '文件包含二进制内容，不能按文本读取。')
   return text

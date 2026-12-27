@@ -232,7 +232,7 @@ The isolated Windows host uses `TaskSteering` (`src/cluster/steering.ts`) to reg
 
 Ordinary chat sets `no_subagents` to exclude uncontrolled native dispatch. Codex disables built-in multi-agent tools. The Codex adapter exposes only authorized investigation functions as dynamic tools. It rejects stale `delegate_agent` calls, including on resumed threads. Claude denies Agent/Task and team tools separately. AGY uses scoped profiles and ACP permission checks. DSH/API filter delegation definitions and reject those calls before execution. Project and global configuration are preserved.
 
-The invocation's investigation route selects one transport for each authorized operation. Planning, revisions, task discussions, meeting contributions and consultations can use restricted project functions or individual host actions for missing capabilities. Codex uses isolated dynamic tools, Claude and AGY use a per-invocation MCP relay, DSH binds its registry to a scoped IPC request, and compatible APIs use tool-role messages. History, attachment originals, page selection and meeting tests remain host operations. Denials never enable a retry on another transport. Diagnostics, self-checks, risk reviews, memory, report-only and original-thread answer paths receive no additional delegation authority.
+Each invocation binds one provider per authorized operation before constructing prompts, schemas and session identity. In read-only planning, revisions, task discussions, meetings and consultations, AGY uses native read_file. Claude uses permission-gated Read, exact-path Glob and single-file Grep. DSH registers its own read, glob and grep and asks the parent for permission over IPC. On local Windows, an explicit investigation grant adds single-operation read-only commands. Codex isolated threads expose readonly_command through the sandboxed App Server command/exec interface. Claude routes approved commands through Bash with stdio input replacement. DSH uses its pwsh plugin with the read-only ACL runner. AGY run_command remains unavailable. Neither dynamic tools nor MCP supply host implementations of the four project file operations to CLI runtimes. A missing capability stays unavailable. Only API runtimes use managed project functions or explicitly configured text actions for these operations. History, authorized original snapshots, public web, user questions and meeting tests retain their separate scopes. No role gains delegation rights.
 
 New formal grants record delegation as disabled. Older approvals and environment variables cannot restore the removed Codex tool. Historical child reservations block conflicting reuse or delivery until exits are confirmed. Native context deltas, input references and read receipts are scoped to confirmed deliveries. Historical parent and child counters remain distinct.
 
@@ -571,9 +571,10 @@ AGY text sessions include the requested JSON Schema in their instructions and us
 | `src/cluster/master-questions.ts` | Task-owned controller prompts, committed responses, expiration and continuation through the task inbox for a previously submitted report |
 | `src/executor/adapters/user-questions.ts`, `request-input.ts`, `agy-elicitation.ts` | Answer validation, question-only function definitions, ACP form negotiation and typed replies |
 | `src/client/question-form.tsx` | Shared single-choice, multiple-choice and text entry for tasks and ordinary conversations |
-| `src/cluster/investigation-tools.ts`, `investigation-routing.ts` | Per-operation project and web permissions, function definitions, fallback actions, thread-local receipts and shared budgets |
+| `src/cluster/readonly-command.ts` | Single-operation grammar, project checks, frozen file sets and fixed native arguments for explicitly authorized Windows investigations |
+| `src/cluster/investigation-tools.ts`, `investigation-routing.ts` | Runtime and permission gates, API function or explicit text protocol, bounded evidence and missing operations |
 | `src/cluster/native-delegation.ts`, `child-records.ts` | Disabled delegation snapshots, outstanding exit checks and owner-scoped historical receipts |
-| `src/executor/adapters/codex-tools.ts`, `investigation-mcp.ts` | Isolated Codex investigation functions, per-invocation stdio relay for AGY and Claude |
+| `src/executor/adapters/codex-tools.ts`, `investigation-mcp.ts` | Isolated Codex functions and scoped MCP for separately authorized operations only |
 | `src/client/native-children.tsx` | Expandable child evidence grouped by parent and attempt |
 | `src/client/plan-step-details.tsx` | Read-only plan step and acceptance text layout without changes to the approved snapshot |
 | `src/client/plan-timers.tsx` | Host-reported work time and live revision elapsed time, displayed in whole minutes after the first minute |
@@ -726,11 +727,16 @@ AGY text sessions include the requested JSON Schema in their instructions and us
 | `src/cluster/runtime-pool.ts` | Native transport leases |
 | `src/executor/adapters/agy-schema.ts` | AGY schema compatibility |
 | `src/executor/adapters/agy-tool-policy.ts` | Restricted AGY tool profiles and explicit MCP server references |
+| `src/executor/adapters/agy-read-evidence.ts` | Verify AGY terminal content and distinguish display byte slices from source line coverage |
+| `src/executor/adapters/claude-planning-read.ts` | Claude stdio single-use approvals, fixed Bash input replacement, parameter checks and file locks |
+| `src/executor/adapters/api-file-search.ts` | Scoped API discovery, search and continuation validation |
+| `src/executor/adapters/dsh-command.ts` | Scoped DSH pwsh registration and foreground read-only Windows ACL runner checks |
+| `src/executor/adapters/dsh-files.ts` | DSH plugin registration, scoped native execution and worker permission leases |
 | `src/executor/adapters/agy-planning-read.ts` | Select isolated native AGY reads, correlate single-use approvals and release Windows file locks |
 | `src/executor/adapters/agy-tool-receipts.ts` | Bind AGY ACP frames to one authorized MCP call and its result inside the current session, turn and attempt |
 | `src/cluster/working-version.ts`, `handoff-history.ts` | Check interrupted editor versions and historical handoff evidence before resumption |
 | `src/executor/adapters/resident-cli.ts` | Resident CLI lifecycle |
-| `src/cluster/planning-probe.ts` | Guarded ordinary-file discovery, shared attachment conversion/import and extracted-text search; snapshots enter existing task-scoped attachment batches, without native commands or project writes |
+| `src/cluster/planning-probe.ts` | API file queries, versioned UTF-8 pages, scoped original snapshots and independent native file authorization |
 | `src/cluster/planning-web.ts` | Host-selected bounded public search for planning, with anonymous requests and fixed endpoint policy |
 | `src/cluster/planning-error.ts` | Bounded redacted planning diagnostics with phase, causes and schema issues |
 | `src/cluster/project-environment.ts` | Existing Conda / Docker environment discovery and validation against the selected project directory |
@@ -996,7 +1002,15 @@ AGY text sessions include the requested JSON Schema in their instructions and us
 | `tests/agy-worker-followup.spec.ts` | Real dispatcher/chat diagnostic persistence and private-field exclusion, native chat errors, exact worker blockers, duplicate-reference mixed-report budgets, current-plan identity deduplication and original retention |
 | `tests/agy-schema.spec.ts` | AGY schema compatibility |
 | `tests/agy-tool-policy.spec.ts` | AGY tool isolation |
-| `tests/agy-planning-native-read.spec.ts` | Native planning file reads, directory and content checks, shared budgets, single-use approvals and cleanup |
+| `tests/api-file-pages.spec.ts` | File paging, complete reconstruction, message identity and API resource boundaries |
+| `tests/readonly-command.spec.ts` | Investigation scopes, command syntax, path and content checks, revocation and cancellation |
+| `tests/claude-planning-read.spec.ts` | Claude approval correlation, scope and optional real binary loopback |
+| `tests/dsh-native-files.spec.ts` | Native DSH file plugins, IPC, scoped searches and terminal coverage |
+| `tests/dsh-files-independent.spec.ts` | Independent DSH registration, content and permission checks |
+| `tests/native-files-acceptance.spec.ts` | Independent runtime routing, context isolation and native denial evidence |
+| `tests/native-files-api-independent.spec.ts` | Independent API authorization, invalid ranges and rejected actions |
+| `tests/fixtures/file-api.ts` | Explicit text-only API fixture for orchestrated file interactions |
+| `tests/agy-planning-native-read.spec.ts` | Native read coverage, historical budget reproduction, content validation, single-use approvals and cleanup |
 | `tests/agy-audit-independent.spec.ts` | Independent formal AGY read, recovery, delivery, cancellation and reassignment checks through the MCP relay |
 | `tests/working-version.spec.ts`, `handoff-history.spec.ts`, `handoff-preflight.spec.ts` | Interrupted file edits, handoff review and preflight recovery limits |
 | `tests/handoff-reference.spec.ts` | Inherited inputs, reference-only conflicts, candidate correction, approvals and checks before launch or resumption |

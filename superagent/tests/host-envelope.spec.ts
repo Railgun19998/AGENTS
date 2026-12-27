@@ -1,3 +1,4 @@
+import { PlanningProbe } from '../src/cluster/planning-probe.ts'
 /** All wrapper orders share one host envelope; business response fields keep their own meaning. */
 import { afterEach, expect, it, vi } from 'vitest'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -52,7 +53,11 @@ it.each(orders)('composes %s without confusing business response, while preservi
 })
 it('keeps the probe receipt across an intermediate message only within the same host turn', async () => {
   const execute = vi.fn(async () => ({ content: 'actual field name' }))
-  const probe = { capability: { enabled: true }, execute } as unknown as import('../src/cluster/planning-probe.ts').PlanningProbe
+  const directory = mkdtempSync(join(tmpdir(), 'envelope-'))
+  cleanup.push(() => { rmSync(directory, { recursive: true, force: true }); vi.unstubAllEnvs() })
+  vi.stubEnv('CLUSTER_NO_FUNCTION_MODELS', '["local_api:fixture"]')
+  const probe = new PlanningProbe(directory, () => {}, new AbortController().signal)
+  probe.execute = execute
   const inputs: any[] = []
   const adapter = visibleReasoner(inspectionReasoner({ async run(_role, input) {
     inputs.push(JSON.parse(input))
@@ -62,7 +67,8 @@ it('keeps the probe receipt across an intermediate message only within the same 
     return { output: { response }, thread_id: 'thread', turn_id: 'turn' }
   } }, probe, undefined))
   for (const input_id of ['input', 'next']) await adapter.run('orchestrator', '{}', business, new AbortController().signal,
-    { ...config, input_id, visible_output: { input_id, emit() {} } })
+    { ...config, agent: { ...config.agent, runtime: 'local_api', model: 'fixture' }, input_id, visible_output: { input_id, emit() {} } },
+    { directory, purpose: 'master_readonly', read_only: true, network_access: false, event() {}, request: async () => ({}) })
   expect(execute).toHaveBeenCalledOnce()
   expect(inputs.map(v => v.inspection_results.length)).toEqual([0, 1, 1, 0])
   expect(inputs[2].inspection_results[0].result.content).toBe('actual field name')

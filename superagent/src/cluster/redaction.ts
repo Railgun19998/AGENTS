@@ -5,6 +5,8 @@ export interface RedactionOptions {
   maxLength?: number
   maxArrayItems?: number
   maxDepth?: number
+  /** Preserve CRLF and equivalent JSON spacing in guarded, paginated file replies. */
+  preserveLayout?: boolean
   /** Additional private fields, such as reasoning in ordinary task logs. */
   omitKeys?: readonly string[]
 }
@@ -30,10 +32,15 @@ export function redactValue(value: unknown, options: RedactionOptions = {}): unk
     for (const secret of secrets) text = text.replaceAll(secret, REDACTED)
     return text
   }
-  const clean = (text: string): string => {
+  const clean = (text: string, preserve = options.preserveLayout): string => {
     // Match both the original and control-free form of a known value.
     text = replaceKnown(text)
-    text = text.replace(CONTROLS, '')
+    // Retaining CR at a page boundary must not allow it to split a credential.
+    if (preserve && text.includes('\r')) {
+      const plain = text.replace(CONTROLS, ''), checked = clean(plain, false)
+      if (plain !== checked) return checked
+    }
+    text = text.replace(preserve ? /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g : CONTROLS, '')
     for (const secret of secrets) {
       const normalized = secret.replace(CONTROLS, '')
       if (normalized) text = text.replaceAll(normalized, REDACTED)
@@ -78,7 +85,11 @@ export function redactValue(value: unknown, options: RedactionOptions = {}): unk
         // An object assigned to a sensitive diagnostic field is private as a whole.
         if (/(?:encrypted_?content|api.?key|password|passwd|secret|token|authorization|cookie|密码|密钥)["']?\s*[=:：]\s*$/i.test(prefix))
           result += clean(prefix + REDACTED)
-        else result += clean(prefix) + JSON.stringify(visit(parsed, depth + 1))
+        else {
+          const redacted = JSON.stringify(visit(parsed, depth + 1))
+          const span = text.slice(start, end + 1)
+          result += clean(prefix) + (options.preserveLayout && redacted === JSON.stringify(parsed) && clean(span) === span ? span : redacted)
+        }
         from = end + 1; start = end
       }
       return (result + clean(text.slice(from))).slice(0, maxLength)

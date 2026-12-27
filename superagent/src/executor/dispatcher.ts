@@ -24,6 +24,7 @@ import { runtimeEntry } from '../cluster/runtime-entry.ts'
 import { TaskMemory } from '../cluster/memory.ts'
 import { assertWorkerResumeBinding, persistentReasoner, WorkerResumeBindingError } from '../cluster/runtime-session.ts'
 import { workerContextReasoner } from '../cluster/worker-context.ts'
+import { canGuardAgyRead } from './adapters/agy-planning-read.ts'
 import { bindProjectCompatibility } from '../cluster/investigation-routing.ts'
 import { WorkerPeers } from '../cluster/worker-peers.ts'
 import { answerFromWorker } from '../cluster/peer-answer.ts'
@@ -84,13 +85,17 @@ export function workerBinding(store: Store, group: TaskGroup, ticket: Ticket, st
 function workerSession(group: TaskGroup, step: PlanStep, envelope: ExecutionEnvelope,
   binding?: import('../cluster/model.ts').ExecutionBinding) {
   const read_only = envelope.tools.includes('native-read-only')
-  return { directory: envelope.working_directory, environment: envelope.environment, read_only, formal_worker: true as const,
+  const scope = { directory: envelope.working_directory, environment: envelope.environment, read_only, formal_worker: true as const,
     delegation_policy: binding?.native_delegation,
-    ...binding?.native_delegation && binding.configuration.agent.runtime === 'antigravity_cli' && group.project_id &&
-      (read_only || envelope.permission_mode === 'full') && (!envelope.environment || envelope.environment.kind === 'local') &&
-      process.env.CLUSTER_INVESTIGATION_TOOLS !== '0' ? { agy_search: true as const } : {},
     network_access: envelope.network_access ?? false,
     permission_mode: independentVerification(step) && read_only && envelope.permission_mode === 'full' ? 'ask' as const : envelope.permission_mode }
+  // A preflight reconstructs only the profile identity. It owns no approval callback or file handle.
+  const runtime = binding?.configuration.agent.runtime
+  const preview_read_policy = !group.project_id || scope.environment?.kind === 'docker' || scope.permission_mode === 'full' ? undefined
+    : runtime === 'dsh' ? 'dsh' as const : runtime === 'antigravity_cli' && process.env.CLUSTER_INVESTIGATION_TOOLS !== '0' &&
+      canGuardAgyRead(scope)
+      ? 'agy' as const : undefined
+  return { ...scope, preview_read_policy }
 }
 
 // A failed binding check can only attest to non-submission before the very first adapter call.
@@ -225,7 +230,7 @@ export class NativeDispatcher {
     this.fileReview = observeDeliveryFiles(store)
     this.adapters = adapters ?? { codex_app_server: new CodexReasoner(),
       antigravity_cli: new NativeCli('antigravity_cli'), claude_cli: new NativeCli('claude_cli'),
-      provider_api: new ProviderReasoner({ apiKey: runtime => this.settings.providerKey(runtime) }),
+      provider_api: new ProviderReasoner({ apiKey: runtime => this.settings.providerKey(runtime), providerSecrets: () => this.settings.providerSecrets() }),
       dsh: DshExecutor.approved({ apiKey: runtime => this.settings.providerKey(runtime),
         sessionsDirectory: join(dirname(String(store.db.prepare('PRAGMA database_list').get()!.file)), 'dsh-sessions') }) }
     this.adapters = Object.fromEntries(Object.entries(this.adapters).map(([id, adapter]) => [id, adapter && meteredReasoner(store, adapter)]))
@@ -1187,8 +1192,25 @@ export class NativeDispatcher {
         ? new AgyNativeImageCapture() : undefined
       const budget = clock = executionClock(configuration.agent.runtime)
       const execution = AbortSignal.any([abort.signal, budget.signal])
-      const session: NativeSession = { scope_id, ...binding.session,
-        activity: budget.activity, assertWork: budget.assertWork,
+      const checkProjectGrant = () => {
+        const current = this.store.cluster.groups.get(group.id), attempt = this.current(ticketId, assignmentId)
+        const project = group.project_id ? this.store.cluster.projects.get(group.project_id) : undefined
+        // The engine validates retained, still-running assignments against both approved scopes.
+        const retained = current?.continuity?.[ticketId]
+        const sameGrant = current?.grant_id === group.grant_id && current?.envelope_id === group.envelope_id
+        if (this.closed || execution.aborted || !attempt || current?.deleted_at || current?.owner !== group.owner ||
+          current.project_id !== group.project_id || !sameGrant && (retained?.grant_id !== group.grant_id || retained?.envelope_id !== group.envelope_id) ||
+          group.project_id && (!project || project.deleted_at || project.owner !== group.owner ||
+            !project.working_directory || canonical(project.working_directory) !== root ||
+            digest(project.environment ?? { kind: 'local' }) !== digest(envelope.environment ?? { kind: 'local' })))
+          throw new Error('工作项项目读取授权已失效。')
+      }
+      const { preview_read_policy, ...approvedSession } = binding.session
+      const session: NativeSession = { scope_id, ...approvedSession,
+        activity: budget.activity, assertWork() {
+          budget.assertWork()
+          if (isApiRuntime(configuration.agent.runtime)) checkProjectGrant()
+        },
         ...(isApiRuntime(configuration.agent.runtime) || configuration.agent.runtime === 'dsh' ? { worker_tools: { scope_id } } : {}),
         submission: stage => audit.submission(stage),
         effective_plan: group.memory_boundary === undefined ? undefined : envelope.plan_hash,
@@ -1216,13 +1238,8 @@ export class NativeDispatcher {
           if ((answer as { decision?: string } | undefined)?.decision === 'accept') files?.event('tool.approval', { method, ...params })
           return answer
         } }
-      if (isApiRuntime(configuration.agent.runtime) || session.agy_search) bindProjectCompatibility(this.store, group, session, configuration,
-        execution, this.settings.providerSecrets(), () => {
-          const current = this.store.cluster.groups.get(group.id), attempt = this.current(ticketId, assignmentId)
-          if (this.closed || execution.aborted || !attempt || current?.deleted_at || current?.owner !== group.owner ||
-            current.project_id !== group.project_id || current.grant_id !== group.grant_id || current.envelope_id !== group.envelope_id)
-            throw new Error('工作项项目读取授权已失效。')
-        })
+      bindProjectCompatibility(this.store, group, session, configuration,
+        execution, this.settings.providerSecrets(), checkProjectGrant)
       files = observeFileChanges(this.store, group.id, group.owner, session, this.activeScratchDirs, verifying)
       if (verifying) {
         monitor = monitorInputs(envelope.working_directory, [...references, ...inputs], handoff)
