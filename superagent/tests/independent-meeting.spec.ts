@@ -643,7 +643,10 @@ it('A4 limits meeting feedback to six facts and never promotes untrusted fields 
   await h.effects.idle('meeting')
   expect(h.master.mock.calls.map(c => c[0])).toEqual(['orchestrator', 'orchestrator', 'orchestrator'])
   const raw = h.master.mock.calls[2]![1]
-  const { correction, instruction } = JSON.parse(raw)
+  const { correction, instruction, plan_rules } = JSON.parse(raw)
+  expect(plan_rules).toBe(JSON.parse(h.master.mock.calls[1]![1]).instruction)
+  expect(plan_rules).toContain('role=verifier')
+  expect(plan_rules).toContain('project.working_directory')
   expect(correction.problem.match(/part_[0-9]/g)).toEqual(steps.slice(0, 6).map(step => step.id))
   expect(correction.problem).toContain('另有 2 项已省略')
   expect(correction.problem).toContain('title')

@@ -56,12 +56,16 @@ function normalizeRelease<T extends { release_after_verification?: string[] }>(s
   for (const step of steps) if (!step.release_after_verification?.length) delete step.release_after_verification
   return steps
 }
+// Zod refinements alone are invisible to structured generation. Keep the wire and host
+// patterns identical, including Unicode aliases and the full port range (1..65535).
+const resourceKey = /^((db|device):[\p{L}\p{N}_.-]+|port:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))$/u
+const exclusiveResource = text(100).toLowerCase().refine(key => resourceKey.test(key),
+  planConstraint('独占资源须用 db:别名、device:别名或 port:端口号，不可包含连接凭据'))
+  .meta({ pattern: resourceKey.source, description: 'db:course、device:android-emulator、port:8080（1–65535）' })
 const planFields = z.object({ expected_version: version, ...business.partial().shape, steps: z.array(z.object({
   phase: text(120).optional(), id: text(64).regex(/^[a-zA-Z0-9_-]+$/), role: AgentRoleSchema, agent_id: text(100).optional(), title: text(300), acceptance: text(4000),
   duty: z.literal('document').optional(),
-  exclusive_resources: z.array(text(100).toLowerCase().refine(key =>
-    /^(?:db|device):[\p{L}\p{N}_.-]+$/u.test(key) || /^port:[1-9]\d{0,4}$/.test(key) && Number(key.slice(5)) <= 65535,
-  planConstraint('独占资源须用 db:别名、device:别名或 port:端口号，不可包含连接凭据'))).max(24).optional(),
+  exclusive_resources: z.array(exclusiveResource).max(24).optional(),
   depends_on: z.array(text(64)).max(50),
   acceptance_items: z.array(acceptanceItem).max(100).optional(),
   requires_acceptance: z.array(acceptanceId).max(100).optional(),

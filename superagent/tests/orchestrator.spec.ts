@@ -79,10 +79,14 @@ it('rejects full permissions combined with offline chat before the native runtim
   expect(run).not.toHaveBeenCalled()
 })
 
-it('allows only file reads and user questions for local offline AGY chat and legacy agent goals', async () => {
+it.each(['unbound', 'bound'] as const)('scopes local offline AGY chat and legacy agent tools to the %s project', async binding => {
   const cli = vi.spyOn(NativeCli.prototype, 'run').mockImplementation(async () => result({ title: '核查', reply: '已阅读' }))
   try {
     host = clusterHost()
+    vi.stubEnv('USERPROFILE', host.store.cluster.attachments.inputRoot)
+    vi.stubEnv('CLUSTER_INVESTIGATION_TOOLS', '1')
+    if (binding === 'bound') host.store.cluster.projects.save({ ...host.store.cluster.projects.get('fixture-project')!,
+      working_directory: resolve('tests/fixtures') })
     const settings = new ClusterSettings(host.store)
     const { id, version, ...fields } = settings.read().agents.find(a => a.id === 'orchestrator')!
     settings.saveAgent(id, { ...fields, runtime: 'antigravity_cli', expected_version: version }, owner('agy'))
@@ -96,7 +100,13 @@ it('allows only file reads and user questions for local offline AGY chat and leg
       expect(JSON.parse(raw)).toMatchObject({ network_access: false, read_only: true })
       expect(session).toMatchObject({ network_access: false, read_only: true, no_subagents: true })
       const tools = agyTools(session!, configuration)
-      expect(tools).toEqual(['read_file', 'ask_question'])
+      if (binding === 'bound' && process.platform === 'win32') {
+        expect(session!.agy_read).toBeTypeOf('function')
+        expect(tools).toEqual(['read_file', 'ask_question'])
+      } else {
+        expect(session!.agy_read).toBeUndefined()
+        expect(tools).toEqual(['finish', 'ask_question'])
+      }
       const profile = agyProfile('offline-chat', tools, '')
       expect(profile).toContain('commandExecutionPolicy: off')
       expect(profile).not.toMatch(/shell|pwsh|run_command|command_status|send_command_input|search_web|read_url_content|edit_file|write_to_file/)
@@ -107,7 +117,7 @@ it('allows only file reads and user questions for local offline AGY chat and leg
           .resolves.toEqual({ decision: 'decline' })
       }
     }
-  } finally { cli.mockRestore() }
+  } finally { cli.mockRestore(); vi.unstubAllEnvs() }
 })
 
 it('keeps task discussions and planner invitations offline even before an envelope exists', async () => {

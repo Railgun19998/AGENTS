@@ -104,6 +104,46 @@ it('omits sensitive names and contents while keeping unsupported file metadata d
   expect(listed).not.toContain('hidden-marker')
   expect(await probe.execute(search('hidden-marker'))).toMatchObject({ matches: [] })
 })
+it('reads JSON test statuses in nested cases without changing the evidence or command checks', async () => {
+  const { root, probe } = fixture()
+  const path = join(root, 'results.json')
+  const text = JSON.stringify({ runs: [{ suite: 'quote " and braces { }', cases: {
+    test_authorization: 'passed', 'tests.test_api_v1::test_denies_requests_without_authorization': 'failed',
+  } }] }, null, 2)
+  writeFileSync(path, text)
+  expect(await probe.execute({ ...read('results.json'), lines: 50 })).toMatchObject({ content: text })
+  expect(probe.apiText(path).text).toBe(text)
+  if (process.platform === 'win32') {
+    const lock = probe.authorizeNativeText(path, 1)
+    try { expect(lock.validate()).toBe(true) } finally { lock.close() }
+  }
+  expect(() => probe.checkCommandText(text)).toThrow()
+  const protectedProbe = new PlanningProbe(root, () => {}, new AbortController().signal, ['test_authorization'])
+  expect(await protectedProbe.execute(read('results.json'))).toEqual({ error: 'project_probe_denied' })
+})
+it('keeps real authorization fields, mixed files, duplicates, malformed inputs and non-case statuses blocked', async () => {
+  const { root, probe } = fixture()
+  const ok = '"cases":{"test_authorization":"passed"}'
+  const rejected = [
+    '{"test_authorization":"passed"}', '{"cases":{"authorization":"passed"}}',
+    '{"cases":{"test_authorization":"not-a-status"}}', '{"cases":{"test_authorization":"passed-invalid"}}',
+    '{"cases":[{"test_authorization":"failed"}]}', '{"cases":{"nested":{"test_authorization":"failed"}}}',
+    '{"cases":{"test_authorization":"private","test_authorization":"passed"}}',
+    '{"cases":{"test_authorization":"passed","test_authorization":"failed"}}',
+    '{"cases":{"test_authorization":"passed"},"ca\\u0073es":{}}',
+    '{"cases":{"test_authorization":"passed"}', '{"cases":{"test_authorization":"passed"}} trailing text',
+    '{' + ok + ',"request":{"AuThOrIzAtIoN":"private"}}', '{' + ok + ',"auth\\u006frization":"private"}',
+    '{' + ok + ',"request":{"api_key":"private"}}', '{' + ok + ',"token":"Bearer abcdefgh12345"}',
+    '{"password":"private",' + ok + '}', '{' + ok + ',"comment":"authorization: private"}',
+  ]
+  for (const [i, text] of [...rejected, '{' + ok + '}'].entries()) {
+    const name = i === rejected.length ? 'report.txt' : 'report-' + i + '.json'
+    const path = join(root, name)
+    writeFileSync(path, text)
+    expect(await probe.execute(read(name)), name).toEqual({ error: 'project_probe_denied' })
+    if (process.platform === 'win32') expect(() => probe.authorizeNativeText(path, 1).close(), name).toThrow()
+  }
+})
 it('denies junctions/symlinks, including links within the project, and hardlinked files', async () => {
   const { directory, root, probe } = fixture()
   symlinkSync(directory, join(root, 'escape'), process.platform === 'win32' ? 'junction' : 'dir')

@@ -8,7 +8,7 @@ import { contextPlan, formalPlan, executionTeam } from '../src/cluster/formal-pl
 import { correctionProblem, isPlanCorrectionError, parsePlanInput } from '../src/cluster/plan-correction.ts'
 import { ClusterError } from '../src/cluster/model.ts'
 import { planningError } from '../src/cluster/planning-error.ts'
-import { FormalOutputSchema, GeneratedPlanSchema, MeetingPlanSchema, PlanSchema } from '../src/cluster/schema.ts'
+import { FormalOutputSchema, GeneratedPlanSchema, MeetingPlanSchema, PlanSchema, RevisionOutputSchema } from '../src/cluster/schema.ts'
 import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
 
 const build = { id: 'make', role: 'executor', agent_id: 'executor', title: '增加导出按钮', acceptance: '输出示例 CSV',
@@ -219,6 +219,32 @@ it('retains host-defined field constraints without leaking invalid resource name
   expect(text).not.toMatch(/custom|private connection/)
 })
 
+it('exposes resource examples and the same alias and port constraints to planning, revision and meeting models', () => {
+  for (const schema of [FormalOutputSchema, RevisionOutputSchema, MeetingPlanSchema]) {
+    const node = codexChatSchema(z.toJSONSchema(schema)).properties.steps.items.properties.exclusive_resources.anyOf[0].items
+    for (const example of ['db:course', 'device:android-emulator', 'port:8080']) expect(node.description).toContain(example)
+    const pattern = new RegExp(node.pattern, 'u')
+    const valid = ['db:课程_2.0', 'device:android-emulator', 'port:1', 'port:65535']
+    const invalid = ['android-emulator', 'db:x/y', 'device:', 'port:0', 'port:01', 'port:65536', 'port:100000']
+    for (const key of [...valid, ...invalid]) {
+      expect(pattern.test(key)).toBe(valid.includes(key))
+      expect(GeneratedPlanSchema.safeParse({ ...plan, steps: [{ ...build, exclusive_resources: [key] }] }).success).toBe(valid.includes(key))
+    }
+  }
+})
+
+it('includes later acceptance failures in both correction budgets even after many resource failures', () => {
+  const steps = [{ ...build, exclusive_resources: Array(24).fill('untrusted-value'), acceptance_items: [offline] }]
+  const error = GeneratedPlanSchema.safeParse({ ...plan, steps }).error!
+  for (const cap of [6, 12] as const) {
+    const hint = correctionProblem(error, [], cap)
+    expect(hint).toContain('exclusive_resources[0]')
+    expect(hint).toContain('acceptance_items 只有独立验收步骤可声明验收场景')
+    expect(hint).toContain('另有 ' + (25 - cap) + ' 项已省略')
+    expect(hint).not.toContain('untrusted-value')
+  }
+})
+
 it('retains separate protected outputs even when both producer IDs need redaction', () => {
   const steps = ['sk-fake-value', 'known-mask'].map((id, i) => ({ ...build, id, output_files: ['ui/' + i] }))
   const verifier = { ...review, depends_on: steps.map(s => s.id), input_files: [], write_paths: ['ui'] }
@@ -345,6 +371,14 @@ it.each(['report', 'deliverable', 'rejected'])('corrects verifier files once wit
   expect(initial.instruction).toContain('独立验收不得改被验收文件，output_files 固定 []')
   expect(initial.instruction).not.toContain('若属正式交付')
   expect(correction.purpose).toBe('plan_correction')
+  expect(correction.plan_rules).toBe(initial.instruction)
+  expect(correction.plan_rules).toContain('available_agents')
+  expect(correction.plan_rules).toContain('role=verifier')
+  expect(correction.plan_rules).toContain('文件冲突用 write_paths')
+  for (const field of ['execution_instruction', 'history_reference_instruction', 'delivery_instruction', 'title_instruction'])
+    expect(correction[field]).toBe(initial[field])
+  expect(correction.execution_instruction).toContain('project.working_directory')
+  expect(correction.instruction).toContain('禁止调用工具')
   expect(retry![5]).toBeUndefined()
   expect(correction.network_access).toBe(false)
   expect(correction.rejected_plan.steps).toEqual(bad.steps)

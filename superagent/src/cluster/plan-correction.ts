@@ -86,7 +86,8 @@ export function correctionProblem(error: unknown, secrets: string[], limit: 6 | 
   }
   if (!(error instanceof z.ZodError)) return 'plan_error'
   const origin = origins.get(error)
-  const groups = new Map<string, string[]>()
+  const selected: { group: string; line: string; first: boolean }[] = []
+  const fields = new Set<string>()
   const seen = new Set<string>()
   const counted = new Set<NonNullable<ReturnType<typeof issueEvidence>>>()
   let omitted = 0
@@ -107,11 +108,25 @@ export function correctionProblem(error: unknown, secrets: string[], limit: 6 | 
       const key = group + '\n' + line
       if (seen.has(key)) continue
       seen.add(key)
-      if (seen.size > limit) { omitted++; continue }
-      const lines = groups.get(group) ?? []
-      lines.push(line)
-      groups.set(group, lines)
+      // Many invalid resources can otherwise use the whole budget before the
+      // first dependency or acceptance error. Keep one example per field first.
+      const field = (fact.field ?? path).replace(/\[\d+\]/g, '[]')
+      const first = !fields.has(field)
+      if (selected.length === limit) {
+        omitted++
+        if (!first || fields.size === limit) continue
+        const replace = selected.findLastIndex(item => !item.first)
+        selected.splice(replace, 1)
+      }
+      fields.add(field)
+      selected.push({ group, line, first })
     }
+  }
+  const groups = new Map<string, string[]>()
+  for (const { group, line } of selected) {
+    const lines = groups.get(group) ?? []
+    lines.push(line)
+    groups.set(group, lines)
   }
   const text = Array.from(groups, ([group, lines]) => [group, ...lines].join('\n'))
   if (omitted) text.push('另有 ' + omitted + ' 项已省略')

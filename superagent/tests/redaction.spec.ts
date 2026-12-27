@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
+import { z } from 'zod'
 import { redactText, redactValue } from '../src/cluster/redaction.ts'
 import { planningError } from '../src/cluster/planning-error.ts'
 
@@ -136,4 +137,21 @@ it('preserves the planning diagnostic limits and applies the shared rules to cau
   expect(result.diagnostic.message).toHaveLength(1600)
   expect(result.diagnostic.causes).toEqual([{ name: 'Error', code: 'E_CUSTOM', message: '密码："[REDACTED]" [REDACTED]' }])
   expect(result.reason).not.toContain('environment-credential')
+})
+
+it('keeps the initial validation hint private and bounded even when correction fails at runtime', () => {
+  const rejected = new z.ZodError([{ code: 'unrecognized_keys', keys: ['private-field'], path: ['steps', 0],
+    message: 'private-field' }])
+  Object.defineProperty(rejected, 'message', { get: () => { throw new Error('must not read aggregate') } })
+  const first = planningError(rejected, 'output').diagnostic
+  const runtime = planningError(new Error('AGY 调用失败', { cause: rejected }), 'runtime', undefined, [], first)
+  expect(runtime.diagnostic.initial_failure).toContain('steps.0 存在 1 个未定义字段')
+  expect(runtime.diagnostic.causes[0]?.name).toBe('ZodError')
+  expect(JSON.stringify(runtime)).not.toContain('private-field')
+  const firstBusiness = planningError(new Error('known-secret ' + 'x'.repeat(500)), 'save').diagnostic
+  const short = new z.ZodError([0, 1].map(index => ({ code: 'custom', path: ['steps', index, 'write_paths'], message: 'known-secret' })))
+  const grouped = planningError(short, 'output', undefined, ['known-secret'], firstBusiness)
+  expect(grouped.reason).toContain('写入范围声明错误 2 项')
+  expect(grouped.diagnostic.initial_failure).toHaveLength(320)
+  expect(JSON.stringify(grouped)).not.toContain('known-secret')
 })

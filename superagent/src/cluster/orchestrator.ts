@@ -1723,7 +1723,7 @@ export class Orchestrator {
   }
   private async run(group: TaskGroup, signal: AbortSignal): Promise<void> {
     const job = group.planning!
-    let corrected = false
+    let firstDiagnostic: PlanningDiagnostic | undefined
     let native: NativeSession | undefined
     let phase: PlanningDiagnostic['phase'] = 'prepare', runtime: RuntimeId | undefined
     const secrets: string[] = []
@@ -1943,13 +1943,17 @@ export class Orchestrator {
         catch (error) {
           if (!isPlanCorrectionError(error)) throw error
           planningLive()
-          corrected = true
+          firstDiagnostic = planningError(error, phase, runtime, secrets).diagnostic
           const issue = correctionProblem(error, secrets)
           // One metered text-only call, with no investigation actions, attachments, or tool session.
           phase = 'runtime'
           const correction = await this.reasonerFor(master.runtime).run('orchestrator', JSON.stringify({
             mode: 'plan', purpose: 'plan_correction', goal: input.goal, feedback: input.feedback, project: input.project,
             available_agents: executionTeam(settings), network_access: input.network_access, validation_error: issue,
+            // Share the original plan contract without restoring tools, live sessions or attachments.
+            plan_rules: input.instruction, execution_instruction: input.execution_instruction,
+            delivery_instruction: input.delivery_instruction, history_reference_instruction: input.history_reference_instruction,
+            title_instruction: input.title_instruction,
             artifact_sources: input.delivery?.artifacts.map(({ id, name, path, agent_id }) => ({ id, name, path, agent_id })),
             ...priorBusiness, ...(job.base_hash ? { revision_instruction: revisionInstruction, previous_plan: prior?.steps, previous_execution: input.previous_execution } : {}),
             rejected_plan: rejectedPlan(result.output, secrets),
@@ -1990,8 +1994,8 @@ export class Orchestrator {
           ...native && native.environment?.kind !== 'docker' ? { directory: native.directory } : {} }, output.blocks, 'reply' in output ? output.reply : ''))
     } catch (error) {
       if (this.closed) return
-      const failure = planningError(error, phase, runtime, secrets)
-      this.engine.failTaskPlanning(group.id, job.id, failure.reason + (corrected && phase !== 'runtime'
+      const failure = planningError(error, phase, runtime, secrets, firstDiagnostic)
+      this.engine.failTaskPlanning(group.id, job.id, failure.reason + (firstDiagnostic && phase !== 'runtime'
         ? ' 定向修正一次后仍未通过，请核对上述问题并补充要求。' : ''), failure.diagnostic)
     } finally { this.conversations.tools.release(job.id) }
   }

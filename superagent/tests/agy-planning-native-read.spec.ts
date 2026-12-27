@@ -4,14 +4,17 @@ import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, sym
 import { join, resolve } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { ReasoningConfiguration } from '../src/cluster/configuration-model.ts'
+import { ClusterSettings } from '../src/cluster/configuration.ts'
 import { routeInvestigation } from '../src/cluster/investigation-routing.ts'
 import { PlanningProbe } from '../src/cluster/planning-probe.ts'
 import { evidenceCollector } from '../src/cluster/meeting-evidence.ts'
 import { agyNative } from '../src/executor/adapters/agy-native.ts'
+import { AgyReasoner } from '../src/executor/adapters/agy-reasoner.ts'
 import { agyPlanningReads } from '../src/executor/adapters/agy-planning-read.ts'
 import { verifyAgyRead } from '../src/executor/adapters/agy-read-evidence.ts'
 import { agyTools } from '../src/executor/adapters/agy-tool-policy.ts'
 import type { NativeSession } from '../src/executor/adapters/native-session.ts'
+import { clusterHost } from './fixtures/cluster.ts'
 
 const roots: string[] = []
 afterEach(() => {
@@ -25,7 +28,7 @@ const config: ReasoningConfiguration = {
   prompt_purpose: 'plan',
 }
 const native = it.runIf(process.platform === 'win32')
-function setup(scenario = 'ok') {
+function setup(scenario = 'ok', purpose = config.prompt_purpose) {
   vi.stubEnv('CLUSTER_INVESTIGATION_TOOLS', '1')
   const cache = resolve('.cache')
   mkdirSync(cache, { recursive: true })
@@ -81,20 +84,21 @@ function setup(scenario = 'ok') {
   }
   const probe = new PlanningProbe(directory, assertWork, signal, ['CONFIDENTIAL-MARKER'])
   const evidence = evidenceCollector('orchestrator', [])
-  const current: ReasoningConfiguration = scenario === 'parallel-limit-discussion' ? { ...config, prompt_purpose: 'task_message' } : config
+  const current: ReasoningConfiguration = { ...config, prompt_purpose: scenario === 'parallel-limit-discussion' ? 'task_message' : purpose }
   const route = routeInvestigation(true, current, scope, probe, undefined, evidence.inspect)
   const session = route.session!, tools = session.investigation_tools!
   const file = join(root, 'permission.txt')
   const permission = () => existsSync(file) ? readFileSync(file, 'utf8') : undefined
   const prompts = () => readFileSync(join(root, 'prompts.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  const options = { directory: join(root, 'rules'), binary: process.execPath,
+    prefix: [resolve('tests/fixtures/agy-planning-read.mjs'), scenario, directory], timeout_ms: 12000 }
   const run = () => agyNative('inspect-project-fixture-092', { type: 'object', properties: { marker: { type: 'string' } } },
-    signal, current, session, { directory: join(root, 'rules'), binary: process.execPath,
-      prefix: [resolve('tests/fixtures/agy-planning-read.mjs'), scenario, directory], timeout_ms: 12000 })
+    signal, current, session, options)
   const privateEvents = () => {
     expect(request).not.toHaveBeenCalled()
     expect(JSON.stringify(events)).not.toMatch(/PRIVATE-LINE-27|CONFIDENTIAL-MARKER|OFF-LIMITS|教材教材|文{20}|entry\.txt|guide\.txt|chapter-[ab]\.txt|notes\.txt|outside\.txt|rawInput|rawOutput|locations|agy-plan-/)
   }
-  return { root, scope, probe, run, route, session, tools, permission, events, privateEvents, evidence, prompts }
+  return { root, scope, probe, run, route, session, tools, permission, events, privateEvents, evidence, prompts, options }
 }
 
 native('selects a single native read entry and never publishes or executes the four host file functions', async () => {
@@ -390,6 +394,52 @@ native.each(['failed-location', 'denied-completion'])('refuses a forged terminal
   expect(h.events.some(e => e.type === 'native.tool' && e.data.status === 'completed')).toBe(false)
   expect(h.evidence.merge()).toEqual([])
   expect(h.tools.receipts?.()).toEqual([])
+  h.privateEvents()
+}, 16000)
+
+native('ends a refused plan without asking either correction model or saving a proposal', async () => {
+  const h = setup('secret')
+  const local = new AgyReasoner(h.options)
+  const run = local.run.bind(local)
+  const correction = vi.spyOn(local, 'runRaw').mockRejectedValue(new Error('unexpected format correction'))
+  const calls = vi.spyOn(AgyReasoner.prototype, 'run').mockImplementation((role, input, schema, signal) =>
+    run(role, input, schema, signal, config, h.session))
+  const host = clusterHost()
+  try {
+    host.store.cluster.projects.save({ ...host.store.cluster.projects.get('fixture-project')!, working_directory: h.scope.directory })
+    const settings = new ClusterSettings(host.store)
+    const { id, version, ...master } = settings.agents().find(agent => agent.id === 'orchestrator')!
+    settings.saveAgent(id, { ...master, runtime: 'antigravity_cli', expected_version: version },
+      { actor: 'local-owner', idempotency_key: 'agy-refusal' })
+    const created = await host.request('POST', 'task-groups', { project_id: 'fixture-project', mode: 'plan',
+      goal: 'inspect-project-fixture-092', network_access: false }, { 'idempotency-key': 'refuse-project-read' })
+    const task = created.body.task.id as string
+    await vi.waitFor(() => expect(host.store.cluster.groups.get(task)?.planning?.state).toBe('failed'), { timeout: 12000 })
+    const detail = host.engine.taskGroup(task, 'local-owner')
+    expect(detail.task.planning?.error).toContain('未获批准')
+    expect(detail.task.planning?.error).toContain('未通过项目范围、文件或内容校验')
+    expect(JSON.stringify(detail.task.planning)).not.toMatch(/notes\.txt|CONFIDENTIAL-MARKER|ZodError|定向修正/)
+    expect(detail.task.planning?.diagnostic).toMatchObject({ phase: 'runtime', runtime: 'antigravity_cli' })
+    expect(h.permission()).toBe('reject')
+    expect(h.events.some(e => e.type === 'native.result')).toBe(true)
+    expect(h.events.some(e => e.type === 'report.format_correction')).toBe(false)
+    expect(correction).not.toHaveBeenCalled()
+    expect(calls).toHaveBeenCalledOnce()
+    expect(h.prompts()).toHaveLength(1)
+    expect(host.store.cluster.plans.count(task)).toBe(0)
+    expect(detail.grant).toBeUndefined()
+    expect(detail.approvals).toEqual([])
+    expect(detail.work_items).toEqual([])
+    h.privateEvents()
+  } finally { host.close(); calls.mockRestore(); correction.mockRestore() }
+}, 16000)
+
+native.each(['meeting', 'consultation', 'task_message'] as const)('retains the refusal notice for %s', async purpose => {
+  const h = setup('secret', purpose)
+  const result = await h.run()
+  expect(result.native_output).toBe(false)
+  expect(JSON.stringify(result.output)).toContain('未获批准')
+  expect(h.permission()).toBe('reject')
   h.privateEvents()
 }, 16000)
 

@@ -781,7 +781,7 @@ export class Meetings {
     let correction: { problem: string; previous: unknown } | undefined
     for (;;) {
       checkFinalization()
-      const input = correction ? { ...context, instruction: PLAN_CORRECTION_INSTRUCTION, correction } : context
+      const input = correction ? { ...context, plan_rules: context.instruction, instruction: PLAN_CORRECTION_INSTRUCTION, correction } : context
       const result = await reasoner.run(agent.role, JSON.stringify(input), schema, signal, {
         ...settings.reasoning(agent), task_id: m.id, input_id: randomUUID(), prompt_purpose: 'meeting_plan', mode: 'plan',
         output_finalized_by_host: true, context_protocol: 'response 返回正式计划，关键业务约束不明时仅返回 question。禁止使用工具或派工。' })

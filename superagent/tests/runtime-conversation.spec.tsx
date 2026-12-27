@@ -768,6 +768,49 @@ it('shows the failure phase and real redacted cause from the saved planning even
   expect(log).not.toContain('未生成有效计划')
 })
 
+it('groups failed plan validation locally and expands only saved examples without a third call', async () => {
+  host.close()
+  const step = { id: 'first', role: 'executor', agent_id: 'executor', title: '编写', acceptance: '产物完整', depends_on: [] }
+  const steps = Array.from({ length: 18 }, (_, i) => ({ ...step, id: 's' + i,
+    exclusive_resources: i < 6 ? ['bad-alias', 'private-resource'] : ['bad-alias'],
+    acceptance_items: [{ id: 'a' + i, outcome: '匹配要求' }] }))
+  const run = vi.fn<Reasoner['run']>(async (_role, raw) => ({
+    thread_id: 'fixture', turn_id: crypto.randomUUID(),
+    output: JSON.parse(raw).purpose === 'plan_correction' ? { title: '修正稿', steps } : {
+      title: '初稿', steps: [step], execution: { runtime: 'agent_profiles', working_directory: '.',
+        tools: ['native'], network_access: false, max_workers: 1, external_data: '无' },
+    },
+  }))
+  host = clusterHost({ run })
+  const created = await host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: '生成计划', mode: 'plan' }, { 'idempotency-key': 'grouped-errors' })
+  const id = created.body.task.id
+  await vi.waitFor(() => expect(host.store.cluster.groups.get(id)?.planning?.state).toBe('failed'))
+  const detail = host.engine.taskGroup(id, 'local-owner'), diagnostic = detail.task.planning!.diagnostic!
+  expect(detail.plan).toBeUndefined()
+  expect(detail.grant).toBeUndefined()
+  expect(diagnostic.issue_count).toBe(42)
+  expect(diagnostic.issues).toHaveLength(12)
+  expect(JSON.stringify(diagnostic)).not.toMatch(/bad-alias|private-resource/)
+  await render()
+  const alert = container.querySelector('.fc-chat-log .is-failure article')!
+  const body = alert.querySelector('.fc-message-body')!.textContent
+  expect(body).toContain('首次未通过')
+  expect(body).toContain('execution.working_directory')
+  expect(body).toContain('共 42 项问题')
+  expect(body).toContain('独占资源格式错误 24 项')
+  expect(body).toContain('非独立验收步骤声明验收场景 18 项')
+  expect(body).not.toContain('steps.0.exclusive_resources')
+  const details = alert.querySelector('details')!
+  expect(details.open).toBe(false)
+  await act(async () => details.querySelector('summary')!.click())
+  expect(details.open).toBe(true)
+  expect(details.textContent).toContain('steps.0.exclusive_resources.0')
+  expect(details.textContent).toContain('steps.0.acceptance_items')
+  expect(details.textContent).toContain('分组抽取的 12 项')
+  expect(sends).toHaveLength(0)
+  expect(run).toHaveBeenCalledTimes(2)
+})
+
 it.each([false, true])('shows directed master/worker exchanges in sequence in the group chat (chatOnly=%s)', async chatOnly => {
   const other = await chat('另一任务'), id = await chat('协作任务'), task = host.store.cluster.groups.get(id)!
   const data = { ticket_id: 'work-one', assignment_id: 'attempt-one', agent_id: 'reviewer-two', agent_name: '第二位核查员', role: 'reviewer' }

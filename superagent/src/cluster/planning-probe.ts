@@ -28,6 +28,39 @@ const EXCLUDED = /^(?:node_modules|vendor|dist|build|coverage|target|logs?|cache
 const SENSITIVE_NAME = /(?:^|[._-])(?:env|secrets?|credentials?|passwords?|tokens?|api[._-]?keys?|private[._-]?keys?|id_rsa|id_ed25519|auth|cookies?|sessions?)(?:[._-]|$)/i
 const SENSITIVE_CONTENT = /-----BEGIN [^-]*(?:PRIVATE KEY|CERTIFICATE)-----|\b(?:sk-[a-zA-Z0-9_-]{16,}|AKIA[A-Z0-9]{16}|gh[pousr]_[a-zA-Z0-9]{20,})\b|\bBearer\s+[a-zA-Z0-9._~+/-]{8,}|(?:password|passwd|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|authorization|private[_-]?key)["']?\s*[:=]\s*["']?[^\s"',;}]+|https?:\/\/[^\s/@]+:[^\s/@]+@/i
 const API_TEXT_BYTES = 24 * 1024 * 1024, RESULT_CHARS = 24000, ENTRIES = 2000
+/** A test name can end in "_authorization". Exempt only its exact JSON status
+ * under a cases object. Keep scanning the original bytes, including duplicate
+ * fields that a JSON.parse / stringify round trip could silently discard. */
+function onlyTestStatuses(text: string): boolean {
+  if (text.length > API_TEXT_BYTES || !text.includes('test_')) return false
+  try { JSON.parse(text) } catch { return false }
+  const scopes: { cases: boolean; names: Set<string> }[] = []
+  const allowed = new Set<number>()
+  let cases = false
+  // With the syntax already validated, strings are atomic and braces in text
+  // cannot move the scope. An array is never itself a map of test results.
+  for (const token of text.matchAll(/"[^"\\]*(?:\\.[^"\\]*)*"(?:\s*:)?|[{}\[]/g)) {
+    const raw = token[0]
+    if (raw === '{') scopes.push({ cases, names: new Set() })
+    if (raw === '}') scopes.pop()
+    cases = false
+    if (!raw.endsWith(':')) continue
+    const scope = scopes.at(-1)!
+    const key: string = JSON.parse(raw.slice(0, -1))
+    if (scope.names.has(key)) return false
+    if (raw.includes('\\') && SENSITIVE_CONTENT.test(key + ':x')) return false
+    scope.names.add(key)
+    cases = key === 'cases'
+    if (!scope.cases || !/^"(?:[\w./-]+::)*test_(?:\w+_)?authorization"\s*:$/.test(raw)) continue
+    const status = /\s*"(?:passed|failed)"/y
+    status.lastIndex = token.index + raw.length
+    if (status.test(text)) allowed.add(token.index + raw.lastIndexOf('authorization'))
+  }
+  if (!allowed.size) return false
+  for (const match of text.matchAll(new RegExp(SENSITIVE_CONTENT.source, 'gi')))
+    if (!allowed.has(match.index)) return false
+  return true
+}
 const same = (a: Stats, b: Stats) => a.dev === b.dev && a.ino === b.ino && a.birthtimeMs === b.birthtimeMs
 const unchanged = (a: Stats, b: Stats) => same(a, b) && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs && a.nlink === b.nlink
 type ScanState = { binding: string; stack: { path: string; stat: Stats; position: number }[]
@@ -173,9 +206,9 @@ export class PlanningProbe {
       return { data: buffer.subarray(0, count), stat }
     } finally { closeSync(fd) }
   }
-  private checkText(text: string): void {
-    if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text) || SENSITIVE_CONTENT.test(text)
-      || this.secrets.some(secret => secret.length > 0 && text.includes(secret))) deny()
+  private checkText(text: string, path = ''): void {
+    if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text) || this.secrets.some(secret => secret.length > 0 && text.includes(secret))
+      || SENSITIVE_CONTENT.test(text) && !(extname(path).toLowerCase() === '.json' && onlyTestStatuses(text))) deny()
   }
   private nativePath(absolute: string) {
     if (!isAbsolute(absolute) || normalized(resolve(absolute)) !== normalized(absolute.replaceAll('/', sep))) return deny()
@@ -224,7 +257,7 @@ export class PlanningProbe {
       const { data, stat } = this.snapshot(path, Math.min(bufferLimits.MAX_STRING_LENGTH * 3, memory ? Math.floor(memory / 4) : bufferLimits.MAX_STRING_LENGTH))
       if (!unchanged(selected.stat, stat)) deny()
       text = decodeUtf8(data)
-      this.checkText(text)
+      this.checkText(text, path)
       if (!keepForVerification) text = undefined
       this.checkRoot()
       const validate = () => {
@@ -255,7 +288,7 @@ export class PlanningProbe {
     if (!unchanged(stat, opened)) return deny()
     let text: string
     try { text = decodeUtf8(data, true) } catch { throw new ProbeUnsupported() }
-    this.checkText(text)
+    this.checkText(text, path)
     const version = { stat, text, sha256: createHash('sha256').update(data).digest('hex'), ...indexText(text) }
     if (cached) { this.validated.delete(path); this.validatedBytes -= cached.stat.size }
     while (this.validatedBytes + stat.size > API_TEXT_BYTES || this.validated.size >= ENTRIES) {
@@ -275,7 +308,7 @@ export class PlanningProbe {
     }
     const current = this.locate(path).stat
     if (!same(stat, current) || current.nlink !== 1 || current.size !== stat.size || current.mtimeMs !== stat.mtimeMs || current.ctimeMs !== stat.ctimeMs) deny()
-    this.checkText(file.text ?? '')
+    this.checkText(file.text ?? '', path)
     for (const page of file.pages ?? []) this.checkText(page.text)
     return file
   }

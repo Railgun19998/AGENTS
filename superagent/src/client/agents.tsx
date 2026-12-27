@@ -31,6 +31,7 @@ import { inputWork, type ChatMessage, type WorkState } from './chat-message.ts'
 import { HybridContextDrawer, resolvePlanStepStatus } from './context-drawer.tsx'
 import { InvitedMeetingCard, InvitedMeetings, TaskMeetingNotice } from './meetings.tsx'
 import type { Consultation } from '../cluster/consultations.ts'
+import type { PlanningDiagnostic } from '../cluster/planning-error.ts'
 export type { ChatMessage } from './chat-message.ts'
 
 const EVENTS: Record<string, string> = { 'planning.queued': '已收到指令', 'self_check.queued': '已收到自检指令',
@@ -275,10 +276,15 @@ function eventMessages(event: ClusterEvent, profiles: AgentProfile[], images: Re
       source: base.source + ' · 工作项 ' + String(data.ticket_id) + ' · 执行尝试 ' + String(data.assignment_id) + (data.thread_id ? ' · 会话 ' + String(data.thread_id) : '') }]
   }
   if (!EVENTS[event.type]) return []
-  const diagnostic = data.diagnostic as { phase?: string; name?: string; code?: string } | undefined
+  const diagnostic = data.diagnostic as PlanningDiagnostic | undefined
   const phases: Record<string, string> = { prepare: '准备上下文', runtime: '调用运行时', output: '处理返回结果', save: '保存结果' }
-  const failureDetails = diagnostic ? '\n失败阶段：' + (phases[diagnostic.phase ?? ''] ?? '未知')
+  const failureDetails = diagnostic ? (diagnostic.initial_failure ? '\n首次未通过 · ' + diagnostic.initial_failure : '')
+    + '\n失败阶段：' + (phases[diagnostic.phase ?? ''] ?? '未知')
     + (diagnostic.name ? ' · ' + diagnostic.name : '') + (diagnostic.code ? ' · ' + diagnostic.code : '') : ''
+  const count = diagnostic?.issue_count ?? 0
+  const issues = event.type === 'planning.failed' && count ? diagnostic?.issues : undefined
+  const detail = issues?.length ? issues.map(issue => (issue.path || '结果') + ' · ' + issue.message).join('\n')
+    + (issues.length < count ? `\n共 ${count} 项，以上为分组抽取的 ${issues.length} 项。` : '') : undefined
   const text = event.type === 'orchestrator.notice_failed' && data.source === 'delivery.completed' && typeof data.reason === 'string'
     ? data.reason : ['execution.blocked', 'orchestrator.notice_failed'].includes(event.type)
     ? (typeof data.reason === 'string' ? `${typeof data.category === 'string' ? data.category : EVENTS[event.type]}：${data.reason}` : `${EVENTS[event.type]}，请查看任务阻塞原因。`)
@@ -292,7 +298,7 @@ function eventMessages(event: ClusterEvent, profiles: AgentProfile[], images: Re
     : EVENTS[event.type] + (data.stage ? ' · ' + String(data.stage) : '')
   return [{ ...base, key: 'event:' + event.seq, author: event.type.startsWith('planning.') ? masterName : '系统',
     agentId: event.type.startsWith('planning.') ? 'orchestrator' : undefined,
-    text, kind: '状态记录', inputId: typeof data.job_id === 'string' ? data.job_id : undefined,
+    text, detail, kind: '状态记录', inputId: typeof data.job_id === 'string' ? data.job_id : undefined,
     workState: event.type === 'task.cancelling' || event.type === 'task.cancelled' ? 'cancelled' : undefined,
     failure: ['planning.failed', 'execution.blocked', 'orchestrator.notice_failed'].includes(event.type) }]
 }
@@ -767,6 +773,8 @@ export function GroupChatMessages({ id, messages, detail, active = false, onRese
             onClick={() => setSelected(message)}>{message.displayText}</button>
             : message.user || message.progress?.kind === 'native_message' ? <p className="fc-message-body fc-preserve">{message.text}{message.progress?.truncated && '…（已截断）'}</p> : <MessageContent text={message.text} blocks={message.blocks} scopeId={message.scopeId ?? id} />}
           <AttachmentImages images={message.images} />
+          {message.kind === '状态记录' && message.detail && <details className="fc-chat-source">
+            <summary>查看校验详情</summary><pre>{message.detail}</pre></details>}
           {!!message.conclusionHistory?.length && <details><summary>历史结论（{message.conclusionHistory.length}）</summary>
             {message.conclusionHistory.map(item => <section key={item.version}><strong>v{item.version}（已被取代）</strong>
               <p className="fc-preserve">{item.text}</p></section>)}</details>}

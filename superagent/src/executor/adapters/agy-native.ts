@@ -279,7 +279,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
   }
   const outputSource: { thread_id?: string; message_id?: string } = {}
   let visible = outputParser(configuration, outputSource)
-  let failure: Error | undefined, denied = false, denialSummary = '', configOptions: any[] = []
+  let failure: Error | undefined, denied = false, denialSummary = '', denialReason = '', configOptions: any[] = []
   let contextWindow: number | undefined, lastContextTokens: number | undefined
   const pending = new Map<number, { method: string; resolve(value: any): void; reject(error: Error): void }>()
   let acceptingGuidance = false, primaryPromptId = -1, primaryEnded = false, guidanceCount = 0, acceptedGuidance = 0, pendingGuidanceReplies = 0
@@ -511,6 +511,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
         if (terminal || signal.aborted) return
         denied ||= !accepted
         if (!accepted) {
+          denialReason ||= reason
           const privateInput = controlled(tool) || tool.name === 'read_file'
           const details = privateInput ? {} : { arguments: tool.rawInput ?? {}, locations: tool.locations ?? [] }
           const toolName = privateInput ? tool.name : tool.name ?? tool.title ?? tool.kind
@@ -1036,6 +1037,10 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
     retain = !mcp && !reads && !denied && !approvals && !pending.size && guidanceCount === acceptedGuidance && !signal.aborted
     closeReason = denied ? 'permission_denied' : pending.size ? 'final_without_receipt'
       : retain && lease.managed ? 'awaiting_host_validation' : 'generation_ended'
+    // A refusal is a terminal planning outcome, not a report for the format
+    // repair model. Keep the usage and denial receipts above, never raw input.
+    if (denied && investigation && configuration?.prompt_purpose === 'plan')
+      throw new NativeProviderFailure('AGY 原生工具权限请求未获批准。' + denialReason + '被拒绝的操作未执行，已停止本轮规划。', 'permission')
     const report = { output, thread_id: thread, turn_id: turnId, ...(denied ? { native_output: false as const } : {}) }
     observeReportValidation(report, status => {
       const data = { event: 'report_validation', at: new Date().toISOString(), invocation, validation: status }
