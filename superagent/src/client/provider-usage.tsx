@@ -3,34 +3,54 @@ import { useCallback, useEffect, useId, useRef, useState, type CSSProperties } f
 import { createPortal } from 'react-dom'
 import { usePanel } from './provider.tsx'
 import type { AgentProfile } from '../cluster/configuration-model.ts'
-import type { ProviderUsage } from '../cluster/usage-model.ts'
+import type { ProviderUsage, UsageLimit } from '../cluster/usage-model.ts'
 import { TokenUsageSummary } from './token-usage.tsx'
 import { providerUsageCache, tokenUsageCache } from './usage-cache.ts'
 
 const colors: Record<string, string> = { codex: '#4e83d8', claude: '#d98264', deepseek: '#8070d5', deepseek_dsh: '#8070d5', antigravity: '#42a58b' }
 const color = (id: string) => colors[id] ?? '#7d8c9b'
-function remaining(provider: ProviderUsage): number | undefined {
+type UsageAgent = Pick<AgentProfile, 'enabled' | 'runtime' | 'model'>
+
+const agyGroups = [
+  { name: 'Gemini', model: /^gemini(?:-|$)/i, bucket: /^gemini(?:-|$)/, label: 'Gemini Models · ' },
+  { name: 'Claude / GPT', model: /^(?:claude|gpt)(?:-|$)/i, bucket: /^3p(?:-|$)/, label: 'Claude and GPT models · ' },
+]
+// Only narrow the ring when all enabled AGY agents select the same known quota group.
+// Cached provider.models may include an unused runtime default or a previous assignment.
+function agyRingQuota(limits: UsageLimit[], models: string[]) {
+  const group = agyGroups.find(group => models.length > 0 && models.every(model => group.model.test(model)))
+  if (group) {
+    const selected = limits.filter(limit => group.bucket.test(limit.id) || limit.label.startsWith(group.label))
+    if (selected.length) return { limits: selected, group: group.name }
+  }
+  return { limits, group: '全部模型组' }
+}
+function remaining(provider: ProviderUsage, limits = provider.limits): number | undefined {
   if (provider.status !== 'available') return
   if (provider.id === 'deepseek' || provider.id === 'deepseek_dsh') {
     const balance = provider.balances.find(balance => balance.currency === 'CNY') ?? provider.balances[0]
     if (!balance) return
     return Math.max(0, Math.min(100, Number(balance.total)))
   }
-  if (!provider.limits.length) return
-  return Math.min(...provider.limits.map(limit => limit.remaining_percent))
+  if (!limits.length) return
+  return Math.min(...limits.map(limit => limit.remaining_percent))
 }
-function UsageRing({ providers }: { providers: ProviderUsage[] }) {
+function UsageRing({ providers, agyModels }: { providers: ProviderUsage[]; agyModels: string[] }) {
   const circumference = 2 * Math.PI * 13, count = providers.length, segment = circumference / Math.max(1, count), gap = count > 1 ? 4 : 0
   return <svg className="fc-usage-ring" viewBox="0 0 36 36" aria-hidden="true">
     {!count && <circle cx="18" cy="18" r="13" fill="none" stroke="currentColor" strokeWidth="4" opacity=".25" />}
     {providers.map((provider, index) => {
-      const percent = remaining(provider), available = provider.status === 'available'
+      const quota = provider.id === 'antigravity' ? agyRingQuota(provider.limits, agyModels) : undefined
+      const percent = remaining(provider, quota?.limits), available = provider.status === 'available'
+      const hint = quota && percent !== undefined ? `${quota.group} · 最低剩余 ${Number(percent.toFixed(1))}%`
+        : percent !== undefined ? `${provider.kind === 'balance' ? '余额显示比例' : '剩余'} ${percent}%`
+        : available ? '按量计费，点击查看余额' : '额度未知'
       return <g key={provider.id} data-provider={provider.id} transform={`rotate(${-90 + index * 360 / count} 18 18)`}>
         <circle cx="18" cy="18" r="13" fill="none" stroke={color(provider.id)} strokeWidth="4" opacity=".2"
           strokeDasharray={`${segment - gap} ${circumference - segment + gap}`} />
         {available && <circle cx="18" cy="18" r="13" fill="none" stroke={color(provider.id)} strokeWidth="4"
           strokeDasharray={`${(segment - gap) * (percent === undefined ? 1 : percent / 100)} ${circumference}`} />}
-        <title>{provider.label}：{percent !== undefined ? `${provider.kind === 'balance' ? '余额显示比例' : '剩余'} ${percent}%` : available ? '按量计费，点击查看余额' : '额度未知'}</title>
+        <title>{provider.label}：{hint}</title>
       </g>
     })}
     <circle cx="18" cy="18" r="2" fill="currentColor" opacity=".45" />
@@ -41,7 +61,7 @@ const money = (value: string, currency: string) => `${currency === 'CNY' ? '¥' 
 
 export function ProviderUsageControl({ compact = false, agents }: {
   compact?: boolean
-  agents: readonly Pick<AgentProfile, 'enabled' | 'runtime'>[] | undefined
+  agents: readonly UsageAgent[] | undefined
 }) {
   const { call } = usePanel(), pending = useRef(false)
   const [snapshot, setSnapshot] = useState(providerUsageCache.read)
@@ -75,7 +95,9 @@ export function ProviderUsageControl({ compact = false, agents }: {
   }, [open])
   const providers = data ?? []
   // Membership follows enabled agents, even when an old quota snapshot has a saved key or model.
-  const enabled = new Set(agents?.filter(agent => agent.enabled).map(agent => agent.runtime))
+  const active = agents?.filter(agent => agent.enabled) ?? []
+  const enabled = new Set(active.map(agent => agent.runtime))
+  const agyModels = active.filter(agent => agent.runtime === 'antigravity_cli').map(agent => agent.model)
   const ringProviders = providers.filter(provider => provider.runtimes.some(runtime => enabled.has(runtime)))
   const providerCount = data && agents ? `已启用的 Agent 使用 ${ringProviders.length} 个提供商` : undefined
   const refresh = useCallback(async () => {
@@ -110,7 +132,7 @@ export function ProviderUsageControl({ compact = false, agents }: {
   return <div className={'fc-usage' + (compact ? ' is-compact' : '')}>
     <button ref={anchor} type="button" className="fc-usage-trigger" aria-label="查看模型用量、额度与余额" aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? id : undefined}
       title={providerCount ? `${providerCount} · 点击查看全部详情` : '查看消耗、额度与余额'} onClick={() => { if (!open) void refresh(); setOpen(!open) }}>
-      <UsageRing providers={ringProviders} /><span className={compact ? 'fc-sr-only' : undefined}>用量与额度{tokens ? <>
+      <UsageRing providers={ringProviders} agyModels={agyModels} /><span className={compact ? 'fc-sr-only' : undefined}>用量与额度{tokens ? <>
         <small>今日 {tokens.today.total_tokens.toLocaleString('zh-CN')} Token</small>
         <small>累计 {tokens.cumulative.total_tokens.toLocaleString('zh-CN')} Token</small>
       </> : <small>{refreshing ? '正在查询…' : providerCount ?? (error ? '查询失败' : '点击查看详情')}</small>}</span>

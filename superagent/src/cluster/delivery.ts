@@ -4,12 +4,14 @@ import { checkReviewTargets, emptyReview, rejectReference } from './verification
 import { independentVerification, writePaths, type ExecutionEnvelope } from './model.ts'
 import { extname } from 'node:path'
 import type { Repositories } from '../core/ports.ts'
-import type { Ticket } from '../core/model.ts'
+import type { Assignment, Ticket } from '../core/model.ts'
 import { ClusterError, type TaskGroup } from './model.ts'
-import { DeliveryOutputSchema, type DeliveryArtifact, type DeliveryFile, type TaskDeliveryState, type DeliveryOutput } from './delivery-model.ts'
+import { verifiedRevision, DeliveryOutputSchema, type DeliveryArtifact, type DeliveryFile, type TaskDeliveryState, type DeliveryOutput } from './delivery-model.ts'
 import { currentTarget, evaluateAcceptance, previousFailures, verifiedPartial } from './acceptance.ts'
 import { matchesProposal, spent, verificationRound, type SupplementProposal } from './verification-round.ts'
-import { currentEvidence, currentTicket } from './continuity.ts'
+import { executionBoundary } from './plan-revision.ts'
+import { digest, workerInputHash } from './engine.ts'
+import { executionPlan, currentEvidence, currentTicket, ticketPlan } from './continuity.ts'
 import { readiness, rounds, stalled } from './branch-scheduling.ts'
 import type { VerificationWindow } from './verification-window.ts'
 import { localFile } from './visuals.ts'
@@ -60,6 +62,77 @@ function checkInputReferences(steps: PlanStep[], latest: Map<string, DeliveryArt
   throw planError(new ClusterError(409, 'handoff_reference_conflict',
     `步骤 ${first.step} 要求从 ${first.source} 接收“${first.path}”，但同一版本也被列为仅供参考，无法交接。请核对输入和参考范围后重新确认计划。`),
     { stepId: first.step, field: 'input_files', message: `必需输入与仅供参考指向同一成果版本，首项来源 ${first.source}。各步骤的 input_files/reference_artifact_ids 下标对为 ${conflicts.join('，')}` })
+}
+
+/** Verify the original input IDs and reports, including their order and content.
+ * No file is read from its current (possibly overwritten) path for this snapshot. */
+export function recordedInputs(repo: Repositories, group: TaskGroup, files: DeliveryArtifact[], attempt: Assignment) {
+  const ids = attempt.input_artifact_ids
+  if (!ids?.length || !attempt.input_snapshot || new Set(ids).size !== ids.length) return
+  const byId = new Map(files.map(file => [file.id, file]))
+  const inputs = ids.flatMap(id => byId.get(id) ?? [])
+  const reports = (attempt.input_reports ?? []).flatMap(row => {
+    const t = repo.tickets.get(row.ticket_id), report = t?.assignments.find(a => a.id === row.assignment_id)?.report
+    return t?.cluster?.taskGroupId === group.id && report ? [{ step_id: t.cluster.stepId, report }] : []
+  })
+  if (inputs.length === ids.length && reports.length === (attempt.input_reports?.length ?? 0) &&
+      workerInputHash(inputs, reports) === attempt.input_snapshot) return inputs
+}
+
+export function receivedVersion(repo: Repositories, group: TaskGroup, ticket: Ticket, attempt: Assignment, file: DeliveryArtifact, producer: string) {
+  // Original runtime journal entries can be split across several chunks.
+  let text = ''
+  for (;;) {
+    const entry = repo.memory?.entries.find?.(group.id, 'worker:' + attempt.id + ':file-handoff:' + text.length)
+    if (!entry) break
+    if (entry.actor !== 'runtime' || entry.kind !== 'file.handoff' || entry.task_group_id !== group.id ||
+        entry.ticket_id !== ticket.id || entry.plan_hash !== ticket.cluster?.planHash || entry.assignment_id !== attempt.id ||
+        !entry.content || entry.hash !== 'sha256:' + sha(Buffer.from(entry.content))) return false
+    text += entry.content
+  }
+  try {
+    const rows = JSON.parse(text).inputs.filter((r: { artifact_id: string }) => r.artifact_id === file.id)
+    const r = rows[0]
+    return rows.length === 1 && r.state === 'ready' && r.purpose !== 'reference' && r.source_step === producer && r.source_ticket_id === file.ticket_id &&
+      r.source_assignment_id === file.assignment_id && r.plan_hash === file.plan_hash && r.revision === file.revision &&
+      r.sha256 === file.sha256 && r.bytes === file.bytes && r.relative_path === file.path && r.root_id === file.file?.root_id
+  } catch { return false }
+}
+
+/** Also used for pre-link databases. Recheck the proof even when revised_from is present. */
+export function revisionParent(repo: Repositories, group: TaskGroup, files: DeliveryArtifact[], output: DeliveryArtifact, registering = false) {
+  const records = repo.cluster!, ticket = repo.tickets.get(output.ticket_id)
+  const attempt = ticket?.assignments.find(a => a.id === output.assignment_id)
+  const execution = attempt?.native?.execution
+  if (!ticket?.cluster || ticket.cluster.taskGroupId !== group.id || ticket.cluster.supplement ||
+      ticket.cluster.planHash !== output.plan_hash || !execution || !attempt?.input_artifact_ids?.length ||
+      !output.file || output.file.relative_path !== output.path || !output.path || output.revision < 2) return
+  if (!registering && (ticket.ended?.outcome !== 'completed' || attempt.state !== 'ended' || attempt.report?.state !== 'ready' ||
+      attempt.native?.state !== 'completed' || attempt.native.exit_unknown || attempt.native.requests?.some(r => r.state === 'pending'))) return
+  const plan = executionPlan(records, ticket, attempt), scope = records.envelopes.get(execution.envelope_id)
+  const step = plan?.steps.find(s => s.id === ticket.cluster!.stepId)
+  const grant = records.grants.get(execution.grant_id)
+  const member = scope?.bindings?.find(b => b.step_id === step?.id)?.configuration
+  if (!plan || !step || !scope || !grant || !member || member.agent.id !== output.agent_id ||
+      digest(member) !== attempt.native?.configuration_hash || digest(executionBoundary(scope)) !== digest(executionBoundary(grant.scope)) ||
+      !records.approvals.list(group.id).some(a => a.id === grant.approval_id && a.task_group_id === group.id && a.actor === group.owner &&
+        a.stage === 'execution' && a.decision === 'approve' && a.target_hash === scope.hash)) return
+  const inputs = recordedInputs(repo, group, files, attempt)
+  if (!inputs) return
+  const matches = inputs.filter(f => f.path === output.path && f.file?.root_id === output.file!.root_id)
+  const file = matches[0]
+  if (matches.length !== 1 || !file || file.revision >= output.revision || output.revised_from && output.revised_from !== file.id) return
+  const source = repo.tickets.get(file.ticket_id), producer = source?.cluster?.stepId
+  if (!producer || producer === step.id || source.cluster?.taskGroupId !== group.id || source.cluster.planHash !== file.plan_hash ||
+      !ticketPlan(plan, source, id => records.plans.get(id)) ||
+      source.ended?.outcome !== 'completed' || !source.assignments.some(a => a.id === file.assignment_id && a.report?.state === 'ready') ||
+      !step.input_files?.some(i => normalizeFilePath(i.path).toLowerCase() === file.path!.toLowerCase() && i.from_step === producer)) return
+  try {
+    if (editableInputs(step, scope, [file]).length && receivedVersion(repo, group, ticket, attempt, file, producer)) return file
+  } catch {
+    // An unavailable directory or unsafe alias cannot establish a historical relation.
+    return
+  }
 }
 
 /** Registers immutable result versions and validates independently sourced acceptance before delivery. */
@@ -201,6 +274,10 @@ export class TaskDelivery {
           sha256: registered?.sha256 ?? sha(file.data), bytes: registered?.bytes ?? file.data.length, media_type: office[extname(source.path).toLowerCase()] ?? file.mediaType,
           ...(location ? { file: { root_id: fileRootId(envelope.working_directory!, 'project'), relative_path: location.relative_path, state: 'ready' as const, object_id, observed_identity: fileIdentity(location.path) } } : {}),
           ticket_id: ticket.id, assignment_id: assignmentId, agent_id: agent.id, plan_hash: cluster.planHash, created_at: this.now() }
+        if (artifact.file && step?.input_files?.length) {
+          const parent = revisionParent(this.repo, group, state.artifacts, artifact, true)
+          if (parent) artifact.revised_from = parent.id
+        }
         this.repo.cluster!.deliveries.addFile({ ...artifact, task_group_id: group.id, owner: group.owner, data: file.data.toString('base64') })
         state.artifacts.push(artifact)
       }
@@ -233,13 +310,13 @@ export class TaskDelivery {
     // The dispatcher constructs the window outside the model's strict output envelope.
     const inputs = window?.inputs ?? this.reviewInputs(group, ticket, step, this.repo.cluster!.envelopes.get(group.envelope_id!)!)
     const plan = this.repo.cluster!.plans.get(group.plan_id!)!
-    const candidates = this.candidates(group.id)
+    const candidates = this.candidates(group.id), review = this.reviewState(group, state)
     const current = new Set(candidates.map(file => file.id))
     const supplement = ticket.cluster!.supplement, targets = supplement?.target_ids
     if (supplement?.round && !this.supplementProposals(group, ticket.id).some(p => matchesProposal(supplement, p)))
       throw new ClusterError(409, 'verification_scope', '原验收轮次或实际交接版本已变化。')
     if (targets && (inputs.length !== targets.length || targets.some(id => !inputs.some(file =>
-      file.id === currentTarget(id, step, state, inputs))))) throw new ClusterError(409, 'verification_scope', '补验对象与指定范围不一致。')
+      file.id === currentTarget(id, step, review, inputs))))) throw new ClusterError(409, 'verification_scope', '补验对象与指定范围不一致。')
     const reasons = new Map(window?.review.map(r => [r.artifact_id, r.reason]))
     const partial = window?.report_state === 'blocked' || window?.report_state === 'failed'
     const repairing = !partial && !window?.review_reason && !!ticket.assignments.at(-1)?.reworkFeedback
@@ -277,7 +354,7 @@ export class TaskDelivery {
       ticket.assignments.some(a => a.id === c.assignment_id && a.state === 'ended' && (a.report?.state === 'ready' ||
         repairing && verifiedPartial(ticket, state.receipts?.find(r => r.assignment_id === a.id)))))
     const kept = new Set<string>()
-    const previous = previousFailures(state, ticket.id, step, candidates, [...allowed.keys()],
+    const previous = previousFailures(review, ticket.id, step, candidates, [...allowed.keys()],
       group.recovery_sources?.[supplement?.round?.ticket_id ?? ticket.id], supplement?.round,
       supplement?.round && this.repo.tickets.get(supplement.round.ticket_id))
     for (const id of output?.retained_check_ids ?? []) {
@@ -303,9 +380,9 @@ export class TaskDelivery {
       const resolves = repairing && !review_reason && check.status === 'passed' && !check.review_of
         ? state.checks.filter(old => old.ticket_id === ticket.id && old.status === 'failed' && !old.review_reason
           && (check.resolution || old.artifact_id !== file.id)
-          && currentTarget(old.artifact_id, step, state, candidates) === file.id).map(c => c.id) : []
+          && currentTarget(old.artifact_id, step, review, candidates) === file.id).map(c => c.id) : []
       if (!review_reason && !partial && check.status === 'passed') {
-        const old = previous.checks.filter(c => currentTarget(c.artifact_id, step, state, candidates) === file.id)
+        const old = previous.checks.filter(c => currentTarget(c.artifact_id, step, review, candidates) === file.id)
         if (old.length && (!check.resolution || check.review_of)) review_reason = '原失败检查需独立复验并说明解决依据。'
         else resolves.push(...old.map(c => c.id))
       }
@@ -326,17 +403,17 @@ export class TaskDelivery {
       const resolves = repairing && !review_reason && result.status === 'passed' && covered
         ? counterexamples.filter(old => (result.resolution || old.artifact_ids.some(id => !current.has(id)) &&
           old.input === result.input && old.expected === result.expected && old.actual !== result.actual) &&
-          old.artifact_ids.every(id => result.artifact_ids.includes(currentTarget(id, step, state, candidates)))).map(s => s.id) : []
+          old.artifact_ids.every(id => result.artifact_ids.includes(currentTarget(id, step, review, candidates)))).map(s => s.id) : []
       if (!review_reason && result.status === 'passed' && resolves.length !== counterexamples.length)
         review_reason = '原反例、联合输入或修复依据尚未核实，不能覆盖历史失败。'
       if (!review_reason && !partial && result.status === 'passed') {
         const old = previous.scenarios.filter(s => s.item_id === result.item_id)
         if (old.length && (!result.resolution || !covered ||
           supplement?.round && result.artifact_ids.some(id => previous.checks.some(c =>
-            currentTarget(c.artifact_id, step, state, candidates) === id &&
+            currentTarget(c.artifact_id, step, review, candidates) === id &&
             !state.checks.some(next => next.assignment_id === ticket.assignments.at(-1)!.id &&
               !next.review_reason && next.resolves?.includes(c.id)))) ||
-          old.some(s => s.artifact_ids.some(id => !result.artifact_ids.includes(currentTarget(id, step, state, candidates))))))
+          old.some(s => s.artifact_ids.some(id => !result.artifact_ids.includes(currentTarget(id, step, review, candidates))))))
           review_reason = '旧版失败场景需完整复验原联合输入，说明如何解决原问题。'
         else resolves.push(...old.map(s => s.id))
       }
@@ -659,7 +736,7 @@ export class TaskDelivery {
   /** One optional supplemental run per verified handoff. A failed or passing
    * finding is data, never authority to spend the allowance. */
   supplementProposals(group: TaskGroup, launching?: string): SupplementProposal[] {
-    const files = this.candidates(group.id), state = this.state(group.id), plan = this.repo.cluster!.plans.get(group.plan_id!)!
+    const files = this.candidates(group.id), state = this.reviewState(group, this.state(group.id)), plan = this.repo.cluster!.plans.get(group.plan_id!)!
     const result = this.assess(group, files, state)
     const tickets = group.ticket_ids.map(id => this.repo.tickets.get(id)!)
     const history = this.repo.decisions.byThread('local:' + group.id).flatMap(d => {
@@ -704,15 +781,24 @@ export class TaskDelivery {
     }
     return proposals
   }
+  /** Only the target follows the verified edit. All receipts keep their original IDs and bytes. */
+  private reviewState(group: TaskGroup, state: TaskDeliveryState): TaskDeliveryState {
+    if (state[verifiedRevision]) return state
+    const parents = new Map<string, string | undefined>()
+    return { ...state, [verifiedRevision]: file => {
+      if (!parents.has(file.id)) parents.set(file.id, revisionParent(this.repo, group, state.artifacts, file)?.id)
+      return parents.get(file.id)
+    } }
+  }
   private assess(group: TaskGroup, files = this.candidates(group.id), state = this.state(group.id)) {
-    return evaluateAcceptance(this.repo, group, state, files)
+    return evaluateAcceptance(this.repo, group, this.reviewState(group, state), files)
   }
   private scenarioInputs(group: TaskGroup, itemId: string) {
     const plan = this.repo.cluster!.plans.get(group.plan_id!)!
     const step = plan.steps.find(step => step.acceptance_items?.some(i => i.id === itemId))
     if (!step) return []
     const ticket = group.ticket_ids.map(id => this.repo.tickets.get(id)).find(t => t?.cluster?.stepId === step.id)
-    const state = this.state(group.id), files = this.candidates(group.id)
+    const state = this.reviewState(group, this.state(group.id)), files = this.candidates(group.id)
     const receipt = state.receipts?.find(r => currentEvidence(group, plan.hash, r) && r.ticket_id === ticket?.id
       && r.assignment_id === ticket?.assignments.at(-1)?.id)
     return receipt?.inputs.map(f => currentTarget(f.artifact_id, step, state, files)) ?? []
@@ -739,7 +825,7 @@ export class TaskDelivery {
     const gaps = supplement?.round && result.stages.find(s => s.ticket_id === supplement.round!.ticket_id)?.gaps
     const scenario_inputs = supplement && step.acceptance_items?.map(item =>
       ({ item_id: item.id, artifact_ids: this.scenarioInputs(group, item.id) }))
-    const history = reviewer && inputs && previousFailures(state, reviewer, step, this.candidates(group.id),
+    const history = reviewer && inputs && previousFailures(this.reviewState(group, state), reviewer, step, this.candidates(group.id),
       inputs.map(f => f.id), group.recovery_sources?.[supplement?.round?.ticket_id ?? reviewer], supplement?.round,
       supplement?.round && this.repo.tickets.get(supplement.round.ticket_id))
     const prior_failures = history && (history.checks.length || history.scenarios.length) ? history : undefined

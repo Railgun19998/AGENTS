@@ -178,7 +178,8 @@ it('shows ordinary-chat queued guidance above the composer and updates its deliv
   await render(); await type('原问题'); await click('发送指令')
   await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
   const mode = document.querySelector<HTMLButtonElement>('[aria-label="跟进消息处理方式"]')!
-  expect(mode.textContent).toBe('自动引导')
+  expect(mode.textContent).toBe('引导')
+  expect(mode.title).toBe('自动引导')
   await act(async () => { mode.click() })
   const menu = document.querySelector('[role="menu"][aria-label="选择跟进方式"]')!
   expect(menu.querySelector('[aria-checked="true"]')?.textContent).toBe('自动引导')
@@ -198,11 +199,47 @@ it('shows ordinary-chat queued guidance above the composer and updates its deliv
   await click('转为引导'); await refresh()
   expect(document.body.textContent).toContain('排队中')
   await act(async () => { for (const input of inbox.take()) input.confirm(guidanceAccepted) }); await refresh()
-  expect(document.body.textContent).toContain('运行时已接收')
+  expect(document.body.textContent).toContain('引导已接收')
   expect(posts.filter(path => path.endsWith('/steer'))).toHaveLength(1)
   expect(host.store.cluster.groups.list()).toEqual([])
   finish(); await flush()
 })
+it.each(['提交答复', '取消回答'])('answers ordinary chat questions inline with %s and resumes the same turn', async action => {
+  host.close()
+  let received: unknown
+  host = clusterHost({ run: async (_role, _input, _schema, _signal, _configuration, native) => {
+    received = await native!.request('item/tool/requestUserInput', { questions: [
+      { id: 'days', question: '实验龄期', options: [{ label: '3 天' }, { label: '7 天' }] },
+      { id: 'format', question: '格式', multi_select: true, limits: { type: 'array', min: 2 }, options: [{ label: 'PDF' }, { label: '图片' }] },
+      { id: 'note', question: '补充说明' },
+    ] })
+    return { thread_id: 'same-chat', turn_id: 'one', output: { response: { title: '普通提问', reply: '已结束本次提问。' } } }
+  } })
+  await render(); await type('核对报告格式'); await click('发送指令')
+  await vi.waitFor(async () => { await refresh(); expect(button('提交答复')).toBeTruthy() })
+  const inbox = document.querySelector('.fc-chat-tool-inbox')!
+  expect(inbox.textContent).not.toContain('允许本次')
+  expect(button('提交答复').disabled).toBe(true)
+  for (const option of ['7 天', 'PDF', '图片']) {
+    await act(async () => inbox.querySelector<HTMLInputElement>('input[value="' + option + '"]')!.click())
+    if (option === 'PDF') expect(inbox.textContent).toContain('请至少选择 2 项')
+  }
+  expect(inbox.textContent).not.toContain('请至少选择 2 项')
+  await refresh()
+  expect(inbox.querySelectorAll('input:checked')).toHaveLength(3)
+  const field = inbox.querySelector<HTMLInputElement>('input[aria-label="补充说明"]')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, '保留原值')
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await click(action)
+  await vi.waitFor(async () => { await refresh(); expect(document.body.textContent).toContain('已结束本次提问。') })
+  expect(received).toEqual({ answers: action === '取消回答' ? {} : { days: ['7 天'], format: ['PDF', '图片'], note: ['保留原值'] } })
+  expect(document.querySelector('.fc-chat-tool-inbox')).toBeNull()
+  expect(host.store.cluster.groups.list()).toEqual([])
+  expect(posts.filter(path => path.includes('/tool-requests/') && path.endsWith('/respond'))).toHaveLength(1)
+})
+
 it('shows native chat approvals inline and resumes the same reply after one approval', async () => {
   host.close()
   host = clusterHost({ run: async (_role, _input, _schema, _signal, _configuration, native) => {
@@ -490,13 +527,28 @@ it('retains the original command key and text after a lost receipt and navigatio
   await click('新聊天')
   expect(document.querySelector<HTMLTextAreaElement>('[aria-label="给总控的指令"]')!.value).toBe('')
 })
+it('keeps the project fixed and the environment available in project history and new chats', async () => {
+  projectChats()
+  const checkControls = async () => {
+    await vi.waitFor(() => expect(button('执行环境')?.disabled).toBe(false))
+    expect(button('所属项目')).toBeUndefined()
+  }
+  await render(); await click('所属项目'); await click('第二项目')
+  await click('测试项目 · 运行时')
+  await checkControls()
+  await click('展开项目对话')
+  await act(async () => container.querySelector<HTMLButtonElement>('.fc-chat-sidebar > button')!.click()); await flush()
+  expect(document.querySelector('.fc-command-hero')).toBeTruthy()
+  await checkControls()
+  await type('沿用当前项目'); await click('发送指令')
+  await vi.waitFor(() => expect(document.querySelector('.fc-chat-log h3')?.textContent).toBe('数据说明'))
+  expect(host.orchestrator.conversations.list('local-owner').find(chat => chat.next_seq === 1)?.project_id).toBe('fixture-project')
+  await checkControls()
+})
 it.each(['第二项目', '不在项目中工作'])('routes a new conversation to its saved project after choosing %s', async destination => {
   projectChats()
-  await render(); await click('测试项目 · 运行时'); await click('展开项目对话')
-  await act(async () => container.querySelector<HTMLButtonElement>('.fc-chat-sidebar button')!.click()); await flush()
-  await click('所属项目')
-  const choice = [...document.querySelectorAll<HTMLButtonElement>('.fc-project-menu button')].find(item => item.textContent === destination)!
-  await act(async () => choice.click())
+  await render(); await click('所属项目'); await click('测试项目')
+  await click('所属项目'); await click(destination)
   await type('跨项目新对话'); await click('发送指令'); await refresh()
   const saved = host.orchestrator.conversations.list('local-owner').find(chat => chat.next_seq === 1)!
   expect(saved.project_id).toBe(destination === '第二项目' ? 'other-project' : undefined)

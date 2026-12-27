@@ -4,6 +4,7 @@ import type { Ticket } from '../core/model.ts'
 import { currentEvidence, currentTicket } from './continuity.ts'
 import { independentVerification, type TaskGroup, type PlanStep } from './model.ts'
 import { normalizeFilePath } from './file-storage.ts'
+import { verifiedRevision } from './delivery-model.ts'
 import type { DeliveryArtifact, DeliveryCheck, EvidenceSource, ScenarioResult, StageConclusion, TaskDeliveryState, VerificationReceipt } from './delivery-model.ts'
 
 /** A recorded partial result never completes a ticket. Recheck its real host receipt
@@ -24,7 +25,9 @@ export function currentTarget(id: string, step: PlanStep, state: TaskDeliverySta
   let target = old
   for (const version of state.artifacts) {
     if (version.replaces === target.id && (version.ticket_id === target.ticket_id ||
-      state.previous_tickets?.[version.ticket_id] === target.ticket_id)) target = version
+      state.previous_tickets?.[version.ticket_id] === target.ticket_id) ||
+      version.path && version.path === target.path && version.revision > target.revision &&
+      state[verifiedRevision]?.(version) === target.id) target = version
   }
   if (target !== old && files.some(file => file.id === target.id)) return target.id
   // Pre-link revisions still have a stable ticket, plan and logical output, never a path alone.

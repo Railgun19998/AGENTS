@@ -10,6 +10,8 @@ import { condaShellCommand } from './environment-process.ts'
 import { containerCommand } from './container-command.ts'
 import { delegationTool, workerDelegationTool } from './single-agent.ts'
 import { registerLocalTools } from './local-tools.ts'
+import { answerValues, UserQuestionsSchema, type AskUser } from './user-questions.ts'
+import { waitForAnswer } from './request-input.ts'
 
 const cli = createRequire(import.meta.resolve('@deepseek-ai/dsh/package.json'))
 const base = createRequire(cli.resolve('@deepseek-ai/dsh-base/package.json'))
@@ -27,6 +29,23 @@ export async function mountDsh(ctx: Context, entries: [string, object][]): Promi
   const fibers = []
   for (const [name, config] of entries) fibers.push(ctx.plugin(await dshPlugin(name), config))
   await Promise.all(fibers)
+}
+
+/** Also used in controller-only turns. Mounting questions must not mount local file or command tools. */
+export async function mountDshQuestions(ctx: Context, signal: AbortSignal, ask: (questions: Parameters<AskUser>[0]) => Promise<unknown>) {
+  await mountDsh(ctx, [['dsh-user-questions', {}], ['dsh-tool-ask-user', { mode: 'legacy' }]])
+  const events = ctx as any
+  events.on('user-questions/request', async (request: any) => {
+    signal.throwIfAborted()
+    const questions = UserQuestionsSchema.parse(request.questions.map((q: any) => ({ ...q, multi_select: q.multiSelect })))
+    const reply = await waitForAnswer(signal, () => ask(questions))
+    signal.throwIfAborted()
+    return { answers: questions.map(q => {
+      const values = answerValues(reply, q.id), labels = new Set(q.options?.map(option => option.label))
+      const selected = values.filter(value => labels.has(value)), custom = values.filter(value => !labels.has(value)).join('\n')
+      return { id: q.id, selected, ...custom ? { custom } : {} }
+    }) }
+  })
 }
 /** Canonicalize the deepest existing ancestor, so junctions cannot escape the approved root. */
 export function scopedPath(root: string, input: string, full = false): string {
@@ -53,9 +72,9 @@ export function sessionReadPath(session: NativeSession, input: string): string {
 export class HarnessTools {
   private calls = 0
   private closed = false
-  private constructor(readonly ctx: Context, readonly session: NativeSession, private readonly signal: AbortSignal) {}
-  static async create(session: NativeSession, signal: AbortSignal, redact: (value: any) => any = value => value, surface: 'dsh' | 'agents' = 'dsh'): Promise<HarnessTools> {
-    const ctx = new Context(), tools = new HarnessTools(ctx, session, signal)
+  private constructor(readonly ctx: Context, readonly session: NativeSession, private readonly signal: AbortSignal, private readonly ask?: AskUser) {}
+  static async create(session: NativeSession, signal: AbortSignal, redact: (value: any) => any = value => value, surface: 'dsh' | 'agents' = 'dsh', ask?: AskUser): Promise<HarnessTools> {
+    const ctx = new Context(), tools = new HarnessTools(ctx, session, signal, ask)
     const environmentCalls = new Set<string>()
     const escalations = new Set<string>(), full = session.permission_mode === 'full' && session.purpose !== 'master_readonly'
     try {
@@ -65,6 +84,7 @@ export class HarnessTools {
         // The DSH agent reads its registry directly. Do not mount file, shell, web or sub-session plugins here.
         await mountDsh(ctx, [['dsh-session', {}], ['dsh-session-projection', {}],
           ['dsh-system-prompt', { includeHarnessIdentity: false, includeRuntimeContext: false }], ['dsh-tools', { mode: 'native' }]])
+        if (ask && !session.peer_answer) await mountDshQuestions(ctx, signal, ask)
         for (const { name, description, parameters } of investigation.definitions) ctx.tools.register({
           name, description, parameters: { ...parameters, type: 'object' },
           output: { schema: { type: 'object' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
@@ -107,7 +127,6 @@ export class HarnessTools {
           ['dsh-tool-fs', { readMaxBytes: 32768, readLimit: 400 }],
           [process.platform === 'win32' ? 'dsh-tool-pwsh' : 'dsh-tool-bash', { enableRunInBackground: false, promoteOnTimeout: false }],
           ['dsh-tool-fs-search', { sampleOverCapGlobResults: false, globMaxResults: 100, grepMaxMatches: 100, grepMaxLineBytes: 1000, rawOutputMaxBytes: 262144 }],
-          ['dsh-user-questions', {}], ['dsh-tool-ask-user', { mode: 'legacy' }],
         ] as [string, object][] : [],
         ['dsh-web', {}], ['dsh-web-fetch-http', { maxResponseBytes: 1024 * 1024, maxBodyChars: 24000, timeoutMs: 30000 }],
         ...surface === 'dsh' ? [['dsh-tool-web', { search: false, fetchMaxOutputChars: 24000 }]] as [string, object][] : [],
@@ -121,17 +140,8 @@ export class HarnessTools {
         } })
       if (surface === 'agents') registerLocalTools(ctx, session, input => scopedPath(session.directory, input, full),
         () => createRequire(base.resolve('@deepseek-ai/dsh-tool-fs-search/package.json'))('@vscode/ripgrep').rgPath, input => sessionReadPath(session, input))
-      else (ctx as any).on('user-questions/request', async (request: any) => {
-        const questions = request.questions.map((question: any) => ({ ...question, multi_select: question.multiSelect }))
-        if (questions.length > 32 || new Set(questions.map((question: any) => question.id)).size !== questions.length) throw new Error('问题数量或编号无效')
-        const reply = await session.request('item/tool/requestUserInput', { questions }) as { answers?: Record<string, string[]> } | undefined
-        signal.throwIfAborted()
-        return { answers: questions.map((question: any) => {
-          const values = reply?.answers?.[question.id] ?? [], labels = new Set(question.options?.map((option: any) => option.label))
-          const selected = values.filter(value => labels.has(value)), custom = values.filter(value => !labels.has(value)).join('\n')
-          return { id: question.id, selected, ...custom ? { custom } : {} }
-        }) }
-      })
+      else if (!session.peer_answer && (ask || session.purpose !== 'master_readonly'))
+        await mountDshQuestions(ctx, signal, ask ?? (questions => session.request('item/tool/requestUserInput', { questions })))
       if (session.environment && session.environment.kind !== 'local') ctx.tools.register({ name: 'run_command',
         description: session.environment.kind === 'docker'
           ? `Run a POSIX shell command inside the selected Docker container, working directory ${session.environment.directory}. File tools use host project paths; command paths are container paths.`
@@ -152,7 +162,7 @@ export class HarnessTools {
           if (result.aborted || result.timedOut || result.exitCode !== 0) throw new Error(JSON.stringify(result))
           return result },
       })
-      const readonlyBlocked = () => ['write', 'edit', ...COMMAND_TOOLS, 'request_user_input', 'ask_user_question', ...(!session.network_access ? ['web_fetch'] : [])]
+      const readonlyBlocked = () => ['write', 'edit', ...COMMAND_TOOLS, 'request_user_input', ...ask ? [] : ['ask_user_question'], ...(!session.network_access ? ['web_fetch'] : [])]
       ctx.on('tools/pre-execute', async (exec, next) => {
         if (session.purpose === 'master_readonly' && readonlyBlocked().includes(exec.name)) return { kind: 'deny', reason: '只读调查与讨论仅允许读取和许可范围内的公开检索；修改/执行须走原任务授权。' }
         if (session.no_subagents && delegationTool(exec.name)) return { kind: 'deny', reason: '普通对话禁止子 Agent，未执行委派。' }
@@ -212,9 +222,9 @@ export class HarnessTools {
     } catch (error) { await ctx.fiber.dispose(); throw error }
   }
   schemas() { return this.ctx.tools.schemas().filter(tool => this.session.investigation_tools
-    ? this.session.investigation_tools.definitions.some(item => item.name === tool.name)
+    ? this.session.investigation_tools.definitions.some(item => item.name === tool.name) || this.ask && tool.name === 'ask_user_question'
     : BASIC_TOOLS.includes(tool.name) && !(this.session.no_subagents && delegationTool(tool.name))
-    && !(this.session.purpose === 'master_readonly' && ['write', 'edit', ...COMMAND_TOOLS, 'request_user_input', 'ask_user_question', ...(!this.session.network_access ? ['web_fetch'] : [])].includes(tool.name))
+    && !(this.session.purpose === 'master_readonly' && ['write', 'edit', ...COMMAND_TOOLS, 'request_user_input', ...this.ask ? [] : ['ask_user_question'], ...(!this.session.network_access ? ['web_fetch'] : [])].includes(tool.name))
     && (!this.session.environment || this.session.environment.kind === 'local' || !['pwsh', 'bash'].includes(tool.name))) }
   async execute(callId: string, name: string, args: unknown) {
     return this.ctx.tools.execute({ callId: callId as never, name, arguments: args, signal: this.signal })

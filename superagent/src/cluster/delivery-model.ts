@@ -39,6 +39,8 @@ export interface DeliveryArtifact {
   source_key?: string
   /** Previous version proven to come from this same work item and output. */
   replaces?: string
+  /** Cross-step context provenance only. Never transfers acceptance. */
+  revised_from?: string
   id: string; name: string; path?: string; revision: number; sha256: string; bytes: number; media_type: string
   ticket_id: string; assignment_id: string; agent_id: string; plan_hash: string; created_at: string
   file?: import('./file-storage.ts').FileMetadata
@@ -104,7 +106,10 @@ export interface DeliveryManifest {
   confirmed_at?: string; confirmed_by?: string
   completed_at?: string
 }
+/** In-memory lookup only. Neither an artifact claim nor serialized state authorizes a retest. */
+export const verifiedRevision = Symbol('verifiedRevision')
 export interface TaskDeliveryState {
+  [verifiedRevision]?: (version: DeliveryArtifact) => string | undefined
   artifacts: DeliveryArtifact[]; checks: DeliveryCheck[]; manifest?: DeliveryManifest; rejection?: string
   scenarios?: ScenarioResult[]
   receipts?: VerificationReceipt[]

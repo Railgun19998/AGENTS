@@ -931,7 +931,7 @@ it('supports followup mode switch, queued messages, manual steer, receipt displa
     await click('转为引导')
     await waitForMeeting(() => {
       expect(container.querySelector('.fc-message-queue')).toBeNull()
-      expect(container.querySelector('.fc-room-log')?.textContent).toContain('运行时已接收')
+      expect(container.querySelector('.fc-room-log')?.textContent).toContain('引导已接收')
     })
 
     // A new topic can be queued during an active turn, but not sent into that turn.

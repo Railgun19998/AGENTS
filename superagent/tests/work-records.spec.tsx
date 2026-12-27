@@ -109,6 +109,15 @@ it('uses saved targets and collaboration identity for deleted agents without mer
   expect(seqs(groups()[0]!)).toEqual([1, 2, 3]); expect(seqs(groups()[1]!)).toEqual([4])
   expect(groups()[0]!.querySelector('summary')!.textContent).toContain('已移除的成员')
   expect(groups()[0]!.querySelector('summary')!.textContent).toContain('deleted')
+  expect(groups()[0]!.textContent).toContain('引导已接收')
+})
+
+it('keeps the unresolved receipt and its later confirmation distinct in the event history', () => {
+  render(detail([event(1, 'steering.queued', { code: 'native_prompt_sent' }),
+    event(2, 'steering.unknown', { code: 'receipt_lost' }), event(3, 'steering.delivered', { late: true })]))
+  expect(container.textContent).toContain('引导已提交，等待确认')
+  expect(container.textContent).toContain('接收结果未知，未自动重发')
+  expect(container.textContent).toContain('引导已确认接收')
 })
 
 it('switches to a chronological view without losing rows, preserves collapsed groups on refresh and handles empty records', () => {

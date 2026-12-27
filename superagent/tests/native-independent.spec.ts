@@ -320,7 +320,7 @@ it('binds three AGY lookup functions in project chat and invalidates them after 
     await host.chat()
     expect(cli).toHaveBeenCalledTimes(1)
     verifyLookup(observed)
-    expect(observed.native).toEqual(['read_file'])
+    expect(observed.native).toEqual(['read_file', 'ask_question'])
     const session = cli.mock.calls[0]![5]!
     await expect(session.agy_lookup!.execute('project_list', { path: '.' })).rejects.toThrow()
   } finally { cli.mockRestore() }

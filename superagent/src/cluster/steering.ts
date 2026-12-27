@@ -29,6 +29,7 @@ export interface SteeringReceipt {
   attachment_ids?: string[]
   delivered_attachments?: import('../executor/adapters/native-session.ts').AttachmentDelivery[]
   input_id?: string; parent_input_id?: string
+  submitted_at?: string; updated_at?: string; timed_out_at?: string; late?: boolean
 }
 const INPUT = z.object({ target_id: z.string().min(1).max(200), text: z.string().min(1).max(16000).refine(text => !!text.trim()), attachment_ids: AttachmentIds.optional() }).strict()
 const registries = new WeakMap<Store, TaskSteering>()
@@ -43,7 +44,25 @@ export class TaskSteering {
   private readonly active = new Map<string, { taskId: string; target: SteeringTarget; validate(): void; turn?: LiveTurn; output: ReturnType<typeof createVisibleRun> }>()
   private readonly sending = new Map<string, Promise<SteeringReceipt>>()
   private readonly confirming = new Map<string, Promise<SteeringReceipt>>()
-  confirmed(receipt: SteeringReceipt): Promise<SteeringReceipt> { return this.confirming.get(receipt.id) ?? Promise.resolve(this.recover(receipt)) }
+  private readonly late = new Map<string, Promise<SteeringReceipt | undefined>>()
+  private latest(receipt: SteeringReceipt): SteeringReceipt | undefined {
+    const row = this.store.db.prepare(`SELECT value FROM cluster_event WHERE group_id=? AND json_extract(value,'$.type') LIKE 'steering.%'
+      AND json_extract(value,'$.data.id')=? ORDER BY seq DESC LIMIT 1`).get(receipt.task_id, receipt.id)
+    const saved: SteeringReceipt | undefined = row ? JSON.parse(String(row.value)).data
+      : this.store.get<SteeringReceipt>('master-chat-guidance:' + receipt.task_id + ':' + receipt.id)
+        ?? this.store.get<SteeringReceipt>('meeting-guidance:' + receipt.task_id + ':' + receipt.id)
+    if (saved?.hash === receipt.hash && saved.target.id === receipt.target.id && saved.target.turn_id === receipt.target.turn_id
+      && saved.target.thread_id === receipt.target.thread_id && saved.actor === receipt.actor) return saved
+  }
+  confirmed(receipt: SteeringReceipt): Promise<SteeringReceipt> {
+    return this.confirming.get(receipt.id) ?? Promise.resolve(this.recover(this.latest(receipt) ?? receipt))
+  }
+  lateConfirmation(receipt: SteeringReceipt): Promise<SteeringReceipt | undefined> {
+    const waiting = this.late.get(receipt.id)
+    if (waiting) return waiting
+    const saved = this.latest(receipt)
+    return Promise.resolve(saved?.late ? saved : undefined)
+  }
   constructor(private readonly store: Store) {}
   private owned(id: string, actor: string) {
     const task = this.store.cluster.groups.get(id)
@@ -127,10 +146,12 @@ export class TaskSteering {
     return { targets, receipts: [...receipts.values()].map(receipt => this.recover(receipt)) }
   }
   private record(receipt: SteeringReceipt): SteeringReceipt {
+    const now = new Date().toISOString()
+    receipt = { ...receipt, updated_at: receipt.state === 'unknown' ? receipt.timed_out_at ?? now : now }
     return this.store.atomic(() => {
       if (receipt.input_id) updateOutputReceipt(this.store, receipt.task_id, receipt.input_id, receipt.state)
       const task = this.store.cluster.groups.get(receipt.task_id)
-      if (task) this.store.cluster.events.add({ task_group_id: receipt.task_id, at: new Date().toISOString(),
+      if (task) this.store.cluster.events.add({ task_group_id: receipt.task_id, at: receipt.updated_at!,
         version: task.version, type: `steering.${receipt.state}`, data: { ...receipt } })
       else if (this.store.get('master-chat:' + receipt.task_id)) this.store.set('master-chat-guidance:' + receipt.task_id + ':' + receipt.id, receipt)
       else if (this.store.get('meeting:' + receipt.task_id)) this.store.set('meeting-guidance:' + receipt.task_id + ':' + receipt.id, receipt)
@@ -188,7 +209,7 @@ export class TaskSteering {
     const previous = !entry && this.store.db.prepare(`SELECT value FROM cluster_event WHERE group_id=?
       AND json_extract(value,'$.data.target.id')=? ORDER BY seq DESC LIMIT 1`).get(taskId, body.target_id)
     const previousTarget = previous ? JSON.parse(String(previous.value)).data.target as SteeringTarget : undefined
-    const receipt: SteeringReceipt = { id: randomUUID(), task_id: taskId, actor: identity.actor, key: identity.idempotency_key, hash,
+    const receipt: SteeringReceipt = { id: randomUUID(), submitted_at: new Date().toISOString(), task_id: taskId, actor: identity.actor, key: identity.idempotency_key, hash,
       text: body.text, target: entry?.taskId === taskId ? { ...entry.target } : previousTarget ?? { id: body.target_id, agent_id: '', label: '原接收方',
         runtime: 'codex_app_server', available: false, reason: '原轮次不可用' }, state: 'pending', code: 'sending', message: '正在发送引导。' }
     let refusal: { code: string; message: string } | undefined
@@ -231,12 +252,28 @@ export class TaskSteering {
       result = await turn.steer(text, files, { input_id: receipt.input_id, original: receipt.text })
     }
     catch { result = { state: 'unknown', code: 'receipt_lost', message: '未收到运行时确认，结果未知；没有自动重发。' } }
-    const { confirmation, ...status } = result
+    const { confirmation, late_confirmation, ...status } = result
+    const current = this.latest(receipt)
+    if (!current || current.state !== 'pending') return current ?? receipt
     const saved = this.record({ ...receipt, ...status })
+    let first = Promise.resolve(saved)
     if (confirmation) {
-      const waiting = confirmation.then(result => this.record({ ...saved, ...result }), () => this.record({ ...saved,
-        state: 'unknown', code: 'receipt_lost', message: '补充输入的接收结果未知；没有自动重发。' })).finally(() => this.confirming.delete(receipt.id))
-      this.confirming.set(receipt.id, waiting)
+      first = confirmation.catch(() => ({ state: 'unknown' as const, code: 'receipt_lost', message: '补充输入的接收结果未知；没有自动重发。' }))
+        .then(ack => {
+          const latest = this.latest(saved)
+          return latest?.state === 'queued' ? this.record({ ...latest, ...ack }) : latest ?? saved
+        }).finally(() => this.confirming.delete(receipt.id))
+      this.confirming.set(receipt.id, first)
+    }
+    if (late_confirmation) {
+      // This promise never holds a queue claim open or extends the public receipt deadline.
+      const late = Promise.all([first, late_confirmation]).then(([initial, ack]) => {
+        if (!ack || ack.state === 'unknown' || initial.state !== 'unknown') return
+        const latest = this.latest(initial)
+        if (latest?.state !== 'unknown' || latest.code === 'host_restarted') return
+        return this.record({ ...latest, ...ack, late: true })
+      }).catch(() => undefined).finally(() => this.late.delete(receipt.id))
+      this.late.set(receipt.id, late)
     }
     return saved
   }

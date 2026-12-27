@@ -16,7 +16,7 @@ import { resolvePlanStepStatus } from './context-drawer.tsx'
 import { useMessageOutbox } from './message-outbox.ts'
 import STYLES from './fluent.css?raw'
 import { ProjectPicker, TaskProject, HistoryReferences } from './task-projects.tsx'
-import { approvalDetail, reviewChanged, RevisionStatus, EnvelopeEditor, Scope, NativeRequestCard, PlanApprovalButton, PlanOverview, PlanReview, StepArtifacts } from './task-approvals.tsx'
+import { approvalDetail, reviewChanged, RevisionStatus, EnvelopeEditor, Scope, NativeRequestCard, pendingNativeRequests, PlanApprovalButton, PlanOverview, PlanReview, StepArtifacts } from './task-approvals.tsx'
 import { PlanHistory } from './plan-history.tsx'
 import { messageLabels } from './steering-status.ts'
 import { GuidanceComposer } from './task-steering.tsx'
@@ -175,7 +175,7 @@ function TaskDetailContent({ id, back, showGuidance, chatApprovals }: { id: stri
     {!chatApprovals && (task.stage === 'preparing_execution' || currentStage && !candidate.envelope) && !editing && <section className="fc-card"><EnvelopeEditor detail={candidate} changed={reload} /></section>}
     {envelope && task.stage !== 'planning' && <section className="fc-card"><h3>执行范围</h3><Scope detail={data} />
       <details className="fc-hash"><summary>查看执行包指纹</summary><code>{envelope.hash}</code></details></section>}
-    {!chatApprovals && data.native_requests?.filter(request => request.state === 'pending').map(request => <NativeRequestCard key={request.id} request={request} detail={data} changed={reload} />)}
+    {!chatApprovals && pendingNativeRequests(data).map(request => <NativeRequestCard key={request.id} request={request} detail={data} changed={reload} />)}
     {task.stage === 'waiting_input' && data.work_items.some(item => item.attempts) && <section className="fc-card"><p>恢复沿用原计划和已确认的范围。要求接续原会话的工作项无法恢复时将暂停。仅在允许切换、确认原会话无法加载且已有操作通过安全核查时，才会申请新会话。已撤销的授权不能恢复。</p><Button variant="outline" disabled={action.busy} onClick={() => { void action.mutate('POST task-groups/:id/resume', { id, body: { expected_version: task.version } }) }}>核对并恢复工作项</Button>{action.error && <Message error>{action.error}</Message>}</section>}
     {!!data.work_items.length && <section className="fc-card"><h3>工作项执行</h3>{data.work_items.map(item => {
       const requested = item.fresh_requested && !item.resumption

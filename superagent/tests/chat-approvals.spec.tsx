@@ -3,6 +3,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { TaskConversation } from '../src/client/agents.tsx'
+import { RevisionElapsed } from '../src/client/plan-timers.tsx'
 import { WorkspacePage } from '../src/client/workspace.tsx'
 import { PanelProvider } from '../src/client/provider.tsx'
 import type { T } from '../src/client/text.ts'
@@ -19,6 +20,16 @@ const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]')
 const button = (text: string, target: ParentNode = dialog() ?? document) => [...target.querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent?.trim() === text)!
 async function flush() { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) }) }
 async function click(text: string) { expect(button(text)).toBeTruthy(); await act(async () => button(text).click()); await flush() }
+async function answerText(label: string, value: string) {
+  const field = dialog()!.querySelector<HTMLInputElement>('input[aria-label="' + label + '"]')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, value)
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+}
+async function answerOption(value: string) {
+  await act(async () => dialog()!.querySelector<HTMLInputElement>('input[value="' + value + '"]')!.click())
+}
 async function refresh() {
   await act(async () => document.dispatchEvent(new Event('visibilitychange'))); await flush()
 }
@@ -43,14 +54,14 @@ beforeEach(() => {
   vi.stubGlobal('fetch', async (path: string, init: RequestInit = {}) => {
     const headers = new Headers(init.headers), body = init.body ? JSON.parse(String(init.body)) : undefined
     if (init.method === 'POST') posts.push({ path, body, key: headers.get('idempotency-key') })
-    if (path.includes('/native-requests/') && path.endsWith('/respond')) {
+    if (native.length && path.includes('/native-requests/') && path.endsWith('/respond')) {
       const id = path.split('/native-requests/')[1]!.split('/')[0]!
       const item = native.find(item => item.id === id)!
       item.state = 'answered'
       return new Response(JSON.stringify({ answered: id }), { status: 200 })
     }
     const response = await host.request(init.method ?? 'GET', path, init.body, Object.fromEntries(headers.entries()))
-    if ((init.method ?? 'GET') === 'GET' && /\/task-groups\/[^/?]+(?:\?.*)?$/.test(path)) response.body.native_requests = native
+    if (native.length && (init.method ?? 'GET') === 'GET' && /\/task-groups\/[^/?]+(?:\?.*)?$/.test(path)) response.body.native_requests = native
     if (loseReceipt && init.method === 'POST') { loseReceipt = false; throw new TypeError('lost receipt') }
     return new Response(JSON.stringify(response.body), { status: response.status, headers: { 'content-type': 'application/json' } })
   })
@@ -70,6 +81,24 @@ function requestRevision() {
   const queued = host.engine.requestTaskPlan(id, { expected_version: live.task.version, feedback: '调整材料说明' }, identity('revision'))
   return { id, live, job: queued.task.planning! }
 }
+
+it('stops ticking every second once a running revision exceeds one minute', async () => {
+  const start = new Date('2026-12-27T03:00:00Z')
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+  try {
+    vi.setSystemTime(start.getTime() + 59_000)
+    await act(async () => root.render(<RevisionElapsed started={start.toISOString()} />))
+    expect(container.textContent).toBe('，已用时 59 秒')
+    for (const text of ['60 秒', '1 分钟', '2 分钟', '3 分钟']) {
+      await act(async () => { vi.advanceTimersToNextTimer() })
+      expect(container.textContent).toBe('，已用时 ' + text)
+    }
+    expect(Date.now() - start.getTime()).toBe(180_000)
+    await act(async () => root.render(<RevisionElapsed started="invalid" />))
+    expect(container.textContent).toBe('')
+    expect(vi.getTimerCount()).toBe(0)
+  } finally { vi.useRealTimers() }
+})
 
 it('waits for a saved revision before showing confirmation, then reopens the same snapshot only on request', async () => {
   const { id, job, live } = requestRevision()
@@ -178,7 +207,12 @@ it.each(['accept', 'reject', 'cancel', 'pause', 'closed', 'revoked', 'wrong-mani
   await render(id)
   expect(dialog()?.getAttribute('aria-label')).toBe('总控请求确认主计划修订与执行范围')
   expect(dialog()?.textContent).toContain('规范步骤名称')
-  expect(dialog()?.textContent).toContain('核查材料 → 核查现场材料')
+  const fields = dialog()!.querySelector<HTMLDetailsElement>('[data-revision-step="one"] .fc-revision-fields')!
+  expect(fields.open).toBe(false)
+  await act(async () => fields.querySelector('summary')!.click())
+  expect(fields.open).toBe(true)
+  expect([...fields.querySelectorAll('[data-field="title"] td')].map(cell => cell.textContent)).toEqual(['核查材料', '核查现场材料'])
+  expect(posts).toHaveLength(0)
   expect(dialog()?.textContent).toContain(proposal.pending_envelope!.hash)
   const closed = ['closed', 'wrong-manifest', 'unconfirmed'].includes(decision)
   if (closed || decision === 'revoked') {
@@ -348,15 +382,104 @@ it('waits for master question wording and replies through the existing request',
   await render(task.id)
   expect(dialog()?.textContent).toContain('总控正在整理')
   native[0]!.communication = { state: 'ready', reply: '请确认龄期', questions: [{ id: 'condition', question: '实验龄期' }] }
+  task.version++; host.store.cluster.groups.save(task)
   await refresh()
+  expect(dialog()?.textContent).not.toContain('任务版本或请求已变化')
   expect(button('回复总控').disabled).toBe(true)
-  const field = dialog()!.querySelector('input')!
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, '7 天')
-    field.dispatchEvent(new Event('input', { bubbles: true }))
-  })
+  expect(dialog()!.querySelector('input[type="radio"]')).toBeTruthy()
+  await answerOption('7 天')
+  task.version++; host.store.cluster.groups.save(task)
+  await refresh()
+  expect(dialog()!.querySelector<HTMLInputElement>('input[type="radio"]')!.checked).toBe(true)
   await click('回复总控')
   expect(posts[0]!.body).toEqual({ expected_version: task.version, decision: 'approve', answers: { condition: ['7 天'] } })
+})
+
+it('keeps the original option sets when the controller reorders questions and submits one complete batch', async () => {
+  const task = planned().task
+  task.stage = 'waiting_input'; host.store.cluster.groups.save(task)
+  native.push({ ...request(), method: 'item/tool/requestUserInput', params: { questions: [
+    { id: 'format', question: 'worker-format', multi_select: true, options: [{ label: 'PDF', description: '供审阅' }, { label: 'HTML' }] },
+    { id: 'notes', question: 'worker-notes' },
+    { id: 'days', question: 'worker-days', options: [{ label: '3 天' }, { label: '7 天' }] },
+  ] }, communication: { state: 'ready', questions: [
+    { id: 'days', question: '实验龄期' }, { id: 'format', question: '文件格式' }, { id: 'notes', question: '备注' },
+  ] } })
+  await render(task.id)
+  expect(dialog()!.textContent).not.toContain('worker-')
+  expect(dialog()!.textContent).toContain('供审阅')
+  const fields = dialog()!.querySelectorAll('fieldset.fc-chat-question')
+  expect(fields[0]!.querySelectorAll('input[type=radio]')).toHaveLength(2)
+  expect(fields[1]!.querySelectorAll('input[type=checkbox]')).toHaveLength(2)
+  await answerOption('3 天'); await answerOption('7 天')
+  expect([...dialog()!.querySelectorAll('input[type=radio]:checked')].map(input => input.getAttribute('value'))).toEqual(['7 天'])
+  await answerText('实验龄期', '14 天')
+  expect(dialog()!.querySelector('input[type=radio]:checked')).toBeNull()
+  await answerOption('PDF'); await answerOption('HTML'); await answerOption('PDF')
+  await answerText('文件格式', 'CSV')
+  await answerText('备注', '  ')
+  expect(button('回复总控').disabled).toBe(true)
+  await answerText('备注', '原始值')
+  await click('回复总控')
+  expect(posts).toHaveLength(1)
+  expect(posts[0]!.body).toEqual({ expected_version: task.version, decision: 'approve',
+    answers: { format: ['HTML', 'CSV'], notes: ['原始值'], days: ['14 天'] } })
+})
+
+it('answers a live controller question during first planning through HTTP and awaits plan approval', async () => {
+  host.close()
+  const received = vi.fn()
+  host = clusterHost({ run: async (_role, _input, _schema, _signal, config) => {
+    received(await config!.ask_user!([{ id: 'scope', question: '计划核对哪些资料？', multi_select: true,
+      options: [{ label: '文档' }, { label: '源文件' }] }]))
+    return { thread_id: 'test-controller', turn_id: 'planning-turn', output: { title: '核查计划', steps } }
+  } })
+  const response = await host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: '核查资料', mode: 'plan' },
+    { 'idempotency-key': 'master-ask' })
+  const id = response.body.task.id
+  await render(id)
+  await vi.waitFor(async () => { await refresh(); expect(dialog()?.textContent).toContain('计划核对哪些资料？') })
+  expect(host.store.cluster.groups.get(id)?.stage).toBe('planning')
+  await answerOption('文档'); await answerOption('源文件')
+  await click('回复总控')
+  await vi.waitFor(async () => { await refresh(); expect(host.store.cluster.groups.get(id)?.stage).toBe('awaiting_plan_approval') })
+  expect(received).toHaveBeenCalledExactlyOnceWith({ answers: { scope: ['文档', '源文件'] } })
+  expect(host.store.cluster.approvals.list(id)).toEqual([])
+  expect(host.engine.taskGroup(id, 'local-owner').native_requests).toEqual([])
+  expect(posts).toHaveLength(1)
+  expect(posts[0]!.path).toContain('/native-requests/master-')
+})
+
+it.each(['planning', 'completed', 'replied', 'self_checked', 'cancelled'] as const)('shows live master questions in %s and cancels without sending partial answers', async stage => {
+  const { task } = host.engine.createTaskGroup({ title: '澄清', goal: '核对原始实验结果', project_id: 'fixture-project' }, identity('question'))
+  task.stage = stage; host.store.cluster.groups.save(task)
+  const questions = [{ id: 'country', question: '选择地区', allow_custom: false, options: [{ label: '本地' }] },
+    { id: 'action', question: '下一步', isOther: false, options: [{ label: '等待' }] }]
+  if (stage !== 'planning') native.push(request('stale-worker-request'))
+  native.push({ ...request('master-question'), source: 'orchestrator', method: 'item/tool/requestUserInput',
+    params: { questions }, communication: { state: 'ready', questions } })
+  await render(task.id)
+  expect(dialog()!.textContent).toContain('选择地区')
+  expect(dialog()!.querySelectorAll('.fc-chat-question input')).toHaveLength(2)
+  await answerOption('本地')
+  expect(button('回复总控').disabled).toBe(true)
+  await click('取消回答')
+  expect(posts).toHaveLength(1)
+  expect(posts[0]!.path).toContain('/native-requests/master-question/respond')
+  expect(posts[0]!.body).toEqual({ expected_version: task.version, decision: 'reject' })
+  expect(dialog()).toBeNull()
+})
+
+it('keeps a command approval locked to the reviewed version during a refresh', async () => {
+  const task = planned().task
+  task.stage = 'running'; host.store.cluster.groups.save(task)
+  native.push(request())
+  await render(task.id)
+  task.version++; host.store.cluster.groups.save(task)
+  await refresh()
+  expect(dialog()!.textContent).toContain('任务版本或请求已变化')
+  await click('允许本次操作')
+  expect(posts).toEqual([])
 })
 
 it.each(['expired', 'cancelled'] as const)('removes a native dialog when the request becomes %s', async reason => {

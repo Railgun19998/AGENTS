@@ -2,18 +2,57 @@ import { afterEach, expect, it } from 'vitest'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { CodexReasoner } from '../src/executor/adapters/codex-reasoner.ts'
+import { CodexReasoner, type SteeringDelivery } from '../src/executor/adapters/codex-reasoner.ts'
 
 const directories: string[] = []
 afterEach(() => { for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }) })
-function reasoner(scenario: string, timeout_ms = 5000, timeouts: { startup_timeout_ms?: number; idle_timeout_ms?: number } = {}) {
+function reasoner(scenario: string, timeout_ms = 5000, timeouts: { startup_timeout_ms?: number; idle_timeout_ms?: number; steer_timeout_ms?: number } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'codex-protocol-')); directories.push(directory)
   return new CodexReasoner({ binary: process.execPath, prefix: [resolve('tests/fixtures/codex-server.mjs'), scenario], directory, timeout_ms, ...timeouts })
 }
+it.each(['missing', 'stale', 'gateway', 'refusal', 'accepted'])('keeps turn/completed independent of a late or lost Codex steer (%s)', async mode => {
+  const events: [string, string][] = []
+  const receipt = Promise.withResolvers<SteeringDelivery>()
+  const running = reasoner('steer-' + mode, 5000, { steer_timeout_ms: 10 }).run('researcher', 'original', {}, new AbortController().signal, {
+    runtime: { version: 0, path: '', model: '', api_key_env: '' },
+    agent: { id: 'researcher', version: 0, role: 'researcher', name: '研究', description: '', runtime: 'codex_app_server',
+      model: '', enabled: true, agent_md: '', skills: [], prompts: [] },
+    on_progress: event => events.push([event.kind, event.text]),
+  }, undefined, live => { if (live) receipt.resolve(live.steer('more information')) })
+  await expect(running).resolves.toMatchObject({ output: { reply: 'finished' }, turn_id: 'turn-test' })
+  expect(events).toEqual([['progress', 'original progress'], ['progress', 'already streaming'], [mode === 'accepted' ? 'native_message' : 'progress', 'second progress'],
+    ['progress', 'third progress']])
+  const initial = await receipt.promise
+  expect(initial).toMatchObject({ state: 'unknown', code: 'receipt_lost', timed_out_at: expect.any(String) })
+  expect(initial.late_confirmation).toBeInstanceOf(Promise)
+  const late = await initial.late_confirmation
+  if (mode === 'missing' || mode === 'stale' || mode === 'gateway') expect(late).toBeUndefined()
+  else expect(late?.state).toBe(mode === 'accepted' ? 'delivered' : 'rejected')
+})
 it('uses real stdio framing, disables inherited integrations, and consumes only the matching final result', async () => {
   expect(await reasoner('success').run('researcher', 'ping', {}, new AbortController().signal)).toEqual({
     output: { role: 'researcher', reply: 'ready' }, thread_id: 'thread-test', turn_id: 'turn-test',
   })
+})
+it.each(['answer', 'cancel', 'stale', 'secret', 'permission'])('handles Codex delivery questions in the active turn without enabling operations (%s)', async mode => {
+  const asked: unknown[] = []
+  const action = reasoner(mode === 'permission' ? mode : 'question-' + mode).run('orchestrator', 'delivery', {}, new AbortController().signal, {
+    runtime: { version: 0, path: '', model: '', api_key_env: '' }, prompt_purpose: 'result',
+    agent: { id: 'orchestrator', version: 0, role: 'orchestrator', name: '总控', description: '', runtime: 'codex_app_server',
+      model: '', enabled: true, agent_md: '', skills: [], prompts: [] },
+    ask_user: async questions => {
+      asked.push(questions)
+      const answers: Record<string, string[]> = mode === 'cancel' ? {} : { direction: ['Repack'] }
+      return { answers }
+    },
+  })
+  if (['stale', 'secret', 'permission'].includes(mode)) {
+    await expect(action).rejects.toThrow(/用户提问|额外权限/)
+    expect(asked).toHaveLength(0)
+  } else {
+    await expect(action).resolves.toMatchObject({ output: { reply: 'resumed' }, turn_id: 'turn-test' })
+    expect(asked).toMatchObject([[{ id: 'direction', options: [{ label: 'Repack' }] }]])
+  }
 })
 it('keeps text sessions durable and resumes their exact thread without enabling tools', async () => {
   const started: string[] = []

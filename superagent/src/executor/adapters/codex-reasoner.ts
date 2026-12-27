@@ -16,6 +16,8 @@ import { attachmentImages, attachmentText, imageUrl, AttachmentError } from '../
 import { codexTokens } from '../../cluster/token-usage.ts'
 import { SINGLE_AGENT_INSTRUCTIONS } from './single-agent.ts'
 import { codexChatSchema } from './codex-chat-schema.ts'
+import { answerValues, UserQuestionsSchema } from './user-questions.ts'
+import { requestInput, requestInputTool } from './request-input.ts'
 import { formattedRun } from './output-format.ts'
 import { runtimeTimeout } from '../execution-clock.ts'
 import { outputParser, visibleText, type VisibleOutputParser } from './visible-output.ts'
@@ -23,8 +25,19 @@ import { reportAssistantText, reportProgress, reportThoughtBoundary, type Progre
 export { ROLE_INSTRUCTIONS, COMMUNICATION_INSTRUCTIONS } from '../../cluster/agent-defaults.ts'
 
 export interface ReasoningResult { output: unknown; thread_id: string; turn_id: string; native_output?: false }
-export interface SteeringAck { state: 'delivered' | 'rejected' | 'unknown'; code: string; message: string; delivered_attachments?: AttachmentDelivery[] }
-export interface SteeringDelivery extends Omit<SteeringAck, 'state'> { state: SteeringAck['state'] | 'queued'; confirmation?: Promise<SteeringAck> }
+export interface SteeringAck {
+  state: 'delivered' | 'rejected' | 'unknown'
+  code: string
+  message: string
+  timed_out_at?: string
+  delivered_attachments?: AttachmentDelivery[]
+}
+export interface SteeringDelivery extends Omit<SteeringAck, 'state'> {
+  state: SteeringAck['state'] | 'queued'
+  confirmation?: Promise<SteeringAck>
+  /** After an unknown receipt, resolves with a matched native response or undefined on close. */
+  late_confirmation?: Promise<SteeringAck | undefined>
+}
 export interface LiveTurn {
   thread_id: string; turn_id: string
   delivery?: 'native' | 'next_step' | 'next_turn'
@@ -110,13 +123,27 @@ export class CodexReasoner implements Reasoner {
     const tier = agent?.runtime === 'codex_app_server' ? agent.service_tier : undefined
     // Standard must override even a global Fast default.
     const speed = tier ? { serviceTier: tier } : {}
-    const tools = codexTools(session), calls = codexCalls(tools)
+    const inquiry = new AbortController()
+    const bundle = session?.investigation_tools
+    const askIsolated = bundle && session?.purpose === 'master_readonly' && !session.formal_worker && !session.peer_answer && !configuration?.auxiliary_instruction
+      ? configuration?.ask_user : undefined
+    // Isolated App Server sessions expose only explicitly registered dynamic tools.
+    // Add one host question without modifying the read bundle or its child scope.
+    const tools = codexTools(bundle && askIsolated ? { ...session!, investigation_tools: {
+      ...bundle, definitions: [...bundle.definitions, requestInputTool],
+      execute: (name, args, owner) => name === requestInputTool.name
+        ? requestInput(askIsolated, args, AbortSignal.any([inquiry.signal, signal])) : bundle.execute(name, args, owner),
+    } } : session), calls = codexCalls(tools)
     const isolated = !!tools.investigation
+    // A peer reply borrows its producer's process. Keep the process policy stable
+    // and reject attempts to request a user decision in that particular turn.
+    const ask = !isolated && !configuration?.auxiliary_instruction
+      && (!!configuration?.ask_user || !!session && session.purpose !== 'master_readonly')
     // A marketplace refresh can start git before thread/start applies its tool policy.
     // Disable it at launch wherever integrations are already excluded.
     const noIntegrations = isolated || !session || session.permission_mode !== 'full' && (!session.network_access || session.read_only)
     const identity = [binary, this.options.prefix, hostDirectory, tier || '', tools.investigation?.identity,
-      tools.dynamicTools, session?.no_subagents, session?.formal_worker, noIntegrations]
+      tools.dynamicTools, session?.no_subagents, session?.formal_worker, noIntegrations, !!ask]
     const resumed = session?.resumed_thread ?? configuration?.text_session?.id
     if (isolated && !session?.read_only) throw new Error('隔离调查仅限原生只读线程。')
     const lease = await useNativeRuntime(configuration, 'codex', identity, signal, resumed, () => {
@@ -127,6 +154,7 @@ export class CodexReasoner implements Reasoner {
       }
       const child = spawnEnvironment(binary, [...(this.options.prefix ?? []), 'app-server', '--stdio',
         '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false', '-c', 'features.multi_agent_v2_dynamic_tools=false',
+        '-c', 'features.default_mode_request_user_input=' + !!ask,
         ...noIntegrations ? ['-c', 'features.plugins=false', '-c', 'features.remote_plugin=false', '-c', 'features.apps=false'] : [],
         ...session && !isolated ? [] : ['-c', 'features.hooks=false', '-c', 'notify=[]']],
         { cwd: hostDirectory, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env }, environment)
@@ -149,11 +177,14 @@ export class CodexReasoner implements Reasoner {
     const visible = new Map<string, VisibleOutputParser>()
     const reasoningStreamed = new Map<string, Set<'summary' | 'text'>>()
     const progressMessages = new Set<string>()
+    const startedBeforeAck = new Set<string>()
     let pendingGuidanceReplies = 0
     const commentary = (item: any, text: string) => {
       if (progressMessages.has(item.id)) return
       progressMessages.add(item.id)
-      if (reportAssistantText(configuration, pendingGuidanceReplies > 0 && item.phase === 'commentary', text, threadId, item.id) === 'native_message')
+      const guided = pendingGuidanceReplies > 0 && item.phase === 'commentary' && !startedBeforeAck.has(item.id)
+      startedBeforeAck.delete(item.id)
+      if (reportAssistantText(configuration, guided, text, threadId, item.id) === 'native_message')
         pendingGuidanceReplies = Math.max(0, pendingGuidanceReplies - 1)
     }
     const pending = new Map<number, { method: string; resolve: (value: any) => void; reject: (error: Error) => void }>()
@@ -180,6 +211,7 @@ export class CodexReasoner implements Reasoner {
     const totalMs = runtimeTimeout(session, this.options.timeout_ms, 15 * 60000)
     const startupMs = this.options.startup_timeout_ms ?? 30000, idleMs = this.options.idle_timeout_ms ?? (session ? totalMs : 180000)
     let idleTimeout: ReturnType<typeof setTimeout> | undefined, nativeRequests = 0, lastError = ''
+    const inputIds = new Set<string | number>()
     const withCause = (message: string) => `${message}${lastError ? ` 最近运行时错误：${lastError}。` : ''}`
     const touch = () => {
       clearTimeout(idleTimeout)
@@ -187,10 +219,12 @@ export class CodexReasoner implements Reasoner {
         failure(withCause(`Codex 连续 ${Math.ceil(idleMs / 1000)} 秒未收到当前轮次响应，已停止等待；未自动重试。`)), idleMs)
     }
     const send = (value: unknown) => { child.stdin.write(`${JSON.stringify(value)}\n`, error => { if (error) failure('Codex 连接已断开。') }) }
-    const rpc = (method: string, params: unknown): Promise<any> => new Promise((yes, no) => {
+    const rpc = (method: string, params: unknown, onResponse?: (result: any) => void): Promise<any> => new Promise((yes, no) => {
       if (terminal) { no(new Error('Codex 会话已结束。')); return }
       const id = ++conn.sequence
-      pending.set(id, { method, resolve: yes, reject: no }); send({ id, method, params })
+      // Process the acknowledgement before subsequent notifications in the same stdout chunk.
+      pending.set(id, { method, resolve: value => { onResponse?.(value); yes(value) }, reject: no })
+      send({ id, method, params })
     })
     conn.listen(lines, 'line', line => {
       bytes += Buffer.byteLength(line)
@@ -212,6 +246,35 @@ export class CodexReasoner implements Reasoner {
           return
         }
         if (isolated) { failure('Codex 隔离调查请求额外工具或权限，已阻止。'); return }
+        if (message.method === 'item/tool/requestUserInput') {
+          const params = message.params
+          const parsed = UserQuestionsSchema.safeParse(params?.questions)
+          if (!ask || session?.peer_answer || !turnId || terminal || signal.aborted || params?.threadId !== threadId || params?.turnId !== turnId
+            || !parsed.success || params.questions.some((q: any) => q.isSecret)
+            || inputIds.has(message.id) || !(typeof message.id === 'string' || Number.isSafeInteger(message.id))) {
+            failure('Codex 用户提问未获准、内容无效或与当前轮次不匹配。'); return
+          }
+          inputIds.add(message.id)
+          const questions = parsed.data.map(q => ({ ...q, options: q.options ?? undefined }))
+          nativeRequests++; clearTimeout(idleTimeout)
+          void Promise.resolve().then(() => {
+            signal.throwIfAborted()
+            if (terminal) throw new Error('原生轮次已结束。')
+            session?.assertWork?.()
+            return configuration?.ask_user && !session?.formal_worker ? configuration.ask_user(questions)
+              : session!.request(message.method, { questions, native_request_id: String(message.id) })
+          }).then(reply => {
+            if (terminal || signal.aborted) return
+            // App Server expects one object per answer. Ordinary chat returns flat arrays.
+            const answers = Object.fromEntries(questions.flatMap(q => {
+              const values = answerValues(reply, q.id)
+              return values.length ? [[q.id, { answers: values }]] : []
+            }))
+            send({ id: message.id, result: { answers } })
+          }).catch(() => failure('Codex 用户答复已失效，未继续调用。'))
+            .finally(() => { nativeRequests--; touch() })
+          return
+        }
         if (session && (!lease.warm || !!turnId) && message.params?.threadId === threadId && (!turnId || !message.params.turnId || message.params.turnId === turnId) && !terminal) {
           nativeRequests++; clearTimeout(idleTimeout)
           void session.request(message.method, { ...message.params, native_request_id: String(message.id) }).then(result => {
@@ -231,7 +294,9 @@ export class CodexReasoner implements Reasoner {
           message.result === undefined && missingNativeSession(message.error, session.resumed_thread, 'thread')) {
           item.reject(new NativeSessionUnavailable(session.resumed_thread)); return
         }
-        if (message.error) item.reject(new RpcRejection(`Codex 协议请求失败（${Number.isInteger(message.error.code) ? message.error.code : 'unknown'}）${errorReason(message.error.data?.codexErrorInfo, message.error.message) ? `：${errorReason(message.error.data?.codexErrorInfo, message.error.message)}` : ''}。`))
+        if (message.error && item.method === 'turn/steer' && ![-32600, -32601, -32602, -32001, 401, 403].includes(message.error.code))
+          item.reject(new Error('Codex 引导的接收情况未知。'))
+        else if (message.error) item.reject(new RpcRejection(`Codex 协议请求失败（${Number.isInteger(message.error.code) ? message.error.code : 'unknown'}）${errorReason(message.error.data?.codexErrorInfo, message.error.message) ? `：${errorReason(message.error.data?.codexErrorInfo, message.error.message)}` : ''}。`))
         else {
           if (turnSubmitted && !turnId && message.result?.turn?.id) turnId = message.result.turn.id
           item.resolve(message.result)
@@ -280,6 +345,12 @@ export class CodexReasoner implements Reasoner {
         }
       }
       if (message.method === 'item/started' && params.item?.type !== 'reasoning') reportThoughtBoundary(configuration)
+      // A late acknowledgement cannot reclassify commentary already in flight.
+      if (!pendingGuidanceReplies) {
+        const id = message.method === 'item/agentMessage/delta' ? params.itemId
+          : message.method === 'item/started' && params.item?.type === 'agentMessage' ? params.item.id : undefined
+        if (typeof id === 'string') startedBeforeAck.add(id)
+      }
       const items = codexItems(message.method, params)
       if (items.some(codexBuiltInDelegation)) {
         failure(session?.formal_worker ? '工作项禁止原生子 Agent 委派，已停止调用。'
@@ -352,13 +423,14 @@ export class CodexReasoner implements Reasoner {
       session?.submission?.('starting')
       if (!lease.warm) {
         await rpc('initialize', { clientInfo: { name: 'windows_cluster_planner', version: '0.2.0' },
-          capabilities: { experimentalApi: !!session?.permission_mode || isolated } })
+          capabilities: { experimentalApi: !!session?.permission_mode || isolated || !!ask } })
         send({ method: 'initialized', params: {} })
       }
       const settings = lease.warm || isolated ? {} : await rpc('config/read', { includeLayers: false, cwd: directory })
       const mcp = Object.fromEntries(Object.keys(settings.config?.mcp_servers ?? {}).map(name => [name, { enabled: false }]))
       const plugins = Object.fromEntries(Object.keys(settings.config?.plugins ?? {}).map(name => [name, { enabled: false }]))
-      const instructions = agentInstructions(role, configuration)
+      const instructions = [agentInstructions(role, configuration),
+        (ask || askIsolated) && '需要用户选择时可调用 request_user_input。同伴答疑期间禁止提问。答复仅用于澄清，不能替代授权。'].filter(Boolean).join('\n')
       const model = agent?.model || configuration?.runtime.model
       // MCP/plugin servers run outside the command sandbox. An offline/read-only grant cannot authorize those integrations.
       const nativeConfig = session && noIntegrations ? {
@@ -440,22 +512,28 @@ export class CodexReasoner implements Reasoner {
       session?.event('session.turn', { thread_id: threadId, turn_id: turnId })
       if (!terminal && !signal.aborted) observe?.({ thread_id: threadId, turn_id: turnId, steer: async (text, attachments, context) => {
         if (terminal || signal.aborted) return { state: 'rejected', code: 'turn_ended', message: '目标轮次已结束或取消，未发送。' }
+        const expectedTurnId = turnId
+        const matches = (value: any) => value?.turnId === expectedTurnId && (value.threadId === undefined || value.threadId === threadId)
+        const unknown: SteeringAck = { state: 'unknown', code: 'receipt_lost', message: '未收到运行时确认，接收结果未知；没有自动重发。' }
         let timer: ReturnType<typeof setTimeout> | undefined
         try {
-          if (!context?.peer_question) pendingGuidanceReplies++
-          const response = await Promise.race([
-            rpc('turn/steer', { threadId, expectedTurnId: turnId, input: [{ type: 'text', text: attachmentText(text, attachments), text_elements: [] },
-              ...attachmentImages(attachments).map(file => ({ type: 'image', url: imageUrl(file) }))] }),
-            new Promise<never>((_yes, no) => { timer = setTimeout(() => no(new Error('receipt timeout')), this.options.steer_timeout_ms ?? 8000) }),
-          ])
-          if (response?.turnId !== turnId) return { state: 'unknown', code: 'receipt_mismatch', message: '运行时回执轮次不匹配，接收结果未知；没有自动重发。' }
-          return { state: 'delivered', code: 'runtime_accepted', message: '已送达：运行时已接收；是否落实要求请查看后续执行结果。',
-            ...(attachments?.length ? { delivered_attachments: inlineDelivery(attachments) } : {}) }
-        } catch (error) {
-          if (error instanceof RpcRejection && !context?.peer_question) pendingGuidanceReplies = Math.max(0, pendingGuidanceReplies - 1)
-          return error instanceof RpcRejection
-            ? { state: 'rejected', code: 'runtime_rejected', message: '运行时拒绝引导：目标轮次可能已经结束或发生变化，未自动重发。' }
-            : { state: 'unknown', code: 'receipt_lost', message: '未收到运行时确认，接收结果未知；没有自动重发。' }
+          const receipt = rpc('turn/steer', { threadId, expectedTurnId, input: [{ type: 'text', text: attachmentText(text, attachments), text_elements: [] },
+            ...attachmentImages(attachments).map(file => ({ type: 'image', url: imageUrl(file) }))] }, response => {
+            if (matches(response) && !context?.peer_question) pendingGuidanceReplies++
+          }).then<SteeringAck, SteeringAck>(response => matches(response)
+            ? { state: 'delivered', code: 'runtime_accepted', message: '已送达：运行时已接收；是否落实要求请查看后续执行结果。',
+              ...(attachments?.length ? { delivered_attachments: inlineDelivery(attachments) } : {}) }
+            : { state: 'unknown', code: 'receipt_mismatch', message: '运行时回执轮次不匹配，接收结果未知；没有自动重发。' },
+          error => error instanceof RpcRejection
+            ? { state: 'rejected', code: 'runtime_rejected', message: '运行时拒绝引导：目标轮次可能已经结束或发生变化，未自动重发。' } : unknown)
+          // Keep the original RPC in this connection's pending map until it replies or the turn ends.
+          const deadline = new Promise<SteeringDelivery>(resolve => {
+            timer = setTimeout(() => resolve({ ...unknown, timed_out_at: new Date().toISOString(),
+              late_confirmation: receipt.then(ack => ack.state === 'unknown' ? undefined : ack) }), this.options.steer_timeout_ms ?? 8000)
+          })
+          return await Promise.race([receipt, deadline])
+        } catch {
+          return unknown
         } finally { clearTimeout(timer) }
       } })
       const output = await finished
@@ -465,6 +543,7 @@ export class CodexReasoner implements Reasoner {
       return { output, thread_id: threadId, turn_id: turnId }
     } finally {
       terminal = true
+      inquiry.abort()
       clearTimeout(timeout); clearTimeout(startupTimeout); clearTimeout(idleTimeout); signal.removeEventListener('abort', onAbort)
       conn.detach()
       for (const item of pending.values()) item.reject(new Error('Codex 会话已关闭。'))

@@ -262,10 +262,12 @@ describe('work item and chat isolation', () => {
       const attempt = contexts.filter(value => value.id === step.id).length + 1
       contexts.push({ id: step.id, attempt })
       session!.event('session.started', { thread_id: step.id })
-      observe?.({ thread_id: step.id, turn_id: 'turn', steer: async () => ({ state: 'delivered', code: 'ok', message: 'ok' }) })
+      // A retry resumes the thread and starts a new turn. Replaying its old ID must remain invalid.
+      const turn_id = `turn-${attempt}`
+      observe?.({ thread_id: step.id, turn_id, steer: async () => ({ state: 'delivered', code: 'ok', message: 'ok' }) })
       config!.on_progress!({ kind: 'thinking', text: `PROCESS-ONLY-${step.id} password=not-public`, state: 'completed' })
       await new Promise<void>(yes => { waiting.set(step.id, yes); _s.addEventListener('abort', () => yes(), { once: true }) })
-      return { thread_id: step.id, turn_id: 'turn', output: { state: step.id === 's0' && attempt === 1 ? 'blocked' : 'ready', summary: 'Final work result' } }
+      return { thread_id: step.id, turn_id, output: { state: step.id === 's0' && attempt === 1 ? 'blocked' : 'ready', summary: 'Final work result' } }
     } }
     const host = steeringHost('', worker); cleanup.push(() => host.close())
     let task = host.engine.createTaskGroup({ title: '并行测试', goal: '检查过程播报隔离' }, identity())

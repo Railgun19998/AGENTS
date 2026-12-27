@@ -35,7 +35,7 @@ it('shows only native Claude text from the guided tool step', async () => {
 it('keeps Claude guidance unknown when stdout never acknowledges the submitted message', async () => {
   let ready!: (turn: LiveTurn) => void
   const active = new Promise<LiveTurn>(resolve => { ready = resolve })
-  const adapter = new NativeCli('claude_cli', { binary: process.execPath, prefix: [resolve('tests/fixtures/native-cli-server.mjs'), 'claude', 'guidance-no-ack'], timeout_ms: 4000 })
+  const adapter = new NativeCli('claude_cli', { binary: process.execPath, prefix: [resolve('tests/fixtures/native-cli-server.mjs'), 'claude', 'guidance-no-ack'], timeout_ms: 4000, steering_timeout_ms: 100 })
   const running = adapter.run('analyst', 'original', {}, new AbortController().signal, undefined,
     { directory: resolve('.'), read_only: false, network_access: true, event: () => {}, request: async () => ({}) }, turn => { if (turn) ready(turn) })
   const receipt = await (await active).steer('supplement-marker')

@@ -1,8 +1,72 @@
 /** Display-only formatting for the work plan viewer. The approval snapshot stays intact. */
-import { Fragment, useId, useMemo, useState } from 'react'
+import { Fragment, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Icon } from './controls.tsx'
 import { inlines, markdownBlocks } from './markdown.ts'
 import { MarkdownLite } from './widgets.tsx'
+
+/** Clamp only prose. The full text stays in the snapshot, including line breaks. */
+export function PlanText({ text, label }: { text: string; label: string }) {
+  const id = useId(), ref = useRef<HTMLParagraphElement>(null)
+  const [more, setMore] = useState(false), [expanded, setExpanded] = useState(false)
+  useLayoutEffect(() => {
+    const node = ref.current
+    if (!node || expanded) return
+    const measure = () => setMore(node.scrollHeight > node.clientHeight + 1)
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(measure)
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [text, expanded])
+  return <div className="fc-plan-text">
+    <p id={id} ref={ref} className={expanded ? '' : 'is-clamped'}>{text}</p>
+    {(more || expanded) && <button type="button" aria-expanded={expanded} aria-controls={id}
+      onClick={() => setExpanded(value => !value)}>{expanded ? '收起' : '展开'}{label}</button>}
+  </div>
+}
+
+export interface PlanSection {
+  title: string
+  count?: number
+  content: ReactNode
+}
+
+/** A second click restores the compact view. Keep each original entry as one list item. */
+export function PlanSections({ sections }: { sections: PlanSection[] }) {
+  const prefix = useId()
+  const [active, setActive] = useState<string>()
+  return <>
+    <div className="fc-outline-controls" role="group" aria-label="计划详情">
+      {sections.map(({ title, count }, i) => <button type="button" key={title} id={prefix + '-button-' + i}
+        aria-expanded={active === title} aria-controls={prefix + '-panel-' + i} onClick={() => setActive(active === title ? undefined : title)}>
+        {title}{count !== undefined && <span>{count}</span>}<Icon name={active === title ? 'chevron-up' : 'chevron-down'} size={14} />
+      </button>)}
+    </div>
+    {sections.map(({ title, content }, i) => <div className="fc-outline-panel" key={title} role="region"
+      id={prefix + '-panel-' + i} aria-labelledby={prefix + '-button-' + i} hidden={active !== title}>{content}</div>)}
+  </>
+}
+
+/** Shared presentation only. Approval snapshots must never resolve live work or members. */
+export function StepHeading({ index, phase, title, children }: {
+  index: number; phase?: string; title: string; children: ReactNode
+}) {
+  return <>
+    <span className="fc-drawer-plan-index"><i aria-hidden="true" />#{index}</span>
+    <span className="fc-step-title">{phase && <small>{phase}</small>}<strong>{title}</strong></span>
+    {children}
+  </>
+}
+
+export function StepMeta({ assignee, role, dependencies, children }: {
+  assignee?: string; role: string; dependencies: string[]; children?: ReactNode
+}) {
+  return <p className="fc-plan-modal-step-meta fc-step-meta">
+    <span>{assignee && <><strong>{assignee}</strong> · </>}{role}</span>
+    <span>{dependencies.length ? '依赖 ' + dependencies.join('、') : '无前置依赖'}</span>
+    {children}
+  </p>
+}
 
 export interface StepFileProps {
   inputFiles?: { path: string; from_step: string }[]

@@ -36,6 +36,24 @@ function harness(scenario: string) {
     run: () => reasoner.run('researcher', 'self', {}, abort.signal, configuration, session) }
 }
 
+it.each(['answer', 'cancel'])('adds a scoped question while preserving Codex isolated tools (%s)', async mode => {
+  const h = harness('question-' + mode)
+  const ask_user = vi.fn(async () => {
+    if (mode === 'cancel') {
+      h.abort.abort()
+      await new Promise(() => {})
+    }
+    return { answers: { plan: ['Only P6'] } }
+  })
+  const action = h.reasoner.run('orchestrator', 'Plan', {}, h.abort.signal,
+    { ...h.configuration, ask_user, prompt_purpose: 'plan' }, h.session)
+  if (mode === 'cancel') await expect(action).rejects.toThrow('取消')
+  else await expect(action).resolves.toMatchObject({ output: { summary: 'Only P6' } })
+  expect(ask_user).toHaveBeenCalledExactlyOnceWith([{ id: 'plan', question: 'Which project scope?' }])
+  expect(h.execute).not.toHaveBeenCalled()
+  expect(h.session.request).not.toHaveBeenCalled()
+  expect(h.tools.definitions.map(t => t.name)).toEqual(['project_read'])
+})
 it('advertises only the scoped read functions and rejects injected delegation definitions', () => {
   const h = harness('investigate')
   expect(h.reasoner.capabilities).not.toHaveProperty('native_delegation')

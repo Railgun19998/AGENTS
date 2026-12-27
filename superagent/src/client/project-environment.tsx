@@ -82,7 +82,7 @@ export function ProjectEnvironmentControl({ project, changed, disabled = false }
   const [open, setOpen] = useState(false)
   useEffect(() => { if (!project) setOpen(false) }, [project])
   const kind = project?.environment?.kind
-  const label = kind === 'conda' ? '执行环境 · Conda' : kind === 'docker' ? '执行环境 · Docker' : '执行环境'
+  const label = kind === 'conda' ? 'Conda' : kind === 'docker' ? 'Docker' : project ? '本机' : '执行环境'
   return <>
     <button type="button" className="fc-context-chip fc-env-chip" data-selected={!!kind && kind !== 'local'}
       aria-label="执行环境" aria-haspopup="dialog" aria-expanded={open}

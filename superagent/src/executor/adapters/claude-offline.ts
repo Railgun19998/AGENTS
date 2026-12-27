@@ -16,7 +16,7 @@ export function claudeOfflineEnvironment(base: NodeJS.ProcessEnv): NodeJS.Proces
 }
 
 /** Serialized into an owned Node hook; it has no imports, credentials or network operations. */
-function fileGuard(root: string, readOnly: boolean) {
+function fileGuard(root: string, readOnly: boolean, questions: boolean) {
   const fs = process.getBuiltinModule('node:fs')
   const path = process.getBuiltinModule('node:path')
   let input = ''
@@ -26,6 +26,11 @@ function fileGuard(root: string, readOnly: boolean) {
     let allowed = false
     try {
       const event = JSON.parse(input), tool = event.tool_name, args = event.tool_input
+      if (questions && tool === 'AskUserQuestion') {
+        // Leave the interaction to the stdio permission host, never answer or approve it here.
+        process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask' } }) + '\n')
+        return
+      }
       const tools = readOnly ? ['Read', 'Glob', 'Grep'] : ['Read', 'Glob', 'Grep', 'Edit', 'Write']
       const inside = (file: string) => { const relative = path.relative(root, file); return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative) }
       const protectedPath = (file: string) => path.relative(root, file).split(/[\\/]/).some(part => /^(?:\.git|\.claude|\.codex|\.agents|\.aws|\.ssh|\.local-cluster|\.mcp\.json|\.env(?:\..*)?)$/i.test(part))
@@ -71,9 +76,10 @@ function fileGuard(root: string, readOnly: boolean) {
   })
 }
 
-export function claudeOfflinePolicy(session: NativeSession) {
+export function claudeOfflinePolicy(session: NativeSession, questions = false) {
   const tools = session.read_only ? ['Read', 'Glob', 'Grep'] : ['Read', 'Glob', 'Grep', 'Edit', 'Write']
-  const source = `(${fileGuard.toString()})(${JSON.stringify(realpathSync(session.directory))},${session.read_only})`
+  if (questions) tools.push('AskUserQuestion')
+  const source = `(${fileGuard.toString()})(${JSON.stringify(realpathSync(session.directory))},${session.read_only},${questions})`
   // Keep the policy outside the writable project and below Windows/Conda's command-line length limit.
   const base = resolve('.local-cluster/claude-file-policies'); mkdirSync(base, { recursive: true })
   const directory = mkdtempSync(join(base, 'session-')), guard = join(directory, 'guard.cjs'), config = join(directory, 'settings.json')

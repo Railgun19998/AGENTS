@@ -270,6 +270,7 @@ export interface NativeRecovery {
   retry_after_ms?: number
 }
 export interface NativeRequest {
+  source?: 'orchestrator'
   answered_by?: 'user' | 'orchestrator'
   id: string; ticket_id: string; assignment_id: string; method: string; params: Record<string, unknown>;
   state: 'pending' | 'answered' | 'expired'; created_at: string
@@ -358,6 +359,7 @@ export function taskStatus(task: TaskGroup): string {
 
 /** All writes are called inside the SAME repository transaction as native Ticket mutations. */
 export interface ClusterRepository {
+  masterQuestions?(task: TaskGroup): NativeRequest[]
   peerPending?(assignmentId: string): boolean
   legacyTransfers?(id: string, owner: string): { text: string; users: string[] }[]
   /** Read-only access to existing ordinary conversations for scoped memory references. */

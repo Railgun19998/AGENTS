@@ -12,6 +12,36 @@ afterEach(async () => { server?.closeAllConnections(); if (server) await new Pro
 const proxy = { mode: 'direct' as const, url: '', no_proxy: '' }
 const schema = { type: 'object', properties: { reply: { type: 'string' } }, required: ['reply'] }
 const completion = (output: unknown) => ({ id: 'supplier-completion-id', choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify(output) } }] })
+it.each(['controller', 'worker'])('uses native API questions without treating the answer as execution evidence (%s)', async mode => {
+  const requests: any[] = []
+  const url = await endpoint(async (req, res) => {
+    const chunks = []; for await (const chunk of req) chunks.push(chunk)
+    requests.push(JSON.parse(Buffer.concat(chunks).toString()))
+    res.end(JSON.stringify(requests.length === 1 ? { id: 'question', choices: [{ finish_reason: 'tool_calls', message: {
+      role: 'assistant', content: null, tool_calls: [{ type: 'function', id: 'choice', function: { name: 'request_user_input',
+        arguments: JSON.stringify({ questions: [{ id: 'decision', question: 'Continue?' }] }) } }],
+    } }] } : completion(mode === 'worker' ? { state: 'ready' } : { reply: 'received' })))
+  })
+  const ask_user = vi.fn(async () => ({ answers: { decision: ['Repack'] } }))
+  const adapter = new ProviderReasoner({ apiKey: () => 'fixture' })
+  if (mode === 'controller') {
+    const result = await adapter.run('orchestrator', 'delivery', schema, new AbortController().signal,
+      { ...configuration(url), ask_user, prompt_purpose: 'result' })
+    expect(requests[0].tools.map((tool: any) => tool.function.name)).toEqual(['request_user_input'])
+    expect(result.output).toEqual({ reply: 'received' })
+    expect(ask_user).toHaveBeenCalledExactlyOnceWith([{ id: 'decision', question: 'Continue?' }])
+  } else {
+    const request = vi.fn(async () => ({ answers: { decision: { answers: ['Repack'] } } }))
+    await expect(adapter.run('executor', 'work', {}, new AbortController().signal, configuration(url), {
+      directory: process.cwd(), read_only: true, network_access: false, formal_worker: true, event: () => {}, request,
+    })).rejects.toThrow('没有成功执行任何工具')
+    expect(request).toHaveBeenCalledExactlyOnceWith('item/tool/requestUserInput', { questions: [{ id: 'decision', question: 'Continue?' }] })
+  }
+  expect(requests).toHaveLength(2)
+  const receipt = requests[1].messages.at(-1)
+  expect(receipt).toMatchObject({ role: 'tool', tool_call_id: 'choice' })
+  expect(JSON.parse(receipt.content)).toMatchObject({ value: { answers: { decision: ['Repack'] } } })
+})
 it('keeps an HTTP connection across calls and separates a changed credential', async () => {
   const sockets: unknown[] = [], owner = {}, pool = enableRuntimePool(owner)
   const url = await endpoint(async (req, res) => {
@@ -289,6 +319,30 @@ it('consumes guidance in the existing API loop and confirms it only after the ne
   expect(inputs[1].messages.filter((message: any) => message.content === 'supplement-marker')).toHaveLength(1)
   expect(inputs[1].messages).toContainEqual({ role: 'assistant', content: '{"reply":"initial"}' })
   expect((await live!.steer('too late')).state).toBe('rejected')
+})
+it('keeps multiple API inputs ordered and never replays claimed guidance after a lost response', async () => {
+  const inputs: any[] = [], first = Promise.withResolvers<void>()
+  let live!: import('../src/executor/adapters/codex-reasoner.ts').LiveTurn
+  const url = await endpoint(async (req, res) => {
+    const chunks = []; for await (const chunk of req) chunks.push(chunk)
+    inputs.push(JSON.parse(Buffer.concat(chunks).toString()))
+    if (inputs.length === 1) {
+      await first.promise
+      res.end(JSON.stringify(completion({ reply: 'initial' })))
+    } else res.destroy()
+  })
+  const adapter = new ProviderReasoner({ apiKey: () => 'fixture' })
+  const running = adapter.run('orchestrator', 'original', schema, new AbortController().signal, configuration(url), undefined, turn => { if (turn) live = turn })
+  const failed = expect(running).rejects.toThrow()
+  await vi.waitFor(() => expect(inputs).toHaveLength(1))
+  const a = await live.steer('marker-1'), b = await live.steer('marker-2')
+  expect([a.state, b.state]).toEqual(['queued', 'queued'])
+  first.resolve()
+  await failed
+  expect((await Promise.all([a.confirmation, b.confirmation])).map(ack => ack?.state)).toEqual(['unknown', 'unknown'])
+  expect(inputs).toHaveLength(2)
+  expect(inputs[1].messages.filter((m: any) => /^marker-/.test(m.content)).map((m: any) => m.content)).toEqual(['marker-1', 'marker-2'])
+  expect((await live.steer('late')).state).toBe('rejected')
 })
 it('does not send queued API guidance after the original call is cancelled', async () => {
   let live: import('../src/executor/adapters/codex-reasoner.ts').LiveTurn | undefined, requests = 0

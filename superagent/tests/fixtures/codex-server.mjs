@@ -5,7 +5,12 @@ const send = value => process.stdout.write(`${JSON.stringify(value)}\n`)
 const tier = scenario === 'configured' || scenario === 'tier-ignored' ? 'priority' : scenario === 'standard-resume' ? 'default' : undefined
 const cliDefault = scenario === 'inherit-fast' ? 'priority' : scenario === 'inherit-standard' ? null : undefined
 createInterface({ input: process.stdin }).on('line', line => {
-  const { id, method, params } = JSON.parse(line)
+  const { id, method, params, result } = JSON.parse(line)
+  if (id === 901 && scenario.startsWith('question-')) {
+    if (scenario === 'question-cancel' ? Object.keys(result.answers).length : result.answers.direction?.answers?.[0] !== 'Repack') process.exit(37)
+    send({ method: 'turn/completed', params: { threadId: 'thread-test', turn: { id: 'turn-test', status: 'completed', items: [
+      { id: 'answer', type: 'agentMessage', text: JSON.stringify({ reply: 'resumed' }) }] } } }); return
+  }
   const expectedTier = method === 'thread/resume' && cliDefault !== undefined ? cliDefault : tier
   if (['thread/start', 'thread/resume', 'turn/start'].includes(method) && (params.serviceTier !== expectedTier || 'serviceTierForTurn' in params)) {
     send({ id, error: { code: -32032 } }); return
@@ -14,6 +19,24 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (method === 'initialize') send({ id, result: {} })
   if (method === 'model/list') send({ id, result: { data: [{ model: 'test', isDefault: true, inputModalities: scenario === 'text-model' ? ['text'] : ['text', 'image'] }] } })
   if (method === 'config/read') send({ id, result: { config: { service_tier: cliDefault, mcp_servers: { inherited: {} }, plugins: { inherited: { enabled: true } } } } })
+  if (method === 'turn/steer' && scenario.startsWith('steer-')) {
+    if (params.threadId !== 'thread-test' || params.expectedTurnId !== 'turn-test') process.exit(39)
+    const note = text => ({ method: 'item/completed', params: { threadId: 'thread-test', turnId: 'turn-test',
+      item: { type: 'agentMessage', phase: 'commentary', id: text, text } } })
+    setTimeout(() => {
+      send(note('original progress'))
+      send({ method: 'item/started', params: note('already streaming').params })
+      const ack = scenario === 'steer-refusal' ? { id, error: { code: -32001 } }
+        : scenario === 'steer-gateway' ? { id, error: { code: 504 } }
+        : { id, result: { turnId: scenario === 'steer-stale' ? 'old-turn' : 'turn-test' } }
+      // A single stdout chunk must still respect wire order before dispatching a commentary item.
+      const messages = [scenario === 'steer-missing' ? undefined : ack, note('already streaming'), note('second progress'), note('third progress'),
+        { method: 'turn/completed', params: { threadId: 'thread-test', turn: { id: 'turn-test', status: 'completed',
+          items: [{ id: 'final', type: 'agentMessage', phase: 'final_answer', text: '{"reply":"finished"}' }] } } }]
+      process.stdout.write(messages.filter(Boolean).map(value => JSON.stringify(value) + '\n').join(''))
+    }, 100)
+    return
+  }
   if (method === 'thread/start' || method === 'thread/resume') {
     if (scenario === 'planning-host-action' && (!params.baseInstructions.includes('宿主结构化动作') || !params.baseInstructions.includes('规划联网搜索')
       || params.model !== 'selected-vision-model')) { send({ id, error: { code: -32030 } }); return }
@@ -30,6 +53,15 @@ createInterface({ input: process.stdin }).on('line', line => {
       approvalPolicy: scenario === 'unsafe-policy' ? 'on-request' : 'never', sandbox: { type: 'readOnly', networkAccess: false } } })
   }
   if (method === 'turn/start') {
+    if (scenario.startsWith('question-')) {
+      if (!process.argv.includes('features.default_mode_request_user_input=true') || params.approvalPolicy !== 'never') process.exit(37)
+      send({ id, result: { turn: { id: 'turn-test' } } })
+      send({ id: 901, method: 'item/tool/requestUserInput', params: { threadId: 'thread-test',
+        turnId: scenario === 'question-stale' ? 'old' : 'turn-test', isBlocking: true, itemId: 'ask',
+        questions: [{ id: 'direction', header: 'Choice', question: 'Next step?', isSecret: scenario === 'question-secret',
+          options: [{ label: 'Repack', description: 'Fix archive' }] }] } })
+      return
+    }
     if (scenario === 'planning-host-action') {
       const variants = params.outputSchema?.properties?.response?.anyOf
       if (!['project_read', 'planning_web_search'].every(action => variants?.some(branch => branch.properties?.action?.const === action))
@@ -84,7 +116,7 @@ createInterface({ input: process.stdin }).on('line', line => {
       send({ method: 'thread/tokenUsage/updated', params: { threadId: 'thread-test', turnId: 'foreign-turn', tokenUsage: { total: { inputTokens: 999999, outputTokens: 99 } } } })
       if (scenario === 'token-failure') { send({ method: 'turn/completed', params: { threadId: 'thread-test', turn: { id: 'turn-test', status: 'failed', error: { codexErrorInfo: 'internalServerError' } } } }); return }
     }
-    if (scenario === 'hang') return
+    if (scenario === 'hang' || scenario.startsWith('steer-')) return
     if (['progress', 'endless-progress', 'foreign-progress'].includes(scenario)) {
       const timer = setInterval(() => send({ method: 'item/reasoning/summaryTextDelta', params: {
         threadId: scenario === 'foreign-progress' ? 'foreign-thread' : 'thread-test', turnId: 'turn-test', delta: 'working' } }), 100)

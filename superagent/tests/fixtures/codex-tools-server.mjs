@@ -30,6 +30,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (method === 'config/read') emit({ id, result: { config: {} } })
   if (method === 'thread/start' || method === 'thread/resume') {
     const names = params.dynamicTools?.map(entry => entry.name) ?? []
+    if (scenario.startsWith('question-') && JSON.stringify(names.sort()) !== '["project_read","request_user_input"]') process.exit(21)
     if (names.includes('delegate_agent') || params.developerInstructions.includes('delegate_agent')) process.exit(5)
     if (!formal) {
       if (!['features.plugins=false', 'features.remote_plugin=false', 'features.apps=false'].every(flag => process.argv.includes(flag)) ||
@@ -47,6 +48,10 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (method === 'turn/start') {
     task = params.input[0].text
     emit({ id, result: { turn: { id: turnId } } })
+    if (scenario.startsWith('question-')) {
+      call('request_user_input', { questions: [{ id: 'plan', question: 'Which project scope?' }] })
+      return
+    }
     if (scenario.startsWith('blocked-')) {
       const item = { id: 'unexpected', type: scenario.slice(8), kind: 'started', tool: 'spawnAgent', agentThreadId: 'unexpected' }
       if (item.type === 'collabAgentToolCall') finish({ accepted: true }, [item])
@@ -68,6 +73,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (!method && id === 0) {
     event('item/completed', { item: { ...tool, contentItems: result.contentItems, status: 'completed', success: result.success } })
     const received = JSON.parse(result.contentItems[0].text)
+    if (scenario === 'question-answer') { finish({ summary: received.answers.plan[0] }); return }
     event('thread/tokenUsage/updated', { tokenUsage: { total: { inputTokens: 8, outputTokens: 2, cachedInputTokens: 1 } } })
     finish({ summary: received.value })
   }

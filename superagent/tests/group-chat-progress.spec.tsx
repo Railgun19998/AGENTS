@@ -65,8 +65,8 @@ beforeEach(() => {
     else if (route === 'conversations') body = { items: [page.conversation] }
     else if (route === 'conversations/chat') {
       const incremental = url.searchParams.has('after_revision'), cursor = Number(url.searchParams.get('after_tool') ?? 0)
-      body = { ...page, incremental, messages: incremental ? [] : page.messages,
-        tools: { requests: [], events: tools.slice(incremental ? cursor : 0) }, next_tool: tools.length }
+      body = { ...page, incremental, messages: incremental ? page.messages.filter(row => (row.revision ?? 0) > Number(url.searchParams.get('after_revision'))) : page.messages,
+        tools: { requests: page.tools?.requests ?? [], events: tools.slice(incremental ? cursor : 0) }, next_tool: tools.length }
     } else if (route === 'task-groups/task') body = liveTask
     else if (route === 'task-groups/task/steering') body = { targets: [] }
     else if (route === 'task-groups/task/messages') body = { items: [] }
@@ -202,6 +202,8 @@ it('keeps only the live attempt running in TaskConversation while another depend
     current.state = state
     await refresh()
     expect(title(3), state).not.toMatch(/已完成工作|正在工作/)
+    if (state === 'approval') expect(title(3)).toContain('等待用户确认')
+    if (state === 'failed') expect(title(3)).toContain('工作异常结束')
     expect(log().querySelector('[data-running="true"]')).toBeNull()
   }
   current.state = 'completed'
@@ -287,6 +289,109 @@ it('shows the failure time separately from submission and preserves old rows wit
   page.messages = [{ ...failed, failed_at: at(26) }, { ...failed, id: 'legacy', seq: 2, created_at: at(30) }]
   await render(<WorkspacePage conversationId="chat" onSelect={() => {}} />)
   expect(rows().map(row => row.querySelector('time')?.dateTime)).toEqual([at(0), at(26), at(30), at(30)])
+})
+
+it('keeps the original work live through a guidance timeout and updates only the matching receipt on late confirmation', async () => {
+  const root = page.messages[0]!
+  Object.assign(root, { state: 'running', reply: undefined, replied_at: undefined })
+  tools = [{ type: 'conversation.progress', message_id: root.id, at: at(1), progress: broadcast('原任务仍在执行', 'thinking') }]
+  const guide = { ...root, id: 'guide', text: '补充条件', seq: 2, created_at: at(2), state: 'steered' as const, steering: {
+    id: 'guide-ack', parent_input_id: root.id, input_id: 'guide', task_id: 'chat', actor: 'fixture', key: 'k', hash: 'h', text: '补充条件',
+    target: { id: 'target', agent_id: 'orchestrator', label: '总控', available: true, reason: '', runtime: 'antigravity_cli' as const },
+    state: 'queued' as const, code: 'native_prompt_sent', message: '等待确认',
+  } }
+  page.messages.push(guide)
+  await render(<WorkspacePage conversationId="chat" onSelect={() => {}} />)
+  const status = () => log().querySelector<HTMLElement>('[data-message-key="chat:guide"] .fc-message-status')!
+  expect(status().textContent).toContain('引导已提交，等待确认')
+  expect(status().dataset.tone).toBe('waiting')
+  const timeout = '2026-12-06T13:01:32.000Z'
+  page.messages[1] = { ...guide, revision: ++page.next_revision!, state: 'unknown', error: '引导接收结果未知，未自动重发。',
+    steering: { ...guide.steering, state: 'unknown', code: 'receipt_lost', updated_at: timeout, timed_out_at: timeout } }
+  await refresh()
+  expect(status().textContent).toContain('引导暂未确认，任务仍在执行')
+  expect(status().querySelector('time')?.dateTime).toBe(timeout)
+  expect(log().querySelector('[data-message-key="chat:guide"] header time')?.getAttribute('datetime')).toBe(at(2))
+  expect(log().querySelector('.is-failure')).toBeNull()
+  expect(log().textContent).toContain('正在工作')
+  expect(log().textContent).not.toContain('已完成工作')
+  page.tools = { requests: [{ message_id: root.id, state: 'pending', method: 'session/request_permission', params: {}, created_at: timeout, id: 'perm' }], events: [] }
+  await refresh()
+  expect(log().textContent).toContain('等待用户确认')
+  page.tools.requests = []
+  const late = '2026-12-06T13:03:05.000Z'
+  page.messages[1] = { ...guide, revision: ++page.next_revision!, steering: { ...guide.steering, state: 'delivered', late: true, updated_at: late } }
+  await refresh()
+  expect(status().textContent).toContain('引导已确认接收')
+  expect(status().dataset.tone).toBe('delivered')
+  expect(status().querySelector('time')?.dateTime).toBe(late)
+  expect(log().textContent).toContain('正在工作')
+  page.messages[0] = { ...root, state: 'failed', revision: ++page.next_revision!, error: '原生进程异常退出', failed_at: '2026-12-06T13:03:10.000Z' }
+  await refresh()
+  expect(log().textContent).toContain('工作异常结束')
+  expect(log().textContent).not.toContain('已完成工作')
+  expect(log().querySelectorAll('[data-message-key="chat:guide"]')).toHaveLength(1)
+})
+
+it('keeps each input outcome independent of later work and never claims a failed or cancelled input succeeded', async () => {
+  const first = page.messages[0]!
+  page.messages.push({ ...first, id: 'failed', state: 'failed', text: '第二个问题', reply: undefined, replied_at: undefined,
+    error: '本次失败', seq: 2, created_at: at(11), failed_at: at(15) },
+  { ...first, id: 'cancelled', state: 'cancelled', text: '第三个问题', reply: undefined, replied_at: undefined, seq: 3, created_at: at(20) },
+  { ...first, id: 'new', state: 'running', text: '接着处理', reply: undefined, replied_at: undefined, seq: 4, created_at: at(30) })
+  tools = page.messages.map((row, i) => ({ type: 'conversation.progress', message_id: row.id, at: at(i * 10 + 2), progress: broadcast('工作中') }))
+  await render(<WorkspacePage conversationId="chat" onSelect={() => {}} />)
+  expect([...log().querySelectorAll('.fc-thought-chain-title')].map(title => title.textContent)).toEqual([
+    '已完成工作（1 步）', '工作异常结束（1 步）', '已停止工作（1 步）', '正在工作（1 步）',
+  ])
+})
+
+it('closes only a segment on a new exchange and reports the actual master failure on the last segment', async () => {
+  events = [
+    event(1, 'collaboration.progress', { agent_id: 'orchestrator', input_id: 'root', ...broadcast('检查') }),
+    event(2, 'collaboration.peer_question', { question_id: 'q', agent_id: 'a', recipient_agent_id: 'b', text: '进度如何' }),
+    event(3, 'collaboration.progress', { agent_id: 'orchestrator', input_id: 'root', ...broadcast('检查中') }),
+    event(4, 'conversation.failed', { id: 'root', state: 'failed', text: '问题', error: '调用失败', created_at: at(0) }),
+  ]
+  await task()
+  expect([...log().querySelectorAll('.fc-thought-chain-title')].map(title => title.textContent)).toEqual([
+    '已结束本段进度（1 步）', '工作异常结束（1 步）',
+  ])
+  expect(log().querySelector('.fc-message-status time')?.getAttribute('datetime')).toBe(at(4))
+})
+
+it('matches worker receipt times and attempts without attaching the active status to an older attempt', async () => {
+  liveTask = { task: { id: 'task', version: 2, stage: 'running' },
+    work_items: [{ id: 'ticket-1', role: 'executor', title: '测试', attempts: 2 }] }
+  const receipt = (id: string, attempt: number) => ({
+    id, key: 'direct-' + id, target: { ...worker(1, attempt), label: '执行员' }, text: '测试引导 ' + id, code: 'receipt_lost',
+    state: 'unknown', submitted_at: at(1), updated_at: at(5),
+  })
+  events = [event(1, 'collaboration.progress', { ...worker(1, 2), ...broadcast('工作中') }),
+    event(2, 'steering.unknown', receipt('old', 1)), event(3, 'steering.unknown', receipt('active', 2)),
+    event(4, 'steering.rejected', { ...receipt('rejected', 2), code: 'refused', state: 'rejected', updated_at: at(7) })]
+  await task()
+  const row = (id: string) => log().querySelector<HTMLElement>(`[data-message-key="steering:${id}"]`)!
+  expect(row('old').textContent).toContain('接收结果未知，未自动重发')
+  expect(row('active').textContent).toContain('引导暂未确认，任务仍在执行')
+  expect(row('active').querySelector('header time')?.getAttribute('datetime')).toBe(at(1))
+  expect(row('active').querySelector('.fc-message-status time')?.getAttribute('datetime')).toBe(at(5))
+  expect(row('rejected').textContent).toContain('引导未被接收')
+  expect(row('rejected').querySelector('.fc-message-status')?.getAttribute('data-tone')).toBe('rejected')
+  liveTask.work_items[0]!.outcome = 'failed'
+  await refresh()
+  expect(row('active').textContent).not.toContain('任务仍在执行')
+  expect(log().textContent).toContain('工作异常结束')
+  expect(log().textContent).not.toContain('已完成工作')
+})
+
+it('does not infer success when a task cancellation closes the work log', async () => {
+  liveTask = { task: { id: 'task', version: 2, stage: 'cancelled' }, work_items: [] }
+  events = [event(1, 'collaboration.progress', { agent_id: 'orchestrator', input_id: 'run', ...broadcast('工作中') }),
+    event(2, 'task.cancelled', {})]
+  await render(<TaskConversation id="task" approvals={false} />)
+  expect(log().textContent).toContain('已停止工作')
+  expect(log().textContent).not.toContain('已完成工作')
 })
 
 it('merges ordinary conversation progress incrementally without duplicates or a #1 label', async () => {

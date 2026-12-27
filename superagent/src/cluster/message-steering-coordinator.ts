@@ -19,7 +19,7 @@ export function checkReplay(saved: string, hash: string) {
 }
 
 interface Message {
-  id: string; text: string; state: string; error?: string
+  id: string; text: string; state: string; error?: string; failed_at?: string
   attachment_ids?: string[]; reference_attachment_ids?: string[]
   steering_key?: string; steering_target_id?: string; steering?: SteeringReceipt; steered_into?: string
 }
@@ -34,11 +34,12 @@ const unknown = '引导接收结果未知，未自动重发。'
 const targetInput = z.object({ target_id: z.string().min(1).max(200) }).strict()
 
 function outcome<M extends Message>(message: M, receipt?: SteeringReceipt): M {
-  const state = receipt?.state === 'rejected' ? 'queued'
+  const state = receipt?.state === 'rejected' && !receipt.late ? 'queued'
     : receipt?.state === 'delivered' || receipt?.state === 'queued' ? 'steered' : 'unknown'
   return { ...message, state, steering: receipt,
     steered_into: state === 'queued' ? undefined : message.steered_into,
-    error: state === 'unknown' ? unknown : state === 'queued' ? receipt?.message : undefined }
+    failed_at: state === 'unknown' ? receipt?.updated_at ?? new Date().toISOString() : undefined,
+    error: state === 'unknown' ? receipt?.state === 'rejected' ? receipt.message : unknown : state === 'queued' ? receipt?.message : undefined }
 }
 
 interface Queue<M> {
@@ -70,7 +71,7 @@ export class MessageSteeringCoordinator<M extends Message> {
     if (message.state !== 'steering' && !(message.state === 'steered' && message.steering && ['pending', 'queued', 'rejected', 'unknown'].includes(message.steering.state))) return message
     const receipt = lookup?.() ?? message.steering
     if (receipt && ['pending', 'queued'].includes(receipt.state))
-      return outcome(message, { ...receipt, state: 'unknown', code: 'host_restarted', message: unknown })
+      return outcome(message, { ...receipt, state: 'unknown', code: 'host_restarted', updated_at: new Date().toISOString(), message: unknown })
     return outcome(message, receipt)
   }
 
@@ -93,6 +94,15 @@ export class MessageSteeringCoordinator<M extends Message> {
         : fresh.state !== 'steering')) return fresh
       const result = outcome(fresh, receipt)
       queue.save(result)
+      if (receipt?.state === 'unknown' && !receipt.late && receipt.code !== 'host_restarted') {
+        void registry.lateConfirmation(receipt).then(late => {
+          if (!late) return
+          const row = queue.read()
+          if (row.state !== 'unknown' || row.steering?.id !== late.id || row.steering_key !== key
+            || row.steering_target_id !== late.target.id || row.steering.code === 'host_restarted') return
+          queue.save(outcome(row, late))
+        }).catch(() => { /* The original queue row may have been removed. Never re-enqueue. */ })
+      }
       return result
     }
     const deliver = async () => {

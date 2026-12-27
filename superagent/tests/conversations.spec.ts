@@ -70,6 +70,42 @@ it('automatically steers a running chat while explicit queue messages wait for t
   finish(); await settled(id)
   expect(run).toHaveBeenCalledTimes(2); expect(JSON.parse(run.mock.calls[1]![1]).goal).toBe('下轮再做')
 })
+it.each([true, false])('updates the original timed-out guidance once, without replay or ending the chat (queued %s)', async queued => {
+  const release = Promise.withResolvers<void>(), late = Promise.withResolvers<typeof guidanceAccepted>()
+  const timeout = { state: 'unknown' as const, code: 'receipt_lost', message: '接收结果未知', timed_out_at: new Date(Date.now() + 90_000).toISOString() }
+  const steer = vi.fn(async () => queued
+    ? { state: 'queued' as const, code: 'sent', message: 'waiting', confirmation: Promise.resolve(timeout), late_confirmation: late.promise }
+    : { ...timeout, late_confirmation: late.promise })
+  const run = vi.fn<Reasoner['run']>(async (_role, _input, _schema, _signal, _config, _session, observe) => {
+    observe?.({ thread_id: 'live', turn_id: 'original', delivery: 'native', steer })
+    await release.promise
+    observe?.(undefined)
+    return reply()
+  })
+  host = clusterHost({ supportsSteering: true, capabilities: { steer: 'native', intermediate: 'native', attribution: 'unknown', streaming: false }, run })
+  const first = await host.request('POST', 'conversations', { text: '原任务' }, headers()), id = first.body.conversation.id
+  const page = () => host.orchestrator.conversations.page(id, 'local-owner')
+  await vi.waitFor(() => expect(page().guidance?.targets.some(t => t.available)).toBe(true))
+  await host.request('POST', `conversations/${id}/messages`, { text: '补充', delivery: 'steer' }, headers())
+  await vi.waitFor(() => expect(page().messages[1]).toMatchObject({ state: 'unknown', failed_at: timeout.timed_out_at,
+    steering: { state: 'unknown', updated_at: timeout.timed_out_at } }))
+  const row = page().messages[1]!
+  expect(getOutputInput(host.store, id, row.id)).toMatchObject({ state: 'waiting', receipt: 'unknown' })
+  expect(page().messages[0]!.state).toBe('running')
+  expect(JSON.stringify(page().guidance?.receipts)).not.toContain('confirmation')
+  late.resolve(guidanceAccepted)
+  await vi.waitFor(() => expect(page().messages[1]).toMatchObject({ state: 'steered',
+    steering: { id: row.steering!.id, state: 'delivered', late: true, timed_out_at: timeout.timed_out_at } }))
+  expect(page().messages[1]!.error).toBeUndefined()
+  expect(page().messages[1]!.failed_at).toBeUndefined()
+  expect(getOutputInput(host.store, id, row.id)?.receipt).toBe('delivered')
+  release.resolve()
+  await vi.waitFor(() => expect(page().messages[0]!.state).toBe('replied'))
+  expect(page().messages[1]!.state).toBe('steered')
+  expect(run).toHaveBeenCalledOnce()
+  expect(steer).toHaveBeenCalledOnce()
+})
+
 it('keeps deferred steering rejection in its original queue position and never retries an unknown receipt', async () => {
   const inbox = new GuidanceInbox()
   let finish!: () => void, unknown = false

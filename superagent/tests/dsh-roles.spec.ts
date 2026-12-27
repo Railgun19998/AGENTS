@@ -60,7 +60,9 @@ class FixtureAdapter extends LlmAdapter {
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     observed.push(options)
     if (holdFirst && !this.round) await holdFirst()
-    const calls = [['glob', { pattern: '*.ts' }], ['grep', { pattern: 'role-marker', include: '*.ts' }], ['write', { file_path: 'role.txt', content: 'native-role-result' }]] as const
+    const calls = options.tools?.length === 1 && options.tools[0]!.name === 'ask_user_question'
+      ? [['ask_user_question', { questions: [{ id: 'scope', question: 'Scope?' }] }]] as const
+      : [['glob', { pattern: '*.ts' }], ['grep', { pattern: 'role-marker', include: '*.ts' }], ['write', { file_path: 'role.txt', content: 'native-role-result' }]] as const
     const call = options.tools?.length && !skipTools ? calls[this.round++] : undefined
     if (call) {
       const id = ToolCallId(`call-${this.round}`), arguments_ = JSON.stringify(call[1])
@@ -89,6 +91,16 @@ function configuration(role: string): ReasoningConfiguration {
     agent: { id: 'role-agent', version: 0, name: role, role, description: 'Role-specific duty', runtime: 'dsh', model: 'selected-role-model',
       agent_md: 'Configured agent instructions', enabled: true, skills: [], prompts: [] } }
 }
+it('mounts only the official DSH question tool for controller results and returns the answer to the same loop', async () => {
+  const ask_user = vi.fn(async () => ({ answers: { scope: ['Only repack'] } }))
+  reportOutputs.push('{"reply":"decision"}')
+  const result = await new DshInProcess({ apiKey: () => undefined, timeout_ms: 10000 })
+    .run('orchestrator', 'delivery', {}, new AbortController().signal, { ...configuration('orchestrator'), prompt_purpose: 'result', ask_user })
+  expect(result.output).toEqual({ reply: 'decision' })
+  expect(observed[0]?.tools?.map(tool => tool.name)).toEqual(['ask_user_question'])
+  expect(ask_user).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ id: 'scope' })])
+  expect(JSON.stringify(observed[1]?.messages)).toContain('Only repack')
+})
 it('requires DSH tool evidence on wrapped reports and retains it across original pages only within one dispatch', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'dsh-evidence-')); directories.push(directory)
   writeFileSync(join(directory, 'sample.ts'), 'role-marker')

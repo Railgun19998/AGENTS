@@ -237,8 +237,11 @@ it('shows the exact business intent, revision impact, bindings and effective per
   const overview = container.querySelector('.fc-plan-overview')!.textContent
   for (const text of ['实现导出按钮', '不得修改原始数据', '可用的 TSV 导出按钮', '复用格式转换模块', 'src/download.ts', '不允许', '仅脱敏样例'])
     expect(overview).toContain(text)
-  for (const text of ['正式执行计划 v2', '规划 Agent 定稿', '本轮已安排独立验收', '2 个在途工作项', '与 v1 相比', '新增 review', '只导出 CSV', '小王', 'test-frozen', '速度设置 标准',
-    '保留 null', '样例哈希不变', '依赖 ship', 'src/download.ts（来自 ship）', '无项目写入', 'Conda · base', 'conda.exe', '并发上限（2）', plan.hash, envelope.hash])
+  expect(container.querySelector('[data-revision-step="review"] [data-kind]')?.textContent).toBe('新增')
+  expect(container.querySelector('.fc-revision-scope summary')?.textContent).toContain('并发 2')
+  expect([...container.querySelectorAll('[data-field="network_access"] td')].map(td => td.textContent)).toEqual(['允许', '不允许'])
+  for (const text of ['正式执行计划 v2', '规划 Agent 定稿', '本轮已安排独立验收', '2 个在途工作项', '与 v1 相比', '只导出 CSV', '小王', 'test-frozen', '速度设置 标准',
+    '保留 null', '样例哈希不变', '依赖 ship', 'src/download.ts（来自 ship）', '无项目写入', 'Conda · base', 'conda.exe', plan.hash, envelope.hash])
     expect(container.textContent).toContain(text)
   expect(container.textContent).not.toContain('private-instructions')
 })
@@ -254,10 +257,27 @@ it('lists the five controller-selected work item changes and the required sessio
   const envelope: ExecutionEnvelope = { id: 'scope', task_group_id: 'checkout', plan_hash: plan.hash, hash: 'scope', created_at: plan.created_at,
     runtime: 'agent_profiles', working_directory: 'C:\\Projects\\checkout', tools: ['native'], max_workers: 2, external_data: '当前项目' }
   await act(async () => root.render(<PlanReview detail={{ plan, envelope, previous_plan: previous, previous_envelope: envelope }} />))
-  expect([...container.querySelectorAll('[aria-label="修订工作项"] > div')].map(line => line.textContent))
-    .toEqual(['保留discount、integration', '修改shipping', '新增readme', '取消outdated', '复验review'])
-  expect(container.textContent).toContain('修改 shipping · 必须接续原会话 · 按原会话修改')
-  expect(container.textContent).toContain('复验 review')
+  expect([...container.querySelectorAll('[aria-label="修订工作项"] button')].map(line => line.textContent))
+    .toEqual(['修改1', '新增1', '复验1', '保留2', '取消1'])
+  const cards = () => [...container.querySelectorAll<HTMLElement>('[data-revision-step]')].map(node => node.dataset.revisionStep)
+  expect(cards()).toEqual(['shipping'])
+  expect(container.querySelector('[data-revision-step="shipping"] .fc-revision-tags')?.textContent).toContain('必须接续原会话')
+  expect(container.querySelector('[data-revision-step="shipping"] .fc-plan-text')?.textContent).toBe('按原会话修改')
+  expect(container.querySelector<HTMLDetailsElement>('.fc-review-complete')!.open).toBe(false)
+  expect(container.querySelector<HTMLDetailsElement>('.fc-review-original')!.open).toBe(false)
+  await click('新增1')
+  expect(cards()).toEqual(['readme'])
+  expect(container.querySelector('.fc-revision-tags')?.textContent).toContain('新建独立会话')
+  await click('复验1')
+  expect(cards()).toEqual(['review'])
+  expect(container.querySelector('.fc-revision-list .fc-step-meta')?.textContent).toContain('依赖 #2')
+  expect(container.querySelector('.fc-revision-list .fc-drawer-plan-index')?.textContent).toBe('#4')
+  await click('保留2')
+  expect(cards()).toEqual(['discount', 'integration'])
+  expect(container.querySelector('[data-revision-step="integration"]')?.textContent).toContain('关联下游')
+  await click('取消1')
+  expect(cards()).toEqual(['outdated'])
+  expect(container.querySelector('.fc-revision-list .fc-step-meta')?.textContent).toContain('原计划 v1')
 })
 
 it('A5 identifies changes to real-world gates and deferrals in the approval comparison before dispatch', async () => {
@@ -271,7 +291,10 @@ it('A5 identifies changes to real-world gates and deferrals in the approval comp
     runtime: 'agent_profiles', working_directory: 'C:\\Projects\\exports', tools: ['native'], max_workers: 2, external_data: '仅脱敏样例' }
   const prior = { ...plan, revision: 1, hash: 'old-plan', steps: plan.steps.map(({ acceptance_items, requires_acceptance, ...step }) => step) }
   await act(async () => root.render(<PlanReview detail={{ plan, envelope, previous_plan: prior, previous_envelope: envelope }} />))
-  for (const text of ['调整 check（验收场景）', '调整 ship（启动条件）', '离线核对（必要）', '导出一致 · 真机（可后补',
+  expect(container.querySelector('[data-revision-step="check"] [data-field="acceptance_items"] td:last-child')?.textContent)
+    .toContain('导出一致 · 真机（可后补')
+  expect(container.querySelector('[data-revision-step="ship"] [data-field="requires_acceptance"] td:last-child')?.textContent).toBe('device')
+  for (const text of ['离线核对（必要）', '导出一致 · 真机（可后补',
     '借到真机后复验', '负责人 verifier', '截至 ship', '启动前须实测通过 device'])
     expect(container.textContent).toContain(text)
 })
@@ -939,9 +962,14 @@ it('keeps ordinary chat outside existing projects and filters its recent convers
   await click('发送'); await vi.waitFor(() => expect(contents()).toContain('你好，已收到你的消息。'))
   expect(host.store.cluster.groups.list().find(task => task.goal === '独立普通对话')?.project_id).toBeUndefined()
 })
+async function openGlobalDraftWithProject() {
+  await act(async () => root.render(<PanelProvider t={t} loadState={false}><WorkspacePage /></PanelProvider>)); await flush()
+  await click('项目'); await click('测试项目')
+  expect(document.querySelector('[aria-label="所属项目"]')?.textContent).toBe('测试项目')
+}
 it('searches and switches the composer project without losing its draft, and submits to that project', async () => {
   host.store.cluster.projects.add({ id: 'second', name: '项目乙', owner: 'local-owner', created_at: new Date().toISOString() })
-  await act(async () => root.render(<PanelProvider t={t} loadState={false}><WorkspacePage projectId="fixture-project" /></PanelProvider>)); await flush()
+  await openGlobalDraftWithProject()
   const field = document.querySelector<HTMLTextAreaElement>('[aria-label="给总控的指令"]')!
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, '项目内的普通指令')
@@ -963,7 +991,7 @@ it('searches and switches the composer project without losing its draft, and sub
   expect(host.store.cluster.groups.list()).toEqual([])
 })
 it('clears the composer project explicitly and sends outside projects while preserving the draft', async () => {
-  await act(async () => root.render(<PanelProvider t={t} loadState={false}><WorkspacePage projectId="fixture-project" /></PanelProvider>)); await flush()
+  await openGlobalDraftWithProject()
   await act(async () => document.querySelector<HTMLInputElement>('.fc-mode-switch input')!.click())
   await act(async () => document.querySelector<HTMLButtonElement>('.fc-project-context > button')!.click()); await flush()
   expect(document.querySelector<HTMLButtonElement>('.fc-project-menu-list button')!.getAttribute('aria-pressed')).toBe('true')
@@ -980,7 +1008,7 @@ it('clears the composer project explicitly and sends outside projects while pres
   expect(host.store.cluster.groups.list()).toEqual([])
 })
 it('creates a project from the composer menu and keeps the instruction draft', async () => {
-  await act(async () => root.render(<PanelProvider t={t} loadState={false}><WorkspacePage projectId="fixture-project" /></PanelProvider>)); await flush()
+  await openGlobalDraftWithProject()
   const field = document.querySelector<HTMLTextAreaElement>('[aria-label="给总控的指令"]')!
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, '新项目的目标')
@@ -1370,7 +1398,8 @@ it('shows only master-prepared questions and relays the owner answer using the o
   await act(async () => root.render(<PanelProvider key="master-ready" t={t} loadState={false}><ClusterPage initialId={id} /></PanelProvider>)); await flush()
   expect(contents()).toContain('汇报面向哪些人？')
   expect(contents()).not.toContain('子 Agent 原始问题')
-  await type('汇报面向哪些人？', '项目组'); await click('回复总控')
+  await act(async () => document.querySelector<HTMLInputElement>('.fc-chat-question input[type="radio"][value="项目组"]')!.click())
+  await click('回复总控')
   expect(answer).toMatchObject({ expected_version: detail.task.version, decision: 'approve', answers: { audience: ['项目组'] } })
 })
 

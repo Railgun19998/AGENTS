@@ -3,6 +3,7 @@ import { Store } from '../src/app/store.ts'
 import { Orchestrator } from '../src/cluster/orchestrator.ts'
 import { RESULT_REPORTING_INSTRUCTIONS } from '../src/cluster/master-prompts.ts'
 import { CodexReasoner, type Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
+import { AgyReasoner } from '../src/executor/adapters/agy-reasoner.ts'
 import { BeforePromptFailure, BeforePromptTimeout } from '../src/executor/adapters/native-session.ts'
 import { resolve } from 'node:path'
 import { readFileSync, writeFileSync } from 'node:fs'
@@ -29,6 +30,134 @@ function setup(worker: Reasoner, action: (controls: string[]) => object, steps: 
     attempt: () => h.store.tickets.get(start.task.ticket_ids[0]!)!.assignments.at(-1)! }
 }
 const resume = (controls: string[]) => controls.includes('resume_stalled') ? { control: 'resume_stalled' } : {}
+
+const decisionQuestion = { id: 'p6_delivery_decision', question: '接下来如何处理？',
+  options: [{ label: '补打包并复验' }, { label: '暂缓交付' }] }
+const finishedWorker: Reasoner = { async run() { return reply({ state: 'ready', summary: '报告已生成，仍需确认' }, 'worker') } }
+
+it('transports a final delivery decision through the real host and a scripted ACP process in the same turn', async () => {
+  const h = deliveryHost(finishedWorker)
+  h.settings.saveRuntime('antigravity_cli', { expected_version: 0, path: process.execPath, model: 'fixture', api_key_env: '' }, deliveryIdentity())
+  const { id, version, ...profile } = h.settings.agents().find(a => a.id === 'orchestrator')!
+  h.settings.saveAgent(id, { ...profile, runtime: 'antigravity_cli', model: 'fixture', expected_version: version }, deliveryIdentity())
+  const agy = new AgyReasoner({ prefix: [resolve('tests/fixtures/agy-elicitation.mjs'), 'delivery'], directory: h.directory, timeout_ms: 10000 })
+  const controller = new Orchestrator(h.store, h.engine, finishedWorker, agy, h.effects, undefined, h.dispatcher)
+  close.push(async () => { controller.close(); await h.close() })
+  const task = h.prepare([step]).task
+  const detail = () => h.engine.taskGroup(task.id, task.owner)
+  h.effects.start()
+  await vi.waitFor(() => expect(detail().native_requests?.[0]?.source, detail().task.blocker).toBe('orchestrator'), { timeout: 6000 })
+  const request = detail().native_requests![0]!
+  expect(request.params.questions).toMatchObject([{ id: 'action' }, { id: 'checks', multi_select: true }, { id: 'note' }])
+  expect(() => controller.questions.respond(task.id, request.id, { expected_version: detail().task.version, decision: 'approve',
+    answers: { action: ['重新打包'], checks: ['归档'], note: ['保留原版'] } }, deliveryIdentity())).toThrow('完整回答')
+  expect(detail().native_requests?.[0]?.id).toBe(request.id)
+  expect(detail().events.some(e => e.type === 'orchestrator.question_answered')).toBe(false)
+  controller.questions.respond(task.id, request.id, { expected_version: detail().task.version, decision: 'approve',
+    answers: { action: ['重新打包'], checks: ['归档', '前端'], note: ['保留原版'] } }, deliveryIdentity())
+  await h.effects.idle()
+  const after = detail()
+  expect(after.task).toMatchObject({ reply: '已收到复验选择，暂缓交付。', stage: 'verifying', grant_id: task.grant_id })
+  expect(after.native_requests).toEqual([])
+  expect(after.events.filter(e => e.type === 'orchestrator.message' && e.data.thread_id === 'form-session')).toHaveLength(1)
+  expect(after.events.some(e => e.type === 'orchestrator.notice_failed' || e.type === 'conversation.queued')).toBe(false)
+  expect(JSON.stringify(after.events)).not.toMatch(/not-for-events|保留原版/)
+  const memory = h.store.memory.entries.list(task.id)
+  const answer = memory.find(m => m.kind === 'user.answer')!
+  expect(answer.content).toContain('保留原版')
+  expect(answer.content).not.toContain('请选择')
+}, 15000)
+
+it('resumes the original decision only after a complete, committed response to its own form', async () => {
+  const resumed = vi.fn()
+  const h = incident(finishedWorker, { async run(_, input, _schema, _signal, config) {
+    expect(JSON.parse(input).source).toBe('delivery.decision')
+    const result = await config!.ask_user!([decisionQuestion, { id: 'checks', question: '复验范围', multi_select: true,
+      allow_custom: false, options: [{ label: 'Web' }, { label: '交付' }] }])
+    resumed(result)
+    return reply({ reply: '已收到决定，等待修订计划。', control: null, questions: [] })
+  } })
+  await vi.waitFor(() => expect(h.detail().native_requests?.[0]?.source).toBe('orchestrator'))
+  const pending = h.detail().native_requests![0]!, version = h.detail().task.version
+  expect(pending.communication?.state).toBe('ready')
+  const identity = deliveryIdentity(), body = { expected_version: version, decision: 'approve',
+    answers: { p6_delivery_decision: ['补打包并复验'], checks: ['Web', '交付'] } }
+  const handle = (value = body, actor = identity) => h.controller.questions.respond(h.id, pending.id, value, actor)
+  expect(() => handle(body, { ...identity, actor: 'other' })).toThrow()
+  expect(() => handle({ ...body, expected_version: version - 1 })).toThrow('版本')
+  expect(() => handle({ ...body, answers: { ...body.answers, checks: ['其他'] } })).toThrow('完整')
+  expect(() => h.store.atomic(() => { handle(); throw new Error('rollback') })).toThrow('rollback')
+  expect(resumed).not.toHaveBeenCalled()
+  expect(h.detail().native_requests![0]?.id).toBe(pending.id)
+  expect(handle()).toEqual({ answered: pending.id })
+  expect(handle()).toEqual({ answered: pending.id })
+  expect(() => handle(body, deliveryIdentity())).toThrow()
+  await h.effects.idle()
+  expect(resumed).toHaveBeenCalledExactlyOnceWith({ answers: body.answers })
+  expect(h.detail().task.stage).toBe('verifying')
+  expect(h.detail().native_requests).toEqual([])
+  expect(h.events().filter(e => e.type === 'orchestrator.question_answered')).toHaveLength(1)
+  expect(h.events().some(e => e.type === 'orchestrator.notice_failed')).toBe(false)
+})
+
+it.each(['approve', 'reject'])('keeps a new question in a submitted decision separate from worker relay IDs (%s)', async decision => {
+  const messages: string[] = []
+  const h = incident(finishedWorker, { async run(_, input) {
+    const ctx = JSON.parse(input)
+    if (ctx.source === 'delivery.decision') {
+      expect(ctx.questions).toEqual([])
+      return reply({ reply: '25/28，暂缓交付。', control: null, questions: [decisionQuestion] })
+    }
+    messages.push(ctx.message)
+    return reply({ reply: '已记录。', forward: null })
+  } })
+  await h.effects.idle()
+  const before = h.detail()
+  expect(before.task.stage).toBe('verifying')
+  expect(before.task.reply).toContain('25/28')
+  expect(h.events().some(e => e.type === 'orchestrator.notice_failed')).toBe(false)
+  const request = before.native_requests![0]!
+  expect(request.params.questions).toEqual([decisionQuestion])
+  h.controller.questions.recover()
+  const identity = deliveryIdentity(), body = { expected_version: before.task.version, decision,
+    answers: { p6_delivery_decision: ['补打包并复验'] } }
+  for (let i = 0; i < 2; i++) h.controller.questions.respond(h.id, request.id, body, identity)
+  await h.effects.idle()
+  expect(messages).toEqual(decision === 'approve' ? ['问题 1 的回答：补打包并复验'] : [])
+  expect(h.detail().native_requests).toEqual([])
+  expect(h.detail().task.grant_id).toBe(before.task.grant_id)
+  expect(h.detail().task.stage).toBe('verifying')
+})
+
+it('expires controller questions on cancellation and never resumes a later turn', async () => {
+  const h = incident(finishedWorker, { async run(_, _input, _schema, _signal, config) {
+    await config!.ask_user!([decisionQuestion])
+    return reply({ reply: '失效结果', control: 'deliver', questions: [] })
+  } })
+  await vi.waitFor(() => expect(h.detail().native_requests?.[0]?.source).toBe('orchestrator'))
+  const pending = h.detail().native_requests![0]!
+  h.controller.cancel(h.id)
+  await h.effects.idle()
+  expect(h.detail().native_requests).toEqual([])
+  expect(() => h.controller.questions.respond(h.id, pending.id, { expected_version: h.detail().task.version, decision: 'reject' }, deliveryIdentity())).toThrow()
+  expect(h.detail().task.stage).toBe('verifying')
+})
+
+it('does not interpret a declined question as approval to deliver', async () => {
+  const h = incident(finishedWorker, { async run(_, _input, _schema, _signal, config) {
+    expect(await config!.ask_user!([decisionQuestion])).toEqual({ answers: {} })
+    expect(await config!.ask_user!([{ id: 'again', question: '还有补充说明吗？' }])).toEqual({ answers: {} })
+    return reply({ reply: '错误地决定交付', control: 'deliver', questions: [] })
+  } })
+  await vi.waitFor(() => expect(h.detail().native_requests?.[0]?.source).toBe('orchestrator'))
+  const pending = h.detail().native_requests![0]!
+  h.controller.questions.respond(h.id, pending.id, { expected_version: h.detail().task.version, decision: 'reject' }, deliveryIdentity())
+  await h.effects.idle()
+  expect(h.detail().task.reply).toContain('回答已取消')
+  expect(h.events().filter(e => e.type === 'orchestrator.question_requested')).toHaveLength(1)
+  expect(h.detail().task.stage).toBe('verifying')
+  expect(h.detail().delivery?.manifest?.master_decision).toBeUndefined()
+})
 
 it.each([{ ready_step_id: 'build' }, { targets: [{ step_id: 'build', instruction: 'redo' }] },
   { answers: [{ id: 'technical', answer: 'yes' }] }])('rejects unrelated arguments on an otherwise safe recovery %j', async extra => {

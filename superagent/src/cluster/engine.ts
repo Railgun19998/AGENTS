@@ -1,6 +1,6 @@
 /** Stage commands run only through Engine, inside the native Store transaction. */
 import { z } from 'zod'
-import { boundBase, executionBoundary, mergeRevision, revisionImpact } from './plan-revision.ts'
+import { boundBase, executionBoundary, mergeRevision, previewContinuations, revisionImpact, type RevisionPreflight } from './plan-revision.ts'
 import { planError } from './plan-correction.ts'
 import { pathsOverlap, projectFileScope } from './file-handoff.ts'
 import { writePaths } from './model.ts'
@@ -64,7 +64,7 @@ const ResumeItem = VersionSchema.extend({
 /** Engine-owned local stage commands; the caller supplies the native repository transaction. */
 export class ClusterCommands {
   constructor(private readonly repo: Repositories, private readonly now: () => string, private readonly stopTicket: (id: string) => unknown,
-    private readonly execution?: EngineOptions['clusterExecution'] & { recovery?(id: string): NativeRecovery | undefined }, private readonly launchTicket?: (id: string) => void,
+    private readonly execution?: EngineOptions['clusterExecution'] & RevisionPreflight & { recovery?(id: string): NativeRecovery | undefined }, private readonly launchTicket?: (id: string) => void,
     private readonly retryTicket?: (id: string) => Ticket, private readonly pauseTicket?: (id: string) => void,
     private readonly settled?: (id: string) => void, private readonly reopen?: Reopen,
     private readonly retireSupplement?: (id: string) => void) {}
@@ -87,10 +87,10 @@ export class ClusterCommands {
       ...(task.envelope_id ? { envelope: r.envelopes.get(task.envelope_id) } : {}),
       ...(task.grant_id ? { grant: r.grants.get(task.grant_id) } : {}), approvals: r.approvals.list(id),
       events: includeEvents ? r.events.recent(id) : [], last_seq: r.events.lastSeq(includeEvents ? undefined : id),
-      native_requests: task.ticket_ids.flatMap(ticketId => {
+      native_requests: [...r.masterQuestions?.(task) ?? [], ...task.ticket_ids.flatMap(ticketId => {
         const ticket = this.repo.tickets.get(ticketId)
         return plan && !currentTicket(task, plan.hash, ticket) ? [] : ticket?.assignments.flatMap(attempt => attempt.native?.requests ?? []) ?? []
-      }),
+      })],
       work_items: task.ticket_ids.flatMap(ticketId => {
         const ticket = this.repo.tickets.get(ticketId)
         const agent = ticket?.cluster?.supplement?.binding.configuration.agent || task.envelope_id && r.envelopes.get(task.envelope_id)?.bindings?.find(binding => binding.step_id === ticket?.cluster?.stepId)?.configuration.agent
@@ -484,6 +484,7 @@ export class ClusterCommands {
     const impact = revisionImpact(base, plan, revision_request, tickets, this.delivery.state(group.id), old, preview)
     Object.assign(plan, impact)
     this.delivery.checkRevisionInputs(group, plan, reused)
+    previewContinuations(group, plan, preview, tickets, this.execution)
     // Reassignment alone can normalize a session choice to "new". It cannot
     // substitute for an explicit decision to replace interrupted work.
     const reviews = this.restartReview(group, plan, old, tickets).filter(item =>

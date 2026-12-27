@@ -135,10 +135,11 @@ export function nativeFileReasoner(store: Store, scope: string, owner: string, t
           result = await adapter.run(role, prompt, transport, signal,
             { ...configuration!, attachments: sendingFiles, attachment_context: { turn, request: `${turn}:native:${count}`, archived: true } },
             { ...session, read_paths: allowed ?? [...new Set([...(session.read_paths ?? []), ...paths.values()])] }, live => observe?.(live && { ...live,
-              steer: async (text, files) => {
-                if (!files?.length) return live.steer(text)
+              steer: async (text, files, context) => {
+                const sendText = (message: string) => context ? live.steer(message, undefined, context) : live.steer(message)
+                if (!files?.length) return sendText(text)
                 const safe = archive.selected(files.map(file => file.id), scope, owner)
-                const sending = live.steer(text + '\n补充原件已保存，按本轮读取范围核验后再提供；当前不能声称已读取。')
+                const sending = sendText(text + '\n补充原件已保存，按本轮读取范围核验后再提供；当前不能声称已读取。')
                 const item = { text, files: safe, delivered: false }; supplemental.push(item)
                 const accept = (receipt: { state: string }) => { if (receipt.state === 'delivered' && !signal.aborted) item.delivered = true }
                 const receipt = await sending
@@ -146,8 +147,11 @@ export function nativeFileReasoner(store: Store, scope: string, owner: string, t
                 if (receipt.confirmation) void receipt.confirmation.then(accept, () => {})
                 // Only text was forwarded here. Original paths/images arrive at a later guarded call.
                 const confirmation = receipt.confirmation?.then(ack => ({ ...ack, delivered_attachments: [] }))
+                const late_confirmation = receipt.late_confirmation?.then(ack => {
+                  if (ack) { accept(ack); return { ...ack, delivered_attachments: [] } }
+                })
                 if (confirmation) void confirmation.catch(() => {})
-                return { ...receipt, delivered_attachments: [], ...confirmation ? { confirmation } : {} }
+                return { ...receipt, delivered_attachments: [], ...confirmation ? { confirmation } : {}, late_confirmation }
               } }))
         } finally { await guard.close() }
         signal.throwIfAborted()

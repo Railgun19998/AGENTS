@@ -137,6 +137,36 @@ it('keeps deferred native inputs pending without recording a failure until the o
   expect(h.engine.taskGroup(d.task.id, 'local-owner').work_items).toMatchObject([{ attempts: 1, outcome: 'completed' }])
 })
 
+it('admits a second native input immediately and clears a late receipt only on its original assignment', async () => {
+  const finish = Promise.withResolvers<void>(), first = Promise.withResolvers<typeof guidanceAccepted | { state: 'unknown'; code: string; message: string }>()
+  const late = Promise.withResolvers<typeof guidanceAccepted>(), sent: string[] = []
+  const h = host('unused', { supportsSteering: true, run: async (_role, _input, _schema, _signal, _config, session, observe) => {
+    session!.event('session.started', { thread_id: 'deferred-thread' }); session!.event('session.turn', { turn_id: 'deferred-loop' })
+    observe?.({ thread_id: 'deferred-thread', turn_id: 'deferred-loop', steer: async text => {
+      sent.push(text)
+      return sent.length === 1 ? { state: 'queued', code: 'pending', message: 'pending',
+        confirmation: first.promise, late_confirmation: late.promise } : guidanceAccepted
+    } })
+    await finish.promise
+    return { thread_id: 'deferred-thread', turn_id: 'deferred-loop', output: { state: 'ready', summary: 'done' } }
+  } })
+  const d = h.start(), ticketId = d.task.ticket_ids[0]!
+  await target(h, d.task.id)
+  try {
+    h.engine.note(ticketId, 'first-marker')
+    h.engine.note(ticketId, 'second-marker')
+    await vi.waitFor(() => expect(sent).toEqual([expect.stringContaining('first-marker'), expect.stringContaining('second-marker')]))
+    await vi.waitFor(() => expect(h.store.tickets.get(ticketId)?.undelivered).toHaveLength(1))
+    first.resolve({ state: 'unknown', code: 'receipt_lost', message: 'unknown' })
+    await vi.waitFor(() => expect(h.store.tickets.get(ticketId)?.delivery?.error).toBe('unknown'))
+    late.resolve(guidanceAccepted)
+    await vi.waitFor(() => expect(h.store.tickets.get(ticketId)?.undelivered).toEqual([]))
+    expect(h.store.tickets.get(ticketId)?.delivery).toBeUndefined()
+    expect(taskSteering(h.store).view(d.task.id, 'local-owner').receipts.filter(item => item.late)).toHaveLength(1)
+    expect(sent).toHaveLength(2)
+  } finally { finish.resolve(); await h.effects.idle('launch') }
+})
+
 it('preserves the original sandbox when a steered instruction asks for additional file or network permissions', async () => {
   let finish!: () => void
   const decisions: unknown[] = []

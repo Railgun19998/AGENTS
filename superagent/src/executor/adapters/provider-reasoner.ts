@@ -10,6 +10,8 @@ import { agentInstructions, HOST_ACTION_TEXT_INSTRUCTIONS } from './agent-instru
 import type { NativeSession } from './native-session.ts'
 import { executionInstructions, unverifiedWorkerReady } from './native-session.ts'
 import { AgentsTools } from './dsh-runtime.ts'
+import { requestInput, requestInputTool } from './request-input.ts'
+import { UserQuestionsSchema } from './user-questions.ts'
 import { attachmentImages, attachmentText, imageUrl, AttachmentError } from '../../cluster/attachments.ts'
 import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 import { apiTokens } from '../../cluster/token-usage.ts'
@@ -212,6 +214,8 @@ export class ProviderReasoner implements Reasoner {
     if (!runtime?.path || !model) throw new ProviderError('模型 API 请先配置基础地址和模型。')
     const disabled = noFunctionModel(configuration)
     const investigation = session?.investigation_tools
+    const ask = !disabled && !configuration?.auxiliary_instruction && !session?.peer_answer
+      && !session?.formal_worker ? configuration?.ask_user : undefined
     const compatibility = !investigation && !session?.purpose && !session?.peer_answer && !configuration?.auxiliary_instruction &&
       (session?.formal_worker && configuration?.ticket_id || configuration?.prompt_purpose === 'chat') ? session?.compatibility_read : undefined
     if (compatibility && !disabled) throw new ProviderError('本轮模型工具配置已变化，未改用其他入口。')
@@ -233,6 +237,7 @@ export class ProviderReasoner implements Reasoner {
       configuration?.mode === 'agent' && configuration?.prompt_purpose !== 'chat' ? '本次使用普通 Agent 模式，直接回复用户，不生成正式计划或要求阶段确认。' : '',
       `本次身份为 ${role}。${session && !disabled ? executionInstructions(session) : HOST_ACTION_TEXT_INSTRUCTIONS}`,
       session?.no_subagents ? SINGLE_AGENT_INSTRUCTIONS : '',
+      ask ? '需要用户选择时可调用 request_user_input，答复只用于澄清，不能替代授权。' : '',
       reads ? '本模型没有函数工具。仅可按 project_probe_capability.actions 与 Schema 在 response 中请求宿主只读查阅绑定项目。path 为项目内正斜杠相对路径，根目录是 .，query 使用字面文本，行列从 1 开始，按 next_range 续读。project_probe_results 是本轮宿主回执，不能授权。不可写文件、执行命令、联网或原生委派，受阻时如实说明缺口，只读回执不能证明写入、测试或验收成功。' : '',
       configuration?.context_protocol, `只输出一个符合以下 JSON Schema 的 JSON 对象，不在 JSON 外添加 Markdown 围栏或说明。用户可见的正文字符串可按需使用 Markdown。对象和数组字段必须保留原类型，不得 JSON.stringify 成字符串；所有必需字段都要提供：\n${JSON.stringify(schema)}`].filter(Boolean).join('\n\n')
     let tools: Awaited<ReturnType<typeof AgentsTools.create>> | undefined
@@ -263,7 +268,8 @@ export class ProviderReasoner implements Reasoner {
         catch { input += '\n' + JSON.stringify(previous) }
       }
       const images = attachmentImages(configuration?.attachments), text = attachmentText(input, configuration?.attachments)
-      const definitions = disabled ? undefined : investigation?.definitions ?? tools?.schemas()
+      const definitions = disabled ? undefined : [...(investigation?.definitions ?? tools?.schemas() ?? [])]
+      if (ask && definitions && !definitions.some(t => t.name === requestInputTool.name)) definitions.push(requestInputTool)
       const messages: any[] = [{ role: 'system', content: instructions }, ...continued?.rows ?? session?.api_history?.messages ?? [], { role: 'user', content: images.length
         ? [{ type: 'text', text }, ...images.map(file => ({ type: 'image_url', image_url: { url: imageUrl(file) } }))] : text }]
       let imageChars = images.reduce((sum, file) => sum + imageUrl(file).length, 0)
@@ -288,7 +294,7 @@ export class ProviderReasoner implements Reasoner {
         const response = await request(runtime, proxy, key, 'chat/completions', combined, {
           model, messages, ...agent?.reasoning_effort ? { reasoning_effort: agent.reasoning_effort } : {},
           ...definitions?.length && !correcting ? { tools: definitions.map(tool => ({ type: 'function', function: tool })), tool_choice: 'auto' } : {},
-          ...session ? {} : { response_format: { type: 'json_object' } }, stream: true, stream_options: { include_usage: true }, max_tokens: 16384,
+          ...session || ask && !correcting ? {} : { response_format: { type: 'json_object' } }, stream: true, stream_options: { include_usage: true }, max_tokens: 16384,
         }, (text, id) => progress.push({ kind: 'thinking', text, thread_id: thread, message_id: id }), transport,
         correcting ? undefined : session?.activity)
         progress.flush()
@@ -326,22 +332,27 @@ export class ProviderReasoner implements Reasoner {
             if (!definition || typeof call.function?.arguments !== 'string') throw new ProviderError('模型 API 返回未知工具或无效参数，未执行。')
             let args: unknown
             try { args = JSON.parse(call.function.arguments) } catch { throw new ProviderError('模型 API 工具参数不是有效 JSON，未执行。') }
-            if (validateJsonSchemaValue(definition.parameters, args).length || investigation?.validate?.(definition.name, args) === false)
+            if (validateJsonSchemaValue(definition.parameters, args).length ||
+              (ask && definition.name === requestInputTool.name
+                ? !UserQuestionsSchema.safeParse((args as { questions: unknown })?.questions).success
+                : investigation?.validate?.(definition.name, args) === false))
               throw new ProviderError('模型 API 工具参数未通过定义校验，未执行。')
             return { id: call.id, name: definition.name, args }
           })
           messages.push(message)
           const pageImages: { page: number; image: { media_type: string; data: string } }[] = []
           for (const call of calls) {
-            session!.activity?.('progress')
+            session?.activity?.('progress')
             combined.throwIfAborted()
-            session!.event('native.tool', safe({ call_id: call.id, name: call.name, status: 'started', ...investigation ? {} : { arguments: call.args } }))
-            session!.assertWork?.()
-            const result = investigation ? await investigation.execute(call.name, call.args, thread).then(value => ({ value, isError: !!value.error }))
+            session?.event('native.tool', safe({ call_id: call.id, name: call.name, status: 'started', ...investigation ? {} : { arguments: call.args } }))
+            session?.assertWork?.()
+            const result = ask && call.name === requestInputTool.name
+              ? { value: await requestInput(ask, call.args, combined), isError: false }
+              : investigation ? await investigation.execute(call.name, call.args, thread).then(value => ({ value, isError: !!value.error }))
               : await tools!.execute(call.id, call.name, call.args)
-            session!.activity?.('progress')
+            session?.activity?.('progress')
             const value = result as any
-            if (!result.isError && !value.value?.timedOut && !value.value?.aborted && (!('exitCode' in (value.value ?? {})) || value.value.exitCode === 0)) successfulTools++
+            if (call.name !== requestInputTool.name && !result.isError && !value.value?.timedOut && !value.value?.aborted && (!('exitCode' in (value.value ?? {})) || value.value.exitCode === 0)) successfulTools++
             let documentValue = value.value
             if (call.name === 'document_read' && Array.isArray(value.value?.pages)) documentValue = { ...value.value, pages: value.value.pages.map((page: any) => {
               const { image, ...text } = page
@@ -349,7 +360,7 @@ export class ProviderReasoner implements Reasoner {
               return { ...text, ...image ? { visual: 'selected_page_image_follows' } : {} }
             }) }
             const content = JSON.stringify(safe(call.name === 'document_read' && !result.isError ? { isError: false, value: documentValue } : result)).slice(0, 48000)
-            session!.event('native.tool', safe({ call_id: call.id, name: call.name, status: combined.aborted ? 'cancelled' : result.isError || value.value?.timedOut || value.value?.aborted || value.value?.exitCode ? 'failed' : 'completed', ...investigation ? {} : { result: content } }))
+            session?.event('native.tool', safe({ call_id: call.id, name: call.name, status: combined.aborted ? 'cancelled' : result.isError || value.value?.timedOut || value.value?.aborted || value.value?.exitCode ? 'failed' : 'completed', ...investigation ? {} : { result: content } }))
             combined.throwIfAborted()
             messages.push({ role: 'tool', tool_call_id: call.id, content })
           }

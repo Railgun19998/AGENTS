@@ -30,7 +30,8 @@ export function serveAgy(scenario, args, auditPath) {
         || scenario === 'boot-sent' && message.method === 'session/prompt') return
     }
     if (message.method === 'initialize') {
-      if (JSON.stringify(p.clientCapabilities) !== '{}') process.exit(41)
+      // Interactive sessions may advertise form input. No URL, terminal, filesystem or other client grants.
+      if (!['{}', '{"elicitation":{"form":{}}}'].includes(JSON.stringify(p.clientCapabilities))) process.exit(41)
       send({ id: message.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: scenario !== 'load-disabled',
         _meta: { antigravity: { systemPrompt: { append: scenario !== 'missing-append' } } },
         promptCapabilities: { image: scenario !== 'no-image' } } } })
@@ -97,6 +98,20 @@ export function serveAgy(scenario, args, auditPath) {
       send({ id: message.id, result: { configOptions: configOptions.map(o => ({ ...o, currentValue: effort })) } })
     } else if (message.method === 'session/prompt') {
       audit('prompt')
+      if (scenario === 'guided-edit') {
+        if (++prompts === 1) { promptId = message.id; return }
+        if (prompts !== 2 || p.prompt[0].text !== 'status?' || mode !== 'default') process.exit(63)
+        send({ id: promptId, result: { stopReason: 'end_turn' } })
+        promptId = message.id
+        update({ sessionUpdate: 'agent_message_chunk', messageId: 'interim', content: { type: 'text', text: '正在核对。' } })
+        setTimeout(() => {
+          const toolCall = { toolCallId: 'edit-local', name: 'edit_file', kind: 'edit', status: 'pending' }
+          update({ sessionUpdate: 'tool_call', ...toolCall })
+          send({ id: 'approve-edit', method: 'session/request_permission', params: { sessionId, toolCall,
+            options: [{ optionId: 'one', kind: 'allow_once' }, { optionId: 'never', kind: 'reject_once' }] } })
+        }, 100)
+        return
+      }
       if (scenario === 'translation') {
         promptId = message.id
         const thought = text => update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text },
@@ -208,6 +223,11 @@ export function serveAgy(scenario, args, auditPath) {
             ...scenario === 'missing-once' ? [] : [{ optionId: 'one-operation', kind: 'allow_once', name: 'Once' }],
             { optionId: 'no', kind: 'reject_once', name: 'Reject' }] } })
       } else finish(scenario === 'invalid-answer' ? 'plain text' : '{"state":"ready","summary":"native CLI verified"}')
+    } else if (scenario === 'guided-edit' && message.id === 'approve-edit') {
+      if (message.result?.outcome?.optionId !== 'one' || readFileSync('fixture.txt', 'utf8') !== 'before') process.exit(64)
+      appendFileSync('fixture.txt', '+after')
+      update({ sessionUpdate: 'tool_call_update', toolCallId: 'edit-local', status: 'completed' })
+      finish('{"state":"ready","summary":"updated"}')
     } else if (message.id === 'permission-1') {
       const accepted = message.result?.outcome?.outcome === 'selected' && message.result.outcome.optionId === 'one-operation'
       audit(accepted ? 'allow-once' : 'rejected')

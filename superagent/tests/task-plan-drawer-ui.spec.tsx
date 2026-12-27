@@ -132,7 +132,7 @@ it('loads historical details only on request, compares arbitrary versions, and k
   expect(section.textContent).toMatch(/修订生效时的工单.*工单 kept · 1 次尝试 · 已完成/)
   await act(async () => { version!.value = 'v4'; version!.dispatchEvent(new Event('change', { bubbles: true })) })
   await act(async () => { compare!.value = 'v2'; compare!.dispatchEvent(new Event('change', { bubbles: true })) })
-  expect(section.textContent).toContain('目标2 → 目标4')
+  expect([...section.querySelectorAll('[data-field="goal"] td')].map(cell => cell.textContent)).toEqual(['目标2', '目标4'])
   expect(section.textContent).toContain('未保存当时的进度快照')
   expect(history().some(args => args[1]?.method !== 'GET')).toBe(false)
 })
@@ -180,11 +180,46 @@ it('distinguishes a prior report from a deliverable at review and shows the chan
   step.reuse_artifact_ids = ['build']
   step.reference_artifact_ids = ['history']
   await act(async () => root.render(<PlanReview detail={detail} />))
-  expect(container.querySelector('.fc-plan-modal-wait')?.textContent).toContain('调整 step-archive（复用、参考资料）')
+  const item = container.querySelector('[data-revision-step="step-archive"]')!
+  expect(item.querySelector('[data-kind]')?.textContent).toBe('调整')
+  expect(item.querySelector('.fc-revision-fields summary')?.textContent).toContain('复用、参考资料')
+  expect([...item.querySelectorAll('[data-field="reuse_artifact_ids"] td')].map(cell => cell.textContent)).toEqual(['history\nbuild', 'build'])
   const rows = [...container.querySelectorAll('.fc-plan-modal-steps .fc-plan-modal-io')].map(row => row.textContent)
   expect(rows).toContain('复用后重新验证 · 构建脚本.ps1（版本 3）')
   expect(rows).toContain('本步仅供参考 · 以往核查.md（版本 3）')
   expect(container.querySelector('.fc-plan-overview')?.textContent).toContain('以往核查.md（版本 3） · 不纳入本轮验收和交付')
+})
+
+it('shows permission and acceptance impact above the filters, using the proposed snapshot rather than running work', async () => {
+  const detail = sampleDetail(), plan = detail.plan!, envelope = detail.envelope!
+  const check = plan.steps[1]!
+  detail.previous_plan = { ...plan, revision: 1, hash: 'original',
+    steps: [plan.steps[0]!, { ...check, acceptance_items: [{ id: 'device', outcome: '真机检查', required_environment: 'device' }] }] }
+  detail.previous_envelope = { ...envelope, tools: ['native-read-only'], network_access: false, permission_mode: 'ask' }
+  envelope.permission_mode = 'auto'
+  envelope.bindings = [{ step_id: check.id, configuration: {
+    agent: { ...profiles[2]!, name: '候选核验员', agent_md: 'private-agent-text' },
+    runtime: { path: '', model: '', api_key_env: '', version: 3 },
+  } }]
+  plan.changes = { base_hash: 'original', reason: '对照独立验收范围', links: [], downstream: [], removed: [],
+    preserved: ['step-gate'], changed: [check.id], remove_acceptance_ids: ['device'],
+    actions: [{ step_id: check.id, action: 'reverify', session: 'new', reason: '只复验候选包' }] }
+  await act(async () => root.render(<PlanReview detail={detail} />))
+  const review = container.querySelector('.fc-revision-changes')!
+  expect(review.querySelector('.fc-revision-warning')?.textContent).toContain('device')
+  const scope = review.querySelector<HTMLDetailsElement>('.fc-revision-scope-changes')!
+  expect(scope.open).toBe(false)
+  for (const text of ['请求批准 → 帮我批准', '联网 不允许 → 允许', '无项目写入 → 1 处可写'])
+    expect(scope.querySelector('summary')?.textContent).toContain(text)
+  expect(scope.querySelector('[data-field="write_paths"] td:last-child')?.textContent).toBe('reports/')
+  expect(review.querySelector('[aria-pressed=true]')?.textContent).toBe('复验1')
+  expect(review.querySelector('.fc-revision-groups button:first-child')?.hasAttribute('disabled')).toBe(true)
+  expect(review.querySelector('.fc-step-meta')?.textContent).toContain('候选核验员')
+  expect(review.querySelector('.fc-step-meta')?.textContent).not.toContain('验收员')
+  expect(review.querySelector('.fc-revision-tags')?.textContent).toContain('新建会话')
+  expect(review.textContent).not.toContain('private-agent-text')
+  expect(review.textContent).not.toContain('执行中')
+  expect(review.querySelector('.fc-plan-modal-wait')).toBeNull()
 })
 
 it('renders the task work plan below members in the context drawer and opens full plan details on click', async () => {
@@ -228,7 +263,8 @@ it('renders the task work plan below members in the context drawer and opens ful
   const timer = dialog.querySelector('[role="timer"]')!
   expect(timer.previousElementSibling?.textContent).toBe('进度 1 / 2')
   expect(timer.nextElementSibling?.textContent).toContain('独立验收')
-  expect(timer.getAttribute('aria-label')).toBe('工作用时 01:23:45')
+  expect(timer.textContent).toBe('1 小时 23 分钟')
+  expect(timer.getAttribute('aria-label')).toBe('工作用时 1 小时 23 分钟')
   expect(badges).not.toContain(`任务 v${detail.task.version}`)
   expect(dialog.textContent).toContain('核验 prepareVisuals 返回块包含有效 artifact_id 且全部单测通过。')
   expect(dialog.textContent).toContain('reports/gate.md')
@@ -257,20 +293,72 @@ it('uses only confirmed work snapshots across pauses, stale polls and plan chang
     </PanelProvider>))
   }
   expect(timer().textContent).toBe('—')
+  await update(0, false, true)
+  expect(timer().textContent).toBe('—')
   await update(0, false)
   expect(timer().textContent).toBe('00:00:00')
+  for (const [elapsed, text] of [
+    [59_999, '00:00:59'], [60_000, '00:01:00'], [60_001, '1 分钟'],
+    [119_999, '1 分钟'], [120_000, '2 分钟'], [3_600_000, '1 小时 0 分钟'],
+  ] as const) {
+    await update(elapsed, true)
+    expect(timer().textContent).toBe(text)
+    expect(timer().getAttribute('aria-label')).toBe('工作用时 ' + text)
+  }
   await update(90061000, true)
-  expect(timer().textContent).toBe('25:01:01')
+  expect(timer().textContent).toBe('25 小时 1 分钟')
   detail.task.paused = true
   await update(90062000, false)
   detail.task.updated_at = '2026-12-27T11:00:00Z'
   await update(90062000, false)
-  expect(timer().textContent).toBe('25:01:02')
+  expect(timer().textContent).toBe('25 小时 1 分钟')
   delete detail.task.paused
   detail.plan!.revision++
-  await update(90063000, true, true)
-  expect(timer().textContent).toBe('25:01:03')
+  await update(90123000, true, true)
+  expect(timer().textContent).toBe('25 小时 2 分钟')
   expect(timer().title).toContain('部分历史记录不完整')
+})
+
+it('keeps the full goal and original list boundaries in the compact work plan, resetting only on a new plan', async () => {
+  const detail = sampleDetail(), plan = detail.plan!
+  plan.goal = '继续现有工作。\n' + '特别长的计划目标。'.repeat(60)
+  plan.deliverables = ['交付 A、B 两份附件（保留原名）', 'artifacts/build/很长的目录名/'.repeat(6) + 'app.apk']
+  plan.constraints = ['保留历史迁移，不覆盖已有记录。', '核对 A、B、C\n不得跳过复验。']
+  plan.approach = '先核对实现，再做复验。'
+  detail.work_time = { elapsed_ms: 5_305_000, active: true }
+  await openArchiveStep(detail)
+  const modal = document.querySelector('.fc-task-plan-dialog')!
+  const overview = () => modal.querySelector('.fc-plan-outline')!
+  const active = () => overview().querySelector<HTMLElement>('.fc-outline-panel:not([hidden])')
+  const show = async (title: string) => {
+    const control = [...overview().querySelectorAll<HTMLButtonElement>('.fc-outline-controls button')]
+      .find(button => button.textContent?.startsWith(title))!
+    await act(async () => control.click())
+    expect(control.getAttribute('aria-expanded')).toBe('true')
+    expect(active()?.id).toBe(control.getAttribute('aria-controls'))
+  }
+  expect(modal.querySelector('[role=timer]')?.textContent).toBe('1 小时 28 分钟')
+  expect(overview().querySelector('.fc-plan-text p')?.textContent).toBe(plan.goal)
+  expect(active()).toBeNull()
+  await show('交付物')
+  expect([...active()!.querySelectorAll('li')].map(li => li.textContent)).toEqual(plan.deliverables)
+  await show('业务约束')
+  expect([...active()!.querySelectorAll('li')].map(li => li.textContent)).toEqual(plan.constraints)
+  await show('技术路线')
+  expect(active()?.textContent).toBe(plan.approach)
+  await show('执行范围')
+  expect(active()?.textContent).toContain(detail.envelope!.working_directory)
+  expect(active()?.textContent).toContain('reports/')
+  const update = async (hash: string) => {
+    const next = { ...detail, plan: { ...plan, hash }, work_time: { elapsed_ms: 5_306_000, active: true } }
+    await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}>
+      <HybridContextDrawer open scopeId={detail.task.id} profiles={profiles} detail={next} />
+    </PanelProvider>))
+  }
+  await update(plan.hash)
+  expect(active()?.textContent).toContain('reports/')
+  await update('new-hash')
+  expect(active()).toBeNull()
 })
 
 it('previews long prose and restores every acceptance condition and the exact original text', async () => {

@@ -34,7 +34,7 @@ export function ProjectMenu({ value, onChange, disabled = false, projects, proje
       event.preventDefault(); items[(next + items.length) % items.length]?.focus()
     }
   }}>
-    <button ref={trigger} type="button" className="fc-context-chip" data-selected={!!value} aria-label="所属项目" aria-haspopup="dialog" aria-expanded={open} disabled={disabled} onClick={() => { setQuery(''); setOpen(!open) }}>
+    <button ref={trigger} type="button" className="fc-context-chip" data-selected={!!value} aria-label="所属项目" title={current?.name ?? '所属项目'} aria-haspopup="dialog" aria-expanded={open} disabled={disabled} onClick={() => { setQuery(''); setOpen(!open) }}>
       <Icon name="folder" /><span>{current?.name ?? '项目'}</span></button>
     {open && <div className="fc-project-menu" role="dialog" aria-label="选择项目">
       <Input autoFocus aria-label="搜索项目" placeholder="搜索项目" icon={<Icon name="search" size={14} />} value={query} onChange={event => setQuery(event.target.value)} />

@@ -107,7 +107,7 @@ it('accepts an explicit chat confirmation of the reviewed plan and scope in one 
 async function blockedHost(master: Reasoner) {
   const worker = vi.fn<Reasoner['run']>(async (role, _input, _schema, _signal, _config, session) => {
     session!.event('session.started', { thread_id: 'saved-' + role })
-    return { thread_id: 'saved-' + role, turn_id: 'turn', output: role === 'analyst' && !session!.resumed_thread
+    return { thread_id: 'saved-' + role, turn_id: crypto.randomUUID(), output: role === 'analyst' && !session!.resumed_thread
       ? { state: 'blocked', summary: '受控工具拒绝' } : { state: 'ready', summary: role + ' 已生成并核对文件' } }
   })
   const run = vi.fn<Reasoner['run']>(async (...args) => JSON.parse(args[1]).purpose === 'master_communication'

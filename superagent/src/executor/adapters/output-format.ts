@@ -10,6 +10,13 @@ import { visibleText } from './visible-output.ts'
 import { isHostEnvelope } from './host-envelope.ts'
 
 type Schema = Record<string, any>
+// Host-only and keyed by the exact response. A diagnostic callback must never enter
+// JSON, model context, another turn or the payload being validated.
+type ValidationObserver = (status: 'passed' | 'corrected' | 'failed') => void
+const validationObservers = new WeakMap<ReasoningResult, ValidationObserver>()
+export function observeReportValidation(result: ReasoningResult, observer: ValidationObserver) {
+  validationObservers.set(result, observer)
+}
 const LegacyTeamRequest = z.object({ action: z.literal('request_team'), reason: z.string().trim().min(1).max(1000) }).strict()
 /** Resumed ordinary chats can still send the former request shape. Keep all malformed actions intact for rejection. */
 export function stripLegacyTeamReason(value: unknown): unknown {
@@ -324,9 +331,11 @@ export async function formattedRun(schema: Schema, signal: AbortSignal, timeoutM
   session: NativeSession | undefined, invoke: (signal: AbortSignal) => Promise<ReasoningResult>,
   correct: (input: string, signal: AbortSignal, configuration?: ReasoningConfiguration) => Promise<ReasoningResult>): Promise<ReasoningResult> {
   const format = new OutputFormat(schema), deadline = AbortSignal.timeout(timeoutMs), combined = AbortSignal.any([signal, deadline])
+  let observer: ValidationObserver | undefined
   try {
     combined.throwIfAborted()
     const original = await invoke(combined)
+    observer = validationObservers.get(original)
     session?.activity?.('report')
     let raw = typeof original.output === 'string' ? visibleText(original.output, configuration, { thread_id: original.thread_id }) : original.output, baseline: unknown, captured = false
     // AGY and Claude synthesize a three-field notice when a permission request is declined.
@@ -336,7 +345,7 @@ export async function formattedRun(schema: Schema, signal: AbortSignal, timeoutM
       raw = { review: 'none', participation: 'auto', ...raw }
     const repairUsage = configuration?.on_token_usage
     const repairConfiguration: ReasoningConfiguration | undefined = configuration && { ...configuration, prompt_purpose: 'format_correction' as const, mode: undefined, context_protocol: undefined,
-      attachments: undefined, text_session: undefined, visible_output: undefined, on_runtime_text: undefined, on_peer_text: undefined,
+      attachments: undefined, text_session: undefined, visible_output: undefined, on_runtime_text: undefined, on_peer_text: undefined, ask_user: undefined,
       on_token_usage: repairUsage && ((update: TokenUsageUpdate) => repairUsage({ ...update, context_window: undefined, last_context_tokens: undefined, aggregate: true })),
       agent: { ...configuration.agent, skills: [], prompts: [],
       agent_md: '只修复已提供最终报告的格式，禁止执行任务、工具调用或改变已有事实。' } }
@@ -345,6 +354,7 @@ export async function formattedRun(schema: Schema, signal: AbortSignal, timeoutM
       try {
         const output = format.read(raw)
         if (captured) format.preserve(baseline, output)
+        observer?.(captured ? 'corrected' : 'passed')
         return { ...original, output, ...(captured ? { native_output: false as const } : {}) }
       } catch (error) {
         if (session?.peer_answer || configuration?.auxiliary_instruction || !(error instanceof OutputFormatError)) throw error
@@ -361,6 +371,7 @@ export async function formattedRun(schema: Schema, signal: AbortSignal, timeoutM
       }
     }
   } catch (error) {
+    observer?.('failed')
     // A cancelled call can also fail to terminate. Preserve that fact for the dispatcher's safety gate.
     if (error instanceof NativeExitUnconfirmed) throw error
     if (signal.aborted) throw new Error('总控请求已取消。')

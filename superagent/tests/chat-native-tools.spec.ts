@@ -105,6 +105,28 @@ it('removes only the ordinary CLI reply cap and preserves strict validation and 
     expect(bounded.safeParse(long).success).toBe(false)
   }
 })
+it.each(['chat', 'worker'])('returns %s answers to Codex in native App Server framing', async kind => {
+  const request = vi.fn(async () => ({ answers: { file: kind === 'chat' ? ['fixture.md'] : { answers: ['fixture.md'] } } }))
+  const adapter = new CodexReasoner({ binary: process.execPath, prefix: [resolve('tests/fixtures/native-codex-server.mjs'), 'native-input'], timeout_ms: 4000 })
+  const scope = session({ network_access: false, request, no_subagents: kind === 'chat' ? true : undefined, formal_worker: kind === 'worker' ? true : undefined })
+  await expect(adapter.run('executor', 'Choose file', {}, new AbortController().signal, undefined, scope))
+    .resolves.toMatchObject({ output: { state: 'ready' } })
+  expect(request).toHaveBeenCalledExactlyOnceWith('item/tool/requestUserInput', { questions: [{ id: 'file', question: 'Output file?', options: undefined }], native_request_id: '903' })
+})
+it.each(['codex_app_server', 'claude_cli'] as const)('keeps %s worker questions on the task relay and blocks peer reply questions', async runtime => {
+  const codex = runtime === 'codex_app_server'
+  const adapter = codex ? new CodexReasoner({ binary: process.execPath, prefix: [resolve('tests/fixtures/native-codex-server.mjs'), 'native-input'], timeout_ms: 4000 })
+    : cli('claude_cli', 'worker-question')
+  const ask_user = vi.fn(), request = vi.fn(async () => ({ answers: { file: { answers: ['fixture.md'] }, '0': { answers: ['First', 'Second'] } } }))
+  const config = { runtime: { version: 0, path: '', model: '', api_key_env: '' }, ask_user,
+    agent: { id: 'executor', role: 'executor', version: 0, name: '执行', description: '', runtime, model: '', enabled: true, agent_md: '', skills: [], prompts: [] } }
+  const scope = session({ network_access: !codex, no_subagents: undefined, formal_worker: true, request })
+  await adapter.run('executor', 'Question', {}, new AbortController().signal, config, scope)
+  await expect(adapter.run('executor', 'Answer peer', {}, new AbortController().signal, config, { ...scope, peer_answer: true }))
+    .rejects.toThrow('用户提问未获准')
+  expect(request).toHaveBeenCalledTimes(1)
+  expect(ask_user).not.toHaveBeenCalled()
+})
 it('keeps Claude tools enabled and refuses native Agent requests before presenting an approval', async () => {
   await expect(cli('claude_cli', 'single-agent').run('analyst', 'Use your tools.', {}, new AbortController().signal, undefined, session())).resolves.toMatchObject({ output: { state: 'ready' } })
   const request = vi.fn()
@@ -117,6 +139,25 @@ it('returns the actual user answer to Claude native AskUserQuestion', async () =
   await expect(cli('claude_cli', 'single-agent-question').run('analyst', 'Ask user.', {}, new AbortController().signal, undefined, session({ request })))
     .resolves.toMatchObject({ output: { response: { reply: '收到用户选择。' } } })
   expect(request).toHaveBeenCalledWith('item/tool/requestUserInput', expect.objectContaining({ questions: [expect.objectContaining({ id: '0', question: 'Which fixture?' })] }))
+})
+it.each(['worker-question', 'offline-question', 'question-cancel'])('returns Claude worker questions as clarifications with nested responses (%s)', async scenario => {
+  const values = scenario === 'worker-question' ? ['First', 'Second'] : ['First']
+  const request = vi.fn(async () => ({ answers: scenario === 'question-cancel' ? {} : { '0': { answers: values } } }))
+  const scope = session({ network_access: scenario !== 'offline-question', request, no_subagents: undefined, formal_worker: true })
+  await expect(cli('claude_cli', scenario).run('executor', 'Question', {}, new AbortController().signal, undefined, scope))
+    .resolves.toMatchObject({ output: { response: { reply: '收到用户选择。' } } })
+  expect(request).toHaveBeenCalledExactlyOnceWith('item/tool/requestUserInput', { questions: [expect.objectContaining({ id: '0', multi_select: scenario === 'worker-question' })] })
+})
+it.each(['controller-question', 'controller-bash'])('exposes only Claude AskUserQuestion for controller decisions (%s)', async scenario => {
+  const ask_user = vi.fn(async () => ({ answers: { '0': ['First'] } }))
+  const adapter = new NativeCli('claude_cli', { binary: process.execPath, directory: directory(),
+    prefix: [resolve('tests/fixtures/native-cli-server.mjs'), 'claude', scenario], timeout_ms: 5000 })
+  const action = adapter.run('orchestrator', 'Choice', {}, new AbortController().signal, {
+    runtime: { version: 0, path: '', model: '', api_key_env: '' }, ask_user, prompt_purpose: 'result',
+    agent: { id: 'orchestrator', role: 'orchestrator', version: 0, name: '总控', description: '', runtime: 'claude_cli', model: '', enabled: true, agent_md: '', skills: [], prompts: [] },
+  })
+  if (scenario === 'controller-bash') { await expect(action).rejects.toThrow('业务工具'); expect(ask_user).not.toHaveBeenCalled() }
+  else { await expect(action).resolves.toMatchObject({ output: { response: { title: '已答复' } } }); expect(ask_user).toHaveBeenCalledTimes(1) }
 })
 it('sends image bytes over AGY ACP with a native chat tool allowlist', async () => {
   const configuration = { runtime: { version: 0, path: '', model: '', api_key_env: '' },

@@ -145,7 +145,7 @@ it('steers a held Codex turn on one connection and creates an independent chat f
   const workerField = document.querySelector<HTMLTextAreaElement>('[aria-label="给子 Agent 的消息"]')!
   await type('给子 Agent 的消息', workerField.value + '继续当前任务，但最后加一张对比表')
   await act(async () => { button('发送').click(); document.querySelector<HTMLFormElement>('.fc-composer')!.requestSubmit() })
-  await vi.waitFor(() => expect(document.querySelector('.fc-chat-log .is-user .fc-message-status')?.textContent).toContain('运行时已接收'), { timeout: 3000 })
+  await vi.waitFor(() => expect(document.querySelector('.fc-chat-log .is-user .fc-message-status')?.textContent).toContain('引导已接收'), { timeout: 3000 })
   await h.effects.idle('launch')
   const messages = readFileSync(join(h.directory, 'protocol.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
   expect(new Set(messages.map(message => message.pid)).size).toBe(1)
@@ -200,7 +200,7 @@ it('queries the same immutable send after an HTTP receipt is lost, even when the
   await click('发送')
   await vi.waitFor(() => expect(document.body.textContent).toContain('未确认投递结果'))
   await h.effects.idle('launch'); await click('查询投递结果')
-  await vi.waitFor(() => expect(document.querySelector('.fc-chat-log .is-user .fc-message-status')?.textContent).toContain('运行时已接收'), { timeout: 3000 })
+  await vi.waitFor(() => expect(document.querySelector('.fc-chat-log .is-user .fc-message-status')?.textContent).toContain('引导已接收'), { timeout: 3000 })
   const sends = requests.filter(item => item.path.endsWith('/steering') && item.body)
   expect(sends).toHaveLength(2); expect(sends[0]).toEqual(sends[1])
   const protocol = readFileSync(join(h.directory, 'protocol.jsonl'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))

@@ -31,6 +31,7 @@ export function AgentModelPicker({ disabled, onBusyChange }: { disabled: boolean
   const action = useMutation(() => reload())
   useEffect(() => { onBusyChange(action.busy); return () => onBusyChange(false) }, [action.busy, onBusyChange])
   const label = (id: string) => data?.models.find(model => model.id === id)?.label || id
+  const displayModel = !data && !error ? '加载中…' : label(data?.current_model ?? data?.default_model ?? '') || '选择模型'
   const unavailable = !data || !!error || data.status !== 'available' || !data.models.length
   const currentModel = data?.models.find(model => model.id === data.current_model)
   const notice = action.error || error?.message || (data?.status !== 'available' && data?.detail)
@@ -41,9 +42,9 @@ export function AgentModelPicker({ disabled, onBusyChange }: { disabled: boolean
     ...(data?.models.map(model => ({ value: model.id, label: model.label })) ?? []),
   ]
   return <><div className="fc-model-picker">
-    <label className="fc-model-control" title="选择模型">
+    <label className="fc-model-control" title={displayModel}>
       <Select variant="compact" ariaLabel="当前 Agent 模型" value={data?.configured_model ?? ''}
-        displayValue={!data && !error ? '加载中…' : label(data?.current_model ?? data?.default_model ?? '') || '选择模型'}
+        displayValue={displayModel}
         disabled={disabled || action.busy || unavailable || loading && !data}
         options={options}
         onChange={model => {

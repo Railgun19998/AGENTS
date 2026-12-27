@@ -368,6 +368,7 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
       const filter = (table: string) => !chat ? '' : table === 'cluster_event'
         ? `AND (json_extract(value,'$.type') LIKE 'conversation.%' OR json_extract(value,'$.type') LIKE 'steering.%' OR json_extract(value,'$.type') LIKE 'assistant.%'
           OR json_extract(value,'$.type') LIKE 'revision.%' OR json_extract(value,'$.type')='execution.rework'
+          OR json_extract(value,'$.type') GLOB 'orchestrator.question_*'
           OR json_extract(value,'$.type') LIKE 'collaboration.%' OR json_extract(value,'$.type') LIKE 'delivery.%' OR json_extract(value,'$.type') IN
            ('native.session.paused','native.rework_session_unavailable','planning.queued','self_check.queued','self_check.result','planning.started','planning.failed','plan.revised','execution.prepared','execution.blocked','orchestrator.notice_failed','approval.approved','approval.rejected','task.cancelling','task.cancelled'))`
         : `AND scope='' AND (json_extract(value,'$.kind') LIKE 'user.%' OR json_extract(value,'$.kind')='plan'
@@ -424,6 +425,7 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
       return result
     },
     'POST task-groups/:id/native-requests/:request/respond': async ({ params, body, headers }) => {
+      if (params.request!.startsWith('master-')) return orchestrator.questions.respond(params.id!, params.request!, await body(), identity(headers))
       if (!native) throw new ClusterError(503, 'native_unavailable', '当前宿主没有原生执行服务。')
       return native.respond(params.id!, params.request!, await body(), identity(headers))
     },

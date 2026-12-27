@@ -23,11 +23,11 @@ import type { Conversation } from '../cluster/conversations.ts'
 import { qqDeliveryLabel } from '../cluster/qq-model.ts'
 import { AgentAvatar } from './agent-avatar.tsx'
 import { useMessageOutbox } from './message-outbox.ts'
-import { messageLabels, steeringLabel } from './steering-status.ts'
+import { messageLabels, steeringLabel, steeringStatus } from './steering-status.ts'
 import type { AssistantMessage } from '../cluster/assistant-messages.ts'
 import type { ProgressBroadcast } from '../cluster/progress-broadcast.ts'
 import { progressPreview, startupNotice, useProgressTranslations } from './conversation-feed.ts'
-import type { ChatMessage } from './chat-message.ts'
+import { inputWork, type ChatMessage, type WorkState } from './chat-message.ts'
 import { HybridContextDrawer, resolvePlanStepStatus } from './context-drawer.tsx'
 import { InvitedMeetingCard, InvitedMeetings, TaskMeetingNotice } from './meetings.tsx'
 import type { Consultation } from '../cluster/consultations.ts'
@@ -155,9 +155,30 @@ function chatWorkItem(step: ClusterEvent['data']): ChatMessage['workItem'] {
     ? { id: String(step.ticket_id ?? step.step_index), index: step.step_index, title: String(step.step_title ?? ''),
       attempt: typeof step.attempt === 'number' && step.attempt > 1 ? step.attempt : 1 } : undefined
 }
-function eventMessages(event: ClusterEvent, profiles: AgentProfile[], images: ReturnType<typeof imageIndex>, projectId?: string): ChatMessage[] {
+function taskWork(events: ClusterEvent[], detail?: TaskGroupDetail) {
+  const states = new Map<string, WorkState | undefined>()
+  const pending = new Set(detail?.native_requests?.filter(request => request.state === 'pending').map(request => request.assignment_id))
+  for (const event of events) {
+    const data = event.data
+    if (event.type.startsWith('conversation.') && typeof data.id === 'string')
+      states.set(data.id, inputWork(String(data.state), pending.has(data.id)))
+    if (event.type === 'planning.failed' && typeof data.job_id === 'string') states.set(data.job_id, 'failed')
+  }
+  const job = detail?.task.planning
+  if (job && !states.has(job.id)) states.set(job.id, inputWork(job.state, pending.has(job.id)))
+  const running = ({ parent_input_id, target }: SteeringReceipt) => {
+    if (parent_input_id && states.has(parent_input_id)) return states.get(parent_input_id) === 'running'
+    if (!detail || !target.ticket_id || !target.attempt || ['cancelled', 'cancelling', 'completed'].includes(detail.task.stage)) return false
+    const item = detail.work_items.find(row => row.id === target.ticket_id)
+    const participant = detail.participants?.find(row => row.ticket_id === target.ticket_id)
+    return item?.attempts === target.attempt && !item.outcome && resolvePlanStepStatus(detail, participant, item).tone === 'active'
+  }
+  return { states, running }
+}
+function eventMessages(event: ClusterEvent, profiles: AgentProfile[], images: ReturnType<typeof imageIndex>, work: ReturnType<typeof taskWork>, projectId?: string): ChatMessage[] {
   const data = event.data, base = { order: event.seq, at: event.at, source: '事件 #' + event.seq + ' · 任务版本 ' + event.version }
   const workItem = chatWorkItem(data)
+  const { running } = work
   const master = profiles.find(profile => profile.id === 'orchestrator')
   const masterName = orchestratorName(profiles)
   if (['collaboration.peer_question', 'collaboration.peer_reply', 'collaboration.peer_unavailable'].includes(event.type)) {
@@ -178,9 +199,10 @@ function eventMessages(event: ClusterEvent, profiles: AgentProfile[], images: Re
   if (event.type === 'collaboration.progress') {
     if (typeof data.text !== 'string' || !['progress', 'thinking', 'native_message'].includes(String(data.kind))) return []
     const agentId = typeof data.agent_id === 'string' ? data.agent_id : undefined
+    const inputId = typeof data.input_id === 'string' ? data.input_id : undefined
     return [{ ...base, key: 'event:' + event.seq, text: data.text,
       author: typeof data.agent_name === 'string' && data.agent_name.trim() ? data.agent_name : profileName(profiles, agentId) ?? (typeof data.role === 'string' ? roleName(data.role) : 'Agent'),
-      agentId, workItem,
+      agentId, workItem, inputId, workState: inputId ? work.states.get(inputId) : undefined,
       kind: data.kind === 'native_message' ? '原生消息' : data.kind === 'thinking' ? '思考摘要' : '过程同步', progress: data as unknown as ProgressBroadcast }]
   }
   if (event.type === 'delivery.completed' || event.type === 'delivery.rejected') return [{ ...base, key: 'delivery:' + event.seq,
@@ -207,16 +229,19 @@ function eventMessages(event: ClusterEvent, profiles: AgentProfile[], images: Re
       : message.control?.action === 'resume' && message.control.fresh_ticket_ids?.length
       ? ['已申请在原计划内为原工作项新建会话，启动结果见工作项回执', delivery].filter(Boolean).join(' · ')
       : delivery ?? (message.control ? CONTROL_STATE[message.control.action]
-        : message.forwarded ? '转交给' + message.forwarded.target.label + '：' + steeringLabel(message.forwarded) : undefined)
+        : message.forwarded ? '转交给' + message.forwarded.target.label + '：' + steeringLabel(message.forwarded, running(message.forwarded)) : undefined)
     const steered = ['steered', 'unknown'].includes(message.state) && message.steering ? message.steering : undefined
     const sent: ChatMessage = { ...base, key: 'message:' + message.id, at: message.created_at, author: '你', recipient: steered ? steered.target.label : masterName,
       recipientAgentId: steered ? steered.target.agent_id : 'orchestrator',
       images: messageImages(message, images),
-      text: message.text, user: true, kind: message.qq ? '来自 QQ' : '用户消息', pending: ['queued', 'steering', 'withdrawn'].includes(message.state), busy: message.state === 'running',
-      status: host ? '宿主已返回处理结果' : message.state === 'unknown' && message.error ? message.error
-        : (message.steering && message.state === 'steered' ? steeringLabel(message.steering) : MESSAGE_STATE[message.state]) + (message.error ? '：' + message.error : '') }
-    return [sent, ...(message.reply ? [{ ...base, key: 'message-reply:' + message.id, author: host ? '宿主' : masterName, agentId: host ? undefined : 'orchestrator',
-      text: message.reply, blocks: message.blocks, kind: host ? '操作回执' : '总控回复', busy: !message.control && message.forwarded?.state === 'pending',
+      text: message.text, user: true, kind: message.qq ? '来自 QQ' : '用户消息', pending: ['queued', 'steering', 'withdrawn'].includes(message.state),
+      ...(steered ? { ...steeringStatus(steered, running(steered), event.at), detail: steered.message } : {
+        busy: message.state === 'running', statusAt: message.error ? event.at : undefined,
+        status: host ? '宿主已返回处理结果' : message.state === 'unknown' && message.error ? message.error
+          : MESSAGE_STATE[message.state] + (message.error ? '：' + message.error : '') }) }
+    return [sent, ...(message.reply ? [{ ...base, key: 'message-reply:' + message.id, inputId: message.id, author: host ? '宿主' : masterName, agentId: host ? undefined : 'orchestrator',
+      text: message.reply, blocks: message.blocks, kind: host ? '操作回执' : '总控回复',
+      ...(!message.control && message.forwarded && !delivery ? steeringStatus(message.forwarded, running(message.forwarded)) : {}),
       // The controller can request a new plan, but only a saved candidate is ready for approval.
       ...(message.control?.action === 'replan' ? { displayText: '查看总控的计划调整说明' } : {}),
       ...(message.invited_meeting_id && projectId ? { invitedMeeting: { projectId, id: message.invited_meeting_id, topic: message.invited_meeting_topic } } : {}),
@@ -227,10 +252,10 @@ function eventMessages(event: ClusterEvent, profiles: AgentProfile[], images: Re
     if (!receipt.id || !receipt.target) return []
     if (receipt.key.startsWith('queue-steer:')) return []
     const forwarded = receipt.key.startsWith('conversation-forward:')
-    return [{ ...base, key: 'steering:' + receipt.id, author: forwarded ? masterName : '你', agentId: forwarded ? 'orchestrator' : undefined, recipient: receipt.target.label, recipientAgentId: receipt.target.agent_id,
+    return [{ ...base, at: receipt.submitted_at ?? event.at, key: 'steering:' + receipt.id, author: forwarded ? masterName : '你', agentId: forwarded ? 'orchestrator' : undefined, recipient: receipt.target.label, recipientAgentId: receipt.target.agent_id,
       text: receipt.text, displayText: forwarded ? '请按补充要求继续处理。' : undefined, kind: forwarded ? '转交要求' : '直接消息', user: !forwarded,
       images: forwarded ? undefined : messageImages(receipt, images),
-      status: steeringLabel(receipt), busy: receipt.state === 'pending' || receipt.state === 'queued', detail: receipt.message, source: base.source + ' · 执行尝试 ' + (receipt.target.assignment_id ?? '') }]
+      ...steeringStatus(receipt, running(receipt), event.at), detail: receipt.message, source: base.source + ' · 执行尝试 ' + (receipt.target.assignment_id ?? '') }]
   }
   if (['collaboration.command', 'collaboration.started', 'collaboration.reply', 'collaboration.question'].includes(event.type)) {
     if (typeof data.text !== 'string') return []
@@ -267,7 +292,9 @@ function eventMessages(event: ClusterEvent, profiles: AgentProfile[], images: Re
     : EVENTS[event.type] + (data.stage ? ' · ' + String(data.stage) : '')
   return [{ ...base, key: 'event:' + event.seq, author: event.type.startsWith('planning.') ? masterName : '系统',
     agentId: event.type.startsWith('planning.') ? 'orchestrator' : undefined,
-    text, kind: '状态记录', failure: ['planning.failed', 'execution.blocked', 'orchestrator.notice_failed'].includes(event.type) }]
+    text, kind: '状态记录', inputId: typeof data.job_id === 'string' ? data.job_id : undefined,
+    workState: event.type === 'task.cancelling' || event.type === 'task.cancelled' ? 'cancelled' : undefined,
+    failure: ['planning.failed', 'execution.blocked', 'orchestrator.notice_failed'].includes(event.type) }]
 }
 type Activity = ClusterApi['GET task-groups/:id/activity']['response']
 type MemoryEntry = Activity['entries'][number]
@@ -305,7 +332,9 @@ function useConversation(id: string) {
       do {
         page = await call('GET task-groups/:id/activity', { id, query: { after_event: feed.next_event, after_entry: feed.next_entry, view: 'chat' } })
         merge(page)
-        if (task.data && page.events.some(event => event.version > task.data!.task.version)) await task.reload()
+        // A live question can open or close without changing the task version.
+        if (task.data && page.events.some(event => event.version > task.data!.task.version ||
+          event.type.startsWith('orchestrator.question_'))) await task.reload()
       } while (page.has_more)
     }
     const previous = feed.snapshot
@@ -438,6 +467,7 @@ function TaskConversationContent({ id, chatOnly = false, compose = false, approv
       return !indexed || !originals.has((indexed[1] === 'user' ? 'chat:' : 'reply:') + indexed[2])
     })
     const images = imageIndex(detail?.attachments)
+    const work = taskWork(data?.events ?? [], detail)
     for (const message of originalMessages(entries, profiles.data ?? [], images, task?.project_id)) messages.set(message.key, message)
     const assignments = new Map<string, ClusterEvent['data']>()
     for (const event of data?.events ?? []) {
@@ -459,7 +489,7 @@ function TaskConversationContent({ id, chatOnly = false, compose = false, approv
         assignments.set(event.data.assignment_id, event.data)
       if (!chatOnly || ['execution.rework', 'planning.failed', 'self_check.result', 'orchestrator.notice_failed', 'native.session.paused', 'native.rework_session_unavailable'].includes(event.type) ||
           event.type === 'delivery.completed' && event.data.master_decision || /^(collaboration|conversation|steering|revision)\./.test(event.type))
-        for (const message of eventMessages(event, profiles.data ?? [], images, detail?.task.project_id)) messages.set(message.key, message)
+        for (const message of eventMessages(event, profiles.data ?? [], images, work, detail?.task.project_id)) messages.set(message.key, message)
     }
     const settled = new Set<string>()
     let latest: ClusterEvent | undefined
@@ -478,7 +508,7 @@ function TaskConversationContent({ id, chatOnly = false, compose = false, approv
     }
     const combined = new Map([...intro, ...messages.values()].map(message => [message.sourceKey ?? message.key, message]))
     return outbox.merge([...combined.values()], id).filter(message => !message.pending)
-  }, [data, profiles.data, detail?.envelope?.bindings, detail?.attachments, intro, goalSourceMessageId, chatOnly, outbox.entries, task?.version, task?.project_id])
+  }, [data, profiles.data, detail, intro, goalSourceMessageId, chatOnly, outbox.entries])
   return <section className={'fc-conversation' + (compose || chatOnly ? ' is-chat' : '')} aria-label={chatOnly ? 'Agent 对话' : '协作消息'}>
     <div className={'fc-section-heading' + (title ? ' fc-conversation-heading' : '')}>{title ? <h2>{title}</h2> : <h3>协作群聊</h3>}<div className="fc-actions">{headerActions}<Button variant="ghost" size="sm" className="fc-drawer-toggle" aria-label="概览面板" aria-expanded={drawerOpen} icon={<Icon name="team" size={14} />} onClick={() => setDrawerOpen(!drawerOpen)}>概览</Button></div></div>
     <div className="fc-chat-stage">
@@ -532,39 +562,53 @@ function CopyReplyButton({ text }: { text: string }) {
     <Icon name={copied ? 'check' : 'copy'} size={13} /><span>{copied ? '已复制' : '复制'}</span>
   </button>
 }
-// A local hold affects the group stage while other workers continue. Use the
-// same per-ticket snapshot as the plan drawer, and never light up a previous try.
-function chainActivity(lead: ChatMessage, closed: boolean, active: boolean, detail?: TaskGroupDetail) {
+const workLabels: Record<WorkState, string> = {
+  running: '正在工作', waiting: '等待用户确认', completed: '已完成工作', failed: '工作异常结束', cancelled: '已停止工作', segment: '已结束本段进度',
+}
+// Closing a visual segment is not a completion signal. Match worker attempts
+// and master input IDs before applying any persisted outcome.
+function chainActivity(lead: ChatMessage, end: WorkState | undefined, active: boolean, detail?: TaskGroupDetail): { state: WorkState; label?: string } {
+  if (end === 'segment') return { state: 'segment' }
   const work = lead.workItem
+  const stopped = detail && ['cancelling', 'cancelled'].includes(detail.task.stage)
   if (work && detail && lead.agentId !== 'orchestrator') {
     const item = detail.work_items.find(t => t.id === work.id)
     const participant = detail.participants?.find(p => p.ticket_id === work.id)
-    if (item && item.attempts > work.attempt) return { running: false, label: '本次执行已结束' }
-    if (item && item.attempts < work.attempt) return { running: false, label: '正在核对状态' }
-    if (item && item.attempts === work.attempt) {
+    if (item && item.attempts !== work.attempt) return { state: end ?? 'segment' }
+    if (item || participant) {
       const { status, tone } = resolvePlanStepStatus(detail, participant, item)
-      if (tone === 'done') return { running: false }
-      if (tone !== 'active') return { running: false, label: status }
-      return closed ? { running: false, label: '本段播报已结束' } : { running: true }
+      if (tone === 'error' || end === 'failed' || item?.outcome === 'failed') return { state: 'failed' }
+      if (tone === 'done') return { state: 'completed' }
+      if (stopped || participant?.state === 'stopped' || ['cancelled', 'stopped'].includes(item?.outcome ?? '')) return { state: 'cancelled' }
+      if (participant?.state === 'approval' || detail.native_requests?.some(request => request.state === 'pending' && request.ticket_id === work.id))
+        return { state: 'waiting' }
+      if (tone !== 'active') return { state: 'segment', label: status }
+      return { state: end ?? 'running' }
     }
-    if (!item && participant && participant.state !== 'completed') return { running: false, label: '本次执行已结束' }
-    if (!closed && !item?.outcome && !participant && !['completed', 'cancelled'].includes(detail.task.stage))
-      return { running: false, label: '正在核对状态' }
-    return { running: false }
+    return { state: end ?? (stopped ? 'cancelled' : 'segment') }
   }
-  return { running: active && !closed }
+  if (lead.workState === 'failed' || end === 'failed') return { state: 'failed' }
+  if (lead.workState === 'cancelled') return { state: 'cancelled' }
+  if (end) return { state: end }
+  if (stopped && lead.workState !== 'completed') return { state: 'cancelled' }
+  if (lead.workState) return { state: lead.workState }
+  if (detail?.task.planning?.state === 'failed' && !lead.inputId) return { state: 'failed' }
+  if (detail?.native_requests?.some(request => request.source === 'orchestrator' && request.state === 'pending'
+    && (!lead.inputId || request.assignment_id === lead.inputId))) return { state: 'waiting' }
+  return { state: active ? 'running' : 'segment' }
 }
-function thoughtChainTitle(items: ChatMessage[], running: boolean, label?: string): string {
+function thoughtChainTitle(items: ChatMessage[], label: string): string {
   const firstAt = Date.parse(items[0]!.at), lastAt = Date.parse(items.at(-1)!.at)
   const elapsedMs = Number.isFinite(firstAt) && Number.isFinite(lastAt) ? lastAt - firstAt : 0
   const elapsed = elapsedMs >= 1000 ? ` · 用时 ${(elapsedMs / 1000).toFixed(1)}s` : ''
-  return `${label ?? (running ? '正在工作' : '已完成工作')}（${items.length} 步${elapsed}）`
+  return `${label}（${items.length} 步${elapsed}）`
 }
-function ThoughtChainCard({ items, running, label, activeWorkItem, onToggleWorkItem, onSelect, translations }: {
-  items: ChatMessage[]; running: boolean; label?: string; activeWorkItem?: string
+function ThoughtChainCard({ items, state, label, activeWorkItem, onToggleWorkItem, onSelect, translations }: {
+  items: ChatMessage[]; state: WorkState; label?: string; activeWorkItem?: string
   translations: Record<string, string | null>
   onToggleWorkItem: (workItemId: string) => void; onSelect: (message: ChatMessage) => void
 }) {
+  const running = state === 'running'
   const [collapsed, setCollapsed] = useState(false)
   const body = useRef<HTMLDivElement>(null), follow = useRef(true)
   useLayoutEffect(() => {
@@ -588,10 +632,10 @@ function ThoughtChainCard({ items, running, label, activeWorkItem, onToggleWorkI
           {workItem.attempt > 1 && <span className="fc-work-attempt">第 {workItem.attempt} 次</span>}</>}
         <time dateTime={last.at}>{new Date(last.at).toLocaleString('zh-CN', { hour12: false })}</time>
       </header>
-      <div className="fc-thought-chain" data-collapsed={collapsed || undefined} data-running={running || undefined}>
+      <div className="fc-thought-chain" data-state={state} data-collapsed={collapsed || undefined} data-running={running || undefined}>
         <div className="fc-thought-chain-head">
           <span className="fc-thought-chain-dot" aria-hidden="true" />
-          <span className="fc-thought-chain-title">{thoughtChainTitle(items, running, label)}</span>
+          <span className="fc-thought-chain-title">{thoughtChainTitle(items, label ?? workLabels[state])}</span>
           <button type="button" className="fc-thought-chain-toggle" aria-expanded={!collapsed} onClick={() => setCollapsed(!collapsed)}>
             <span>{collapsed ? '展开' : '收起'}</span><Icon name={collapsed ? 'chevron-down' : 'chevron-up'} size={13} />
           </button>
@@ -640,29 +684,35 @@ export function GroupChatMessages({ id, messages, detail, active = false, onRese
   const toggleWorkItem = (workItemId: string) => setHighlighted(activeWorkItem === workItemId ? undefined : workItemId)
   const { segments, questions } = useMemo(() => {
     const ordered = [...messages].sort((a, b) => a.at.localeCompare(b.at) || a.order - b.order)
-    type ChainSegment = { kind: 'chain'; key: string; items: ChatMessage[]; closed: boolean; exchanges: number }
+    type ChainSegment = { kind: 'chain'; key: string; items: ChatMessage[]; end?: WorkState; exchanges: number }
     const groups: ({ kind: 'message'; message: ChatMessage } | ChainSegment)[] = []
     const questions = new Set<string>()
     let exchanges = 0
     const chainKey = (owner: string, workItem?: ChatMessage['workItem']) =>
       workItem ? `${owner}::${workItem.id}::${workItem.attempt}` : owner
     const openChains = new Map<string, ChainSegment>()
-    const closeChain = (key: string) => {
+    const closeChain = (key: string, message?: ChatMessage) => {
       const chain = openChains.get(key)
-      if (chain) { chain.closed = true; openChains.delete(key) }
+      if (!chain) return
+      const lead = chain.items[0]!
+      if (message?.inputId && lead.inputId && message.inputId !== lead.inputId) return
+      chain.end = message?.failure || message?.kind === '工作项失败' ? 'failed'
+        : message && ['总控回复', '工作项完成', '工作计划'].includes(message.kind) ? 'completed'
+        : message?.user && (lead.workState === 'cancelled' || lead.workState === 'failed') ? lead.workState : 'segment'
+      openChains.delete(key)
     }
-    const closeAll = () => {
-      for (const chain of openChains.values()) chain.closed = true
+    const closeAll = (cancelled: boolean) => {
+      for (const chain of openChains.values()) chain.end = cancelled ? 'cancelled' : 'segment'
       openChains.clear()
     }
     for (const message of ordered) {
       if (message.progress && message.progress.kind !== 'native_message') {
         const key = chainKey(message.agentId ?? message.author, message.workItem)
         const existing = openChains.get(key)
-        if (existing && existing.exchanges === exchanges) existing.items.push(message)
+        if (existing && existing.exchanges === exchanges && existing.items[0]!.inputId === message.inputId) existing.items.push(message)
         else {
           closeChain(key)
-          const chain: ChainSegment = { kind: 'chain', key: 'chain:' + message.key, items: [message], closed: false, exchanges }
+          const chain: ChainSegment = { kind: 'chain', key: 'chain:' + message.key, items: [message], exchanges }
           groups.push(chain)
           openChains.set(key, chain)
         }
@@ -672,16 +722,16 @@ export function GroupChatMessages({ id, messages, detail, active = false, onRese
           if (message.peer.type === 'question') questions.add(message.peer.questionId)
           exchanges++
         } else if (message.user) {
-          if (!message.recipient || message.recipientAgentId === 'orchestrator' || message.recipient === '总控') closeChain('orchestrator')
+          if (!message.guidance && (!message.recipient || message.recipientAgentId === 'orchestrator' || message.recipient === '总控')) closeChain('orchestrator', message)
         } else if (message.progress?.kind === 'native_message' || message.kind === '中间答复' || message.kind === '工作项提问') {
           // Intermediate replies to user guidance render outside without closing the ongoing work box.
         } else if (message.agentId) {
-          closeChain(chainKey(message.agentId, message.workItem))
+          closeChain(chainKey(message.agentId, message.workItem), message)
           if (message.agentId === 'orchestrator' && message.workItem) closeChain('orchestrator')
         } else if (message.author === '总控' || message.kind === '回复失败' || message.kind === '状态记录' && message.failure) {
-          closeChain('orchestrator')
+          closeChain('orchestrator', message)
         } else if (message.kind === '状态记录' || message.kind === '交付回执') {
-          closeAll()
+          closeAll(message.workState === 'cancelled')
         } else {
           closeChain(chainKey(message.author, message.workItem))
         }
@@ -691,7 +741,7 @@ export function GroupChatMessages({ id, messages, detail, active = false, onRese
     return { segments: groups, questions }
   }, [messages])
   return <><InvitedMeetings key={id} messages={messages}><ol className="fc-chat-log" aria-live="polite" aria-relevant="additions text">{segments.map(segment => segment.kind === 'chain'
-    ? <ThoughtChainCard key={segment.key} items={segment.items} translations={translations} {...chainActivity(segment.items[0]!, segment.closed, active, detail)}
+    ? <ThoughtChainCard key={segment.key} items={segment.items} translations={translations} {...chainActivity(segment.items[0]!, segment.end, active, detail)}
       activeWorkItem={activeWorkItem} onToggleWorkItem={toggleWorkItem} onSelect={setSelected} />
     : (() => {
       const message = segment.message
@@ -720,7 +770,7 @@ export function GroupChatMessages({ id, messages, detail, active = false, onRese
           {!!message.conclusionHistory?.length && <details><summary>历史结论（{message.conclusionHistory.length}）</summary>
             {message.conclusionHistory.map(item => <section key={item.version}><strong>v{item.version}（已被取代）</strong>
               <p className="fc-preserve">{item.text}</p></section>)}</details>}
-          {message.status && <MessageStatus text={message.status} active={message.busy} />}
+          {message.status && <MessageStatus text={message.status} active={message.busy} tone={message.statusTone} at={message.statusAt} />}
           {!!message.submission?.attachments && <small>{message.submission.attachments} 个附件</small>}
           {message.resendId && onResend && <Button size="sm" disabled={resending} onClick={() => onResend(message.resendId!)}>重新发送</Button>}
           {message.submission?.state === 'failed' && message.retry && <Button size="sm" onClick={message.retry}>{messageLabels.retry}</Button>}

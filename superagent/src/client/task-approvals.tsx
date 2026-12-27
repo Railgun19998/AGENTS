@@ -4,6 +4,7 @@ import { usePoll } from './api.ts'
 import { usePanel } from './provider.tsx'
 import { Button, Icon, Input, Modal, Select } from './controls.tsx'
 import { Message, useMutation } from './cluster-actions.tsx'
+import { QuestionForm, questionList } from './question-form.tsx'
 import { codexSpeedLabel } from './codex-speed.tsx'
 import { roleName } from '../cluster/configuration-model.ts'
 import { acceptanceText, independentVerification, MAX_PLAN_WORKERS, taskStatus, taskTitle, writePaths, type ExecutionScope, type NativeRequest, type PlanRevision, type TaskGroupDetail } from '../cluster/model.ts'
@@ -11,6 +12,9 @@ import { artifactLabel, hasIndependentReview } from './task-delivery.tsx'
 import { projectEnvironmentLabel } from './project-environment.tsx'
 import { permissionLabel } from '../cluster/workflow-permissions.ts'
 import { useTaskLive } from './task-live.tsx'
+import { RevisionReview } from './revision-review.tsx'
+import { RevisionElapsed } from './plan-timers.tsx'
+import { PlanSections, PlanText, type PlanSection } from './plan-step-details.tsx'
 
 export function EnvelopeEditor({ detail, changed, onBusyChange }: { detail: TaskGroupDetail; changed: () => Promise<unknown>; onBusyChange?: (busy: boolean) => void }) {
   const scope = detail.envelope ?? detail.plan?.execution
@@ -87,25 +91,43 @@ export function StepArtifacts({ delivery, reused, references }: {
   </>
 }
 
-export function PlanOverview({ detail }: { detail: ReviewData }) {
+function entries(title: string, values: string[]): PlanSection {
+  return { title, count: values.length, content: <ol>{values.map((value, i) => <li key={i}>{value}</li>)}</ol> }
+}
+
+export function PlanOverview({ detail, viewer = false }: { detail: ReviewData; viewer?: boolean }) {
   const { plan, task } = detail
   if (!plan) return null
   const scope = detail.envelope ?? plan.execution
   const writes = [...new Set(plan.steps.flatMap(step => writePaths(step, scope?.tools.includes('native-read-only'))))]
   const reused = new Set(plan.steps.flatMap(step => step.reuse_artifact_ids ?? []))
   const references = [...new Set(plan.steps.flatMap(step => step.reference_artifact_ids ?? []))].filter(id => !reused.has(id))
-  return <dl className="fc-scope fc-plan-overview">
-    <div><dt>业务目标</dt><dd>{plan.goal ?? task?.goal ?? '历史计划未单独记录'}</dd></div>
-    <div><dt>交付物</dt><dd>{plan.deliverables?.join('、') || '见各步骤验收标准'}</dd></div>
-    {!!reused.size && <div><dt>本轮复用成果</dt><dd>{artifactNames([...reused], detail.delivery)}</dd></div>}
-    {!!references.length && <div><dt>历史参考资料</dt><dd>{artifactNames(references, detail.delivery)} · 不纳入本轮验收和交付</dd></div>}
-    {!!plan.constraints?.length && <div><dt>业务约束</dt><dd>{plan.constraints.join('\n')}</dd></div>}
-    <div><dt>写入范围</dt><dd>{writeRange(writes)}</dd></div>
-    {scope && <><div><dt>操作权限</dt><dd>{permissionLabel(scope.permission_mode ?? task?.permission_mode)} · {scope.tools.join('、') || '未授权工具'}</dd></div>
+  const sections: PlanSection[] = []
+  if (plan.deliverables?.length) sections.push(entries('交付物', plan.deliverables))
+  if (plan.constraints?.length) sections.push(entries('业务约束', plan.constraints))
+  if (plan.approach) sections.push({ title: '技术路线', content: <p className="fc-preserve">{plan.approach}</p> })
+  const access = <dl className="fc-scope">
+    <div><dt>写入范围</dt><dd>{writes.length > 1 && !writes.includes('.')
+      ? <ul>{writes.map(path => <li key={path}><code>{path}</code></li>)}</ul> : writeRange(writes)}</dd></div>
+    {!viewer && scope && <><div><dt>操作权限</dt><dd>{permissionLabel(scope.permission_mode ?? task?.permission_mode)} · {scope.tools.join('、') || '未授权工具'}</dd></div>
       <div><dt>工具联网</dt><dd>{scope.network_access ? '允许' : '不允许'}</dd></div>
       <div><dt>外部数据</dt><dd>{scope.external_data}</dd></div></>}
-    {plan.approach && <div><dt>技术路线</dt><dd>{plan.approach}</dd></div>}
   </dl>
+  if (viewer) sections.push({ title: scope ? '执行范围' : '写入范围', content: <>
+    {scope && <strong>执行范围与 Agent 绑定</strong>}
+    {access}<Scope detail={detail} />
+  </> })
+  return <section key={plan.hash} className="fc-plan-overview fc-plan-outline" aria-label="计划概览">
+    <strong>业务目标</strong>
+    <PlanText text={plan.goal ?? task?.goal ?? '历史计划未单独记录'} label="业务目标" />
+    {!plan.deliverables?.length && <span className="fc-plan-modal-step-meta">交付物见各步骤验收标准</span>}
+    {sections.length > 0 && <PlanSections sections={sections} />}
+    {(!!reused.size || !!references.length) && <dl className="fc-scope">
+      {!!reused.size && <div><dt>本轮复用成果</dt><dd>{artifactNames([...reused], detail.delivery)}</dd></div>}
+      {!!references.length && <div><dt>历史参考资料</dt><dd>{artifactNames(references, detail.delivery)} · 不纳入本轮验收和交付</dd></div>}
+    </dl>}
+    {!viewer && access}
+  </section>
 }
 
 /** Keep execution views bound to the active plan. Only review surfaces use this candidate. */
@@ -132,102 +154,25 @@ export function reviewChanged(a: TaskGroupDetail, b: TaskGroupDetail) {
     a.task.paused !== b.task.paused || reviewRevocation(a) !== reviewRevocation(b) || a.task.grant_id !== b.task.grant_id
 }
 
-const valueText = (value: unknown): string => value == null ? '未设定' : typeof value === 'boolean' ? value ? '允许' : '不允许'
-  : Array.isArray(value) ? value.map(valueText).join('、') || '无' : typeof value === 'object' ? JSON.stringify(value) : String(value)
-
-function RevisionItems({ plan, prior }: { plan: PlanRevision; prior: PlanRevision }) {
-  const change = plan.changes!
-  const previous = new Map(prior.steps.map(step => [step.id, step]))
-  const changed = new Set(change.changed)
-  const revised = plan.steps.filter(step => changed.has(step.id) && previous.has(step.id))
-  const groups = [
-    ['保留', change.preserved],
-    ['修改', revised.filter(step => !independentVerification(step)).map(step => step.id)],
-    ['新增', plan.steps.filter(step => !previous.has(step.id)).map(step => step.id)],
-    ['取消', change.removed],
-    ['复验', revised.filter(independentVerification).map(step => step.id)],
-  ] as const
-  const actions = { keep: '保留', modify: '修改', reverify: '复验' }
-  const sessions = { new: '新建会话', resume: '必须接续原会话', prefer_resume: '优先接续，安全核查通过后允许新建' }
+export function PlanChanges({ detail, plan, children }: { detail: ReviewData; plan: PlanRevision; children?: ReactNode }) {
+  const { previous_plan: prior, previous_envelope: previous, envelope } = detail
+  if (!prior) return null
   return <>
-    <dl className="fc-scope" aria-label="修订工作项">{groups.map(([label, ids]) =>
-      <div key={label}><dt>{label}</dt><dd>{ids?.join('、') || '无'}</dd></div>)}</dl>
-    {change.actions?.map(item => <p key={item.step_id}>
-      {actions[item.action]} {item.step_id}
-      {item.source_step_id && item.source_step_id !== item.step_id
-        ? ' · 旧版跨项接续指令已停用，请重新修订'
-        : item.session && ' · ' + sessions[item.session]}{item.reason && ' · ' + item.reason}
-    </p>)}
-    {plan.steps.some(step => !previous.has(step.id)) && <p>每个新增工作项均新建独立会话。</p>}
-    {!!change.downstream.length && <p>关联下游 · {change.downstream.join('、')}</p>}
+    <RevisionReview key={prior.hash + ':' + plan.hash} plan={plan} prior={prior} envelope={envelope}
+      previous={previous} permissionMode={detail.task?.permission_mode} scopeDetails={<Scope detail={detail} showBindings={false} />} />
+    {children}
+    <PriorPlan detail={detail} />
   </>
 }
 
-export function PlanChanges({ detail, plan }: { detail: ReviewData; plan: PlanRevision }) {
-  const { previous_plan: prior, previous_envelope: previous, envelope } = detail
+function PriorPlan({ detail }: { detail: ReviewData }) {
+  const { previous_plan: prior, previous_envelope: previous, delivery } = detail
   if (!prior) return null
-  const diff = (a: unknown, b: unknown) => JSON.stringify(a) !== JSON.stringify(b)
-  const changed = [], lines: string[] = []
-  const add = (name: string, old: unknown, next: unknown) => lines.push(name + ' · ' + valueText(old) + ' → ' + valueText(next))
-  for (const [key, name] of [['goal', '业务目标'], ['deliverables', '交付物'], ['approach', '技术路线'], ['constraints', '业务约束']] as const)
-    if (diff(prior[key], plan[key])) { changed.push(name); add(name, prior[key], plan[key]) }
-  const before = previous ?? prior.execution, after = envelope ?? plan.execution
-  for (const [key, name] of [['working_directory', '工作目录'], ['environment', '执行环境'], ['runtime', '执行入口'], ['permission_mode', '操作权限'],
-    ['tools', '工具权限'], ['network_access', '联网'], ['external_data', '对外数据'], ['max_workers', '并发上限']] as const)
-    if (diff(before?.[key], after?.[key])) { changed.push(name); add(name, before?.[key], after?.[key]) }
-  for (const step of plan.steps) {
-    const initial = previous?.bindings?.find(item => item.step_id === step.id)?.configuration
-    const next = envelope?.bindings?.find(item => item.step_id === step.id)?.configuration
-    const old = prior.steps.find(item => item.id === step.id)
-    if (!old) changed.push('新增 ' + step.id)
-    else if (diff(step, old)) {
-      const fields = []
-      for (const [key, name] of [['title', '步骤'], ['phase', '阶段'], ['role', '角色'], ['agent_id', '成员'], ['depends_on', '依赖'], ['acceptance', '验收'],
-        ['duty', '工作职责'], ['exclusive_resources', '独占资源'], ['acceptance_items', '验收场景'], ['requires_acceptance', '启动条件'],
-        ['release_after_verification', '验收后释放'],
-        ['input_files', '输入'], ['output_files', '输出'], ['write_paths', '写入'], ['reuse_artifact_ids', '复用'], ['reference_artifact_ids', '参考资料'], ['references', '历史引用']] as const) {
-        // A legacy plan can name only a role. Compare the member that was actually authorized.
-        const a = key === 'agent_id' ? old.agent_id ?? initial?.agent.id : old[key]
-        const b = key === 'agent_id' ? step.agent_id ?? next?.agent.id : step[key]
-        if (key === 'reference_artifact_ids' || key === 'reuse_artifact_ids' || key === 'release_after_verification' ? diff(a ?? [], b ?? []) : diff(a, b)) {
-          fields.push(name)
-          add(step.id + ' ' + name, a, b)
-        }
-      }
-      if (fields.length) changed.push(`调整 ${step.id}（${fields.join('、')}）`)
-    }
-    if (old && diff(initial, next)) {
-      changed.push(step.id + ' 成员配置')
-      const label = (config?: typeof initial) => config && [config.agent.name, config.agent.id, config.agent.runtime,
-        config.agent.model || config.runtime.model, '配置 v' + config.agent.version].filter(Boolean).join(' · ')
-      add(step.id + ' 成员配置', label(initial), label(next))
-    }
-  }
-  for (const step of prior.steps) if (!plan.steps.some(item => step.id === item.id)) changed.push('移除 ' + step.id)
-  const change = plan.changes?.base_hash === prior.hash ? plan.changes : undefined
-  return <div className="fc-plan-modal-wait fc-revision-changes">
-    {change && <>
-      <p><strong>修订原因</strong> · {change.reason}</p>
-      <RevisionItems plan={plan} prior={prior} />
-      {!!change.remove_acceptance_ids?.length && <p>移除验收条件 · {change.remove_acceptance_ids.join('、')}</p>}
-      {change.links.map((link, i) => <p key={i}>{!link.to.length ? '取消' : link.from.length > 1 ? '合并' : link.to.length > 1 ? '拆分' : '替换'}
-        {' · ' + link.from.join('、')}{!!link.to.length && ' → ' + link.to.join('、')}</p>)}
-    </>}
-    <strong>与 v{prior.revision} 相比</strong> · {changed.join('、') || '目标、步骤和执行范围一致'}
-    {lines.map((line, index) => <p key={index}>{line}</p>)}
-    <details><summary>对照 v{prior.revision} 原文</summary>
-      <PlanOverview detail={{ plan: prior, envelope: previous, delivery: detail.delivery }} />
-      {prior.steps.map(step => <div key={step.id}>
-        <p className="fc-preserve">{step.id} · {step.title} · {step.agent_id ?? roleName(step.role)} · {acceptanceText(step)}</p>
-        {!!step.depends_on.length && <p>依赖 · {step.depends_on.join('、')}</p>}
-        {!!step.input_files?.length && <p>输入 · {step.input_files.map(file => file.path + '（' + file.from_step + '）').join('、')}</p>}
-        {!!step.output_files?.length && <p>输出 · {step.output_files.join('、')}</p>}
-        <p>写入 · {writeRange(writePaths(step, before?.tools.includes('native-read-only')))}</p>
-        <StepArtifacts delivery={detail.delivery} reused={step.reuse_artifact_ids} references={step.reference_artifact_ids} />
-      </div>)}
-      <Scope detail={{ plan: prior, envelope: previous }} />
-    </details>
-  </div>
+  return <details className="fc-plan-modal-extra fc-review-original"><summary>对照 v{prior.revision} 原文</summary>
+    <PlanOverview detail={{ plan: prior, envelope: previous, delivery }} />
+    <ReviewSteps plan={prior} envelope={previous} delivery={delivery} previous />
+    <Scope detail={{ plan: prior, envelope: previous }} showBindings={false} />
+  </details>
 }
 
 /** Only a click on this revision's explicit new-session action may acknowledge a restart. */
@@ -244,25 +189,41 @@ export function PlanApprovalButton({ plan, busy, disabled, execution, approve }:
 export function PlanReview({ detail }: { detail: ReviewData }) {
   const { plan, envelope } = detail
   if (!plan || !envelope) return <Scope detail={detail} />
-  const readOnly = envelope.tools.includes('native-read-only')
   const generated = plan.generated_by
+  const revision = !!detail.previous_plan
+  const steps = <ReviewSteps plan={plan} envelope={envelope} delivery={detail.delivery} />
   return <section className="fc-plan-modal-body fc-plan-review">
     {!!plan.restart_review?.length && <Message>
       {plan.restart_review.map(row => row.step_id).join('、')} 的原进程已退出，后续尝试在文件交接时中断，未启动新回合。首次执行仍有操作结果待核实。确认后将为这些工作项签发新授权并新建会话，旧授权保持撤销。
       <details><summary>查看历史操作记录</summary>{plan.restart_review.map(row =>
         <p key={row.step_id}>{row.step_id} · 未结 {row.pending} · 结果未知 {row.unknown}</p>)}</details>
     </Message>}
-    <div className="fc-plan-modal-hero">
+    <div className={revision ? 'fc-review-version' : 'fc-plan-modal-hero'}>
       <div className="fc-plan-modal-hero-title"><strong>正式执行计划 v{plan.revision}</strong>
         {generated && <span>{generated.role === 'planner' ? '规划 Agent ' : '总控'}定稿 · {generated.runtime}</span>}</div>
-      <PlanOverview detail={detail} />
+      {!revision && <PlanOverview detail={detail} />}
       <strong>{plan.steps.some(independentVerification) ? '本轮已安排独立验收。' : '本轮未安排独立验收。'}</strong>
     </div>
     {!!detail.active_work && <Message>当前有 {detail.active_work} 个在途工作项。{plan.changes ? '未受影响的分支继续执行。替代操作须等待原操作确认退出。' : '批准后将停止旧版工作项，待旧写入停止后再启动新版。'}</Message>}
-    <PlanChanges detail={detail} plan={plan} />
-    <details className="fc-plan-modal-extra"><summary>执行环境、权限与并发上限（{envelope.max_workers}）</summary><Scope detail={detail} showBindings={false} /></details>
-    <ol className="fc-plan-modal-steps" aria-label="正式计划步骤">{plan.steps.map((step, index) => {
-      const binding = envelope.bindings?.find(binding => binding.step_id === step.id)
+    {revision ? <PlanChanges detail={detail} plan={plan}>
+      <details className="fc-plan-modal-extra fc-review-complete">
+        <summary>完整计划 v{plan.revision} · {plan.steps.length} 个工作项与成员配置</summary>
+        <PlanOverview detail={detail} />
+        {steps}
+      </details>
+    </PlanChanges> : <>
+      <details className="fc-plan-modal-extra"><summary>执行环境、权限与并发上限（{envelope.max_workers}）</summary><Scope detail={detail} showBindings={false} /></details>
+      {steps}
+    </>}
+    <details className="fc-hash"><summary>计划与执行范围指纹</summary><code>{plan.hash}{'\n'}{envelope.hash}</code></details>
+  </section>
+}
+
+function ReviewSteps({ plan, envelope, delivery, previous }: { plan: PlanRevision; envelope?: ReviewData['envelope']; delivery: ReviewData['delivery']; previous?: boolean }) {
+  const readOnly = (envelope ?? plan.execution)?.tools.includes('native-read-only')
+  return <ol className="fc-plan-modal-steps" aria-label={previous ? '原计划步骤' : '正式计划步骤'}>
+    {plan.steps.map((step, index) => {
+      const binding = envelope?.bindings?.find(binding => binding.step_id === step.id)
       const config = binding?.configuration, delegation = binding?.native_delegation
       return <li key={step.id}>
         <div className="fc-plan-modal-step-head"><strong>#{index + 1} {step.title}</strong></div>
@@ -272,43 +233,56 @@ export function PlanReview({ detail }: { detail: ReviewData }) {
           {config.agent.reasoning_effort && ' · 推理强度 ' + config.agent.reasoning_effort}
           {config.agent.runtime === 'codex_app_server' && ' · 速度设置 ' + codexSpeedLabel(config.agent.service_tier)}
           {!!config.agent.skills?.length && ' · Skill ' + config.agent.skills.map(skill => skill.name).join('、')}</p>}
-        <p className="fc-plan-modal-io">原生子 Agent · {delegation?.enabled
+        {(!previous || delegation) && <p className="fc-plan-modal-io">原生子 Agent · {delegation?.enabled
           ? `原审批允许 1 层只读核查，最多并行 ${delegation.max_children} 个。AGENTS 已移除该工具。`
-          : delegation?.reason ?? '本次批准未开放'}</p>
+          : delegation?.reason ?? '本次批准未开放'}</p>}
         <p className="fc-plan-modal-io">输入文件 · {step.input_files?.map(file => file.path + '（来自 ' + file.from_step + '）').join('、') || '无上游文件'}</p>
         <p className="fc-plan-modal-io">输出文件 · {step.output_files?.join('、') || '无'}</p>
         <p className="fc-plan-modal-io">写入范围 · {writeRange(writePaths(step, readOnly))}</p>
         {!!step.exclusive_resources?.length && <p className="fc-plan-modal-io">独占资源 · {step.exclusive_resources.join('、')}</p>}
-        <StepArtifacts delivery={detail.delivery} reused={step.reuse_artifact_ids} references={step.reference_artifact_ids} />
+        <StepArtifacts delivery={delivery} reused={step.reuse_artifact_ids} references={step.reference_artifact_ids} />
         {!!step.references?.length && <details><summary>历史引用</summary>{step.references.map((ref, i) => <p key={i}>{ref.source_task_id} · #{ref.source_ids.join('、')} · {ref.text}</p>)}</details>}
         <p className="fc-plan-modal-acceptance fc-preserve"><span>验收标准 · </span>{acceptanceText(step)}</p>
       </li>
-    })}</ol>
-    <details className="fc-hash"><summary>计划与执行范围指纹</summary><code>{plan.hash}{'\n'}{envelope.hash}</code></details>
-  </section>
+    })}
+  </ol>
 }
 export function NativeRequestCard({ request, detail, changed, onBusyChange }: { request: NativeRequest; detail: TaskGroupDetail; changed: () => Promise<unknown>; onBusyChange?: (busy: boolean) => void }) {
-  const action = useMutation(changed), [answers, setAnswers] = useState<Record<string, string>>({})
+  const action = useMutation(changed)
   useEffect(() => { onBusyChange?.(action.busy) }, [action.busy, onBusyChange])
-  const userInput = request.method === 'item/tool/requestUserInput'
-  const originals = (request.params.questions ?? []) as { id: string; options?: { label: string }[] }[]
-  const questions = request.communication?.questions ?? []
-  const respond = (decision: 'approve' | 'reject') => action.mutate('POST task-groups/:id/native-requests/:request/respond', { id: detail.task.id, request: request.id,
-    body: { expected_version: detail.task.version, decision, ...questions.length ? { answers: Object.fromEntries(questions.map(question => [question.id, [answers[question.id] ?? '']])) } : {} } })
-  return <section className="fc-card"><h3>{userInput ? '总控需要你的补充' : '操作权限确认'}</h3>
-    {userInput ? <p>{request.communication?.reply ?? (request.communication?.state === 'failed' ? '总控暂时无法整理问题，请通过反馈调整继续。' : '总控正在整理工作项的问题…')}</p>
-      : <><p>{request.method}</p><pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{JSON.stringify(request.params, null, 2)}</pre></>}
-    {questions.map(question => <label key={question.id}>{question.question}<Input value={answers[question.id] ?? ''} onChange={event => setAnswers({ ...answers, [question.id]: event.target.value })} placeholder={originals.find(item => item.id === question.id)?.options?.map(option => option.label).join(' / ')} /></label>)}
-    {(!userInput || request.communication?.state === 'ready') && <div className="fc-actions"><Button variant="outline" disabled={action.busy} onClick={() => { void respond('reject') }}>{userInput ? '取消回答' : '拒绝'}</Button><Button variant="primary" disabled={action.busy || questions.some(question => !answers[question.id]?.trim())} onClick={() => { void respond('approve') }}>{userInput ? '回复总控' : '允许本次操作'}</Button></div>}
+  const respond = (decision: 'approve' | 'reject', answers?: Record<string, string[]>) => action.mutate('POST task-groups/:id/native-requests/:request/respond', { id: detail.task.id, request: request.id,
+    body: { expected_version: detail.task.version, decision, ...(answers ? { answers } : {}) } })
+  if (request.method === 'item/tool/requestUserInput') {
+    const notice = request.communication
+    return <section className="fc-card fc-question-card"><h3>总控需要你的补充</h3>
+      {notice?.state === 'ready' ? <>
+        {notice.reply && <p className="fc-preserve">{notice.reply}</p>}
+        <QuestionForm questions={questionList(request.params.questions, notice.questions ?? [])}
+          busy={action.busy} submitLabel="回复总控" respond={respond} />
+      </> : <p role="status">{notice?.state === 'failed' ? '总控暂时无法整理问题，请通过反馈调整继续。' : '总控正在整理工作项的问题…'}</p>}
+      {action.error && <Message error>{action.error}</Message>}
+    </section>
+  }
+  return <section className="fc-card"><h3>操作权限确认</h3>
+    <p>{request.method}</p><pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{JSON.stringify(request.params, null, 2)}</pre>
+    <div className="fc-actions"><Button variant="outline" disabled={action.busy} onClick={() => { void respond('reject') }}>拒绝</Button>
+      <Button variant="primary" disabled={action.busy} onClick={() => { void respond('approve') }}>允许本次操作</Button></div>
     {action.error && <Message error>{action.error}</Message>}</section>
 }
 
 
 type RequestKind = 'plan' | 'execution' | 'prepare' | 'native'
 interface ChatRequest { key: string; title: string; kind: RequestKind; request?: NativeRequest }
+export function pendingNativeRequests({ task, native_requests }: TaskGroupDetail) {
+  if (task.stage === 'cancelling') return []
+  const ended = !task.pending_revision && ['cancelled', 'completed', 'replied', 'self_checked'].includes(task.stage)
+  return (native_requests ?? []).filter(request => request.state === 'pending' &&
+    (!ended || request.source === 'orchestrator' && request.method === 'item/tool/requestUserInput'))
+}
+
 function pendingRequests(detail: TaskGroupDetail): ChatRequest[] {
   const { task, plan, envelope } = detail
-  if (task.stage === 'cancelling' || !task.pending_revision && ['cancelled', 'completed', 'replied', 'self_checked'].includes(task.stage)) return []
+  if (task.stage === 'cancelling') return []
   const requests: ChatRequest[] = []
   if (task.pending_revision && plan?.id === task.pending_revision.plan_id && (!task.pending_revision.envelope_id || envelope?.id === task.pending_revision.envelope_id)) {
     const pending = task.pending_revision
@@ -321,13 +295,22 @@ function pendingRequests(detail: TaskGroupDetail): ChatRequest[] {
     requests.push({ key: `prepare:${plan?.hash}:${task.version}`, kind: 'prepare', title: '总控请求准备执行范围' })
   if (!task.pending_revision && task.stage === 'awaiting_execution_approval' && envelope)
     requests.push({ key: `execution:${envelope.hash}:${task.version}`, kind: 'execution', title: '总控请求执行授权' })
-  for (const request of detail.native_requests ?? []) if (request.state === 'pending')
+  for (const request of pendingNativeRequests(detail))
     requests.push({ key: `native:${request.id}`, kind: 'native', request,
       title: request.method === 'item/tool/requestUserInput' ? '总控需要你的补充' : '总控请求操作权限' })
   return requests
 }
 
-/** Only the selected conversation opens requests; a reviewed version is never silently replaced. */
+/** Only a question from the very same request may follow a version bump while its wording is prepared. */
+function sameQuestion(before: NativeRequest | undefined, after: NativeRequest | undefined) {
+  return before?.method === 'item/tool/requestUserInput' && after?.method === before.method &&
+    before.id === after.id && before.ticket_id === after.ticket_id && before.assignment_id === after.assignment_id &&
+    before.source === after.source && before.created_at === after.created_at &&
+    JSON.stringify(before.params.questions) === JSON.stringify(after.params.questions) &&
+    (before.communication?.state !== 'ready' || JSON.stringify(before.communication) === JSON.stringify(after.communication))
+}
+
+/** Only the selected conversation opens requests. Plan and operation approvals stay on the reviewed snapshot. */
 export function ChatApprovals({ id, changed }: { id: string; changed: () => Promise<unknown> }) {
   const { data: active, error, reload } = useTaskLive(id)
   const data = active && approvalDetail(active)
@@ -340,6 +323,12 @@ export function ChatApprovals({ id, changed }: { id: string; changed: () => Prom
     if (review) {
       // Native calls expire on completion, cancellation or a reply from another client.
       if (review.item.kind === 'native' && !current && !childBusy) setReview(undefined)
+      else if (!childBusy && data && current && (review.detail.task.version !== data.task.version ||
+        review.item.request?.communication?.state !== current.request?.communication?.state) &&
+        sameQuestion(review.item.request, current.request) &&
+        !reviewChanged(data, { ...review.detail, task: { ...review.detail.task, version: data.task.version } })) {
+        setReview({ item: current, detail: data })
+      }
       return
     }
     const item = requests.find(item => !seen.current.has(item.key))
@@ -361,7 +350,7 @@ export function ChatApprovals({ id, changed }: { id: string; changed: () => Prom
   let content: ReactNode
   if (review) {
     const { detail, item } = review
-    if (item.kind === 'native') content = <NativeRequestCard key={item.key} request={current?.request ?? item.request!} detail={detail} changed={answered} onBusyChange={setChildBusy} />
+    if (item.kind === 'native') content = <NativeRequestCard key={item.key} request={item.request!} detail={detail} changed={answered} onBusyChange={setChildBusy} />
     else if (item.kind === 'prepare') content = <EnvelopeEditor key={item.key} detail={detail} changed={answered} onBusyChange={setChildBusy} />
     else if (item.kind === 'plan' || item.kind === 'execution') content = <>
       <p>{item.kind === 'plan' ? '本次同时确认计划与以下执行范围、Agent 配置。确认后开始执行。' : '本次授权以下执行范围与 Agent 配置。确认后将启动原生工具执行。'}</p>
@@ -401,16 +390,6 @@ export function ChatApprovals({ id, changed }: { id: string; changed: () => Prom
       </>}
     </Modal>
   </>
-}
-
-function RevisionElapsed({ started }: { started: string }) {
-  const [now, setNow] = useState(Date.now)
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(timer)
-  }, [])
-  const duration = now - Date.parse(started)
-  return Number.isFinite(duration) ? <>，已用时 {Math.max(0, Math.floor(duration / 1000))} 秒</> : null
 }
 
 export function RevisionStatus({ detail, changed }: { detail: TaskGroupDetail; changed: () => Promise<unknown> }) {

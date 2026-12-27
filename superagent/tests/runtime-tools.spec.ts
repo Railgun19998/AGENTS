@@ -317,6 +317,31 @@ it.each([['DSH', registry, 'ask_user_question'], ['API local', localRegistry, 'r
   expect(existsSync(join(directory, 'denied.txt'))).toBe(false)
 })
 
+it.each([['DSH', registry, 'ask_user_question'], ['API local', localRegistry, 'request_user_input']] as const)('%s returns nested worker answers for multi-select and free text', async (_name, create, tool) => {
+  const { directory } = workspace()
+  const request = vi.fn(async () => ({ answers: { color: { answers: ['Blue', 'Green'] }, note: { answers: ['custom text'] } } }))
+  const tools = await create({ ...session(directory, true, false), request, formal_worker: true })
+  const result = await tools.execute('question', tool, { questions: [
+    { id: 'color', question: 'Which colors?', multi_select: true, options: [{ label: 'Blue' }, { label: 'Green' }] },
+    { id: 'note', question: 'Any notes?' },
+  ] })
+  expect(result.isError).not.toBe(true)
+  for (const value of ['Blue', 'Green', 'custom text']) expect(JSON.stringify(result)).toContain(value)
+  expect(request).toHaveBeenCalledExactlyOnceWith('item/tool/requestUserInput', { questions: [
+    expect.objectContaining({ id: 'color', multi_select: true }), expect.objectContaining({ id: 'note' }),
+  ] })
+})
+
+it.each([['DSH', registry, 'ask_user_question'], ['API local', localRegistry, 'request_user_input']] as const)('%s releases a pending question on worker cancellation', async (_name, create, tool) => {
+  const { directory } = workspace(), cancel = new AbortController()
+  const request = vi.fn(() => new Promise<never>(() => {}))
+  const tools = await create({ ...session(directory, true, false), request, formal_worker: true }, cancel.signal)
+  const pending = tools.execute('question', tool, { questions: [{ id: 'note', question: 'Any notes?' }] })
+  await vi.waitFor(() => expect(request).toHaveBeenCalledOnce())
+  cancel.abort()
+  expect((await pending).isError).toBe(true)
+})
+
 it.each([['DSH', registry], ['API local', localRegistry]] as const)('%s enforces web permission before fetch and rejects private URLs', async (_name, create) => {
   const { directory } = workspace(), offline = await create(session(directory, false, false))
   const fetch = vi.spyOn((offline.ctx as any).web, 'fetch')

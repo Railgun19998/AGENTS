@@ -254,6 +254,8 @@ Pause uses `TaskGroup.paused=true` with `waiting_input`, preserves the plan/gran
 
 Task receipts use the existing `cluster_event`; independent chats use `master-chat-guidance:<conversationId>:<receiptId>` in the existing KV. States are pending, queued, delivered, rejected and unknown. Codex matches native turnId, Claude original-stream user UUIDs and DSH original-Agent inbox claims. APIs confirm after a valid supplemental response in the existing loop. AGY ACP sends `session/prompt` immediately to the running session and confirms its matching RPC; its dedicated strict-text stream retains next-turn delivery. Live confirmation Promises never enter stored data. Delivered proves acceptance only; uncertain delivery never replays or changes recipient. Historical five-path account checks remain in `docs/acceptance-all-runtime-guidance-2026-11-30.md`; current same-turn AGY and attachment validation is recorded separately in `docs/acceptance-attachment-chat-2026-12-02.md`.
 
+Receipt expiry leaves the native turn alive. A late confirmation can update only the original receipt and target. The host tracks submission, timeout and the latest update independently. AGY keeps the original ACP request after 90 seconds and distinguishes a native end signal from a validated report. Claude tracks results by input UUID, Codex keeps the turn identity through completion, and DSH requires an inbox claim on the matching worker invocation.
+
 ### Engine
 
 The local workbench stores safe planning failures in both `planning.failed` events (`job_id` and `reason`) and `planning.failure` memory entries. The activity route may supplement the latest legacy event from the still-failed job without rewriting history. A `diagnose` plan-request intent creates a tool-free diagnostic turn on that same task; its reply leaves the task in `planning`. An explicit `retry` restores `retry_kind`. Diagnostic turns cannot propose a plan, query other task history, manage Skills or grant execution.
@@ -562,15 +564,20 @@ Text/CSV/code becomes source-labelled text; DOCX/XLSX/PPTX use bounded Office ex
 
 Path input cleanup follows the existing project/conversation purge transaction: it records `cluster-file-input-gc:` entries atomically, removes bytes only after commit, and preserves another row referencing the same original locator. Locked cleanup remains durable and is retried at store open or after an active original download closes. Cleanup metadata is scanned in bounded pages and never authorizes deleting working-project files. Rollback leaves original bytes and references intact.
 
-AGY text sessions include the requested JSON Schema in their instructions and permit only internal `finish` finalization. A failed finish may be corrected by the native agent in the same turn, up to three distinct failed submissions within the invocation deadlines. A later successful finish must clear the pending error before a final result can be accepted; stale completions cannot clear it. Business tools and delegation remain denied. Controlled recovery tests and live successful chat/planning checks are distinguished in `docs/acceptance-agy-finish-2026-11-29.md`; the separate deadline policy and controlled long-stream evidence are recorded in `docs/acceptance-agy-timeout-2026-11-29.md`.
+AGY text sessions include the requested JSON Schema in their instructions and use internal `finish` finalization. Interactive controller turns may also expose `ask_question` through an invocation-bound ACP form handler. A failed finish may be corrected by the native agent in the same turn, up to three distinct failed submissions within the invocation deadlines. A later successful finish must clear the pending error before a final result can be accepted. Business tools and delegation remain denied. Controlled recovery tests and live successful chat/planning checks are distinguished in `docs/acceptance-agy-finish-2026-11-29.md`. The separate deadline policy and controlled long-stream evidence are recorded in `docs/acceptance-agy-timeout-2026-11-29.md`.
 
 | Path | Responsibility |
 | --- | --- |
+| `src/cluster/master-questions.ts` | Task-owned controller prompts, committed responses, expiration and continuation through the task inbox for a previously submitted report |
+| `src/executor/adapters/user-questions.ts`, `request-input.ts`, `agy-elicitation.ts` | Answer validation, question-only function definitions, ACP form negotiation and typed replies |
+| `src/client/question-form.tsx` | Shared single-choice, multiple-choice and text entry for tasks and ordinary conversations |
 | `src/cluster/investigation-tools.ts`, `investigation-routing.ts` | Per-operation project and web permissions, function definitions, fallback actions, thread-local receipts and shared budgets |
 | `src/cluster/native-delegation.ts`, `child-records.ts` | Disabled delegation snapshots, outstanding exit checks and owner-scoped historical receipts |
 | `src/executor/adapters/codex-tools.ts`, `investigation-mcp.ts` | Isolated Codex investigation functions, per-invocation stdio relay for AGY and Claude |
 | `src/client/native-children.tsx` | Expandable child evidence grouped by parent and attempt |
 | `src/client/plan-step-details.tsx` | Read-only plan step and acceptance text layout without changes to the approved snapshot |
+| `src/client/plan-timers.tsx` | Host-reported work time and live revision elapsed time, displayed in whole minutes after the first minute |
+| `src/client/plan-comparison.ts`, `revision-review.tsx` | Compare frozen plan and scope fields, group work by revision impact, and display changes with version-specific step numbers and member names |
 | `src/client/plan-history.tsx` | Revision browser, step details and two-version comparison |
 | `src/client/harness-settings.css`, `qq-settings.css` | Workbench settings and QQ configuration styling |
 | `src/cluster/plan-history.ts` | Owner-scoped revision summaries, progress and immutable attempt links |
@@ -685,7 +692,7 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `src/executor/adapters/local-tools.ts` | AGENTS-owned API file, exact-edit, glob/grep, sandboxed command, public-page fetch and user-input definitions; bounded results and cancellation |
 | `src/executor/adapters/dsh-reasoner.ts`, `dsh-worker.ts` | DshExecutor approved entry uses an owned official Harness host with native Agent loop, model catalog, session persistence and cancellation; native reasoning deltas/blocks become buffered, redacted progress before worker IPC; IPC-only credentials and per-process proxy snapshots |
 | `src/executor/dispatcher.ts` | Binds steps to the selected agent_id and matching role/runtime, rejects ambiguous legacy role-only selection, freezes approved Agent snapshots and dispatches native Assignments through Effects; dependencies, owner-bound requests, cancellation, explicit recovery and queued master communication remain authoritative |
-| `src/executor/adapters/cli-native.ts` | Claude headless native tools and AGY ACP routing with inherited permissions, observable events and no implicit permission bypass |
+| `src/executor/adapters/cli-native.ts` | Claude stream-json with separate receipt and result tracking by input UUID, plus AGY ACP routing and inherited permissions |
 | `src/executor/adapters/agy-native.ts` | Shared AGY ACP images/PDF pages for ordinary tools, approved work and guarded tool-free master turns; capability checks, fixed modes/model/effort, session loading and confirmed guidance |
 | `src/executor/adapters/claude-offline.ts` | Claude offline native file-tool allowlist and owned pre-tool guard for project paths, links and read-only grants |
 | `src/executor/adapters/native-session.ts` | Native session callbacks, task instructions and owned process-tree cleanup |
@@ -852,10 +859,15 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 
 | Test | Covers |
 | --- | --- |
+| `tests/agy-elicitation.spec.ts` | Scripted ACP peer, form and tool profiles, typed responses, cancellation and stale prompts |
+| `tests/cross-step-continuation.spec.ts` | Recheck dependencies and evidence for an updated artifact across work items |
+| `tests/p6-continuation.spec.ts` | Opt-in read-only checks of P6 worker session bindings |
+| `tests/p6-revision-flow.spec.ts` | A simulated P6 revision resumes four workers after the host verifies an updated archive |
 | `tests/native-delegation.spec.ts`, `native-independent.spec.ts` | Disabled Codex delegation, legacy exit checks and independent verification |
 | `tests/native-cli-exit.spec.ts` | Draining completed CLI output and confirming process exit, including stalled stdin shutdown |
 | `tests/codex-tools.spec.ts`, `investigation-tools.spec.ts`, `native-tool-integration.spec.tsx` | Native protocols, mixed P6 investigation, scoped reads, prompt identity, telemetry and child display |
 | `tests/plan-history.spec.ts` | Version listing, per-version reads and conservative progress |
+| `tests/plan-comparison.spec.ts` | Revision categories, arbitrary history comparisons, effective scope, acceptance gates and public member configuration fields |
 | `tests/checkout-decisions.spec.ts` | Synthetic checkout through controller decisions, adverse reports, version conflicts, scope, directed rework, retest and user reply |
 | `tests/checkout-boundaries.spec.ts` | Pre-delivery report queries, stale decisions, execution authority, command retries and supplemental verification limits |
 | `tests/lifecycle-decisions.spec.ts` | Controller eligibility, one-shot repair session policy, stale approvals and durable delivery decisions |
@@ -953,6 +965,7 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `tests/native-execution.spec.ts`, `tests/native-cli.spec.ts` | Seven-role tools and snapshots, dependencies, rollback, owner approval, cancellation, explicit resume and CLI permission denials; report-material writes and explicit read-only scope, master question/result relay, preflight refusal explanations without worker launches, master-failure fallbacks, invalid question IDs, cancellation/replanning late-result guards and completed-message deduplication |
 | `tests/agy-native.spec.ts` | ACP approval waits, single-use grants, denial with plain-text final output, cancellation/late approval, history replay exclusion, foreign sessions, read-only requests, mode drift, usage and error attribution |
 | `tests/claude-offline.spec.ts` | Executes the actual native file hook against project files, traversal, network paths, links, read-only writes and forbidden tools |
+| `tests/claude-guided-results.spec.ts` | Claude result attribution, late guidance, overlapping requests, post-result approvals and questions |
 | `tests/steering.spec.ts`, `tests/steering-workspace.spec.tsx` | Workspace-to-controlled-Codex steering on one connection, one task/attempt/turn start and original work completion; explicit parallel recipients, master planning/replies, idempotency, ended turns, cancellation/revocation, host invalidation, lost receipts, unchanged approvals and independent New Instruction creation |
 | `tests/cluster-workspace.spec.ts` | Ordinary and plan mode isolation, continued conversation context, real proxy routing, reserved LAN port persistence and per-task activity |
 | `tests/conversations.spec.ts`, `tests/conversation-workspace.spec.tsx` | Independent chat persistence without task stages, recent/project navigation, shared group rendering, reopen/continuation, explicit plan promotion, context/attachments, history/Skill protocols, owner/idempotency and stop/recovery/purge boundaries |
@@ -973,7 +986,7 @@ AGY text sessions include the requested JSON Schema in their instructions and pe
 | `tests/worker-originals.spec.ts` | Actual dispatcher/SQLite original reads, frozen report integrity, forged/mismatched references, page limits, revoked authority and summary-only acceptance denial |
 | `tests/token-breakdown.spec.ts` | Included Codex breakdowns, independent cumulative baselines, duplicates, late/missing fields, resets and coverage without rewriting totals |
 | `tests/agy-worker-boundaries.spec.ts` | Synthetic approval-before-operation traces, allow-once, refusal/cancellation/expiry, observed auth diagnostics, missing auto and unsupported client capabilities |
-| `tests/agy-watchdog.spec.ts` | Startup recovery, bounded diagnostics, generation deadlines, guidance and confirmed process shutdown |
+| `tests/agy-watchdog.spec.ts` | Startup recovery, lifecycle diagnostics, generation after primary end_turn, independent receipt expiry, late responses, progress deduplication and process shutdown |
 | `tests/agy-startup-log.spec.ts` | Checks log attribution, bounded reads, and unrelated startup errors |
 | `tests/agy-startup-retry.spec.ts` | Verifies AGY startup retry limits and prevents replay after possible submission |
 | `tests/agy-worker-followup.spec.ts` | Real dispatcher/chat diagnostic persistence and private-field exclusion, native chat errors, exact worker blockers, duplicate-reference mixed-report budgets, current-plan identity deduplication and original retention |

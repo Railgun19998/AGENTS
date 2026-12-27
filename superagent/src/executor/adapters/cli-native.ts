@@ -5,26 +5,40 @@ import { ResidentCli } from './resident-cli.ts'
 import { mkdirSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { channel } from 'node:diagnostics_channel'
 import type { AgentRole } from '../../cluster/model.ts'
 import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
 import { runtimeEnvironment } from '../../cluster/network.ts'
 import { runtimeEntry } from '../../cluster/runtime-entry.ts'
-import { type Reasoner, type ReasoningResult } from './codex-reasoner.ts'
+import { type Reasoner, type ReasoningResult, type SteeringAck } from './codex-reasoner.ts'
 import { agentInstructions, HOST_ACTION_TEXT_INSTRUCTIONS } from './agent-instructions.ts'
 import { executionInstructions, nativePrompt, NativeSessionMismatch, type NativeSession } from './native-session.ts'
 import { attachmentImages, attachmentText } from '../../cluster/attachments.ts'
 import { cliTokenReporter } from '../../cluster/token-usage.ts'
 import { claudeOfflineEnvironment, claudeOfflinePolicy } from './claude-offline.ts'
+import { answerValues, UserQuestionsSchema } from './user-questions.ts'
 import { agyNative } from './agy-native.ts'
 import { SINGLE_AGENT_INSTRUCTIONS, CLAUDE_DELEGATION_TOOLS, delegationTool, workerDelegationTool } from './single-agent.ts'
 import { GuidanceInbox, guidanceAccepted, type GuidanceInput } from './guidance-inbox.ts'
-import { formattedRun } from './output-format.ts'
+import { formattedRun, OutputFormat, OutputFormatError } from './output-format.ts'
 import { runtimeTimeout } from '../execution-clock.ts'
 import { visibleText } from './visible-output.ts'
 import { AgyReasoner } from './agy-reasoner.ts'
 import { investigationCapability, markInvestigation } from '../../cluster/investigation-tools.ts'
 import { investigationServer, openInvestigationMcp } from './investigation-mcp.ts'
-import { reportAssistantText, reportProgress, reportThoughtBoundary, type ProgressUpdate } from '../../cluster/progress-broadcast.ts'
+import { nativeMessageText, reportAssistantText, reportProgress, reportThoughtBoundary, type ProgressUpdate } from '../../cluster/progress-broadcast.ts'
+
+interface PendingClaudeInput { receipt?: GuidanceInput; timer?: NodeJS.Timeout }
+const claudeEvents = channel('agents.claude.lifecycle')
+function claudeFailure(value: any) {
+  const body = JSON.stringify([value.error, value.result, value.errors, value.message?.content])
+  if (/not logged in|authentication|log in|login|invalid.*(?:token|key)|unauthorized|\b401\b/i.test(body)) return 'authentication'
+  if (/quota|rate.limit|usage.limit|credit|billing|\b429\b/i.test(body)) return 'quota_or_rate'
+  if (/forbidden|permission|\b403\b/i.test(body)) return 'permission'
+  if (/network|connect|timeout|TLS|ECONN|\b50[234]\b/i.test(body)) return 'network'
+  if (/model/i.test(body)) return 'model'
+  return 'runtime'
+}
 
 export function claudeProgress(event: any): ProgressUpdate[] {
   if (event.type !== 'assistant' || !Array.isArray(event.message?.content)) return []
@@ -42,7 +56,7 @@ export class NativeCli implements Reasoner {
   readonly capabilities = { steer: 'native', intermediate: 'native', attribution: 'unknown', streaming: false, investigation: investigationCapability(this.run) } as const
   readonly supportsSteering = true
   constructor(private readonly runtime: 'claude_cli' | 'antigravity_cli',
-    private readonly options: { directory?: string; binary?: string; prefix?: string[]; timeout_ms?: number; startup_timeout_ms?: number; idle_timeout_ms?: number } = {}) {}
+    private readonly options: { directory?: string; binary?: string; prefix?: string[]; timeout_ms?: number; startup_timeout_ms?: number; idle_timeout_ms?: number; steering_timeout_ms?: number } = {}) {}
   async run(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal,
     configuration?: ReasoningConfiguration, session?: NativeSession, observe?: Parameters<Reasoner['run']>[6]): Promise<ReasoningResult> {
     return formattedRun(schema, signal, runtimeTimeout(session, this.options.timeout_ms, 30 * 60000), configuration, session,
@@ -65,11 +79,14 @@ export class NativeCli implements Reasoner {
     const agy = this.runtime === 'antigravity_cli', model = configuration?.agent.model || configuration?.runtime.model
     const mode = session.permission_mode ?? 'ask', full = mode === 'full'
     const managed = session.investigation_tools
-    const offline = !managed && !textOnly && !agy && !full && !session.network_access && session.environment?.kind !== 'docker' ? claudeOfflinePolicy(session) : undefined
+    const canAsk = !agy && !configuration?.auxiliary_instruction
+      && (!!configuration?.ask_user || !textOnly && session.purpose !== 'master_readonly')
+    const offline = !managed && !textOnly && !agy && !full && !session.network_access && session.environment?.kind !== 'docker' ? claudeOfflinePolicy(session, canAsk) : undefined
     input = attachmentText(input, configuration?.attachments)
     const agent = configuration?.agent
     const instructions = textOnly && configuration?.auxiliary_instruction ? configuration.auxiliary_instruction : [textOnly ? HOST_ACTION_TEXT_INSTRUCTIONS : executionInstructions(session),
       `本次身份：${role}`, agentInstructions(role, configuration), offline?.instructions,
+      canAsk ? '需要用户选择时可用 AskUserQuestion。同伴答疑期间禁止提问。回答只用于澄清，不能替代授权。' : '',
       !textOnly && session.no_subagents ? SINGLE_AGENT_INSTRUCTIONS : '', configuration?.context_protocol].filter(Boolean).join('\n\n')
     if (agy) return agyNative(`本次身份：${role}\n${input}`, schema, signal, configuration, session, { ...this.options, instructions }, observe)
     const delivery = nativePrompt(configuration, session.resumed_thread, instructions, schema, { role, purpose: configuration?.prompt_purpose, textOnly })
@@ -77,13 +94,16 @@ export class NativeCli implements Reasoner {
     const mcp = await openInvestigationMcp(session, signal)
     const masterTools = managed ? managed.definitions.map(t => 'mcp__' + investigationServer + '__' + t.name)
       : session.network_access ? ['Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch'] : ['Read', 'Glob', 'Grep']
+    if (canAsk) masterTools.push('AskUserQuestion')
+    const textMode = canAsk ? 'default' : 'dontAsk'
     const args = ['--print', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json', '--json-schema', JSON.stringify(schema),
-        ...textOnly || managed ? ['--tools', '', '--strict-mcp-config', '--mcp-config', JSON.stringify({ mcpServers: mcp ? { [investigationServer]: mcp.config } : {} }),
-          ...mcp ? ['--allowedTools', ...masterTools] : [], '--setting-sources=',
-          '--settings', '{"disableAllHooks":true,"autoMemoryEnabled":false}', '--no-chrome', '--disable-slash-commands', '--permission-mode', 'dontAsk'] : offline ? offline.args : ['--permission-mode', full ? 'bypassPermissions' : session.read_only ? 'plan' : mode === 'auto' ? 'auto' : 'default',
+        ...textOnly || managed ? ['--tools', canAsk ? 'AskUserQuestion' : '', '--strict-mcp-config', '--mcp-config', JSON.stringify({ mcpServers: mcp ? { [investigationServer]: mcp.config } : {} }),
+          ...mcp ? ['--allowedTools', ...masterTools.filter(name => name !== 'AskUserQuestion')] : [], '--setting-sources=',
+          '--settings', '{"disableAllHooks":true,"autoMemoryEnabled":false}', '--no-chrome', '--disable-slash-commands', '--permission-mode', textMode] : offline ? offline.args : ['--permission-mode', full ? 'bypassPermissions' : session.read_only ? 'plan' : mode === 'auto' ? 'auto' : 'default',
           ...full ? ['--dangerously-skip-permissions'] : session.permission_mode ? ['--permission-prompt-tool', 'stdio'] : []],
         ...textOnly && configuration?.auxiliary_instruction ? ['--no-session-persistence', '--system-prompt'] : ['--append-system-prompt'],
         instructions, ...session.resumed_thread ? ['--resume', session.resumed_thread] : []]
+    if (canAsk && !args.includes('--permission-prompt-tool')) args.push('--permission-prompt-tool', 'stdio')
     if (session.purpose === 'master_readonly' && !offline && !managed) args.push('--tools', masterTools.join(','), '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
       '--setting-sources=', '--settings', '{"disableAllHooks":true,"autoMemoryEnabled":false}', '--no-chrome', '--disable-slash-commands')
     for (const directory of new Set((session.read_paths ?? []).map(path => dirname(path)))) args.push('--add-dir', directory)
@@ -112,10 +132,27 @@ export class NativeCli implements Reasoner {
       const closed = new Promise<number | null>(resolve => { finish = resolve })
       conn.listen(child, 'close', finish)
       let retain = false, requests = 0, policyConfirmed = lease.warm || !session.permission_mode
-      let result: ReasoningResult | undefined, failure: Error | undefined, bytes = 0, thread = '', initialized = lease.warm && !!offline, initSeen = false
-      const guidance = new GuidanceInbox(), guided = new Map<string, GuidanceInput>()
-      let inputClosed = false, guidanceCount = 0, pendingGuidanceReplies = 0, workerDelegationDenied = false
+      let failure: Error | undefined, bytes = 0, thread = '', initialized = lease.warm && !!offline, initSeen = false
+      const primaryId = observe ? randomUUID() : undefined
+      const guidance = new GuidanceInbox()
+      // A replay confirms receipt only. An input can share a result with the original prompt or start a new turn.
+      const pendingResults = new Map<string, PendingClaudeInput>()
+      const pendingReplies = new Set<string>()
+      let primary: ReasoningResult | undefined, unattributed: ReasoningResult | undefined, malformed: ReasoningResult | undefined
+      let format: OutputFormat | undefined
+      let inputClosed = false, guidanceCount = 0, denied = false, resultCount = 0, continuing = false
+      const closeIfFinished = () => {
+        if (inputClosed || failure || requests || continuing || signal.aborted || !primary && !unattributed && !malformed) return
+        // A hook may drop an input, or an older CLI may omit result attribution. Only wait until
+        // the original input deadlines, and never close while a post-result tool or reply is active.
+        for (const pending of pendingResults.values()) if (pending.timer) return
+        inputClosed = true
+        observe?.(undefined)
+        if (lease.managed && !guidanceCount && policyConfirmed) finish(0)
+        else child.stdin.end()
+      }
       const shownMessages = new Set<string>()
+      const questionIds = new Set<string>()
       const fail = (message: string | Error) => { failure ??= typeof message === 'string' ? new Error(message) : message; finish(null) }
       const onAbort = () => fail('原生调用已取消。')
       signal.addEventListener('abort', onAbort, { once: true }); if (signal.aborted) onAbort()
@@ -129,6 +166,10 @@ export class NativeCli implements Reasoner {
         if (bytes > 32 * 1024 * 1024) { fail('原生协议输出超过限制。'); return }
         try {
           const event = JSON.parse(line)
+          if (claudeEvents.hasSubscribers && ['assistant', 'result', 'user', 'control_request', 'system'].includes(event.type))
+            claudeEvents.publish({ at: new Date().toISOString(), event: event.type, primary: event.user_message_uuid === primaryId && !!primaryId,
+              inputs: Array.isArray(event.user_message_uuids) ? event.user_message_uuids.length : undefined,
+              failure: event.is_error || event.error ? claudeFailure(event) : undefined })
           if (session.purpose === 'master_readonly' && event.type === 'system' && event.subtype === 'init'
             && (!Array.isArray(event.tools) || event.tools.some((tool: string) => ![...masterTools, 'StructuredOutput'].includes(tool))
               || (mcp ? !mcp.listed || !masterTools.every(name => event.tools.includes(name)) || event.mcp_servers?.length !== 1
@@ -140,8 +181,9 @@ export class NativeCli implements Reasoner {
           }
           if (session.purpose === 'master_readonly' && event.type === 'assistant' && event.message?.content?.some((block: any) =>
             block.type === 'tool_use' && ![...masterTools, 'StructuredOutput'].includes(block.name))) { fail('Claude 总控返回只读范围外工具，已停止。'); return }
-          if (textOnly && event.type === 'system' && event.subtype === 'init' && (event.permissionMode !== 'dontAsk' || !Array.isArray(event.tools)
-            || event.tools.some((tool: string) => tool !== 'StructuredOutput') || event.mcp_servers?.length)) { fail('Claude 未接受无工具文本策略。'); return }
+          const allowedQuestion = (tool: unknown) => canAsk && !session.peer_answer && tool === 'AskUserQuestion'
+          if (textOnly && event.type === 'system' && event.subtype === 'init' && (event.permissionMode !== textMode || !Array.isArray(event.tools)
+            || event.tools.some((tool: string) => tool !== 'StructuredOutput' && !allowedQuestion(tool)) || event.mcp_servers?.length)) { fail('Claude 未接受无工具文本策略。'); return }
           if (textOnly && configuration?.auxiliary_instruction) {
             if (event.type === 'system' && event.subtype === 'init') {
               if (initSeen || !Array.isArray(event.mcp_servers)) { fail('Claude 辅助文本策略回执无效。'); return }
@@ -151,13 +193,14 @@ export class NativeCli implements Reasoner {
               fail('Claude 未确认辅助文本调用的无工具策略。'); return
             }
           }
-          if (textOnly && (event.type === 'control_request' || event.type === 'assistant' && event.message?.content?.some((block: any) => block.type === 'tool_use' && block.name !== 'StructuredOutput'))) {
+          if (textOnly && (event.type === 'control_request' && !allowedQuestion(event.request?.tool_name)
+            || event.type === 'assistant' && event.message?.content?.some((block: any) => block.type === 'tool_use' && block.name !== 'StructuredOutput' && !allowedQuestion(block.name)))) {
             fail('Claude 文本调用尝试使用业务工具，已阻止。'); return
           }
           if (event.type === 'assistant' && event.message?.content?.some((block: { type?: string; name?: string }) =>
             block.type === 'tool_use' && forbidden(block.name ?? ''))) { fail(prohibition + '，已停止调用。'); return }
           if (!offline && session.permission_mode && event.type === 'system' && event.subtype === 'init') {
-            const expected = managed ? 'dontAsk' : full ? 'bypassPermissions' : session.read_only ? 'plan' : mode === 'auto' ? 'auto' : 'default'
+            const expected = managed ? textMode : full ? 'bypassPermissions' : session.read_only ? 'plan' : mode === 'auto' ? 'auto' : 'default'
             if (event.permissionMode !== expected) { fail('Claude 未接受所选工作流权限档位，未降级或扩大权限。'); return }
             policyConfirmed = true
             session.event('session.permissions', { mode, native_mode: expected })
@@ -194,18 +237,43 @@ export class NativeCli implements Reasoner {
                 if (delivery.state !== 'queued') return delivery
                 const item = guidance.take()[0]!, uuid = randomUUID(), images = attachmentImages(attachments)
                 if (context?.peer_question) item.peer_question = true
-                guided.set(uuid, item); guidanceCount++
+                const pending: PendingClaudeInput = { receipt: item }
+                pendingResults.set(uuid, pending); guidanceCount++
+                let timedOut = false
+                const confirmation = new Promise<SteeringAck>(resolve => {
+                  void delivery.confirmation!.then(resolve)
+                  pending.timer = setTimeout(() => {
+                    pending.timer = undefined
+                    if (pending.receipt) {
+                      timedOut = true
+                      resolve({ state: 'unknown', code: 'receipt_lost', timed_out_at: new Date().toISOString(),
+                        message: 'Claude 引导确认超时，接收结果未知，没有自动重发。' })
+                    }
+                    closeIfFinished()
+                  }, this.options.steering_timeout_ms ?? 90_000)
+                })
+                const late_confirmation = delivery.confirmation!.then(ack => timedOut && ack.state === 'delivered' ? ack : undefined)
                 child.stdin.write(JSON.stringify({ type: 'user', uuid, session_id: thread, parent_tool_use_id: null, message: { role: 'user', content: images.length
                   ? [{ type: 'text', text: attachmentText(text, attachments) }, ...images.map(file => ({ type: 'image', source: { type: 'base64', media_type: file.media_type, data: file.data } }))]
                   : attachmentText(text, attachments) } }) + '\n')
-                return { ...delivery, code: 'native_input_sent', message: '引导已写入原连接，等待运行时确认。' }
+                return { ...delivery, code: 'native_input_sent', message: '引导已写入原连接，等待运行时确认。', confirmation, late_confirmation }
               } })
             }
           }
-          if (event.type === 'user' && event.session_id === thread && guided.has(event.uuid)) {
-            const item = guided.get(event.uuid)!
-            item.confirm(guidanceAccepted); guided.delete(event.uuid)
-            if (!item.peer_question) pendingGuidanceReplies++
+          if (event.type === 'user' && event.session_id === thread && event.parent_tool_use_id == null
+            && (event.message?.role === undefined || event.message.role === 'user')) {
+            const pending = pendingResults.get(event.uuid)
+            if (pending?.receipt) {
+              if (!pending.receipt.peer_question) pendingReplies.add(event.uuid)
+              pending.receipt.confirm(guidanceAccepted)
+              pending.receipt = undefined
+            }
+          }
+          if (resultCount && !inputClosed && (event.type === 'control_request'
+            || event.type === 'assistant' && event.message?.content?.some((block: any) =>
+              block.type === 'tool_use' || block.text?.trim() || block.thinking?.trim())
+            || event.type === 'user' && Array.isArray(event.message?.content) && event.message.content.some((block: any) => block.type === 'tool_result'))) {
+            continuing = true
           }
           if (['assistant', 'user', 'system'].includes(event.type)) {
             const progress = claudeProgress(event)
@@ -218,8 +286,9 @@ export class NativeCli implements Reasoner {
               const text = blocks.map((block: any) => visibleText(block.text, configuration, source)).join('')
               if (text && progress.some(update => update.kind === 'progress') && !shownMessages.has(source.message_id)) {
                 if (source.message_id) shownMessages.add(source.message_id)
-                if (reportAssistantText(configuration, pendingGuidanceReplies > 0, text, thread, source.message_id) === 'native_message')
-                  pendingGuidanceReplies = Math.max(0, pendingGuidanceReplies - 1)
+                const reply = pendingReplies.values().next().value
+                if (reportAssistantText(configuration, !!reply, text, thread, source.message_id) === 'native_message' && reply)
+                  pendingReplies.delete(reply)
               }
             }
             if (event.type === 'assistant' && event.message?.usage && event.message?.id) reportUsage(event.message.usage, event.message.id)
@@ -247,53 +316,85 @@ export class NativeCli implements Reasoner {
               ...(typeof ctxWindow === 'number' && Number.isSafeInteger(ctxWindow) && ctxWindow > 0 ? { context_window: ctxWindow } : {}),
               aggregate: typeof value.num_turns === 'number' && value.num_turns > 1,
             })
-            if (result && !guidanceCount || offline && !initialized || value.is_error || value.subtype !== 'success') { fail('原生 CLI 未成功结束。'); return }
-            session.activity?.('report')
-            const output = value.structured_output ?? value.result
-            const refused = 'Claude 原生权限策略拒绝了部分工具；被拒绝的操作未执行，请核对工具记录。'
-            const denied = workerDelegationDenied || value.permission_denials?.length
-            result = { output: denied
-              ? configuration?.prompt_purpose === 'meeting' ? { text: refused, next: 'user', draft: '' }
-                : configuration?.prompt_purpose === 'consultation' ? { state: 'blocked', reply: refused, evidence: [], read_scope: [], limitations: '存在未获批准的只读范围外工具请求，已阻止。' }
-                : session.no_subagents ? { response: { title: '工具权限未获批准', reply: refused } } : { state: 'blocked', summary: refused } : output,
-              thread_id: thread, turn_id: `${thread}:${value.uuid ?? value.num_turns ?? 1}`, ...(denied ? { native_output: false as const } : {}) }
-            session.event('native.result', { thread_id: thread, usage: value.usage ?? null })
-            if (!inputClosed) {
-              inputClosed = true; observe?.(undefined)
-              if (lease.managed && !guidanceCount && !requests && policyConfirmed) finish(0)
-              else child.stdin.end()
+            if (resultCount && !guidanceCount || offline && !initialized) { fail('原生 CLI 未成功结束。'); return }
+            const ids: string[] = primaryId ? value.user_message_uuids ?? (value.user_message_uuid === undefined ? [] : [value.user_message_uuid]) : []
+            if (!Array.isArray(ids) || (guidanceCount || ids.length) && value.session_id !== thread || new Set(ids).size !== ids.length ||
+              primaryId && value.user_message_uuid !== undefined && !ids.includes(value.user_message_uuid) ||
+              ids.some(id => id === primaryId ? !!primary : !pendingResults.has(id))) {
+              fail('Claude 返回了不属于本轮输入的结果。'); return
             }
+            const original = !guidanceCount || !!primaryId && ids.includes(primaryId)
+            const attribution = original ? ids.length > 1 ? 'combined' : 'primary' : ids.length ? 'guidance' : 'unknown'
+            if (value.is_error || value.subtype !== 'success') {
+              if (thread) session.event('native.result', { thread_id: thread, sequence: ++resultCount, attribution,
+                status: 'failed', pending_guidance: pendingResults.size })
+              fail('原生 CLI 未成功结束。'); return
+            }
+            if (original || !ids.length && !primary) session.activity?.('report')
+            for (const id of ids) if (id !== primaryId) {
+              const pending = pendingResults.get(id)!
+              clearTimeout(pending.timer)
+              pending.receipt?.confirm(guidanceAccepted)
+              pendingResults.delete(id)
+              pendingReplies.delete(id)
+            }
+            denied ||= !!value.permission_denials?.length
+            const candidate = { output: value.structured_output ?? value.result,
+              thread_id: thread, turn_id: `${thread}:${value.uuid ?? value.num_turns ?? 1}` }
+            if (original) primary = candidate
+            else if (!ids.length && !primary && !unattributed) {
+              // A legacy stream can mix plain replies with the report. Preserve the first
+              // schema-valid candidate and prefer an explicit primary binding if one arrives.
+              try {
+                (format ??= new OutputFormat(schema)).read(candidate.output)
+                unattributed = candidate
+              } catch (error) {
+                if (!(error instanceof OutputFormatError)) throw error
+                malformed ??= candidate
+              }
+            }
+            continuing = requests > 0 || Number.isSafeInteger(value.queued_turn_count) && value.queued_turn_count > 0
+            session.event('native.result', { thread_id: thread, usage: value.usage ?? null,
+              sequence: ++resultCount, attribution, status: denied ? 'blocked' : 'success', pending_guidance: pendingResults.size })
+            closeIfFinished()
           } else if (event.type === 'control_request') {
-            if (managed) { fail('只读调查不能临时申请其他工具。'); return }
+            if (managed && !allowedQuestion(event.request?.tool_name)) { fail('只读调查不能临时申请其他工具。'); return }
             if (inputClosed || session.resumed_thread && !thread || event.session_id && event.session_id !== thread) { fail('Claude 权限请求不属于当前轮次。'); return }
             if (event.request?.subtype !== 'can_use_tool' || typeof event.request_id !== 'string') { fail('CLI 请求了未支持的交互协议。'); return }
             const request = event.request
             if (forbidden(request.tool_name ?? '')) {
-              if (session.formal_worker) workerDelegationDenied = true
+              if (session.formal_worker) denied = true
               child.stdin.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: event.request_id,
                 response: { behavior: 'deny', message: prohibition + '。' } } }) + '\n'); return
             }
-            if (session.no_subagents && request.tool_name === 'AskUserQuestion' && Array.isArray(request.input?.questions)) {
-              const questions = request.input.questions.map((question: any, index: number) => ({ id: String(index), question: question.question,
-                options: question.options, multi_select: question.multiSelect === true }))
+            if (request.tool_name === 'AskUserQuestion') {
+              if (!allowedQuestion(request.tool_name) || !thread || questionIds.has(event.request_id) || !Array.isArray(request.input?.questions)
+                || offline && !initialized || !offline && !policyConfirmed) { fail('Claude 用户提问未获准或与已确认的会话不匹配。'); return }
+              const questions = UserQuestionsSchema.parse(request.input.questions.map((question: any, index: number) => ({
+                id: String(index), question: question.question, options: question.options, multi_select: question.multiSelect === true,
+              })))
+              if (new Set(questions.map(q => q.question)).size !== questions.length) { fail('Claude 用户问题重复，无法唯一匹配回答。'); return }
+              questionIds.add(event.request_id)
               requests++
-              void session.request('item/tool/requestUserInput', { questions }).then((answer: any) => {
+              session.assertWork?.()
+              const pending = configuration?.ask_user && !session.formal_worker ? configuration.ask_user(questions) : session.request('item/tool/requestUserInput', { questions })
+              void pending.then(answer => {
                 if (failure || signal.aborted || inputClosed) return
-                const complete = questions.every((question: any) => answer?.answers?.[question.id]?.length)
+                const answers = questions.map(q => [q.question, answerValues(answer, q.id).join(', ')] as const)
                 child.stdin.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: event.request_id,
-                  response: complete ? { behavior: 'allow', updatedInput: { ...request.input,
-                    answers: Object.fromEntries(questions.map((question: any) => [question.question, answer.answers[question.id].join(', ')])) } }
+                  response: answers.every(([, value]) => value.trim()) ? { behavior: 'allow', updatedInput: { ...request.input, answers: Object.fromEntries(answers) } }
                     : { behavior: 'deny', message: '本次问题未获得用户答复。' } } }) + '\n')
-              }, () => fail('CLI 用户答复已失效，未继续调用。')).finally(() => { requests-- })
+              }, () => fail('CLI 用户答复已失效，未继续调用。')).finally(() => { requests--; closeIfFinished() })
               return
             }
+            if (offline) { fail('Claude 禁网策略不允许额外的操作审批。'); return }
             requests++
             void session.request('item/commandExecution/requestApproval', { tool: request.tool_name, arguments: request.input,
               reason: request.decision_reason, cwd: session.directory }).then((answer: any) => {
               if (failure || signal.aborted || inputClosed) return
               child.stdin.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: event.request_id,
                 response: answer?.decision === 'accept' ? { behavior: 'allow', updatedInput: request.input } : { behavior: 'deny', message: '工作流权限请求未获批准。' } } }) + '\n')
-            }, () => fail('CLI 权限答复失败，未执行待批准操作。')).finally(() => { requests-- })
+            }, () => fail('CLI 权限答复失败，未执行待批准操作。')).finally(() => { requests--; closeIfFinished() })
           }
         } catch { fail('原生 CLI 返回无效结构化输出。') }
       })
@@ -303,16 +404,27 @@ export class NativeCli implements Reasoner {
         signal.throwIfAborted()
         session.assertWork?.()
         session.submission?.('sending')
-        child.stdin.write(`${JSON.stringify({ type: 'user', ...(session.resumed_thread ? { session_id: session.resumed_thread } : {}), message: { role: 'user', content: images.length
+        child.stdin.write(`${JSON.stringify({ type: 'user', uuid: primaryId, ...(session.resumed_thread ? { session_id: session.resumed_thread } : {}), message: { role: 'user', content: images.length
           ? [{ type: 'text', text: content }, ...images.map(file => ({ type: 'image', source: { type: 'base64', media_type: file.media_type, data: file.data } }))] : content } })}\n`)
         const code = await closed
         if (failure) throw failure
-        if (code !== 0 || !result || !thread) throw new Error('原生 CLI 没有有效的成功回执。')
+        const result = primary ?? unattributed ?? malformed
+        if (code !== 0 || !result || !thread || requests || continuing) throw new Error('原生 CLI 没有有效的成功回执。')
+        if (!denied && result === malformed && typeof result.output === 'string' && nativeMessageText(result.output)
+          && !/^\s*"/.test(result.output)) throw new Error('Claude 仅返回无法归属的中间消息，原任务缺少最终结果。')
         delivery.confirm(thread)
-        retain = !mcp && !signal.aborted && !requests && !guidanceCount && policyConfirmed && result.native_output !== false
+        if (denied) {
+          const refused = 'Claude 原生权限策略拒绝了部分工具；被拒绝的操作未执行，请核对工具记录。'
+          const output = configuration?.prompt_purpose === 'meeting' ? { text: refused, next: 'user', draft: '' }
+            : configuration?.prompt_purpose === 'consultation' ? { state: 'blocked', reply: refused, evidence: [], read_scope: [], limitations: '存在未获批准的只读范围外工具请求，已阻止。' }
+            : session.no_subagents ? { response: { title: '工具权限未获批准', reply: refused } } : { state: 'blocked', summary: refused }
+          return { ...result, output, native_output: false }
+        }
+        retain = !mcp && !signal.aborted && !guidanceCount && policyConfirmed
         return result
       } finally {
         inputClosed = true
+        for (const pending of pendingResults.values()) clearTimeout(pending.timer)
         guidance.close(); clearTimeout(timeout); signal.removeEventListener('abort', onAbort); conn.detach()
         try { observe?.(undefined) } finally { await lease.release(retain ? thread : undefined) }
       }

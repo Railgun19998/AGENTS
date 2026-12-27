@@ -68,7 +68,7 @@ async function steerForBatch(store: Store, scope: string, owner: string, turn: s
   const update = (state: NonNullable<AttachmentRun['guidance']>[number]['state']) => {
     const current = store.get<AttachmentRun>(attachmentRunKey(scope, turn))
     const entry = current?.guidance?.find(entry => entry.id === id)
-    if (!current || !entry || !['pending', 'queued'].includes(entry.state)) return
+    if (!current || !entry || entry.input_id !== context?.input_id || !['pending', 'queued', 'unknown'].includes(entry.state)) return
     entry.state = state
     if (state === 'delivered' && files.length && current.state !== 'cancelled') {
       // Concurrent guidance may reference the same original. Claim it only after acceptance.
@@ -86,9 +86,11 @@ async function steerForBatch(store: Store, scope: string, owner: string, turn: s
   }
   try {
     if (denied.length) text += '\n本轮未读取以下附件：' + JSON.stringify(denied)
-    const delivered = await live.steer(files.length ? `${text}\n附件已保存并进入安全边界读取队列，尚未读入；不能宣称完成附件问题。无需重发原件，后续由宿主分批传入：${JSON.stringify(files.map(({ id, name }) => ({ id, name })))}` : text)
+    const message = files.length ? `${text}\n附件已保存并进入安全边界读取队列，尚未读入；不能宣称完成附件问题。无需重发原件，后续由宿主分批传入：${JSON.stringify(files.map(({ id, name }) => ({ id, name })))}` : text
+    const delivered = await (context ? live.steer(message, undefined, context) : live.steer(message))
     update(delivered.state)
     if (delivered.confirmation) void delivered.confirmation.then(ack => update(ack.state), () => update('unknown'))
+    if (delivered.late_confirmation) void delivered.late_confirmation.then(ack => { if (ack) update(ack.state) }).catch(() => {})
     return delivered
   } catch (error) { update('unknown'); throw error }
 }

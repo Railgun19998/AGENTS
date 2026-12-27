@@ -42,9 +42,8 @@ it('lets the owner choose Conda then Docker, displays unavailable saved selectio
   const envButton = document.querySelector<HTMLButtonElement>('[aria-label="执行环境"]')!
   const addButton = document.querySelector<HTMLButtonElement>('[aria-label="添加附件"]')!
   expect(addButton.closest('.fc-composer-context')).toBeTruthy()
-  const projectControl = addButton.nextElementSibling!
-  expect(projectControl.classList.contains('fc-project-context')).toBe(true)
-  expect(projectControl.nextElementSibling).toBe(envButton)
+  expect(document.querySelector('[aria-label="所属项目"]')).toBeNull()
+  expect(addButton.nextElementSibling).toBe(envButton)
   expect(envButton.nextElementSibling?.classList.contains('fc-mode-switch')).toBe(true)
   const endGroup = document.querySelector('.fc-composer-context .fc-composer-context-end')!
   expect(endGroup.firstElementChild?.classList.contains('fc-permission-context')).toBe(true)

@@ -10,6 +10,8 @@ export function purgeTurnRecords(store: Store, scope: string): void {
   purgeAuxiliaryCache(store, scope)
   store.db.prepare("DELETE FROM kv WHERE key GLOB 'progress-translation:*' AND value ->> '$.scope'=?").run(scope)
   store.delete('assistant-message-seq:' + scope)
+  store.delete('master-question:' + scope)
+  store.delete('master-question-receipt:' + scope)
   for (const prefix of ['assistant-message:', 'output-input:', 'attachment-run:', 'attachment-prelude:',
     'cluster-runtime-session:', 'cluster-runtime-generation:']) {
     const start = prefix + scope + ':'
@@ -63,6 +65,12 @@ export function clusterRepository(db: DatabaseSync, release?: (scope: string, ke
   // Table identifiers below are constants owned by this module; values are always bound parameters.
   const add = (table: string, value: { id: string }) => { db.prepare(`INSERT INTO ${table} (id,value) VALUES (?,?)`).run(value.id, JSON.stringify(value)) }
   return {
+    masterQuestions: task => {
+      const row = db.prepare('SELECT value FROM kv WHERE key=?').get('master-question:' + task.id)
+      if (!row || task.deleted_at || task.stage === 'cancelling') return []
+      const { request, version, owner } = JSON.parse(String(row.value)) as import('./master-questions.ts').QuestionRecord
+      return owner === task.owner && (version === undefined || version === task.version) ? [request] : []
+    },
     peerPending: id => {
       const row = db.prepare('SELECT value FROM kv WHERE key=?').get('native-peer-pending:' + id)
       return !!row && JSON.parse(String(row.value)) !== false

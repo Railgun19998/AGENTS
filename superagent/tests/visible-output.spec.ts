@@ -108,8 +108,15 @@ it('marks open streams unknown after recovery and never fabricates a native ackn
 })
 it('distinguishes queued, connection-written, accepted and unknown steering states', () => {
   expect(steeringLabel({ state: 'queued', code: 'next_step_queued' })).toBe('排队中')
-  expect(steeringLabel({ state: 'queued', code: 'native_prompt_sent' })).toBe('引导已发送，等待运行时确认')
-  expect(steeringLabel({ state: 'delivered' })).toBe('运行时已接收')
+  expect(steeringLabel({ state: 'queued', code: 'dsh_inbox_inserted' })).toBe('引导已提交，等待确认')
+  expect(steeringLabel({ state: 'queued', code: 'native_prompt_sent' })).toBe('引导已提交，等待确认')
+  expect(steeringLabel({ state: 'pending' })).toBe('引导已提交，等待确认')
+  expect(steeringLabel({ state: 'delivered' })).toBe('引导已接收')
+  expect(steeringLabel({ state: 'delivered', late: true })).toBe('引导已确认接收')
+  expect(steeringLabel({ state: 'rejected' })).toBe('引导未被接收')
+  expect(steeringLabel({ state: 'unknown', code: 'receipt_lost' }, true)).toBe('引导暂未确认，任务仍在执行')
+  expect(steeringLabel({ state: 'unknown', code: 'receipt_lost' }, false)).toBe('接收结果未知，未自动重发')
+  expect(steeringLabel({ state: 'unknown', code: 'host_restarted' }, true)).toBe('接收结果未知，未自动重发')
   expect(steeringLabel({ state: 'unknown' })).toBe('接收结果未知，未自动重发')
 })
 it('shows a generated greeting before final completion and keeps repeated guidance inputs distinct', async () => {

@@ -76,6 +76,12 @@ createInterface({ input: process.stdin }).on('line', line => {
     if (params.sandboxPolicy.type === 'workspaceWrite' && (params.sandboxPolicy.writableRoots[0] !== directory || params.sandboxPolicy.networkAccess !== ['online', 'single-agent', 'single-agent-schema'].includes(scenario))) { send({ id, error: { code: -32002 } }); return }
     send({ id, result: { turn: { id: 'native-turn' } } })
     if (attachmentEnvelope) { finish(); return }
+    if (scenario === 'native-input') {
+      if (!process.argv.includes('features.default_mode_request_user_input=true')) process.exit(44)
+      send({ id: 903, method: 'item/tool/requestUserInput', params: { threadId: 'native-thread', turnId: 'native-turn', itemId: 'ask',
+        isBlocking: true, questions: [{ id: 'file', header: 'Filename', question: 'Output file?', options: null }] } })
+      return
+    }
     if (scenario === 'worker-agent-event') {
       send({ method: 'item/started', params: { threadId: 'native-thread', item: { id: 'delegation', type: 'collabAgentToolCall', tool: 'spawnAgent' } } })
       return
@@ -112,4 +118,5 @@ createInterface({ input: process.stdin }).on('line', line => {
     setTimeout(() => { send({ id, result: { turnId: 'native-turn' } }); setTimeout(finish, 30) }, 30)
   }
   if (id === 900 && result?.decision === 'accept') finish()
+  if (id === 903 && result?.answers?.file?.answers?.[0] === 'fixture.md') finish()
 })

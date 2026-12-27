@@ -7,12 +7,12 @@ import { ApiError, usePoll } from './api.ts'
 import { Button, Icon } from './controls.tsx'
 import { AgentAvatar } from './agent-avatar.tsx'
 import { Message, StopTaskButton } from './cluster-actions.tsx'
-import type { SteeringInput, SteeringTarget } from '../cluster/steering.ts'
+import type { SteeringInput, SteeringReceipt, SteeringTarget } from '../cluster/steering.ts'
 import type { RequestPlan, TaskMessage, TaskMessageInput } from '../cluster/model.ts'
 import { useAttachmentDraft } from './attachments.tsx'
 import { attachmentIds, AttachmentImages, imageIndex, messageImages, type ImageFile } from './attachment-images.tsx'
 import { WorkflowPermissionBadge } from './workflow-permissions.tsx'
-import { MessageStatus } from './chat-status.tsx'
+import { MessageStatus, SteeringStatus } from './chat-status.tsx'
 import { messageLabels, steeringLabel } from './steering-status.ts'
 import type { MessageOutbox } from './message-outbox.ts'
 import { taskPollDelay, useTaskLive } from './task-live.tsx'
@@ -144,7 +144,8 @@ function RecipientMenu({ value, workers, onChange, disabled, label, menuLabel, p
     </div>, document.body)}
   </div>
 }
-export function FollowupMenu({ value, onChange, disabled }: { value: 'auto' | 'queue'; onChange: (value: 'auto' | 'queue') => void; disabled: boolean }) {
+export function FollowupMenu({ value, onChange, disabled, compact = false }: { value: 'auto' | 'queue'; onChange: (value: 'auto' | 'queue') => void; disabled: boolean; compact?: boolean }) {
+  const label = value === 'auto' ? '自动引导' : '排队'
   const [open, setOpen] = useState(false)
   const root = useRef<HTMLDivElement>(null), trigger = useRef<HTMLButtonElement>(null), menu = useRef<HTMLDivElement>(null)
   useEffect(() => { if (disabled) setOpen(false) }, [disabled])
@@ -174,8 +175,8 @@ export function FollowupMenu({ value, onChange, disabled }: { value: 'auto' | 'q
       items[(next + items.length) % items.length]?.focus()
     }
   }}>
-    <button ref={trigger} type="button" className="fc-context-chip fc-followup-control" title="跟进方式" aria-label="跟进消息处理方式" aria-haspopup="menu" aria-expanded={open}
-      disabled={disabled} onClick={() => setOpen(!open)}><Icon name={value === 'auto' ? 'steer' : 'queue'} /><span>{value === 'auto' ? '自动引导' : '排队'}</span><Icon name="chevron-down" size={12} /></button>
+    <button ref={trigger} type="button" className="fc-context-chip fc-followup-control" title={compact ? label : '跟进方式'} aria-label="跟进消息处理方式" aria-haspopup="menu" aria-expanded={open}
+      disabled={disabled} onClick={() => setOpen(!open)}><Icon name={value === 'auto' ? 'steer' : 'queue'} /><span>{compact && value === 'auto' ? '引导' : label}</span><Icon name="chevron-down" size={12} /></button>
     {open && <div ref={menu} className="fc-project-menu fc-followup-menu" role="menu" aria-label="选择跟进方式">{(['auto', 'queue'] as const).map(mode =>
       <button key={mode} type="button" role="menuitemradio" aria-checked={mode === value} tabIndex={-1} onClick={() => { onChange(mode); close() }}>
         <Icon name={mode === 'auto' ? 'steer' : 'queue'} /><span>{mode === 'auto' ? '自动引导' : '排队'}</span>{mode === value && <Icon name="check" />}
@@ -185,7 +186,7 @@ export function FollowupMenu({ value, onChange, disabled }: { value: 'auto' | 'q
 export function QueuedMessage({ id, message, images, targets, changed, conversation = false, meeting = false, masterName = '总控' }: {
   id: string
   images?: ImageFile[]
-  message: Pick<TaskMessage, 'id' | 'text' | 'attachment_ids' | 'reference_attachment_ids' | 'error'> & { state: string; delivery_hint?: 'next_turn'; addressed?: 'default' | 'orchestrator' | 'planner' | 'both'
+  message: Pick<TaskMessage, 'id' | 'text' | 'attachment_ids' | 'reference_attachment_ids' | 'error' | 'steering'> & { state: string; delivery_hint?: 'next_turn'; addressed?: 'default' | 'orchestrator' | 'planner' | 'both'
     recipient?: 'orchestrator' | 'planner'; new_topic?: boolean }
   targets: SteeringTarget[]; changed: () => Promise<unknown>; conversation?: boolean; meeting?: boolean; masterName?: string
 }) {
@@ -253,6 +254,7 @@ export function QueuedMessage({ id, message, images, targets, changed, conversat
       : <RecipientMenu compact label="引导接收方" menuLabel="引导目标" value={target} masterName={masterName}
         workers={targets.filter(item => item.agent_id !== 'orchestrator')} disabled={busy || !!pending.current || message.state !== 'queued'}
         onChange={next => { setTarget(next); setFailure('') }} />}{!!fileCount && <span>{fileCount} 个附件</span>}<MessageStatus text={message.state === 'steering' ? messageLabels.steering : messageLabels.queued} active={message.state === 'steering'} className="" /></div>
+    {message.steering?.state === 'rejected' && <SteeringStatus receipt={message.steering} />}
     {(failure || message.error) && <Message error>{failure || message.error}</Message>}
   </li>
 }
@@ -332,7 +334,7 @@ export function GuidanceComposer({ id, changed, outbox, beforeSend, masterName =
   const queue = usePoll(() => call('GET task-groups/:id/messages', { id }), [id], () => taskPollDelay(detail.data))
   const [text, setText] = useState(''), [pinned, setPinned] = useState<{ target: SteeringTarget; token: string }>()
   const [cursor, setCursor] = useState(0), [dismissedStart, setDismissedStart] = useState<number | null>(null), [mentionIndex, setMentionIndex] = useState(0)
-  const [busy, setBusy] = useState(false), [failure, setFailure] = useState(''), [status, setStatus] = useState('')
+  const [busy, setBusy] = useState(false), [failure, setFailure] = useState(''), [status, setStatus] = useState<SteeringReceipt>()
   const nav = useContext(MeetingNavigation)
   const meetingAttempt = useRef<{ signature: string; key: string }>()
   const pending = useRef<Pending>(), locked = useRef(false)
@@ -388,7 +390,7 @@ export function GuidanceComposer({ id, changed, outbox, beforeSend, masterName =
     setDismissedStart(null)
     setMentionIndex(0)
     setFailure('')
-    setStatus('')
+    setStatus(undefined)
     setPinned(candidate.target ? { target: candidate.target, token: `@${candidate.handle}` } : undefined)
     requestAnimationFrame(() => {
       const el = input.current
@@ -406,7 +408,7 @@ export function GuidanceComposer({ id, changed, outbox, beforeSend, masterName =
     }
     setPinned(undefined)
     setFailure('')
-    setStatus('')
+    setStatus(undefined)
     requestAnimationFrame(() => input.current?.focus())
   }
   const task = detail.data?.task, processing = task?.stage === 'planning' && ['queued', 'running'].includes(task.planning?.state ?? '')
@@ -448,7 +450,7 @@ export function GuidanceComposer({ id, changed, outbox, beforeSend, masterName =
           : { kind: 'master', key, body: { delivery, text: text.trim() || '请阅读附件。', attachment_ids } }
     }
     const send = pending.current
-    locked.current = true; setBusy(true); setFailure(''); setStatus('')
+    locked.current = true; setBusy(true); setFailure(''); setStatus(undefined)
     const draft = text, sentText = send.kind === 'plan' ? send.body.feedback || '重试原任务' : send.body.text
     const clearDraft = !resend || text.trim() === sentText
     if (clearDraft) { setText(''); setCursor(0); setDismissedStart(null) }
@@ -458,9 +460,9 @@ export function GuidanceComposer({ id, changed, outbox, beforeSend, masterName =
     try {
       if (send.kind === 'direct') {
         const receipt = await call('POST task-groups/:id/steering', { id, body: send.body, idempotency_key: send.key })
-        if (receipt.state === 'rejected') { pending.current = undefined; if (clearDraft) { setText(draft); setCursor(draft.length) } outbox.fail(send.key, receipt.message); setFailure(receipt.message); return }
         outbox.accept(send.key, id, ['steering:' + receipt.id], steeringLabel(receipt), ['queued', 'pending'].includes(receipt.state))
-        setStatus(steeringLabel(receipt) + '。')
+        setStatus(receipt)
+        if (receipt.state === 'rejected') { pending.current = undefined; if (clearDraft) { setText(draft); setCursor(draft.length) } setFailure(receipt.message); return }
       } else if (send.kind === 'master') {
         const result = await call('POST task-groups/:id/messages', { id, body: send.body, idempotency_key: send.key })
         outbox.accept(send.key, id, ['message:' + result.id], result.state === 'queued' ? messageLabels.queued : result.state === 'running' ? '总控正在处理' : '已发送', result.state === 'running')
@@ -544,7 +546,7 @@ export function GuidanceComposer({ id, changed, outbox, beforeSend, masterName =
       <StopTaskButton id={id} changed={async () => { await detail.reload(); await changed?.() }} compact />
     </div></div>
     {target && !current?.available && <p className="fc-composer-status" role="status">{current?.reason || '该工作轮次已结束，草稿已保留。'}<Button variant="ghost" disabled={!!pending.current} onClick={switchToMaster}>联系{masterName}</Button></p>}
-    {status && <small className="fc-message-status" role="status">{status}</small>}
+    {status && <div role="status"><SteeringStatus receipt={data?.receipts?.find(receipt => receipt.id === status.id) ?? status} targets={data?.targets} /></div>}
     {(error || detail.error || failure) && <Message error>{failure || error?.message || detail.error?.message}</Message>}
   </form></div>
 }

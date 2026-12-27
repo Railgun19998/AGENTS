@@ -11,7 +11,8 @@ import { resolve } from 'node:path'
 import type { AgentRole } from '../../cluster/model.ts'
 import type { ReasoningConfiguration, RuntimeConfiguration, RuntimeModels } from '../../cluster/configuration-model.ts'
 import { runtimeEnvironment } from '../../cluster/network.ts'
-import { HarnessTools, dshPackagePath, dshPlugin, mountDsh } from './dsh-runtime.ts'
+import { HarnessTools, dshPackagePath, dshPlugin, mountDsh, mountDshQuestions } from './dsh-runtime.ts'
+import { UserQuestionsSchema } from './user-questions.ts'
 import { agentInstructions, HOST_ACTION_TEXT_INSTRUCTIONS } from './agent-instructions.ts'
 import { executionInstructions, recordWorkerTool, stopOwnedProcess, unverifiedWorkerReady, type NativeSession } from './native-session.ts'
 import { isHostEnvelope } from './host-envelope.ts'
@@ -82,15 +83,17 @@ export class DshInProcess implements Reasoner {
     const key = this.options.apiKey(runtime)
     const safe = (value: unknown): any => redactValue(value, { secrets: [key], maxLength: Infinity, maxArrayItems: Infinity })
     const progress = createProgressBroadcast(update => reportProgress(configuration, update), { secrets: [key] })
-    const tools = session ? await HarnessTools.create(session, combined, safe) : undefined, ctx = tools?.ctx ?? new Context()
+    const ask = !configuration?.auxiliary_instruction && !session?.formal_worker && !session?.peer_answer ? configuration?.ask_user : undefined
+    const tools = session ? await HarnessTools.create(session, combined, safe, 'dsh', ask) : undefined, ctx = tools?.ctx ?? new Context()
     let handle: AgentHandle | undefined
-    const guidance = new GuidanceInbox(), guided = new Map<string, GuidanceInput>()
+    const guidance = new GuidanceInbox(), guided = new Map<string, { input: GuidanceInput; inserted(): void }>()
     let failure: unknown, steps = 0, bytes = 0
     const stop = () => handle?.agent.cancel({ kind: 'user' })
     combined.addEventListener('abort', stop, { once: true })
     try {
       if (!session) await mountDsh(ctx, [['dsh-session', {}], ['dsh-session-projection', {}],
         ['dsh-system-prompt', { includeHarnessIdentity: false, includeRuntimeContext: false }], ['dsh-tools', { mode: 'native' }]])
+      if (!session && ask) await mountDshQuestions(ctx, combined, ask)
       await provider(ctx, runtime, key, configuration?.proxy)
       const entries: [string, object][] = [['dsh-agent', {}], ['dsh-agent-loop', { agents: [], maxParallelToolCalls: 1 }]]
       entries.push(['dsh-compaction-basic', {}], ['dsh-compaction-tool-result-pruner', { thresholdChars: 8192 }])
@@ -99,6 +102,7 @@ export class DshInProcess implements Reasoner {
       ctx.systemPrompt.section({ name: 'workbench:instructions', order: 0, interpolate: false, text: !session && configuration?.auxiliary_instruction
         ? configuration.auxiliary_instruction + '\n只输出符合以下结构的 JSON。\n' + JSON.stringify(schema) : [agentInstructions(role, configuration),
         session ? executionInstructions(session) : HOST_ACTION_TEXT_INSTRUCTIONS,
+        ask ? '需要用户选择时可用 ask_user_question，答复只用于澄清，不能替代授权。' : '',
         session?.no_subagents ? SINGLE_AGENT_INSTRUCTIONS : '', configuration?.context_protocol,
         `身份 ${role}；${session ? '最终结束本轮时' : '最终'}仅输出符合以下 JSON Schema 的纯 JSON：${JSON.stringify(schema)}`].filter(Boolean).join('\n\n') })
       ctx.on('agent/error', ({ error }) => { failure = error })
@@ -158,7 +162,7 @@ export class DshInProcess implements Reasoner {
         bytes += JSON.stringify(result).length
         if (bytes > 2 * 1024 * 1024) { failure = new Error('DSH 工具结果超过限制'); stop() }
         const value = (result as any).value
-        if (proof && !result.isError && !value?.timedOut && !value?.aborted && (value?.exitCode === undefined || value.exitCode === 0)) proof.tools++
+        if (proof && exec.name !== 'ask_user_question' && !result.isError && !value?.timedOut && !value?.aborted && (value?.exitCode === undefined || value.exitCode === 0)) proof.tools++
         session?.event('native.tool', safe({ call_id: exec.callId, name: exec.name,
           status: combined.aborted ? 'cancelled' : result.isError || value?.timedOut || value?.aborted || value?.exitCode ? 'failed' : 'completed',
           ...session.investigation_tools ? {} : { result: JSON.stringify(safe(result)).slice(0, 48000) } }), handle?.agent.id)
@@ -178,17 +182,21 @@ export class DshInProcess implements Reasoner {
       activeThread = native.id; prompting = true
       session?.activity?.('running')
       native.followup({ id: MessageId(randomUUID()), role: 'user', content: [{ type: 'text', text: input }], source: { kind: 'dsh-superagent', form: 'relay' } })
+      ctx.on('agent/inbox/inserted', ({ agent, message }) => {
+        if (agent.id === native.id) guided.get(message.id)?.inserted()
+      })
       ctx.on('agent/inbox/claimed', ({ agent, message }) => {
         if (agent.id !== native.id) return
-        const item = guided.get(message.id)
+        const item = guided.get(message.id)?.input
         if (item) {
           hadGuidance = true
           if (!item.peer_question) pendingGuidanceReplies++
           item.confirm(guidanceAccepted); guided.delete(message.id)
         }
       })
-      ctx.on('agent/inbox/discarded', ({ message }) => {
-        guided.get(message.id)?.confirm({ state: 'rejected', code: 'input_discarded', message: '原运行时取消了尚未读取的补充消息。' }); guided.delete(message.id)
+      ctx.on('agent/inbox/discarded', ({ agent, message }) => {
+        if (agent.id !== native.id) return
+        guided.get(message.id)?.input.confirm({ state: 'rejected', code: 'input_discarded', message: '原运行时取消了尚未读取的补充消息。' }); guided.delete(message.id)
       })
       observe?.({ thread_id: native.id, turn_id: `${native.id}:loop`, delivery: 'next_step', steer: async (text, attachments, context) => {
         if (combined.aborted) return { state: 'rejected', code: 'turn_ended', message: '原调用已取消。' }
@@ -197,9 +205,13 @@ export class DshInProcess implements Reasoner {
         if (delivery.state !== 'queued') return delivery
         const item = guidance.take()[0]!, id = MessageId(randomUUID())
         if (context?.peer_question) item.peer_question = true
-        guided.set(id, item)
+        const inserted = Promise.withResolvers<SteeringDelivery>()
+        guided.set(id, { input: item, inserted: () => inserted.resolve({ ...delivery,
+          code: 'dsh_inbox_inserted', message: '引导已进入原 DSH 收件箱，等待 Agent 领取。' }) })
         native.steer({ id, role: 'user', content: [{ type: 'text', text: attachmentText(text, attachments) }], source: { kind: 'dsh-superagent', form: 'relay' } })
-        return delivery
+        // Only the Agent's inbox event proves insertion. If that event is missing, a claim or
+        // discard (or closing the inbox) still settles the request without a second steer.
+        return Promise.race([inserted.promise, delivery.confirmation!])
       } })
       await native.whenIdle()
       combined.throwIfAborted()
@@ -214,11 +226,52 @@ export class DshInProcess implements Reasoner {
       throw new Error(combined.aborted ? 'DSH 调用已取消或超时；请核对真实执行记录，没有自动重放。' : 'DSH 调用未确认成功，请检查宿主、凭据、模型、工具记录与文件；没有自动重放。')
     } finally {
       progress.close()
-      observe?.(undefined); guidance.close()
+      observe?.(undefined); guidance.close(); guided.clear()
       combined.removeEventListener('abort', stop)
       if (handle) { await stopBackground(ctx, handle.agent.id, 'Workbench session ended'); await handle.dispose() }
       if (tools) await tools.close(); else await ctx.fiber.dispose()
     }
+  }
+}
+
+type DshTurn = Pick<LiveTurn, 'thread_id' | 'turn_id' | 'delivery'>
+/** One worker request. IPC write, Agent inbox insertion and actual consumption are distinct events. */
+function dshReceipt(turn: DshTurn, peer: boolean) {
+  const initial = Promise.withResolvers<SteeringDelivery>()
+  const claim = Promise.withResolvers<SteeringAck>()
+  const late = Promise.withResolvers<SteeringAck | undefined>()
+  let stage: 'sending' | 'sent' | 'inserted' | 'closed' = 'sending'
+  let uncertain = false
+  function unknown(ack: SteeringAck) {
+    if (uncertain || stage === 'closed') return
+    uncertain = true
+    clearTimeout(timer)
+    initial.resolve({ ...ack, late_confirmation: late.promise })
+    claim.resolve(ack)
+  }
+  const timer = setTimeout(() => unknown({ state: 'unknown', code: 'receipt_lost', timed_out_at: new Date().toISOString(),
+    message: stage === 'inserted' ? '引导已进入 DSH 收件箱，尚未确认领取。'
+      : stage === 'sent' ? '已发往 DSH 宿主，尚未确认进入收件箱。' : 'DSH 引导接收结果未知，未自动重发。' }), 8000)
+  return {
+    turn, delivery: initial.promise, unknown,
+    sent(error: unknown) {
+      if (stage !== 'sending') return
+      if (error) unknown({ state: 'unknown', code: 'receipt_lost', message: 'DSH 引导未确认送达。' })
+      else stage = 'sent'
+    },
+    inserted(value: SteeringDelivery) {
+      if (stage === 'closed' || stage === 'inserted') return
+      stage = 'inserted'
+      if (peer) clearTimeout(timer) // Member questions have their own claim deadline.
+      initial.resolve({ ...value, confirmation: claim.promise, late_confirmation: late.promise })
+    },
+    finish(ack: SteeringAck) {
+      stage = 'closed'
+      clearTimeout(timer)
+      initial.resolve(ack)
+      claim.resolve(ack)
+      late.resolve(uncertain && ack.state !== 'unknown' ? ack : undefined)
+    },
   }
 }
 
@@ -235,6 +288,7 @@ export class DshReasoner implements Reasoner {
     checkHost(configuration.runtime)
     const source = import.meta.url.endsWith('.ts')
     const key = this.options.apiKey(configuration.runtime)
+    const ask = !configuration.auxiliary_instruction && !session?.formal_worker && !session?.peer_answer ? configuration.ask_user : undefined
     const runId = randomUUID()
     const lease = await useNativeRuntime(configuration, 'dsh', [this.options.sessionsDirectory, key],
       signal, session?.resumed_thread ?? configuration.text_session?.id, () => {
@@ -263,7 +317,32 @@ export class DshReasoner implements Reasoner {
     let ended = false, retain = false, completedTool = false
     let receive!: (message: any) => void, onError!: () => void, onClose!: () => void
     let result: ReasoningResult | undefined, failure: Error | undefined, kill: ReturnType<typeof setTimeout> | undefined
-    const steering = new Map<string, { reply(value: SteeringDelivery): void; confirm(value: SteeringAck): void; timer: ReturnType<typeof setTimeout> }>()
+    const steering = new Map<string, ReturnType<typeof dshReceipt>>()
+    let activeTurn: DshTurn | undefined, unconfirmedAtClose = false
+    const closeSteering = () => {
+      activeTurn = undefined
+      if (steering.size) unconfirmedAtClose = true
+      for (const pending of steering.values()) pending.finish({ state: 'unknown', code: 'host_ended', message: '原 DSH 调用已结束，未自动重发补充输入。' })
+      steering.clear()
+    }
+    const publish = (turn?: DshTurn) => {
+      // Stop admitting input immediately. A claim already in flight can still arrive before
+      // the worker result. Retire outstanding receipts on a replacement turn or on shutdown.
+      if (!turn) { activeTurn = undefined; observe?.(undefined); return }
+      if (!turn.thread_id || !turn.turn_id || activeTurn?.thread_id === turn.thread_id && activeTurn.turn_id === turn.turn_id) return
+      closeSteering()
+      activeTurn = turn
+      observe?.({ ...turn, steer: async (text, attachments, context) => {
+        if (activeTurn !== turn || ended || failure || signal.aborted || !child.connected)
+          return { state: 'rejected', code: 'turn_ended', message: '原 DSH 调用已结束。' }
+        rejectImages(attachments, 'DSH')
+        const id = randomUUID(), pending = dshReceipt(turn, !!context?.peer_question)
+        steering.set(id, pending)
+        try { child.send({ type: 'steer', runId, id, turn, text, attachments, peer_question: context?.peer_question }, pending.sent) }
+        catch (error) { pending.sent(error) }
+        return pending.delivery
+      } })
+    }
     const stop = () => {
       failure ??= new Error('DSH 调用已取消或超时；请核对真实记录，没有自动重放。')
       if (child.connected) child.send({ type: 'cancel', runId }, () => {})
@@ -274,7 +353,8 @@ export class DshReasoner implements Reasoner {
     try {
       const completed = new Promise<ReasoningResult>((yes, no) => {
         receive = (message: any) => {
-          if (ended || lease.managed && message.runId !== runId) return
+          if (ended || message.runId !== runId &&
+            (lease.managed || ['turn', 'steer-result', 'steer-confirmation', 'result', 'error'].includes(message.type))) return
           try {
             if (message.type === 'event') {
               if (message.event === 'session.started') lease.confirm(message.data.thread_id)
@@ -282,14 +362,17 @@ export class DshReasoner implements Reasoner {
             }
             else if (message.type === 'activity' && message.runId === runId && ['running', 'progress', 'report'].includes(message.kind))
               session?.activity?.(message.kind)
-            else if (message.type === 'request' && session) {
+            else if (message.type === 'request' && (session || ask)) {
               const investigate = message.method === 'agents/investigate'
-              const bundle = session.investigation_tools
-              const action = investigate
+              const bundle = session?.investigation_tools
+              const action = ask && message.method === 'item/tool/requestUserInput'
+                ? message.runId === runId && !signal.aborted && !failure ? ask(UserQuestionsSchema.parse(message.params?.questions))
+                  : Promise.reject(new Error('本轮提问已失效。'))
+                : investigate
                 ? bundle && message.runId === runId && !signal.aborted && !failure &&
                     bundle.definitions.some(tool => tool.name === message.params?.name)
                   ? bundle.execute(message.params.name, message.params.args, message.params.owner) : Promise.reject(new Error('调查工具未获准。'))
-                : session.request(message.method, message.params)
+                : session ? session.request(message.method, message.params) : Promise.reject(new Error('未授权的原生请求。'))
               void action.then(value => {
                 if (!ended && child.connected) child.send({ type: 'request-response', runId, id: message.id, value }, () => {})
               }, () => { if (!ended && child.connected) child.send({ type: 'request-response', runId, id: message.id, error: true }, () => {}) })
@@ -303,32 +386,21 @@ export class DshReasoner implements Reasoner {
               lease.confirm(message.id)
               configuration.text_session?.started(message.id)
             }
-            else if (message.type === 'turn') observe?.(message.turn ? { ...message.turn, steer: async (text: string, attachments, context) => {
-              if (ended || signal.aborted || !child.connected) return { state: 'rejected', code: 'turn_ended', message: '原 DSH 宿主已结束。' }
-              rejectImages(attachments, 'DSH')
-              const id = randomUUID()
-              let confirm!: (value: SteeringAck) => void
-              const confirmation = new Promise<SteeringAck>(resolve => { confirm = resolve })
-              return new Promise<SteeringDelivery>(resolve => {
-                const timer = setTimeout(() => {
-                  steering.delete(id); resolve({ state: 'unknown', code: 'receipt_lost', message: 'DSH 引导接收结果未知，未自动重发。' })
-                }, 8000)
-                steering.set(id, { timer, confirm, reply: value => resolve(value.state === 'queued' ? { ...value, confirmation } : value) })
-                child.send({ type: 'steer', runId, id, turn: message.turn, text, attachments, peer_question: context?.peer_question }, error => {
-                  if (error) { clearTimeout(timer); steering.delete(id); resolve({ state: 'unknown', code: 'receipt_lost', message: 'DSH 引导未确认送达。' }) }
-                })
-              })
-            } } as LiveTurn : undefined)
+            else if (message.type === 'turn') publish(message.turn)
             else if (message.type === 'steer-result' || message.type === 'steer-confirmation') {
-              const pending = steering.get(message.id)
-              if (pending) {
-                clearTimeout(pending.timer)
-                if (message.type === 'steer-confirmation') pending.confirm(message.result)
-                else pending.reply(message.result)
-                if (message.type === 'steer-confirmation' || message.result.state !== 'queued') steering.delete(message.id)
+              const pending = steering.get(message.id), ack = message.result
+              if (!pending || activeTurn && activeTurn !== pending.turn ||
+                  message.turn?.thread_id !== pending.turn.thread_id || message.turn?.turn_id !== pending.turn.turn_id ||
+                  typeof ack?.code !== 'string' || typeof ack.message !== 'string') return
+              if (message.type === 'steer-result' && ack.state === 'queued') pending.inserted(ack)
+              else if (ack.state === 'unknown') pending.unknown(ack)
+              else if (ack.state === 'rejected' || message.type === 'steer-confirmation' && ack.state === 'delivered') {
+                pending.finish(ack)
+                steering.delete(message.id)
               }
             }
             else if (message.type === 'result') {
+              activeTurn = undefined
               result = message.result
               completedTool = message.runId === runId && message.completedTool === true
               if (lease.managed) onClose()
@@ -344,7 +416,7 @@ export class DshReasoner implements Reasoner {
       if (signal.aborted) { stop(); onClose() }
       else if (!child.connected) onClose()
       else child.send({ type: 'run', runId, keep: lease.managed, role, input, schema, hostEnvelope: isHostEnvelope(schema),
-        peerText: !!configuration.on_peer_text, configuration: { ...configuration, on_peer_text: undefined, wait_for_peer: undefined, on_token_usage: undefined, on_tool_receipt: undefined, on_runtime_text: undefined, on_progress: undefined, on_thought_boundary: undefined,
+        askUser: !!ask, peerText: !!configuration.on_peer_text, configuration: { ...configuration, ask_user: undefined, on_peer_text: undefined, wait_for_peer: undefined, on_token_usage: undefined, on_tool_receipt: undefined, on_runtime_text: undefined, on_progress: undefined, on_thought_boundary: undefined,
         visible_output: configuration.visible_output ? { input_id: configuration.visible_output.input_id } : undefined,
         text_session: configuration.text_session ? { id: configuration.text_session.id, key: configuration.text_session.key } : undefined },
         key, sessionsDirectory: this.options.sessionsDirectory, timeout_ms: this.options.timeout_ms, timedWorker: !!session?.activity,
@@ -353,17 +425,12 @@ export class DshReasoner implements Reasoner {
       }, error => { if (error && !ended) { failure = new Error('DSH 启动请求未确认送达，没有自动重发。'); stop() } })
       const answer = await completed
       if (!failure && !signal.aborted && completedTool) recordWorkerTool(session, true)
-      retain = !failure && !signal.aborted && !steering.size
+      retain = !failure && !signal.aborted && !steering.size && !unconfirmedAtClose
       return answer
     } finally {
       ended = true
       child.off('message', receive).off('error', onError).off('close', onClose)
-      for (const pending of steering.values()) {
-        clearTimeout(pending.timer)
-        const unknown: SteeringAck = { state: 'unknown', code: 'host_ended', message: '原 DSH 宿主已结束，未自动重发补充输入。' }
-        pending.reply(unknown); pending.confirm(unknown)
-      }
-      steering.clear()
+      closeSteering()
       clearTimeout(timer); clearTimeout(kill); signal.removeEventListener('abort', stop)
       try { observe?.(undefined) } finally { await lease.release(retain ? result?.thread_id : undefined) }
     }

@@ -11,9 +11,10 @@ import { AcceptanceSummary, currentDeliveryArtifacts, DeliveryResults, hasIndepe
 import { ChatToolRecords } from './chat-tools.tsx'
 import { AttachmentProgress } from './attachments.tsx'
 import { artifactUrl } from './visuals.tsx'
-import { Scope, PlanOverview, StepArtifacts } from './task-approvals.tsx'
+import { PlanOverview, StepArtifacts } from './task-approvals.tsx'
 import { PlanHistory, StepHistory } from './plan-history.tsx'
-import { StepAcceptance, StepFiles, type StepFileProps } from './plan-step-details.tsx'
+import { StepAcceptance, StepFiles, StepHeading, StepMeta, type StepFileProps } from './plan-step-details.tsx'
+import { ConversationTimer } from './plan-timers.tsx'
 import { WorkerSession } from './worker-session.tsx'
 import { HistoryReferences } from './task-projects.tsx'
 import { roleName, type AgentProfile } from '../cluster/configuration-model.ts'
@@ -209,19 +210,6 @@ export function buildDrawerPlanSteps(detail?: TaskGroupDetail, profiles?: AgentP
   return steps
 }
 
-/** Use the live task snapshot. A stale tab or a disconnected host must never keep charging time. */
-function ConversationTimer({ time }: { time: TaskGroupDetail['work_time'] }) {
-  const seconds = Math.floor((time?.elapsed_ms ?? 0) / 1000)
-  const known = time && Number.isFinite(seconds) && seconds >= 0 && (!time.partial || time.elapsed_ms > 0 || time.active)
-  const value = known ? [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
-    .map(part => String(part).padStart(2, '0')).join(':') : '—'
-  const hint = !known ? '工作用时记录不完整' : '工作用时仅累计有 Agent 工作的时段，并行只计一次。暂停、受阻和等待时不计时。'
-    + (time.partial ? '部分历史记录不完整，仅显示可确认的用时。' : '')
-  return <span className="fc-approval-pill fc-plan-timer" role="timer" aria-label={`工作用时 ${value}`} title={hint}>
-    <Icon name="clock" size={14} />{value}
-  </span>
-}
-
 function TaskPlanModal({ open, detail, scopeTitle, steps, focusStepId, onClose }: {
   open: boolean
   detail?: TaskGroupDetail
@@ -268,8 +256,8 @@ function TaskPlanModal({ open, detail, scopeTitle, steps, focusStepId, onClose }
         </div>
         {phase && <strong>当前阶段 · {phase.title} · {phase.done} / {phase.total}</strong>}
         <span className="fc-plan-modal-step-meta">工作完成与验收通过分别统计。{detail.delivery?.manifest?.master_decision?.action === 'deliver_with_issues' ? '总控已带已知问题交付。' : detail.delivery?.manifest?.completed_at ? '已完成交付。' : '尚未交付。'}</span>
-        <PlanOverview detail={detail} />
       </div>
+      <PlanOverview detail={detail} viewer />
       <PlanHistory detail={detail} />
       <ol ref={listRef} className="fc-plan-modal-steps" aria-label="工作计划步骤">
         {steps.map(step => <li
@@ -280,19 +268,17 @@ function TaskPlanModal({ open, detail, scopeTitle, steps, focusStepId, onClose }
         >
           <details open={step.tone !== 'done' || focusStepId === step.id || plan.changes?.changed.includes(step.id) || detail.pending_plan?.changes?.changed.includes(step.id)}>
           <summary className="fc-plan-modal-step-head">
-            <span className="fc-drawer-plan-index"><i aria-hidden="true" />#{step.index}</span>
-            <span className="fc-step-title">{step.phase && <small>{step.phase}</small>}<strong>{step.title}</strong></span>
-            <span className="fc-drawer-plan-status" data-tone={step.tone}>{step.status}</span>
+            <StepHeading index={step.index} phase={step.phase} title={step.title}>
+              <span className="fc-drawer-plan-status" data-tone={step.tone}>{step.status}</span>
+            </StepHeading>
           </summary>
-          <p className="fc-plan-modal-step-meta fc-step-meta">
-            <span>{step.assignee && <><strong>{step.assignee}</strong> · </>}{roleName(step.role)}</span>
-            <span>{step.dependsOnLabels.length > 0 ? `依赖 ${step.dependsOnLabels.join('、')}` : '无前置依赖'}</span>
+          <StepMeta assignee={step.assignee} role={roleName(step.role)} dependencies={step.dependsOnLabels}>
             {(step.attempts > 0 || step.resumption) && <span>{[step.attempts > 0 && `第 ${step.attempts} 次执行`, step.resumption].filter(Boolean).join(' · ')}</span>}
             {step.supplement && <span>补验，不计入总体步骤数</span>}
             {plan.changes && !step.supplement && <span>{plan.changes.changed.includes(step.id) ? '本版调整' :
               plan.changes.preserved.includes(step.id) ? '保留' : '关联下游'}</span>}
             {!step.supplement && <code title="步骤 ID">ID {step.id}</code>}
-          </p>
+          </StepMeta>
           {detail.delivery?.stages?.filter(s => s.ticket_id === step.ticket).map(s => <p key={s.ticket_id} className="fc-plan-modal-io">
             验收结论 · {stageLabels[s.conclusion]} · {s.reason}{!detail.delivery?.manifest?.master_decision && s.next && ' · ' + s.next}</p>)}
           {detail.task.blocked_items?.filter(h => h.ticket_id === step.ticket).map(h => <p key={h.kind} className="fc-plan-modal-wait">{h.reason} · {h.resume_when}</p>)}
@@ -313,11 +299,6 @@ function TaskPlanModal({ open, detail, scopeTitle, steps, focusStepId, onClose }
       </ol>
 
       <HistoryReferences taskId={detail.task.id} steps={plan.steps} />
-
-      {(detail.envelope || plan.execution) && <details className="fc-plan-modal-extra">
-        <summary>执行范围与 Agent 绑定</summary>
-        <div className="fc-plan-modal-scope"><Scope detail={detail} /></div>
-      </details>}
 
       <details className="fc-hash">
         <summary>查看计划版本指纹</summary>

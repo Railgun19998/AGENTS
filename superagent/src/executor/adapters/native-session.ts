@@ -159,7 +159,7 @@ export function executionInstructions(session: NativeSession): string {
   const base = session.purpose === 'master_readonly' ? READONLY_EXECUTION_INSTRUCTIONS
     : session.no_subagents && !session.formal_worker ? CHAT_EXECUTION_INSTRUCTIONS : EXECUTION_INSTRUCTIONS
   return session.formal_worker
-    ? base + '\n本轮未开放原生子 Agent，禁止通过命令、插件或团队工具自行委派。已有成员协作仅按本轮宿主协议使用。' : base
+    ? base + '\n本轮未开放原生子 Agent，禁止通过命令、插件或团队工具自行委派。已有成员协作仅按本轮宿主协议使用。需要用户决定时可用本轮开放的提问工具交总控转达。成员答疑期间禁止向用户提问。回答不改变授权。' : base
 }
 
 export interface NativePromptSummary { thread_id: string; instructions: string; schema: string; scene: string }

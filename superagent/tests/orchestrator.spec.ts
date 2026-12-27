@@ -79,7 +79,7 @@ it('rejects full permissions combined with offline chat before the native runtim
   expect(run).not.toHaveBeenCalled()
 })
 
-it('uses a file-only AGY profile for local offline chat and legacy agent goals without launching the CLI', async () => {
+it('allows only file reads and user questions for local offline AGY chat and legacy agent goals', async () => {
   const cli = vi.spyOn(NativeCli.prototype, 'run').mockImplementation(async () => result({ title: '核查', reply: '已阅读' }))
   try {
     host = clusterHost()
@@ -92,14 +92,14 @@ it('uses a file-only AGY profile for local offline chat and legacy agent goals w
     const chat = await host.request('POST', 'conversations', { ...permissions, text: '阅读' }, headers('agy-chat'))
     await vi.waitFor(() => expect(host!.orchestrator.conversations.page(chat.body.conversation.id, 'local-owner').messages[0]?.state).toBe('replied'))
     expect(cli).toHaveBeenCalledTimes(2)
-    for (const [, raw, , , , session] of cli.mock.calls) {
+    for (const [, raw, , , configuration, session] of cli.mock.calls) {
       expect(JSON.parse(raw)).toMatchObject({ network_access: false, read_only: true })
       expect(session).toMatchObject({ network_access: false, read_only: true, no_subagents: true })
-      const tools = agyTools(session!)
-      expect(tools).toEqual(['read_file'])
+      const tools = agyTools(session!, configuration)
+      expect(tools).toEqual(['read_file', 'ask_question'])
       const profile = agyProfile('offline-chat', tools, '')
       expect(profile).toContain('commandExecutionPolicy: off')
-      expect(profile).not.toMatch(/shell|pwsh|run_command|command_status|send_command_input|search_web|read_url_content/)
+      expect(profile).not.toMatch(/shell|pwsh|run_command|command_status|send_command_input|search_web|read_url_content|edit_file|write_to_file/)
       await expect(session!.request('item/commandExecution/requestApproval', { kind: 'search', tool: 'search_web' }))
         .resolves.toEqual({ decision: 'decline' })
       for (const tool of ['pwsh', 'run_command', 'shell']) {

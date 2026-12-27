@@ -27,16 +27,20 @@ if (process.send) process.on('message', async (message: any) => {
   const receive = async (message: any) => {
     if (message.runId !== runId) return
     if (message.type === 'steer') {
+      const receipt = { id: message.id, turn: { thread_id: message.turn?.thread_id, turn_id: message.turn?.turn_id } }
       if (!turn || abort.signal.aborted || turn.thread_id !== message.turn?.thread_id || turn.turn_id !== message.turn?.turn_id) {
-        send({ type: 'steer-result', id: message.id, result: { state: 'rejected', code: 'turn_ended', message: '原 DSH 活动调用已结束。' } }); return
+        send({ ...receipt, type: 'steer-result', result: { state: 'rejected', code: 'turn_ended', message: '原 DSH 活动调用已结束。' } }); return
       }
       try {
-        const { confirmation, ...result } = await turn.steer(message.text, message.attachments,
+        const { confirmation, late_confirmation, ...result } = await turn.steer(message.text, message.attachments,
           message.peer_question === true ? { original: message.text, peer_question: true } : undefined)
-        send({ type: 'steer-result', id: message.id, result })
-        if (confirmation) void confirmation.then(result => send({ type: 'steer-confirmation', id: message.id, result }), () =>
-          send({ type: 'steer-confirmation', id: message.id, result: { state: 'unknown', code: 'receipt_lost', message: 'DSH 未确认接收。' } }))
-      } catch { send({ type: 'steer-result', id: message.id, result: { state: 'rejected', code: 'input_rejected', message: 'DSH 未接收本条补充输入。' } }) }
+        send({ ...receipt, type: result.state === 'delivered' ? 'steer-confirmation' : 'steer-result', result })
+        if (confirmation) void confirmation.then(result => send({ ...receipt, type: 'steer-confirmation', result }), () =>
+          send({ ...receipt, type: 'steer-confirmation', result: { state: 'unknown', code: 'receipt_lost', message: 'DSH 未确认接收。' } }))
+        if (late_confirmation) void late_confirmation.then(result => {
+          if (result) send({ ...receipt, type: 'steer-confirmation', result })
+        }, () => {})
+      } catch { send({ ...receipt, type: 'steer-result', result: { state: 'unknown', code: 'receipt_lost', message: 'DSH 未确认接收本条补充输入。' } }) }
       return
     }
     if (message.type === 'request-response') {
@@ -66,6 +70,7 @@ if (process.send) process.on('message', async (message: any) => {
     })
     const result = await adapter.run(message.role, message.input, schema, abort.signal,
       { ...message.configuration,
+        ask_user: message.askUser ? (questions: unknown) => request('item/tool/requestUserInput', { questions }) : undefined,
         on_progress: progress.push,
         on_peer_text: message.peerText ? (text: string, thread: string, id?: string) => {
           if (text.length > 3000 || !/^@[^@\r\n]+$/u.test(text.trim())) return false

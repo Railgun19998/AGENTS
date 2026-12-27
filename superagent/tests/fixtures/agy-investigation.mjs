@@ -16,7 +16,8 @@ assert.ok(args.includes('--sandbox'))
 const worker = scenario === 'worker'
 if (worker) {
   assert.match(name, /^cluster-worker-/)
-  assert.match(profile, /tools: \[read_file\]/)
+  assert.match(profile, /^tools: \[read_file, ask_question\]$/m)
+  assert.match(profile, /^commandExecutionPolicy: off$/m)
   assert.match(profile, /mcpServers: \[\]/)
   assert.doesNotMatch(profile, /run_command|invoke_subagent|search_web/)
 } else {
@@ -35,7 +36,10 @@ async function list() {
 }
 for await (const line of createInterface({input:process.stdin})) {
   const {id,method,params,result} = JSON.parse(line)
-  if(method === 'initialize') send({id,result:{protocolVersion:1,agentCapabilities:{loadSession:true}}})
+  if(method === 'initialize') {
+    assert.deepEqual(params.clientCapabilities, worker ? { elicitation: { form: {} } } : {})
+    send({id,result:{protocolVersion:1,agentCapabilities:{loadSession:true}}})
+  }
   else if(method === 'session/new'||method === 'session/load') {
     if(method === 'session/load') assert.equal(params.sessionId,sessionId)
     assert.equal(params.mcpServers.length,worker ? 0 : 1)

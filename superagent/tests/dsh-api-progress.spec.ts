@@ -3,6 +3,7 @@ import { createServer, type RequestListener, type Server } from 'node:http'
 import { listenForFetch } from './fixtures/http-listener.ts'
 import { LlmAdapter, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { DshInProcess, DshReasoner } from '../src/executor/adapters/dsh-reasoner.ts'
+import type { SteeringDelivery } from '../src/executor/adapters/codex-reasoner.ts'
 import { createDshWorkerProgress } from '../src/executor/adapters/dsh-worker.ts'
 import { ProviderReasoner } from '../src/executor/adapters/provider-reasoner.ts'
 import { AgentsTools } from '../src/executor/adapters/dsh-runtime.ts'
@@ -18,7 +19,11 @@ vi.mock('node:child_process', async original => {
       const bootstrap = `import { registerHooks } from 'node:module'; import { pathToFileURL } from 'node:url';
         registerHooks({ load(url, context, next) {
           if (url.endsWith('/dsh-reasoner.ts')) return {format:'module',shortCircuit:true,source:
-            "export class DshInProcess { constructor(options){this.options=options} async run(role,input,schema,signal,configuration){" +
+            "export class DshInProcess { constructor(options){this.options=options} async run(role,input,schema,signal,configuration,session,observe){" +
+            "if(input==='steering'){const done=Promise.withResolvers();observe({thread_id:'worker',turn_id:'worker:loop',delivery:'next_step'," +
+            "steer:async text=>{const claim=Promise.withResolvers();setTimeout(()=>{claim.resolve({state:'delivered',code:'native_claimed',message:'claimed'});" +
+            "setImmediate(()=>done.resolve(text))},10);return {state:'queued',code:'next_step_queued',message:'inserted',confirmation:claim.promise}}});" +
+            "const received=await done.promise;observe(undefined);return {output:{received},thread_id:'worker',turn_id:'worker:1'}}" +
             "const key=this.options.apiKey();configuration.on_progress({kind:'thinking',text:'Review '+key.slice(0,12)});" +
             "await new Promise(resolve=>setTimeout(resolve,800));configuration.on_progress({kind:'thinking',text:key.slice(12)+' sk-test-secret {\\\"encryptedContent\\\":\\\"encrypted-private\\\"} done'});" +
             "return {output:{reply:'done'}}}}"};
@@ -122,6 +127,20 @@ describe('DSH reasoning and child-process boundary', () => {
     expect(updates.map(value => value.text).join(' ')).toContain('[REDACTED]')
   }, 15000)
 
+  it('round-trips both inbox and claim receipts through an actual owned worker with a simulated Agent', async () => {
+    fixture.realWorker = true
+    const delivery = Promise.withResolvers<SteeringDelivery>()
+    const result = await new DshReasoner({ apiKey: () => key, timeout_ms: 10000 }).run('analyst', 'steering', schema,
+      new AbortController().signal, configuration('', 'dsh'), undefined, turn => {
+        if (turn) delivery.resolve(turn.steer('runtime-guidance'))
+      })
+    expect(result.output).toEqual({ received: 'runtime-guidance' })
+    const initial = await delivery.promise
+    expect(initial.state).toBe('queued')
+    await expect(initial.confirmation).resolves.toMatchObject({ state: 'delivered', code: 'native_claimed' })
+    await expect(initial.late_confirmation).resolves.toBeUndefined()
+  }, 15000)
+
   it('forwards display-only IPC to on_progress without serializing its callback or changing the result', async () => {
     const updates: any[] = [], visible = vi.fn(), activity = vi.fn()
     const running = new DshReasoner({ apiKey: () => key, timeout_ms: 3000 }).run('analyst', 'Check', schema,
@@ -138,7 +157,7 @@ describe('DSH reasoning and child-process boundary', () => {
     expect(activity).not.toHaveBeenCalled()
     fixture.child.emit('message', { type: 'activity', runId: fixture.sent[0].runId, kind: 'progress' })
     expect(activity).toHaveBeenCalledExactlyOnceWith('progress')
-    fixture.child.emit('message', { type: 'result', result: { output: { reply: 'done' }, thread_id: 'native-thread' } })
+    fixture.child.emit('message', { type: 'result', runId: fixture.sent[0].runId, result: { output: { reply: 'done' }, thread_id: 'native-thread' } })
     fixture.child.exitCode = 0; fixture.child.connected = false; fixture.child.emit('close', 0)
     expect((await running).output).toEqual({ reply: 'done' }); noSecrets(updates)
     expect(updates).toHaveLength(1); expect(visible).not.toHaveBeenCalled()

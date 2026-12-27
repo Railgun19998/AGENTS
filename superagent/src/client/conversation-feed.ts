@@ -4,17 +4,19 @@ import { usePoll } from './api.ts'
 import { usePanel } from './provider.tsx'
 import type { ConversationPage } from '../cluster/conversations.ts'
 import type { ChatToolEvent } from '../cluster/chat-tools.ts'
-import type { ChatMessage } from './chat-message.ts'
+import type { ChatMessage, WorkState } from './chat-message.ts'
 
 /** Tool cursors identify distinct broadcasts, even when their text/message ID is identical. */
 export function startupNotice(text: string): boolean {
   return /^AGY (正在检查启动与工具策略|正在启动会话|预检遇到网络错误)|^原生 AGY 启动超时，未发送.*准备重试一次/.test(text)
 }
-export function conversationProgressMessages(events: ChatToolEvent[], scopeId: string, settled = new Set<string>(), masterName = '总控'): ChatMessage[] {
+export function conversationProgressMessages(events: ChatToolEvent[], scopeId: string, settled = new Set<string>(), masterName = '总控',
+  work?: ReadonlyMap<string, WorkState | undefined>): ChatMessage[] {
   return events.flatMap((event, index) => event.type === 'conversation.progress' && event.progress
     && !(event.message_id && settled.has(event.message_id) && startupNotice(event.progress.text)) ? [{
     key: `progress:${scopeId}:${index}`, order: index, at: event.at, author: event.agent_name?.trim() || masterName,
     agentId: event.agent_id ?? 'orchestrator', text: event.progress.text, progress: event.progress,
+    inputId: event.message_id, workState: event.message_id ? work?.get(event.message_id) : undefined,
     kind: event.progress.kind === 'native_message' ? '原生消息' : event.progress.kind === 'thinking' ? '思考摘要' : '过程同步', scopeId,
     source: '对话过程播报 · 输入 ' + (event.message_id ?? ''),
   }] : [])

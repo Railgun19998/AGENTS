@@ -183,7 +183,7 @@ it.each(['pure', 'mixed'] as const)('runs a fixed %s investigation with only ini
   expect(metrics).toMatchObject({ new_user_inputs: users.length, tool_calls: receipts.length, model_requests: requests.length,
     first_ms: expect.any(Number), elapsed_ms: expect.any(Number) })
   for (const req of requests) {
-    expect(req.tools.map((t: any) => t.function.name).sort()).toEqual(['project_find', 'project_list', 'project_read', 'project_search', 'project_snapshot'])
+    expect(req.tools.map((t: any) => t.function.name).sort()).toEqual(['project_find', 'project_list', 'project_read', 'project_search', 'project_snapshot', 'request_user_input'])
     expect(req.messages[0].content).not.toMatch(/"const":"project_read"|按 Schema 返回 project_list/)
     expect(JSON.stringify(req.messages.filter((m: any) => m.role === 'user'))).not.toMatch(/project_probe_(capability|results)/)
   }
@@ -353,6 +353,19 @@ it('chooses each operation once and refuses unregistered, offline and injected a
   expect(rollback.permits('project_read')).toBe(true)
 })
 
+it('exposes only managed DSH reads plus the explicitly bound question callback in a controller turn', async () => {
+  const { session, config, probe, signal } = fixture()
+  const route = routeInvestigation(true, config, session, probe)
+  const ask = vi.fn(async () => ({ answers: { scope: ['Only P6'] } }))
+  const tools = await HarnessTools.create(route.session!, signal, undefined, 'dsh', ask)
+  try {
+    expect(tools.ctx.tools.schemas().map(tool => tool.name).sort()).toEqual(['ask_user_question', 'project_find', 'project_list', 'project_read', 'project_search', 'project_snapshot'])
+    const result = await tools.execute('one', 'ask_user_question', { questions: [{ id: 'scope', question: 'Scope?' }] })
+    expect(JSON.stringify(result)).toContain('Only P6')
+    expect(ask).toHaveBeenCalledTimes(1)
+    expect(route.session!.investigation_tools!.definitions.map(t => t.name)).not.toContain('ask_user_question')
+  } finally { await tools.close() }
+})
 it('mounts actual DSH plugins with exactly the managed definitions and no shell, web or write tools', async () => {
   const { config, session, probe, signal } = fixture()
   const route = routeInvestigation(true, { ...config, agent: { ...config.agent, runtime: 'dsh' } }, session, probe)

@@ -15,6 +15,7 @@ if (scenario.startsWith('permission-')) {
 }
 if (scenario.endsWith('-model') && args[args.indexOf('--model') + 1] !== (scenario === 'selected-model' ? 'agent-model' : 'runtime-model')) process.exit(4)
 if (scenario === 'effort' && args[args.indexOf('--effort') + 1] !== 'high') process.exit(5)
+let originalUuid
 createInterface({ input: process.stdin }).on('line', line => {
   const input = JSON.parse(line)
   if (scenario === 'resume-echo') {
@@ -23,8 +24,9 @@ createInterface({ input: process.stdin }).on('line', line => {
     return
   }
   if (input.type === 'control_response') {
-    if (scenario === 'single-agent-question') {
-      if (input.response.response.updatedInput?.answers?.['Which fixture?'] !== 'First') process.exit(34)
+    if (['single-agent-question', 'controller-question', 'worker-question', 'offline-question', 'question-cancel'].includes(scenario)) {
+      if (scenario === 'question-cancel' ? input.response.response.behavior !== 'deny'
+        : input.response.response.updatedInput?.answers?.['Which fixture?'] !== (scenario === 'worker-question' ? 'First, Second' : 'First')) process.exit(34)
       send({ type: 'result', session_id: 'native-cli', subtype: 'success', structured_output: { response: { title: '已答复', reply: '收到用户选择。' } } }); return
     }
     if (scenario === 'single-agent-attempt') {
@@ -35,14 +37,25 @@ createInterface({ input: process.stdin }).on('line', line => {
     send({ type: 'result', session_id: 'native-cli', subtype: 'success', is_error: false, structured_output: { state: 'ready', summary: 'permission answered' } }); return
   }
   if (scenario === 'image' && (input.message.content?.[1]?.source?.type !== 'base64' || input.message.content[1].source.data !== 'aW1hZ2U=')) process.exit(6)
+  if (scenario.startsWith('controller-')) {
+    if (args[args.indexOf('--tools') + 1] !== 'AskUserQuestion' || !args.includes('--strict-mcp-config')
+      || args[args.indexOf('--permission-prompt-tool') + 1] !== 'stdio') process.exit(67)
+    send({ type: 'system', subtype: 'init', session_id: 'native-cli', tools: ['AskUserQuestion', 'StructuredOutput'], mcp_servers: [], permissionMode: 'default' })
+    send({ type: 'control_request', request_id: 'ask', request: { subtype: 'can_use_tool', tool_name: scenario === 'controller-question' ? 'AskUserQuestion' : 'Bash',
+      input: { questions: [{ question: 'Which fixture?', options: [{ label: 'First' }] }] } } })
+    return
+  }
   if (scenario.startsWith('guidance')) {
-    if (input.uuid) {
+    if (originalUuid) {
       if (input.session_id !== 'native-cli' || !args.includes('--replay-user-messages')) process.exit(41)
       if (scenario !== 'guidance-no-ack') send({ ...input, session_id: scenario === 'guidance-foreign' ? 'other-session' : 'native-cli' })
       if (scenario === 'guidance-text') send({ type: 'assistant', session_id: 'native-cli', message: { id: 'claude-note',
         content: [{ type: 'text', text: '收到。' }, { type: 'tool_use', name: 'Read', input: { path: 'private-path' } }] } })
-      send({ type: 'result', session_id: 'native-cli', subtype: 'success', structured_output: { state: 'ready', summary: input.message.content, pid: process.pid } })
+      send({ type: 'result', session_id: 'native-cli', subtype: 'success',
+        user_message_uuids: scenario === 'guidance-no-ack' ? [originalUuid] : [originalUuid, input.uuid],
+        structured_output: { state: 'ready', summary: input.message.content, pid: process.pid } })
     } else {
+      originalUuid = input.uuid
       send({ type: 'system', subtype: 'init', session_id: 'native-cli', tools: ['Read'], mcp_servers: [], permissionMode: args[args.indexOf('--permission-mode') + 1] })
     }
     return
@@ -84,8 +97,10 @@ createInterface({ input: process.stdin }).on('line', line => {
       return
     }
   if (scenario === 'single-agent-attempt') { send({ type: 'control_request', request_id: 'permission-control', request: { subtype: 'can_use_tool', tool_name: 'Agent', input: { prompt: 'must never run' } } }); return }
-  if (scenario === 'single-agent-question') { send({ type: 'control_request', request_id: 'question-control', request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion',
-    input: { questions: [{ question: 'Which fixture?', options: [{ label: 'First' }, { label: 'Second' }], multiSelect: false }] } } }); return }
+  if (['single-agent-question', 'worker-question', 'offline-question', 'question-cancel'].includes(scenario)) {
+    if (args[args.indexOf('--permission-prompt-tool') + 1] !== 'stdio' || offline && !tools.includes('AskUserQuestion')) process.exit(67)
+    send({ type: 'control_request', request_id: 'question-control', request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion',
+      input: { questions: [{ question: 'Which fixture?', options: [{ label: 'First' }, { label: 'Second' }], multiSelect: scenario === 'worker-question' }] } } }); return }
     if (scenario === 'token-usage') {
       for (let i = 0; i < 2; i++) send({ type: 'assistant', session_id: 'native-cli', message: { id: 'same-message',
         usage: { input_tokens: 20, output_tokens: 10, cache_read_input_tokens: 50, cache_creation_input_tokens: 10 } } })

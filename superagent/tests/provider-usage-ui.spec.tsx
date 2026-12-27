@@ -10,7 +10,7 @@ const { call } = vi.hoisted(() => ({ call: vi.fn() }))
 vi.mock('../src/client/provider.tsx', () => ({ usePanel: () => ({ call }) }))
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 let root: Root, container: HTMLDivElement
-const agents = [{ enabled: true, runtime: 'codex_app_server' }, { enabled: true, runtime: 'provider_api' }] as const
+const agents = [{ enabled: true, runtime: 'codex_app_server', model: 'native-model' }, { enabled: true, runtime: 'provider_api', model: 'deepseek-fixture' }] as const
 const rows: ProviderUsage[] = [
   { id: 'codex', label: 'OpenAI · Codex', runtimes: ['codex_app_server'], models: ['native-model'], kind: 'quota', status: 'available', source: 'Codex · Plus', detail: '', checked_at: '2026-11-29T00:00:00Z', balances: [], limits: [
     { id: '5h', label: '5 小时限额', remaining_percent: 8, resets_at: '2026-11-30T00:00:00Z' }, { id: 'week', label: '每周限额', remaining_percent: 86 }], credits: { balance: '0', unlimited: false } },
@@ -107,7 +107,7 @@ it.each([false, true])('tracks agent assignments despite stale saved models, cre
   const data = [{ ...rows[0]!, configured: true }, { ...rows[1]!, configured: true }, { ...rows[2]!, configured: false }]
   localStorage.setItem('agents.provider-usage.v1', JSON.stringify({ data, failed: true, nextQuery: Date.now() + 300000 }))
   const ids = () => [...trigger().querySelectorAll('[data-provider]')].map(item => item.getAttribute('data-provider'))
-  const team = [agents[0], agents[0], { enabled: true, runtime: 'claude_cli' }] as const
+  const team = [agents[0], agents[0], { enabled: true, runtime: 'claude_cli', model: '' }] as const
   await act(async () => root.render(<ProviderUsageControl agents={undefined} compact={compact} />))
   expect(ids()).toEqual([])
   await render(compact, [...team, { ...agents[1], enabled: false }])
@@ -124,7 +124,7 @@ it.each([false, true])('tracks agent assignments despite stale saved models, cre
 })
 it('includes a shared DeepSeek account once for either runtime and hides it when neither is used', async () => {
   call.mockResolvedValueOnce([{ ...rows[1]!, runtimes: ['provider_api', 'dsh'] }])
-  const dsh = { enabled: true, runtime: 'dsh' } as const
+  const dsh = { enabled: true, runtime: 'dsh', model: '' } as const
   for (const team of [[dsh], [dsh, agents[1]], [agents[1]]]) {
     await render(false, team)
     expect(trigger().querySelectorAll('[data-provider="deepseek"]')).toHaveLength(1)
@@ -135,7 +135,7 @@ it('includes a shared DeepSeek account once for either runtime and hides it when
 })
 it('leaves a neutral ring when no enabled agent uses a discovered provider but keeps the details', async () => {
   call.mockResolvedValueOnce(rows.map(row => ({ ...row, configured: true })))
-  await render(false, [{ enabled: true, runtime: 'local_api' }])
+  await render(false, [{ enabled: true, runtime: 'local_api', model: '' }])
   expect(trigger().querySelectorAll('[data-provider]')).toHaveLength(0)
   expect(trigger().querySelector('.fc-usage-ring > circle[r="13"]')).toBeTruthy()
   await act(async () => trigger().click())
@@ -383,6 +383,63 @@ it('ignores malformed account storage and still reads the saved CLI entry', asyn
   await act(async () => root.render(<RuntimeCard changed={async () => {}} profile={{ id: 'antigravity_cli', label: 'Antigravity', status: 'integrated', detail: '' }} />))
   await act(async () => container.querySelector<HTMLButtonElement>('.fc-profile-toggle')!.click()); await flush()
   expect(container.textContent).toContain('valid@example.com')
+})
+const agyAgent = (model: string, enabled = true) => ({ runtime: 'antigravity_cli' as const, model, enabled })
+const agyRow: ProviderUsage = {
+  ...rows[0]!, id: 'antigravity', label: 'Google · Antigravity', runtimes: ['antigravity_cli'],
+  models: ['claude-opus-5-5-high'], source: 'Antigravity CLI', limits: [
+    { id: 'gemini-weekly', label: 'Gemini Models · 每周限额', remaining_percent: 87.5 },
+    { id: 'gemini-5h', label: 'Gemini Models · 5 小时限额', remaining_percent: 82.9 },
+    { id: '3p-weekly', label: 'Claude and GPT models · 每周限额', remaining_percent: 52.3 },
+    { id: '3p-5h', label: 'Claude and GPT models · 5 小时限额', remaining_percent: 100 },
+  ],
+}
+function expectAgyFill(percent: number) {
+  const segment = trigger().querySelector('[data-provider="antigravity"]')!
+  const lengths = [...segment.querySelectorAll('circle')].map(circle => parseFloat(circle.getAttribute('stroke-dasharray')!))
+  expect(100 * lengths[1]! / lengths[0]!).toBeCloseTo(percent)
+  expect(segment.querySelector('title')?.textContent).toContain(`${percent}%`)
+}
+it('uses only enabled AGY model groups for the ring while retaining all four cached quota windows', async () => {
+  localStorage.setItem('agents.provider-usage.v1', JSON.stringify({ data: [rows[0], agyRow], failed: false, nextQuery: Date.now() + 300000 }))
+  const gemini = [agents[0], agyAgent('gemini-4-neon-high'), agyAgent('gemini-helium-xhigh')]
+  await render(false, [...gemini, agyAgent('claude-opus-5-5-high', false)])
+  expectAgyFill(82.9)
+  expect(trigger().querySelector('[data-provider="antigravity"] title')?.textContent).toContain('Gemini')
+  await act(async () => trigger().click())
+  const details = document.querySelector('[aria-label="Google · Antigravity额度信息"]')!
+  expect([...details.querySelectorAll('progress')].map(bar => bar.value)).toEqual([87.5, 82.9, 52.3, 100])
+  await render(false, [...gemini, agyAgent('claude-sonnet-5-5-high')])
+  expectAgyFill(52.3)
+  await render(false, gemini)
+  expectAgyFill(82.9)
+  expect(call.mock.calls.filter(([route]) => route === 'GET provider-usage')).toHaveLength(0)
+})
+it.each(['claude-opus-5-5-medium', 'gpt-oss-120b'])('excludes exhausted Gemini quota when AGY only runs %s', async model => {
+  call.mockResolvedValueOnce([{ ...agyRow, limits: agyRow.limits.map(limit => limit.id === 'gemini-weekly' ? { ...limit, remaining_percent: 0 } : limit) }])
+  await render(true, [agyAgent(model), agyAgent('gemini-4-hydrogen-high', false)])
+  expectAgyFill(52.3)
+  await render(true, [agyAgent('gemini-4-hydrogen-high')])
+  expectAgyFill(0)
+})
+it('keeps the conservative minimum if any enabled AGY model is unresolved', async () => {
+  call.mockResolvedValueOnce([agyRow])
+  for (const model of ['', 'unknown-model']) {
+    await render(false, [agyAgent('gemini-helium-high'), agyAgent(model)])
+    expectAgyFill(52.3)
+    expect(trigger().querySelector('[data-provider="antigravity"] title')?.textContent).toContain('全部模型组')
+  }
+})
+it('shows the scope of the fallback when the selected AGY quota group is missing', async () => {
+  call.mockResolvedValueOnce([{ ...agyRow, limits: agyRow.limits.slice(2) }])
+  await render(false, [agyAgent('gemini-helium-high')])
+  expectAgyFill(52.3)
+  expect(trigger().querySelector('[data-provider="antigravity"] title')?.textContent).toContain('全部模型组')
+})
+it('recognizes native AGY group labels even with opaque bucket IDs', async () => {
+  call.mockResolvedValueOnce([{ ...agyRow, limits: agyRow.limits.map((limit, index) => ({ ...limit, id: String(index) })) }])
+  await render(false, [agyAgent('gemini-4-carbon-high')])
+  expectAgyFill(82.9)
 })
 it('renders AGY quota groups, real zero credits, partial failure and its current CLI account', async () => {
   call.mockResolvedValueOnce([{ id: 'antigravity', label: 'Google · Antigravity', runtimes: ['antigravity_cli'], models: [], kind: 'quota', status: 'available',

@@ -1,5 +1,8 @@
 import { expect, it, vi } from 'vitest'
 import { resolve } from 'node:path'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { channel } from 'node:diagnostics_channel'
 import { NativeCli } from '../src/executor/adapters/cli-native.ts'
 import type { NativeSession } from '../src/executor/adapters/native-session.ts'
 import { agyNative } from '../src/executor/adapters/agy-native.ts'
@@ -24,6 +27,45 @@ it.each(['online', 'offline', 'fallback', 'drift'])('enforces scoped investigati
     await expect(result).rejects.toThrow(scenario === 'fallback' ? '未加载指定的 Agent' : '超出当前授权范围')
     expect(sent).toHaveBeenCalledTimes(scenario === 'fallback' ? 0 : 1)
   } else await expect(result).resolves.toMatchObject({ output: '{"state":"ready"}' })
+})
+
+it('finishes one approved file edit after an interim answer, early primary end and receipt timeout on real stdio', async () => {
+  const directory = mkdtempSync(resolve(tmpdir(), 'guided-edit-')), path = resolve(directory, 'fixture.txt')
+  const events: any[] = [], listener = (data: unknown) => { events.push(data) }
+  const lifecycle = channel('agents.agy.lifecycle')
+  const progress = vi.fn()
+  lifecycle.subscribe(listener)
+  try {
+    writeFileSync(path, 'before')
+    const request = vi.fn(async (method: string) => {
+      expect(method).toBe('item/fileChange/requestApproval')
+      expect(readFileSync(path, 'utf8')).toBe('before')
+      return { decision: 'accept' }
+    })
+    const start = Promise.withResolvers<LiveTurn>()
+    const runner = new NativeCli('antigravity_cli', { binary: process.execPath, steering_timeout_ms: 20, timeout_ms: 8000,
+      prefix: [resolve('tests/fixtures/native-cli-server.mjs'), 'agy', 'guided-edit'] })
+    const running = runner.run('analyst', 'append once', { type: 'object', required: ['state', 'summary'],
+      properties: { state: { const: 'ready' }, summary: { type: 'string' } }, additionalProperties: false },
+      new AbortController().signal, { runtime: { version: 0, path: '', model: '', api_key_env: '' },
+        agent: { id: 'analyst', role: 'analyst', name: 'Test', description: '', version: 0,
+          runtime: 'antigravity_cli', model: '', enabled: true, agent_md: '', skills: [], prompts: [] }, on_progress: progress },
+      session({ directory, network_access: false, request }), turn => { if (turn) start.resolve(turn) })
+    void running.catch(start.reject)
+    const ack = await (await start.promise).steer('status?')
+    expect(await ack.confirmation).toMatchObject({ state: 'unknown', timed_out_at: expect.any(String) })
+    await expect(running).resolves.toMatchObject({ output: { state: 'ready', summary: 'updated' } })
+    expect(await ack.late_confirmation).toMatchObject({ state: 'delivered' })
+    expect(progress.mock.calls.filter(([p]) => p.kind === 'native_message')).toMatchObject([[{ text: '正在核对。' }]])
+    expect(request).toHaveBeenCalledOnce()
+    expect(readFileSync(path, 'utf8')).toBe('before+after')
+    expect(events.at(-1)).toMatchObject({ event: 'report_validation', validation: 'passed' })
+    expect(new Set(events.map(e => e.invocation)).size).toBe(1)
+    expect(JSON.stringify(events)).not.toMatch(/status\?|正在核对|edit-local|fixture\.txt|before|after/)
+  } finally {
+    lifecycle.unsubscribe(listener)
+    rmSync(directory, { recursive: true, force: true })
+  }
 })
 
 it.each(['natural-guided', 'natural-boundary', 'natural-only', 'natural-lost'])('keeps an AGY steer reply separate from completion: %s', async scenario => {

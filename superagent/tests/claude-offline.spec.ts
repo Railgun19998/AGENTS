@@ -7,12 +7,12 @@ import { claudeOfflineEnvironment, claudeOfflinePolicy } from '../src/executor/a
 const clean: string[] = []
 const policies: (() => void)[] = []
 afterEach(() => { for (const close of policies.splice(0)) close(); for (const directory of clean.splice(0)) rmSync(directory, { recursive: true, force: true }) })
-function fixture(readOnly = false) {
+function fixture(readOnly = false, questions = false) {
   const base = resolve('.cache/native-workspaces'); mkdirSync(base, { recursive: true })
   const directory = mkdtempSync(join(base, 'offline-files-')); clean.push(directory)
   const root = join(directory, 'project'); mkdirSync(root)
   writeFileSync(join(root, 'input.txt'), 'Strength=0; missing=null')
-  const policy = claudeOfflinePolicy({ directory: root, read_only: readOnly, network_access: false, event: () => {}, request: async () => ({}) })
+  const policy = claudeOfflinePolicy({ directory: root, read_only: readOnly, network_access: false, event: () => {}, request: async () => ({}) }, questions)
   policies.push(policy.close)
   const settings = JSON.parse(readFileSync(policy.args[policy.args.indexOf('--settings') + 1]!, 'utf8'))
   const source = policy.source
@@ -21,6 +21,13 @@ function fixture(readOnly = false) {
   })).hookSpecificOutput.permissionDecision
   return { directory, root, check, policy, settings }
 }
+it('defers only the explicit offline AskUserQuestion to the host without approving operations', () => {
+  const restricted = fixture(true), questions = fixture(true, true)
+  expect(restricted.check('AskUserQuestion', {})).toBe('deny')
+  expect(questions.check('AskUserQuestion', {})).toBe('ask')
+  expect(questions.check('Write', { file_path: 'unsafe' })).toBe('deny')
+  expect(questions.check('Bash', {})).toBe('deny')
+})
 it('permits actual project files and new writes through a guarded native policy', () => {
   const { root, check, policy, settings } = fixture()
   expect(check('Read', { file_path: join(root, 'input.txt') })).toBe('allow')

@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { EventEmitter } from 'node:events'
+import { channel } from 'node:diagnostics_channel'
 import { PassThrough } from 'node:stream'
 import { agyNative, agyQuotaMessage, agyQuotaNotice } from '../src/executor/adapters/agy-native.ts'
 import { executionClock } from '../src/executor/execution-clock.ts'
@@ -57,8 +58,125 @@ async function fixture(stallFirst = false, request = vi.fn(), noClose = false, d
   const end = (index: number, sessionId = 'original') => ({ id: prompts[index].id, result: { sessionId, stopReason: 'end_turn' } })
   const finish = (index: number, sessionId?: string) => write(end(index, sessionId))
   const finishTogether = (...indices: number[]) => stdout.write(indices.map(index => JSON.stringify({ jsonrpc: '2.0', ...end(index) }) + '\n').join(''))
-  return { live, prompts, finish, finishTogether, write, update, progress, stderr, stop, event, outcome, controller, running }
+  const frame = (update: object) => write({ method: 'session/update', params: { sessionId: 'original', update } })
+  const thought = () => frame({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'synthetic private thought' } })
+  return { live, prompts, finish, finishTogether, write, frame, thought, update, progress, stderr, stop, event, outcome, controller, running }
 }
+
+it('traces only lifecycle metadata, with independent primary, timeout, late response and release times', async () => {
+  const events: any[] = [], record = (data: unknown) => { events.push(data) }
+  const stream = channel('agents.agy.lifecycle')
+  stream.subscribe(record)
+  try {
+    const h = await fixture(), ack = await h.live.steer('private guidance')
+    h.finish(0)
+    await vi.advanceTimersByTimeAsync(59)
+    h.thought()
+    await vi.advanceTimersByTimeAsync(2)
+    h.update('{"reply":"private answer"}'); h.finish(1)
+    await h.running
+    expect((await ack.late_confirmation)?.state).toBe('delivered')
+    expect(events.map(x => x.event)).toEqual(['steering_submitted', 'primary_end_turn', 'steering_timeout',
+      'steering_late_delivered', 'final_candidate', 'release'])
+    expect(events[2]).toMatchObject({ pending_requests: 1, waiting_receipts: 0, rpc_id: h.prompts[1].id })
+    expect(Date.parse(events[2].at) - Date.parse(events[0].at)).toBe(60)
+    expect(Date.parse(events[2].at) - Date.parse(events[2].last_progress_at)).toBe(1)
+    expect(events.at(-1)).toMatchObject({ validation: 'schema_valid', pending_requests: 0, reason: 'generation_ended' })
+    expect(JSON.stringify(events)).not.toMatch(/private|original|synthetic task|password|token/i)
+  } finally { stream.unsubscribe(record) }
+})
+
+it.each([false, true])('keeps generating for 180s after primary end_turn, including progress at 89s (formal %s)', async formal => {
+  const h = await fixture(false, vi.fn(), false, false, true, formal)
+  const ack = await h.live.steer('synthetic guidance')
+  h.finish(0)
+  for (const ms of [30_000, 30_000, 29_000]) { await vi.advanceTimersByTimeAsync(ms); h.thought() }
+  await vi.advanceTimersByTimeAsync(1000)
+  expect(await ack.confirmation).toMatchObject({ state: 'unknown', code: 'receipt_lost' })
+  expect(h.stop).not.toHaveBeenCalled()
+  for (let i = 0; i < 3; i++) { await vi.advanceTimersByTimeAsync(30_000); h.thought() }
+  h.update('{"reply":"original completed"}')
+  await vi.advanceTimersByTimeAsync(10)
+  expect(h.stop).not.toHaveBeenCalled()
+  h.finish(1)
+  expect(await ack.late_confirmation).toMatchObject({ state: 'delivered' })
+  expect(await h.outcome).toMatchObject({ output: '{"reply":"original completed"}' })
+  expect(h.prompts).toHaveLength(2)
+  expect(h.stop).toHaveBeenCalledOnce()
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it.each([429, 502, 503, 504, -32603])('does not authorize replay when steering RPC fails ambiguously (%s)', async code => {
+  const h = await fixture(), ack = await h.live.steer('single submission')
+  h.thought()
+  h.write({ id: h.prompts[1].id, error: { code, message: 'upstream failure' } })
+  await expect(ack.confirmation).resolves.toMatchObject({ state: 'unknown' })
+  h.update('{"reply":"original"}'); h.finish(0)
+  expect(await h.outcome).toMatchObject({ output: '{"reply":"original"}' })
+  expect(h.prompts).toHaveLength(2)
+})
+
+it('retains the intermediate reply, approval and original edit through two out-of-order late receipts', async () => {
+  let approve!: () => void
+  const request = vi.fn(() => new Promise(resolve => { approve = () => resolve({ decision: 'accept' }) }))
+  const h = await fixture(false, request)
+  const a = await h.live.steer('first'), b = await h.live.steer('second')
+  h.update('正在排查。')
+  h.finish(0)
+  await vi.advanceTimersByTimeAsync(61)
+  expect(h.stop).not.toHaveBeenCalled()
+  h.frame({ sessionUpdate: 'tool_call', kind: 'edit', toolCallId: 'edit', status: 'pending' })
+  h.write({ id: 'approval', method: 'session/request_permission', params: { sessionId: 'original',
+    toolCall: { toolCallId: 'edit', kind: 'edit' }, options: [{ kind: 'allow_once', optionId: 'once' }] } })
+  await vi.advanceTimersByTimeAsync(240)
+  expect(request).toHaveBeenCalledOnce()
+  expect(h.stop).not.toHaveBeenCalled()
+  approve()
+  await vi.advanceTimersByTimeAsync(30)
+  h.finish(2)
+  expect(await b.late_confirmation).toMatchObject({ state: 'delivered' })
+  expect(h.stop).not.toHaveBeenCalled()
+  h.frame({ sessionUpdate: 'tool_call_update', toolCallId: 'edit', status: 'completed', rawOutput: { lines: 3 } })
+  h.update('{"reply":"original edited"}'); h.finish(1)
+  expect(await a.late_confirmation).toMatchObject({ state: 'delivered' })
+  expect(await h.outcome).toMatchObject({ output: '{"reply":"original edited"}' })
+  expect(h.progress.mock.calls.filter(([v]) => v.kind === 'native_message')).toMatchObject([[{ text: '正在排查。' }]])
+  expect(h.prompts).toHaveLength(3)
+  expect(h.stop).toHaveBeenCalledOnce()
+})
+
+it('keeps the idle deadline across primary completion, duplicate tool snapshots, metadata, usage and lost receipts', async () => {
+  const h = await fixture(false, vi.fn(), false, false, true)
+  const ack = await h.live.steer('lost')
+  const snapshot = { sessionUpdate: 'tool_call_update', toolCallId: 'T', status: 'in_progress', rawOutput: { current: 1 } }
+  h.frame(snapshot)
+  h.finish(0)
+  for (let i = 0; i < 15; i++) {
+    expect(h.stop).not.toHaveBeenCalled()
+    h.frame({ ...snapshot, title: 'heartbeat ' + i })
+    h.frame({ sessionUpdate: 'usage_update', used: i + 1 })
+    h.frame({ sessionUpdate: 'config_option_update' })
+    await vi.advanceTimersByTimeAsync(60_000)
+  }
+  expect(await h.outcome).toContain('生成空闲超时，900000ms')
+  expect(await ack.late_confirmation).toBeUndefined()
+  expect(h.stop).toHaveBeenCalledOnce()
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it.each(['cancel', 'exit', 'no-answer'] as const)('settles execution after receipt expiry on %s', async reason => {
+  const h = await fixture(), ack = await h.live.steer('question')
+  h.finish(0); h.thought()
+  await vi.advanceTimersByTimeAsync(65)
+  expect(h.stop).not.toHaveBeenCalled()
+  if (reason === 'cancel') h.controller.abort()
+  if (reason === 'exit') vi.mocked(spawnEnvironment).mock.results[0]!.value.emit('close', 1)
+  if (reason === 'no-answer') h.finish(1)
+  expect(await h.outcome).toContain({ cancel: '取消', exit: '提前退出', 'no-answer': '空响应' }[reason])
+  expect(await ack.confirmation).toMatchObject({ state: 'unknown' })
+  expect((await ack.late_confirmation)?.state).toBe(reason === 'no-answer' ? 'delivered' : undefined)
+  expect(vi.getTimerCount()).toBe(0)
+})
 
 it('recovers a disconnected config load even with cached models and keeps raw diagnostics private', async () => {
   const h = await fixture(false, vi.fn(), false, true)
@@ -211,6 +329,21 @@ it('bounds a lost acknowledgement even after a valid primary reply and never res
   expect(await h.outcome).toMatchObject({ output: '{"reply":"done"}' })
   expect(h.prompts).toHaveLength(2); expect(h.stop).toHaveBeenCalledOnce()
 })
+it('does not accept a final response while a guided permission request is still unanswered', async () => {
+  const request = vi.fn(() => new Promise(() => {}))
+  const h = await fixture(false, request)
+  await h.live.steer('follow up')
+  h.finish(0)
+  h.write({ id: 'approval', method: 'session/request_permission', params: { sessionId: 'original',
+    toolCall: { toolCallId: 'test', kind: 'edit' }, options: [{ kind: 'allow_once', optionId: 'once' }] } })
+  await vi.advanceTimersByTimeAsync(90)
+  expect(request).toHaveBeenCalledOnce()
+  h.update('{"reply":"premature"}')
+  h.finish(1)
+  expect(await h.outcome).toContain('权限审批答复前提前结束')
+  expect(h.stop).toHaveBeenCalledOnce()
+  expect(vi.getTimerCount()).toBe(0)
+})
 it('waits for genuine host approval, then restarts the idle deadline', async () => {
   let answer!: () => void
   const request = vi.fn(() => new Promise(resolve => { answer = () => resolve({ decision: 'accept' }) }))
@@ -305,9 +438,9 @@ it.each([
 it.each([
   { together: true, first: 1, state: 'delivered', code: 'runtime_accepted' },
   { together: false, first: 1, state: 'delivered', code: 'runtime_accepted' },
-  { together: true, first: 0, state: 'rejected', code: 'turn_ended' },
-  { together: false, first: 0, state: 'rejected', code: 'turn_ended' },
-])('settles racing steering by RPC order with no new output (same chunk $together, first $first)', async ({ together, first, state, code }) => {
+  { together: true, first: 0, state: 'delivered', code: 'runtime_accepted' },
+  { together: false, first: 0, state: 'delivered', code: 'runtime_accepted' },
+])('never infers rejection or permits replay from RPC order alone (same chunk $together, first $first)', async ({ together, first, state, code }) => {
   const h = await fixture()
   h.update('{"state":"ready","summary":"primary done"}')
   const ack = await h.live.steer('late follow-up')

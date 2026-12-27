@@ -5,7 +5,7 @@ import type { AgentProfile, ReasoningConfiguration } from './configuration-model
 import { randomUUID } from 'node:crypto'
 import type { Reasoner } from '../executor/adapters/codex-reasoner.ts'
 import { digest } from './engine.ts'
-import { agyScopedProfile, agyTools } from '../executor/adapters/agy-tool-policy.ts'
+import { agyCanAsk, agyScopedProfile, agyTools } from '../executor/adapters/agy-tool-policy.ts'
 import { isApiRuntime, type RuntimeId } from './model.ts'
 import type { MemoryEntry, MemorySummary } from './memory-model.ts'
 import { attachmentDeliveryKey, EphemeralLeaseMiss, inlineDelivery, NativeSessionUnavailable, NativeSessionMismatch, pendingAttachments, trackNativePrompt, trackNativeRuleScope, type AttachmentDelivery, type NativePromptDelivery, type NativePromptSummary, type NativeSession } from '../executor/adapters/native-session.ts'
@@ -13,7 +13,7 @@ import { contextDeltaProtocol, prepareContextDelta, type ContextDelivery } from 
 import { memorySubject } from './memory-source.ts'
 import { projectToolAudit, TOOL_AUDIT_LIMIT } from './tool-audit-projection.ts'
 import { projectRepeatedContext } from './prompt-references.ts'
-import { previousWorkerBinding } from './worker-continuation.ts'
+import { previousWorkerBinding, workerTurnIds } from './worker-continuation.ts'
 import { assertDelegationSettled } from './native-delegation.ts'
 
 interface ResultHistory { input_id: string; history_results?: string[]; skill_results?: string[]; project_probe_results?: string[]; planning_web_results?: string[] }
@@ -108,8 +108,8 @@ export function pinChatRules(store: Store, scope: string, agent: ChatRules): Cha
   return rules
 }
 
-type BindingSession = Pick<NativeSession, 'directory' | 'environment' | 'read_only' | 'network_access' | 'no_subagents' | 'permission_mode' | 'purpose' | 'read_paths' | 'resumed_thread' | 'effective_plan' | 'peer_answer' | 'investigation_tools' | 'agy_search' | 'delegation_policy'>
-type SavedSession = { thread_id: string; assignment_id?: string; memory_delivery?: MemoryDelivery; completed?: boolean; attachment_policy?: number;
+type BindingSession = Pick<NativeSession, 'directory' | 'environment' | 'read_only' | 'network_access' | 'no_subagents' | 'permission_mode' | 'purpose' | 'read_paths' | 'resumed_thread' | 'effective_plan' | 'peer_answer' | 'formal_worker' | 'investigation_tools' | 'agy_search' | 'delegation_policy'>
+type SavedSession = { thread_id: string; turn_id?: string; assignment_id?: string; memory_delivery?: MemoryDelivery; completed?: boolean; attachment_policy?: number;
   attachment_history?: boolean; input_turn?: string; input_batch?: string; attachment_requests?: string[]; result_history?: ResultHistory;
   chat_prefix?: { length: number; hash: string }; delivered_attachments?: AttachmentDelivery[]; unconfirmed_attachments?: AttachmentDelivery[];
   context_delivery?: ContextDelivery; context_scene?: string;
@@ -139,7 +139,8 @@ function resolveSessionBinding(store: Store, scope: string, role: Parameters<Rea
   // pre-allowlist session or its context receipts. Other runtimes and workers keep their keys.
   const agyProfile = configuration.agent.runtime === 'antigravity_cli' && (!session || agyScopedProfile(session))
     // session/load retains the old AGY Agent even if --agent selects a new profile.
-    ? { version: session?.agy_search || session?.investigation_tools ? 3 : 1, tools: session ? agyTools(session) : ['finish'] } : undefined
+    ? { version: session?.agy_search || session?.investigation_tools ? 3 : 1,
+      tools: session ? agyTools(session, configuration) : agyCanAsk(undefined, configuration) ? ['finish', 'ask_question'] : ['finish'] } : undefined
   // Reused native transcripts cannot retract notes and normally skip chat history.
   const conclusions = Array.isArray(value?.conversation)
     ? value.conversation.filter(row => row?.meeting_id).map(row => [row.meeting_id, row.conclusion_version])
@@ -164,7 +165,7 @@ function resolveSessionBinding(store: Store, scope: string, role: Parameters<Rea
     ...(effectivePlan ? { effectivePlan } : {}),
     ...(meeting ? { meeting: configuration.prompt_purpose, profile: configuration.agent } : {}),
     runtime: configuration.agent.runtime, path: configuration.runtime.path, agent: configuration.agent.id,
-    ...(agyProfile ? { agyProfile } : {}),
+    ...(agyProfile ? { agyProfile } : configuration.ask_user ? { interactive: true } : {}),
     ...(session?.investigation_tools ? { investigation: session.investigation_tools.identity } : {}),
     // Preserve the approved binding of existing workers without recreating executable child tools.
     ...(session?.delegation_policy ? { delegation: session.delegation_policy } : {}),
@@ -233,12 +234,16 @@ function resolveSessionBinding(store: Store, scope: string, role: Parameters<Rea
 
 /** Check the first dispatch of a new attempt without advancing the active generation. */
 export function assertWorkerResumeBinding(store: Store, scope: string, role: Parameters<Reasoner['run']>[0], configuration: ReasoningConfiguration,
-  session: BindingSession, authorization: Record<string, unknown>, effectivePlan?: string, forkSource?: string): void {
+  session: BindingSession, authorization: Record<string, unknown>, effectivePlan?: string, forkSource?: string, originalAttempt?: string): void {
   if (isApiRuntime(configuration.agent.runtime) || typeof authorization.ticket_id !== 'string' || !authorization.ticket_id ||
     configuration.ticket_id && configuration.ticket_id !== authorization.ticket_id) throw new WorkerResumeBindingError('authorization')
   const binding = resolveSessionBinding(store, scope, role, { ...configuration, ticket_id: authorization.ticket_id,
     attachment_context: configuration.attachment_context ?? { turn: 'resume', request: 'resume', archived: false } }, session,
     { worker_authorization: authorization, memory: { effective_plan: effectivePlan }, require_resume: true })
+  if (originalAttempt) {
+    if (binding.saved?.assignment_id !== originalAttempt) throw new WorkerResumeBindingError('conflict')
+    if (!binding.saved.completed) throw new WorkerResumeBindingError('incomplete')
+  }
   if (forkSource && (!binding.saved?.completed || binding.saved.assignment_id !== forkSource ||
     binding.saved.attachment_history || binding.saved.unconfirmed_attachments?.length))
     throw new WorkerResumeBindingError('mismatch')
@@ -326,6 +331,13 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
     }
     const resolved = resolveSessionBinding(store, scope, role, configuration, session, value)
     const { binding, key, saved, worker, attempt, resumedThread, meeting } = resolved
+    // A result can be the first turn event. Reject replay before committing a
+    // completion checkpoint, including a turn from an older approved revision.
+    const pastTurns = worker && resumedThread && configuration.task_id && configuration.ticket_id
+      ? workerTurnIds(store, configuration.task_id, configuration.ticket_id, resumedThread, attempt) : new Set<string>()
+    // Paging a report inside one assignment may share its logical turn.
+    if (worker && resumedThread && saved?.turn_id && (saved.assignment_id !== attempt || session?.peer_answer))
+      pastTurns.add(saved.turn_id)
     const answering = session?.peer_answer
     if (answering && (!worker || !attempt || !resumedThread || !saved?.completed || saved.assignment_id !== attempt ||
       saved.unconfirmed_attachments?.length)) throw new WorkerResumeBindingError('mismatch')
@@ -443,7 +455,7 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
           if (expected && (data.thread_id !== undefined && data.thread_id !== expected || sourceThread !== undefined && sourceThread !== expected))
             throw new NativeSessionMismatch()
           if (singleTurn && data.turn_id !== undefined) {
-            if (typeof data.turn_id !== 'string' || !data.turn_id.trim() || expectedTurn && data.turn_id !== expectedTurn)
+            if (typeof data.turn_id !== 'string' || !data.turn_id.trim() || pastTurns.has(data.turn_id) || expectedTurn && data.turn_id !== expectedTurn)
               throw new NativeSessionMismatch()
             expectedTurn = data.turn_id
           }
@@ -513,12 +525,13 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
           accept(receipt)
           // Observe without awaiting or changing the original promise's rejection semantics.
           if (receipt.confirmation) void receipt.confirmation.then(accept, () => {}).catch(() => {})
+          if (receipt.late_confirmation) void receipt.late_confirmation.then(ack => { if (ack) accept(ack) }).catch(() => {})
           return receipt
         },
       }))
       if (signal.aborted && !worker) return result
       if (typeof result.thread_id !== 'string' || !result.thread_id.trim() || result.thread_id === excludedThread ||
-        (started || resumedThread) && result.thread_id !== (started || resumedThread) || worker && resumedThread && !result.turn_id?.trim() ||
+        (started || resumedThread) && result.thread_id !== (started || resumedThread) || worker && resumedThread && (!result.turn_id?.trim() || pastTurns.has(result.turn_id)) ||
         expectedTurn && result.turn_id !== expectedTurn)
         throw new NativeSessionMismatch()
       if (signal.aborted) return result
@@ -535,14 +548,14 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
       if (session?.peer_answer && saved) {
         session.assertWork?.()
         // Keep formal delivery and attachment receipts. The next turn must restore the formal schema.
-        reusable = !!saveIfCurrent({ ...saved, prompt: promptDelivery.delivered }) &&
+        reusable = !!saveIfCurrent({ ...saved, turn_id: result.turn_id, prompt: promptDelivery.delivered }) &&
           result.native_output !== false && !attachmentHistory
         return result
       }
       const committed = saveIfCurrent({ thread_id: result.thread_id, completed: true, chat_prefix: chatPrefix, memory_delivery: memoryDelivery, context_delivery: contextDelivery, context_scene: contextScene,
         ...attachmentSnapshot(), attachment_requests: [...requests],
         prompt: promptDelivery.delivered?.thread_id === result.thread_id ? promptDelivery.delivered : undefined,
-        ...(worker ? { transport_binding: transportBinding } : {}), static_context: staticContext, worker_context: workerContext })
+        ...(worker ? { transport_binding: transportBinding, turn_id: result.turn_id } : {}), static_context: staticContext, worker_context: workerContext })
       reusable = !!committed && result.native_output !== false && !attachmentHistory && !pathRefs.length
       return result
     } finally {

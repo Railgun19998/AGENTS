@@ -235,7 +235,7 @@ rl.createInterface({input:process.stdin}).on('line',line=>{
  if(method==='turn/start'){
    if(params.serviceTier!==tier)process.exit(73);
    if(params.input[0].text.startsWith('tier:') && params.input[0].text!=='tier:'+String(tier)+':'+restored)process.exit(74);
-   const out=output(), turn={id:'turn'+runs,status:'completed',items:[{type:'agentMessage',id:'a',text:JSON.stringify(out)}]};
+   const out=output(), turn={id:'turn-'+process.pid+'-'+runs,status:'completed',items:[{type:'agentMessage',id:'a',text:JSON.stringify(out)}]};
    send({id,result:{turn:{id:turn.id}}});send({method:'turn/completed',params:{threadId:thread,turn}});return
  }
  if(type==='user'){

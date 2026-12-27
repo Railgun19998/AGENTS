@@ -307,7 +307,7 @@ it.each(['master', 'worker', 'forwarded'])('animates only the in-progress %s rec
   add(false)
   await act(async () => document.dispatchEvent(new Event('visibilitychange'))); await flush()
   expect(document.querySelector('.fc-status-dots')).toBeNull()
-  expect(document.querySelector('.fc-chat-log')?.textContent).toContain(kind === 'master' ? '总控已回复' : '运行时已接收')
+  expect(document.querySelector('.fc-chat-log')?.textContent).toContain(kind === 'master' ? '总控已回复' : '引导已接收')
 })
 
 it.each([
@@ -709,7 +709,7 @@ it('shows queued cards above the input and promotes one directly to the busy mas
   expect(sends.filter(row => row.path.endsWith('/steer'))).toHaveLength(1)
   expect(document.querySelector('.fc-queued-message')).toBeNull()
   expect(input().value).toBe('尚未发送的草稿')
-  expect(document.querySelector('.fc-chat-log')!.textContent).toContain('运行时已接收')
+  expect(document.querySelector('.fc-chat-log')!.textContent).toContain('引导已接收')
   expect([...document.querySelectorAll('.fc-chat-log .fc-message-body')].filter(row => row.textContent === '就像这样')).toHaveLength(1)
   await act(async () => finish()); await vi.waitFor(() => expect(host.store.cluster.groups.get(id)?.stage).toBe('replied'))
 })

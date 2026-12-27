@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util'
 import type { Ticket } from '../core/model.ts'
 import type { TaskDeliveryState } from './delivery-model.ts'
 import type { MemoryContext } from './memory-model.ts'
-import { ClusterError, independentVerification, type ExecutionEnvelope, type ExecutionScope, type PlanRevision, type PlanStep, type RevisionRequest } from './model.ts'
+import { ClusterError, independentVerification, type ExecutionEnvelope, type ExecutionScope, type PlanRevision, type PlanStep, type RevisionRequest, type TaskGroup } from './model.ts'
 import { ExecutionProposalSchema, PlanSchema, RevisionInputSchema } from './schema.ts'
 import { parsePlanInput, planError } from './plan-correction.ts'
 
@@ -50,7 +50,7 @@ export function revisionMemory(memory: MemoryContext) {
   return { ...memory, recent, ...(recent.length === memory.recent.length ? {} : { plan_entries_on_demand: memory.recent.length - recent.length }) }
 }
 
-export function revisionDelivery(state?: TaskDeliveryState) {
+export function revisionDelivery(state?: TaskDeliveryState): Omit<TaskDeliveryState, 'receipts' | 'previous_manifests' | 'previous_tickets'> | undefined {
   if (!state) return
   // Receipts and historical manifests are host audit records. Keep versions, failures and current release gates.
   const { receipts, previous_manifests, previous_tickets, ...current } = state
@@ -133,6 +133,29 @@ export function mergeRevision(base: PlanRevision, input: unknown) {
 
 // Expiry of an old release request is not a reason to rerun the verifier.
 const semantics = ({ title, phase, agent_id, release_after_verification, ...step }: PlanStep) => JSON.parse(JSON.stringify(step))
+export interface RevisionPreflight {
+  previewContinuation?(group: TaskGroup, plan: PlanRevision, envelope: ExecutionEnvelope, step: PlanStep, source: Ticket): string | undefined
+}
+
+/** Display host findings in the existing approval diff. A possible future
+ * handoff is never permission to dispatch or to alter old evidence. */
+export function previewContinuations(group: TaskGroup, plan: PlanRevision, envelope: ExecutionEnvelope, tickets: Ticket[],
+  policy?: RevisionPreflight) {
+  if (!policy?.previewContinuation || !plan.changes) return
+  for (const step of plan.steps) {
+    const id = plan.prior_tickets?.[step.id]
+    const action = plan.changes.actions?.find(a => a.step_id === step.id)
+    if (!id || action?.session === 'new') continue
+    const source = tickets.find(t => t.id === id)
+    if (!source || !action?.session && !source.assignments.at(-1)?.native) continue
+    const reason = policy.previewContinuation(group, plan, envelope, step, source)
+    if (!reason) continue
+    const note = '宿主接续预检（' + step.id + '）' + reason
+    if (action) action.reason = [action.reason, note].filter(Boolean).join('\n')
+    else plan.changes.reason += '\n' + note
+  }
+}
+
 export const executionBoundary = (e: ExecutionScope) => [e.working_directory, e.tools, e.permission_mode, e.environment, e.network_access, e.external_data]
 const binding = (e: ExecutionEnvelope, id: string) => e.bindings?.find(b => b.step_id === id)?.configuration
 

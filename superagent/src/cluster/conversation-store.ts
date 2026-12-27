@@ -15,7 +15,9 @@ export function saveConversationMessage(store: Store, message: ConversationMessa
     store.set('master-chat-message:' + message.conversation_id + ':' + message.id, message)
     indexConversationMessage(store, message)
     if (message.state === 'replied' && message.reply) recordAssistantFinal(store, message.conversation_id, message.id, message.reply, message.blocks)
-    if (['failed', 'cancelled', 'unknown'].includes(message.state)) closeOutputInput(store, message.conversation_id, message.id,
+    // A receipt timeout is not an output terminal. The owning run closes this input on exit.
+    if (['failed', 'cancelled', 'unknown'].includes(message.state) && !(message.state === 'unknown'
+      && message.steering?.state === 'unknown' && message.steering.code !== 'host_restarted')) closeOutputInput(store, message.conversation_id, message.id,
       message.state === 'cancelled' ? 'cancelled' : message.state === 'unknown' ? 'unknown' : 'ended_without_answer', message.error)
     const index = 'master-chat-memory-index:' + message.conversation_id
     if (store.get<number>(index) === previous) store.set(index, message.revision)

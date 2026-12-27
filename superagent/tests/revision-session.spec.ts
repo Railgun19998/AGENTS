@@ -200,6 +200,56 @@ function acceptRevision(h: ReturnType<typeof deliveryHost>, pending: TaskGroupDe
     execution_hash: pending.pending_envelope!.hash }, deliveryIdentity())
 }
 
+it.each(['expand', 'withdraw', 'pending', 'late pending'] as const)(
+  'previews and rechecks the exact worker access across a revision (%s)', async mode => {
+    const received: { thread: string; paths: string[] }[] = []
+    const h = deliveryHost({ async run(_role, body, _schema, _signal, _config, session) {
+      const packet = JSON.parse(body), step = packet.work_item.id
+      const thread_id = session!.resumed_thread ?? crypto.randomUUID(), turn_id = crypto.randomUUID()
+      session!.event('session.started', { thread_id })
+      session!.event('session.turn', { thread_id, turn_id })
+      if (step === 'consumer') {
+        received.push({ thread: thread_id, paths: packet.file_handoff.map((f: { relative_path: string }) => f.relative_path) })
+        return { thread_id, turn_id, output: { state: 'ready', summary: '已核对输入' } }
+      }
+      const path = step + '.txt'
+      writeFileSync(join(session!.directory, path), step)
+      return { thread_id, turn_id, output: { state: 'ready', summary: step, delivery: { files: [{ path, name: path }] } } }
+    } })
+    close.push(() => h.close())
+    const file = (from_step: string) => ({ from_step, path: from_step + '.txt' })
+    const sources = ['alpha', 'beta'].map(id => ({ ...moduleStep(id), write_paths: [file(id).path], output_files: [file(id).path] }))
+    const consumer = { ...moduleStep('consumer'), depends_on: ['alpha'], input_files: [file('alpha')] }
+    const start = h.prepare([...sources, consumer]), id = start.task.id
+    h.effects.start()
+    await h.effects.idle()
+    const before = h.engine.taskGroup(id, 'local-owner')
+    expect(received[0]?.paths, before.task.blocker).toEqual(['alpha.txt'])
+    const source = h.store.tickets.get(start.task.ticket_ids[2]!)!.assignments.at(-1)!
+    const pending = () => h.store.set('native-peer-pending:' + source.id, { thread: source.native!.thread_id, question_id: 'pending' })
+    if (mode === 'pending') pending()
+    const proposal = h.engine.saveTaskPlan(id, { expected_version: before.task.version,
+      revision_request: { base_hash: before.plan!.hash, links: [], reason: '核实输入范围',
+        actions: [{ step_id: consumer.id, action: 'modify', session: 'resume', reason: '检查新增输入' }] },
+      steps: [{ id: consumer.id, depends_on: ['alpha', 'beta'], acceptance: '检查最新版',
+        input_files: mode === 'withdraw' ? [file('beta')] : [file('alpha'), file('beta')] }] }, deliveryIdentity())
+    const reason = proposal.pending_plan!.changes!.actions![0]!.reason
+    if (mode === 'withdraw') expect(reason).toContain('原输入文件已撤销')
+    else if (mode === 'pending') expect(reason).toContain('操作终态待核实')
+    else expect(reason).toBe('检查新增输入')
+    if (mode === 'late pending') pending()
+    acceptRevision(h, proposal)
+    await h.effects.idle()
+    const end = h.engine.taskGroup(id, 'local-owner')
+    if (mode === 'expand') {
+      expect(received[1], end.task.blocker).toEqual({ thread: received[0]!.thread, paths: ['alpha.txt', 'beta.txt'] })
+    } else {
+      expect(received).toHaveLength(1)
+      expect(end.task.stage).toBe('waiting_input')
+      expect(end.task.blocker).toContain(mode === 'withdraw' ? '原输入文件已撤销' : '操作终态待核实')
+    }
+  })
+
 it.each(['new', 'resume', 'prefer_resume', 'binding', 'incomplete receipt', 'mismatch', 'revoked input', 'prefer with new scope',
   'timeout', 'permission', 'authentication', 'quota', 'after submission'])(
   'executes only the approved session operation before an incremental shipping change (%s)', async mode => {
@@ -243,6 +293,11 @@ it.each(['new', 'resume', 'prefer_resume', 'binding', 'incomplete receipt', 'mis
           ['resume', 'revoked input', 'binding', 'incomplete receipt'].includes(mode) ? 'resume' : 'prefer_resume' }] },
       steps: [{ id: step.id, acceptance: '更新运费',
         ...(['revoked input', 'prefer with new scope'].includes(mode) ? { write_paths: ['new.txt'] } : {}) }] }, deliveryIdentity())
+    const preflight = pending.pending_plan!.changes!.actions![0]!.reason
+    if (mode === 'binding') expect(preflight).toContain('没有匹配的记录')
+    if (mode === 'incomplete receipt') expect(preflight).toContain('完成回执不完整')
+    if (mode === 'revoked input' || mode === 'prefer with new scope') expect(preflight).toContain('写入范围')
+    if (mode === 'resume' || mode === 'prefer_resume') expect(preflight).toBeUndefined()
     const approved = acceptRevision(h, pending)
     if (mode === 'resume') {
       // Preserve an unstarted strict assignment while a later wording change takes effect.
@@ -451,7 +506,7 @@ rl.createInterface({input:process.stdin}).on('line',line=>{
    return send({id,result:{thread:{id:thread},sandbox:{type:'workspaceWrite'},approvalPolicy:'on-request'}})
  }
  if(method==='turn/start'){
-   const out=reply(params.input[0].text), turn={id:'turn'+runs,status:'completed',items:[{type:'agentMessage',id:'a',text:JSON.stringify(out)}]}
+   const out=reply(params.input[0].text), turn={id:'turn-'+process.pid+'-'+runs,status:'completed',items:[{type:'agentMessage',id:'a',text:JSON.stringify(out)}]}
    send({id,result:{turn:{id:turn.id}}})
    return send({method:'turn/completed',params:{threadId:thread,turn}})
  }

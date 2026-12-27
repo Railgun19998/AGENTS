@@ -8,6 +8,7 @@ const readLimits = {
   bytes: '本轮项目读取的字节预算不足。',
   result: '本轮项目读取的剩余字符预算不足，未读取本段。',
 }
+/** Identifies a host-enforced read limit for the scoped final-answer path. */
 export class ProjectReadLimit extends Error {
   constructor(readonly limit: keyof typeof readLimits) { super(readLimits[limit]) }
 }

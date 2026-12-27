@@ -1,7 +1,7 @@
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { delimiter, join, resolve } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
-import { agyProfileEvidence, agyStartupLogDisconnected, agyStartupProfile, isAgyConfigDisconnect } from '../src/executor/adapters/agy-startup-log.ts'
+import { agyModelDecision, agyModelFailure, agyModelLogEvidence, agyProfileEvidence, agyStartupLogDisconnected, agyStartupProfile, isAgyConfigDisconnect } from '../src/executor/adapters/agy-startup-log.ts'
 
 const request = 'I1223 22:44:07.432890     613 server.go:239] ACP Request received: session/set_model'
 const failure = 'E1223 22:44:07.432890     613 server.go:886] failed to get model config: failed to get load code assist response: Post "https://private.invalid/v1internal:loadCodeAssist": EOF'
@@ -93,4 +93,32 @@ it('requires a bounded same-line disconnect signature for stderr and RPC errors'
     expect(isAgyConfigDisconnect('loadCodeAssist: ' + error)).toBe(true)
   for (const error of ['-32602', 'EOF', 'preloadCodeAssist: EOF', 'loadCodeAssist: unknown model', 'loadCodeAssist\nunrelated EOF', 'loadCodeAssist' + ' '.repeat(110) + 'EOF'])
     expect(isAgyConfigDisconnect(error)).toBe(false)
+})
+
+// Optional offline replay. Only explicitly supplied files are read, never copied or printed.
+for (const [index, file] of (process.env.AGY_TEST_ACP_LOGS?.split(delimiter).filter(Boolean) ?? []).entries()) {
+  it('recognizes a masked config disconnect in supplied ACP incident ' + (index + 1), () => {
+    const evidence = agyModelLogEvidence(readFileSync(file, 'utf8'))
+    expect(evidence).toBe('network')
+    expect(agyModelDecision(agyModelFailure('invalid model'), evidence)).toBe('network')
+    expect(agyModelDecision(agyModelFailure('Invalid params'), evidence)).toBe('network')
+    expect(agyModelDecision(agyModelFailure('permission denied'), evidence)).toBe('permission')
+  })
+}
+
+it.each([
+  ['401 Unauthorized', 'authentication'], ['PERMISSION_DENIED', 'permission'], ['quota exceeded', 'quota'],
+  ['429 Too Many Requests', 'rate_limit'], ['invalid model', 'model_rejected'],
+] as const)('keeps a same-request %s despite another EOF line in either order', (reason, expected) => {
+  const denied = failure.replace('EOF', reason)
+  for (const lines of [[failure, denied], [denied, failure]]) {
+    const evidence = agyModelLogEvidence([request, ...lines].join('\n'))
+    expect(agyModelDecision('network', evidence)).toBe(expected)
+  }
+})
+
+it('never authorizes a retry from arbitrary RPC data or contradictory native requests', () => {
+  expect(agyModelFailure('invalid model', { message: 'loadCodeAssist: EOF' })).toBe('model_rejected')
+  expect(agyModelDecision('network', agyModelLogEvidence(disconnected + '\n' + request))).toBe('unknown')
+  expect(agyModelDecision('model_rejected', agyModelLogEvidence(disconnected.replace('613', '395')))).toBe('model_rejected')
 })

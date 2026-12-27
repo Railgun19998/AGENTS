@@ -33,7 +33,10 @@ it('makes an explicitly approved release visible on all planning paths and in re
   const previous_plan = { ...base, steps: [build, verify] }
   const html = renderToStaticMarkup(createElement(PlanReview, { detail: { plan: { ...base, revision: 2 }, envelope, previous_plan } }))
   expect(html).toContain('验收结束后释放空闲进程 · build')
-  expect(html).toContain('调整 verify（验收后释放）')
+  const revision = html.split('data-revision-step="verify"')[1]?.split('</li>')[0]
+  expect(revision).toContain('data-kind="调整">调整')
+  expect(revision).toContain('data-field="release_after_verification"><th scope="row">验收后释放</th>')
+  expect(revision).toContain('<td data-version="v1">未设定</td><td data-version="v2">#1 实现（build）</td>')
 })
 
 it.each([

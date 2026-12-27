@@ -199,6 +199,8 @@ export function meteredReasoner(store: Store, adapter: Reasoner): Reasoner {
     if (row.task_id) row.work_spans = []
     store.set(key, row)
     const timed = { ...configuration, [workClock]: trackWork(store, key, row, signal) }
+    const ask = configuration.ask_user
+    if (ask) timed.ask_user = questions => excludeWait(timed, () => ask(questions))
     const peer = configuration.wait_for_peer
     if (peer) timed.wait_for_peer = () => excludeWait(timed, peer)
     const monitored = session && { ...session, request(method: string, params: Record<string, unknown>) {

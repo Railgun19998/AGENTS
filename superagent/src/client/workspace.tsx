@@ -6,7 +6,8 @@ import { usePoll } from './api.ts'
 import { Button, Icon, Input, Modal } from './controls.tsx'
 import { Message, useConversationDeletion, useMutation } from './cluster-actions.tsx'
 import { conclusionCards, assistantChatMessage, GroupChatMessages, orchestratorName, TaskConversation, type ChatMessage } from './agents.tsx'
-import { messageLabels, steeringLabel } from './steering-status.ts'
+import { messageLabels, steeringStatus } from './steering-status.ts'
+import { inputWork } from './chat-message.ts'
 import STYLES from './fluent.css?raw'
 import { ProjectMenu } from './task-projects.tsx'
 import { ProjectEnvironmentControl } from './project-environment.tsx'
@@ -60,6 +61,7 @@ export function WorkspacePage({ projectId, conversationId, onSelect }: { project
 }
 function chatMessages(messages: ConversationMessage[], images: ReturnType<typeof imageIndex>, consultations: Consultation[] = [], projectId?: string, profiles?: AgentProfile[]): ChatMessage[] {
   const masterName = orchestratorName(profiles)
+  const running = new Set(messages.filter(row => row.state === 'running').map(row => row.id))
   const byMessage = new Map<string, Consultation[]>()
   for (const item of consultations) {
     const list = byMessage.get(item.message_id) ?? []
@@ -73,17 +75,20 @@ function chatMessages(messages: ConversationMessage[], images: ReturnType<typeof
   return messages.flatMap<ChatMessage>(message => {
     if (message.meeting_id) return cards.filter(card => card.key === 'chat:' + message.id)
     const msgConsultations = byMessage.get(message.id) ?? []
-    const hasReply = !!(message.reply || message.error)
+    const receipt = ['steered', 'unknown'].includes(message.state) ? message.steering : undefined
+    const hasReply = !!(message.reply || message.error && !receipt)
+    const status = receipt ? { ...steeringStatus(receipt, running.has(receipt.parent_input_id ?? message.steered_into ?? ''), message.failed_at),
+      detail: receipt.state === 'unknown' || receipt.state === 'rejected' ? receipt.message || message.error : undefined }
+      : { busy: message.state === 'running', status: message.state === 'queued' ? messageLabels.queued : message.state === 'steering' ? messageLabels.steering
+        : message.state === 'withdrawn' ? messageLabels.withdrawn : message.state === 'running' ? (message.waiting_consultations ? '正在协同成员处理' : '总控正在回复') : message.state === 'cancelled' ? '已停止回复' : message.state === 'unknown' ? messageLabels.unknown : message.state === 'failed' ? '回复失败' : undefined }
     return [{ key: 'chat:' + message.id, sourceKey: 'chat:' + message.id, order: message.seq * 2, at: message.created_at, author: '你', recipient: masterName, recipientAgentId: 'orchestrator',
-      text: message.text, user: true, kind: message.qq ? '来自 QQ' : '用户消息', source: '对话原文 #' + message.seq, busy: message.state === 'running',
+      text: message.text, user: true, kind: message.qq ? '来自 QQ' : '用户消息', source: '对话原文 #' + message.seq, ...status,
       images: messageImages(message, images),
       pending: ['queued', 'steering', 'withdrawn'].includes(message.state),
-      ...(!hasReply && msgConsultations.length ? { consultations: msgConsultations } : {}),
-      status: message.state === 'steered' && message.steering ? steeringLabel(message.steering) : message.state === 'queued' ? messageLabels.queued : message.state === 'steering' ? messageLabels.steering
-        : message.state === 'withdrawn' ? messageLabels.withdrawn : message.state === 'running' ? (message.waiting_consultations ? '正在协同成员处理' : '总控正在回复') : message.state === 'cancelled' ? '已停止回复' : message.state === 'unknown' ? messageLabels.unknown : message.state === 'failed' ? '回复失败' : undefined },
+      ...(!hasReply && msgConsultations.length ? { consultations: msgConsultations } : {}) },
       ...(message.assistant_messages ?? []).map(item => assistantChatMessage({ ...item,
         agent_name: item.agent_name || profiles?.find(profile => profile.id === (item.agent_id ?? 'orchestrator'))?.name })),
-      ...(hasReply ? [{ key: 'reply:' + message.id, sourceKey: 'reply:' + message.id, order: message.seq * 2 + 1, at: message.failed_at ?? message.replied_at ?? message.created_at,
+      ...(hasReply ? [{ key: 'reply:' + message.id, sourceKey: 'reply:' + message.id, inputId: message.id, order: message.seq * 2 + 1, at: message.failed_at ?? message.replied_at ?? message.created_at,
         author: message.error ? '系统' : masterName, agentId: message.error ? undefined : 'orchestrator', text: message.reply ?? message.error!, blocks: message.blocks, scopeId: message.conversation_id, fileChangesRef: message.file_changes_ref, kind: message.error ? '回复失败' : '总控回复',
         ...(msgConsultations.length ? { consultations: msgConsultations } : {}),
         ...(message.invited_meeting_id && projectId ? { invitedMeeting: { projectId, id: message.invited_meeting_id, topic: message.invited_meeting_topic } } : {}),
@@ -122,8 +127,13 @@ function ConversationView({ id, outbox }: { id: string; outbox: MessageOutbox })
     }, () => { /* The conversation remains readable if file metadata is unavailable. */ })
     return () => { active = false }
   }, [call, id, fileKey])
-  const messages = useMemo(() => outbox.merge([...chatMessages(rows, images, page.data?.consultations, chat?.project_id, profiles), ...conversationProgressMessages(page.data?.tools?.events ?? [], id,
-    new Set(rows.filter(row => ['failed','cancelled','replied','unknown'].includes(row.state)).map(row => row.id)), masterName)], id), [rows, images, page.data?.consultations, chat?.project_id, profiles, masterName, page.data?.tools?.events, outbox.entries, id])
+  const messages = useMemo(() => {
+    const pending = new Set(page.data?.tools?.requests.filter(item => item.state === 'pending').map(item => item.message_id))
+    const work = new Map(rows.map(row => [row.id, inputWork(row.state, pending.has(row.id))]))
+    const settled = new Set(rows.filter(row => ['failed','cancelled','replied','unknown'].includes(row.state)).map(row => row.id))
+    return outbox.merge([...chatMessages(rows, images, page.data?.consultations, chat?.project_id, profiles),
+      ...conversationProgressMessages(page.data?.tools?.events ?? [], id, settled, masterName, work)], id)
+  }, [rows, images, page.data?.consultations, chat?.project_id, profiles, masterName, page.data?.tools, outbox.entries, id])
   useLayoutEffect(() => {
     if (!scroll.current) return
     if (anchor.current) { scroll.current.scrollTop = anchor.current.top + scroll.current.scrollHeight - anchor.current.height; anchor.current = undefined }
@@ -201,7 +211,8 @@ function ChatComposer({ id, projectId, latest, created, changed = async () => {}
 }) {
   const { call } = usePanel(), projects = usePoll(() => call('GET projects'), [])
   const scope = id ? 'chat:' + id : 'new-chat:' + (projectId ?? '')
-  const [project, setProject] = useComposerDraft(scope + ':project', projectId ?? ''), [text, setText] = useComposerDraft(scope + ':text', '')
+  const [draftProject, setProject] = useComposerDraft(scope + ':project', ''), [text, setText] = useComposerDraft(scope + ':text', '')
+  const project = projectId ?? draftProject
   const [planning, setPlanning] = useComposerDraft(scope + ':planning', false), [modelBusy, setModelBusy] = useState(false)
   const [posting, setPosting] = useComposerDraft(scope + ':posting', false)
   const [attempt, setAttempt] = useComposerDraft<ChatSubmission | undefined>(scope + ':attempt', undefined)
@@ -211,7 +222,7 @@ function ChatComposer({ id, projectId, latest, created, changed = async () => {}
   const [setupOpen, setSetupOpen] = useState(false)
   const [delivery, setDelivery] = useComposerDraft<'auto' | 'queue'>(scope + ':delivery', 'auto')
   const currentProject = projects.data?.find(item => item.id === project)
-  const showProjectControls = !id || !!projectId || !!project || meeting || !!latest?.team_requested || !!latest?.planner_requested
+  const showProjectControls = !id || !!project || meeting || !!latest?.team_requested || !!latest?.planner_requested
   const form = useRef<HTMLFormElement>(null), locked = useRef(false), retrySend = useRef<(send: ChatSubmission) => void>()
   const mutation = useMutation(async () => {})
   const action = { ...mutation, busy: mutation.busy || posting }, attachments = useAttachmentDraft(action.busy, scope), permissions = usePermissionDraft()
@@ -232,7 +243,7 @@ function ChatComposer({ id, projectId, latest, created, changed = async () => {}
         reference_attachment_ids: input.reference_attachment_ids } }, undefined, key)
       setPosting(false)
       if (room) {
-        setAttempt(undefined); attachments.clear(); setReferences?.([]); setText(''); setPlanning(false); setProject(projectId ?? '')
+        setAttempt(undefined); attachments.clear(); setReferences?.([]); setText(''); setPlanning(false); setProject('')
         if (mounted.current) nav?.room(room.project_id, room.id)
       }
       return
@@ -254,7 +265,7 @@ function ChatComposer({ id, projectId, latest, created, changed = async () => {}
         setAttempt(current => current?.key === key ? undefined : current)
         if (JSON.stringify(attachments.ids) === JSON.stringify(input.attachment_ids ?? [])) attachments.clear()
         setReferences?.(current => current.filter(file => !input.reference_attachment_ids?.includes(file.id)))
-        if (clearDraft) { setPlanning(false); if (!id) setProject(projectId ?? '') }
+        if (clearDraft) { setPlanning(false); if (!id) setProject('') }
         void changed().catch(() => {})
       } else { if (clearDraft) setText(draft); outbox.fail(key) }
     }
@@ -301,21 +312,21 @@ function ChatComposer({ id, projectId, latest, created, changed = async () => {}
       <Button aria-label={`取消引用 ${file.name}`} disabled={action.busy} onClick={() => setReferences?.(references.filter(item => item.id !== file.id))}>移除</Button></li>)}</ul>}
   </form><div className="fc-composer-context">{attachments.addButton}
     {showProjectControls && <>
-      <ProjectMenu value={project} onChange={value => { setProject(value); if (!value) setPlanning(false) }} disabled={!!id && !!projectId || action.busy} projects={projects.data} projectsError={projects.error} reloadProjects={projects.reload} />
+      {!projectId && <ProjectMenu value={project} onChange={value => { setProject(value); if (!value) setPlanning(false) }} disabled={action.busy} projects={projects.data} projectsError={projects.error} reloadProjects={projects.reload} />}
       <ProjectEnvironmentControl project={currentProject} changed={projects.reload} disabled={action.busy} />
     </>}
-    <label className="fc-context-chip fc-mode-switch"><input type="checkbox" checked={planning} aria-haspopup={project ? undefined : 'dialog'} disabled={action.busy || busy}
+    <label className="fc-context-chip fc-mode-switch" title="规划模式"><input type="checkbox" checked={planning} aria-label="规划模式" aria-haspopup={project ? undefined : 'dialog'} disabled={action.busy || busy}
       onChange={event => {
         if (!event.target.checked) {
           setPlanning(false)
           if (id && !projectId && !latest?.team_requested && !latest?.planner_requested) setProject('')
         } else if (project) setPlanning(true)
         else setSetupOpen(true)
-      }} />规划模式</label>
-    <PlanningSetupDialog open={setupOpen} onClose={() => setSetupOpen(false)} initialProject={project} projectLocked={!!id && !!projectId}
+      }} /><span>规划</span></label>
+    <PlanningSetupDialog open={setupOpen} onClose={() => setSetupOpen(false)} initialProject={project} projectLocked={!!projectId}
       projects={projects.data} projectsError={projects.error} reloadProjects={projects.reload}
       onConfirm={value => { setProject(value); setPlanning(true); setSetupOpen(false) }} />
-    {busy && !meeting && <FollowupMenu value={delivery} onChange={setDelivery} disabled={action.busy} />}
+    {busy && !meeting && <FollowupMenu compact value={delivery} onChange={setDelivery} disabled={action.busy} />}
     <div className="fc-composer-context-end">
       <PermissionSelect value={permissions.value} onChange={permissions.onChange} disabled={action.busy || permissions.blocked} />
       <AgentModelPicker disabled={action.busy} onBusyChange={setModelBusy} />

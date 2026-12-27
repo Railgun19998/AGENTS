@@ -531,7 +531,8 @@ it('has the master relay a worker question and explain results, with owner repli
   let release!: () => void
   const gate = new Promise<void>(resolve => { release = resolve })
   const h = host({ run: async (_role, _input, _schema, _signal, _config, session) => {
-    const answer = await session!.request('item/tool/requestUserInput', { questions: [{ id: 'audience', question: '内部原始问题', options: [{ label: '项目组' }] }] })
+    const options = [...Array.from({ length: 63 }, (_, i) => ({ label: '听众' + i })), { label: '项目组' }]
+    const answer = await session!.request('item/tool/requestUserInput', { questions: [{ id: 'audience', question: '内部原始问题', options, allow_custom: false }] })
     expect(answer).toEqual({ answers: { audience: { answers: ['项目组'] } } })
     writeFileSync(join(session!.directory, 'speech.md'), '面向项目组的演讲稿')
     return { thread_id: 'report-materials', turn_id: 'turn', output: { state: 'ready', summary: '内部结果 speech.md' } }
@@ -556,6 +557,7 @@ it('has the master relay a worker question and explain results, with owner repli
   const current = h.engine.taskGroup(detail.task.id, 'owner')
   expect(workerParticipation(h.store, current.task)).toMatchObject([{ state: 'input' }])
   expect(current.native_requests![0]!.communication!.questions).toEqual([{ id: 'audience', question: '这次演讲面向哪些人？' }])
+  expect((current.native_requests![0]!.params.questions as { options: unknown[] }[])[0]!.options[63]).toEqual({ label: '项目组' })
   expect(() => h.dispatcher.respond(detail.task.id, pending.id, { expected_version: current.task.version, decision: 'approve', answers: {} }, identity())).toThrow('完整回答')
   const response = { expected_version: current.task.version, decision: 'approve', answers: { audience: ['项目组'] } }, command = identity()
   expect(() => h.dispatcher.respond(detail.task.id, pending.id, response, { ...command, actor: 'intruder' })).toThrow('所有者')
@@ -816,7 +818,8 @@ it('resumes an existing native thread only after an explicit owner command, keep
       return { thread_id: 'recover-thread', turn_id: 'first', output: { state: 'blocked', summary: 'test interruption' } }
     }
     expect(session!.resumed_thread).toBe('recover-thread')
-    expect(input).toContain('核对已有文件')
+    expect(input).toContain('按本轮交接重新读取文件、核对摘要并重跑受影响的测试')
+    expect(input).toContain('不要重复已完成的外部操作')
     return { thread_id: 'recover-thread', turn_id: 'second', output: { state: 'ready', summary: 'resumed and verified' } }
   } })
   const detail = h.approve(h.create(['executor'])); h.effects.start(); await h.effects.idle()

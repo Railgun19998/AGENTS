@@ -12,12 +12,12 @@ import { useAttachmentDraft } from './attachments.tsx'
 import { attachmentIds, AttachmentImages, imageName } from './attachment-images.tsx'
 import { AgentAvatar } from './agent-avatar.tsx'
 import { MessageContent } from './message-content.tsx'
-import { MessageStatus } from './chat-status.tsx'
+import { MessageStatus, SteeringStatus } from './chat-status.tsx'
 import { PermissionSelect, usePermissionDraft } from './workflow-permissions.tsx'
 import { MemberListDrawer, type DrawerMember } from './context-drawer.tsx'
 import { FollowupMenu, QueuedMessage } from './task-steering.tsx'
 import { PlanReview } from './task-approvals.tsx'
-import { messageLabels, steeringLabel } from './steering-status.ts'
+import { messageLabels } from './steering-status.ts'
 import { MeetingNavigation, invitesPlanner, findMeetingMention, applyMeetingMention } from './meeting-mentions.ts'
 export * from './meeting-mentions.ts'
 
@@ -645,7 +645,7 @@ function Room({ project, id, source, open, toggle, membersOpen, toggleMembers, p
             <MessageContent text={entry.text} scopeId={scopeId} />
           </div>
           {!!entry.files?.length && <MeetingFiles names={entry.files} ids={entryFiles[i]} />}
-          {entry.steering && <small className="fc-room-entry-status">{steeringLabel(entry.steering)}</small>}
+          {entry.steering && <SteeringStatus receipt={entry.steering} className="fc-room-entry-status" />}
           {entry.draft && <details className="fc-room-draft"><summary><Icon name="file" size={15} />查看本轮草稿{entry.draft_version ? `（v${entry.draft_version}）` : ''}<Icon name="chevron-down" size={13} /></summary><MessageContent text={entry.draft} scopeId={m.id} />
             {entry.draft_version && <DraftReviews meeting={m} version={entry.draft_version} />}
           </details>}
@@ -661,7 +661,8 @@ function Room({ project, id, source, open, toggle, membersOpen, toggleMembers, p
             <MessageContent text={item.text} scopeId={scopeId} />
           </div>
           {!!item.files?.length && <MeetingFiles names={item.files} ids={attachmentIds(item)} />}
-          <small className={'fc-room-entry-status' + (item.state === 'unknown' ? ' is-warning' : '')}>{item.state === 'unknown' ? (item.error || messageLabels.unknown) : item.steering ? steeringLabel(item.steering) : messageLabels.steering}</small>
+          {item.steering ? <SteeringStatus receipt={item.steering} targets={m?.guidance?.targets} className="fc-room-entry-status" />
+            : <small className={'fc-room-entry-status' + (item.state === 'unknown' ? ' is-warning' : '')}>{item.state === 'unknown' ? (item.error || messageLabels.unknown) : messageLabels.steering}</small>}
         </div>
       </article><IntermediateReplies items={item.assistant_messages} scopeId={scopeId} /></Fragment>)}
       <IntermediateReplies items={activeAssistant} scopeId={scopeId} />

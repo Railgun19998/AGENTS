@@ -6,6 +6,8 @@ import type { Store } from '../app/store.ts'
 import type { EngineForCluster } from '../core/engine.ts'
 import { CodexReasoner, type Reasoner, type ReasoningResult } from '../executor/adapters/codex-reasoner.ts'
 import type { ReasoningConfiguration } from './configuration-model.ts'
+import { MasterQuestions } from './master-questions.ts'
+import { UserQuestionsSchema } from '../executor/adapters/user-questions.ts'
 import { ROLES, ClusterError, isApiRuntime, type CommandIdentity, type TaskMessage, type RuntimeId, type AgentRole, type TaskGroup, type Reachability } from './model.ts'
 import { currentTicket } from './continuity.ts'
 import { executionRecordsReasoner, retainedInputChanges } from './execution-records.ts'
@@ -144,6 +146,7 @@ function technicalQuestion(q: { question: string; [key: string]: unknown }) {
 
 /** Serializes each conversation/task while allowing independent scopes to use bounded concurrent calls. */
 export class Orchestrator {
+  readonly questions: MasterQuestions
   readonly meetings: Meetings
   readonly consultations: Consultations
   readonly conversations: Conversations
@@ -182,7 +185,7 @@ export class Orchestrator {
     const abort = new AbortController()
     this.active.set(id, { abort, conversationMessageId, auxiliaryMemory })
     try { await work(abort.signal) }
-    finally { this.active.delete(id); this.wake(); this.memoryEffects.kick() }
+    finally { this.questions.expire(id, abort.signal); this.active.delete(id); this.wake(); this.memoryEffects.kick() }
   }
   private settings() { return new ClusterSettings(this.store, this.secretsFile) }
   private taskReasoner(id: string, runtime: RuntimeId, signal: AbortSignal, chat = false, turn: string = randomUUID(), probe?: PlanningProbe) {
@@ -250,6 +253,9 @@ export class Orchestrator {
       ready: ({ consultationId }) => !this.closed && this.activeConsultations.size < MAX_ACTIVE_CALLS && !this.activeConsultations.has(consultationId) })
     this.ownsMemoryEffects = !effects
     this.memory = new TaskMemory(store, jobId => this.memoryEffects.enqueue('memory', jobId, { jobId }), () => !!this.memoryModels().task)
+    this.questions = new MasterQuestions(store, this.memory, (id, text, identity) => {
+      this.message(id, { text, delivery: 'queue' }, identity)
+    }, () => this.settings().providerSecrets(), (id, signal) => !this.closed && this.active.get(id)?.abort.signal === signal)
     this.projectMemory = new ProjectMemory(store, this.memory, jobId => this.memoryEffects.enqueue('memory', jobId, { jobId }), () => {
       const settings = this.settings()
       return settings.providerSecrets()
@@ -367,6 +373,7 @@ export class Orchestrator {
       { ticketId: ticket.id, assignmentId, decisionVersion: group.version })
   }
   recover(): void {
+    this.questions.recover()
     recoverAssistantMessages(this.store)
     recoverAttachmentRuns(this.store)
     if (this.closed) return
@@ -481,6 +488,7 @@ export class Orchestrator {
     if (job?.base_hash && job.state === 'cancelled' && active?.revisionJobId === job.id) active.abort.abort()
   }
   cancel(id: string): void {
+    this.questions.clearDeferred(id)
     for (const job of this.store.memory.jobs.list(id)) if (job.archive && job.state === 'running')
       this.active.get(job.task_group_id)?.abort.abort()
     this.memory.cancel(id)
@@ -707,6 +715,7 @@ export class Orchestrator {
     const task = this.store.cluster.groups.get(taskId)
     if (!task) return
     if (task.deleted_at || task.stage === 'cancelling') { this.recordMessage({ ...message, state: 'cancelled' }); return }
+    this.questions.clearDeferred(taskId)
     // A new reply on an already stopped task is valid only for that unchanged stopped version.
     const ended = (fresh: TaskGroup | undefined) => !fresh || !!fresh.deleted_at || fresh.stage === 'cancelling'
       || (task.stage === 'cancelled' ? fresh.stage !== 'cancelled' || fresh.version !== task.version : fresh.stage === 'cancelled')
@@ -757,7 +766,8 @@ export class Orchestrator {
       const structuredPlan = !!(detail.plan?.generated_by && detail.plan.goal && detail.plan.execution) ||
         !!(detail.pending_plan ?? detail.plan)?.steps.some(s => s.release_after_verification?.length)
       for (let i = controls.length - 1; i >= 0; i--) {
-        if (message.qq && /^(approve|reject)_/.test(controls[i]!) || structuredPlan && controls[i]!.startsWith('approve_'))
+        if (message.qq && /^(approve|reject)_/.test(controls[i]!) ||
+          (structuredPlan || message.key.startsWith('answer:master-')) && controls[i]!.startsWith('approve_'))
           controls.splice(i, 1)
       }
       const project = task.project_id ? this.store.cluster.projects.get(task.project_id) : undefined
@@ -821,9 +831,14 @@ export class Orchestrator {
           tools: detail.envelope.tools, network_access: detail.envelope.network_access, permission_mode: detail.envelope.permission_mode },
         instruction: MASTER_TASK_MESSAGE_INSTRUCTIONS,
       }), z.toJSONSchema(messageOutput), signal, { ...configuration, input_id: message.id, output_finalized_by_host: true, mode, prompt_purpose: 'task_message',
+        ask_user: this.questions.bind(task, message.id, signal, inspectLive),
         context_protocol: VISUAL_PROTOCOL,
         attachments: this.store.cluster.attachments.selected([...new Set([...(message.reference_attachment_ids ?? []), ...(message.attachment_ids ?? [])])], taskId, message.actor) }, native])
       const output = MESSAGE_OUTPUT.extend(decisionFields(controls, reworkTargets.length)).parse(result.output)
+      if (this.questions.response(signal) && output.control?.startsWith('approve_'))
+        throw new ClusterError(409, 'approval_required', '补充回答不能批准计划或执行范围，请在审阅页确认。')
+      if (this.questions.response(signal) === 'cancelled' && (output.control || output.forward || output.invite_planner))
+        throw new ClusterError(409, 'question_cancelled', '本次回答已取消，未执行任务操作。')
       if (output.artifact_ids && output.control !== 'deliver' && output.control !== 'deliver_with_issues' ||
         output.targets?.length && output.control !== 'rework_steps' ||
         (output.verification_step_id || output.verification_instruction) && output.control !== 'dispatch_verification')
@@ -1300,6 +1315,12 @@ export class Orchestrator {
           assignment_id: assignment.id, kind: 'progress', state: 'completed', text, summary: text, truncated: false },
       })
       const base = this.taskReasoner(group.id, master.runtime, signal)
+      const ask = !pending.request && !failedReview && (final || stalled || !!probe)
+        ? this.questions.bind(group, key, signal, () => {
+          const fresh = current()?.group
+          if (this.closed || !fresh || fresh.stage === 'completed') throw new ClusterError(409, 'stale_control', '本轮提问已失效。')
+          if (probe) checkInspection()
+        }) : undefined
       const querying = final || !pending.request && (review || pending.group.stage === 'waiting_input' || pending.group.stage === 'verifying')
         ? executionRecordsReasoner(this.store, group.id, group.owner, () => {
             if (this.closed || signal.aborted || !current()) throw new Error('决策已失效。')
@@ -1324,7 +1345,10 @@ export class Orchestrator {
         answers: z.array(z.object({ id: z.string(), answer: z.string().trim().min(1).max(4000) }).strict())
           .max(controls.includes('answer_worker_questions') ? 32 : 0).nullish(),
         reply: z.string().trim().min(1).max(8000), blocks: VisualBlocksSchema,
-        questions: z.array(z.object({ id: z.string(), question: z.string().trim().min(1).max(4000) }).strict()).max(32) }).strict()
+        questions: z.array(z.object({ id: z.string(), question: z.string().trim().min(1).max(4000),
+          ...ask ? { options: z.array(z.object({ label: z.string().min(1).max(4000), description: z.string().max(4000).optional() }).strict()).max(64).optional(),
+            multi_select: z.boolean().optional() } : {},
+        }).strict()).max(32) }).strict()
       const result = await taskSteering(this.store).run(group.id, { agent_id: master.id, label: `${master.name} · 回复`, runtime: master.runtime }, () => {
         if (this.closed || signal.aborted || !current()) throw new Error('总控回复轮次已结束或执行授权已撤销。')
         if (probe) checkInspection()
@@ -1334,7 +1358,7 @@ export class Orchestrator {
           release_instruction: '按 worker_releases 与 peers、sessions 逐项核对。未获 exit_confirmed 的指定实例须保留未验证，不得声称已退出。' },
         ...(final && { source: 'delivery.decision', constraints: detail.plan?.constraints, deliverables: detail.plan?.deliverables,
           approach: detail.plan?.approach, current_artifacts: delivery.candidates(group.id).map(f => f.id),
-          decision: '你负责正式交付决定。实事求是地按批准计划选一个 control，reply 为最终给用户的说明。若需用户决定，control=null 并在 reply 提问。' }),
+          decision: '你负责正式交付决定。实事求是地按批准计划选一个 control，reply 为最终给用户的说明。若需用户决定，优先使用本轮原生提问工具。工具不可用时，control=null，在 reply 说明背景，questions 列出待选问题。回答不代替授权。' }),
         ...(verificationSteps.length && { verification_step_ids: verificationSteps }),
         ...(stalled && pending.group.stage === 'waiting_input' && (pending.group.mode ?? 'plan') === 'plan'
           ? resumeContext(this.engine.taskResumeEligibility(group.id, group.owner), settings) : {}),
@@ -1368,13 +1392,16 @@ export class Orchestrator {
           '如缺少具体文件的证据，先提交 {"response":{"action":"project_read","path":"实际相对路径","start_line":1,"lines":50}}，这一轮不要带 reply。根据下一轮收到的文件内容说明具体发现。',
           '若不能安全行动，返回 {"response":{"control":null,"reply":"实际查到的证据与仍需决策的问题","questions":[]}}。不得从自然语言指令推断授权。',
         ].join('\n') } : {}),
-      }), z.toJSONSchema(schema), signal, { ...settings.reasoning(master), mode: 'agent', prompt_purpose: 'result', context_protocol: VISUAL_PROTOCOL }])
+      }), z.toJSONSchema(schema), signal, { ...settings.reasoning(master), mode: 'agent', prompt_purpose: 'result', context_protocol: VISUAL_PROTOCOL, ask_user: ask }])
       if (master.runtime === 'antigravity_cli' && agyQuotaNotice(result.output)) throw new Error(agyQuotaMessage(result.output))
-      const output = schema.parse(result.output)
+      const submitted = schema.parse(result.output)
       if (signal.aborted || this.closed) return
       const latest = current()
       if (!latest) return
       if (probe) checkInspection()
+      const output: typeof submitted = this.questions.response(signal) === 'cancelled' &&
+        (submitted.control || submitted.invite_planner || submitted.questions.length)
+        ? { control: null, questions: [], reply: '本次回答已取消，保留已有成果，等待你决定下一步。' } : submitted
       const auditDecision = redactValue({ reason: output.reason || output.reply.slice(0, 1000), impact: output.impact,
         ...(final && { source: 'delivery.decision', decision_version: detail.task.version, basis }),
         resume_when: output.resume_when, affected_steps: detail.task.blocked_items?.filter(b => b.ticket_id === ticket!.id)
@@ -1480,8 +1507,14 @@ export class Orchestrator {
         return
       }
       if (questions.length && !output.questions.length) throw new ClusterError(409, 'user_required', '需要用户核对问题。')
-      if (output.questions.length !== questions.length || new Set(output.questions.map(item => item.id)).size !== questions.length
-        || output.questions.some(item => !questions.some(original => original.id === item.id))) throw new Error('question identities changed')
+      // Only a worker relay owns existing question IDs. The controller may ask
+      // its own questions without manufacturing an executable worker request.
+      const newQuestions = !pending.request && output.questions.length > 0
+      if (newQuestions) {
+        if (!UserQuestionsSchema.safeParse(output.questions).success)
+          throw new ClusterError(409, 'invalid_questions', '总控问题编号无效或重复，未执行任何动作。')
+      } else if (output.questions.length !== questions.length || new Set(output.questions.map(item => item.id)).size !== questions.length
+        || output.questions.some(item => !questions.some(original => original.id === item.id))) throw new Error('总控转交的问题与工作项原始编号不一致，已拦截这批问题。')
       if (signal.aborted || this.closed) return
       this.store.atomic(() => {
         const latest = current()
@@ -1519,6 +1552,8 @@ export class Orchestrator {
           if (latest.group.stage === 'waiting_input') latest.group.blocker ??= output.reply
         }
         if (!failedReview) { latest.group.version++; this.store.cluster.groups.save(latest.group) }
+        if (newQuestions && !failedReview && latest.group.stage !== 'completed')
+          this.questions.defer(latest.group, key, output.questions, output.reply)
         this.store.cluster.events.add({ task_group_id: group.id, at: new Date().toISOString(), version: latest.group.version,
           type: failedReview ? 'orchestrator.review_failure_report' : 'orchestrator.message',
           version_impact: failedReview ? undefined : output.control || final ? 'execution' : 'display',
@@ -1637,6 +1672,16 @@ export class Orchestrator {
       })) }
       catch { planningLive(); probeUnavailable = true }
       const planner = this.taskReasoner(group.id, master.runtime, signal, job.kind === 'chat', job.id, probe)
+      const ask = formal || job.kind === 'chat' ? this.questions.bind(group, job.id, signal, () => {
+        if (formal) return planningLive()
+        const fresh = this.store.cluster.groups.get(group.id)
+        if (this.closed || fresh?.planning?.id !== job.id || fresh.planning.state !== 'running') throw new Error('任务会话已失效。')
+      }) : undefined
+      if (ask && native && job.kind === 'chat') {
+        const original = native.request
+        native.request = (method, params) => method === 'item/tool/requestUserInput'
+          ? ask(UserQuestionsSchema.parse(params.questions)) : original(method, params)
+      }
       const masterReasoner = formal && group.plan_id
         ? executionRecordsReasoner(this.store, group.id, group.owner, planningLive, planner, secrets) : planner
       if (formal && !probeUnavailable) native = await masterReadonly(this.store, group, signal, planningLive, nativeAudit)
@@ -1706,6 +1751,7 @@ export class Orchestrator {
             ...(skill_results.length ? { skill_results } : {}) } : {}),
           ...(enabled ? { history_capability: { project_id: group.project_id, max_queries: 8 } } : {}),
           current_memory_capability: { task_id: group.id, max_queries: 8 }, ...(history_results.length ? { history_results } : {}) }), schema, signal, { ...settings.reasoning(master), input_id: job.id, mode: formal ? 'plan' : 'agent', prompt_purpose: job.kind,
+              ask_user: ask,
               context_protocol: [formal ? MASTER_READONLY_INSTRUCTIONS : '', CURRENT_MEMORY_PROTOCOL, enabled ? HISTORY_PROTOCOL : '', manageSkills ? SKILL_PROTOCOL : '', route.protocol,
                 job.kind === 'self_check' || job.base_hash ? '' : formal ? VISUAL_PROTOCOL : CHAT_VISUAL_PROTOCOL].filter(Boolean).join('\n'),
               attachments: job.kind === 'self_check' ? [] : this.store.cluster.attachments.selected(job.attachment_ids ?? [], group.id, group.owner) }, native])

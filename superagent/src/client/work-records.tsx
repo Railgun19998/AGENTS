@@ -7,6 +7,7 @@ import { usePanel } from './provider.tsx'
 import { NativeChildren } from './native-children.tsx'
 import { Button, Select } from './controls.tsx'
 import { sessionEventLabel, WorkerSession } from './worker-session.tsx'
+import { steeringLabel } from './steering-status.ts'
 
 const EVENT_NAMES: Record<string, string> = { 'task.created': '已创建任务', 'task.project_assigned': '已关联项目',
   'file.write_waiting': '写入或独占资源冲突，已排队', 'file.write_acquired': '已取得文件使用责任', 'file.undeclared_observed': '观察到声明范围外的文件变化（未阻断）',
@@ -20,8 +21,7 @@ const EVENT_NAMES: Record<string, string> = { 'task.created': '已创建任务',
   'execution.blocked': '执行等待处理', 'execution.finished': '工作项执行已结束', 'execution.resuming': '正在恢复执行',
   'execution.resume_rejected': '恢复请求被拒绝',
   'execution.item_resume_requested': '已请求接续单个工作项的原会话',
-  'steering.pending': '正在发送引导', 'steering.delivered': '引导已送达运行时', 'steering.rejected': '引导未送达',
-  'steering.unknown': '引导结果未知', 'turn.steering_target': '已登记引导接收方',
+  'turn.steering_target': '已登记引导接收方',
   'approval.approved': '已确认阶段', 'approval.rejected': '已退回修改', 'task.cancelled': '已取消任务并撤销授权',
   'task.cancelling': '正在停止任务', 'planning.queued': '已交给总控', 'planning.started': '总控已开始处理',
   'planning.failed': '总控调用未成功', 'agent.replied': '总控已回复', 'orchestrator.message': '总控已转达工作项说明',
@@ -86,6 +86,7 @@ function records(detail: TaskGroupDetail, agents: AgentProfile[]) {
 function EventRow({ event, owner }: { event: ClusterEvent; owner?: Member }) {
   const stage = text(event.data.stage)
   const title = record(event.data.control_rejection).host_receipt ? '宿主已返回操作回执'
+    : event.type.startsWith('steering.') ? steeringLabel({ state: event.type.slice('steering.'.length), code: text(event.data.code), late: event.data.late === true })
     : event.type === 'execution.resuming' && event.data.dispatch === false ? '已解除暂停，等待逐项核对'
     : event.type === 'delivery.completed' && event.data.master_decision ? event.data.master_decision === 'deliver_with_issues' ? '总控决定带已知问题交付' : '总控决定正式交付'
     : event.type === 'collaboration.started' ? EVENT_NAMES[event.type] : sessionEventLabel(event) || EVENT_NAMES[event.type]

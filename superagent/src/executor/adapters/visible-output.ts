@@ -87,6 +87,8 @@ export class VisibleOutputParser {
     }
     this.plain += this.pending.slice(copied); this.pending = ''
   }
+  /** Inspect a possible final report while more frames can still arrive. */
+  preview() { return this.frameStarted ? '' : this.plain + this.pending }
   finish() {
     if (this.frameStarted) throw new Error('中间消息帧未完整结束；未展示不完整内容。')
     this.plain += this.pending; this.pending = ''; return this.plain
