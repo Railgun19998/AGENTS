@@ -12,7 +12,9 @@ import { setTimeout as delay } from 'node:timers/promises'
 import JSZip from 'jszip'
 
 assert.equal(process.platform, 'win32')
-assert.ok(process.argv[2], 'Usage: node scripts/verify-app-update.mjs <release-directory>')
+assert.ok(process.argv[2] && (process.argv.length === 3 || (process.argv.length === 4 && process.argv[3] === '--full')),
+  'Usage: node scripts/verify-app-update.mjs <release-directory> [--full]')
+const fullUpgrade = process.argv[3] === '--full'
 const project = resolve(import.meta.dirname, '..'), release = resolve(process.argv[2])
 const manifest = JSON.parse(readFileSync(join(release, 'update-manifest.json'), 'utf8'))
 const sha = bytes => createHash('sha256').update(bytes).digest('hex')
@@ -24,7 +26,8 @@ function asset(info) {
   return bytes
 }
 const patch = asset(manifest.patch)
-const full = await JSZip.loadAsync(asset(manifest.full))
+const fullBytes = asset(manifest.full)
+const full = await JSZip.loadAsync(fullBytes)
 const files = await JSZip.loadAsync(patch)
 const prefix = basename(manifest.full.file, '.zip') + '/'
 const cache = join(project, '.cache')
@@ -60,6 +63,39 @@ assert.equal(build.version, manifest.version)
 assert.deepEqual({ ...build.files, 'build-manifest.json': expected['build-manifest.json'] }, expected)
 console.log('PASS full package, patch, manifest', Object.keys(expected).length, 'app files')
 
+// In full mode both downloads describe the real target version. The first archive
+// has a deliberately failing launcher so it can pass package validation, start
+// the target, change its database and exercise post-start rollback.
+async function failingFullArchive() {
+  const launcher = prefix + 'superagent/scripts/start-local.ps1'
+  const original = await full.file(launcher).async('string')
+  const shipped = await full.file(prefix + 'superagent/scripts/apply-update.ps1').async('nodebuffer')
+  // A historical target can predate the host's verification guard.
+  const current = shipped.equals(readFileSync(join(project, 'scripts/apply-update.ps1')))
+  const failure = `
+${current ? `try {
+    $headers = @{ 'x-orchestrator-request' = '1'; 'idempotency-key' = [guid]::NewGuid().ToString() }
+    $null = Invoke-WebRequest -UseBasicParsing -Method Post -Uri "$url/orchestrator/api/app-update/check" -Headers $headers -TimeoutSec 5
+    exit 70
+} catch {
+    if ([int]$_.Exception.Response.StatusCode -ne 503) { exit 71 }
+}` : ''}
+@'
+const { DatabaseSync } = require('node:sqlite')
+const { join } = require('node:path')
+const db = new DatabaseSync(join(process.env.CLUSTER_LOCAL_DATA_DIR, 'orchestrator.sqlite'), { timeout: 5000 })
+const changed = db.prepare('UPDATE kv SET value=? WHERE key=?').run(JSON.stringify('updated-by-candidate'), 'update-rehearsal')
+db.close()
+if (changed.changes !== 1) throw Error('Missing rehearsal marker')
+'@ | & (Get-Command node.exe -ErrorAction Stop).Source
+if ($LASTEXITCODE -ne 0) { exit 72 }
+exit 73
+`
+  full.file(launcher, original + failure, { createFolders: false })
+  return full.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' })
+}
+const failedFull = fullUpgrade ? await failingFullArchive() : undefined
+
 // A real lower-version build of the repaired sources exercises the outgoing host's handoff too.
 const from = '0.0.1'
 const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))
@@ -69,10 +105,23 @@ for (const file of ['src', 'scripts/build-manifest.ts', 'tsdown.local.config.ts'
   cpSync(join(project, file), join(source, file), { recursive: true })
 }
 for (const location of [source, dir]) writeFileSync(join(location, 'package.json'), JSON.stringify(pkg))
+const marker = randomUUID()
+const sentinels = [join(root, 'runtime'), join(dir, 'node_modules')].map(base => join(base, 'rehearsal-' + marker))
+const lock = join(dir, 'pnpm-lock.yaml')
+const applier = join(dir, 'scripts/apply-update.ps1')
+const oldLock = Buffer.concat([readFileSync(lock), Buffer.from('\n# simulation ' + marker + '\n')])
+if (fullUpgrade) {
+  assert.equal(sha(readFileSync(lock)), manifest.lockfile_sha256)
+  assert.notEqual(sha(oldLock), manifest.lockfile_sha256)
+  for (const location of [source, dir]) writeFileSync(join(location, 'pnpm-lock.yaml'), oldLock)
+  for (const path of sentinels) writeFileSync(path, marker, { flag: 'wx' })
+}
+// The outgoing updater is the implementation under test, even for an older release ZIP.
+cpSync(join(project, 'scripts/apply-update.ps1'), applier)
+const originalApplier = sha(readFileSync(applier))
 execFileSync(process.execPath, [join(project, 'node_modules/tsdown/dist/run.mjs'), '--config', 'tsdown.local.config.ts'],
   { cwd: source, windowsHide: true, env: { ...process.env, CLUSTER_BUILD_DIR: app }, stdio: ['ignore', 'ignore', 'inherit'], timeout: 90000 })
 const original = snapshot()
-const marker = randomUUID()
 const config = join(dir, '.env.local')
 writeFileSync(config, 'UPDATE_REHEARSAL=' + marker, { flag: 'wx' })
 const listen = async server => {
@@ -83,10 +132,12 @@ const listen = async server => {
 const probe = createServer(), port = await listen(probe)
 await new Promise(done => probe.close(done))
 assert.notEqual(port, 4178)
-let offered = manifest
+let offered = manifest, offeredFull = fullBytes
+const requests = []
 const mirror = createServer((req, res) => {
   if (req.url === '/update-manifest.json') res.end(JSON.stringify(offered))
-  else if (req.url === '/' + manifest.patch.file) res.end(patch)
+  else if (req.url === '/' + manifest.patch.file) { requests.push('patch'); res.end(patch) }
+  else if (req.url === '/' + manifest.full.file) { requests.push('full'); res.end(offeredFull) }
   else res.writeHead(404).end()
 })
 const mirrorUrl = 'http://127.0.0.1:' + await listen(mirror)
@@ -94,7 +145,7 @@ const base = 'http://127.0.0.1:' + port
 async function api(route, method = 'GET', body, headers = {}) {
   const res = await fetch(base + '/orchestrator/api/' + route, {
     method, headers: { 'x-orchestrator-request': '1', 'idempotency-key': randomUUID(), 'content-type': 'application/json',
-      connection: 'close', ...headers }, body: JSON.stringify(body), signal: AbortSignal.timeout(80000),
+      connection: 'close', ...headers }, body: JSON.stringify(body), signal: AbortSignal.timeout(fullUpgrade ? 240000 : 80000),
   })
   const value = await res.json()
   assert.ok(res.ok, JSON.stringify(value))
@@ -116,15 +167,16 @@ async function instance() {
   assert.equal(result.port, port)
   return result
 }
-async function waitForExit(pid) {
+async function waitForExit(pid, timeout = 30000) {
   await waitFor(() => {
     try { process.kill(pid, 0); return false }
     catch (error) { if (error.code === 'ESRCH') return true; throw error }
-  })
+  }, timeout)
 }
 const child = spawn(join(root, 'runtime/node.exe'), [entry], {
   cwd: dir, windowsHide: true, stdio: ['ignore', 'ignore', 'inherit'],
-  env: { ...process.env, CLUSTER_LOCAL_PORT: String(port), CLUSTER_LOCAL_DATA_DIR: data, NO_PROXY: '127.0.0.1,localhost' },
+  env: { ...process.env, CLUSTER_LOCAL_PORT: String(port), CLUSTER_LOCAL_DATA_DIR: data, NO_PROXY: '127.0.0.1,localhost',
+    HTTP_PROXY: 'http://127.0.0.1:1', HTTPS_PROXY: 'http://127.0.0.1:1' },
 })
 try {
   await waitFor(() => api('local-instance').catch(() => null))
@@ -135,16 +187,27 @@ try {
   try { db.prepare('INSERT INTO kv(key,value) VALUES (?,?)').run('update-rehearsal', JSON.stringify(marker)) }
   finally { db.close() }
   for (const rollback of [true, false]) {
-    // Advertise a deliberately wrong target to force a health failure AFTER the candidate is listening.
-    const target = rollback ? manifest.version + '0' : manifest.version
+    // Patch mode forces a health failure by advertising a deliberately wrong target.
+    const target = rollback && !fullUpgrade ? manifest.version + '0' : manifest.version
     offered = { ...manifest, version: target, tag: 'ver' + target }
+    if (fullUpgrade && rollback) {
+      offeredFull = failedFull
+      offered.full = { ...manifest.full, size: offeredFull.length, sha256: sha(offeredFull) }
+    } else offeredFull = fullBytes
+    requests.length = 0
     const previous = await instance()
     const check = await api('app-update/check', 'POST', {})
     assert.equal(check.current_version, from)
-    assert.equal(check.check.mode, 'patch')
-    const result = await api('app-update/apply', 'POST', { target_version: target })
+    const mode = fullUpgrade ? 'full' : 'patch'
+    assert.equal(check.check.mode, mode, check.check.reason)
+    if (fullUpgrade) assert.equal(check.lockfile_sha256, sha(oldLock))
+    const result = await api('app-update/apply', 'POST', { target_version: target, ...(fullUpgrade && { mode }) })
+    assert.deepEqual(requests, [mode])
     const run = result.last_update.run_id
     assert.ok(run)
+    const ready = JSON.parse(readFileSync(join(cluster, 'updates/staging', target + '-' + run, 'ready.json'), 'utf8'))
+    assert.equal(ready.run_id, run)
+    assert.ok(Number.isInteger(ready.pid) && ready.pid > 0)
     const states = new Set()
     const final = await waitFor(() => {
       const record = JSON.parse(readFileSync(statusFile, 'utf8'))
@@ -154,6 +217,11 @@ try {
       return ['succeeded', 'rolled_back', 'failed'].includes(record.state) && record
     }, 240000)
     assert.equal(final.state, rollback ? 'rolled_back' : 'succeeded', final.error)
+    // The terminal receipt precedes staging cleanup and release of the per-port mutex.
+    // Let the updater finish before retrying or removing the temporary installation.
+    await waitForExit(ready.pid, 120000)
+    if (fullUpgrade) assert.ok(!existsSync(join(cluster, 'updates/staging', target + '-' + run)), 'full staging was not cleaned up')
+    if (fullUpgrade && rollback) assert.match(final.error, /exit code 73/)
     assert.ok(states.has('verifying'))
     assert.equal(final.from_version, from)
     assert.equal(final.target_version, target)
@@ -166,6 +234,19 @@ try {
     assert.equal(status.last_update.state, final.state)
     assert.equal(status.current_version, rollback ? from : target)
     assert.equal(status.config.mirror_url, mirrorUrl)
+    if (fullUpgrade) {
+      assert.equal((await api('app-update/check', 'POST', {})).current_version, status.current_version)
+      assert.equal(status.lockfile_sha256, rollback ? sha(oldLock) : manifest.lockfile_sha256)
+      assert.equal(sha(readFileSync(lock)), status.lockfile_sha256)
+      assert.equal(JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).version, status.current_version)
+      const shipped = await files.file('superagent/scripts/apply-update.ps1').async('nodebuffer')
+      assert.equal(sha(readFileSync(applier)), rollback ? originalApplier : sha(shipped))
+      for (const path of sentinels) {
+        if (rollback) assert.equal(readFileSync(path, 'utf8'), marker)
+        else assert.ok(!existsSync(path))
+      }
+      assert.equal(status.runtime_major, manifest.runtime_major)
+    }
     assert.deepEqual(snapshot(), rollback ? original : expected)
     const ui = await fetch(base + '/local-ui.js')
     assert.equal(sha(Buffer.from(await ui.arrayBuffer())), snapshot()['local-ui.js'])
@@ -175,7 +256,8 @@ try {
       assert.equal(saved.prepare('PRAGMA integrity_check').get().integrity_check, 'ok')
       assert.equal(saved.prepare('SELECT value FROM kv WHERE key=?').get('update-rehearsal').value, JSON.stringify(marker))
     } finally { saved.close() }
-    console.log('PASS', final.state, status.current_version, 'new PID, app, served UI, config, backup and SQLite')
+    console.log('PASS', mode, final.state, status.current_version, 'new PID, app, served UI, config, backup and SQLite',
+      fullUpgrade ? 'plus runtime, dependencies, lock and updater' : '')
   }
 } finally {
   mirror.close()

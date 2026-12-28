@@ -103,6 +103,26 @@ export function stalled(ticket: Ticket) {
   return !ticket.ended && ['blocked', 'failed'].includes(ticket.assignments.at(-1)?.report?.state ?? '')
 }
 
+/** A worker returned a structured blocker. This ends its turn, not its ticket.
+ * The report can receive a new instruction. It never authorizes retrying the
+ * prior operation or claiming a delivery, even if the file observer is partial.
+ * Older hosts also saved these reports as native.failed + worker_report. */
+export function reportedBlock(ticket: Ticket, inspect: (id: string) => NativeRecovery | undefined,
+  at = ticket.assignments.length - 1) {
+  const a = ticket.assignments[at], native = a?.native
+  if (!ticket.cluster || ticket.cluster.supplement || ticket.cluster.role === 'verifier' ||
+    !a || a.deferred || a.resumeReviewToken || a.report?.state !== 'blocked' ||
+    native?.state !== 'failed' || native.diagnostic?.phase !== 'report' || native.diagnostic.code !== 'worker_report' ||
+    native.exit_unknown || native.late_receipt || native.requests?.some(r => r.state === 'pending') ||
+    !native.thread_id?.trim() || !native.turn_id?.trim() ||
+    (a.resumeThreadId && (native.thread_id !== a.resumeThreadId || native.resumption !== 'confirmed'))) return
+  const receipt = inspect(a.id)
+  if (!receipt?.tool_records_complete || !receipt.audit || receipt.audit.pending !== 0 ||
+    (!receipt.worker_report && receipt.error_class !== 'unknown') || receipt.session_unavailable || receipt.binding_refusal ||
+    (receipt.submission !== undefined && receipt.submission !== 'accepted')) return
+  return { assignment: a.id, thread: isApiRuntime(native.runtime) ? undefined : native.thread_id }
+}
+
 /** Use only the approved DAG, including transitive dependencies. Never infer ownership from a role or message. */
 export function upstream(plan: PlanRevision, step: PlanStep) {
   const ids = new Set(step.depends_on)

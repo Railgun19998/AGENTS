@@ -7,7 +7,7 @@ import { CodexReasoner, type Reasoner } from '../src/executor/adapters/codex-rea
 import { AgyReasoner } from '../src/executor/adapters/agy-reasoner.ts'
 import { BeforePromptFailure, BeforePromptTimeout } from '../src/executor/adapters/native-session.ts'
 import { resolve } from 'node:path'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { deliveryHost, deliveryIdentity } from './fixtures/task-delivery.ts'
 
 const close: (() => Promise<void>)[] = []
@@ -35,6 +35,64 @@ const resume = (controls: string[]) => controls.includes('resume_stalled') ? { c
 const decisionQuestion = { id: 'p6_delivery_decision', question: '接下来如何处理？',
   options: [{ label: '补打包并复验' }, { label: '暂缓交付' }] }
 const finishedWorker: Reasoner = { async run() { return reply({ state: 'ready', summary: '报告已生成，仍需确认' }, 'worker') } }
+
+it.runIf(process.platform === 'win32')('keeps rejected AGY reads informational in both the blocked notice and the task inbox', async () => {
+  const worker = vi.fn<Reasoner['run']>(async (_, _input, _schema, _signal, _config, session) => {
+    session!.event('session.started', { thread_id: 'worker' })
+    throw Object.assign(new Error('network timeout'), { retryAfter: '0' })
+  })
+  const h = deliveryHost({ run: worker })
+  vi.stubEnv('USERPROFILE', resolve(h.directory, 'sandbox-user'))
+  vi.stubEnv('CLUSTER_INVESTIGATION_TOOLS', '1')
+  const correction = vi.fn<AgyReasoner['runRaw']>().mockRejectedValue(new Error('unexpected correction'))
+  const purposes: string[] = []
+  // The scripted ACP peer offers read_file only. Keep both real host schemas and action envelopes.
+  const master: Reasoner = {
+    capabilities: { ...new AgyReasoner().capabilities, investigation: ['project_read'] },
+    async run(role, input, schema, signal, config, session, observe) {
+      const purpose = config!.prompt_purpose!
+      purposes.push(purpose)
+      expect(session?.investigation_tools?.nativeRead).toBeTypeOf('function')
+      if (purpose === 'result') expect(JSON.parse(input).available_controls).toContain('resume_stalled')
+      const dir = resolve(h.directory, purpose), project = resolve(dir, 'project')
+      mkdirSync(project, { recursive: true })
+      writeFileSync(resolve(project, 'notes.txt'), 'password = "private-test-marker"\npublic line')
+      const agy = new AgyReasoner({ binary: process.execPath, directory: resolve(dir, 'rules'), timeout_ms: 10000,
+        prefix: [resolve('tests/fixtures/agy-planning-read.mjs'), 'secret', project] })
+      agy.runRaw = correction
+      return agy.run(role, input, schema, signal, { ...config!, ask_user: undefined }, session, observe)
+    },
+  }
+  h.settings.saveRuntime('antigravity_cli', { expected_version: 0, path: process.execPath, model: 'fixture', api_key_env: '' }, deliveryIdentity())
+  const { id, version, ...profile } = h.settings.agents().find(a => a.id === 'orchestrator')!
+  h.settings.saveAgent(id, { ...profile, runtime: 'antigravity_cli', model: 'fixture', expected_version: version }, deliveryIdentity())
+  const controller = new Orchestrator(h.store, h.engine, finishedWorker, master, h.effects, undefined, h.dispatcher)
+  close.push(async () => { try { controller.close(); await h.close() } finally { vi.unstubAllEnvs() } })
+  const { task, grant } = h.prepare([step])
+  const detail = () => h.engine.taskGroup(task.id, task.owner)
+  h.effects.start()
+  await h.effects.idle()
+  const blocked = detail()
+  expect(blocked.task.stage).toBe('waiting_input')
+  expect(blocked.grant).toEqual(grant)
+  const message = controller.message(task.id, { text: '请核查受阻原因' }, deliveryIdentity())
+  await h.effects.idle()
+  const after = detail()
+  const response = after.events.filter(e => e.type.startsWith('conversation.') && e.data.id === message.id).at(-1)?.data
+  expect.soft(blocked.task.reply, JSON.stringify(blocked.events.find(e => e.type === 'orchestrator.notice_failed'))).toContain('敏感内容')
+  expect.soft(response).toMatchObject({ state: 'replied', reply: expect.stringContaining('敏感内容') })
+  for (const key of ['forwarded', 'control', 'invited_meeting_id']) expect(response).not.toHaveProperty(key)
+  expect(after).toMatchObject({ task: blocked.task, grant, work_items: blocked.work_items, approvals: blocked.approvals })
+  expect(after.events.filter(e => e.type === 'orchestrator.message').map(e => e.data.action ?? null)).toEqual([null])
+  expect(JSON.stringify(after.events)).not.toMatch(/private-test-marker|orchestrator\.reconsider|orchestrator\.notice_failed/)
+  expect(worker).toHaveBeenCalledOnce()
+  expect(correction).not.toHaveBeenCalled()
+  expect(purposes).toEqual(['result', 'task_message'])
+  for (const purpose of purposes) {
+    expect(readFileSync(resolve(h.directory, purpose, 'permission.txt'), 'utf8')).toBe('reject')
+    expect(readFileSync(resolve(h.directory, purpose, 'prompts.jsonl'), 'utf8').trim().split('\n')).toHaveLength(1)
+  }
+}, 25000)
 
 it('transports a final delivery decision through the real host and a scripted ACP process in the same turn', async () => {
   const h = deliveryHost(finishedWorker)

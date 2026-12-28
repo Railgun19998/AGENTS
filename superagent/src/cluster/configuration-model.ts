@@ -89,6 +89,8 @@ export interface ReasoningConfiguration { runtime: RuntimeConfiguration; agent: 
   /** Host routing of complete assistant messages only. Never inspect thought, progress or tool streams. */
   wait_for_peer?: () => Promise<void>
   on_peer_text?: (text: string, thread: string, message?: string) => boolean
+  /** Local query in the active API tool loop. Never exposed as a project tool. */
+  list_task_members?: (thread: string, turn: string) => { step_id: string; agent_id: string; name: string; title: string; state: string; contactable: boolean }[]
   on_progress?: (update: import('./progress-broadcast.ts').ProgressUpdate) => void
   /** Host-only display observer for the effective model and ends of public thought segments. */
   on_thought_boundary?: (model?: string) => void

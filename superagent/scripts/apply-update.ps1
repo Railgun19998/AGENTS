@@ -59,6 +59,125 @@ function Test-AllowedPatchEntry {
     return $false
 }
 
+function Assert-InstallPath([string]$Path) {
+    # The package must never write through a junction, including one inside scripts/ or prompts/.
+    $cursor = [IO.Path]::GetFullPath($Path)
+    if (!$cursor.StartsWith($projectRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Path outside the AGENTS installation: $cursor"
+    }
+    while ($cursor -ne $projectRoot) {
+        if ([IO.File]::Exists($cursor) -or [IO.Directory]::Exists($cursor)) {
+            if ([IO.File]::GetAttributes($cursor) -band [IO.FileAttributes]::ReparsePoint) {
+                throw "Refused redirected update path: $cursor"
+            }
+        }
+        $cursor = [IO.Path]::GetDirectoryName($cursor)
+    }
+}
+
+function Clear-UpdateStaging {
+    # Only this run's generated subdirectory. Leave the backup and failed recovery evidence alone.
+    if ($runId -match '^[a-f0-9-]{36}$' -and $targetVersion -match '^\d+\.\d+\.\d+$' -and
+        $stagingDir -eq (Join-Path $updatesDir "staging\$targetVersion-$runId")) {
+        try {
+            Assert-InstallPath $stagingDir
+            [IO.Directory]::Delete($stagingDir, $true)
+        } catch { [Console]::Error.WriteLine("Could not clear staging: $($_.Exception.Message)") }
+    }
+}
+
+function Assert-FullPackage {
+    $sa = Join-Path $extractDir 'superagent'
+    $app = Join-Path $sa '.local-cluster\app'
+    foreach ($file in @('package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'scripts\start-local.ps1',
+            'scripts\stop-local.ps1', 'scripts\apply-update.ps1', '.local-cluster\app\build-manifest.json')) {
+        if (![IO.File]::Exists((Join-Path $sa $file))) { throw "Missing Windows package entry: $file" }
+    }
+    $pkg = [IO.File]::ReadAllText((Join-Path $sa 'package.json')) | ConvertFrom-Json
+    $build = [IO.File]::ReadAllText((Join-Path $app 'build-manifest.json')) | ConvertFrom-Json
+    if ($pkg.name -cne 'dsh-superagent' -or $pkg.version -ne $targetVersion -or
+        $build.schema -ne 1 -or $build.version -ne $targetVersion) { throw 'Windows build version mismatch.' }
+    $lock = (Get-FileHash -LiteralPath (Join-Path $sa 'pnpm-lock.yaml') -Algorithm SHA256).Hash
+    if ($lock -ne $job.lockfile_sha256) { throw 'Windows dependency lockfile mismatch.' }
+    $nodeExe = Join-Path $extractDir 'runtime\node.exe'
+    if (![IO.File]::Exists($nodeExe) -or ![IO.Directory]::Exists((Join-Path $sa 'node_modules')) -or
+        [Diagnostics.FileVersionInfo]::GetVersionInfo($nodeExe).FileMajorPart -ne [int]$job.runtime_major) {
+        throw 'Windows runtime or dependencies missing or incompatible.'
+    }
+    $entries = @($build.files.PSObject.Properties)
+    if ([IO.Directory]::GetFiles($app).Length -ne $entries.Count + 1) { throw 'Windows build file set mismatch.' }
+    foreach ($name in @('local-host.js','local-ui.js','document-worker.js','dsh-worker.js','pdf-worker.js')) {
+        if (!$build.files.$name) { throw "Missing application entry: $name" }
+    }
+    foreach ($file in $entries) {
+        if ($file.Name -notmatch '^[\w-][\w.-]*$' -or $file.Name -eq 'build-manifest.json' -or
+            (Get-FileHash -LiteralPath (Join-Path $app $file.Name) -Algorithm SHA256).Hash -ne $file.Value) {
+            throw "Invalid application entry: $($file.Name)"
+        }
+        if ($file.Name -in @('local-host.js', 'local-ui.js')) {
+            $reader = [IO.File]::OpenText((Join-Path $app $file.Name))
+            try {
+                if ($reader.ReadLine().Trim() -cne "/* AGENTS build $targetVersion */") { throw 'Application build banner mismatch.' }
+            } finally { $reader.Dispose() }
+        }
+    }
+}
+
+function Expand-UpdateArchive {
+    $archive = [IO.Compression.ZipFile]::OpenRead($patchZip)
+    try {
+        $prefix = "AGENTS-ver$targetVersion-windows-x64/"
+        $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $buffer = [byte[]]::new(131072)
+        $length = 0L
+        if ($archive.Entries.Count -gt 100000) { throw 'Too many update entries.' }
+        foreach ($entry in $archive.Entries) {
+            $rel = $entry.FullName
+            if ($rel -match '[\\:*?"<>|\x00-\x1f]|(^|/)[^/]*[. ](/|$)|(^|/)(con|prn|aux|nul|com\d|lpt\d)(\.|/|$)|^/|//' -or
+                ($entry.ExternalAttributes -band 0x400) -or (($entry.ExternalAttributes -shr 16) -band 0xf000) -eq 0xa000) {
+                throw "Invalid update entry: $rel"
+            }
+            if ($full) {
+                if (!$rel.StartsWith($prefix, [StringComparison]::Ordinal)) { throw 'Unexpected Windows package root.' }
+                $rel = $rel.Substring($prefix.Length)
+            }
+            if (!$rel -or $rel.EndsWith('/')) { continue }
+            if (!$seen.Add($rel)) { throw "Duplicate update entry: $rel" }
+            $bulk = $full -and $rel -cmatch '^(runtime/|superagent/node_modules/).+'
+            if ($bulk) {
+                if ($rel -match '(^|/)(\.env(\.|/|$)|\.local-cluster(/|$)|\.git(/|$))') { throw "Invalid dependency entry: $rel" }
+            } elseif (!($full -and $rel -cmatch '^superagent/pnpm-(lock|workspace)\.yaml$') -and !(Test-AllowedPatchEntry $rel)) {
+                throw "Refused disallowed patch entry: $rel"
+            }
+            $length += $entry.Length
+            if ($length -gt 3GB -or $entry.Length -gt 1GB) { throw 'Update archive is too large to unpack.' }
+            $path = $rel.Replace('/', '\')
+            $dest = [IO.Path]::GetFullPath([IO.Path]::Combine($extractDir, $path))
+            if (!$dest.StartsWith($extractDir + '\', [StringComparison]::OrdinalIgnoreCase)) { throw "Invalid path: $rel" }
+            # Use .NET paths, including for the long dependency paths inside the staging directory.
+            $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest))
+            $inputStream = $entry.Open()
+            try {
+                $outputStream = [IO.File]::Open($dest, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+                try {
+                    while (($read = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                        if ($outputStream.Position + $read -gt $entry.Length) { throw "Invalid expanded size: $rel" }
+                        $outputStream.Write($buffer, 0, $read)
+                    }
+                    if ($outputStream.Position -ne $entry.Length) { throw "Truncated update entry: $rel" }
+                } finally { $outputStream.Dispose() }
+            } finally { $inputStream.Dispose() }
+            if (!$bulk) {
+                if ($rel -match '~[0-9]') { throw "Invalid short path in update: $rel" }
+                Assert-InstallPath ([IO.Path]::Combine($projectRoot, $path))
+                $extractedEntries.Add($rel)
+            }
+        }
+    } finally { $archive.Dispose() }
+    if ($extractedEntries.Count -eq 0) { throw 'Update archive contains no installable files.' }
+    if ($full) { Assert-FullPackage }
+}
+
 function Test-PortOpen {
     param([int]$Port)
     $client = New-Object System.Net.Sockets.TcpClient
@@ -110,7 +229,9 @@ function Assert-RunningVersion {
             if ($resp.StatusCode -eq 200) {
                 $body = $resp.Content | ConvertFrom-Json
                 if ((Normalize-Version ([string]$body.current_version)) -eq $ExpectedVersion -and
-                    (!$runId -or $body.last_update.run_id -eq $runId)) { return }
+                    (!$runId -or $body.last_update.run_id -eq $runId) -and
+                    (!$full -or $ExpectedVersion -ne $targetVersion -or
+                        ($body.runtime_major -eq $job.runtime_major -and $body.lockfile_sha256 -eq $job.lockfile_sha256))) { return }
             }
         } catch {}
         Start-Sleep -Milliseconds 500
@@ -151,6 +272,7 @@ function Write-UpdateStatus {
     if ($ErrorText) { $payload.error = $ErrorText }
     if ($BackupDir) { $payload.backup_dir = $BackupDir }
     if ($runId) { $payload.run_id = $runId }
+    if ($full) { $payload.mode = 'full' }
     Write-JsonFile -Path $StatusFile -Data $payload
 }
 
@@ -159,6 +281,7 @@ if (-not (Test-Path -LiteralPath $JobFile -PathType Leaf)) {
 }
 
 $job = [System.IO.File]::ReadAllText($JobFile, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+$full = $job.mode -eq 'full'
 $port = [int]$job.port
 $projectRoot = [System.IO.Path]::GetFullPath([string]$job.project_root)
 $superagentDir = [System.IO.Path]::GetFullPath([string]$job.superagent_dir)
@@ -185,6 +308,9 @@ $modified = $false
 $canRestartOriginal = $false
 $launchId = [guid]::NewGuid().ToString()
 $addedFiles = New-Object System.Collections.Generic.List[string]
+$movedDirectories = New-Object System.Collections.Generic.List[string]
+$dbNames = @('orchestrator.sqlite', 'orchestrator.sqlite-wal', 'orchestrator.sqlite-shm')
+$lease = $null
 $backedUpApp = $false
 
 try {
@@ -195,47 +321,43 @@ try {
     }
 
     if ($job.schema -ge 2 -and !$runId) { throw 'Missing update run ID.' }
+    if ($job.mode -and $job.mode -notin @('patch','full')) { throw 'Unsupported update mode.' }
+    if ($full) {
+        if (!$runId -or $job.schema -ne 2 -or $targetVersion -notmatch '^\d+\.\d+\.\d+$' -or
+            $job.lockfile_sha256 -notmatch '^[a-f0-9]{64}$' -or [int]$job.runtime_major -lt 1 -or
+            $superagentDir -ne (Join-Path $projectRoot 'superagent') -or
+            ![IO.File]::Exists((Join-Path $projectRoot 'runtime\node.exe')) -or
+            ![IO.Directory]::Exists((Join-Path $superagentDir 'node_modules')) -or
+            [IO.Directory]::Exists((Join-Path $superagentDir 'src'))) { throw 'Expected a packaged Windows installation.' }
+        foreach ($rel in @('runtime', 'superagent\node_modules', 'superagent\.local-cluster\app', 'superagent\.local-cluster\updates')) {
+            $managed = Join-Path $projectRoot $rel
+            Assert-InstallPath $managed
+            if (($dataDir.TrimEnd('\') + '\').StartsWith($managed + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                throw 'Data directory overlaps a directory replaced by the update.'
+            }
+        }
+    }
+    Assert-InstallPath $stagingDir
+    Assert-InstallPath $backupDir
+    if ($updatesDir -ne (Join-Path $superagentDir '.local-cluster\updates') -or
+        !($stagingDir + '\').StartsWith($updatesDir + '\staging\', [StringComparison]::OrdinalIgnoreCase) -or
+        !$backupDir.StartsWith($updatesDir + '\backups\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Invalid update staging or backup directory.'
+    }
     if (-not (Test-Path -LiteralPath $patchZip -PathType Leaf)) {
-        throw "Patch archive missing: $patchZip"
+        throw "Update archive missing: $patchZip"
     }
     $actualHash = (Get-FileHash -LiteralPath $patchZip -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actualHash -ne $expectedHash) {
-        throw "Patch SHA-256 mismatch (expected $expectedHash, got $actualHash)."
+        throw "Update SHA-256 mismatch (expected $expectedHash, got $actualHash)."
     }
 
     $extractDir = Join-Path $stagingDir 'extracted'
-    if (Test-Path -LiteralPath $extractDir) {
-        Remove-Item -LiteralPath $extractDir -Recurse -Force
-    }
-    New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
+    if (Test-Path -LiteralPath $extractDir) { throw 'Update extraction directory is not empty.' }
+    $null = [IO.Directory]::CreateDirectory($extractDir)
 
     $extractedEntries = New-Object System.Collections.Generic.List[string]
-    $archive = [System.IO.Compression.ZipFile]::OpenRead($patchZip)
-    try {
-        foreach ($entry in $archive.Entries) {
-            $rel = $entry.FullName.Replace('\', '/')
-            if ($rel.EndsWith('/')) { continue }
-            if (-not (Test-AllowedPatchEntry $rel)) {
-                throw "Refused disallowed patch entry: $rel"
-            }
-            $dest = [System.IO.Path]::GetFullPath((Join-Path $extractDir ($rel -replace '/', '\')))
-            if (-not $dest.StartsWith($extractDir + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
-                throw "Path traversal detected in patch entry: $rel"
-            }
-            $destParent = Split-Path -Parent $dest
-            if (-not (Test-Path -LiteralPath $destParent)) {
-                New-Item -ItemType Directory -Path $destParent -Force | Out-Null
-            }
-            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dest, $true)
-            $extractedEntries.Add($rel)
-        }
-    } finally {
-        $archive.Dispose()
-    }
-
-    if ($extractedEntries.Count -eq 0) {
-        throw 'Patch archive contains no installable files.'
-    }
+    Expand-UpdateArchive
 
     if ($runId) {
         if (-not (Test-Path -LiteralPath $startScript -PathType Leaf)) { throw 'Missing host launcher.' }
@@ -274,14 +396,20 @@ try {
         throw "Port $port is occupied after shutdown. The running host and installation were left untouched."
     }
 
-    Write-UpdateStatus -StatusFile $statusFile -State 'installing' -FromVersion $fromVersion -TargetVersion $targetVersion -Message 'Backing up data and installing patch files.'
+    Write-UpdateStatus -StatusFile $statusFile -State 'installing' -FromVersion $fromVersion -TargetVersion $targetVersion -Message 'Backing up data and installing update files.'
 
+    if ($full) {
+        # Do not touch SQLite while another instance owns this data directory on any port.
+        $lease = [IO.File]::Open((Join-Path $dataDir 'local-host.lock'), 'Open', 'ReadWrite', 'None')
+        if (Test-Path -LiteralPath $backupDir) { throw 'Windows update backup already exists.' }
+        if (![IO.File]::Exists((Join-Path $dataDir 'orchestrator.sqlite'))) { throw 'Cannot back up missing application database.' }
+    }
     $backupDataDir = Join-Path $backupDir 'data'
     $backupFilesDir = Join-Path $backupDir 'files'
     New-Item -ItemType Directory -Path $backupDataDir -Force | Out-Null
     New-Item -ItemType Directory -Path $backupFilesDir -Force | Out-Null
 
-    foreach ($dbName in @('orchestrator.sqlite', 'orchestrator.sqlite-wal', 'orchestrator.sqlite-shm')) {
+    foreach ($dbName in $dbNames) {
         $dbFile = Join-Path $dataDir $dbName
         if (Test-Path -LiteralPath $dbFile -PathType Leaf) {
             Copy-Item -LiteralPath $dbFile -Destination (Join-Path $backupDataDir $dbName) -Force
@@ -296,7 +424,7 @@ try {
         }
     }
 
-    if ($hasAppFiles -and (Test-Path -LiteralPath $appDir -PathType Container)) {
+    if (!$full -and $hasAppFiles -and (Test-Path -LiteralPath $appDir -PathType Container)) {
         $appBackup = Join-Path $backupFilesDir 'superagent\.local-cluster\app'
         New-Item -ItemType Directory -Path (Split-Path -Parent $appBackup) -Force | Out-Null
         Copy-Item -LiteralPath $appDir -Destination $appBackup -Recurse -Force
@@ -322,7 +450,18 @@ try {
     $modified = $true
     $hasBundledRuntime = Test-Path -LiteralPath (Join-Path $projectRoot 'runtime\node.exe') -PathType Leaf
 
-    if ($hasAppFiles) {
+    if ($full) {
+        # Rename each tree on the same volume. Never merge old and new dependency files.
+        $bundleBackup = Join-Path $backupDir 'bundle'
+        foreach ($rel in @('runtime', 'superagent\node_modules', 'superagent\.local-cluster\app')) {
+            $target = Join-Path $projectRoot $rel
+            $old = Join-Path $bundleBackup $rel
+            $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($old))
+            [IO.Directory]::Move($target, $old)
+            $movedDirectories.Add($rel)
+            [IO.Directory]::Move((Join-Path $extractDir $rel), $target)
+        }
+    } elseif ($hasAppFiles) {
         if (Test-Path -LiteralPath $appDir -PathType Container) {
             Get-ChildItem -LiteralPath $appDir -File -ErrorAction SilentlyContinue | Remove-Item -Force
         } else {
@@ -331,6 +470,7 @@ try {
     }
 
     foreach ($rel in $extractedEntries) {
+        if ($full -and $rel.StartsWith('superagent/.local-cluster/app/')) { continue }
         $winRel = $rel -replace '/', '\'
         $src = Join-Path $extractDir $winRel
         $dst = Join-Path $projectRoot $winRel
@@ -355,20 +495,20 @@ try {
     if ($hasBundledRuntime) {
         $env:PATH = (Join-Path $projectRoot 'runtime') + ';' + $env:PATH
     }
+    if ($lease) { $lease.Dispose(); $lease = $null }
     Start-UpdateHost -Label 'New version' -LaunchId $launchId
     Assert-RunningVersion -Port $port -ExpectedVersion $targetVersion
 
     Write-UpdateStatus -StatusFile $statusFile -State 'succeeded' -FromVersion $fromVersion -TargetVersion $targetVersion -Message "Updated to ver$targetVersion" -BackupDir $backupDir
 
+    Clear-UpdateStaging
     try {
-        if (Test-Path -LiteralPath $stagingDir) {
-            Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
-        }
         $backupsRoot = Join-Path $updatesDir 'backups'
         if (Test-Path -LiteralPath $backupsRoot -PathType Container) {
-            $oldBackups = Get-ChildItem -LiteralPath $backupsRoot -Directory | Sort-Object LastWriteTime -Descending | Select-Object -Skip 3
+            $oldBackups = Get-ChildItem -LiteralPath $backupsRoot -Directory | Where-Object { $_.Name -match '^\d+\.\d+\.\d+-\d{13}$' } | Sort-Object LastWriteTime -Descending | Select-Object -Skip 3
             foreach ($old in $oldBackups) {
-                Remove-Item -LiteralPath $old.FullName -Recurse -Force -ErrorAction SilentlyContinue
+                Assert-InstallPath $old.FullName
+                [IO.Directory]::Delete($old.FullName, $true)
             }
         }
     } catch {}
@@ -381,6 +521,28 @@ try {
     } elseif ($modified) {
         try {
             Stop-UpdateCandidate -Port $port -Entrypoint $entrypoint -DataDirectory $dataDir -LaunchId $launchId
+            if ($full) {
+                if (!$lease) {
+                    $lease = [IO.File]::Open((Join-Path $dataDir 'local-host.lock'), 'Open', 'ReadWrite', 'None')
+                    # A failed candidate may already have migrated SQLite or created WAL/SHM files.
+                    foreach ($dbName in $dbNames) {
+                        $dbFile = Join-Path $dataDir $dbName
+                        $saved = Join-Path $backupDataDir $dbName
+                        if ([IO.File]::Exists($saved)) {
+                            [IO.File]::Copy($saved, $dbFile, $true)
+                        } elseif ($dbName -ne 'orchestrator.sqlite') {
+                            [IO.File]::Delete($dbFile)
+                        }
+                    }
+                }
+                foreach ($rel in $movedDirectories) {
+                    $target = Join-Path $projectRoot $rel
+                    if ([IO.Directory]::Exists($target)) {
+                        [IO.Directory]::Move($target, (Join-Path $extractDir $rel))
+                    }
+                    [IO.Directory]::Move((Join-Path $bundleBackup $rel), $target)
+                }
+            }
             foreach ($added in $addedFiles) {
                 if (Test-Path -LiteralPath $added -PathType Leaf) {
                     Remove-Item -LiteralPath $added -Force -ErrorAction SilentlyContinue
@@ -415,9 +577,11 @@ try {
                 $env:PATH = (Join-Path $projectRoot 'runtime') + ';' + $env:PATH
             }
             Write-UpdateStatus -StatusFile $statusFile -State 'verifying' -FromVersion $fromVersion -TargetVersion $targetVersion -Message 'Verifying restored host.' -ErrorText $failureMessage -BackupDir $backupDir
+            if ($lease) { $lease.Dispose(); $lease = $null }
             Start-UpdateHost -Label 'Restored version' -LaunchId ([guid]::NewGuid().ToString())
             Assert-RunningVersion -Port $port -ExpectedVersion $fromVersion
             Write-UpdateStatus -StatusFile $statusFile -State 'rolled_back' -FromVersion $fromVersion -TargetVersion $targetVersion -ErrorText "Update failed and rolled back to ver$($fromVersion): $failureMessage" -BackupDir $backupDir
+            if ($full) { Clear-UpdateStaging }
         } catch {
             Write-UpdateStatus -StatusFile $statusFile -State 'failed' -FromVersion $fromVersion -TargetVersion $targetVersion -ErrorText "Update failed and rollback errored: $failureMessage / $($_.Exception.Message)" -BackupDir $backupDir
         }
@@ -428,6 +592,7 @@ try {
             if (Test-Path -LiteralPath (Join-Path $projectRoot 'runtime\node.exe') -PathType Leaf) {
                 $env:PATH = (Join-Path $projectRoot 'runtime') + ';' + $env:PATH
             }
+            if ($lease) { $lease.Dispose(); $lease = $null }
             Start-UpdateHost -Label 'Original version' -LaunchId ([guid]::NewGuid().ToString())
             Assert-RunningVersion -Port $port -ExpectedVersion $fromVersion
             $detail = "Original host ver$fromVersion restarted and verified."
@@ -440,6 +605,7 @@ try {
     }
     exit 1
 } finally {
+    if ($lease) { $lease.Dispose() }
     if ($locked) { $mutex.ReleaseMutex() }
     $mutex.Dispose()
 }

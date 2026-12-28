@@ -66,6 +66,19 @@ const assets = new LocalAssets(resolve(root, 'app'))
 const instance = { pid: process.pid, port, entrypoint: fileURLToPath(import.meta.url), data_dir: dataDir,
   nonce: randomUUID(), update_run: process.env.CLUSTER_LOCAL_UPDATE_RUN }
 delete process.env.CLUSTER_LOCAL_UPDATE_RUN
+// A full-package rollback restores SQLite. Do not accept new user writes or QQ messages
+// between the candidate first answering HTTP and the updater committing this run.
+const startupUpdate = instance.update_run ? updater.status().last_update : undefined
+let verifyingBundle = startupUpdate?.mode === 'full' && startupUpdate.state === 'verifying'
+  && startupUpdate.target_version === __AGENTS_BUILD_VERSION__
+function canAcceptInput() {
+  if (verifyingBundle) {
+    const receipt = updater.status().last_update
+    if (receipt?.state !== 'succeeded' || receipt.run_id !== startupUpdate?.run_id) return false
+    verifyingBundle = false
+  }
+  return true
+}
 const favicon = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" rx="6" fill="#005fb8"/><svg x="4" y="4" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v14H4zM8 10l3 2-3 2M13 15h3"/></svg></svg>')
 const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>AGENTS</title><link rel="icon" type="image/svg+xml" href="${favicon}"></head><body><div id="root"></div><script type="module" src="/local-ui.js"></script></body></html>`
 server.on('request', (req, res) => {
@@ -94,6 +107,10 @@ server.on('request', (req, res) => {
   }
   if (path.startsWith('/orchestrator/')) {
     if (req.method === 'GET') void handle(req, res)
+    else if (!canAcceptInput()) {
+      res.writeHead(503, { 'content-type': 'application/json; charset=utf-8', 'retry-after': '2' })
+      res.end(JSON.stringify({ error: '正在验证完整包，请等待升级成功后再提交。' }))
+    }
     else {
       pendingWrites++
       void handle(req, res).finally(() => { pendingWrites-- })
@@ -140,7 +157,15 @@ const stop = (updating = false) => {
 stopHost = stop
 server.on('error', error => { console.error(error.message); process.exitCode = 1; stop() })
 process.once('SIGINT', () => stop()); process.once('SIGTERM', () => stop())
-qq.start()
+if (!verifyingBundle) qq.start()
+else {
+  const ready = setInterval(() => {
+    if (!stopping && !canAcceptInput()) return
+    clearInterval(ready)
+    if (!stopping) qq.start()
+  }, 500)
+  ready.unref()
+}
 updateStartupTimer = setTimeout(() => { void updater.check(true).catch(() => {}) }, 5000)
 updateStartupTimer.unref()
 updateIntervalTimer = setInterval(() => { void updater.check(true).catch(() => {}) }, 6 * 60 * 60 * 1000)

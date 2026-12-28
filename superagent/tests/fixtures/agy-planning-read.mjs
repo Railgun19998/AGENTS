@@ -161,7 +161,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         continue
       }
       assert.equal(prior, undefined, 'host unexpectedly sent a second prompt')
-      if (scenario === 'unexpected-command-approval') permission(99, { ...unexpected, status: 'pending' })
+      if (scenario === 'unexpected-command-approval' || scenario === 'denied-command') permission(99, { ...unexpected, status: 'pending' })
       else if (scenario === 'unexpected-command-receipt')
         update({ ...unexpected, sessionUpdate: 'tool_call', status: 'in_progress' })
       else if (scenario === 'million' || scenario === 'budget') begin(calls.slice(0,1),100)
@@ -170,6 +170,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       const option = result.outcome.optionId
       writeFileSync(join(base, 'permission.txt'), option ?? 'cancelled', { flag: 'wx' })
       assert.equal(option, 'reject')
+      if (scenario === 'denied-command') {
+        send({ id: prompt, result: { stopReason: 'end_turn' } })
+        continue
+      }
       // A forged result cannot turn a refused command into evidence.
       update({ ...unexpected, sessionUpdate: 'tool_call_update', status: 'completed',
         rawOutput: { exit_code: 0, output: 'PRIVATE-LINE-27' } })

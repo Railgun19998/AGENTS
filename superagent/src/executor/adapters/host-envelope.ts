@@ -3,6 +3,15 @@ type Schema = Record<string, any>
 const hostEnvelope = Symbol('agents-host-envelope-v1')
 type Envelope = Schema & { [hostEnvelope]?: true }
 export function isHostEnvelope(schema: Schema): boolean { return (schema as Envelope)[hostEnvelope] === true }
+/** The attachment wrapper may require empty notes even for an otherwise standalone peer action. */
+export function standalonePeerAction(schema: Schema, output: unknown) {
+  if (!output || typeof output !== 'object') return false
+  if (!('response' in output)) return !schema.required?.includes('attachment_notes') && Object.keys(output).length === 1
+  if (!output.response || typeof output.response !== 'object' || Object.keys(output.response).length !== 1) return false
+  if (!schema.required?.includes('attachment_notes')) return Object.keys(output).length === 1
+  return isHostEnvelope(schema) && Object.keys(output).length === 2 && 'attachment_notes' in output &&
+    Array.isArray(output.attachment_notes) && output.attachment_notes.length === 0
+}
 /** Register only schemas constructed by the host, never a schema inferred from a business field name. */
 export function markHostEnvelope<T extends Schema>(schema: T): T {
   return Object.assign(schema, { [hostEnvelope]: true as const })

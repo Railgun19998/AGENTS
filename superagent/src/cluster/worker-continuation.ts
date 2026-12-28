@@ -5,6 +5,7 @@ import { recordedInputs, receivedVersion, revisionParent } from './delivery.ts'
 import type { Store } from '../app/store.ts'
 import type { Assignment, Ticket } from '../core/model.ts'
 import { currentEvidence, currentTicket, sameWorkItem, ticketPlan } from './continuity.ts'
+import { reportedBlock } from './branch-scheduling.ts'
 import { digest } from './engine.ts'
 import { independentVerification, isApiRuntime, writePaths, type ExecutionEnvelope, type PlanRevision, type PlanStep, type TaskGroup } from './model.ts'
 import { executionBoundary } from './plan-revision.ts'
@@ -132,6 +133,7 @@ export function continuationIssue(store: Store, group: TaskGroup, plan: PlanRevi
   if (!attempt) return '原工作项尚无会话。'
   const checked = inspectHistory(store, group, plan, envelope, step, source, attempt, preview)
   if (typeof checked === 'string') return checked
+  if (preview && !source.ended && reportedBlock(source, id => store.get('native-recovery:' + id))) return
   if (source.ended?.outcome !== 'completed' || attempt.state !== 'ended' || attempt.native?.state !== 'completed' ||
       attempt.report?.state !== 'ready') return '原工作项尚未确认完成。'
 }
@@ -178,8 +180,15 @@ export function priorWorker(store: Store, group: TaskGroup, plan: PlanRevision, 
   if (!id || group.ticket_ids.includes(id) || action?.session === 'new') return
   const ticket = store.tickets.get(id), attempt = ticket?.assignments.at(-1)
   if (!ticket || !sameWorkItem(origin, step.id, ticket, key => store.cluster.plans.get(key)) ||
-    ticket.ended?.outcome !== 'completed' || !attempt || attempt.state !== 'ended' ||
-    attempt.report?.state !== 'ready' || attempt.native?.state !== 'completed') return
+    !attempt || attempt.state !== 'ended') return
+  // The revision stops the old open ticket. A ticket already stopped when the
+  // revision was proposed (e.g. cancellation) is never a continuation source.
+  const returned = ticket.ended?.outcome === 'stopped' &&
+    origin.baseline?.some(row => row.step_id === step.id && row.ticket_id === id &&
+      !row.outcome && row.attempts === ticket.assignments.length) &&
+    reportedBlock(ticket, key => store.get('native-recovery:' + key))
+  if (!returned && (ticket.ended?.outcome !== 'completed' || attempt.report?.state !== 'ready' ||
+    attempt.native?.state !== 'completed')) return
   const binding = compatible(store, group, plan, envelope, step, ticket, attempt)
   if (binding) return { ticket, attempt, binding }
 }
@@ -244,7 +253,7 @@ export function previousWorkerBinding(store: Store, scope: string, role: string,
     if (!origin || origin.revoked_at || origin.task_group_id !== group.id || plan.inherited_tickets?.[step.id] !== ticket.id) return
   }
   return { attempt: attempt.id, scope,
-    completed: binding.native.state === 'completed', effectivePlan: binding.previous.effective_plan, authorization: {
+    completed: source.id !== ticket.id || binding.native.state === 'completed', effectivePlan: binding.previous.effective_plan, authorization: {
     valid: true, task_id: group.id, ticket_id: source.id, plan_hash: binding.oldPlan.hash,
     envelope_hash: binding.oldScope.hash, grant_id: binding.oldGrant.id } }
 }

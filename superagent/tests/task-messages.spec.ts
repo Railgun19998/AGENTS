@@ -293,6 +293,7 @@ it.each(['fresh', 'question', 'original'] as const)('checks the original queue v
   expect(context.resume_unavailable?.code).toBe('fresh_message_stale')
   expect(context.explicit_resume).toBeUndefined()
   expect(context.available_controls).not.toContain('resume')
+  expect(context.available_controls).not.toContain('rework_steps')
   expect(JSON.stringify(schema)).not.toContain('"resume"')
   expect(submit).not.toHaveBeenCalled()
   expect(worker).toHaveBeenCalledTimes(2)

@@ -6,7 +6,7 @@ import type { Store } from '../app/store.ts'
 import type { Engine } from '../core/engine.ts'
 import type { Assignment, Ticket } from '../core/model.ts'
 import type { LiveTurn, Reasoner } from '../executor/adapters/codex-reasoner.ts'
-import { extendHostEnvelope } from '../executor/adapters/host-envelope.ts'
+import { extendHostEnvelope, standalonePeerAction } from '../executor/adapters/host-envelope.ts'
 import type { ReasoningConfiguration } from './configuration-model.ts'
 import { isApiRuntime, type ExecutionEnvelope, type PlanStep, type TaskGroup } from './model.ts'
 import { digest } from './engine.ts'
@@ -15,9 +15,29 @@ import { NativeSessionUnavailable } from '../executor/adapters/native-session.ts
 import { retainedPeerBinding, workerExecution } from './worker-continuation.ts'
 import { admitQuestion, invalidQuestion, peerBudget, PeerSlots, INVALID_LIMIT } from './peer-limits.ts'
 import { readCollaborationSettings } from './collaboration-settings.ts'
+import { currentTicket } from './continuity.ts'
+import { workItemState } from './participants.ts'
 
-export const peerProtocol = '技术疑问先查交接，仍缺信息可在本任务单独发中间消息“@成员·工作项名 问题？”或“@step_id 问题？”。答疑期间不得转问。答复仅供参考，不能授权、派工、变更范围或代替独立验收。'
+const lookupProtocol = '需要确认本任务分工时单独提交 {"response":{"action":"list_task_members"}}，按返回的 task_members 中 contactable 判断当前能否联系。'
+export const peerProtocol = '技术疑问先查交接，仍缺信息可直接咨询本任务成员。' + lookupProtocol +
+  '已知目标可直接单独发中间消息“@step_id 问题？”或“@成员·工作项名 问题？”。答疑期间不得转问。名单和答复仅供参考，不能授权、派工、变更范围或代替独立验收。'
 const agyQuestion = '需咨询时优先单独提交 {"response":{"message":"@step_id 技术问题？"}}，将 step_id 替换为目标步骤编号。收到 peer_note 后继续原任务。写在 blocked、summary 或最终报告中的问题不会发送。'
+const lookupAction = { type: 'object', properties: { action: { type: 'string', const: 'list_task_members' } },
+  additionalProperties: false, required: ['action'] }
+const messageAction = { type: 'object', properties: { message: { type: 'string', maxLength: 2000 } },
+  additionalProperties: false, required: ['message'] }
+const lookupLimit = 8
+
+// DSH records step/start before the final assistant/message in the same session.
+function sameLookupTurn(runtime: string, thread: string, started: string | undefined, result: string) {
+  if (!started || started === result) return true
+  if (runtime !== 'dsh') return false
+  const sequence = (id: string) => {
+    const suffix = id.startsWith(thread + ':') && id.slice(thread.length + 1)
+    return suffix && /^\d+$/.test(suffix) ? Number(suffix) : NaN
+  }
+  return sequence(result) > sequence(started)
+}
 
 export interface PeerMember {
   group: TaskGroup; envelope: ExecutionEnvelope; ticket: Ticket; attempt: Assignment
@@ -35,7 +55,7 @@ interface Pending {
 interface Options {
   authorize(ticket: Ticket): ReturnType<Engine['authorizePeerQuestion']>
   answer: PeerRequest
-  clean(text: string): string
+  clean(value: unknown): unknown
   enabled(): Set<string>
 }
 function describe(member: PeerMember) {
@@ -197,18 +217,56 @@ export class WorkerPeers {
     return reachable.has(source)
   }
 
+  private contactIssue(from: PeerMember, to: PeerMember, live: LiveTurn | undefined) {
+    const destination = to.attempt.native!
+    if (!to.ticket.ended ? !this.matches(to, live) || this.closing.has(live) : !destination.thread_id || !destination.turn_id)
+      return '成员暂无可核验的原会话或活动回合。'
+    if (to.ticket.ended) {
+      const receipt = this.store.get<{ thread: string; result: string }>('native-peer-receipt:' + to.attempt.id)
+      if (receipt?.thread === destination.thread_id && receipt?.result === 'unavailable') return unavailable
+      if (this.store.get('native-peer-pending:' + to.attempt.id) && !this.busy(to.group.id, destination.runtime, destination.thread_id))
+        return '上次答疑的操作结果待核实。'
+    }
+    if (this.hasCycle(from.attempt.id, to.attempt.id)) return '成员正等待你的答复，请先处理已有问题。'
+    if ([...this.pending.values()].some(p => p.to === from.attempt.id))
+      return '答疑期间不能转问其他成员，请先答复已有问题。'
+    if ([...this.routes.values()].some(r => r.to === to.attempt.id && r.from === from.attempt.id))
+      return '该成员尚未答复，请先等待。'
+  }
+
+  // A lookup describes approved work, including steps not yet dispatched. Only a
+  // freshly authorized peer can be contacted. Never send the underlying bindings.
+  private taskMembers(from: PeerMember, others: PeerMember[], canAsk: boolean) {
+    const { group, envelope } = from
+    const plan = group.plan_id && this.store.cluster.plans.get(group.plan_id)
+    if (!plan || group.plan_id !== plan.id || plan.task_group_id !== group.id || plan.hash !== envelope.plan_hash)
+      throw new Error('成员查询对应的计划已失效。')
+    const tickets = group.ticket_ids.map(id => this.store.tickets.get(id))
+      .filter(ticket => currentTicket(group, plan.hash, ticket))
+    const steps = [...plan.steps, ...tickets.flatMap(ticket => ticket.cluster.supplement?.step ?? [])]
+    const rows = steps.flatMap(step => {
+      const ticket = tickets.find(t => t.cluster.stepId === step.id)
+      const binding = ticket?.cluster.supplement?.binding ?? envelope.bindings?.find(b => b.step_id === step.id)
+      const agent = binding?.configuration.agent
+      if (!ticket || !agent || binding?.step_id !== step.id || agent.role !== step.role ||
+          ticket.cluster.role !== step.role || step.agent_id && step.agent_id !== agent.id) return []
+      const attempt = ticket.assignments.at(-1)
+      const target = others.find(m => m.ticket.id === ticket.id)
+      const contactable = canAsk && !!target && !this.contactIssue(from, target, this.turns.get(target.attempt.id))
+      return [{ step_id: step.id, agent_id: agent.id, name: agent.name, title: step.title,
+        state: attempt ? workItemState(group, ticket, attempt) : 'pending', contactable }]
+    })
+    // Resolve configured secrets once per snapshot, not once per field.
+    return this.options.clean(rows) as typeof rows
+  }
+
   private async exchange(id: string, from: PeerMember, to: PeerMember, question: string, signal: AbortSignal,
     sourceTurn: LiveTurn | undefined, denied: (reason: string) => string) {
     const active = !to.ticket.ended
     const live = active ? this.turns.get(to.attempt.id) : undefined
     const destination = to.attempt.native!
-    if (active ? !this.matches(to, live) || this.closing.has(live) : !destination.thread_id || !destination.turn_id)
-      return denied('成员暂无可核验的原会话或活动回合。')
-    if (this.hasCycle(from.attempt.id, to.attempt.id)) return denied('成员正等待你的答复，请先处理已有问题。')
-    if ([...this.pending.values()].some(p => p.to === from.attempt.id))
-      return denied('答疑期间不能转问其他成员，请先答复已有问题。')
-    if ([...this.routes.values()].some(r => r.to === to.attempt.id && r.from === from.attempt.id))
-      return denied('该成员尚未答复，请先等待。')
+    const issue = this.contactIssue(from, to, live)
+    if (issue) return denied(issue)
 
     const controller = new AbortController()
     const cancel = () => controller.abort()
@@ -253,7 +311,7 @@ export class WorkerPeers {
         ? this.deliver(live, from, to, id, prompt, check, replyTarget)
         : this.answer(to, id, prompt, work, check)])
       check()
-      const answer = this.options.clean(response)
+      const answer = String(this.options.clean(response))
       this.event('reply', to, from, id, answer, live ? 'active' : 'original')
       return { text: '@' + address(to) + ' 答复（仅供参考）' + answer, validate, settle: this.pending.get(id)?.settled.resolve }
     } catch (cause) {
@@ -318,6 +376,8 @@ export class WorkerPeers {
 
   wrap(ticketId: string, attemptId: string, adapter: Reasoner): Reasoner {
     const peers = this, owner = new AbortController()
+    // Bound repeated reads independently of questions, including re-entry after paging.
+    let lookups = 0
     if (this.channels.has(attemptId)) this.close(attemptId)
     this.channels.set(attemptId, owner)
     return { supportsSteering: adapter.supportsSteering, capabilities: adapter.capabilities,
@@ -333,13 +393,12 @@ export class WorkerPeers {
         const invocation = new AbortController()
         const work = AbortSignal.any([owner.signal, signal, invocation.signal])
         const snapshot = peerBudget(peers.store, attemptId)
-        const available = source.others.some(m => !m.ticket.ended ||
-          m.attempt.native!.thread_id && m.attempt.native!.turn_id)
         const runtime = configuration.agent.runtime, agy = runtime === 'antigravity_cli'
         const pinned = agy || runtime === 'claude_cli'
-        const fallback = available && !isApiRuntime(runtime) && (agy || snapshot.questions > 0 && adapter.capabilities?.intermediate !== 'native')
-          ? extendHostEnvelope(schema, [{ type: 'object', properties: { message: { type: 'string', maxLength: 2000 } },
-              additionalProperties: false, required: ['message'] }]) : undefined
+        const fallback = !isApiRuntime(runtime) && (agy || snapshot.questions > 0 && adapter.capabilities?.intermediate !== 'native')
+        const envelope = extendHostEnvelope(schema, fallback ? [lookupAction, messageAction] : [lookupAction])
+        const attachmentRule = envelope.schema.required.includes('attachment_notes')
+          ? '查询和定向消息均须在 response 同级保留空数组 attachment_notes，不同时提交附件笔记。' : ''
         const denied = (reason: string) => {
           if (!invalidQuestion(peers.store, attemptId)) throw new Error('无效成员消息已达上限。')
           return reason
@@ -351,6 +410,16 @@ export class WorkerPeers {
           if (!current || !sameSource(source.from, current.from)) throw new Error('提问工作项或授权已变化。')
           return current
         }
+        const lookupMembers = (thread: string, turn: string) => {
+          const current = currentSource(), origin = current.from.attempt.native!
+          if (!thread?.trim() || !turn?.trim() || origin.thread_id && origin.thread_id !== thread ||
+              !sameLookupTurn(runtime, thread, origin.turn_id, turn))
+            throw new Error('成员查询会话或回合不匹配。')
+          if (++lookups > lookupLimit) throw new Error('本次执行的成员查询次数已达上限。')
+          const budget = peerBudget(peers.store, attemptId)
+          source.others = current.others
+          return peers.taskMembers(current.from, current.others, budget.accepted.length < budget.questions)
+        }
         const ask = async (id: string, text: string, turn?: LiveTurn) => {
           const current = currentSource()
           if (!directMessage(text)) return denied('请单独发送一条定向技术问题。')
@@ -360,6 +429,8 @@ export class WorkerPeers {
               ? directed(text, m.step, m.config.agent) : undefined)
             return question ? [{ m, question }] : []
           }), row => row.question)
+          if (targets.size === 1 && !targets.has(current.from.step.id) && !candidates.length)
+            return denied('该工作项当前不可联系，可用 list_task_members 查询分工和状态。')
           if (targets.size > 1 || candidates.length !== 1) {
             const choices = candidates.length ? candidates.map(c => c.m) : current.others
             return denied('请明确工作项。' + choices.slice(0, 6).map(m => '@' + address(m) + '（@' + m.step.id + '）').join('、'))
@@ -369,21 +440,22 @@ export class WorkerPeers {
             return denied('请用简短的技术问题。')
           const old = source.others.find(item => item.step.id === m.step.id)
           if (old && !sameSource(old, m)) return denied('原工作项已变更，请重新核对交接。')
-          return peers.exchange(id, current.from, m, peers.options.clean(question), work, turn, denied)
+          return peers.exchange(id, current.from, m, String(peers.options.clean(question)), work, turn, denied)
         }
         const waiting = new Map<string, Promise<void>>()
         const receipts = new Set<string>()
-        let note: string | undefined
+        let note: string | undefined, roster: ReturnType<typeof lookupMembers> | undefined
         try {
-          for (let round = 0; round <= snapshot.questions + INVALID_LIMIT; round++) {
+          for (let messages = 0; messages <= snapshot.questions + INVALID_LIMIT;) {
             const budget = peerBudget(peers.store, attemptId)
-            const instruction = !available ? '' : !budget.questions ? '本次执行已关闭主动提问，仍可直接答复本任务成员。' :
+            const instruction = !budget.questions ? lookupProtocol + attachmentRule + '本次执行已关闭主动提问，仍可直接答复本任务成员。' :
               [peerProtocol, '本次执行最多' + budget.questions + '问，剩余' + (budget.questions - budget.accepted.length) +
                '问，每问最多等待' + budget.wait_seconds + '秒（含排队），全局同时' +
-               readCollaborationSettings(peers.store.db).peer_slots + '组。', agy ? agyQuestion : fallback ? '用 message 发送。' : ''].filter(Boolean).join('\n')
+               readCollaborationSettings(peers.store.db).peer_slots + '组。', agy ? agyQuestion : fallback ? '用 message 发送。' : '', attachmentRule].filter(Boolean).join('\n')
             let live: LiveTurn | undefined, open = true
             const nativeQuestions = new Map<string, { turn: LiveTurn; task: ReturnType<typeof ask>; posted: boolean }>()
             const config: ReasoningConfiguration = { ...configuration,
+              ...(isApiRuntime(runtime) && { list_task_members: lookupMembers }),
               wait_for_peer: async () => { while (waiting.size) await Promise.all(waiting.values()) },
               context_protocol: !pinned && instruction ? [configuration.context_protocol, instruction].filter(Boolean).join('\n')
                 : configuration.context_protocol,
@@ -399,7 +471,7 @@ export class WorkerPeers {
                     if (receipt) receipts.add(receipt)
                     return true
                   }
-                  if (!/[?？]$/.test(text.trim()) || !current.others.length) return false
+                  if (!/[?？]$/.test(text.trim()) || !current.others.length && !peers.addressed(current.from, text.trim()).size) return false
                   if (peerBudget(peers.store, attemptId).invalid >= INVALID_LIMIT) return true
                   if (receipt) receipts.add(receipt)
                   const id = randomUUID()
@@ -429,7 +501,9 @@ export class WorkerPeers {
             const payload = JSON.parse(input)
             if (instruction && pinned) payload.instruction = [payload.instruction, instruction].filter(Boolean).join('\n')
             if (note) payload.peer_note = note
-            const result = await adapter.run(role, JSON.stringify(payload), fallback?.schema ?? schema, signal, config, session, turn => {
+            if (roster) payload.task_members = roster
+            roster = undefined
+            const result = await adapter.run(role, JSON.stringify(payload), envelope.schema, signal, config, session, turn => {
               if (!open || work.aborted) return
               if (turn) peers.turns.set(attemptId, turn)
               // The terminal AGY message can answer a previously delivered question.
@@ -445,11 +519,18 @@ export class WorkerPeers {
             })
             open = false
             if (live) peers.closing.add(live)
-            if (!fallback) return result
-            const output = fallback.value(result.output) as { message?: string } | undefined
-            if (result.native_output === false || typeof output?.message !== 'string' || Object.keys(output).length !== 1 ||
-              result.output !== output && Object.keys(result.output as object).length !== 1)
-              return { ...result, output: fallback.finish(result.output) }
+            const output = envelope.value(result.output) as { message?: string; action?: string } | undefined
+            const standalone = result.native_output !== false && standalonePeerAction(envelope.schema, result.output)
+            if (output?.action === 'list_task_members') {
+              if (!standalone) throw new Error('成员查询须单独提交，不能与其他动作或格式纠正合并。')
+              roster = lookupMembers(result.thread_id, result.turn_id)
+              peers.turns.delete(attemptId)
+              note = undefined
+              continue
+            }
+            if (!fallback || !standalone || typeof output?.message !== 'string')
+              return { ...result, output: envelope.finish(result.output) }
+            messages++
             const member = currentSource().from, origin = member.attempt.native!
             if (!result.thread_id?.trim() || !result.turn_id?.trim() || origin.thread_id && origin.thread_id !== result.thread_id ||
               origin.turn_id && origin.turn_id !== result.turn_id) throw new Error('提问会话或回合不匹配。')

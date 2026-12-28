@@ -404,7 +404,7 @@ export class Tickets extends EnginePart {
     return assignment
   }
   reopenLocal(ticketId: string, feedback: string, resumeThreadId?: string, defer = false, sourceAssignmentId?: string,
-    session?: Assignment['reworkSession']): void {
+    session?: Assignment['reworkSession'], reworkReportId?: string): void {
     const ticket = this.require(ticketId), previous = latestAssignment(ticket)
     if (!ticket.cluster || !previous || (ticket.ended?.outcome !== 'completed'
       && (ticket.ended || !['blocked', 'failed'].includes(previous.report?.state ?? '')))) throw new UserError('notRetryable')
@@ -422,6 +422,7 @@ export class Tickets extends EnginePart {
     delete ticket.attention
     const next = this.newAssignment(ticket)
     next.reworkFeedback = feedback
+    if (reworkReportId) next.reworkReportId = reworkReportId
     if (session) next.reworkSession = session
     if (session === 'new' && resumeThreadId) next.replacedThread = resumeThreadId
     else if (resumeThreadId) next.resumeThreadId = resumeThreadId

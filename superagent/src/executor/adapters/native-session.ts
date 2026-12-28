@@ -1,6 +1,6 @@
 /** Shared execution scope and audit callbacks; native loops and AGENTS API tool definitions stay separate. */
 import { spawn, type ChildProcess } from 'node:child_process'
-import { meetingOutputReminder } from './output-format.ts'
+import { meetingOutputReminder, OutputFormat, OutputFormatError } from './output-format.ts'
 import { isHostEnvelope } from './host-envelope.ts'
 import { createHash } from 'node:crypto'
 import type { NativeRecovery, ProjectEnvironment } from '../../cluster/model.ts'
@@ -133,6 +133,24 @@ export interface NativeSession {
   event(type: string, data: Record<string, unknown>, thread_id?: string): void
   request(method: string, params: Record<string, unknown>): Promise<unknown>
 }
+/** Only the host can issue a refusal. It carries no decision, question or forwarding request. */
+export function nativePermissionNotice(schema: Record<string, unknown>, purpose: ReasoningConfiguration['prompt_purpose'],
+  session: NativeSession, summary: string) {
+  if (purpose === 'meeting') return { text: summary, next: 'user', draft: '' }
+  if (purpose === 'consultation') return { state: 'blocked', reply: summary, evidence: [], read_scope: [],
+    limitations: '存在未获批准的只读范围外工具请求，已阻止。' }
+  if (session.purpose === 'master_readonly' && (purpose === 'result' || purpose === 'task_message')) {
+    const response = purpose === 'result' ? { reply: summary, questions: [] } : { reply: summary, forward: null }
+    // Required evidence (e.g. attachment_notes) cannot be invented by a format-correction turn.
+    try { return new OutputFormat(schema).read(isHostEnvelope(schema) ? { response } : response) }
+    catch (error) {
+      if (!(error instanceof OutputFormatError)) throw error
+      throw new NativeProviderFailure(summary, 'permission')
+    }
+  }
+  return session.no_subagents ? { response: { title: '工具权限未获批准', reply: summary } } : { state: 'blocked', summary }
+}
+
 /** A resumed thread, reported state or model-supplied text is never evidence of tool execution. */
 export function recordWorkerTool(session: NativeSession | undefined, completed: boolean) {
   const proof = session?.worker_tools

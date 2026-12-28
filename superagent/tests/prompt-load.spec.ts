@@ -329,8 +329,9 @@ it.each(['single_worker', 'multiple_workers', 'parallel_workers', 'peer_followup
         if (questions === 1) { questions++; return reply({ message: '@制作成果 离线场景也用该配置吗？' }) }
       }
     } else {
-      if (scenario === 'single_worker' || peer) expect(enabled).toBe(false)
-      if (scenario === 'multiple_workers') expect(enabled).toBe(body.work_item.id !== 's0')
+      expect(enabled).toBe(scenario !== 'single_worker')
+      expect(JSON.stringify(schema).includes('list_task_members')).toBe(enabled)
+      expect(body.task_members).toBeUndefined()
       expect(JSON.stringify(schema)).not.toMatch(/ask_agent|reply_agent|wait_agents|responsible_artifact_id|retained_check_ids/)
       expect(body.peer_agents).toBeUndefined()
       load.capture(enabled ? 'available_peer' : 'no_communication', raw, schema, config?.context_protocol)

@@ -23,7 +23,7 @@ import { redactValue } from '../../cluster/redaction.ts'
 import { createProgressBroadcast, reportProgress } from '../../cluster/progress-broadcast.ts'
 import { runtimeTimeout } from '../execution-clock.ts'
 import { investigationCapability, markInvestigation, noFunctionModel, rejectedProjectAction, toolFreePurpose, type InvestigationTools } from '../../cluster/investigation-tools.ts'
-import { extendHostEnvelope } from './host-envelope.ts'
+import { extendHostEnvelope, standalonePeerAction } from './host-envelope.ts'
 import { PlanningProbeActionSchema } from '../../cluster/planning-probe.ts'
 import { z } from 'zod'
 
@@ -508,9 +508,23 @@ export class ProviderReasoner implements Reasoner {
           messages.push(message, { role: 'user', content: '该中间消息已发送。继续原目标；原目标已完成时直接提交已有最终结果，不重跑工具或重复发送相同消息。' })
           continue
         }
+        const action = output?.response?.action ?? output?.action
+        if (session?.formal_worker && action === 'list_task_members' && configuration?.list_task_members) {
+          if (correcting) throw new ProviderError('格式纠正不能发起成员查询。')
+          if (!standalonePeerAction(schemaBeforeReads, output))
+            throw new ProviderError('成员查询须单独提交。')
+          // Keep tool results in the current request loop, without persisting the roster
+          // or counting a directory read as successful execution of a project tool.
+          combined.throwIfAborted()
+          const task_members = configuration.list_task_members(thread, response.id)
+          const receipt = { role: 'user', content: JSON.stringify({ task_members }) }
+          transient.add(message); transient.add(receipt)
+          messages.push(message, receipt)
+          session.activity?.('progress')
+          continue
+        }
         session?.activity?.('report')
         if (unverifiedWorkerReady(session, schemaBeforeReads, output, successfulTools > 0)) throw new ProviderError('模型 API 没有成功执行任何工具，不能将文字回复视为执行成功。')
-        const action = output?.response?.action ?? output?.action
         if (investigation && !disabled && configuration?.input_id && typeof action === 'string' && !correcting &&
           !messages.some(row => Array.isArray(row.content)) && JSON.stringify(messages).length <= 512_000) {
           this.continuations.set(investigation, { binding, thread, rows: [...messages.slice(1), { ...message, role: 'assistant' }], seen })

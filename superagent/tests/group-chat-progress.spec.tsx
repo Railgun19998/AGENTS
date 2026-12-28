@@ -372,13 +372,23 @@ it('matches worker receipt times and attempts without attaching the active statu
     event(4, 'steering.rejected', { ...receipt('rejected', 2), code: 'refused', state: 'rejected', updated_at: at(7) })]
   await task()
   const row = (id: string) => log().querySelector<HTMLElement>(`[data-message-key="steering:${id}"]`)!
+  const item = liveTask.work_items[0]!
+  expect(row('active').textContent).not.toContain('任务仍在执行')
+  for (const state of ['queued', 'starting'] as const) {
+    item.execution_state = state
+    await refresh()
+    expect(row('active').textContent).not.toContain('任务仍在执行')
+  }
+  item.execution_state = 'running'
+  await refresh()
   expect(row('old').textContent).toContain('接收结果未知，未自动重发')
   expect(row('active').textContent).toContain('引导暂未确认，任务仍在执行')
   expect(row('active').querySelector('header time')?.getAttribute('datetime')).toBe(at(1))
   expect(row('active').querySelector('.fc-message-status time')?.getAttribute('datetime')).toBe(at(5))
   expect(row('rejected').textContent).toContain('引导未被接收')
   expect(row('rejected').querySelector('.fc-message-status')?.getAttribute('data-tone')).toBe('rejected')
-  liveTask.work_items[0]!.outcome = 'failed'
+  delete item.execution_state
+  item.outcome = 'failed'
   await refresh()
   expect(row('active').textContent).not.toContain('任务仍在执行')
   expect(log().textContent).toContain('工作异常结束')

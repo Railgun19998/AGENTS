@@ -12,7 +12,7 @@ import { runtimeEnvironment } from '../../cluster/network.ts'
 import { runtimeEntry } from '../../cluster/runtime-entry.ts'
 import { type Reasoner, type ReasoningResult, type SteeringAck } from './codex-reasoner.ts'
 import { agentInstructions, HOST_ACTION_TEXT_INSTRUCTIONS } from './agent-instructions.ts'
-import { executionInstructions, nativePrompt, NativeSessionMismatch, type NativeSession } from './native-session.ts'
+import { executionInstructions, nativePermissionNotice, nativePrompt, NativeSessionMismatch, type NativeSession } from './native-session.ts'
 import { attachmentImages, attachmentText } from '../../cluster/attachments.ts'
 import { cliTokenReporter } from '../../cluster/token-usage.ts'
 import { claudePlanningRead } from './claude-planning-read.ts'
@@ -444,9 +444,7 @@ export class NativeCli implements Reasoner {
           throw new Error('Claude 原生权限策略拒绝了项目操作，未读取被拒资料或重新发送请求。')
         if (denied) {
           const refused = 'Claude 原生权限策略拒绝了部分工具；被拒绝的操作未执行，请核对工具记录。'
-          const output = configuration?.prompt_purpose === 'meeting' ? { text: refused, next: 'user', draft: '' }
-            : configuration?.prompt_purpose === 'consultation' ? { state: 'blocked', reply: refused, evidence: [], read_scope: [], limitations: '存在未获批准的只读范围外工具请求，已阻止。' }
-            : session.no_subagents ? { response: { title: '工具权限未获批准', reply: refused } } : { state: 'blocked', summary: refused }
+          const output = nativePermissionNotice(schema, configuration?.prompt_purpose, session, refused)
           return { ...result, output, native_output: false }
         }
         retain = !mcp && !signal.aborted && !guidanceCount && policyConfirmed

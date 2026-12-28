@@ -12,7 +12,7 @@ import { agyTokens } from '../../cluster/token-usage.ts'
 import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
 import type { ReasoningResult, SteeringAck } from './codex-reasoner.ts'
 import { condaRuntimeIdentity, spawnEnvironment } from './environment-process.ts'
-import { BeforePromptFailure, BeforePromptTimeout, NativeProviderFailure, NativeSessionMismatch, NativeSessionUnavailable, missingNativeSession, NATIVE_SAFETY_INSTRUCTIONS, inlineDelivery, nativePrompt, nativeRuleIdentity, type NativeSession } from './native-session.ts'
+import { BeforePromptFailure, BeforePromptTimeout, NativeProviderFailure, NativeSessionMismatch, NativeSessionUnavailable, missingNativeSession, NATIVE_SAFETY_INSTRUCTIONS, inlineDelivery, nativePermissionNotice, nativePrompt, nativeRuleIdentity, type NativeSession } from './native-session.ts'
 import { accessDenied, agyModelDecision, agyModelFailure, agyModelLogEvidence, agyProfileEvidence, agyProfileFallback, agyStartupModelEvidence,
   agyStartupProfile, authenticationFailed, isAgyConfigDisconnect, quotaExceeded, rateLimited, type AgyModelFailure } from './agy-startup-log.ts'
 import { acquireAgyRules, type RuleLease } from './agy-rule-cache.ts'
@@ -1096,13 +1096,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
     clearTimeout(idle); clearInterval(heartbeat)
     session.activity?.('report')
     const blocked = denied && !output
-    if (blocked) {
-      if (refusedReads) denialSummary = denialReason + refusedReads.text
-      const summary = `AGY 原生工具权限请求未获批准；被拒绝的操作未执行。\n${denialSummary}\n请核对工具请求与记录；未自动重放。`
-      output = configuration?.prompt_purpose === 'meeting' ? { text: summary, next: 'user', draft: '' }
-        : configuration?.prompt_purpose === 'consultation' ? { state: 'blocked', reply: summary, evidence: [], read_scope: [], limitations: '存在未获批准的只读范围外工具请求，已阻止。' }
-        : session.no_subagents ? { response: { title: '工具权限未获批准', reply: summary } } : { state: 'blocked', summary }
-    } else if (!output) {
+    if (!blocked && !output) {
       const finalText = visible?.finish() ?? answer
       if (!finalText.trim()) {
         validation = 'missing'
@@ -1148,6 +1142,11 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
         (refusedReads?.text ?? '') + '被拒绝的操作未执行，已停止本轮规划。', 'permission')
       if (refusedReads) planningReadFailure.set(failure, refusedReads.first)
       throw failure
+    }
+    if (blocked) {
+      if (refusedReads) denialSummary = denialReason + refusedReads.text
+      const summary = `AGY 原生工具权限请求未获批准。被拒绝的操作未执行，也未自动重试。\n${denialSummary}\n请核对工具记录。`
+      output = nativePermissionNotice(schema, configuration?.prompt_purpose, session, summary)
     }
     const report = { output, thread_id: thread, turn_id: turnId, ...(blocked ? { native_output: false as const } : {}) }
     observeReportValidation(report, status => {

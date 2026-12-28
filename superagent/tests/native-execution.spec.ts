@@ -70,15 +70,24 @@ it.each(ROLES)('preserves visual blocks and resource snapshots from the %s agent
   expect(h.store.memory.entries.list(detail.task.id).find(entry => entry.kind === 'worker.report')?.content).toContain('artifact_id')
 })
 it('shows only dispatched agents and retains completed work across live reads and replanning', async () => {
-  let finish!: () => void
-  const h = host({ run: async () => { await new Promise<void>(resolve => { finish = resolve }); return success() } })
+  const finish = Promise.withResolvers<void>()
+  let confirmStart: (() => void) | undefined
+  const h = host({ run: async (_role, _input, _schema, _signal, _config, session) => {
+    confirmStart = () => session!.event('session.started', { thread_id: success().thread_id })
+    await finish.promise
+    return success()
+  } })
   const detail = h.approve(h.create(['executor']))
   const members = () => workerParticipation(h.store, h.store.cluster.groups.get(detail.task.id)!)
   expect(members()).toEqual([])
   h.effects.start()
-  await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
-  expect(members()).toMatchObject([{ agent_id: detail.envelope!.bindings![0]!.configuration.agent.id, state: 'running' }])
-  finish(); await h.effects.idle()
+  try {
+    await vi.waitFor(() => expect(confirmStart).toBeTypeOf('function'))
+    expect(members()).toMatchObject([{ state: 'starting' }])
+    confirmStart!()
+    expect(members()).toMatchObject([{ agent_id: detail.envelope!.bindings![0]!.configuration.agent.id, state: 'running' }])
+  } finally { finish.resolve() }
+  await h.effects.idle()
   expect(members()).toMatchObject([{ state: 'completed' }])
   expect(workerParticipation(h.store, { ...detail.task, ticket_ids: [] })).toMatchObject([{ state: 'completed' }])
 })

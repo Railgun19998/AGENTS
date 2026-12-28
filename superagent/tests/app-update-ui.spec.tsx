@@ -55,6 +55,93 @@ const click = (label: string) => act(async () => {
 })
 const poll = () => act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
 
+const fullAsset = { file: 'AGENTS-ver1.3.2-windows-x64.zip', url: 'https://example.org/full.zip', sha256: 'c'.repeat(64), size: 240 * 1024 * 1024 }
+
+it('selects the full package over an incompatible patch, polls during download and verifies the restart', async () => {
+  vi.useFakeTimers()
+  const reload = vi.fn()
+  vi.stubGlobal('location', { reload })
+  const state = sampleStatus()
+  state.check = { ...state.check!, mode: 'full', full: fullAsset, reason: '依赖已变更' }
+  let complete!: (response: Response) => void
+  const pending = new Promise<Response>(resolve => { complete = resolve })
+  const requests: unknown[] = []
+  vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+    if (input.endsWith('/app-update/apply')) {
+      requests.push(JSON.parse(String(init?.body)))
+      state.phase = 'downloading'
+      state.progress = { downloaded: 0, total: fullAsset.size }
+      return pending
+    }
+    return jsonResponse(state)
+  })
+  await openSettings()
+  expect(container.textContent).toContain('下载完整包并升级至 ver1.3.2（240.00 MiB）')
+  expect(container.textContent).toContain('备份程序和数据库')
+  expect(container.textContent).toContain('保留本地数据')
+  expect(container.textContent).toContain('依赖已变更')
+  expect(container.querySelector('a')?.href).toBe(fullAsset.url)
+  expect(container.textContent).not.toContain('下载并热更新至')
+  await click('下载完整包并升级至')
+  expect(requests).toEqual([{ target_version: '1.3.2', mode: 'full' }])
+  state.progress!.downloaded = fullAsset.size / 2
+  await act(async () => { await vi.advanceTimersByTimeAsync(1_200) })
+  expect(container.textContent).toContain('正在下载完整包：120.00 MiB / 240.00 MiB（50%）')
+  expect([...container.querySelectorAll('button')].every(button => button.disabled)).toBe(true)
+  expect(sessionStorage.getItem('agents:pending-update')).toBeNull()
+  state.phase = 'applying'
+  state.last_update = { run_id: 'full-run', mode: 'full', state: 'applying', from_version: '1.3.1',
+    target_version: '1.3.2', at: new Date().toISOString() }
+  await act(async () => { complete(jsonResponse(state)) })
+  expect(container.textContent).toContain('正在校验并解压完整包')
+  await act(async () => { root.render(null) })
+  state.last_update.state = 'installing'
+  await openSettings()
+  expect(container.textContent).toContain('安装完整包并重启至 ver1.3.2')
+  state.phase = 'idle'
+  state.current_version = '1.3.2'
+  state.check = undefined
+  state.last_update.state = 'verifying'
+  await poll()
+  expect(reload).not.toHaveBeenCalled()
+  state.last_update.state = 'succeeded'
+  await poll()
+  expect(reload).toHaveBeenCalledTimes(1)
+  expect(container.textContent).toContain('已使用完整包升级至 ver1.3.2')
+})
+
+it('enables full-only releases and keeps manual fallback when automatic installation is unavailable', async () => {
+  const state = sampleStatus()
+  state.check = { ...state.check!, mode: 'full', full: fullAsset, patch: undefined }
+  vi.stubGlobal('fetch', async () => jsonResponse(state))
+  await openSettings()
+  expect(container.textContent).toContain('下载完整包并升级至')
+  state.supported = false
+  await poll()
+  expect(container.textContent).not.toContain('下载完整包并升级至')
+  expect(container.querySelector('a')?.href).toBe(fullAsset.url)
+  state.supported = true
+  state.check = { ...sampleStatus().check!, mode: 'full_required', full: fullAsset }
+  await poll()
+  expect(container.textContent).not.toMatch(/下载完整包并升级至|下载并热更新至/)
+  expect(container.querySelector('a')?.href).toBe(fullAsset.url)
+  state.check.full = undefined
+  await poll()
+  expect(container.querySelector('a')?.href).toBe(state.check.release_url)
+})
+
+it('gives a full install ten minutes from its receipt before offering a manual status refresh', async () => {
+  vi.useFakeTimers()
+  const state = sampleStatus()
+  state.last_update = { run_id: 'full-run', mode: 'full', state: 'installing', from_version: '1.3.1',
+    target_version: '1.3.2', at: new Date(Date.now() - 595_000).toISOString() }
+  vi.stubGlobal('fetch', async () => jsonResponse(state))
+  await openSettings()
+  expect(container.textContent).toContain('安装完整包并重启至 ver1.3.2')
+  await act(async () => { await vi.advanceTimersByTimeAsync(6_000) })
+  expect(container.textContent).toContain('更新验证超时')
+})
+
 it('hides stale up-to-date results on failed checks, including a failed status refresh, and recovers on retry', async () => {
   const state = sampleStatus()
   state.check = { ...state.check!, has_update: false, mode: 'up_to_date' }
@@ -203,6 +290,7 @@ it('renders update check, patch hot-update action, and mirror config in Settings
       return jsonResponse(state)
     }
     if (input.endsWith('/app-update/apply') && method === 'POST') {
+      expect(JSON.parse(String(init?.body))).toEqual({ target_version: '1.3.2' })
       state = { ...state, phase: 'applying' }
       return jsonResponse(state)
     }

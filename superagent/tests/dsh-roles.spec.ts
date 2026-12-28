@@ -13,6 +13,7 @@ import { z } from 'zod'
 import { VisualBlocksSchema } from '../src/cluster/visual-model.ts'
 import { MemoryOutputSchema } from '../src/cluster/memory-model.ts'
 import { PlanningProbe } from '../src/cluster/planning-probe.ts'
+import { deliveryHost, deliveryIdentity } from './fixtures/task-delivery.ts'
 
 // Replace only the model transport. The official Agent loop, tool plugins and filesystem execute normally.
 vi.mock('../src/executor/adapters/dsh-runtime.ts', async original => {
@@ -110,6 +111,38 @@ it('sends an independent member question and claims the answer in the same DSH l
   expect(delivered).toBe('delivered')
   expect(observed).toHaveLength(2)
   expect(JSON.stringify(observed[1]?.messages)).toContain('空数组')
+})
+it('returns a task directory to the original DSH session across distinct step and assistant sequences', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-members-')); directories.push(directory)
+  const adapter = new DshInProcess({ apiKey: () => undefined, sessionsDirectory: directory, timeout_ms: 10000 })
+  const calls = vi.spyOn(adapter, 'run')
+  const host = deliveryHost(adapter)
+  try {
+    const model = 'dsh-member-fixture'
+    host.settings.saveRuntime('dsh', { expected_version: 0, path: '', model, api_key_env: '' }, deliveryIdentity())
+    const { id, version, ...agent } = host.settings.agents().find(row => row.id === 'executor')!
+    host.settings.saveAgent(id, { ...agent, runtime: 'dsh', model, expected_version: version }, deliveryIdentity())
+    skipTools = true
+    reportOutputs.push('{"response":{"action":"list_task_members"}}', '{"response":{"state":"blocked","summary":"等待接口资料"}}')
+    const { task } = host.prepare()
+    host.effects.start()
+    await host.effects.idle()
+    const detail = host.engine.taskGroup(task.id, task.owner)
+    expect(calls.mock.calls.length, detail.task.blocker).toBe(2)
+    expect(JSON.parse(calls.mock.calls[0]![1])).not.toHaveProperty('task_members')
+    expect(JSON.parse(calls.mock.calls[1]![1]).task_members).toMatchObject([
+      { step_id: 'build', contactable: false }, { step_id: 'verify', contactable: false },
+    ])
+    const result = calls.mock.results[0]!
+    if (result.type !== 'return') throw new Error('Missing DSH adapter result')
+    const first = await result.value
+    const step = detail.events.find(event => event.type === 'native.session.turn')!.data.turn_id
+    expect(step).toMatch(new RegExp('^' + first.thread_id + ':\\d+$'))
+    expect(step).not.toBe(first.turn_id)
+    expect(calls.mock.calls[1]![5]?.resumed_thread).toBe(first.thread_id)
+    expect(JSON.stringify(observed[1]!.messages.findLast(row => row.role === 'user'))).toContain('task_members')
+    expect(detail.task.blocker).toContain('等待接口资料')
+  } finally { calls.mockRestore(); await host.close() }
 })
 it('mounts only the official DSH question tool for controller results and returns the answer to the same loop', async () => {
   const ask_user = vi.fn(async () => ({ answers: { scope: ['Only repack'] } }))

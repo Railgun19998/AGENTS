@@ -1,5 +1,6 @@
 import { ClusterError, type TaskGroupDetail } from './model.ts'
 import type { PlanningDiagnostic } from './planning-error.ts'
+import { NativeProviderFailure } from '../executor/adapters/native-session.ts'
 
 export function noticeCategory(error: unknown, phase: PlanningDiagnostic['phase']) {
   if (error instanceof ClusterError) {
@@ -9,6 +10,7 @@ export function noticeCategory(error: unknown, phase: PlanningDiagnostic['phase'
   }
   if (phase === 'save') return '总控回复保存失败'
   if (phase === 'output') return '总控返回格式无效'
+  if (error instanceof NativeProviderFailure && error.errorClass === 'permission') return '访问权限受限'
   const network = /ECONNRESET|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|EAI_AGAIN|UND_ERR_SOCKET|fetch failed|network|socket hang up|网络中断|连接中断|连接断开/i
   for (const value of [error, error instanceof Error && error.cause]) {
     if (value instanceof Error && network.test(String((value as NodeJS.ErrnoException).code) + ' ' + value.message)) return '网络连接中断'

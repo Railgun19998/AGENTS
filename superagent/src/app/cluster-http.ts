@@ -56,7 +56,7 @@ export interface ClusterApi {
   'GET app-update': { response: AppUpdateStatus }
   'PUT app-update/config': Mutation & { body: SaveAppUpdateConfig; response: AppUpdateStatus }
   'POST app-update/check': Mutation & { body: Record<string, never>; response: AppUpdateStatus }
-  'POST app-update/apply': Mutation & { body: { target_version: string }; response: AppUpdateStatus }
+  'POST app-update/apply': Mutation & { body: { target_version: string; mode?: 'patch' | 'full' }; response: AppUpdateStatus }
   'GET qq-bot': { response: QQStatus }
   'PUT qq-bot': Mutation & { body: QQSaveConfig; response: QQStatus }
   'POST qq-bot/binding-code': Mutation & { body: Record<string, never>; response: { code: string; expires_at: string } }

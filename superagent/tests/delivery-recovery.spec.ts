@@ -7,6 +7,7 @@ import { noticeCategory } from '../src/cluster/delivery-notice.ts'
 import { readExecutionRecords } from '../src/cluster/execution-records.ts'
 import { decideDelivery, deliveryHost, deliveryIdentity } from './fixtures/task-delivery.ts'
 import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
+import { NativeProviderFailure } from '../src/executor/adapters/native-session.ts'
 
 const close: (() => Promise<void>)[] = []
 afterEach(async () => { vi.restoreAllMocks(); for (const stop of close.splice(0)) await stop() })
@@ -143,6 +144,7 @@ it('classifies interrupted connections independently of provider, permission and
   expect(notice?.category).toBe('网络连接中断')
   expect(notice?.reason).not.toContain('总控运行时调用失败')
   expect(noticeCategory(new Error('model'), 'runtime')).toBe('总控模型调用失败')
+  expect(noticeCategory(new NativeProviderFailure('工具权限未获批准', 'permission'), 'runtime')).toBe('访问权限受限')
   expect(noticeCategory(new ClusterError(409,'execution_not_authorized','拒绝'), 'runtime')).toBe('执行授权不足')
   expect(noticeCategory(new Error('write'), 'save')).toBe('总控回复保存失败')
 })

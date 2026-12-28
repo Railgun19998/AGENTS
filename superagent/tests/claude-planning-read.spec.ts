@@ -13,7 +13,7 @@ import type { NativeSession } from '../src/executor/adapters/native-session.ts'
 
 const cleanup: (() => Promise<void>)[] = []
 afterEach(async () => { vi.restoreAllMocks(); for (const fn of cleanup.splice(0)) await fn() })
-function fixture(commands = false) {
+function fixture(commands = false, purpose: ReasoningConfiguration['prompt_purpose'] = 'plan') {
   const root = mkdtempSync(resolve('.cache/claude-investigation-')), directory = join(root, 'project'), home = join(root, 'home')
   const path = join(directory, 'src', 'example.ts')
   const controller = new AbortController(), signal = controller.signal
@@ -24,7 +24,7 @@ function fixture(commands = false) {
   writeFileSync(join(directory, 'blocked.md'), 'synthetic-private-marker')
   writeFileSync(join(root, 'outside.md'), 'synthetic-outside-marker')
   const config: ReasoningConfiguration = { runtime: { path: '', model: 'claude-sonnet-4-6', api_key_env: '', version: 0 },
-    mode: 'plan', prompt_purpose: 'plan',
+    mode: 'plan', prompt_purpose: purpose,
     agent: { id: 'orchestrator', version: 1, name: 'master', description: '', role: 'orchestrator', runtime: 'claude_cli',
       model: 'claude-sonnet-4-6', enabled: true, agent_md: '', skills: [], prompts: [] } }
   const probe = new PlanningProbe(directory, () => signal.throwIfAborted(), signal, ['synthetic-private-marker'])
@@ -118,6 +118,25 @@ it.runIf(process.platform === 'win32')('rejects a command-bearing plan reused by
     await expect(new NativeCli('claude_cli', { binary: 'never-invoked', timeout_ms: 1000 }).run('orchestrator', 'test', {}, signal,
       { ...config, prompt_purpose }, session)).rejects.toThrow('只读命令未获本轮授权')
 })
+
+it.runIf(process.platform === 'win32')('handles a Claude task permission notice without forwarding a rejected result', async () => {
+  const { config, session, signal } = fixture(false, 'task_message')
+  const peer = `
+    process.stdin.once('data', () => {
+      const send = event => console.log(JSON.stringify({ session_id: 'fixture', ...event }))
+      send({ type: 'system', subtype: 'init', permissionMode: 'default', mcp_servers: [],
+        tools: process.argv[process.argv.indexOf('--tools') + 1].split(',') })
+      send({ type: 'result', uuid: 'result', subtype: 'success', permission_denials: [{ tool_name: 'Read' }],
+        structured_output: { reply: 'discard', forward: { target_id: 'worker', text: 'discard' } } })
+    })`
+  const cli = new NativeCli('claude_cli', { binary: process.execPath, prefix: ['-e', peer, '--'], timeout_ms: 5000 })
+  const schema = { type: 'object', additionalProperties: false, required: ['reply', 'forward'],
+    properties: { reply: { type: 'string' }, forward: { type: 'null' } } }
+  const result = await cli.run('orchestrator', 'inspect', schema, signal, config, session)
+  expect(result.native_output).toBe(false)
+  expect(result.output).toEqual({ reply: expect.stringContaining('Claude 原生权限策略拒绝'), forward: null })
+  expect(session.event).not.toHaveBeenCalledWith('report.format_correction', expect.anything())
+}, 12000)
 
 const binary = process.env.AGENTS_CLAUDE_LOOPBACK_BINARY
 if (binary) it.each(['denied', 'long', 'commands', 'blocked'] as const)('real Claude with a local Messages fixture (%s)', async scenario => {

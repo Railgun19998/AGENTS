@@ -14,7 +14,7 @@ import { executionRecordsReasoner, retainedInputChanges } from './execution-reco
 import { releaseVerifiedWorkers, verificationProcesses } from './worker-process.ts'
 import { boundBase, mergeRevision, revisionDelivery, revisionMemory, revisionScope } from './plan-revision.ts'
 import { digest } from './engine.ts'
-import { readiness, replayProof } from './branch-scheduling.ts'
+import { readiness, replayProof, reportedBlock } from './branch-scheduling.ts'
 import { TaskDelivery } from './delivery.ts'
 import { AttachmentIds } from './attachments.ts'
 import { chatOutputSchema, FormalOutputSchema, PlanningOutputSchema, RevisionOutputSchema } from './schema.ts'
@@ -766,7 +766,10 @@ export class Orchestrator {
       }
       if (['planning', 'awaiting_plan_approval', 'preparing_execution', 'awaiting_execution_approval', 'waiting_input', 'replied', 'running', 'awaiting_delivery_approval'].includes(stage)) controls.push('stop')
       // QQ approvals require a current explicit action token; conversational agreement cannot authorize them.
-      const { final, preflight, rework: reworkTargets, verification: verificationSteps } = this.engine.decisionOptions(taskId, message.actor)
+      const { final, preflight, rework: eligibleRework, verification: verificationSteps } = this.engine.decisionOptions(taskId, message.actor)
+      // An old user message cannot select a replacement session through a rework target either.
+      // Current worker reports still wake the controller independently.
+      const reworkTargets = resume && !resume.ok && resume.code === 'fresh_message_stale' ? [] : eligibleRework
       if (verificationSteps.length) controls.push('dispatch_verification')
       if (reworkTargets.length) controls.push('rework_steps')
       const releases = final && detail.plan ? verificationProcesses(this.store, task, detail.plan) : []
@@ -826,6 +829,8 @@ export class Orchestrator {
         retained_input_changes: retainedInputChanges(this.store, detail.task),
         ...releases.length && { worker_releases: releases },
         ...(basis && { current_artifacts: delivery.candidates(taskId).map(f => f.id), rework_step_ids: reworkTargets }),
+        ...(reworkTargets.length && { rework_scope: detail.plan?.steps.filter(s => reworkTargets.includes(s.id))
+          .map(s => ({ step_id: s.id, depends_on: s.depends_on, write_paths: s.write_paths, output_files: s.output_files })) }),
         ...(verificationSteps.length && { verification_step_ids: verificationSteps }),
         blocker: detail.task.blocker,
         blocked_items: detail.task.blocked_items,
@@ -1277,6 +1282,7 @@ export class Orchestrator {
         .parse(pending.request?.params.questions ?? [])
       const controls: Array<'review_evidence' | 'deliver' | 'deliver_with_issues' | 'dispatch_verification' | 'rework_steps' | 'resume_stalled' | 'answer_worker_questions' | 'prioritize_ready'> = []
       const audit = this.native?.recovery(assignment.id)
+      const returned = ticket && reportedBlock(ticket, id => id === assignment.id ? audit : undefined)
       const counts = detail.plan && pending.group.automation?.[detail.plan.hash]
       const stalled = assignment.report?.state === 'blocked' || assignment.report?.state === 'failed'
       const grant = this.store.cluster.grants.get(group.grant_id!)
@@ -1422,9 +1428,10 @@ export class Orchestrator {
         available_controls: controls, control_instructions: masterControlInstructions(controls),
         blocked_items: pending.group.blocked_items, rework_step_ids: controls.includes('rework_steps') ? reworkTargets : [],
         ready_step_ids: controls.includes('prioritize_ready') ? ready.map(t => t.step) : [],
-        source_work_item: ticket!.title, source_ticket_id: ticket!.id, recovery: audit, automation: counts,
-        steps: detail.plan?.steps.map(({ id, title, role, agent_id, reference_artifact_ids, reuse_artifact_ids, input_files, output_files, acceptance, requires_acceptance, acceptance_items, depends_on, release_after_verification }) =>
-          ({ step_id: id, title, role, agent_id, reference_artifact_ids, reuse_artifact_ids, input_files, output_files, acceptance, requires_acceptance, acceptance_items, depends_on, release_after_verification })),
+        source_work_item: ticket!.title, source_ticket_id: ticket!.id, automation: counts,
+        ...(returned ? { source_status: 'worker_report' } : { recovery: audit }),
+        steps: detail.plan?.steps.map(({ id, title, role, agent_id, reference_artifact_ids, reuse_artifact_ids, input_files, output_files, write_paths, acceptance, requires_acceptance, acceptance_items, depends_on, release_after_verification }) =>
+          ({ step_id: id, title, role, agent_id, reference_artifact_ids, reuse_artifact_ids, input_files, output_files, write_paths, acceptance, requires_acceptance, acceptance_items, depends_on, release_after_verification })),
         questions, delivery: decisionContext(detail.delivery), delivery_preflight: preflight, blocker: pending.group.blocker,
         retained_input_changes: retainedInputChanges(this.store, pending.group),
         delivery_instruction: MASTER_DELIVERY_STATUS_INSTRUCTIONS,

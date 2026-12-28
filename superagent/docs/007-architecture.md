@@ -622,7 +622,7 @@ AGY text sessions include the requested JSON Schema in their instructions and us
 | `src/cluster/worker-output.ts` | Role-based wire schemas and complete worker result validation |
 | `src/cluster/worker-session-status.ts`, `src/client/worker-session.tsx` | Runtime facts and the work item session display |
 | `src/cluster/peer-evidence.ts`, `worker-process.ts` | Per-question continuity, worker process provenance and approved idle releases |
-| `src/cluster/worker-peers.ts`, `peer-answer.ts` | Formal peer questions, confirmed live replies, original-session answers and bounded waits tied to both approved attempts. Only the host emits addressed events. A reply cannot serve as approval, acceptance or a work order. |
+| `src/cluster/worker-peers.ts`, `peer-answer.ts` | Formal workers can request a current, task-scoped directory with `list_task_members`. The host derives contactability from approved bindings, live turns and original-session receipts. Sending a question rechecks both attempts. Directory reads consume no question slots and provide no execution or acceptance evidence. |
 | `src/cluster/tool-audit-projection.ts` | Deterministic source excerpts and original references, 3200-character entry and 18000-character shared tool-area budgets, bounded index continuation |
 | `src/cluster/master-readonly.ts` | Live planning and task discussion inspection, native scope and host fallback, with no execution grant |
 | `src/cluster/native-file-context.ts`, `src/cluster/input-read-guard.ts` | Path-first originals, three small fresh images, exact input scopes and Windows write/delete protection |
@@ -898,6 +898,7 @@ AGY text sessions include the requested JSON Schema in their instructions and us
 | `tests/lifecycle-supplement.spec.ts` | Independent retesting against the original frozen evidence and joint dependency gates |
 | `tests/execution-records.spec.ts` | Master discussion and verifier record queries, redaction, pagination, version links, scope boundaries and revoked execution grants |
 | `tests/plan-revisions.spec.ts` | Merged edits, pending review, authority, parallel branches and restart |
+| `tests/reported-rework.spec.ts` | Controller-directed corrections after a returned worker report, updated integration inputs, ordinary revision approval and interruption controls |
 | `tests/revision-session.spec.ts` | Cross-revision continuation, rejection and receipts |
 | `tests/p5-acceptance.spec.ts` | Synthetic P5 checks, scenarios, blocked evidence, repairs and retest |
 | `tests/independent-plan-revision.spec.ts` | Independent integration counterexamples, limits, history and migration |
@@ -924,6 +925,7 @@ AGY text sessions include the requested JSON Schema in their instructions and us
 | `tests/group-chat-progress.spec.tsx` | Chronological light bubbles, truncated task titles, retry labels, summary dialogs, progress collapse, work-item highlighting and unnumbered ordinary chat |
 | `tests/peer-chat-ui.spec.tsx` | Addressed questions and replies, jump to earlier pages, attribution and system notices in chat and work records |
 | `tests/peer-communication.spec.ts`, `peer-revision.spec.ts` | SQLite-backed peer routing, asynchronous reads, version changes, frozen evidence, cancellation, redaction and independent checks |
+| `tests/task-members.spec.ts`, `tests/task-members-provider.spec.ts` | On-demand work item discovery, live availability, lookup limits, revoked grants, attachment envelopes and API tool continuity with a loopback model |
 | `tests/peer-resume.spec.ts`, `peer-steering.spec.ts` | Original session identity, live receipts and member versus user messages |
 | `tests/independent-round2.spec.ts` | Independent counterexamples covering routing, parallel work, failure attribution and recovery |
 | `tests/parallel-planning.spec.ts` | Worker capacity, branch isolation, resource conflicts and plan scope inheritance |

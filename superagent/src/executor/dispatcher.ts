@@ -30,7 +30,7 @@ import { canGuardAgyRead } from './adapters/agy-planning-read.ts'
 import { bindProjectCompatibility } from '../cluster/investigation-routing.ts'
 import { WorkerPeers } from '../cluster/worker-peers.ts'
 import { answerFromWorker } from '../cluster/peer-answer.ts'
-import { replayProof } from '../cluster/branch-scheduling.ts'
+import { replayProof, reportedBlock } from '../cluster/branch-scheduling.ts'
 import type { RevisionPreflight } from '../cluster/plan-revision.ts'
 import { continuationIssue, priorWorker, workerExecution } from '../cluster/worker-continuation.ts'
 import { cancelledHandoff } from '../cluster/handoff-history.ts'
@@ -171,6 +171,7 @@ function toolAudit(scope: string, requestedThread?: string) {
         ? (preflight || submission === 'starting') && !submissionAttempted && !facts.seen && !facts.unsafe
         : started && (!submission || submission === 'accepted'))
       return { ...nativeFailure(error, workerReport), ...(facts.denied ? { error_class: 'permission' as const } : {}),
+        ...(workerReport && tool_records_complete && !facts.denied && { worker_report: true as const }),
         ...(unavailable && tool_records_complete && !facts.denied ? { session_unavailable: true as const } : {}),
         ...(preflight && tool_records_complete && !facts.denied ? { binding_refusal: error.reason } : {}),
         tool_records_complete, audit: facts.audit, ...(retryHandled ? { startup_retry_handled: true } : {}),
@@ -238,7 +239,7 @@ export class NativeDispatcher {
     this.adapters = Object.fromEntries(Object.entries(this.adapters).map(([id, adapter]) => [id, adapter && meteredReasoner(store, adapter)]))
     this.peers = new WorkerPeers(store, {
       authorize: ticket => this.engine.authorizePeerQuestion(ticket),
-      clean: text => String(this.visible(text)),
+      clean: value => this.visible(value, Infinity),
       enabled: () => new Set(this.settings.agents().filter(agent => agent.enabled && agent.id !== 'orchestrator').map(agent => agent.id)),
       answer: async (member, id, prompt, signal, validate) => {
         const { group, envelope, config, step, ticket, attempt } = member
@@ -764,10 +765,13 @@ export class NativeDispatcher {
         !load.session_unavailable && (load.error_class !== 'unknown' ||
           load.binding_refusal && !['missing', 'incomplete'].includes(load.binding_refusal))) return false
     // Older host preflights have no binding_refusal field. Require the same correlated attempt and safe original report.
-    const source = ticket.assignments.length === 1
-      ? priorWorker(this.store, group, plan, envelope, step, origin)?.attempt : ticket.assignments.at(-2)
+    const prior = ticket.assignments.length === 1 && priorWorker(this.store, group, plan, envelope, step, origin)
+    const source = prior ? prior.attempt : ticket.assignments.at(-2)
+    const returned = source && (prior || last.reworkReportId === source.id) &&
+      reportedBlock(prior ? prior.ticket : ticket, id => this.recovery(id), prior ? undefined : ticket.assignments.length - 2)
     return !!source && (last.resumeSourceId ? last.resumeSourceId === source.id : !!last.reworkFeedback) &&
-      source.state === 'ended' && source.report?.state === 'ready' && source.native?.state === 'completed' &&
+      source.state === 'ended' && !!source.native &&
+      (source.report?.state === 'ready' && source.native.state === 'completed' || !!returned && returned.assignment === source.id) &&
       source.native.thread_id === last.resumeThreadId && !!source.native.turn_id?.trim() &&
       source.native.configuration_hash === native.configuration_hash && source.native.runtime === native.runtime &&
       !source.native.exit_unknown && !source.native.requests?.some(r => r.state === 'pending') &&
@@ -1087,6 +1091,9 @@ export class NativeDispatcher {
       // Transient recoveries also carry feedback. Only a planned rework round changes the handoff.
       const repairing = !verifying && !!assignment.reworkFeedback &&
         [group.rework, ...group.parallel_reworks ?? []].some(round => round?.processed.includes(ticketId))
+      // A resumed integration turn still needs the producers' new reports.
+      const returned = assignment.reworkReportId ? earlier.find(a => a.id === assignment.reworkReportId)?.report : undefined
+      const includeHandoff = !repairing || !assignment.resumeThreadId || !!returned
       // Rebuild the review from the persisted predecessor, never from submitted hashes.
       // The writer lock is already held. Check again at the actual adapter boundary.
       const checkEditor = () => {
@@ -1143,7 +1150,7 @@ export class NativeDispatcher {
         const current = this.store.tickets.get(ticketId)!
         const last = current.assignments.at(-1)!
         if (last.id !== assignmentId || current.ended) return
-        snapshotInputs(last, !repairing || !assignment.resumeThreadId)
+        snapshotInputs(last, includeHandoff)
         this.store.tickets.save(current)
       })
       const memory = repairing ? undefined : new TaskMemory(this.store).context(group.id, group.owner, ticket.id)
@@ -1153,7 +1160,7 @@ export class NativeDispatcher {
       const recheck = !!(evidence?.prior_failures || evidence?.checks.some(c => c.status === 'failed') ||
         evidence?.scenarios?.some(c => c.status === 'failed') || verifying && assignment.reworkFeedback)
       const supplement = !!ticket.cluster.supplement
-      const instruction = `${assignment.resumeThreadId ? '宿主请求续接原会话，以运行时回执为准。历史分析和失败记录仅作背景，按本轮交接重新读取文件、核对摘要并重跑受影响的测试，重新给出结论。不要重复已完成的外部操作。' : ticket.assignments.length > 1 ? '本次为新调用，未续接原会话，先核对已有文件与历史，不要重复已完成的外部操作。' : ''}按批准分工完成本工作项并实际验证，不得自行拆分正式工作项、创建正式执行员或改派。结果、阻塞、求助和变更建议交给总控，最终返回 state 和 summary，需可视化时另加 blocks。summary 列出本工作项实际创建或修改的文件路径、变更类型及用途，说明已完成事项、实际检查结果和未完成或未验证事项。程序交接列出实际入口、工作目录及已验证的启动方法。文件清单包括代码、配置、文档等实际改动，不限于最终交付文件，无文件变更或无遗留事项时明确说明，不编造路径和完成状态。ready 仅表示此工作项结束，不代表正式交付已完成。本步骤为${independentVerification(step) ? '独立验收' : '普通工作项（即使成员是 verifier，也按制作角色登记回执）'}。` +
+      const instruction = `${assignment.resumeThreadId ? '宿主请求续接原会话，以运行时回执为准。历史分析和失败记录仅作背景，按本轮交接重新读取文件、核对摘要并重跑受影响的测试，重新给出结论。不要重复已完成的外部操作。' : ticket.assignments.length > 1 ? '本次为新调用，未续接原会话，先核对已有文件与历史，不要重复已完成的外部操作。' : ''}按批准分工完成本工作项并实际验证，不得自行拆分正式工作项、创建正式执行员或改派。结果、未解决的阻塞、权限申请和变更建议交给总控，最终返回 state 和 summary，需可视化时另加 blocks。summary 列出本工作项实际创建或修改的文件路径、变更类型及用途，说明已完成事项、实际检查结果和未完成或未验证事项。程序交接列出实际入口、工作目录及已验证的启动方法。文件清单包括代码、配置、文档等实际改动，不限于最终交付文件，无文件变更或无遗留事项时明确说明，不编造路径和完成状态。ready 仅表示此工作项结束，不代表正式交付已完成。本步骤为${independentVerification(step) ? '独立验收' : '普通工作项（即使成员是 verifier，也按制作角色登记回执）'}。` +
         (verifying
           ? ' 独立验收不得制作或修改被验收成果。delivery.files 返回空数组，逐项独立检查 delivery_candidates 的确定版本，在 delivery.checks 原样填写 artifact_id、sha256，以及 status、method、evidence。只有实际检查通过才能填写 passed；证据须包含检查方法、实际结果与未验证边界。发现缺陷填 failed，未完成填 pending，不适用填 not_applicable；后两者不会自动通过。报告类成果可核查 report_text，文件成果使用获准工具读取 path 并核对摘要。'
           : ' 制作步骤在原路径继续编辑。delivery.files 列出 output_files 和最终交付文件的项目内相对路径与 name。纯文本成果将保存 summary 快照。')
@@ -1175,7 +1182,8 @@ export class NativeDispatcher {
       const input = JSON.stringify({ goal: repairing ? step.title : plan.goal ?? group.goal, constraints: plan.constraints, work_item: step, verify_scratch_dir: scratch?.relative,
         plan_projection: repairing ? undefined : { id: plan.id, revision: plan.revision, hash: plan.hash,
           steps: [...(ticket.cluster.supplement ? [step] : []), ...plan.steps].filter(item => item.id === step.id || step.depends_on.includes(item.id)) },
-        memory, ...(!repairing || !assignment.resumeThreadId ? handoffContext() : {}),
+        memory, ...(includeHandoff ? handoffContext() : {}),
+        ...(returned && { prior_blocker: returned.summary }),
         verification_evidence: evidence,
         rework_feedback: assignment.reworkFeedback,
         require_resume: assignment.resumeThreadId ? true : undefined,
@@ -1187,6 +1195,7 @@ export class NativeDispatcher {
         network_access: envelope.network_access ?? false, external_data: envelope.external_data },
         file_handoff: handoff, file_writes: scratch ? [...writing, scratch.relative] : writing,
         instruction: instruction + (references.length ? ' reference_artifacts 为只读历史参考，不在本步验收或交付，不得用于 checks、scenarios 或沿用通过结论。' : '') + (verifying ? verificationProtocol(step, recheck, supplement) : '') + (scratch ? ' 在项目相对路径 verify_scratch_dir 内独立编写、修改并运行正常、边界和反例测试，确认实际用例数大于零，记录输入、预期、实际与复现方法。仅此临时区允许测试写入，由宿主在进程退出后清理 verify_scratch_dir，验证者不得删除、移动或替换临时区本身及其父目录，不提交临时文件，不启动后台进程。' : '') +
+          (returned ? ' 按总控本轮指令和最新交接继续。prior_blocker 为上次报告，保留失败依据及原断言，核对现状，勿重复提交结果未确认的操作。' : '') +
           (working.size ? ' state=working 是本工作项中断时的工作版本，original_sha256 保留上游登记摘要。保留已有修改和原始断言，完成后作为新版本提交，须重新验收。' : '') +
           (assignment.resumeReviewToken ? ' 已按项核对接续。先查原线程的操作终态、已有产物和临时资源，禁止重放未确认操作。证据不足时报告阻塞。' : '') +
           ' 文件交接以 file_handoff 的路径、revision 和摘要为准。文件工具使用 path，容器命令使用 command_path。只写 file_writes 范围，发现其他改动应报告并补登记。' +
@@ -1348,6 +1357,10 @@ export class NativeDispatcher {
         if (source.report?.state === 'ready') {
           if (source.native.state !== 'completed' || source.native.thread_id !== original || !source.native.turn_id ||
               before.report?.state !== 'ready' || before.native?.exit_unknown || before.native?.state !== 'completed') throw error
+        } else if (verified || last.reworkReportId === source.id) {
+          const returned = reportedBlock(verified ? verified.ticket : current, id => this.recovery(id),
+            verified ? undefined : current.assignments.length - 2)
+          if (returned?.assignment !== source.id || returned.thread !== original) throw error
         } else {
           const proof = replayProof(current, id => this.recovery(id), current.assignments.length - 2)
           if (proof?.thread !== original || proof.audit.side_effects === 'external_or_unknown') throw error
@@ -1418,7 +1431,9 @@ export class NativeDispatcher {
         }
       }
       if (output.state !== 'ready') {
-        reportDiagnostic = diagnostic(output.summary, '先核实报告、相关路径和已有操作，仅按当前授权和恢复资格处置。', true)
+        reportDiagnostic = diagnostic(output.summary, output.state === 'blocked' && !verification && interruption?.worker_report
+          ? '总控可按报告安排授权范围内的返工和复验，执行员按新指令处理。'
+          : '先核实报告、相关路径和已有操作，仅按当前授权和恢复资格处置。', true)
         record('execution.diagnostic', { ...reportDiagnostic })
       }
       let undeclared: NonNullable<typeof changes>['files'] = []

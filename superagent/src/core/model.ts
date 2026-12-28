@@ -232,6 +232,8 @@ export interface Assignment {
   idleAt?: string
   /** Bound by the host before enqueueing the new assignment. */
   reworkFeedback?: string
+  /** A controller instruction following a returned blocker, never a retry. */
+  reworkReportId?: string
   /** Controller choice for this repair only. Never edits the approved plan. */
   reworkSession?: 'new' | 'resume' | 'prefer_resume'
   /** Exact ordinary file handoff and dependency reports. Never used to grant verification credit. */

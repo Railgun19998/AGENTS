@@ -224,7 +224,7 @@ export interface ClusterEvent {
 }
 export interface WorkerParticipation {
   agent_id: string; agent_name: string; role: AgentRole; ticket_id: string; index: number; title: string
-  runtime?: RuntimeId; state: 'checking' | 'reachable' | 'unreachable' | 'running' | 'approval' | 'input' | 'blocked' | 'failed' | 'stopped' | 'completed' | 'paused' | 'queued' | 'unknown'
+  runtime?: RuntimeId; state: 'checking' | 'reachable' | 'unreachable' | 'starting' | 'running' | 'approval' | 'input' | 'blocked' | 'failed' | 'stopped' | 'completed' | 'paused' | 'queued' | 'unknown'
 }
 export type NativeResumption = 'requested' | 'confirmed' | 'unconfirmed' | 'fresh'
 export function resumptionLabel(state: unknown): string {
@@ -251,10 +251,12 @@ export interface TaskGroupDetail {
   attachments?: import('./attachment-model.ts').AttachmentRef[]
   task: TaskGroup; plan?: PlanRevision; envelope?: ExecutionEnvelope; grant?: ExecutionGrant; approvals: StageApproval[]
   events: ClusterEvent[]; last_seq: number
-  work_items: { id: string; step_id?: string; supplement?: boolean; reworking?: boolean; title: string; role: AgentRole; agent_id?: string; agent_name?: string; attempts: number; outcome?: string; report?: string; file_wait?: string; blocks?: import('./visual-model.ts').VisualBlock[]; runtime?: RuntimeId; resumption?: NativeResumption; fresh_requested?: true }[]
+  work_items: { id: string; step_id?: string; supplement?: boolean; reworking?: boolean; title: string; role: AgentRole; agent_id?: string; agent_name?: string; attempts: number; execution_state?: WorkerParticipation['state']; outcome?: string; report?: string; file_wait?: string; blocks?: import('./visual-model.ts').VisualBlock[]; runtime?: RuntimeId; resumption?: NativeResumption; fresh_requested?: true }[]
   native_requests?: NativeRequest[]
 }
 export interface NativeRecovery {
+  /** Structured worker response with no runtime refusal. Text quoted in its summary is not a provider error. */
+  worker_report?: true
   /** Correlated native load refusal before submitting the work, never inferred from worker output. */
   session_unavailable?: true
   /** Host binding refusal without a runtime invocation. No authority to downgrade a strict request. */

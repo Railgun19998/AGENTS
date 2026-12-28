@@ -9,6 +9,41 @@ const notes: PlanStep = { id: 'notes', role: 'document_builder', title: '整理�
 // No dependency on build. The documentation step must survive even if the production step changes.
 const analysis: PlanStep = { id: 'analysis', role: 'document_builder', title: '技术分析', acceptance: '独立分析', depends_on: [], write_paths: [] }
 
+it('lists only the approved revision when a parallel step changes during a retained attempt', async () => {
+  const release = Promise.withResolvers<void>()
+  const snapshots: { step_id: string; title: string; contactable: boolean }[][] = []
+  const h = deliveryHost({ async run(_, raw, _schema, _signal, _configuration, session) {
+    const body = JSON.parse(raw), thread_id = body.work_item?.id ?? session!.resumed_thread!
+    const reply = (output: unknown) => ({ output, thread_id, turn_id: crypto.randomUUID() })
+    if (thread_id === 'analysis') {
+      if (body.task_members) snapshots.push(body.task_members)
+      if (snapshots.length === 1) await release.promise
+      if (snapshots.length < 2) return reply({ response: { action: 'list_task_members' } })
+    }
+    return reply({ state: 'ready', summary: '已核对任务分工' })
+  } })
+  try {
+    const start = h.prepare([analysis, notes], undefined, ['native'], 1)
+    const id = start.task.id, read = () => h.engine.taskGroup(id, start.task.owner)
+    h.effects.start()
+    await vi.waitFor(() => expect(snapshots).toHaveLength(1), { timeout: 5000 })
+    const draft = h.engine.saveTaskPlan(id, { expected_version: read().task.version,
+      steps: [{ ...notes, title: '更新术语表', acceptance: '第二版' }],
+      revision_request: { base_hash: start.plan!.hash, reason: '仅修订未启动步骤', links: [] } }, deliveryIdentity())
+    const approved = h.engine.approveTaskStage(id, { stage: 'plan', expected_version: draft.task.version,
+      target_hash: draft.pending_plan!.hash, execution_hash: draft.pending_envelope!.hash, decision: 'approve' }, deliveryIdentity())
+    expect(ticket(approved, 'analysis').id).toBe(ticket(start, 'analysis').id)
+    expect(ticket(approved, 'notes').id).not.toBe(ticket(start, 'notes').id)
+    release.resolve()
+    await h.effects.idle()
+    expect(snapshots.map(rows => rows.map(row => [row.step_id, row.title, row.contactable])), read().task.blocker).toEqual([
+      [['analysis', '技术分析', false], ['notes', '整理术语', false]],
+      [['analysis', '技术分析', false], ['notes', '更新术语表', false]],
+    ])
+    expect(ticket(read(), 'analysis')).toMatchObject({ attempts: 1, outcome: 'completed' })
+  } finally { release.resolve(); await h.close() }
+}, 15000)
+
 it.each([
   { changed: notes, posted: false, askAfterCommit: true },
   { changed: notes, posted: false },

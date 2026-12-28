@@ -282,6 +282,44 @@ async function openArchiveStep(detail: TaskGroupDetail) {
   return document.querySelector<HTMLElement>('[data-plan-step="step-archive"]')!
 }
 
+it('follows the latest assignment in the drawer and open plan even with a stale running participant', async () => {
+  const detail = sampleDetail(), item = detail.work_items[1]!
+  item.attempts = 2
+  item.execution_state = 'queued'
+  const modal = await openArchiveStep(detail)
+  const check = (label: string, tone: string) => {
+    const card = container.querySelector('[aria-label^="查看工作计划步骤 #2"]')!
+    for (const step of [card, modal]) {
+      const badge = step.querySelector('.fc-drawer-plan-status')!
+      expect(badge.textContent).toBe(label)
+      expect(badge.getAttribute('data-tone')).toBe(tone)
+    }
+  }
+  check('排队中', 'waiting')
+  for (const [execution_state, label, tone] of [['starting', '启动中', 'waiting'], ['running', '执行中', 'active'],
+    ['paused', '已暂停', 'waiting'], ['failed', '执行失败', 'error'], ['completed', '已完成', 'done']] as const) {
+    const next = { ...detail, work_items: [detail.work_items[0]!, { ...item, execution_state }] }
+    await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}>
+      <HybridContextDrawer open scopeId={detail.task.id} profiles={profiles} detail={next} />
+    </PanelProvider>))
+    check(label, tone)
+  }
+})
+
+it('never treats attempt counts or a prior dispatch as proof that a retry is running', () => {
+  const detail = sampleDetail(), item = detail.work_items[1]!
+  item.attempts = 3
+  const step = () => buildDrawerPlanSteps(detail)[1]
+  expect(buildDrawerPlanSteps({ ...detail, participants: [] })[1]?.tone).toBe('idle')
+  item.reworking = true
+  item.execution_state = 'queued'
+  expect(step()).toMatchObject({ status: '排队中', tone: 'waiting' })
+  item.execution_state = 'starting'
+  expect(step()).toMatchObject({ status: '启动中', tone: 'waiting' })
+  item.execution_state = 'running'
+  expect(step()).toMatchObject({ status: '返工中', tone: 'active' })
+})
+
 it('uses only confirmed work snapshots across pauses, stale polls and plan changes, including times over 24 hours', async () => {
   const detail = sampleDetail()
   await openArchiveStep(detail)

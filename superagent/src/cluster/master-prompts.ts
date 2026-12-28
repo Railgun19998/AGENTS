@@ -34,7 +34,7 @@ const CONTROL_INSTRUCTIONS: Record<Control, string> = {
   review_evidence: '由宿主重新核对原工具事件、执行终态、文件归属及交接版本。保留历史失败和原始报告。只复核，不重跑命令、不自动采信。',
   deliver: '正式交付。reply 是给用户的交付说明。artifact_ids 可限定实际交付范围，省略则交付全部当前成果。',
   deliver_with_issues: '带已知问题交付。reply 写清实际交付范围、问题及影响。artifact_ids 可限定范围，省略则交付全部当前成果。',
-  rework_steps: '用 targets 指定需返工的制作步骤和需要随之复验的原验证步骤，分别写 step_id、instruction。可按用户要求为本轮指定 session（resume 严格接续、prefer_resume 安全时允许切换、new 新建），不得降低用户要求。只执行指定项，不自动重派下游。共限3轮，不扩权，不绕过恢复限制。',
+  rework_steps: '原计划内的缺陷由你决定返工。worker_report 表示执行员已交回报告，依据报告和分工安排新工作，具体命令由执行员决定。用 targets 一并指定责任步骤、需重新集成的受阻步骤及受影响的原验证步骤，分别写 step_id、instruction，说明失败依据和复验要求。按依赖执行指定项，不自动重派下游。可按用户要求为本轮指定 session（resume 严格接续、prefer_resume 安全时允许切换、new 新建），不得降低用户要求。共限3轮，不扩权，不绕过恢复限制。',
   resume_stalled: '只恢复当前目标可安全重试的瞬时故障。reason 说明依据，impact 说明影响范围，resume_when 记录恢复条件。宿主按 Retry-After 或退避等待，单项2次、计划3次。无进展超时须核实审计和恢复资格。总时限到达或启动重试已处理时不得自主恢复，不用返工绕过。先核对已有状态，跳过已完成操作。认证、额度、权限、依赖缺失、外部结果未知、记录缺失或超限须停止并报告用户。',
   answer_worker_questions: '仅据项目记录、上游成果等可核实事实代答整批已有命令、路径、接口字段或规范。answers 按原 id 提供 answer，原样摘录记录中的命令、路径、字段名或规范，不添加指令，questions 返回空数组。业务选择、需求变化、个人信息、凭据、授权、风险确认或任何不确定项均将 control 置空，整批原问题通过 questions 转交用户。代答不产生授权。',
   dispatch_verification: '指定 verification_step_id 和 verification_instruction，按原验收授权独立补查。每轮独立验收最多补验一次。',

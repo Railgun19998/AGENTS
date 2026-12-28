@@ -452,7 +452,182 @@ describe('AppUpdater service', () => {
   })
 })
 
+describe('AppUpdater Windows full package', () => {
+  const file = 'AGENTS-ver1.6.0-windows-x64.zip'
+  const target = { target_version: '1.6.0', mode: 'full' }
+  const bytes = Buffer.from('full package fixture')
+  const newLock = sha256('changed dependencies')
+
+  async function fixture(chunked = false) {
+    const superagentDir = join(tempRoot, 'superagent')
+    mkdirSync(join(superagentDir, 'node_modules'))
+    mkdirSync(join(tempRoot, 'runtime'))
+    writeFileSync(join(tempRoot, 'runtime', 'node.exe'), 'bundled runtime')
+    writeFileSync(join(superagentDir, 'package.json'), JSON.stringify({ name: 'dsh-superagent', version: '1.5.9' }))
+    const localLock = sha256(readFileSync(join(superagentDir, 'pnpm-lock.yaml')))
+    const requests: string[] = []
+    const base = await startMockServer((path, res) => {
+      requests.push(path)
+      if (path.endsWith('/update-manifest.json')) res.end(JSON.stringify(manifest))
+      else if (path === '/' + file || path === '/mirror/' + file) {
+        if (chunked) res.writeHead(200, { 'transfer-encoding': 'chunked' })
+        res.end(bytes)
+      }
+      else res.writeHead(404).end()
+    })
+    const manifest = {
+      schema: 1, version: target.target_version, tag: 'ver1.6.0', runtime_major: 24, lockfile_sha256: newLock,
+      patch: { file: 'patch.zip', url: base + '/patch.zip', size: 5, sha256: sha256('patch') },
+      full: { file, url: base + '/' + file, size: bytes.length, sha256: sha256(bytes) },
+    }
+    const spawnApply = vi.fn((_runner: string, _job: string) => {}), onRestartRequired = vi.fn()
+    const hasConcurrentWork = vi.fn(() => false)
+    const updater = new AppUpdater(store, new ClusterSettings(store), {
+      runningVersion: '1.5.9', platform: 'win32', nodeVersion: '24.16.0', superagentDir,
+      port: Number(new URL(base).port), manifestUrl: base + '/update-manifest.json',
+      spawnApply, onRestartRequired, hasConcurrentWork,
+    })
+    return { updater, manifest, base, requests, localLock, superagentDir, spawnApply, onRestartRequired, hasConcurrentWork }
+  }
+
+  it.each(['lock', 'runtime', 'no patch'])('selects only the verified full asset for %s and requires explicit consent', async cause => {
+    const { updater, manifest, base, requests, localLock, spawnApply, onRestartRequired } = await fixture()
+    if (cause !== 'lock') manifest.lockfile_sha256 = localLock
+    if (cause === 'runtime') manifest.runtime_major = 26
+    if (cause === 'no patch') Reflect.deleteProperty(manifest, 'patch')
+    updater.saveConfig({ mirror_url: base + '/mirror/', expected_version: 0 })
+    expect((await updater.check()).check).toMatchObject({
+      mode: 'full', has_update: true, latest_version: '1.6.0', full: { url: base + '/mirror/' + file },
+    })
+    await expect(updater.apply({ target_version: target.target_version })).rejects.toMatchObject({ status: 409, code: 'update_patch_unavailable' })
+    await expect(updater.apply({ ...target, target_version: '1.6.1' })).rejects.toMatchObject({ status: 409, code: 'update_version_mismatch' })
+    expect(requests).toEqual(['/mirror/update-manifest.json'])
+    const result = await updater.apply(target)
+    expect(requests).toEqual(['/mirror/update-manifest.json', '/mirror/' + file])
+    expect(result).toMatchObject({ phase: 'applying', last_update: { mode: 'full', state: 'applying' } })
+    expect(spawnApply).toHaveBeenCalledOnce()
+    const [, jobPath] = spawnApply.mock.calls[0]!
+    const job = JSON.parse(readFileSync(jobPath, 'utf8'))
+    expect(job).toMatchObject({
+      mode: 'full', from_version: '1.5.9', target_version: '1.6.0', patch_sha256: sha256(bytes),
+      runtime_major: manifest.runtime_major, lockfile_sha256: manifest.lockfile_sha256,
+    })
+    expect(job.patch_zip).toBe(join(job.staging_dir, file))
+    expect(readFileSync(job.patch_zip)).toEqual(bytes)
+    expect(JSON.parse(readFileSync(join(job.staging_dir, 'proceed.json'), 'utf8')).run_id).toBe(result.last_update?.run_id)
+    expect(onRestartRequired).toHaveBeenCalledOnce()
+  })
+
+  it('prefers a compatible patch and rejects a request to substitute the full archive', async () => {
+    const { updater, manifest, localLock, requests, superagentDir } = await fixture()
+    manifest.lockfile_sha256 = localLock
+    expect((await updater.check()).check?.mode).toBe('patch')
+    await expect(updater.apply(target)).rejects.toMatchObject({ status: 409 })
+    writeFileSync(join(superagentDir, 'pnpm-lock.yaml'), 'changed after check')
+    await expect(updater.apply({ target_version: target.target_version })).rejects.toMatchObject({ code: 'update_installation_changed' })
+    expect(requests).toEqual(['/update-manifest.json'])
+  })
+
+  it.each(['no lock', 'no runtime version', 'no full archive', 'wrong package name', 'over 1 GiB', 'source tree', 'missing runtime'])(
+    'keeps the manual upgrade path for %s', async reason => {
+      const { updater, manifest, superagentDir, requests, spawnApply } = await fixture()
+      if (reason === 'no lock') Reflect.deleteProperty(manifest, 'lockfile_sha256')
+      if (reason === 'no runtime version') Reflect.deleteProperty(manifest, 'runtime_major')
+      if (reason === 'no full archive') Reflect.deleteProperty(manifest, 'full')
+      if (reason === 'wrong package name') manifest.full.file = 'AGENTS-ver1.6.0-source.zip'
+      if (reason === 'over 1 GiB') manifest.full.size = 1024 ** 3 + 1
+      if (reason === 'source tree') mkdirSync(join(superagentDir, 'src'))
+      if (reason === 'missing runtime') rmSync(join(tempRoot, 'runtime', 'node.exe'))
+      expect((await updater.check()).check).toMatchObject({ has_update: true, mode: 'full_required' })
+      await expect(updater.apply(target)).rejects.toMatchObject({ status: 409 })
+      expect(requests).toEqual(['/update-manifest.json'])
+      expect(spawnApply).not.toHaveBeenCalled()
+    })
+
+  it('rejects an untrusted full asset URL before download', async () => {
+    const { updater, manifest, requests } = await fixture()
+    manifest.full.url = 'https://untrusted.invalid/' + file
+    await expect(updater.check()).rejects.toMatchObject({ code: 'untrusted_update_url' })
+    await expect(updater.apply(target)).rejects.toMatchObject({ status: 409 })
+    expect(requests).toEqual(['/update-manifest.json'])
+  })
+
+  it('re-checks the installed layout between check and apply', async () => {
+    const { updater, superagentDir, requests } = await fixture()
+    expect((await updater.check()).check?.mode).toBe('full')
+    mkdirSync(join(superagentDir, 'src'))
+    await expect(updater.apply(target)).rejects.toMatchObject({ status: 409, code: 'update_full_unavailable' })
+    expect(requests).toEqual(['/update-manifest.json'])
+  })
+
+  it.each([
+    ['size header', 'update_size_mismatch'],
+    ['short stream', 'update_size_mismatch'],
+    ['long stream', 'update_size_mismatch'],
+    ['checksum', 'update_checksum_mismatch'],
+    ['busy before download', 'update_busy'],
+    ['busy after download', 'update_busy'],
+  ])('does not hand off on %s failure', async (fault, code) => {
+    const { updater, manifest, requests, spawnApply, onRestartRequired, hasConcurrentWork } = await fixture(fault.endsWith('stream'))
+    if (fault === 'size header' || fault === 'short stream') manifest.full.size++
+    if (fault === 'long stream') manifest.full.size--
+    if (fault === 'checksum') manifest.full.sha256 = sha256('other package')
+    if (fault === 'busy before download') hasConcurrentWork.mockReturnValueOnce(true)
+    if (fault === 'busy after download') hasConcurrentWork.mockReturnValueOnce(false).mockReturnValueOnce(true)
+    expect((await updater.check()).check?.mode).toBe('full')
+    await expect(updater.apply(target)).rejects.toMatchObject({ status: code === 'update_busy' ? 409 : 503, code })
+    expect(requests).toEqual(fault === 'busy before download' ? ['/update-manifest.json'] : ['/update-manifest.json', '/' + file])
+    expect(updater.status().phase).toBe('idle')
+    expect(spawnApply).not.toHaveBeenCalled()
+    expect(onRestartRequired).not.toHaveBeenCalled()
+  })
+})
+
 describe.skipIf(process.platform !== 'win32')('apply-update.ps1 real execution', () => {
+  it.each([
+    ['superagent/.env.local', 'disallowed'],
+    ['superagent/.local-cluster/data/orchestrator.sqlite', 'disallowed'],
+    ['superagent/node_modules/../../.env.local', 'Invalid update entry'],
+    ['runtime/extra.dll:metadata', 'Invalid update entry'],
+    ['SUPERAGENT/package.json', 'Duplicate update entry'],
+    ['wrong version', 'build version mismatch'],
+    ['wrong lock', 'lockfile mismatch'],
+    ['bad runtime', 'runtime or dependencies'],
+  ])('rejects an invalid Windows package before handing off (%s)', async (fault, message) => {
+    const dir = join(tempRoot, 'superagent'), file = 'AGENTS-ver1.6.0-windows-x64.zip'
+    mkdirSync(join(dir, 'node_modules'))
+    mkdirSync(join(tempRoot, 'runtime'))
+    writeFileSync(join(tempRoot, 'runtime/node.exe'), 'original')
+    writeFileSync(join(dir, '.env.local'), 'keep')
+    writeFileSync(join(dir, 'scripts/start-local.ps1'), 'exit 1')
+    const zip = new JSZip()
+    const add = (path: string, data: string) => zip.file(file.slice(0, -4) + '/' + path, data, { createFolders: false })
+    add('superagent/package.json', JSON.stringify({ name: 'dsh-superagent', version: fault === 'wrong version' ? '1.5.9' : '1.6.0' }))
+    add('superagent/.local-cluster/app/build-manifest.json', JSON.stringify({ schema: 1, version: '1.6.0' }))
+    add('superagent/pnpm-lock.yaml', fault === 'wrong lock' ? 'unexpected' : 'new lock')
+    for (const name of ['pnpm-workspace.yaml', 'scripts/start-local.ps1', 'scripts/stop-local.ps1', 'scripts/apply-update.ps1']) {
+      add('superagent/' + name, 'fixture')
+    }
+    if (fault.includes('/')) add(fault, 'refuse')
+    const bytes = await zip.generateAsync({ type: 'nodebuffer' })
+    const base = await startMockServer((path, res) => {
+      if (path === '/' + file) res.end(bytes)
+      else res.end(JSON.stringify({ version: '1.6.0', runtime_major: 24, lockfile_sha256: sha256('new lock'),
+        full: { file, url: base + '/' + file, size: bytes.length, sha256: sha256(bytes) } }))
+    })
+    const onRestartRequired = vi.fn()
+    const updater = new AppUpdater(store, new ClusterSettings(store), {
+      superagentDir: dir, runningVersion: '1.5.9', port: Number(new URL(base).port), manifestUrl: base, onRestartRequired,
+    })
+    expect((await updater.check()).check?.mode).toBe('full')
+    await expect(updater.apply({ target_version: '1.6.0', mode: 'full' })).rejects.toThrow(message)
+    expect(onRestartRequired).not.toHaveBeenCalled()
+    expect(updater.status().last_update).toMatchObject({ state: 'failed', mode: 'full' })
+    expect(readFileSync(join(tempRoot, 'runtime/node.exe'), 'utf8')).toBe('original')
+    expect(readFileSync(join(dir, '.env.local'), 'utf8')).toBe('keep')
+    expect(store.db.prepare('PRAGMA integrity_check').get()).toMatchObject({ integrity_check: 'ok' })
+  }, 20000)
+
   it.each(['exit 0', 'invalid archive'])('does not stop on preflight failure (%s)', async kind => {
     const superagentDir = join(tempRoot, 'superagent')
     if (kind === 'exit 0') writeFileSync(join(superagentDir, 'scripts', 'apply-update.ps1'), 'exit 0')

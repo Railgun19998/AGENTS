@@ -31,7 +31,7 @@ const memberRoleLabel = (role: string) => role === 'planner' ? '规划' : roleNa
 const fmt = (value: number) => value.toLocaleString('zh-CN')
 const fmtCompact = (value: number) => value >= 1_000_000 ? `${(value / 1_000_000).toFixed(2)}M` : value >= 10_000 ? `${(value / 1_000).toFixed(1)}K` : fmt(value)
 
-const workerStates = { checking: '自检中', unreachable: '不可达', reachable: '可达', approval: '等待审批', input: '等待补充', running: '执行中', queued: '排队中', paused: '已暂停',
+const workerStates = { checking: '自检中', unreachable: '不可达', reachable: '可达', approval: '等待审批', input: '等待补充', running: '执行中', starting: '启动中', queued: '排队中', paused: '已暂停',
   blocked: '受阻', failed: '执行失败', stopped: '已停止', unknown: '状态未知', completed: '已完成' } as const
 const priorities = Object.keys(workerStates) as WorkerParticipation['state'][]
 function masterState(task?: TaskGroupDetail['task']) {
@@ -111,7 +111,7 @@ export interface DrawerPlanStep extends StepFileProps {
 function workerStateTone(state: WorkerParticipation['state']): PlanStepTone {
   if (state === 'completed') return 'done'
   if (state === 'running' || state === 'checking') return 'active'
-  if (state === 'approval' || state === 'input' || state === 'blocked' || state === 'queued' || state === 'paused') return 'waiting'
+  if (state === 'approval' || state === 'input' || state === 'blocked' || state === 'starting' || state === 'queued' || state === 'paused') return 'waiting'
   if (state === 'failed' || state === 'unreachable') return 'error'
   return 'idle'
 }
@@ -119,11 +119,14 @@ function workerStateTone(state: WorkerParticipation['state']): PlanStepTone {
 export function resolvePlanStepStatus(detail: TaskGroupDetail, participant?: WorkerParticipation, workItem?: TaskGroupDetail['work_items'][number]): { status: string; tone: PlanStepTone } {
   if (workItem && detail.task.pending_inputs?.includes(workItem.id)) return { status: '待核对新输入', tone: 'waiting' }
   const requested = workItem?.fresh_requested && !workItem.resumption
-  if (workItem?.reworking && !detail.task.paused && !workItem.outcome && !['cancelling', 'cancelled'].includes(detail.task.stage)
-    && (!participant || ['queued', 'running', 'completed'].includes(participant.state)))
+  // Participation may still describe a previous attempt when the latest one is queued.
+  const state = workItem?.execution_state ?? participant?.state
+  const legacyRework = !workItem?.execution_state && (!state || state === 'completed')
+  if (workItem?.reworking && (state === 'running' || legacyRework) && !detail.task.paused && !workItem.outcome
+    && !['cancelling', 'cancelled'].includes(detail.task.stage))
     return { status: '返工中', tone: 'active' }
-  if (participant && !(requested && ['queued', 'running', 'unknown'].includes(participant.state)))
-    return { status: workerStates[participant.state], tone: workerStateTone(participant.state) }
+  if (state && !(requested && ['queued', 'starting', 'running', 'unknown'].includes(state)))
+    return { status: workerStates[state], tone: workerStateTone(state) }
   if (workItem?.outcome) {
     if (['completed', 'merged', 'closed'].includes(workItem.outcome)) return { status: '已完成', tone: 'done' }
     if (workItem.outcome === 'failed') return { status: '执行失败', tone: 'error' }
@@ -136,8 +139,8 @@ export function resolvePlanStepStatus(detail: TaskGroupDetail, participant?: Wor
     if (detail.task.paused) return { status: '已暂停', tone: 'waiting' }
     return { status: '已申请新会话，尚无启动回执', tone: 'waiting' }
   }
+  if (workItem && detail.task.paused) return { status: '已暂停', tone: 'waiting' }
   if (workItem?.file_wait) return { status: '排队中', tone: 'waiting' }
-  if (workItem && workItem.attempts > 0) return detail.task.paused ? { status: '已暂停', tone: 'waiting' } : { status: '执行中', tone: 'active' }
   if (['awaiting_plan_approval', 'preparing_execution', 'awaiting_execution_approval'].includes(detail.task.stage)) return { status: '待确认', tone: 'waiting' }
   if (['cancelling', 'cancelled'].includes(detail.task.stage)) return { status: '已停止', tone: 'idle' }
   return { status: '待执行', tone: 'idle' }

@@ -6,6 +6,8 @@ import { MASTER_PLAN_INSTRUCTIONS, MASTER_CHAT_INSTRUCTIONS } from '../src/clust
 import { PlanSchema, RevisionOutputSchema } from '../src/cluster/schema.ts'
 import { boundBase, mergeRevision } from '../src/cluster/plan-revision.ts'
 import { workerExecution } from '../src/cluster/worker-continuation.ts'
+import { workerParticipation } from '../src/cluster/participants.ts'
+import { buildDrawerPlanSteps } from '../src/client/context-drawer.tsx'
 import type { PlanStep } from '../src/cluster/model.ts'
 import { deliveryHost, deliveryIdentity } from './fixtures/task-delivery.ts'
 
@@ -81,6 +83,67 @@ it('looks beyond a full page of conflicting writers and exclusive devices to sta
   } finally { gate.resolve() }
   await h.effects.idle()
   expect(seen).toHaveLength(22)
+}, 20000)
+
+it('keeps step #4 queued behind #2 after the write-wait event leaves the latest 200 events', async () => {
+  const release = Promise.withResolvers<void>(), launch = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>()
+  const started: string[] = []
+  const h = deliveryHost({ async run(_, input, _schema, _signal, _config, session) {
+    const id = JSON.parse(input).work_item.id as string
+    started.push(id)
+    if (id === 'four') await launch.promise
+    const thread_id = 'thread-' + id, turn_id = 'turn-' + id
+    session!.event('session.started', { thread_id })
+    session!.event('session.turn', { thread_id, turn_id })
+    if (id === 'two') await release.promise
+    if (id === 'four') await finish.promise
+    return { thread_id, turn_id, output: { state: 'ready', summary: id } }
+  } })
+  hosts.push(h)
+  const { task } = h.prepare([step('one'), step('two'), step('three'), { ...step('four'), write_paths: ['two.txt'] }], undefined, ['native'], 4)
+  const fourth = task.ticket_ids[3]!
+  const attempt = () => h.store.tickets.get(fourth)!.assignments.at(-1)!
+  const detail = () => h.engine.taskGroup(task.id, 'local-owner', false)
+  const fourthItem = () => detail().work_items.find(item => item.id === fourth)!
+  const receipts = () => h.store.cluster.events.list(0, task.id, 1000)
+    .filter(event => event.data.ticket_id === fourth && ['collaboration.command', 'collaboration.started'].includes(event.type))
+    .map(event => event.type)
+  const steps = () => {
+    const current = detail()
+    return buildDrawerPlanSteps({ ...current, participants: workerParticipation(h.store, current.task) })
+  }
+  h.effects.start()
+  try {
+    await vi.waitFor(() => expect(fourthItem().file_wait).toBeTruthy(), { timeout: 5000 })
+    await vi.waitFor(() => expect(started).toContain('two'), { timeout: 5000 })
+    expect(steps()[1]?.status).toBe('执行中')
+    expect(steps()[3]).toMatchObject({ index: 4, id: 'four', status: '排队中' })
+    h.store.atomic(() => {
+      for (let i = 0; i < 210; i++) h.store.cluster.events.add({ task_group_id: task.id, version: task.version,
+        type: 'collaboration.progress', at: new Date().toISOString(), data: { ticket_id: task.ticket_ids[1], text: '进度 ' + i } })
+    })
+    expect(h.store.cluster.events.recent(task.id).some(event => event.type === 'file.write_waiting')).toBe(false)
+    expect(attempt().state).toBe('pending')
+    expect(attempt().native).toBeUndefined()
+    expect(started).not.toContain('four')
+    expect(receipts()).toEqual([])
+    expect(fourthItem().execution_state).toBe('queued')
+    expect(steps()[3]).toMatchObject({ status: '排队中', tone: 'waiting' })
+    release.resolve()
+    await vi.waitFor(() => expect(started).toContain('four'), { timeout: 5000 })
+    expect(attempt().native?.state).toBe('starting')
+    expect(receipts()).toEqual(['collaboration.command'])
+    expect(fourthItem().execution_state).toBe('starting')
+    expect(workerParticipation(h.store, detail().task).find(p => p.ticket_id === fourth)?.state).toBe('starting')
+    expect(steps()[3]).toMatchObject({ status: '启动中', tone: 'waiting' })
+    launch.resolve()
+    await vi.waitFor(() => expect(attempt().native?.turn_id).toBe('turn-four'), { timeout: 5000 })
+    expect(receipts()).toEqual(['collaboration.command', 'collaboration.started'])
+    expect(fourthItem().execution_state).toBe('running')
+    expect(steps()[3]).toMatchObject({ status: '执行中', tone: 'active' })
+  } finally { release.resolve(); launch.resolve(); finish.resolve() }
+  await h.effects.idle()
+  expect(steps()[3]).toMatchObject({ status: '已完成', tone: 'done' })
 }, 20000)
 
 it('rejects cross-branch native receipts without preventing unrelated workers from finishing', async () => {

@@ -1,10 +1,10 @@
-/** GitHub Release / mirror incremental patch checks, verified downloads, and external applier handoff. */
+/** GitHub Release / mirror checks, verified downloads, and external applier handoff. */
 import { createHash, randomUUID } from 'node:crypto'
 import koffi from 'koffi'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
-import { copyFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, createWriteStream, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fetch as undiciFetch, type Dispatcher } from 'undici'
 import { z } from 'zod'
@@ -17,6 +17,7 @@ export const DEFAULT_UPDATE_REPO = 'Railgun19998/AGENTS'
 const CONFIG_KEY = 'app-update-config'
 const MAX_MANIFEST_BYTES = 256 * 1024
 const MAX_PATCH_BYTES = 100 * 1024 * 1024
+const MAX_FULL_BYTES = 1024 * 1024 * 1024
 const SHA256_RE = /^[a-f0-9]{64}$/i
 const UPDATE_TIMEOUT_MS = 5 * 60_000
 
@@ -40,7 +41,9 @@ export interface UpdateCheckResult {
   latest_version: string
   latest_tag: string
   has_update: boolean
-  mode: 'up_to_date' | 'patch' | 'full_required'
+  mode: 'up_to_date' | 'patch' | 'full' | 'full_required'
+  target_lockfile_sha256?: string
+  target_runtime_major?: number
   reason?: string
   notes: string
   published_at?: string
@@ -50,6 +53,7 @@ export interface UpdateCheckResult {
 }
 export interface LastUpdateRecord {
   run_id?: string
+  mode?: 'patch' | 'full'
   state: 'applying' | 'stopping' | 'installing' | 'verifying' | 'succeeded' | 'rolled_back' | 'failed'
   from_version: string
   target_version: string
@@ -100,6 +104,7 @@ const saveConfigSchema = z.object({
 
 const applySchema = z.object({
   target_version: z.string().trim().min(1).max(64),
+  mode: z.enum(['patch', 'full']).default('patch'),
 }).strict()
 
 export function normalizeVersion(raw: string): string {
@@ -274,10 +279,10 @@ function startPowerShell(cwd: string, runner: string, job: string) {
 }
 
 /** A live child must acknowledge this exact job after locking and validating the archive. */
-async function launchApplier(cwd: string, runner: string, job: string, runId: string) {
+async function launchApplier(cwd: string, runner: string, job: string, runId: string, full: boolean) {
   const ready = join(dirname(job), 'ready.json')
   const child = startPowerShell(cwd, runner, job)
-  const deadline = performance.now() + 60_000
+  const deadline = performance.now() + (full ? 180_000 : 60_000)
   try {
     while (performance.now() < deadline) {
       if (existsSync(ready)) {
@@ -297,7 +302,17 @@ async function launchApplier(cwd: string, runner: string, job: string, runId: st
   }
 }
 
-/** Manages GitHub Release / mirror update checks, verified patch downloads, and handoff to the external update applier. */
+/** Only a portable Windows installation owns its runtime and node_modules. */
+function canReplaceBundle(root: string, dir: string) {
+  try {
+    if (dir !== join(root, 'superagent') || existsSync(join(dir, 'src')) ||
+      [root, dir].some(base => existsSync(join(base, '.git')))) return false
+    const node = join(root, 'runtime', 'node.exe'), modules = join(dir, 'node_modules')
+    return lstatSync(node).isFile() && lstatSync(modules).isDirectory()
+      && [node, modules, join(dir, '.local-cluster')].every(path => realpathSync.native(path).toLowerCase() === path.toLowerCase())
+  } catch { return false }
+}
+
 export class AppUpdater {
   private readonly runningVersion: string
   private readonly projectRoot: string
@@ -376,6 +391,7 @@ export class AppUpdater {
       if (!raw || typeof raw.state !== 'string' || typeof raw.target_version !== 'string') return undefined
       const record: LastUpdateRecord = {
         ...(typeof raw.run_id === 'string' ? { run_id: raw.run_id } : {}),
+        ...(raw.mode === 'patch' || raw.mode === 'full' ? { mode: raw.mode } : {}),
         state: raw.state as LastUpdateRecord['state'],
         from_version: typeof raw.from_version === 'string' ? raw.from_version : '',
         target_version: raw.target_version,
@@ -386,7 +402,7 @@ export class AppUpdater {
       }
       const age = Date.now() - Date.parse(record.at)
       // Never overwrite a late final receipt racing this read. A subsequent poll sees the real result.
-      if (inProgress(record) && (!Number.isFinite(age) || Math.abs(age) > UPDATE_TIMEOUT_MS)) {
+      if (inProgress(record) && (!Number.isFinite(age) || Math.abs(age) > UPDATE_TIMEOUT_MS * (record.mode === 'full' ? 2 : 1))) {
         return { ...record, state: 'failed', error: '更新状态确认超时，请核对运行版本和备份后重试。' }
       }
       return record
@@ -464,7 +480,7 @@ export class AppUpdater {
     }
     const officialPrefix = `https://github.com/${this.repo}/releases/`
     if (!asset.url.startsWith(officialPrefix)) {
-      throw new ClusterError(400, 'untrusted_update_url', '补丁下载地址不属于官方 GitHub Release 或已配置的镜像源。')
+      throw new ClusterError(400, 'untrusted_update_url', '更新包下载地址不属于官方 GitHub Release 或已配置的镜像源。')
     }
     return asset.url
   }
@@ -506,13 +522,16 @@ export class AppUpdater {
           ? { ...manifest.patch, url: this.allowedDownloadUrl(manifest.patch, mirrorUrl) }
           : undefined
         const full = manifest.full
-          ? { ...manifest.full, url: mirrorUrl ? `${mirrorUrl}/${manifest.full.file}` : manifest.full.url }
+          ? { ...manifest.full, url: this.allowedDownloadUrl(manifest.full, mirrorUrl) }
           : undefined
 
         let mode: UpdateCheckResult['mode'] = 'up_to_date'
         let reason: string | undefined
         if (hasUpdate) {
-          if (!patch) {
+          if (full && (!manifest.runtime_major || !manifest.lockfile_sha256)) {
+            mode = 'full_required'
+            reason = '更新清单缺少依赖或运行时校验信息，请手动下载完整预编译包。'
+          } else if (!patch) {
             mode = 'full_required'
             reason = '该版本未提供增量补丁包，请下载完整预编译包升级。'
           } else if (manifest.runtime_major && this.runtimeMajor && manifest.runtime_major !== this.runtimeMajor) {
@@ -524,11 +543,21 @@ export class AppUpdater {
           } else {
             mode = 'patch'
           }
+          if (mode === 'full_required' && full && manifest.runtime_major && manifest.lockfile_sha256
+            && full.size <= MAX_FULL_BYTES && full.file === `AGENTS-ver${latestVersion}-windows-x64.zip`
+            && this.platform === 'win32' && canReplaceBundle(this.projectRoot, this.superagentDir)) {
+            mode = 'full'
+            reason = !patch ? '此版本仅提供完整包。'
+              : manifest.runtime_major !== this.runtimeMajor ? 'Node.js 运行时主版本已变化，需同时更新运行时和依赖。'
+              : '依赖清单（pnpm-lock.yaml）已变化，需同时更新依赖。'
+          }
         }
         result = {
           checked_at: checkedAt,
           source: mirrorUrl || `GitHub (${this.repo})`,
           latest_version: latestVersion,
+          target_lockfile_sha256: manifest.lockfile_sha256,
+          target_runtime_major: manifest.runtime_major,
           latest_tag: latestTag,
           has_update: hasUpdate,
           mode,
@@ -611,28 +640,44 @@ export class AppUpdater {
     if (this.platform !== 'win32') {
       throw new ClusterError(503, 'update_unsupported_platform', '当前热更新脚本仅支持 Windows 环境。')
     }
-    const { target_version } = applySchema.parse(input)
+    const { target_version, mode } = applySchema.parse(input)
+    const full = mode === 'full'
     if (this.phase !== 'idle' || inProgress(this.readLastUpdate())) {
       throw new ClusterError(409, 'update_in_progress', '当前正在执行更新操作，请勿重复提交。')
     }
-    if (!this.matchesSource(this.checkedConfig) || !this.lastCheck || !this.lastCheck.has_update || this.lastCheck.mode !== 'patch' || !this.lastCheck.patch) {
-      throw new ClusterError(409, 'update_patch_unavailable', '请先检查更新并确认存在可用的增量补丁包。')
+    const check = this.lastCheck
+    const asset = check?.[mode]
+    if (!this.matchesSource(this.checkedConfig) || !check?.has_update || check.mode !== mode || !asset
+      || (full && (!check.target_lockfile_sha256 || !check.target_runtime_major))) {
+      throw new ClusterError(409, full ? 'update_full_unavailable' : 'update_patch_unavailable', '请重新检查更新并确认可用的安装方式。')
     }
-    if (normalizeVersion(this.lastCheck.latest_version) !== normalizeVersion(target_version)) {
+    if (normalizeVersion(check.latest_version) !== normalizeVersion(target_version)) {
       throw new ClusterError(409, 'update_version_mismatch', '目标版本与最新检查结果不一致，请重新检查更新。')
     }
+    const checkInstallation = () => {
+      if (full && !canReplaceBundle(this.projectRoot, this.superagentDir)) {
+        throw new ClusterError(409, 'update_full_unavailable', '安装目录已变化，请重新检查更新。')
+      }
+      if (!full && check.target_lockfile_sha256 && readLocalLockfileSha256(this.superagentDir) !== check.target_lockfile_sha256.toLowerCase()) {
+        throw new ClusterError(409, 'update_installation_changed', '依赖已变化，请重新检查更新。')
+      }
+    }
+    checkInstallation()
     const busyReason = this.busyReason()
     if (busyReason) {
       throw new ClusterError(409, 'update_busy', `当前${busyReason}，请等待空闲后再执行热更新。`)
     }
 
-    const patch = this.lastCheck.patch
+    const limit = full ? MAX_FULL_BYTES : MAX_PATCH_BYTES
+    const label = full ? '完整包' : '补丁包'
+    const tooLarge = () => new ClusterError(503, full ? 'update_full_too_large' : 'update_patch_too_large',
+      `${label}体积超过 ${limit / 1024 / 1024} MiB 安全上限。`)
     const fromVersion = this.runningVersion
-    const targetVersion = this.lastCheck.latest_version
+    const targetVersion = check.latest_version
     const runId = randomUUID()
     const stagingDir = join(this.updatesDir, 'staging', targetVersion + '-' + runId)
     const backupDir = join(this.updatesDir, 'backups', `${fromVersion}-${Date.now()}`)
-    const patchZip = join(stagingDir, patch.file)
+    const archive = join(stagingDir, asset.file)
     const jobFile = join(stagingDir, 'job.json')
     const sourceScript = join(this.superagentDir, 'scripts', 'apply-update.ps1')
     const runnerScript = join(stagingDir, 'apply-update.ps1')
@@ -643,26 +688,31 @@ export class AppUpdater {
 
     const dispatcher = this.createDispatcher()
     this.phase = 'downloading'
-    this.progress = { downloaded: 0, total: patch.size || null }
+    this.progress = { downloaded: 0, total: asset.size }
     this.lastError = undefined
     try {
       mkdirSync(stagingDir, { recursive: true })
 
-      const response = await this.fetchImpl(patch.url, {
+      const response = await this.fetchImpl(asset.url, {
         method: 'GET',
         dispatcher,
         redirect: 'follow',
         headers: { 'User-Agent': `AGENTS/${fromVersion}` },
-        signal: AbortSignal.timeout(180000),
+        signal: AbortSignal.timeout(full ? 15 * 60_000 : 180_000),
       })
       if (!response.ok || !response.body) {
-        throw new ClusterError(503, 'update_download_failed', `下载增量补丁失败（HTTP ${response.status}）。`)
+        throw new ClusterError(503, 'update_download_failed', `下载${label}失败（HTTP ${response.status}）。`)
       }
       const contentLength = Number(response.headers.get('content-length') ?? 0)
-      const total = contentLength > 0 ? contentLength : (patch.size || null)
-      if (total && total > MAX_PATCH_BYTES) {
+      const total = contentLength > 0 ? contentLength : asset.size
+      if (total > limit || asset.size > limit) {
         await response.body.cancel().catch(() => {})
-        throw new ClusterError(503, 'update_patch_too_large', '补丁包体积超过 100 MiB 安全上限。')
+        throw tooLarge()
+      }
+      const sizeMismatch = () => new ClusterError(503, 'update_size_mismatch', '完整包大小与更新清单不一致，已中止更新。')
+      if (full && total !== asset.size) {
+        await response.body.cancel().catch(() => {})
+        throw sizeMismatch()
       }
       this.progress = { downloaded: 0, total }
 
@@ -672,8 +722,8 @@ export class AppUpdater {
       const meter = new Transform({
         transform(chunk: Buffer, _encoding, done) {
           downloaded += chunk.length
-          if (downloaded > MAX_PATCH_BYTES) {
-            done(new ClusterError(503, 'update_patch_too_large', '补丁包体积超过 100 MiB 安全上限。'))
+          if (downloaded > limit || (full && downloaded > asset.size)) {
+            done(downloaded > limit ? tooLarge() : sizeMismatch())
             return
           }
           hasher.update(chunk)
@@ -681,17 +731,12 @@ export class AppUpdater {
           done(null, chunk)
         },
       })
-      try {
-        await pipeline(response.body, meter, createWriteStream(patchZip, { flags: 'w' }))
-      } catch (error) {
-        try { rmSync(patchZip, { force: true }) } catch { /* Keep the original error. The next attempt recreates staging. */ }
-        throw error
-      }
+      await pipeline(response.body, meter, createWriteStream(archive, { flags: 'wx' }))
+      if (full && downloaded !== asset.size) throw sizeMismatch()
 
       const actualHash = hasher.digest('hex')
-      if (actualHash.toLowerCase() !== patch.sha256.toLowerCase()) {
-        rmSync(patchZip, { force: true })
-        throw new ClusterError(503, 'update_checksum_mismatch', '补丁包 SHA-256 校验失败，已中止更新并清理临时文件。')
+      if (actualHash !== asset.sha256.toLowerCase()) {
+        throw new ClusterError(503, 'update_checksum_mismatch', `${label} SHA-256 校验失败，已中止更新并清理临时文件。`)
       }
 
       // Re-check idle right before handing off to the external updater.
@@ -704,21 +749,24 @@ export class AppUpdater {
       this.phase = 'applying'
       const initialStatus: LastUpdateRecord = {
         run_id: runId,
+        mode,
         state: 'applying',
         from_version: fromVersion,
         target_version: targetVersion,
         at: new Date().toISOString(),
-        message: '已校验补丁完整性，正在等待更新程序确认…',
+        message: `已校验${label}完整性，正在等待更新程序确认…`,
       }
       writeJson(this.statusFile, initialStatus)
 
       const job = {
         schema: 2,
+        mode,
+        ...(full ? { lockfile_sha256: check.target_lockfile_sha256, runtime_major: check.target_runtime_major } : {}),
         run_id: runId,
         from_version: fromVersion,
         target_version: targetVersion,
-        patch_zip: patchZip,
-        patch_sha256: patch.sha256.toLowerCase(),
+        patch_zip: archive,
+        patch_sha256: actualHash,
         project_root: this.projectRoot,
         superagent_dir: this.superagentDir,
         data_dir: resolve(process.env.CLUSTER_LOCAL_DATA_DIR ?? join(this.superagentDir, '.local-cluster', 'data')),
@@ -733,9 +781,10 @@ export class AppUpdater {
       copyFileSync(sourceScript, runnerScript)
 
       const child = this.spawnApply ? await this.spawnApply(runnerScript, jobFile)
-        : await launchApplier(this.projectRoot, runnerScript, jobFile, runId)
+        : await launchApplier(this.projectRoot, runnerScript, jobFile, runId, full)
       try {
         // Do not yield between this final idle check, granting the handoff, and closing intake.
+        checkInstallation()
         const busy = this.busyReason()
         if (busy) throw new ClusterError(409, 'update_busy', `更新程序已就绪，但当前${busy}，旧服务将继续运行。`)
         const result = this.status()
@@ -752,7 +801,7 @@ export class AppUpdater {
       const message = error instanceof Error ? error.message : String(error)
       if (this.phase === 'applying') {
         try {
-          writeJson(this.statusFile, { run_id: runId, state: 'failed', from_version: fromVersion,
+          writeJson(this.statusFile, { run_id: runId, mode, state: 'failed', from_version: fromVersion,
             target_version: targetVersion, at: new Date().toISOString(), error: message })
         } catch { /* Keep the original error even if the status directory is unavailable. */ }
       }

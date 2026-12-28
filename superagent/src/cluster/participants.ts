@@ -1,16 +1,15 @@
 /** Project only host dispatch receipts. Plans, preflight checks and pending assignments are not calls. */
 import type { Store } from '../app/store.ts'
-import type { Ticket } from '../core/model.ts'
+import type { Assignment, Ticket } from '../core/model.ts'
 import type { TaskGroup, WorkerParticipation } from './model.ts'
 
-function state(task: TaskGroup, ticket: Ticket, assignmentId: string): WorkerParticipation['state'] {
-  const attempt = ticket.assignments.find(item => item.id === assignmentId)
-  if (!attempt) return 'unknown'
+/** A dispatch command can precede the runtime's session.started receipt. */
+export function workItemState(task: TaskGroup, ticket: Ticket, attempt: Assignment): WorkerParticipation['state'] {
   const report = attempt.report?.state
   if (ticket.ended) return ['completed', 'merged', 'closed'].includes(ticket.ended.outcome) ? 'completed'
     : report === 'failed' ? 'failed' : 'stopped'
   if (!task.ticket_ids.includes(ticket.id) || task.stage === 'cancelled') return 'stopped'
-  if (ticket.assignments.at(-1)?.id !== assignmentId) return 'queued'
+  if (ticket.assignments.at(-1)?.id !== attempt.id) return 'queued'
   const request = attempt.native?.requests?.find(item => item.state === 'pending')
   if (request) return request.method === 'item/tool/requestUserInput' ? 'input' : 'approval'
   if (report === 'ready' || attempt.native?.state === 'completed') return 'completed'
@@ -19,7 +18,8 @@ function state(task: TaskGroup, ticket: Ticket, assignmentId: string): WorkerPar
   if (report === 'blocked' || attempt.native?.state === 'interrupted') return 'blocked'
   if (report === 'failed' || attempt.native?.state === 'failed') return 'failed'
   if (attempt.state === 'ended' || attempt.native?.state === 'stopped') return 'stopped'
-  return attempt.state === 'running' ? 'running' : 'queued'
+  if (attempt.state === 'pending') return 'queued'
+  return attempt.native?.state === 'running' ? 'running' : 'starting'
 }
 
 export function workerParticipation(store: Store, task: TaskGroup, checking?: string): WorkerParticipation[] {
@@ -39,7 +39,7 @@ export function workerParticipation(store: Store, task: TaskGroup, checking?: st
     if (!attempt) continue
     participants.push({ agent_id: String(row.agent), agent_name: String(row.name || row.agent), role: ticket.cluster.role,
       ticket_id: ticket.id, title: ticket.title, index: Number(row.step) || 0, runtime: attempt.native?.runtime,
-      state: state(task, ticket, attempt.id) })
+      state: workItemState(task, ticket, attempt) })
   }
   for (const check of task.planning?.checks ?? []) {
     if (!check.agent_id || check.status === 'unchecked' && check.agent_id !== checking) continue

@@ -4,13 +4,15 @@ import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, sym
 import { join, resolve } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { ReasoningConfiguration } from '../src/cluster/configuration-model.ts'
+import { attachmentReasoner } from '../src/cluster/attachment-context.ts'
+import { attachmentRunKey, type AttachmentRun } from '../src/cluster/attachment-batches.ts'
 import { ClusterSettings } from '../src/cluster/configuration.ts'
 import { routeInvestigation } from '../src/cluster/investigation-routing.ts'
 import { PlanningProbe } from '../src/cluster/planning-probe.ts'
 import { evidenceCollector } from '../src/cluster/meeting-evidence.ts'
 import { agyNative } from '../src/executor/adapters/agy-native.ts'
 import { AgyReasoner } from '../src/executor/adapters/agy-reasoner.ts'
-import { markHostEnvelope } from '../src/executor/adapters/host-envelope.ts'
+import { extendHostEnvelope, markHostEnvelope } from '../src/executor/adapters/host-envelope.ts'
 import { agyPlanningReads } from '../src/executor/adapters/agy-planning-read.ts'
 import { verifyAgyRead } from '../src/executor/adapters/agy-read-evidence.ts'
 import { agyTools } from '../src/executor/adapters/agy-tool-policy.ts'
@@ -548,6 +550,61 @@ native('rechecks the project binding before sending a continuation', async () =>
     .rejects.toThrow(/授权/)
   expect(h.prompts()).toHaveLength(1)
   h.privateEvents()
+}, 16000)
+
+function refusedTask(purpose: 'result' | 'task_message', scenario: string) {
+  const h = setup(scenario, purpose)
+  const adapter = new AgyReasoner(h.options)
+  const correction = vi.spyOn(adapter, 'runRaw').mockRejectedValue(new Error('unexpected format correction'))
+  const field = purpose === 'result' ? 'questions' : 'forward'
+  const reply = { type: 'object', additionalProperties: false, required: ['reply', field],
+    properties: { reply: { type: 'string', minLength: 1 }, [field]: purpose === 'result' ? { type: 'array', maxItems: 0 } : { type: 'null' } } }
+  const { schema } = extendHostEnvelope(reply, [{ type: 'object', required: ['action'], properties: { action: { const: 'read_memory' } } }])
+  const check = () => {
+    expect(correction).not.toHaveBeenCalled()
+    expect(h.events.some(e => e.type === 'report.format_correction')).toBe(false)
+    expect(h.events.filter(e => e.type === 'native.result')).toHaveLength(1)
+    expect(h.events.filter(e => e.type === 'permission.rejected')).toHaveLength(1)
+    expect(h.prompts()).toHaveLength(1)
+    expect(h.permission()).toBe('reject')
+    expect(h.tools.receipts?.()).toEqual([])
+    h.privateEvents()
+  }
+  return { adapter, schema, config: h.current, session: h.session, check }
+}
+
+native.each([
+  ['result', 'denied-command', /只读调查/],
+  ['task_message', 'denied-batch', /敏感内容.*拒绝 1 次，同轮取消 1 次/],
+] as const)('returns a terminal permission notice for %s without model correction or actions', async (purpose, scenario, reason) => {
+  const h = refusedTask(purpose, scenario)
+  const result = await h.adapter.run('orchestrator', 'inspect-project-fixture-092', h.schema, new AbortController().signal, h.config, h.session)
+  h.check()
+  expect(result.native_output).toBe(false)
+  expect(result.output).toEqual({ response: { reply: expect.stringMatching(reason),
+    ...purpose === 'result' ? { questions: [] } : { forward: null } } })
+  expect(JSON.stringify(result.output)).not.toMatch(/CONFIDENTIAL-MARKER|PRIVATE-LINE-27|notes\.txt|agy-plan-/)
+}, 16000)
+
+native('keeps a permission notice terminal and pauses an unconfirmed attachment batch', async () => {
+  const h = refusedTask('task_message', 'secret')
+  const host = clusterHost(), owner = 'local-owner', turn = 'refusal'
+  try {
+    const scope = host.orchestrator.conversations.create({}, { actor: owner, idempotency_key: turn }).conversation.id
+    const archive = host.store.cluster.attachments
+    const file = await archive.save({ name: 'sample.txt', data: Buffer.from('sample').toString('base64') }, owner)
+    archive.bind([file.id], scope, owner)
+    const adapter = attachmentReasoner(host.store, scope, owner, turn, h.adapter)
+    await expect(adapter.run('orchestrator', '{}', h.schema, new AbortController().signal,
+      { ...h.config, attachments: [archive.read(file.id, owner)] }, h.session)).rejects.toMatchObject({
+      errorClass: 'permission', message: expect.stringMatching(/未获批准[\s\S]*敏感内容/),
+    })
+    h.check()
+    expect(host.store.get<AttachmentRun>(attachmentRunKey(scope, turn))).toMatchObject({
+      state: 'paused', batches: [{ state: 'unknown', attempts: 1 }],
+    })
+    expect(archive.list(scope, owner)[0]?.observation).toBeUndefined()
+  } finally { host.close() }
 }, 16000)
 
 native.each(['meeting', 'consultation', 'task_message'] as const)('retains the refusal notice for %s', async purpose => {
