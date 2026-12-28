@@ -1,13 +1,14 @@
 /** Task chat keeps delivery receipts on messages and renders actual master replies separately. */
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { usePoll } from './api.ts'
+import { usePagePoll, usePageScroll, usePageSlot, usePageState } from './page-cache.ts'
 import { usePanel } from './provider.tsx'
 import { Button, Icon, Modal } from './controls.tsx'
 import { Message, useConversationDeletion } from './cluster-actions.tsx'
 import { GuidanceComposer } from './task-steering.tsx'
 import { DEFAULT_CHAT_REPLIES, DEFAULT_CHAT_DISPATCH, roleName, type AgentProfile, type ChatReplies } from '../cluster/configuration-model.ts'
 import { AttachmentImages, imageIndex, messageImages } from './attachment-images.tsx'
-import { acceptanceText, taskTitle, taskStatus, type ClusterEvent, type PlanStep, type TaskGroupDetail, type TaskMessage } from '../cluster/model.ts'
+import { acceptanceText, taskTitle, taskStatus, canResendTaskMessage, type ClusterEvent, type PlanStep, type TaskGroupDetail, type TaskMessage } from '../cluster/model.ts'
 import { sessionEventLabel } from './worker-session.tsx'
 import type { SteeringReceipt } from '../cluster/steering.ts'
 import type { ClusterApi } from '../app/cluster-http.ts'
@@ -304,15 +305,17 @@ function eventMessages(event: ClusterEvent, profiles: AgentProfile[], images: Re
 }
 type Activity = ClusterApi['GET task-groups/:id/activity']['response']
 type MemoryEntry = Activity['entries'][number]
+type ActivitySnapshot = Activity & { history_revision: number }
 /** Starts at the newest page, then drains forward pages and prepends older pages without losing live updates. */
 function useConversation(id: string) {
   const { call } = usePanel()
   const task = useTaskLive(id)
+  const saved = usePageSlot<ActivitySnapshot>('thread:' + id, 'activity')
   const create = () => ({ id, initialized: false, events: new Map<number, ClusterEvent>(), entries: new Map<number, MemoryEntry>(),
     messages: new Map<string, { seq: number; active: boolean }>(),
     delivery_failure: undefined as number | undefined, communication: undefined as Activity['communication'],
     next_event: 0, next_entry: 0, before_event: 0, before_entry: 0, has_older: false, loading: false, history_revision: 0,
-    snapshot: undefined as { delivery_failure?: number; events: ClusterEvent[]; entries: MemoryEntry[]; communication: Activity['communication']; has_older: boolean; history_revision: number } | undefined })
+    snapshot: undefined as ActivitySnapshot | undefined })
   const ref = useRef(create())
   if (ref.current.id !== id) ref.current = create()
   const feed = ref.current
@@ -330,6 +333,13 @@ function useConversation(id: string) {
     feed.next_event = Math.max(feed.next_event, page.next_event); feed.next_entry = Math.max(feed.next_entry, page.next_entry)
   }
   const poll = usePoll(async () => {
+    // Rebuild private indexes from the last committed page. An old poll can only mutate its own maps.
+    if (!feed.initialized && saved.data) {
+      const page = saved.data
+      merge(page)
+      Object.assign(feed, { initialized: true, snapshot: page, history_revision: page.history_revision,
+        before_event: page.before_event, before_entry: page.before_entry, has_older: page.has_older })
+    }
     if (!feed.initialized) {
       const page = await call('GET task-groups/:id/activity', { id, query: { latest: '1', view: 'chat' } })
       merge(page); Object.assign(feed, { initialized: true, before_event: page.before_event, before_entry: page.before_entry, has_older: page.has_older })
@@ -345,10 +355,14 @@ function useConversation(id: string) {
     }
     const previous = feed.snapshot
     if (previous && previous.delivery_failure === feed.delivery_failure && previous.events.length === feed.events.size && previous.entries.length === feed.entries.size
+      && previous.next_event === feed.next_event && previous.next_entry === feed.next_entry
       && previous.has_older === feed.has_older && previous.history_revision === feed.history_revision
       && JSON.stringify(previous.communication) === JSON.stringify(feed.communication)) return previous
-    return feed.snapshot = { delivery_failure: feed.delivery_failure, events: [...feed.events.values()].sort((a, b) => a.seq - b.seq), entries: [...feed.entries.values()].sort((a, b) => a.seq - b.seq), communication: feed.communication, has_older: feed.has_older, history_revision: feed.history_revision }
-  }, [id], () => feed.communication || [...feed.messages.values()].some(message => message.active) ? 1000 : taskPollDelay(task.data))
+    return feed.snapshot = { delivery_failure: feed.delivery_failure, events: [...feed.events.values()].sort((a, b) => a.seq - b.seq),
+      entries: [...feed.entries.values()].sort((a, b) => a.seq - b.seq), communication: feed.communication,
+      next_event: feed.next_event, next_entry: feed.next_entry, before_event: feed.before_event, before_entry: feed.before_entry,
+      has_more: false, has_older: feed.has_older, history_revision: feed.history_revision }
+  }, [id], () => feed.communication || [...feed.messages.values()].some(message => message.active) ? 1000 : taskPollDelay(task.data), saved)
   async function older(beforeMerge: (revision: number) => void, questionId?: string) {
     if (!feed.initialized || !feed.has_older || feed.loading) return false
     feed.loading = true; setLoading(true); setFailure('')
@@ -380,7 +394,7 @@ function TaskConversationContent({ id, chatOnly = false, compose = false, approv
   const outbox = useMessageOutbox()
   const [drawerOpen, setDrawerOpen] = useState(false)
   const { data, error, reload, older, loading, failure } = useConversation(id)
-  const { call } = usePanel(), profiles = usePoll(() => call('GET agent-profiles'), [])
+  const { call } = usePanel(), profiles = usePagePoll('profiles', () => call('GET agent-profiles'), [])
   const progress = useTaskLive(id)
   const detail = progress.data?.task.id === id ? progress.data : undefined
   const [resending, setResending] = useState(false), [resendError, setResendError] = useState('')
@@ -418,7 +432,8 @@ function TaskConversationContent({ id, chatOnly = false, compose = false, approv
     } catch (error) { if (scrollId.current === id) setRetryError(error instanceof Error ? error.message : '汇报请求失败，请刷新。') }
     finally { if (scrollId.current === id) setRetrying(false) }
   }
-  const scroll = useRef<HTMLDivElement>(null), follow = useRef(true), historyLoading = useRef(false)
+  const scroll = useRef<HTMLDivElement>(null), historyLoading = useRef(false)
+  const follow = usePageScroll('thread:' + id, scroll, !!data)
   const scrollId = useRef(id)
   const jumpTop = useRef<number>()
   const anchor = useRef<{ height: number; top: number; revision: number; questionId?: string }>()
@@ -435,7 +450,7 @@ function TaskConversationContent({ id, chatOnly = false, compose = false, approv
     return true
   }
   useLayoutEffect(() => {
-    if (scrollId.current !== id) { scrollId.current = id; follow.current = true; anchor.current = jumpTop.current = undefined }
+    if (scrollId.current !== id) { scrollId.current = id; anchor.current = jumpTop.current = undefined }
     if (!scroll.current) return
     if (anchor.current && data?.history_revision === anchor.current.revision) {
       if (!anchor.current.questionId || !focusQuestion(anchor.current.questionId))
@@ -507,8 +522,7 @@ function TaskConversationContent({ id, chatOnly = false, compose = false, approv
     for (const event of data?.events ?? []) if (event.type === 'collaboration.progress'
       && settled.has(String(event.data.input_id)) && startupNotice(String(event.data.text)))
       messages.delete('event:' + event.seq)
-    if (latest?.type === 'conversation.failed' && latest.version === task?.version && !latest.data.qq
-      && String(latest.data.error).startsWith('原生 AGY 启动超时，未发送')) {
+    if (latest?.type === 'conversation.failed' && latest.version === task?.version && canResendTaskMessage(latest.data as unknown as TaskMessage)) {
       const failed = messages.get('message:' + latest.data.id)
       if (failed) failed.resendId = String(latest.data.id)
     }
@@ -609,13 +623,13 @@ function thoughtChainTitle(items: ChatMessage[], label: string): string {
   const elapsed = elapsedMs >= 1000 ? ` · 用时 ${(elapsedMs / 1000).toFixed(1)}s` : ''
   return `${label}（${items.length} 步${elapsed}）`
 }
-function ThoughtChainCard({ items, state, label, activeWorkItem, onToggleWorkItem, onSelect, translations }: {
+function ThoughtChainCard({ items, state, label, activeWorkItem, onToggleWorkItem, onSelect, translations, collapsed, toggle }: {
   items: ChatMessage[]; state: WorkState; label?: string; activeWorkItem?: string
+  collapsed: boolean; toggle: () => void
   translations: Record<string, string | null>
   onToggleWorkItem: (workItemId: string) => void; onSelect: (message: ChatMessage) => void
 }) {
   const running = state === 'running'
-  const [collapsed, setCollapsed] = useState(false)
   const body = useRef<HTMLDivElement>(null), follow = useRef(true)
   useLayoutEffect(() => {
     if (!collapsed && body.current && follow.current) body.current.scrollTop = body.current.scrollHeight
@@ -642,7 +656,7 @@ function ThoughtChainCard({ items, state, label, activeWorkItem, onToggleWorkIte
         <div className="fc-thought-chain-head">
           <span className="fc-thought-chain-dot" aria-hidden="true" />
           <span className="fc-thought-chain-title">{thoughtChainTitle(items, label ?? workLabels[state])}</span>
-          <button type="button" className="fc-thought-chain-toggle" aria-expanded={!collapsed} onClick={() => setCollapsed(!collapsed)}>
+          <button type="button" className="fc-thought-chain-toggle" aria-expanded={!collapsed} onClick={toggle}>
             <span>{collapsed ? '展开' : '收起'}</span><Icon name={collapsed ? 'chevron-down' : 'chevron-up'} size={13} />
           </button>
         </div>
@@ -677,6 +691,9 @@ function ThoughtChainCard({ items, state, label, activeWorkItem, onToggleWorkIte
     </article>
   </li>
 }
+function isAssistantMessage(progress: ProgressBroadcast) {
+  return progress.kind === 'native_message' || progress.kind === 'progress' && progress.assistant_text && progress.state === 'completed'
+}
 /** All master conversations and task collaboration share the same message renderer. */
 export function GroupChatMessages({ id, messages, detail, active = false, onResend, resending, onQuestion, hasOlder }: {
   id: string; messages: ChatMessage[]; detail?: TaskGroupDetail; active?: boolean; onResend?: (id: string) => void; resending?: boolean
@@ -684,6 +701,12 @@ export function GroupChatMessages({ id, messages, detail, active = false, onRese
 }) {
   const [selected, setSelected] = useState<ChatMessage>()
   const translations = useProgressTranslations(id, messages)
+  const [collapsed, setCollapsed] = usePageState('thread:' + id, 'collapsed', new Set<string>())
+  const toggleChain = (key: string) => setCollapsed(previous => {
+    const next = new Set(previous)
+    if (!next.delete(key)) next.add(key)
+    return next
+  })
   const [highlighted, setHighlighted] = useState<string>()
   useLayoutEffect(() => { setSelected(undefined); setHighlighted(undefined) }, [id])
   const activeWorkItem = messages.some(message => message.workItem?.id === highlighted) ? highlighted : undefined
@@ -712,7 +735,7 @@ export function GroupChatMessages({ id, messages, detail, active = false, onRese
       openChains.clear()
     }
     for (const message of ordered) {
-      if (message.progress && message.progress.kind !== 'native_message') {
+      if (message.progress && !isAssistantMessage(message.progress)) {
         const key = chainKey(message.agentId ?? message.author, message.workItem)
         const existing = openChains.get(key)
         if (existing && existing.exchanges === exchanges && existing.items[0]!.inputId === message.inputId) existing.items.push(message)
@@ -729,7 +752,7 @@ export function GroupChatMessages({ id, messages, detail, active = false, onRese
           exchanges++
         } else if (message.user) {
           if (!message.guidance && (!message.recipient || message.recipientAgentId === 'orchestrator' || message.recipient === '总控')) closeChain('orchestrator', message)
-        } else if (message.progress?.kind === 'native_message' || message.kind === '中间答复' || message.kind === '工作项提问') {
+        } else if (message.progress && isAssistantMessage(message.progress) || message.kind === '中间答复' || message.kind === '工作项提问') {
           // Intermediate replies to user guidance render outside without closing the ongoing work box.
         } else if (message.agentId) {
           closeChain(chainKey(message.agentId, message.workItem), message)
@@ -748,6 +771,7 @@ export function GroupChatMessages({ id, messages, detail, active = false, onRese
   }, [messages])
   return <><InvitedMeetings key={id} messages={messages}><ol className="fc-chat-log" aria-live="polite" aria-relevant="additions text">{segments.map(segment => segment.kind === 'chain'
     ? <ThoughtChainCard key={segment.key} items={segment.items} translations={translations} {...chainActivity(segment.items[0]!, segment.end, active, detail)}
+      collapsed={collapsed.has(segment.key)} toggle={() => toggleChain(segment.key)}
       activeWorkItem={activeWorkItem} onToggleWorkItem={toggleWorkItem} onSelect={setSelected} />
     : (() => {
       const message = segment.message
@@ -771,7 +795,7 @@ export function GroupChatMessages({ id, messages, detail, active = false, onRese
               data-peer-question={peer?.type === 'question' ? peer.questionId : undefined}>{addressed}</p>
             : message.displayText !== undefined ? <button type="button" className="fc-message-body fc-message-mask fc-preserve" title="点击查看原文" aria-haspopup="dialog"
             onClick={() => setSelected(message)}>{message.displayText}</button>
-            : message.user || message.progress?.kind === 'native_message' ? <p className="fc-message-body fc-preserve">{message.text}{message.progress?.truncated && '…（已截断）'}</p> : <MessageContent text={message.text} blocks={message.blocks} scopeId={message.scopeId ?? id} />}
+            : message.user || message.progress && isAssistantMessage(message.progress) ? <p className="fc-message-body fc-preserve">{message.text}{message.progress?.truncated && '…（已截断）'}</p> : <MessageContent text={message.text} blocks={message.blocks} scopeId={message.scopeId ?? id} />}
           <AttachmentImages images={message.images} />
           {message.kind === '状态记录' && message.detail && <details className="fc-chat-source">
             <summary>查看校验详情</summary><pre>{message.detail}</pre></details>}
@@ -836,7 +860,11 @@ export function AgentsPage({ projectId, asRuntime = false, initialConversationId
   const { call } = usePanel(), groups = usePoll(async () => ({ projectId, conversation: !!renderConversation, ...await (renderConversation
     ? { items: (await call('GET conversations')).items.filter(chat => !projectId || chat.project_id === projectId) }
     : call('GET task-groups', { query: { project_id: projectId } })) }), [projectId, !!renderConversation, conversations !== undefined], conversations !== undefined && renderConversation ? null : 1000)
-  const [selection, setSelection] = useState<{ projectId?: string; id?: string; creating: boolean }>({ projectId, id: initialConversationId, creating: false })
+  const last = usePageSlot<string>('project-chats:' + projectId, 'selection')
+  const [selection, setSelection] = useState<{ projectId?: string; id?: string; creating: boolean }>(() => ({
+    projectId, id: initialConversationId ?? (renderConversation && conversations?.some(c => c.project_id === projectId && c.id === last.data) ? last.data : undefined),
+    creating: false,
+  }))
   const [directoryOpen, setDirectoryOpen] = useState(false)
   const selected = selection.projectId === projectId ? selection.id : undefined, creating = selection.projectId === projectId && selection.creating
   const listing = renderConversation && conversations !== undefined ? { items: conversations.filter(chat => !projectId || chat.project_id === projectId) }
@@ -846,6 +874,9 @@ export function AgentsPage({ projectId, asRuntime = false, initialConversationId
     if (id && !listing?.items.some(item => item.id === id)) void (reloadConversations ?? groups.reload)()
   }
   const task = listing?.items.find(item => item.id === selected) ?? listing?.items[0]
+  useLayoutEffect(() => {
+    if (renderConversation && selection.projectId === projectId) last.data = selected
+  }, [last, projectId, selected, selection.projectId, !!renderConversation])
   // Pin both the first displayed chat and the empty-project composer before a later poll can reorder the list.
   useLayoutEffect(() => {
     if (renderConversation && listing && !creating && !selected) setSelection({ projectId, id: task?.id, creating: !task })

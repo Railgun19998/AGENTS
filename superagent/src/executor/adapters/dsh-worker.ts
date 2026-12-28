@@ -60,7 +60,6 @@ if (process.send) process.on('message', async (message: any) => {
     const proxy = await dshPlugin('dsh-http-proxy')
     const launch = await dshPlugin('dsh-launch-environment')
     releaseProxy = await proxy.installProxyFromEnvironment(launch.createLaunchEnvironmentSnapshot([{ source: 'process', values: process.env }]), () => {})
-    const adapter = new DshInProcess({ apiKey: () => message.key, sessionsDirectory: message.sessionsDirectory, timeout_ms: message.timeout_ms })
     // JSON IPC does not carry the host envelope symbol. Restore it only from the parent's explicit marker.
     const schema = message.hostEnvelope === true ? markHostEnvelope(message.schema) : message.schema
     let lastProgress = -Infinity
@@ -69,16 +68,15 @@ if (process.send) process.on('message', async (message: any) => {
       if (abort.signal.aborted) { reject(new Error('权限请求已取消')); return }
       const id = randomUUID(); requests.set(id, { resolve, reject }); send({ type: 'request', id, method, params })
     })
+    const adapter = new DshInProcess({ apiKey: () => message.key, sessionsDirectory: message.sessionsDirectory, timeout_ms: message.timeout_ms },
+      message.peerText ? async (text, thread, id, replyOnly) => {
+        if (text.length > 3000 || !/^@[^@\r\n]+$/u.test(text.trim())) return false
+        return await request('agents/wait-peer', { text: redactText(text, { secrets: [message.key], maxLength: 3000 }), thread, id, replyOnly }) === true
+      } : undefined)
     const result = await adapter.run(message.role, message.input, schema, abort.signal,
       { ...message.configuration,
         ask_user: message.askUser ? (questions: unknown) => request('item/tool/requestUserInput', { questions }) : undefined,
         on_progress: progress.push,
-        wait_for_peer: message.peerText ? async () => { await request('agents/wait-peer', {}) } : undefined,
-        on_peer_text: message.peerText ? (text: string, thread: string, id?: string) => {
-          if (text.length > 3000 || !/^@[^@\r\n]+$/u.test(text.trim())) return false
-          send({ type: 'peer-text', text: redactText(text, { secrets: [message.key], maxLength: 3000 }), thread, id })
-          return true
-        } : undefined,
         ...(message.configuration?.visible_output ? { visible_output: { ...message.configuration.visible_output,
           emit: (action: unknown, source: unknown) => send({ type: 'visible-message', action, source }) } } : {}),
         ...(message.configuration?.text_session ? { text_session: { ...message.configuration.text_session, started: (id: string) => send({ type: 'text-session', id }) } } : {}),

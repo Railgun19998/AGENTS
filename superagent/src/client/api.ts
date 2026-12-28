@@ -94,13 +94,18 @@ async function request<T>(messages: ApiMessages, path: string, method: string, b
 
 const HIDDEN_FACTOR = 6
 const same = (a: unknown, b: unknown) => a === b || JSON.stringify(a) === JSON.stringify(b)
+export interface PollSnapshot<T> { data?: T; discard(): void }
 /**
  * Poll an endpoint while mounted, backing off when the document is hidden.
  * Preserves the last successful value across dependency changes and errors, skips state updates when the response is unchanged,
  * and drops stale responses when `deps` or `intervalMs` changes start a new subscription.
  */
-export function usePoll<T>(load: () => Promise<T>, deps: readonly unknown[], intervalMs: number | null | ((value?: T) => number) = 5000) {
-  const [state, setState] = useState<{ data?: T; error?: Error }>({})
+export function usePoll<T>(load: () => Promise<T>, deps: readonly unknown[], intervalMs: number | null | ((value?: T) => number) = 5000,
+  snapshot?: PollSnapshot<T>) {
+  type State = { data?: T; error?: Error; snapshot?: PollSnapshot<T>; restoring?: boolean }
+  const initial = (): State => ({ data: snapshot?.data, snapshot, restoring: snapshot?.data !== undefined })
+  const [state, setState] = useState<State>(initial)
+  if (state.snapshot !== snapshot) setState(initial)
   const loader = useRef(load)
   loader.current = load
   const cadence = useRef(intervalMs)
@@ -114,13 +119,22 @@ export function usePoll<T>(load: () => Promise<T>, deps: readonly unknown[], int
     // Serialize requests so a manual reload after a mutation runs after the current poll finishes.
     let queue = Promise.resolve()
     const once = async () => {
+      if (!active) return
       clearTimeout(timer)
       try {
         const value = await loader.current()
         latest = value
-        if (active) setState(previous => same(previous.data, value) ? previous.error ? { data: previous.data as T } : previous : { data: value })
+        if (!active) return
+        if (snapshot) snapshot.data = value
+        setState(previous => same(previous.data, value) && previous.snapshot === snapshot
+          ? previous.error || previous.restoring ? { data: previous.data, snapshot } : previous : { data: value, snapshot })
       } catch (failure) {
-        if (active) setState(previous => ({ ...previous, error: failure instanceof Error ? failure : new Error(String(failure)) }))
+        if (!active) return
+        const error = failure instanceof Error ? failure : new Error(String(failure))
+        if (snapshot && error instanceof ApiError && !error.details.unreachable && [401, 403, 404, 410].includes(error.status)) {
+          snapshot.discard()
+          setState({ error, snapshot })
+        } else setState(previous => ({ ...previous, error }))
       } finally {
         const delay = typeof cadence.current === 'function' ? cadence.current(latest) : cadence.current ?? 5000
         if (active) timer = setTimeout(run, document.hidden ? Math.max(30000, delay * HIDDEN_FACTOR) : delay)
@@ -133,9 +147,9 @@ export function usePoll<T>(load: () => Promise<T>, deps: readonly unknown[], int
     document.addEventListener('visibilitychange', shown)
     return () => { active = false; clearTimeout(timer); document.removeEventListener('visibilitychange', shown) }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [...deps, typeof intervalMs === 'function' ? 'adaptive' : intervalMs])
+  }, [...deps, typeof intervalMs === 'function' ? 'adaptive' : intervalMs, snapshot])
   const reload = useCallback(() => refresh.current(), [])
-  return { data: state.data, error: state.error, reload }
+  return { data: state.data, error: state.error, reload, restoring: !!state.restoring }
 }
 
 export const DECISION_FILTERS = ['work', 'stop', 'ignore', 'unavailable', 'all'] as const

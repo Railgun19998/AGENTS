@@ -8,6 +8,7 @@ import type { ApiRequest, ApiResponse } from '../app/api.ts'
 import type { ClusterApi } from '../app/cluster-http.ts'
 import { useTaskLive } from './task-live.tsx'
 import { forgetConversationDraft } from './composer-drafts.ts'
+import { forgetPages } from './page-cache.ts'
 
 type MutationRoute = { [K in keyof ClusterApi]: K extends `GET ${string}` ? never : K }[keyof ClusterApi]
 export function useMutation(onChanged: () => Promise<unknown>) {
@@ -23,6 +24,9 @@ export function useMutation(onChanged: () => Promise<unknown>) {
     try {
       const result = await call(route, { ...request, idempotency_key: pending.current.key } as ApiRequest<K>)
       pending.current = undefined
+      // Deleting a chat can also remove its linked task, memory and meeting references.
+      if (['DELETE conversations/:id', 'DELETE task-groups/:id', 'DELETE projects/:id', 'DELETE projects/:id/permanent',
+        'POST projects/:id/restore'].includes(route) || route === 'POST meetings/:id' && result === null) forgetPages(call)
       accepted?.(result)
       // A failed refresh cannot turn an acknowledged command into an unsent request.
       try { await onChanged() } catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)) }

@@ -99,6 +99,58 @@ it('continues more than eight batches with exact coverage and rotates old native
   const progress = host.store.get<AttachmentRun>(attachmentRunKey(scope, 'input'))!
   expect(progress.state).toBe('completed'); expect(progress.batches.every(batch => batch.state === 'completed' && batch.attempts === 1)).toBe(true)
 })
+it.each(['pause', 'unknown'] as const)('stops on %s and manually continues only the confirmed, remaining batches', async kind => {
+  host = clusterHost(); host.orchestrator.close()
+  const owner = 'local-owner', turn = 'stopped', archive = host.store.cluster.attachments
+  const scope = host.orchestrator.conversations.create({}, identity()).conversation.id
+  const ref = await archive.save({ name: 'original.txt', data: Buffer.from('x'.repeat(2400)).toString('base64') }, owner)
+  archive.bind([ref.id], scope, owner)
+  const saved = () => host.store.get<AttachmentRun>(attachmentRunKey(scope, turn))!
+  const raw = vi.fn<Reasoner['run']>(async (_r, input, _s, _a, c) => {
+    if (raw.mock.calls.length > 8) throw new Error('test loop cutoff')
+    if (raw.mock.calls.length === 2) {
+      if (kind === 'pause') controlAttachmentRun(host.store, scope, turn, owner, 'pause')
+      else host.store.set(attachmentRunKey(scope, turn), { ...saved(), guidance: [{ id: 1, text: '未确认内容', state: 'unknown', at: '' }],
+        withheld_attachment_ids: ['unknown-attachment'] })
+    }
+    expect(input).not.toContain('未确认内容')
+    return { thread_id: 'thread', turn_id: crypto.randomUUID(), output: { response: JSON.parse(input).attachment_capability.pending_count
+      ? { action: 'continue_attachments' } : { summary: '完成已确认批次' }, attachment_notes: [] } }
+  })
+  const call = (manual: boolean) => attachmentReasoner(host.store, scope, owner, turn, { run: raw }).run('orchestrator', '{}', {}, AbortSignal.timeout(5000),
+    { ...config, attachment_limits: { chars: 1000 }, attachments: manual ? [] : archive.selected([ref.id], scope, owner),
+      ...(manual && { prompt_purpose: 'attachment_read' as const }) })
+  await expect(call(false)).rejects.toThrow(/暂停/)
+  expect(raw).toHaveBeenCalledTimes(2)
+  expect(saved().batches.map(batch => batch.state)).toEqual(['completed', 'pending', 'pending'])
+  controlAttachmentRun(host.store, scope, turn, owner, 'resume')
+  await call(true)
+  expect(saved().batches.map(batch => batch.attempts)).toEqual([1, 1, 1])
+  expect(raw.mock.calls.flatMap(call => call[4]!.attachments!.map(file => file.text)).join('')).toEqual('x'.repeat(2400))
+  if (kind === 'unknown') expect(saved()).toMatchObject({ state: 'paused', withheld_attachment_ids: ['unknown-attachment'] })
+})
+
+it.each(['empty pages', 'unavailable files'])('stops repeated requests for %s even when the query changes', async kind => {
+  host = clusterHost(); host.orchestrator.close()
+  const owner = 'local-owner', turn = 'no-progress', archive = host.store.cluster.attachments
+  const scope = host.orchestrator.conversations.create({}, identity()).conversation.id
+  const ref = await archive.save({ name: 'kept.txt', data: Buffer.from('x'.repeat(2500)).toString('base64') }, owner)
+  archive.bind([ref.id], scope, owner)
+  let calls = 0
+  const raw = vi.fn<Reasoner['run']>(async () => {
+    if (++calls > 8) throw new Error('test loop cutoff')
+    const response = kind === 'empty pages' ? { action: 'list_attachments', offset: 20 * calls }
+      : { action: 'read_attachments', attachment_ids: [crypto.randomUUID()] }
+    return { thread_id: 'thread', turn_id: crypto.randomUUID(), output: { response, attachment_notes: [] } }
+  })
+  await expect(attachmentReasoner(host.store, scope, owner, turn, { run: raw }).run('orchestrator', '{}', {}, AbortSignal.timeout(5000),
+    { ...config, attachment_limits: { chars: 1000 }, attachments: archive.selected([ref.id], scope, owner) })).rejects.toThrow(/没有进展/)
+  expect(raw).toHaveBeenCalledTimes(5)
+  const saved = host.store.get<AttachmentRun>(attachmentRunKey(scope, turn))!
+  expect(saved.state).toBe('paused')
+  expect(saved.batches.map(batch => batch.attempts)).toEqual([0, 0, 0])
+})
+
 it('keeps unread batches pending when only one selected source is needed', async () => {
   host = clusterHost(); host.orchestrator.close()
   const scope = host.orchestrator.conversations.create({}, identity()).conversation.id
@@ -115,6 +167,20 @@ it('keeps unread batches pending when only one selected source is needed', async
   expect(input.attachment_results.at(-1).result).toMatchObject({ remaining_batches: 2, state: 'active', failures: [] })
   expect(input.attachment_capability.pending_count).toBe(2)
   expect(host.store.get<AttachmentRun>(attachmentRunKey(scope, 'select'))!.batches.filter(batch => batch.state === 'pending')).toHaveLength(2)
+})
+
+it('pauses a stranded prelude on restart and keeps completed parts without replaying it', () => {
+  host = clusterHost(); host.orchestrator.close()
+  const owner = 'local-owner', scope = host.orchestrator.conversations.create({}, identity()).conversation.id
+  const run: AttachmentRun = { id: 'interrupted', input_id: 'interrupted', scope, owner, saved: 2,
+    state: 'active', updated_at: '', failures: [], budget: attachmentBudget(), batches: [
+      { id: 'previous', files: [], state: 'completed', attempts: 1 }, { id: 'next', files: [], state: 'pending', attempts: 0 }] }
+  const key = attachmentRunKey(scope, run.id)
+  host.store.set(key, run)
+  recoverAttachmentRuns(host.store); recoverAttachmentRuns(host.store)
+  expect(host.store.get(key)).toMatchObject({ state: 'paused', result: expect.stringContaining('继续'), batches: run.batches })
+  expect(host.store.db.prepare("SELECT key FROM effect WHERE kind='attachment_read'").all()).toEqual([])
+  expect(controlAttachmentRun(host.store, scope, run.id, owner, 'resume').state).toBe('active')
 })
 
 it('recovers uncertain reads separately and explicitly retries only that batch without resetting completed attempts', () => {

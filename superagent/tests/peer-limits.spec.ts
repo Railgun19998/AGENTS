@@ -42,7 +42,7 @@ it('persists the original per-attempt quota, wait and duplicate fingerprints acr
   } finally { store.close(); rmSync(directory, { recursive: true, force: true }) }
 })
 
-function workers() {
+function workers(rejectRecipient?: string) {
   const done = Promise.withResolvers<void>()
   const sessions = new Map<string, ReasoningConfiguration>()
   const inbox: { id: string; text: string; check?: () => void }[] = []
@@ -55,6 +55,7 @@ function workers() {
       observe?.({ thread_id, turn_id, async steer(text, _files, context) {
         if (!context?.peer_question) throw new Error('not a peer turn')
         context.peer_check?.()
+        if (id === rejectRecipient) throw new Error('controlled backfill refusal')
         inbox.push({ id, text, check: context.peer_check })
         return delivered
       } })
@@ -83,6 +84,19 @@ function workers() {
   }
   return { h, sessions, start, ask, until, limits, messages, questions, inbox }
 }
+
+it('records a failed answer handoff separately and never replays it or charges another question', async () => {
+  const w = workers('a')
+  const task = await w.start('a', 'b')
+  w.ask('a', '@b 字段？')
+  await w.until(() => expect(w.questions('b')).toHaveLength(1))
+  w.ask('b', '@a 字段类型为文本')
+  await w.sessions.get('a')!.wait_for_peer!()
+  expect(task.events().map(e => e.type)).toEqual(['collaboration.peer_question', 'collaboration.peer_reply', 'collaboration.peer_unavailable'])
+  expect(task.events().at(-1)?.data).toMatchObject({ question_id: task.events()[0]?.data.question_id, text: expect.stringContaining('未确认送达') })
+  expect(task.budget('a').accepted).toHaveLength(1)
+  expect(w.questions('b')).toHaveLength(1)
+})
 
 it('rejects self, duplicate, reciprocal and third-party requests, then restores asking after an answer', async () => {
   const w = workers()

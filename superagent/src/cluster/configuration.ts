@@ -31,6 +31,7 @@ import { PermissionModeSchema } from './workflow-permissions.ts'
 import { defaultAgentMd, masterAgentMd, LEGACY_DESCRIPTIONS, workerAgentMd, PLANNER_DEFAULT_INSTRUCTIONS } from './agent-defaults.ts'
 import { DshReasoner } from '../executor/adapters/dsh-reasoner.ts'
 import { runtimeUsage, type UsageSource } from './runtime-usage.ts'
+import { claudeCredentialRevision, failedUsage, readWithRetry } from './usage-refresh.ts'
 import type { ProviderUsage } from './usage-model.ts'
 import { runtimeAccount, type RuntimeAccount } from './runtime-account.ts'
 import { meteredReasoner } from './token-usage.ts'
@@ -92,7 +93,7 @@ export class ClusterSettings {
   private readonly probes = new Map<string, { hash: string; promise: Promise<RuntimeConfiguration> }>()
   private readonly secrets: RuntimeSecrets
   private readonly modelCatalogs = new Map<string, { until: number; result: Promise<RuntimeModels> }>()
-  private readonly usageCache = new Map<string, { until: number; result: Promise<ProviderUsage> }>()
+  private readonly usageCache = new Map<string, { scope: string; until: number; result: Promise<ProviderUsage>; last?: ProviderUsage }>()
   private readonly accountCache = new Map<string, { path: string; pending: boolean; result: Promise<RuntimeAccount> }>()
   constructor(private readonly store: Store, secretsFile?: string) {
     this.secrets = new RuntimeSecrets(secretsFile ?? join(dirname(String(store.db.prepare('PRAGMA database_list').get()!.file)), '.env.local'))
@@ -222,7 +223,7 @@ export class ClusterSettings {
     })
   }
   skills(): SkillLibrary {
-    return this.read().skill_library ?? { version: 0, items: Object.values(bundledSkills).map(skill => ({
+    return this.store.get(key)?.skill_library ?? { version: 0, items: Object.values(bundledSkills).map(skill => ({
       id: skill.name, name: skill.name, description: skill.description, content: skill.content, version: 0 })) }
   }
   installSkill(input: unknown, identity: CommandIdentity): ProjectSkill {
@@ -252,7 +253,7 @@ export class ClusterSettings {
   }
   /** Resolve shared definitions at request/approval time; saved execution snapshots keep their approved text. */
   resolveAgentSkills(agent: AgentProfile): AgentProfile {
-    const items = this.skills().items
+    const items = agent.skill_ids?.length ? this.skills().items : []
     return { ...agent, skills: [...agent.skills, ...(agent.skill_ids ?? []).flatMap(id => {
       const skill = items.find(item => item.id === id)
       return skill ? [{ id: skill.id, name: skill.name, content: skill.content }] : []
@@ -260,13 +261,14 @@ export class ClusterSettings {
   }
   runtime(id: string): RuntimeConfiguration {
     const runtime = RuntimeIdSchema.parse(id)
+    // Agent defaults are derived only when reading agents. Resolve other settings directly and freshly.
+    const saved = this.store.get(key)?.runtimes[runtime]
     if (isLocalRuntime(runtime)) {
-      const saved = this.read().runtimes[runtime]
       if (!saved && runtime !== 'local_api') throw new ClusterError(404, 'runtime_not_found', '该本地模型接口不存在。')
       const configuration = saved ?? { version: 0, path: 'http://127.0.0.1:11434/v1', model: '', api_key_env: localKeyName(runtime), label: '本地模型' }
       return { ...configuration, api_key_env: localKeyName(runtime), api_key_optional: true, api_key_saved: !!this.secrets.read(localKeyName(runtime)) }
     }
-    const configuration = this.read().runtimes[runtime] ?? (runtime === 'provider_api'
+    const configuration = saved ?? (runtime === 'provider_api'
       ? { version: 0, path: 'https://api.deepseek.com', model: 'deepseek-flash', api_key_env: 'DEEPSEEK_API_KEY' }
       : { version: 0, path: '', model: '', api_key_env: '' })
     if (runtime !== 'provider_api') return configuration
@@ -275,7 +277,7 @@ export class ClusterSettings {
     return { ...configuration, ...last_check ? { last_check } : {}, api_key_saved: !!this.secrets.read(configuration.api_key_env || 'DEEPSEEK_API_KEY') }
   }
   profiles(): RuntimeProfile[] {
-    const additional = Object.keys(this.read().runtimes).filter(id => isLocalRuntime(id) && id !== 'local_api').map(id => ({
+    const additional = Object.keys(this.store.get(key)?.runtimes ?? {}).filter(id => isLocalRuntime(id) && id !== 'local_api').map(id => ({
       ...RUNTIME_PROFILES.find(profile => profile.id === 'local_api')!, id: id as RuntimeId,
     }))
     return [...RUNTIME_PROFILES, ...additional].map(profile => {
@@ -297,7 +299,7 @@ export class ClusterSettings {
   }
   /** Include every configured API key when sanitizing host diagnostics and memory. */
   providerSecrets(): string[] {
-    const ids = new Set<RuntimeId>(['provider_api', 'dsh', 'local_api', ...Object.keys(this.read().runtimes).filter(isLocalRuntime)])
+    const ids = new Set<RuntimeId>(['provider_api', 'dsh', 'local_api', ...Object.keys(this.store.get(key)?.runtimes ?? {}).filter(isLocalRuntime)])
     return [...new Set([...ids].map(id => this.providerKey(this.runtime(id))).filter((key): key is string => !!key))]
   }
   account(id: string, fresh = false): Promise<RuntimeAccount> {
@@ -352,21 +354,30 @@ export class ClusterSettings {
     if (dsh.model || dshKey) configured.add('dsh')
     if (dsh.model || agents.some(agent => agent.runtime === 'dsh'))
       add(deepseek && apiKey === dshKey ? 'deepseek' : 'deepseek_dsh', 'DeepSeek · DSH', 'dsh', { type: 'deepseek', path: 'https://api.deepseek.com', key: dshKey })
+    const accounts = this.store.get(accountSnapshots)
+    for (const id of this.usageCache.keys()) if (!groups.some(group => group.row.id === id && group.source)) this.usageCache.delete(id)
     const readings = await Promise.all(groups.map(({ row, source }) => {
       if (!source) return { ...row, detail: '该 API 未提供已接入的余额查询接口，请在提供商控制台查看。' }
-      const key = digest({ row, source, proxy }), cached = this.usageCache.get(key)
+      // Keep at most one scope per provider. Never recover a previous account by provider id alone.
+      const account = accounts?.[row.runtimes[0]!]
+      const identity = account?.path === source.path ? account.data : undefined
+      const scope = digest({ row, source, proxy, login: identity && [identity.status, identity.email, identity.auth_method, identity.plan],
+        credentials: source.type === 'claude' ? claudeCredentialRevision() : undefined })
+      const cached = this.usageCache.get(row.id)
       // Manual refresh also observes the five-minute cooldown, including failures and in-flight reads.
-      if (cached && cached.until > Date.now()) return cached.result
-      const result = runtimeUsage(source, proxy).then(reading => ({ ...row, ...reading, status: 'available' as const, checked_at: new Date().toISOString() }),
-        () => ({ ...row, status: 'unavailable' as const, checked_at: new Date().toISOString(), detail: row.id === 'claude'
-          ? '额度查询失败，请检查 Claude 订阅登录、账号权限与代理连接；API 计费账号不提供订阅限额。'
-          : row.id === 'antigravity' ? '额度查询失败，请检查 Antigravity 登录状态、CLI 1.5.20 或更新版本与代理连接。'
-          : row.kind === 'balance' ? '余额查询失败，请检查已保存的 API Key、账号权限与代理连接。' : '额度查询失败，请检查 Codex 登录状态、CLI 版本与代理连接。' }))
-      for (const [key, entry] of this.usageCache) if (entry.until <= Date.now()) this.usageCache.delete(key)
-      const entry = { until: Infinity, result }
-      this.usageCache.set(key, entry)
+      if (cached?.scope === scope && cached.until > Date.now()) return cached.result
+      const last = cached?.scope === scope ? cached.last : undefined
+      const read = () => runtimeUsage(source, proxy)
+      // AGY retries its two native commands independently.
+      const result = (source.type === 'agy' ? read() : readWithRetry(row.id, read)).then(
+        reading => ({ ...row, ...reading, status: 'available' as const, checked_at: new Date().toISOString() }),
+        error => failedUsage(row, error, last))
+      const entry = { scope, until: Infinity, result, last }
+      this.usageCache.set(row.id, entry)
       void result.then(reading => {
-        if (this.usageCache.get(key) === entry) entry.until = Date.now() + 300000
+        if (this.usageCache.get(row.id) !== entry) return
+        entry.until = Date.now() + 300000
+        if (reading.status !== 'stale') entry.last = reading.status === 'available' ? reading : undefined
         if (reading.status === 'available') this.store.set('cluster-memory-quota:' + row.id, reading)
       })
       return result
@@ -426,7 +437,7 @@ export class ClusterSettings {
     })
   }
   harness(): HarnessSettings {
-    const saved = this.read().harness ?? { version: 0, proxy: { ...DEFAULT_PROXY }, lan_port: 4179 }
+    const saved = this.store.get(key)?.harness ?? { version: 0, proxy: { ...DEFAULT_PROXY }, lan_port: 4179 }
     return { ...saved, permission_mode: saved.permission_mode ?? 'ask' }
   }
   saveHarness(input: unknown, identity: CommandIdentity): HarnessSettings {

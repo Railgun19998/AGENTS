@@ -160,6 +160,67 @@ it('refreshes on request and keeps the last successful readings visibly stale if
 })
 const advance = async (ms: number) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms) }) }
 const quotaCalls = () => call.mock.calls.filter(([route]) => route === 'GET provider-usage').length
+it('labels the last good readings and both timestamps, restores them on remount and clears the warning on recovery', async () => {
+  let now = Date.now(); vi.spyOn(Date, 'now').mockImplementation(() => now)
+  const checked_at = rows[0]!.checked_at, failed_at = '2026-11-29T00:05:00Z'
+  const stale = { status: 'stale', detail: '额度查询超时。', checked_at, failed_at } as const
+  const data: ProviderUsage[] = [
+    { ...rows[0]!, ...stale, limits: [{ ...rows[0]!.limits[0]!, remaining_percent: 42 }] },
+    { ...rows[1]!, ...stale },
+    { ...rows[2]!, status: 'unconfigured', detail: '当前使用 API 计费。' },
+  ]
+  call.mockResolvedValueOnce(data)
+  await render(); await remount()
+  expect(quotaCalls()).toBe(1)
+  const ring = trigger().querySelector('[data-provider="codex"]')!
+  expect(ring.querySelector('title')?.textContent).toContain('上次结果 · 剩余 42%')
+  expect(ring.querySelector('circle:last-of-type')?.getAttribute('stroke-width')).toBe('2')
+  expect(trigger().getAttribute('aria-description')).toContain('刷新失败，显示上次结果')
+  expect(trigger().querySelector('svg text')?.textContent).toBe('!')
+  await act(async () => trigger().click())
+  await act(async () => document.querySelector<HTMLButtonElement>('.fc-usage-switch button:last-child')!.click())
+  const codex = document.querySelector('[aria-label="OpenAI · Codex额度信息"]')!
+  expect(codex.textContent).toContain('刷新失败')
+  expect(codex.textContent).toContain(stale.detail)
+  expect(codex.textContent).toContain('上次成功查询')
+  expect([...codex.querySelectorAll('time')].map(item => item.dateTime)).toEqual([failed_at, checked_at])
+  expect(codex.textContent).not.toContain('更新于')
+  expect(codex.textContent).toContain('剩余 42%')
+  expect(codex.textContent).toContain('0 credits')
+  expect(document.querySelector('[aria-label="DeepSeek额度信息"]')?.textContent).toContain('¥0.00')
+  const claude = document.querySelector('[aria-label="Anthropic · Claude额度信息"]')!
+  expect(claude.textContent).toContain('未配置订阅账号')
+  expect(claude.textContent).toContain('当前使用 API 计费。')
+  expect(claude.textContent).not.toContain('暂时无法查询')
+  now += 299999; await act(async () => refreshButton().click())
+  expect(quotaCalls()).toBe(1)
+  now += 1; await act(async () => refreshButton().click())
+  expect(quotaCalls()).toBe(2)
+  expect(codex.textContent).toContain('剩余 8%')
+  expect(codex.textContent).toContain('更新于')
+  expect(codex.textContent).not.toContain('刷新失败')
+  expect(trigger().querySelector('svg text')).toBeNull()
+  expect(trigger().hasAttribute('aria-description')).toBe(false)
+})
+it('never adds old quota to an unavailable provider just because it has the same id', async () => {
+  let now = Date.now(); vi.spyOn(Date, 'now').mockImplementation(() => now)
+  await render(); await act(async () => trigger().click())
+  now += 300000
+  call.mockResolvedValueOnce([{ ...rows[2]!, id: 'codex', label: 'OpenAI · Codex', runtimes: ['codex_app_server'] }])
+  await act(async () => refreshButton().click())
+  const codex = document.querySelector('[aria-label="OpenAI · Codex额度信息"]')!
+  expect(codex.textContent).toContain('暂时无法查询')
+  expect(codex.querySelector('progress')).toBeNull()
+  expect(codex.textContent).not.toContain('credits')
+  expect(trigger().querySelector('[data-provider="codex"] title')?.textContent).toContain('额度未知')
+})
+it.each([{ failed_at: 'invalid' }, { checked_at: '', failed_at: '2026-11-29T00:05:00Z' }, {}])('ignores stale snapshots with missing or invalid timestamps (%j)', async fields => {
+  const data = [{ ...rows[0]!, status: 'stale', ...fields }]
+  localStorage.setItem('agents.provider-usage.v1', JSON.stringify({ data, failed: false, nextQuery: Date.now() + 300000 }))
+  await render()
+  expect(quotaCalls()).toBe(1)
+  expect(trigger().querySelector('svg text')).toBeNull()
+})
 it('refreshes the closed sidebar every five minutes from completion and stops on unmount', async () => {
   vi.useFakeTimers()
   await act(async () => root.render(<ProviderUsageControl agents={agents} />))

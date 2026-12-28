@@ -29,8 +29,11 @@ import { commandPurpose, investigationCapability, markInvestigation } from '../.
 import { investigationServer, openInvestigationMcp } from './investigation-mcp.ts'
 import { nativeMessageText, reportAssistantText, reportProgress, reportThoughtBoundary, type ProgressUpdate } from '../../cluster/progress-broadcast.ts'
 
-interface PendingClaudeInput { receipt?: GuidanceInput; timer?: NodeJS.Timeout }
+interface PendingClaudeInput { receipt?: GuidanceInput; timer?: NodeJS.Timeout; shownText?: string }
 const claudeEvents = channel('agents.claude.lifecycle')
+function plainClaudeReply(value: unknown): value is string {
+  return typeof value === 'string' && nativeMessageText(value) && !/^\s*"/.test(value)
+}
 function claudeFailure(value: any) {
   const body = JSON.stringify([value.error, value.result, value.errors, value.message?.content])
   if (/not logged in|authentication|log in|login|invalid.*(?:token|key)|unauthorized|\b401\b/i.test(body)) return 'authentication'
@@ -162,6 +165,18 @@ export class NativeCli implements Reasoner {
         else child.stdin.end()
       }
       const shownMessages = new Set<string>()
+      const assistantTexts = new Set<string>()
+      const showText = (text: string, messageId: string | undefined, reply: string | undefined, standalone: boolean) => {
+        if (answering || configuration?.auxiliary_instruction || configuration?.prompt_purpose === 'format_correction') return
+        if (messageId && shownMessages.has(messageId)) return
+        if (configuration?.on_peer_text && text.trimStart().startsWith('@') && !standalone) return
+        if (messageId) shownMessages.add(messageId)
+        if (reportAssistantText(configuration, !!reply, text, thread, messageId) === 'native_message' && reply) {
+          const pending = pendingResults.get(reply)
+          if (pending) pending.shownText = text.trim()
+          pendingReplies.delete(reply)
+        }
+      }
       const questionIds = new Set<string>()
       const fail = (message: string | Error) => { failure ??= typeof message === 'string' ? new Error(message) : message; finish(null) }
       const onAbort = () => fail('原生调用已取消。')
@@ -255,6 +270,9 @@ export class NativeCli implements Reasoner {
                 const uuid = randomUUID(), images = attachmentImages(attachments)
                 const pending: PendingClaudeInput = { receipt: item }
                 pendingResults.set(uuid, pending); guidanceCount++
+                // An assistant reply can precede the user replay. Only the replay or
+                // a matching result may confirm receipt, never the reply itself.
+                if (!item.peer_question) pendingReplies.add(uuid)
                 let timedOut = false
                 const confirmation = new Promise<SteeringAck>(resolve => {
                   void delivery.confirmation!.then(resolve)
@@ -280,7 +298,6 @@ export class NativeCli implements Reasoner {
             && (event.message?.role === undefined || event.message.role === 'user')) {
             const pending = pendingResults.get(event.uuid)
             if (pending?.receipt) {
-              if (!pending.receipt.peer_question) pendingReplies.add(event.uuid)
               pending.receipt.confirm(guidanceAccepted)
               pending.receipt = undefined
             }
@@ -296,18 +313,17 @@ export class NativeCli implements Reasoner {
             if (event.type === 'assistant' && typeof event.message?.model === 'string' && event.message.model)
               reportThoughtBoundary(configuration, event.message.model)
             for (const update of progress) if (update.kind === 'thinking') reportProgress(configuration, update)
-            if (event.type === 'assistant' && Array.isArray(event.message?.content)) {
-              const source = { thread_id: thread, message_id: event.message?.id }
+            // stream-json commits text in assistant messages. Ignore partial
+            // stream_event deltas, child calls, diagnostics and tool arguments.
+            if (event.type === 'assistant' && thread && event.session_id === thread && event.parent_tool_use_id == null
+              && !event.error && !event.is_error && !event.isReplay && Array.isArray(event.message?.content)) {
+              const source = { thread_id: thread, message_id: event.message.id ?? event.uuid }
               const blocks = event.message.content.filter((block: any) => block.type === 'text' && typeof block.text === 'string')
               const text = blocks.map((block: any) => visibleText(block.text, configuration, source)).join('')
-              const directed = configuration?.on_peer_text && text.trimStart().startsWith('@')
-              const standalone = blocks.length === 1 && event.message.content.length === 1
-                && event.session_id === thread && !event.parent_tool_use_id && source.message_id
-              if (text && (directed ? standalone : progress.some(update => update.kind === 'progress')) && !shownMessages.has(source.message_id)) {
-                if (source.message_id) shownMessages.add(source.message_id)
-                const reply = pendingReplies.values().next().value
-                if (reportAssistantText(configuration, !!reply, text, thread, source.message_id) === 'native_message' && reply)
-                  pendingReplies.delete(reply)
+              if (plainClaudeReply(text)) {
+                assistantTexts.add(text.trim())
+                const standalone = blocks.length === 1 && event.message.content.length === 1 && !!source.message_id
+                showText(text, source.message_id, pendingReplies.values().next().value, standalone)
               }
             }
             if (event.type === 'assistant' && event.message?.usage && event.message?.id) reportUsage(event.message.usage, event.message.id)
@@ -349,7 +365,15 @@ export class NativeCli implements Reasoner {
                 status: 'failed', pending_guidance: pendingResults.size })
               fail('原生 CLI 未成功结束。'); return
             }
-            if (original || !ids.length && !primary) session.activity?.('report')
+            const output = value.structured_output ?? value.result
+            // Some versions repeat assistant text in result, others supply it
+            // only there. Never deduplicate identical independent assistant IDs by text.
+            if (plainClaudeReply(value.result) && !assistantTexts.has(value.result.trim())
+              && !ids.some(id => pendingResults.get(id)?.shownText === value.result.trim())
+              && !value.permission_denials?.length && value.session_id === thread && value.parent_tool_use_id == null)
+              showText(value.result, value.uuid, ids.length ? ids.find(id => pendingReplies.has(id)) : pendingReplies.values().next().value, false)
+            assistantTexts.clear()
+            if (!plainClaudeReply(output) && (original || !ids.length && !primary)) session.activity?.('report')
             for (const id of ids) if (id !== primaryId) {
               const pending = pendingResults.get(id)!
               clearTimeout(pending.timer)
@@ -358,7 +382,7 @@ export class NativeCli implements Reasoner {
               pendingReplies.delete(id)
             }
             denied ||= !!value.permission_denials?.length
-            const candidate = { output: value.structured_output ?? value.result,
+            const candidate = { output,
               thread_id: thread, turn_id: `${thread}:${value.uuid ?? value.num_turns ?? 1}` }
             if (original) primary = candidate
             else if (!ids.length && !primary && !unattributed) {
@@ -437,8 +461,8 @@ export class NativeCli implements Reasoner {
         if (failure) throw failure
         const result = primary ?? unattributed ?? malformed
         if (code !== 0 || !result || !thread || requests || continuing) throw new Error('原生 CLI 没有有效的成功回执。')
-        if (!denied && result === malformed && typeof result.output === 'string' && nativeMessageText(result.output)
-          && !/^\s*"/.test(result.output)) throw new Error('Claude 仅返回无法归属的中间消息，原任务缺少最终结果。')
+        if (!denied && plainClaudeReply(result.output))
+          throw new Error('Claude 已输出中间消息，但原任务缺少最终结果，未自动重试。')
         delivery.confirm(thread)
         if (denied && managed && configuration?.prompt_purpose === 'plan')
           throw new Error('Claude 原生权限策略拒绝了项目操作，未读取被拒资料或重新发送请求。')

@@ -30,7 +30,34 @@ lines.on('line', line => {
   }
   if (input.session_id !== session_id || !input.uuid) process.exit(24)
   const root = inputs[0].uuid, supplement = input.uuid
-  if (scenario === 'legacy-controls') {
+  if (scenario === 'natural') {
+    if (inputs.length !== 4) return
+    const assistant = (id, content, extra = {}) => send({ type: 'assistant', message: { id, content }, ...extra })
+    const text = text => ({ type: 'text', text })
+    send({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'partial' } } })
+    assistant('sub', [text('child')], { parent_tool_use_id: 'child' })
+    assistant('failed', [text('diagnostic')], { error: 'unknown' })
+    assistant('first', [{ type: 'thinking', thinking: 'thinking' }, text('你'), text('好！')])
+    assistant('first', [text('你好！')])
+    for (const message of inputs.slice(1)) send(message)
+    assistant('second', [text('你好！')])
+    assistant('third', [text('第三次')])
+    assistant('progress', [text('检查完毕')])
+    assistant('json', [text('{"summary":"original"}')])
+    assistant('structured', [{ type: 'tool_use', name: 'StructuredOutput', input: { summary: 'original' } }])
+    result('original', inputs.map(item => item.uuid))
+  } else if (scenario === 'late-text') {
+    send({ type: 'assistant', message: { id: 'late', content: [{ type: 'text', text: '已看过' }] } })
+    setTimeout(() => { send(input); result('original', [root, supplement], { result: '已看过' }) }, 320)
+  } else if (scenario === 'result-and-report') {
+    result('original', [root, supplement], { result: '你好！' })
+  } else if (['echo', 'echo-after-report', 'only-text', 'result-only'].includes(scenario)) {
+    send(input)
+    if (scenario !== 'result-only') send({ type: 'assistant', message: { id: 'reply', content: [{ type: 'text', text: '你好！' }] } })
+    if (scenario === 'echo-after-report') result('original', [root])
+    result(undefined, scenario === 'only-text' ? [root, supplement] : [supplement], { structured_output: undefined, result: '你好！' })
+    if (scenario !== 'only-text' && scenario !== 'echo-after-report') result('original', [root])
+  } else if (scenario === 'legacy-controls') {
     result('original')
     setTimeout(() => { send(input); control(false) }, 30)
   } else if (scenario === 'controls') {

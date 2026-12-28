@@ -1,6 +1,7 @@
 /** The command composer edits the current Agent's model using its native CLI catalog. */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { usePanel } from './provider.tsx'
+import { usePageState } from './page-cache.ts'
 import type { AgentModels } from '../cluster/configuration-model.ts'
 import { useMutation } from './cluster-actions.tsx'
 import { Select } from './controls.tsx'
@@ -9,7 +10,8 @@ import { CodexSpeed } from './codex-speed.tsx'
 
 export function AgentModelPicker({ disabled, onBusyChange }: { disabled: boolean; onBusyChange: (busy: boolean) => void }) {
   const { call } = usePanel()
-  const [data, setData] = useState<AgentModels>(), [error, setError] = useState<Error>(), [loading, setLoading] = useState(false)
+  const [data, setData] = usePageState<AgentModels | undefined>('profiles', 'masterModels', undefined)
+  const [error, setError] = useState<Error>(), [loading, setLoading] = useState(false)
   const mounted = useRef(true), pending = useRef(false)
   const reload = useCallback(async () => {
     if (pending.current) return

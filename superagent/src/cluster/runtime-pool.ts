@@ -12,6 +12,8 @@ export interface Resident {
   readonly child?: { pid?: number }
   /** Undefined for a launcher whose absence cannot establish the underlying runtime's exit. */
   readonly recoveryPid?: number
+  /** The inner process can only be identified after a wrapped CLI has started. */
+  wrappedRecoveryPid?(): number | undefined
   healthy(): boolean
   close(): Promise<void>
   onIdle?(retire: () => void): () => void
@@ -68,8 +70,10 @@ const context = Symbol('host runtime lease')
 type HostConfiguration = ReasoningConfiguration & { [context]?: {
   pool: RuntimePool; scope: string; binding: string; thread?: string; retain: boolean; finish?: (success: boolean) => Promise<void>
   observeExit?: (thread: string, record?: (instance: string) => void) => { process_instance: string; resident: boolean } | undefined
+  acquired?: () => void
 } }
-export function bindRuntime(owner: object, config: HostConfiguration, scope: string, binding: string, thread?: string, retain = true) {
+export function bindRuntime(owner: object, config: HostConfiguration, scope: string, binding: string, thread?: string, retain = true,
+  acquired?: () => void) {
   let pool = pools.get(owner)
   if (!pool) {
     if (binding === 'http') return
@@ -79,7 +83,7 @@ export function bindRuntime(owner: object, config: HostConfiguration, scope: str
       nonresident.set(owner, pool)
     }
   }
-  config[context] = { pool, scope, binding, thread, retain }
+  config[context] = { pool, scope, binding, thread, retain, acquired }
 }
 export function httpPool(config?: HostConfiguration) { return config?.[context]?.pool }
 /** Read the confirmed lease identity. Only a successful startup replaces the exit attribution. */
@@ -100,11 +104,22 @@ function leaseIdentity(config: HostConfiguration | undefined, binding: string, k
   return runtime + ':' + runtimeFingerprint([kind, binding, config?.proxy, config?.runtime.version, config?.agent.reasoning_effort, identity])
 }
 
+interface PriorOwner { key: string; token: string; pid: number }
 /** A native lease cannot be reclaimed without proof of process termination. */
 export class NativeExitUnconfirmed extends Error {
-  constructor() { super('原生进程退出未确认，已暂停该会话的后续操作，请核对执行回执。') }
+  declare readonly priorOwner?: PriorOwner
+  constructor(priorOwner?: PriorOwner, message = '原生进程退出未确认，已暂停该会话的后续操作，请核对执行回执。') {
+    super(message)
+    if (priorOwner) Object.defineProperty(this, 'priorOwner', { value: priorOwner })
+  }
 }
 function unknownExit(): never { throw new NativeExitUnconfirmed() }
+/** Signal 0 is only a liveness probe. PID reuse and access denial are inconclusive. */
+export function missingProcess(pid: number) {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return false
+  try { process.kill(pid, 0); return false }
+  catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH' }
+}
 const recoveryPid = (resource: Resident) => 'recoveryPid' in resource ? resource.recoveryPid : resource.child?.pid
 
 async function waitFor(operation: Promise<void>, signal: AbortSignal) {
@@ -138,6 +153,7 @@ export async function useNativeRuntime<T extends Resident>(config: HostConfigura
   }
   const lease = host.pool.acquire(host.scope, key, host.thread, create)
   host.observeExit = lease.observeExit
+  host.acquired?.()
   const managed = host.retain && host.pool.enabled
   return { resource: lease.resource, warm: lease.warm, managed, confirm: lease.confirm, async release(thread?: string) {
     if (!thread || !managed) return lease.release()
@@ -157,8 +173,8 @@ export class RuntimePool {
   private readonly active = new Map<string, Entry>()
   private readonly closing = new Set<Promise<void>>()
   // Ownership survives detachment from LRU, invalidation, and disabling residency.
-  // A failed shutdown retains only the scope and uncertainty, never process diagnostics.
-  private readonly owners = new Map<string, Entry | { scope: string; uncertain: true }>()
+  // A failed shutdown retains only lease identity and uncertainty, never process diagnostics.
+  private readonly owners = new Map<string, Entry | { scope: string; uncertain: true; token: string }>()
   private readonly turns = new Map<string, { completion: Promise<void>; input?: string }>()
   private stopped = false
   private pressureTimer?: NodeJS.Timeout
@@ -269,6 +285,15 @@ export class RuntimePool {
     const provider = identity.includes(':') ? identity.split(':', 1)[0]! : 'native'
     return nativeOwnerKey(provider, thread)
   }
+  hasNativeOwner(runtime: string, thread: string): boolean {
+    const key = this.ownerKey(runtime + ':', thread), owner = this.owners.get(key)
+    if (!owner || !('uncertain' in owner)) return !!owner
+    // This liveness probe can release a resource conflict, never the thread itself.
+    // reserve() and exitPending() continue to consult the original ownership record.
+    const row = this.db?.prepare("SELECT value ->> '$.pid' pid FROM kv WHERE key=? AND value ->> '$.token'=?")
+      .get(key, owner.token)
+    return !row || typeof row.pid !== 'number' || !missingProcess(row.pid)
+  }
   exitPending(runtime: string, thread: string) {
     const key = this.ownerKey(runtime + ':', thread)
     const owner = this.owners.get(key)
@@ -277,7 +302,7 @@ export class RuntimePool {
   }
   /** A crash may leave a child alive after the host's lease is gone. Only a confirmed missing
    * PID permits reclaiming that row. A reused PID, lack of permission or missing PID fails closed. */
-  private reserve(identity: string, thread: string, pid?: number) {
+  private reserve(identity: string, thread: string, instance: string, pid?: number) {
     const key = this.ownerKey(identity, thread), token = randomUUID()
     if (this.owners.has(key)) unknownExit()
     if (this.db) {
@@ -285,16 +310,17 @@ export class RuntimePool {
       if (this.db.prepare('SELECT 1 FROM kv WHERE key=?').get(childThreadKey(runtime, thread))) unknownExit()
       const previous = this.db.prepare('SELECT value FROM kv WHERE key=?').get(key)
       if (previous) {
-        const priorPid = JSON.parse(String(previous.value))?.pid
-        if (!Number.isSafeInteger(priorPid) || priorPid <= 0) unknownExit()
-        let gone = false
-        try { process.kill(priorPid, 0) }
-        catch (error) { gone = (error as NodeJS.ErrnoException).code === 'ESRCH' }
-        if (!gone) unknownExit()
+        const prior = JSON.parse(String(previous.value)), priorPid = prior?.pid
+        if (!Number.isSafeInteger(priorPid) || priorPid <= 0 || priorPid > 0x7fffffff) unknownExit()
+        if (!missingProcess(priorPid)) {
+          if (typeof prior.token === 'string' && prior.token.trim())
+            throw new NativeExitUnconfirmed({ key, token: prior.token, pid: priorPid })
+          unknownExit()
+        }
         this.db.prepare('DELETE FROM kv WHERE key=? AND value=?').run(key, String(previous.value))
       }
       const result = this.db.prepare('INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING')
-        .run(key, JSON.stringify({ token, pid }))
+        .run(key, JSON.stringify({ token, instance, pid }))
       if (!result.changes) unknownExit()
     }
     return { key, token }
@@ -323,7 +349,7 @@ export class RuntimePool {
     this.closing.add(closing)
     void closing.then(() => this.closing.delete(closing), () => {
       this.closing.delete(closing)
-      if (ownership) this.owners.set(ownership.key, { scope: entry.scope, uncertain: true })
+      if (ownership) this.owners.set(ownership.key, { scope: entry.scope, uncertain: true, token: ownership.token })
       console.warn('Runtime cleanup failed. Check owned child processes.')
     })
     return closing
@@ -380,15 +406,15 @@ export class RuntimePool {
     if (warm) entry = prior!
     else {
       // Some CLIs load the requested session during spawn. Reserve before even calling create.
-      const ownership = thread ? this.reserve(identity, thread) : undefined
-      try { entry = { scope, identity, thread: thread ?? '', ownership, instance: randomUUID(), resource: create() } }
+      const instance = randomUUID(), ownership = thread ? this.reserve(identity, thread, instance) : undefined
+      try { entry = { scope, identity, thread: thread ?? '', ownership, instance, resource: create() } }
       catch (error) { if (ownership) this.unreserve(ownership); throw error }
       if (ownership) {
         this.owners.set(ownership.key, entry)
         const { key, token } = ownership
         try {
           if (this.db && !this.db.prepare("UPDATE kv SET value=? WHERE key=? AND value ->> '$.token'=?")
-            .run(JSON.stringify({ token, pid: recoveryPid(entry.resource) }), key, token).changes) unknownExit()
+            .run(JSON.stringify({ token, instance, pid: recoveryPid(entry.resource) }), key, token).changes) unknownExit()
         } catch (error) { void this.dispose(entry); throw error }
       }
     }
@@ -399,8 +425,18 @@ export class RuntimePool {
     let released = false
     const confirm = (id: string) => {
       if (released || !id?.trim() || entry.thread && id !== entry.thread) throw new Error('原生会话编号不匹配。')
-      if (entry.ownership) return
-      entry.ownership = this.reserve(identity, id, recoveryPid(entry.resource))
+      // Resumption reserves the thread before spawning Conda. Its runner can only report
+      // the inner PID later, so bind it to the exact same lease at thread confirmation.
+      const inner = !warm ? entry.resource.wrappedRecoveryPid?.() : undefined
+      if (entry.ownership) {
+        if (inner && this.db) {
+          const { key, token } = entry.ownership
+          if (!this.db.prepare("UPDATE kv SET value=? WHERE key=? AND value ->> '$.token'=?")
+            .run(JSON.stringify({ token, instance: entry.instance, pid: inner }), key, token).changes) unknownExit()
+        }
+        return
+      }
+      entry.ownership = this.reserve(identity, id, entry.instance, inner ?? recoveryPid(entry.resource))
       this.owners.set(entry.ownership.key, entry)
       entry.thread = id
     }

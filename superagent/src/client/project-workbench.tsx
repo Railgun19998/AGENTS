@@ -2,6 +2,7 @@
 import { useState } from 'react'
 import { usePanel } from './provider.tsx'
 import { usePoll } from './api.ts'
+import { lastMeeting, usePagePoll } from './page-cache.ts'
 import { Button, Icon, Input, Modal } from './controls.tsx'
 import { Message, useConversationDeletion, useMutation } from './cluster-actions.tsx'
 import { ClusterPage, RuntimeProfilesPage } from './cluster.tsx'
@@ -39,12 +40,18 @@ export function ProjectWorkbench() {
   const current = projects?.find(project => project.id === selection.projectId)
   const projectId = current?.id, page = selection.page
   // The editor's post-save reload also updates the ring, independently of cached account readings.
-  const profiles = usePoll(() => call('GET agent-profiles'), [call], page === 'agents' ? 5000 : 300000)
-  const go = (page: string, id = projectId) => { setSelection({ projectId: page === 'chat' ? undefined : id, page }); setMenu(false); document.getElementById('fc-content')?.focus() }
+  const profiles = usePagePoll('profiles', () => call('GET agent-profiles'), [call], page === 'agents' ? 5000 : 300000)
+  const go = (page: string, id = projectId) => {
+    setSelection({ projectId: page === 'chat' ? undefined : id, page,
+      meetingId: page === 'meetings' && id ? lastMeeting(call, id) : undefined })
+    setMenu(false)
+    document.getElementById('fc-content')?.focus()
+  }
   const openChat = (conversationId?: string, projectId?: string) => {
     if (projectId && !projects?.some(project => project.id === projectId)) void reload()
     setSelection({ page: projectId ? 'runtimes' : 'chat', conversationId, projectId })
-    setMenu(false); void conversations.reload(); document.getElementById('fc-content')?.focus()
+    if (conversationId && !conversations.data?.items.some(item => item.id === conversationId)) void conversations.reload()
+    setMenu(false); document.getElementById('fc-content')?.focus()
   }
   const items = conversations.data?.items.filter(chat => !chat.project_id) ?? []
   const removal = useConversationDeletion(conversations.reload, id => {
@@ -168,7 +175,7 @@ function formatDeletedTime(iso?: string) {
 }
 
 function DeletedProjects({ refreshProjects }: { refreshProjects: (restored: boolean) => Promise<void> }) {
-  const { call } = usePanel(), { data, error, reload } = usePoll(() => call('GET projects', { query: { include_deleted: '1' } }), [])
+  const { call } = usePanel(), { data, error, reload } = usePagePoll('deleted-projects', () => call('GET projects', { query: { include_deleted: '1' } }), [])
   const [selected, setSelected] = useState<string>()
   const [purging, setPurging] = useState<TaskProject>(), [confirmation, setConfirmation] = useState(''), action = useMutation(reload)
   const [restored, setRestored] = useState(''), [renaming, setRenaming] = useState<TaskProject>(), [name, setName] = useState('')

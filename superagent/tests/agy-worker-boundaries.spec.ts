@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { agyNative } from '../src/executor/adapters/agy-native.ts'
 import { NativeCli } from '../src/executor/adapters/cli-native.ts'
-import { NativeSessionUnavailable, type NativeSession } from '../src/executor/adapters/native-session.ts'
+import { BeforePromptTimeout, NativeSessionUnavailable, type NativeSession } from '../src/executor/adapters/native-session.ts'
 const cleanup: (() => void)[] = []
 afterEach(() => cleanup.splice(0).reverse().forEach(close => close()))
 function fixture(scenario: string, request: NativeSession['request'], controller = new AbortController(), permission_mode: NativeSession['permission_mode'] = 'ask', resumed_thread?: string) {
@@ -34,6 +34,7 @@ it('reaps a stalled initialization and sends exactly one prompt on the second at
 })
 it('reports the exact setup RPC and loads the same session after a mode stall', async () => {
   const h = boot('boot-mode')
+  await expect(h.result).rejects.toBeInstanceOf(BeforePromptTimeout)
   await expect(h.result).rejects.toThrow(/第 2 次，等待 session\/set_mode.*initialize.*session\/load/)
   expect(h.trace()).toEqual(['initialize','session/new','session/set_mode','initialize','session/load','session/set_mode'])
 })

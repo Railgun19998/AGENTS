@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { createProgressBroadcast, progressReasoner, reportProgress, type ProgressBroadcast } from '../src/cluster/progress-broadcast.ts'
+import { createProgressBroadcast, progressReasoner, reportAssistantText, reportProgress, type ProgressBroadcast } from '../src/cluster/progress-broadcast.ts'
 import { CodexReasoner, codexProgress, type Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import { NativeCli, claudeProgress } from '../src/executor/adapters/cli-native.ts'
 import { agyNative } from '../src/executor/adapters/agy-native.ts'
@@ -27,6 +27,18 @@ function configuration(runtime: 'codex_app_server' | 'antigravity_cli' | 'claude
 const schema = { type: 'object', properties: { state: { type: 'string' }, summary: { type: 'string' } }, required: ['state', 'summary'], additionalProperties: false }
 
 describe('display-only progress boundary', () => {
+  it('emits each complete assistant message once immediately and keeps system notices separate', () => {
+    const rows: ProgressBroadcast[] = [], stream = createProgressBroadcast(row => rows.push(row))
+    const config = { ...configuration('antigravity_cli'), on_progress: stream.push }
+    stream.push({ kind: 'progress', text: '等待输出', state: 'completed' })
+    for (const id of ['one', 'two']) reportAssistantText(config, false, '核对中。', 't', id)
+    reportAssistantText(config, true, '你好！', 't', 'three')
+    reportAssistantText(config, false, '{"state":"ready","summary":"done"}', 't', 'four')
+    expect(rows.map(p => [p.text, p.assistant_text, p.message_id])).toEqual([
+      ['等待输出', undefined, null], ['核对中。', true, 'one'], ['核对中。', true, 'two'], ['你好！', undefined, 'three']])
+    stream.close()
+    expect(rows).toHaveLength(4)
+  })
   it('merges native chunks and completed paragraphs within one time window', () => {
     vi.useFakeTimers()
     const emit = vi.fn(), broadcast = createProgressBroadcast(emit, { window_ms: 100 })

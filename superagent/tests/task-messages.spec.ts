@@ -3,10 +3,11 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
-import { NativeSessionUnavailable } from '../src/executor/adapters/native-session.ts'
+import { NativeSessionUnavailable, BeforePromptTimeout } from '../src/executor/adapters/native-session.ts'
+import { ClusterSettings } from '../src/cluster/configuration.ts'
 import { steeringHost, identity } from './fixtures/steering.ts'
 import { taskSteering } from '../src/cluster/steering.ts'
-import type { TaskMessage } from '../src/cluster/model.ts'
+import { ClusterError, type TaskMessage } from '../src/cluster/model.ts'
 import { planFor } from './fixtures/meeting-plan.ts'
 
 const hosts: ReturnType<typeof steeringHost>[] = []
@@ -28,6 +29,56 @@ async function pendingManualRevision(h: ReturnType<typeof host>, id: string) {
   expect(pending_plan?.execution).toBeUndefined()
   expect(pending_envelope).toMatchObject({ working_directory: h.directory, tools: ['native'], network_access: false, max_workers: 1 })
 }
+
+it.each(['unsent', 'submitted', 'plain error'])('uses AGY setup receipts for manual resend from the actual failure event (%s)', async outcome => {
+  const h = host({ async run() { throw new Error('unexpected') } })
+  const settings = new ClusterSettings(h.store), config = settings.read()
+  config.agents.find(a => a.id === 'orchestrator')!.runtime = 'antigravity_cli'
+  h.store.set('cluster-configuration', config)
+  const mock = vi.spyOn((h.orchestrator as any).agy as Reasoner, 'run').mockImplementation(async (_r, _i, _s, _signal, _c, session) => {
+    if (outcome === 'plain error') throw new Error('原生 AGY 启动超时，未发送工作项目标。')
+    if (outcome === 'submitted') session!.event('session.turn', { turn_id: 'submitted' })
+    throw new BeforePromptTimeout('startup timeout before submission')
+  })
+  const task = h.engine.createTaskGroup({ goal: '进度', title: '合成任务' }, identity()).task
+  const original = h.orchestrator.message(task.id, { text: '当前进度' }, identity())
+  h.effects.start(); await h.effects.idle('master_message')
+  const failed = message(h, task.id, original.id)
+  expect(failed.state).toBe('failed')
+  expect(mock).toHaveBeenCalledTimes(1)
+  const retry = () => h.orchestrator.resendMessage(task.id, original.id, identity())
+  if (outcome !== 'unsent') expect(retry).toThrow('状态已变更')
+  else {
+    expect(failed.submission).toMatchObject({ runtime: 'antigravity_cli', stage: 'startup_timeout', state: 'not_sent' })
+    expect(retry().id).toBe(retry().id)
+    await h.effects.idle('master_message')
+    expect(mock).toHaveBeenCalledTimes(2)
+  }
+})
+
+it('discusses recorded task history without project tools when the directory disappears', async () => {
+  const run = vi.fn<Reasoner['run']>(async () => ({ thread_id: 'safe', turn_id: crypto.randomUUID(), output: { reply: '暂无执行记录。', forward: null } }))
+  const h = host({ run }), project_id = 'missing-root'
+  h.store.cluster.projects.add({ id: project_id, name: '临时目录', owner: 'local-owner', working_directory: join(h.directory, 'missing'), created_at: '' })
+  const task = h.engine.createTaskGroup({ project_id, goal: '核查', title: '核查' }, identity()).task
+  const ask = async () => {
+    const item = h.orchestrator.message(task.id, { text: '进度' }, identity())
+    await h.effects.idle('master_message'); return message(h, task.id, item.id)
+  }
+  h.effects.start()
+  expect(await ask()).toMatchObject({ state: 'replied', reply: expect.stringMatching(/目录.*未复查/) })
+  expect(run).toHaveBeenCalledTimes(1)
+  const call = run.mock.calls[0]!
+  expect(call[5]).toBeUndefined()
+  expect(JSON.parse(call[1])).toMatchObject({ available_controls: [], network_access: false })
+  expect(JSON.stringify(call[2])).not.toMatch(/project_read|dispatch_verification|read_attachments/)
+  run.mockResolvedValueOnce({ thread_id: 'safe', turn_id: 'bad', output: { reply: '擅自重排', forward: null, control: 'replan' } })
+  expect((await ask()).state).toBe('failed')
+  expect(h.store.cluster.groups.get(task.id)?.version).toBe(task.version)
+  h.store.cluster.projects.save({ ...h.store.cluster.projects.get(project_id)!, working_directory: h.directory })
+  expect((await ask()).state).toBe('replied')
+  expect(run.mock.calls.at(-1)![5]?.directory).toBe(h.directory)
+})
 
 it('keeps host and early events while omitting confirmed tool and assistant history on the next discussion', async () => {
   const run = vi.fn<Reasoner['run']>(async (_r, input, _schema, _signal, config, session) => {
@@ -175,6 +226,71 @@ it('replans a skip request on the same task once, retaining completed reports an
   expect(worker.mock.calls[2]![1]).toContain('复用实现工作项已核对的文件，不重跑实现步骤。')
   expect(h.engine.taskGroup(d.task.id, 'local-owner').work_items[0]?.outcome).toBe('completed')
 })
+
+it.each(['fresh', 'question', 'old version', 'queued before release', 'conflict returned'] as const)(
+  'rechecks a zero-attempt exit preflight only on a fresh request (%s)', async scenario => {
+    let held = true
+    const worker = vi.fn<Reasoner['run']>(async () => ({ thread_id: 'first', turn_id: 'work', output: { state: 'ready', summary: '已核对' } }))
+    const master = vi.fn<Reasoner['run']>(async (_role, input) => {
+      const { purpose } = JSON.parse(input)
+      if (purpose === 'task_message' && scenario === 'conflict returned') held = true
+      const output = purpose === 'resume_rejected' ? { reply: '预检未通过，尚未派工。' }
+        : purpose !== 'task_message' ? { reply: '收到工作状态。', questions: [] }
+          : scenario === 'question' ? { reply: '尚未派工。', forward: null }
+            : { reply: '已经恢复执行。', forward: null, control: 'resume' }
+      return { thread_id: 'master', turn_id: crypto.randomUUID(), output }
+    })
+    const h = steeringHost('unused', { run: worker }, { run: master }); hosts.push(h)
+    const validate = h.native.policy.validate
+    vi.spyOn(h.native.policy, 'validate').mockImplementation((ticket, envelope) => {
+      validate(ticket, envelope)
+      if (held) throw new ClusterError(409, 'native_exit_unknown', '旧任务占用待核对。')
+    })
+    const d = h.start(), id = d.task.id
+    await h.effects.idle()
+    expect(d.task).toMatchObject({ stage: 'waiting_input', blocked_items: [{ kind: 'preflight', diagnostic: { code: 'native_exit_unknown' } }] })
+    expect(d.work_items).toMatchObject([{ attempts: 0 }])
+    expect(worker).not.toHaveBeenCalled()
+    const submit = vi.spyOn(h.engine, 'resumeTaskExecution')
+    const key = identity(), request = { text: scenario === 'question' ? '为什么还没有开工？' : '按原计划恢复执行' }
+    held = scenario === 'queued before release'
+    const receipt = h.store.atomic(() => {
+      const queued = h.orchestrator.message(id, request, key)
+      held = false
+      if (scenario === 'old version') {
+        const task = h.store.cluster.groups.get(id)!
+        task.version++
+        h.store.cluster.groups.save(task)
+      }
+      return queued
+    })
+    await h.effects.idle()
+    const body = master.mock.calls.map(call => JSON.parse(call[1])).find(row => row.purpose === 'task_message')
+    const saved = message(h, id, receipt.id)
+    expect(body.exit_preflight).toContain('尚未启动')
+    expect(saved.state, saved.error).toBe('replied')
+    expect(saved.reply).not.toContain('已经恢复执行')
+    if (scenario === 'old version' || scenario === 'queued before release') {
+      expect(body.available_controls).not.toContain('resume')
+      expect(saved.control_rejection?.code).toBe('fresh_message_stale')
+    } else expect(body.available_controls).toContain('resume')
+    if (scenario !== 'fresh') {
+      if (scenario === 'conflict returned') expect(saved.control_rejection?.code).toBe('native_exit_unknown')
+      if (scenario !== 'question') expect(saved.control_rejection?.host_receipt).toBe(true)
+      expect(master.mock.calls.some(call => JSON.parse(call[1]).purpose === 'resume_rejected')).toBe(false)
+      expect(saved.control).toBeUndefined()
+      expect(submit).not.toHaveBeenCalled()
+      expect(worker).not.toHaveBeenCalled()
+      return
+    }
+    expect(saved.control?.action).toBe('resume')
+    expect(saved.reply).toContain('提交派工')
+    expect(h.orchestrator.message(id, request, key).id).toBe(receipt.id)
+    await h.effects.idle()
+    expect(submit).toHaveBeenCalledTimes(1)
+    expect(worker).toHaveBeenCalledTimes(1)
+    expect(h.engine.taskGroup(id, 'local-owner')).toMatchObject({ task: { grant_id: d.task.grant_id }, work_items: [{ attempts: 1 }] })
+  })
 
 it('resumes only the blocked native session under the original grant after an explicit message', async () => {
   const { h, d, worker } = await blockedHost({ run: async () => ({ thread_id: 'master', turn_id: 'reply', output: {

@@ -8,6 +8,7 @@ import { Orchestrator } from '../src/cluster/orchestrator.ts'
 import { enableRuntimePool } from '../src/cluster/runtime-pool.ts'
 import { readExecutionRecords } from '../src/cluster/execution-records.ts'
 import { releaseVerifiedWorkers } from '../src/cluster/worker-process.ts'
+import { workerSessionStatus } from '../src/cluster/worker-session-status.ts'
 
 const server = `
 const send = msg => console.log(JSON.stringify(msg))
@@ -42,7 +43,8 @@ it('rejects release requests for API workers when binding the approved execution
   ])).toThrow('没有可独立释放的原生进程')
 })
 
-function scenario(mode: 'warm' | 'cold' | 'stay' | 'missing' | 'lost-first' | 'guard') {
+function scenario(mode: 'warm' | 'cold' | 'stay' | 'missing' | 'lost-first' | 'guard' |
+  'not-sent' | 'not-loaded' | 'not-submitted' | 'lost-unsent' | 'submitted-timeout') {
   let adapter: CodexReasoner, step = 0, task = '', thread = '', verifierThread = crypto.randomUUID()
   const pids: number[] = [], decisions: any[] = []
   const read = (kind = 'peers') => readExecutionRecords(h.store, task, 'local-owner', {
@@ -52,7 +54,21 @@ function scenario(mode: 'warm' | 'cold' | 'stay' | 'missing' | 'lost-first' | 'g
   const h = deliveryHost({ async run(role, text, _schema, signal, config, session) {
     const input = JSON.parse(text)
     if (role === 'executor') {
+      const first = input.peer_question && step === 1
+      if (first && mode === 'not-sent') throw Error('before acquiring the runtime')
+      if (first && ['not-loaded', 'not-submitted', 'lost-unsent'].includes(mode)) {
+        await pool.release(task + ':worker:executor:shipping')
+        const original = session!
+        session = { ...original, event(type, ...rest) {
+          if (mode === 'not-loaded' && type === 'session.started') throw Error('load rejected')
+          original.event(type, ...rest)
+        }, submission(stage) {
+          if (stage === 'sending') throw Error('before submitting the question')
+          original.submission?.(stage)
+        } }
+      }
       const result = await adapter.run(role, text, { type: 'object' }, signal, config, session)
+      if (first && mode === 'submitted-timeout') throw Error('answer timeout after turn/start')
       thread = result.thread_id
       pids.push((result.output as {pid: number}).pid)
       return { ...result, output: input.peer_question ? { answer: '答复' + step } : { state: 'ready', summary: '制作完成' } }
@@ -77,12 +93,12 @@ function scenario(mode: 'warm' | 'cold' | 'stay' | 'missing' | 'lost-first' | 'g
       control: null, reply: '核对宿主回执后等待用户决定。', questions: [],
     } } }
   } }
-  if (mode === 'missing' || mode === 'lost-first') {
+  if (mode === 'missing' || mode === 'lost-first' || mode === 'lost-unsent') {
     const add = h.store.cluster.events.add
-    let drop = true
+    let drop = mode === 'lost-unsent' ? 2 : 1
     h.store.cluster.events.add = event => {
-      if (event.type === 'native.session.released' && drop) drop = false
-      else add(event)
+      if (event.type === 'native.session.released' && --drop === 0) return
+      add(event)
     }
   }
   const controller = mode === 'guard' ? undefined : new Orchestrator(h.store, h.engine, master, master, h.effects, undefined, h.dispatcher)
@@ -97,6 +113,44 @@ function scenario(mode: 'warm' | 'cold' | 'stay' | 'missing' | 'lost-first' | 'g
   return { ...h, task, pool, initial, pids, read, replies, decisions, thread: () => thread,
     askAgain() { step = 0; verifierThread = crypto.randomUUID() } }
 }
+
+it.each(['not-sent', 'not-loaded', 'not-submitted', 'lost-unsent', 'submitted-timeout'] as const)(
+  'separates the question submission from actual process ownership (%s)', async mode => {
+    const h = scenario(mode)
+    await h.effects.idle()
+    const detail = h.engine.taskGroup(h.task, 'local-owner')
+    const audit = detail.events.find(e => e.type === 'native.peer_audit')!.data
+    const status = workerSessionStatus(h.store, detail).find(row => row.assignment_id === audit.assignment_id)
+    expect(h.decisions, detail.task.blocker).toHaveLength(1)
+    const [decision] = h.decisions
+    const releases = decision.worker_releases.map((r: { exit_confirmed: boolean }) => r.exit_confirmed)
+    if (mode === 'submitted-timeout') {
+      expect(h.replies()).toHaveLength(0)
+      expect(status).toMatchObject({ resume: 'confirmed', peer_pending: true })
+      expect(releases).toEqual([false])
+      expect(decision.available_controls).not.toContain('deliver')
+      expect(audit).toMatchObject({ submission: 'unknown', unresolved: true })
+      return
+    }
+    expect(h.replies()).toHaveLength(1)
+    expect(releases).toEqual(mode === 'not-sent' ? [true] : [true, mode !== 'lost-unsent', true])
+    expect(audit).toMatchObject({ submission: 'not_sent', unresolved: false, process_state: mode === 'not-sent' ? 'none' : 'created' })
+    if (mode === 'lost-unsent') {
+      expect(decision.available_controls).not.toContain('deliver')
+      expect(() => decideDelivery(h, h.task)).toThrow('退出回执')
+    } else expect(decideDelivery(h, h.task).task.stage).toBe('completed')
+  })
+
+it('keeps a proven answer and exit if returning it to the original questioner failed', async () => {
+  const h = scenario('warm')
+  await h.effects.idle()
+  const group = h.store.cluster.groups.get(h.task)!
+  const question = h.store.cluster.events.recent(h.task).find(e => e.type === 'collaboration.peer_question')!
+  h.store.cluster.events.add({ type: 'collaboration.peer_unavailable', task_group_id: h.task, version: group.version,
+    at: new Date().toISOString(), data: { ...question.data, phase: 'return', text: '未确认送达' } })
+  expect(h.replies()[0]).toMatchObject({ resumption: 'confirmed', process_state: 'released' })
+  expect(decideDelivery(h, h.task).task.stage).toBe('completed')
+})
 
 it.each(['warm', 'cold', 'stay', 'missing', 'lost-first'] as const)('tracks both answers through the controller decision (%s)', async mode => {
   const h = scenario(mode)

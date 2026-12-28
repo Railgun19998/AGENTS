@@ -51,6 +51,59 @@ function decision(d: ReturnType<Host['read']>) {
     target_hash: d.pending_plan!.hash, execution_hash: d.pending_envelope!.hash }
 }
 
+it('keeps a paused full revision inert until an explicit resume of its zero-attempt tickets', async () => {
+  const h = prepare()
+  h.engine.pauseTaskExecution(h.id, { expected_version: h.queued.task.version }, auth())
+  const d = propose(h, h.start.plan!.steps.map(s => ({ id: s.id, acceptance: '全量调整后核对' + s.id })))
+  const approved = h.engine.approveTaskStage(h.id, decision(d), auth())
+  h.effects.start()
+  await h.effects.idle()
+  expect(h.calls).toEqual([])
+  expect(approved.task.paused).toBe(true)
+  expect(h.read().work_items.map(item => item.attempts)).toEqual([0, 0, 0])
+  expect(h.read().resume_check).toEqual({ ok: true })
+  const key = auth(), request = { expected_version: h.read().task.version }
+  h.engine.resumeTaskExecution(h.id, request, key)
+  h.engine.resumeTaskExecution(h.id, request, key)
+  await h.effects.idle()
+  expect(h.calls.sort()).toEqual(['A', 'B', 'C'])
+})
+
+it('reviews new bindings for every unstarted step and launches once across a scheduler restart', async () => {
+  const h = prepare()
+  const { version, id, ...fields } = h.settings.agents().find(a => a.role === 'executor')!
+  h.settings.saveAgent(id, { ...fields, expected_version: version, model: 'new-model' }, auth())
+  const d = propose(h)
+  const reviewed = h.engine.approveTaskStage(h.id, decision(d), auth())
+  const calls: string[] = []
+  const runtime = deliveryRuntime(h.store, { run: async (_, input, _schema, _signal, config) => {
+    calls.push(JSON.parse(input).work_item.id + '/' + config!.agent.model)
+    return { thread_id: crypto.randomUUID(), turn_id: crypto.randomUUID(), output: { state: 'ready', summary: 'ok' } }
+  } })
+  try {
+    runtime.effects.start()
+    await runtime.effects.idle()
+    await runtime.effects.idle()
+    expect(calls.sort()).toEqual(['A/new-model', 'B/new-model', 'C/new-model'])
+    expect(d.pending_plan!.changes!.changed).toEqual(['A', 'B', 'C'])
+    expect(d.pending_plan!.changes!.reason).toContain('B')
+    expect(h.store.cluster.grants.get(h.start.grant!.id)?.revoked_at).toBeTruthy()
+    expect(reviewed.task.ticket_ids.every(id => !h.start.task.ticket_ids.includes(id))).toBe(true)
+    expect(h.read().task.stage).toBe('verifying')
+  } finally { runtime.dispatcher.close(); await runtime.effects.drain() }
+})
+
+it('records refusal of a current pending launch without resurrecting a revoked grant', async () => {
+  const h = prepare()
+  h.store.cluster.grants.revoke(h.start.grant!.id, new Date().toISOString())
+  h.effects.start()
+  await h.effects.idle()
+  expect(h.calls).toEqual([])
+  expect(h.read().task.blocked_items).toEqual(expect.arrayContaining(['A', 'B'].map(step_id =>
+    expect.objectContaining({ step_id, kind: 'preflight', diagnostic: expect.objectContaining({ code: 'execution_not_authorized' }) }))))
+  expect(h.engine.taskResumeEligibility(h.id, 'local-owner')).toMatchObject({ ok: false })
+})
+
 it('switches A atomically, keeps B and gates C on the new A, with no duplicate dispatch', async () => {
   const h = prepare(), old = h.start.task.ticket_ids
   const d = propose(h)

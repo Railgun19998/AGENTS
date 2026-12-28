@@ -162,7 +162,7 @@ it('keeps explicit names, skips attachment placeholders, and restores the origin
 it('distinguishes cache receipts, zero and missing usage, rejects truncated or invalid output and never counts it as a master call', async () => {
   const h = await fixture((body, res) => {
     const input = body.messages[1]!.content
-    if (input === 'invalid') respond(res, 'English only')
+    if (input === 'invalid') respond(res, '   ')
     else if (input === 'cut') respond(res, '半句', { prompt_tokens: 9, completion_tokens: 0 }, 'length')
     else respond(res, '有效译文', { prompt_tokens: 20, completion_tokens: 4, prompt_tokens_details: { cached_tokens: 8 } })
   })
@@ -206,14 +206,23 @@ it('does not fall back on a permanent rejection, including another request durin
   expect(JSON.stringify(h.service.view())).not.toContain('PRIVATE_DENIAL')
 })
 
-it('rejects changed measurements and invented numbers before caching a translation', async () => {
-  const h = await fixture((_body, res) => respond(res, '阈值为 25 MPa。'))
+it('caches the model text without comparing wording, language, formatting, length or measurements', async () => {
+  const examples = new Map([
+    ['No threshold.', '阈值为 25 MPa。'],
+    ['Set threshold to 25 kPa.', '阈值为 25 MPa。'],
+    ['Set threshold to 250 MPa.', '阈值为 25 MPa。'],
+    ['Check https://example.invalid/doc and `variable_name` in 23.11.5.', '检查文档。'],
+    ['Checking the service.', 'Checking the service.'],
+    ['Check.', '译文：' + '说明。'.repeat(50)],
+  ])
+  const h = await fixture((body, res) => respond(res, examples.get(body.messages[1]!.content)!))
   h.save()
-  for (const input of ['No threshold.', 'Set threshold to 25 kPa.', 'Set threshold to 250 MPa.'])
-    await expect(h.run(input)).rejects.toThrow(/译文/)
-  expect(h.store.keys('auxiliary-cache:')).toHaveLength(0)
-  expect(await h.run('Set threshold to 25MPa.')).toBe('阈值为 25 MPa。')
-  expect(h.store.keys('auxiliary-cache:')).toHaveLength(1)
+  for (const [input, output] of examples) {
+    expect(await h.run(input)).toBe(output)
+    expect(await h.run(input)).toBe(output)
+  }
+  expect(h.requests).toHaveLength(examples.size)
+  expect(h.store.keys('auxiliary-cache:')).toHaveLength(examples.size)
 })
 
 it('skips the QQ file placeholder and its failure diagnostics until the first user text', async () => {
@@ -241,13 +250,16 @@ it('restores the master title contract for the first meaningful message after di
   expect(h.requests).toHaveLength(0)
 })
 
-it('validates the final sanitized translation, including protected text, before caching', async () => {
-  const h = await fixture((body, res) => respond(res, body.messages[1]?.content === 'First' ? 'encrypted_content: 中文' : '错误的翻译'))
+it('only caches redacted public text and rejects empty, private or tool output', async () => {
+  const replies = ['encrypted_content: 中文', '<think>private</think>译文', '<tool_call>private</tool_call>', 'Check password=fixture-secret']
+  const h = await fixture((_body, res) => respond(res, replies.shift()!))
   h.save()
-  for (const input of ['First', 'Check https://example.invalid/doc', 'Check `variable_name`', 'Check 23.11.5'])
+  for (const input of ['First', 'Second', 'Third'])
     await expect(h.run(input)).rejects.toThrow()
   expect(h.store.keys('auxiliary-cache:')).toEqual([])
-  expect(tokenUsage(h.store).auxiliary?.[0]).toMatchObject({ calls: 4, failures: 4, successes: 0 })
+  expect(await h.run('Fourth')).toBe('Check password=[REDACTED]')
+  expect(await h.run('Fourth')).toBe('Check password=[REDACTED]')
+  expect(tokenUsage(h.store).auxiliary?.[0]).toMatchObject({ calls: 4, failures: 3, successes: 1, cache_hits: 1 })
 })
 
 it('cancels coalesced waiters independently and aborts a running request on shutdown', async () => {

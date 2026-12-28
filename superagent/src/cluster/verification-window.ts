@@ -2,7 +2,7 @@
 import { watch, type FSWatcher } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import type { Store } from '../app/store.ts'
-import type { DeliveryArtifact, DeliveryOutput, VerificationIncident } from './delivery-model.ts'
+import type { DeliveryArtifact, DeliveryOutput, VerificationIncident, VerificationReceipt } from './delivery-model.ts'
 import type { TaskDelivery } from './delivery.ts'
 import type { FileChangeSummary } from './file-changes.ts'
 import { pathsOverlap, projectFileScope } from './file-handoff.ts'
@@ -14,6 +14,7 @@ export interface VerificationWindow {
   /** Filled by NativeDispatcher after it receives the actual adapter result. */
   report_state?: 'ready' | 'blocked' | 'failed'
   review_reason?: string
+  review_cause?: VerificationReceipt['review_cause']
   inputs: DeliveryArtifact[]
   review: { artifact_id: string; reason: string }[]
   incidents: Pick<VerificationIncident, 'path' | 'kind' | 'reason' | 'affected_ids' | 'peer' | 'observation'>[]

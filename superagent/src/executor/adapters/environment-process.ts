@@ -2,14 +2,15 @@
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { closeSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import koffi from 'koffi'
 import type { ProjectEnvironment } from '../../cluster/model.ts'
 import { environmentOutput } from '../../cluster/project-environment.ts'
 
 const cleanup = new WeakMap<ChildProcess, () => Promise<void>>()
-const condaLaunches = new WeakMap<ChildProcess, { path: string; token: string; launchedAt: number }>()
+const condaLaunches = new WeakMap<ChildProcess, { path: string; token: string; launchedAt: number; binary?: string }>()
 
-/** Windows Conda owns the outer PID. Only its per-launch runner can identify the ACP child. */
+/** Windows Conda owns the outer PID. Only its per-launch runner can identify the inner CLI. */
 export function condaRuntimeIdentity(child: ChildProcess): { pid: number; startedAt: number } | undefined {
   const launch = condaLaunches.get(child)
   if (!launch || child.killed || child.exitCode != null || child.signalCode != null) return
@@ -32,6 +33,35 @@ export function condaRuntimeIdentity(child: ChildProcess): { pid: number; starte
   } catch { return undefined }
 }
 
+/** Metadata for the exact launch and a live, matching CLI image are both required. */
+export function condaCliPid(child: ChildProcess): number | undefined {
+  const binary = condaLaunches.get(child)?.binary
+  if (!binary) return
+  const identity = condaRuntimeIdentity(child)
+  if (!identity) return
+  try {
+    const kernel = koffi.load('kernel32.dll')
+    const open = kernel.func('intptr_t __stdcall OpenProcess(uint32_t, int, uint32_t)')
+    const image = kernel.func('int __stdcall QueryFullProcessImageNameW(intptr_t, uint32_t, void *, void *)')
+    const close = kernel.func('int __stdcall CloseHandle(intptr_t)')
+    const handle = open(0x1000, 0, identity.pid) // PROCESS_QUERY_LIMITED_INFORMATION
+    if (!handle) return
+    try {
+      const buffer = Buffer.alloc(65536), length = Buffer.alloc(4)
+      length.writeUInt32LE(buffer.length / 2)
+      if (!image(handle, 0, buffer, length)) return
+      const actual = buffer.toString('utf16le', 0, 2 * length.readUInt32LE())
+      const expected = realpathSync.native(binary)
+      if (realpathSync.native(actual).toLowerCase() !== expected.toLowerCase()) return
+      const times = kernel.func('int __stdcall GetProcessTimes(intptr_t, void *, void *, void *, void *)')
+      const born = Buffer.alloc(8)
+      if (!times(handle, born, Buffer.alloc(8), Buffer.alloc(8), Buffer.alloc(8))) return
+      const start = Number(born.readBigUInt64LE() / 10000n) - 11644473600000
+      if (start >= identity.startedAt - 20 && start <= Date.now() + 20) return identity.pid
+    } finally { close(handle) }
+  } catch { /* An unavailable or ambiguous process identity must not make the lease reclaimable. */ }
+}
+
 export function spawnEnvironment(binary: string, args: string[], options: SpawnOptionsWithoutStdio, environment?: ProjectEnvironment): ChildProcessWithoutNullStreams {
   if (!environment || environment.kind === 'local') return spawn(binary, args, options) as ChildProcessWithoutNullStreams
   if (environment.kind === 'conda') {
@@ -41,7 +71,8 @@ export function spawnEnvironment(binary: string, args: string[], options: SpawnO
     // Activate through Conda, then let an owned Node process pass the exact argv without a shell.
     const base = resolve('.local-cluster/conda-launch'); mkdirSync(base, { recursive: true })
     const directory = mkdtempSync(join(base, 'session-')), runner = join(directory, 'run.cjs'), payload = join(directory, 'argv.json')
-    const token = args.includes('acp') ? randomUUID() : undefined
+    const cli = isAbsolute(binary) && /^(codex|agy|claude)\.exe$/i.test(basename(binary)) ? binary : undefined
+    const token = cli || args.includes('acp') ? randomUUID() : undefined
     writeFileSync(payload, JSON.stringify({ binary, args }), { encoding: 'utf8', mode: 0o600 })
     writeFileSync(runner, `const {spawn}=require('node:child_process');const {readFileSync}=require('node:fs');
 const {binary,args}=JSON.parse(readFileSync(process.argv[2],'utf8'));
@@ -57,7 +88,7 @@ child.once('close',code=>{process.exitCode=Number.isInteger(code)?code:1});
     const launchedAt = Date.now()
     const child = spawn(environment.executable,
       ['run', '--prefix', environment.prefix, '--no-capture-output', process.execPath, runner, payload], options)
-    if (token) condaLaunches.set(child, { path: join(directory, 'runtime.json'), token, launchedAt })
+    if (token) condaLaunches.set(child, { path: join(directory, 'runtime.json'), token, launchedAt, binary: cli })
     cleanup.set(child, async () => { if (dirname(directory) === base) rmSync(directory, { recursive: true, force: true }) })
     return child as ChildProcessWithoutNullStreams
   }

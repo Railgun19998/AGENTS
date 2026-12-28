@@ -103,6 +103,7 @@ export class Effects {
   pending(kind: EffectKind, key?: string): boolean {
     return key === undefined ? !!this.store.db.prepare('SELECT 1 FROM effect WHERE kind = ? LIMIT 1').get(kind) : !!this.store.db.prepare('SELECT 1 FROM effect WHERE kind = ? AND key = ?').get(kind, key)
   }
+  get activeCount() { return this.tasks.size }
   /** Live execution state; unlike a persisted start marker, it cannot remain running after restart. */
   running(kind: EffectKind, key: string): boolean { return [...this.tasks].some(task => task.kind === kind && task.key === key) }
   /** The scope stays claimed through the SQLite acknowledgement and FIFO handoff. */

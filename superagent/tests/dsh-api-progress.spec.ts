@@ -19,7 +19,11 @@ vi.mock('node:child_process', async original => {
       const bootstrap = `import { registerHooks } from 'node:module'; import { pathToFileURL } from 'node:url';
         registerHooks({ load(url, context, next) {
           if (url.endsWith('/dsh-reasoner.ts')) return {format:'module',shortCircuit:true,source:
-            "export class DshInProcess { constructor(options){this.options=options} async run(role,input,schema,signal,configuration,session,observe){" +
+            "export class DshInProcess { constructor(options,routePeer){this.options=options;this.routePeer=routePeer} async run(role,input,schema,signal,configuration,session,observe){" +
+            "if(input==='peer'){observe({thread_id:'worker',turn_id:'worker:loop',delivery:'next_step'});" +
+            "const matched=await this.routePeer('@Web '+this.options.apiKey(),'worker','one',true);" +
+            "const other=await this.routePeer('@Other ok','worker','two',true);" +
+            "observe(undefined);return {output:{matched,other},thread_id:'worker',turn_id:'worker:2'}}" +
             "if(input==='steering'){const done=Promise.withResolvers();observe({thread_id:'worker',turn_id:'worker:loop',delivery:'next_step'," +
             "steer:async text=>{const claim=Promise.withResolvers();setTimeout(()=>{claim.resolve({state:'delivered',code:'native_claimed',message:'claimed'});" +
             "setImmediate(()=>done.resolve(text))},10);return {state:'queued',code:'next_step_queued',message:'inserted',confirmation:claim.promise}}});" +
@@ -139,6 +143,17 @@ describe('DSH reasoning and child-process boundary', () => {
     expect(initial.state).toBe('queued')
     await expect(initial.confirmation).resolves.toMatchObject({ state: 'delivered', code: 'native_claimed' })
     await expect(initial.late_confirmation).resolves.toBeUndefined()
+  }, 15000)
+
+  it('round-trips a redacted peer reply through the owning DSH worker and waits only for an exact match', async () => {
+    fixture.realWorker = true
+    const on_peer_text = vi.fn((text: string) => text.startsWith('@Web ')), wait_for_peer = vi.fn(async () => {})
+    const result = await new DshReasoner({ apiKey: () => key, timeout_ms: 10000 }).run('analyst', 'peer', schema,
+      new AbortController().signal, { ...configuration('', 'dsh'), on_peer_text, wait_for_peer })
+    expect(result.output).toEqual({ matched: true, other: false })
+    expect(on_peer_text.mock.calls).toEqual([['@Web [REDACTED]', 'worker', 'one', true], ['@Other ok', 'worker', 'two', true]])
+    expect(wait_for_peer).toHaveBeenCalledOnce()
+    noSecrets(on_peer_text.mock.calls)
   }, 15000)
 
   it('forwards display-only IPC to on_progress without serializing its callback or changing the result', async () => {

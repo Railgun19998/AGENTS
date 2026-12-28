@@ -401,6 +401,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET task-groups/:id/resume-review/:ticket': { answer: () => refuse(404, 'Task not found') },
   'POST task-groups/:id/resume-item': { body: true, answer: () => refuse(400, 'Use the cluster integration fixture') },
   'POST task-groups/:id/native-requests/:request/respond': { body: true, answer: () => refuse(400, 'Use the cluster integration fixture') },
+  'POST task-groups/:id/native-requests/:request/retry-relay': { body: true, answer: () => refuse(400, 'Use the cluster integration fixture') },
   'GET runtime-profiles': { answer: () => [] },
   'POST runtime-profiles': { body: true, answer: () => refuse(400, 'Use the cluster integration fixture') },
   'GET provider-usage': { query: ['refresh'], answer: () => [] },

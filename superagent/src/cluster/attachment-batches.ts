@@ -13,6 +13,7 @@ export interface AttachmentRun {
   id: string; scope: string; owner: string; input_id: string; saved: number; budget: AttachmentBudget
   state: 'active' | 'paused' | 'completed' | 'cancelled'; batches: AttachmentBatch[]
   failures: { id: string; name: string; error: string }[]; updated_at: string
+  revision?: number
   goal?: string; result?: string; handoff?: string
   /** Newly bound originals remain outside this turn until a matching steering receipt confirms delivery. */
   withheld_attachment_ids?: string[]
@@ -105,6 +106,7 @@ export function planAttachmentBatches(files: ModelAttachment[], budget = attachm
   return { batches, failures }
 }
 export function saveAttachmentRun(store: Store, run: AttachmentRun) {
+  run.revision = (run.revision ?? 0) + 1
   run.updated_at = new Date().toISOString(); store.set(attachmentRunKey(run.scope, run.input_id), run)
 }
 export function recordBatchAttempt(batch: AttachmentBatch) {
@@ -130,8 +132,12 @@ export function controlAttachmentRun(store: Store, scope: string, input: string,
   } else if (action === 'skip') {
     for (const batch of run.batches) if (batch.state === 'pending' && (!batchId || batch.id === batchId)) batch.state = 'skipped'
   }
-  run.state = action === 'pause' ? 'paused' : run.batches.some(batch => ['pending', 'running'].includes(batch.state)) ? 'active'
-    : run.batches.some(batch => ['unknown', 'failed'].includes(batch.state)) ? 'paused' : 'completed'
+  if (action === 'resume' || action === 'retry') delete run.result
+  const remaining = run.batches.some(batch => batch.state === 'pending' || batch.state === 'running')
+  if (action === 'pause') { run.state = 'paused'; run.result = '附件读取已暂停，可手动继续剩余批次。' }
+  else if (remaining) {
+    if (action !== 'skip') run.state = 'active'
+  } else run.state = run.batches.some(batch => ['unknown', 'failed'].includes(batch.state)) ? 'paused' : 'completed'
   saveAttachmentRun(store, run); return run
 }
 
@@ -142,6 +148,12 @@ export function recoverAttachmentRuns(store: Store) {
     for (const batch of run.batches) if (batch.state === 'running') {
       batch.state = 'unknown'; batch.error = '宿主退出，读取结果未知；未自动重跑。'; run.state = 'paused'
       recordBatchAttempt(batch)
+      changed = true
+    }
+    if (run.state === 'active' && run.batches.some(batch => batch.state === 'pending')) {
+      // A crash can interrupt the index-only model turn before a single batch was claimed.
+      run.state = 'paused'
+      run.result = '宿主重启，附件读取已中断。已完成批次保留，可继续只读处理剩余批次。'
       changed = true
     }
     if (changed) saveAttachmentRun(store, run)

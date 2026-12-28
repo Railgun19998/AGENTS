@@ -58,6 +58,16 @@ function fixture(workspace = false) {
   return { directory, root, probe: new PlanningProbe(root, () => {}, new AbortController().signal) }
 }
 const read = (path: string) => ({ action: 'project_read', path, start_line: 1, lines: 10 })
+it.runIf(process.platform === 'win32')('isolates a missing native read only beneath verified project directories', () => {
+  const { root, probe } = fixture()
+  const open = (path: string) => () => probe.authorizeNativeText(join(root, path), 1).close()
+  expect(open('src/missing.py')).toThrow(expect.objectContaining({ reason: 'missing' }))
+  expect(open('absent/missing.py')).toThrow(expect.objectContaining({ reason: 'file' }))
+  expect(open('README.md/missing.py')).toThrow(expect.objectContaining({ reason: 'file' }))
+  expect(open('src/.env')).toThrow(expect.objectContaining({ reason: 'scope' }))
+  expect(() => probe.authorizeNativeText(join(root, 'src/missing.py'), 1, undefined, false))
+    .toThrow(expect.objectContaining({ reason: 'file' }))
+})
 const search = (query: string, path = '.') => ({ action: 'project_search', path, query })
 
 it('lists, reads and searches bounded project text, preserving zero/null and literal search', async () => {
@@ -167,6 +177,79 @@ it('refuses uncertain Python bindings, other credentials and deceptive comments 
     writeFileSync(join(root, name), 'import os\n' + source)
     expect(await probe.execute(read(name)), name).toEqual({ error: 'project_probe_denied' })
     if (process.platform === 'win32') expect(() => probe.authorizeNativeText(join(root, name), 1), name).toThrow()
+  }
+})
+const passwordSource = [
+  'import secrets',
+  'def use(client, other):',
+  '    password = client.account.creds["password"]',
+  '    return password',
+  'def prepare():',
+  '    password = secrets.token_urlsafe(24)',
+  '    with context() as resource:',
+  '        local = dict(username="sample", password=password)',
+  '        if resource:',
+  '            send(env=dict(base,',
+  '                          APP_7_PASSWORD=password, other=value))',
+].join('\n')
+it('allows Python dynamic password sources and their same-function dictionary arguments only for direct reads', async () => {
+  const { root, probe } = fixture(), name = 'src/setup.py', path = join(root, name)
+  writeFileSync(path, passwordSource)
+  expect(await probe.execute({ ...read(name), lines: 20 })).toMatchObject({ content: passwordSource })
+  expect(probe.apiText(path).text).toBe(passwordSource)
+  expect(() => probe.apiText(path, 'search')).toThrow()
+  expect(await probe.execute(search('token_urlsafe'))).toMatchObject({ matches: [] })
+  expect(() => probe.checkCommandText(passwordSource)).toThrow()
+  if (process.platform === 'win32') {
+    const lock = probe.authorizeNativeText(path, 2, 4)
+    try { expect(lock.validate()).toBe(true) } finally { lock.close() }
+    expect(() => probe.authorizeNativeText(path, 1, undefined, false).close()).toThrow()
+  }
+  const guarded = new PlanningProbe(root, () => {}, new AbortController().signal, ['sample'])
+  expect(await guarded.execute(read(name))).toEqual({ error: 'project_probe_denied' })
+  const publish = vi.fn()
+  const publisher = new PlanningProbe(root, () => {}, new AbortController().signal, [], publish)
+  expect(await publisher.execute({ action: 'project_snapshot', path: name })).toEqual({ error: 'project_probe_denied' })
+  expect(publish).not.toHaveBeenCalled()
+})
+it('rejects unproven Python password expressions, shadowing and every additional sensitive match', async () => {
+  const { root, probe } = fixture()
+  const changed = (value: string) => passwordSource.replace('secrets.token_urlsafe(24)', value)
+  const refused = [
+    ...['"plain"', 'unknown', 'secrets.token_urlsafe(size)', 'secrets.token_urlsafe(24) or "plain"',
+      'other.token_urlsafe(24)', 'secrets.token_urlsafe(24) + suffix'].map(changed),
+    ...['secrets = other', 'secrets.token_urlsafe = other', 'alias = secrets\n    alias.token_urlsafe = other',
+      'password += value', 'del password',
+      'for password in values:\n        pass', 'if (password := value):\n        pass',
+      'password, other = values', 'global password', 'exec(other)'].map(line => passwordSource.replace('    with', '    ' + line + '\n    with')),
+    passwordSource.replace('import secrets', 'import other as secrets'),
+    passwordSource.replace('prepare()', 'prepare(secrets)'),
+    passwordSource.replace('client, other', 'client=other'),
+    passwordSource.replace('client.account', 'unknown.account'),
+    passwordSource.replace('client.account', 'client().account'),
+    passwordSource.replace('    return password', '    client = other\n    return password'),
+    passwordSource.replace('["password"]', '["password"] or "fallback"'),
+    passwordSource.replace('password=password', 'password="plain"'),
+    passwordSource.replace('password=password', 'password=password, password=password'),
+    passwordSource.replace('password=password', 'password=password, other'),
+    passwordSource.replace('password=password', 'password=password or "fallback"'),
+    passwordSource.replace('APP_7_PASSWORD=password', 'APP_7_PASSWORD=password + suffix'),
+    passwordSource.replace('APP_7_PASSWORD=password', 'APP_7_PASSWORD=other'),
+    passwordSource.replace('    with', 'def another():\n    with'),
+    passwordSource.replace('    with', '    password = secrets.token_urlsafe(34)\n    with'),
+    passwordSource.replace('    password = secrets', '    if cond:\n        password = secrets'),
+    passwordSource + '\n# password = secrets.token_urlsafe(24)',
+    passwordSource + '\nextra = "password=password"',
+    passwordSource + '\napi_key = "plain"',
+    passwordSource + '\nif :',
+    passwordSource.replaceAll('client', 'ghp_' + 'a'.repeat(22)),
+  ]
+  for (const [i, text] of [...refused, passwordSource].entries()) {
+    const name = i === refused.length ? 'setup.txt' : 'setup-' + i + '.py'
+    const path = join(root, name)
+    writeFileSync(path, text)
+    expect(await probe.execute({ ...read(name), lines: 1 }), name).toEqual({ error: 'project_probe_denied' })
+    if (process.platform === 'win32') expect(() => probe.authorizeNativeText(path, 1, 1).close(), name).toThrow()
   }
 })
 const handler = [

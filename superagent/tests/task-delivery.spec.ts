@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
+import { NativeExitUnconfirmed } from '../src/cluster/runtime-pool.ts'
 import { execFileSync } from 'node:child_process'
 import { readFileSync, writeFileSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
@@ -168,7 +169,8 @@ it.each(['failure', 'restored', 'unknown'])('suspends accepted downloads across 
   const h = await legacyCompleted({ run: async (...args) => {
     if (JSON.parse(args[1]).work_item.id !== 'writer') return worker.run(...args)
     start(); await running
-    throw new Error(scenario === 'unknown' ? '无法确认退出' : 'controlled failure')
+    if (scenario === 'unknown') throw new NativeExitUnconfirmed()
+    throw new Error('controlled failure')
   } })
   const delivery = new TaskDelivery(h.store, () => new Date().toISOString())
   const first = h.final.delivery!.artifacts[0]!, path = join(h.directory, first.path!)

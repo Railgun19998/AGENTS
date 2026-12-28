@@ -13,6 +13,15 @@ export const DEFAULT_COLLABORATION_SETTINGS: Readonly<CollaborationSettings> = O
 
 /** Capacity before checking the ready set, write paths and exclusive resources. */
 export interface ConcurrencySnapshot { global_remaining: number; task_running: number; task_workers: number }
+export function workerCapacity(snapshot: ConcurrencySnapshot, approved: number) {
+  const limits = {
+    global: snapshot.global_remaining,
+    task: snapshot.task_workers - snapshot.task_running,
+    approved: approved - snapshot.task_running,
+  }
+  return { remaining: Math.max(0, Math.min(...Object.values(limits))),
+    exhausted: (Object.keys(limits) as (keyof typeof limits)[]).filter(key => limits[key] <= 0) }
+}
 export function availableWorkers(snapshot: ConcurrencySnapshot, approved: number) {
-  return Math.max(0, Math.min(snapshot.global_remaining, Math.min(snapshot.task_workers, approved) - snapshot.task_running))
+  return workerCapacity(snapshot, approved).remaining
 }

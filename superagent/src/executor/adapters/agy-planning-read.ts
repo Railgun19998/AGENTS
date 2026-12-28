@@ -7,6 +7,7 @@ import { isAbsolute, join, resolve, sep } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import type { NativeSession } from './native-session.ts'
 import { AgyProtocolLimit, mcpFrame } from './agy-tool-receipts.ts'
+import { agyReadSlice } from './agy-read-evidence.ts'
 import { ProbeDenied } from '../../cluster/planning-read-error.ts'
 
 const key = (path: string) => resolve(path).toLowerCase()
@@ -44,7 +45,7 @@ export function canGuardAgyRead(session: AgyReadScope) {
 
 type Frame = Record<string, any>
 type Call = { args: Record<string, any>; state: 'started' | 'approved' | 'denied' | 'ended'
-  denial?: ProbeDenied; outcome?: 'completed' | 'failed' | 'cancelled'; verified?: boolean
+  denial?: ProbeDenied; outcome?: 'completed' | 'failed' | 'cancelled'; verified?: boolean; partial?: boolean
   lock?: { close(): void; completed(output: string, byteOffset?: number): boolean } }
 const invalid = (): never => { throw new Error('AGY 原生读取未通过本轮单次授权校验。') }
 const terminal = new Set(['completed', 'failed', 'cancelled'])
@@ -66,6 +67,10 @@ export function agyPlanningReads(session: NativeSession, signal: AbortSignal) {
   if (!approve && !(originals?.length && canAskForAgyRead(session))) return
   const calls = new Map<string, Call>()
   let firstDenial: ProbeDenied | undefined
+  // Freeze membership on the first refusal. Later requests cannot join the
+  // batch or retry a denied path under a different call ID.
+  let siblings: Set<string> | undefined
+  const refusedPaths = new Set<string>()
   function live() {
     signal.throwIfAborted()
     try { session.assertWork?.(); api?.assertScope?.() }
@@ -93,9 +98,21 @@ export function agyPlanningReads(session: NativeSession, signal: AbortSignal) {
     if (call && (call.state === 'ended' || !isDeepStrictEqual(call.args, args))) invalid()
     return call
   }
+  function independent(id: string) {
+    const call = calls.get(id)
+    return !!siblings?.has(id) && call?.state === 'started' && !refusedPaths.has(key(call.args.Path)) &&
+      !originals?.includes(call.args.Path)
+  }
   return {
     owns(id: string) { return calls.has(id) },
     denial(id: string) { return calls.get(id)?.denial },
+    independent,
+    pendingSiblings() {
+      if (siblings) for (const id of siblings) {
+        if (independent(id) || calls.get(id)?.state === 'approved') return true
+      }
+      return false
+    },
     assertScope,
     // A cancelled sibling is not evidence. Require an actual failed receipt
     // for the refused file and at least one verified read in this invocation.
@@ -113,11 +130,25 @@ export function agyPlanningReads(session: NativeSession, signal: AbortSignal) {
       if (!firstDenial) return
       const all = [...calls.values()]
       const refused = all.filter(c => c.denial && c.denial.reason !== 'cancelled').length
-      const cancelled = all.filter(c => c.denial ? c.denial.reason === 'cancelled' : c.outcome === 'cancelled').length
-      const completed = all.filter(c => c.outcome === 'completed').length
+      const hostCancelled = all.filter(c => c.denial?.reason === 'cancelled').length
+      const nativeCancelled = all.filter(c => !c.denial && c.outcome === 'cancelled').length
+      const cancelled = hostCancelled + nativeCancelled
+      const completed = all.filter(c => c.verified).length
+      const partial = all.filter(c => c.partial).length
+      const unverified = all.filter(c => c.outcome === 'completed' && !c.verified).length
+      const missing = all.filter(c => c.denial?.reason === 'missing').length
+      const sensitive = all.filter(c => c.denial?.reason === 'sensitive').length
       const failed = all.length - completed - refused - cancelled
-      return { first: firstDenial, text: '原生读取共 ' + all.length + ' 次，完成 ' + completed + ' 次，拒绝 ' + refused +
-        ' 次，同轮取消 ' + cancelled + ' 次' + (failed ? '，另有 ' + failed + ' 次失败或无法确认' : '') + '。' }
+      const details = [partial && '其中仅核验部分内容 ' + partial + ' 次', missing && '文件缺失 ' + missing + ' 次',
+        sensitive && '敏感内容被拦截 ' + sensitive + ' 次', hostCancelled && '宿主取消 ' + hostCancelled + ' 次',
+        nativeCancelled && 'AGY 自行取消 ' + nativeCancelled + ' 次', unverified && '未核验 ' + unverified + ' 次'].filter(Boolean)
+      const text = '原生读取共 ' + all.length + ' 次，完成 ' + completed + ' 次，拒绝 ' + refused +
+        ' 次，同轮取消 ' + cancelled + ' 次' + (failed ? '，另有 ' + failed + ' 次失败或无法确认' : '') + '。'
+      const scope = ['核验通过 ' + completed + ' 次', ...details, failed > unverified && '失败 ' + (failed - unverified) + ' 次'].filter(Boolean).join('，') + '。'
+      const isolated = !!siblings && refused === missing + sensitive && !hostCancelled &&
+        all.every(c => c.state === 'ended' && (!c.denial || c.outcome === 'failed'))
+      return { first: firstDenial, text: text + (details.length ? details.join('，') + '。' : ''), scope,
+        isolated, canAnalyze: isolated && completed > 0 && !failed }
     },
     frame(tool: Frame) {
       const done = terminal.has(tool.status)
@@ -139,6 +170,7 @@ export function agyPlanningReads(session: NativeSession, signal: AbortSignal) {
         try {
           if (tool.status === 'completed' && call.lock) {
             call.verified = call.lock.completed(tool.rawOutput, call.args.ByteOffset)
+            call.partial = call.verified && !!agyReadSlice(tool.rawOutput)
             return call.verified
           }
         } finally { call.lock?.close(); call.lock = undefined }
@@ -164,6 +196,11 @@ export function agyPlanningReads(session: NativeSession, signal: AbortSignal) {
         call.lock?.close()
         call.lock = undefined
         call.denial = error instanceof ProbeDenied ? error : new ProbeDenied('unknown')
+        if (api?.nativeRead && session.purpose === 'master_readonly' &&
+            (call.denial.reason === 'sensitive' || call.denial.reason === 'missing')) {
+          if (!firstDenial) siblings = new Set(calls.keys())
+          refusedPaths.add(key(Path))
+        } else if (mode !== 'cancelled') siblings = undefined
         firstDenial ??= call.denial
         return false
       }

@@ -35,12 +35,15 @@ const object = (value: unknown): value is Record<string, unknown> => !!value && 
 const strings = (value: unknown) => Array.isArray(value) && value.every(item => typeof item === 'string')
 const optionalString = (value: unknown) => value === undefined || typeof value === 'string'
 const numeric = (value: unknown) => typeof value === 'number' && Number.isFinite(value)
+const timestamp = (value: unknown) => typeof value === 'string' && Number.isFinite(Date.parse(value))
 function providers(value: unknown): boolean {
   return Array.isArray(value) && value.every(row => object(row)
     && ['id', 'label', 'source', 'detail', 'checked_at'].every(key => typeof row[key] === 'string')
     && (row.configured === undefined || typeof row.configured === 'boolean')
     && strings(row.runtimes) && strings(row.models) && ['quota', 'balance'].includes(String(row.kind))
-    && ['available', 'unavailable', 'unsupported'].includes(String(row.status))
+    && typeof row.status === 'string' && ['available', 'stale', 'unconfigured', 'unavailable', 'unsupported'].includes(row.status)
+    && (row.status === 'stale' ? timestamp(row.checked_at) && timestamp(row.failed_at)
+      : row.failed_at === undefined || timestamp(row.failed_at))
     && Array.isArray(row.limits) && row.limits.every(limit => object(limit) && typeof limit.id === 'string'
       && typeof limit.label === 'string' && numeric(limit.remaining_percent) && optionalString(limit.resets_at))
     && Array.isArray(row.balances) && row.balances.every(balance => object(balance)

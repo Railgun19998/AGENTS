@@ -1,5 +1,10 @@
 import { afterEach, expect, it, vi } from 'vitest'
+import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
 import { z } from 'zod'
+import * as environment from '../src/executor/adapters/environment-process.ts'
+import * as rules from '../src/executor/adapters/agy-rule-cache.ts'
+import { taskSteering } from '../src/cluster/steering.ts'
 import { codexChatSchema } from '../src/executor/adapters/codex-chat-schema.ts'
 import { OutputFormat } from '../src/executor/adapters/output-format.ts'
 import { clusterHost } from './fixtures/cluster.ts'
@@ -341,6 +346,62 @@ it.each(['valid', 'agent', 'network', 'private', 'rejected'] as const)('ordinary
     expect(detail.plan).toMatchObject({ goal: plan.goal, constraints: plan.constraints, deliverables: plan.deliverables,
       approach: plan.approach, steps: plan.steps })
     expect(detail.envelope).toMatchObject(execution)
+  }
+})
+
+it('keeps the AGY plan awaiting approval when a later native message answers steering', async () => {
+  const sessionId = 'synthetic-planning', reply = '计划已经生成，请核对。'
+  const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough()
+  const child = Object.assign(new EventEmitter(), { stdin, stdout, stderr, exitCode: null })
+  const send = (frame: object) => stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n')
+  const chunk = (messageId: string, text: string) => send({ method: 'session/update', params: { sessionId,
+    update: { sessionUpdate: 'agent_message_chunk', messageId, content: { type: 'text', text } } } })
+  const prompts: number[] = []
+  stdin.on('data', data => {
+    const { id, method } = JSON.parse(data.toString())
+    if (method === 'session/prompt') { prompts.push(id); return }
+    send({ id, result: method === 'initialize' ? { protocolVersion: 1, agentCapabilities: {} }
+      : { sessionId, modes: { availableModes: [{ id: 'plan' }] } } })
+  })
+  vi.stubEnv('CLUSTER_INVESTIGATION_TOOLS', '0')
+  const spawn = vi.spyOn(environment, 'spawnEnvironment').mockReturnValue(child as unknown as ReturnType<typeof environment.spawnEnvironment>)
+  const cleanup = vi.spyOn(environment, 'cleanupEnvironmentProcess').mockImplementation(async target => { target.emit('close', 0) })
+  const lease = vi.spyOn(rules, 'acquireAgyRules').mockResolvedValue({ directory: process.cwd(), key: 'fixture', token: 'test', close: async () => {} })
+  try {
+    const h = host = clusterHost()
+    h.store.cluster.projects.save({ ...h.store.cluster.projects.get('fixture-project')!, working_directory: process.cwd() })
+    const settings = new ClusterSettings(h.store), actor = 'local-owner'
+    const { id, version, ...master } = settings.agents().find(agent => agent.id === 'orchestrator')!
+    settings.saveRuntime('antigravity_cli', { expected_version: 0, path: process.execPath, model: 'fixture', api_key_env: '' },
+      { actor, idempotency_key: 'fake-runtime' })
+    settings.saveAgent(id, { ...master, runtime: 'antigravity_cli', expected_version: version }, { actor, idempotency_key: 'plan-agent' })
+    const created = await h.request('POST', 'task-groups', { project_id: 'fixture-project', mode: 'plan',
+      goal: plan.goal, network_access: false }, { 'idempotency-key': 'steered-plan' })
+    const task = created.body.task.id, steering = taskSteering(h.store)
+    await vi.waitFor(() => expect(prompts).toHaveLength(1))
+    const target = steering.view(task, actor).targets[0]!
+    expect(target).toMatchObject({ runtime: 'antigravity_cli', thread_id: sessionId, available: true })
+    chunk('step-37', JSON.stringify({ response: { ...plan, blocks: [] } }))
+    const sent = await steering.send(task, { target_id: target.id, text: '现在进展如何？' }, { actor, idempotency_key: 'progress' })
+    expect(prompts).toHaveLength(2)
+    send({ id: prompts[0], result: { sessionId, stopReason: 'end_turn' } })
+    chunk('step-41', reply)
+    send({ id: prompts[1], result: { sessionId, stopReason: 'end_turn' } })
+    expect((await steering.confirmed(sent)).state).toBe('delivered')
+    await vi.waitFor(() => expect(['completed', 'failed']).toContain(h.store.cluster.groups.get(task)?.planning?.state))
+    const detail = h.engine.taskGroup(task, actor)
+    expect(detail.events.filter(e => e.type === 'collaboration.progress' && e.data.kind === 'native_message')
+      .map(e => e.data.text)).toEqual([reply])
+    expect(detail.task.planning?.error).toBeUndefined()
+    expect(detail.task.stage).toBe('awaiting_plan_approval')
+    expect(detail.plan).toMatchObject({ steps: plan.steps, goal: plan.goal })
+    expect(h.store.cluster.plans.count(task)).toBe(1)
+    expect(detail.grant).toBeUndefined()
+    expect(detail.approvals).toEqual([])
+    expect(detail.work_items).toEqual([])
+    expect(spawn).toHaveBeenCalledOnce()
+  } finally {
+    lease.mockRestore(); cleanup.mockRestore(); spawn.mockRestore(); vi.unstubAllEnvs()
   }
 })
 

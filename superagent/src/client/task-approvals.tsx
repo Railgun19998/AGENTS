@@ -7,7 +7,7 @@ import { Message, useMutation } from './cluster-actions.tsx'
 import { QuestionDialog, questionList } from './question-form.tsx'
 import { codexSpeedLabel } from './codex-speed.tsx'
 import { roleName } from '../cluster/configuration-model.ts'
-import { availableWorkers } from '../cluster/collaboration-limits.ts'
+import { workerCapacity } from '../cluster/collaboration-limits.ts'
 import { acceptanceText, independentVerification, MAX_PLAN_WORKERS, taskStatus, taskTitle, writePaths, type ExecutionScope, type NativeRequest, type PlanRevision, type TaskGroupDetail } from '../cluster/model.ts'
 import { artifactLabel, hasIndependentReview } from './task-delivery.tsx'
 import { projectEnvironmentLabel } from './project-environment.tsx'
@@ -57,8 +57,10 @@ type ReviewData = Pick<TaskGroupDetail, 'plan' | 'envelope' | 'delivery' | 'prev
 /** Live capacity is advisory. Approval always uses the pinned plan and execution hashes. */
 function capacity(approved: number, slots: ReviewData['concurrency']) {
   if (!slots) return '暂时无法确认'
-  const free = availableWorkers(slots, approved)
-  return `${free} 个（可新增名额，实际启动还需满足依赖和资源锁）`
+  const { remaining, exhausted } = workerCapacity(slots, approved)
+  const names = { global: '全局并发名额', task: '任务并发名额', approved: '计划批准名额' }
+  return exhausted.length ? '0 个（等待' + exhausted.map(key => names[key]).join('、') + '释放）'
+    : `${remaining} 个（可新增名额，实际启动还需满足依赖和资源锁）`
 }
 
 export function Scope({ detail, showBindings = true }: { detail: ReviewData; showBindings?: boolean }) {
@@ -215,6 +217,8 @@ export function PlanReview({ detail }: { detail: ReviewData }) {
       <span>计划批准上限 {envelope.max_workers} 个工作项 · 当前可用并发 {capacity(envelope.max_workers, detail.concurrency)}</span>
       <span>正式成员可在本任务内互相提问，受内部设置限制。答复仅供参考。</span>
       <strong>{plan.steps.some(independentVerification) ? '本轮已安排独立验收。' : '本轮未安排独立验收。'}</strong>
+      {plan.steps.some(s => !s.input_files || independentVerification(s) && s.depends_on.length > 0) &&
+        <span>每步交接去重后最多 100 项，含复用和参考。独立验收会追加直接上游的文字摘要，未指定的输入份数以执行时实际登记为准。超限需拆分步骤。</span>}
     </div>
     {!!detail.active_work && <Message>当前有 {detail.active_work} 个在途工作项。{plan.changes ? '未受影响的分支继续执行。替代操作须等待原操作确认退出。' : '批准后将停止旧版工作项，待旧写入停止后再启动新版。'}</Message>}
     {revision ? <PlanChanges detail={detail} plan={plan}>
@@ -316,7 +320,8 @@ function sameQuestion(before: NativeRequest | undefined, after: NativeRequest | 
 export function ChatApprovals({ id, changed, taskDetail, suspended }: {
   id: string; changed?: () => Promise<unknown>; taskDetail?: boolean; suspended?: boolean
 }) {
-  const { data: active, error, reload } = useTaskLive(id)
+  const { data: live, error, reload, restoring } = useTaskLive(id)
+  const active = restoring ? undefined : live
   const data = active && approvalDetail(active)
   const [review, setReview] = useState<{ item: ChatRequest; detail: TaskGroupDetail }>()
   const [childBusy, setChildBusy] = useState(false), seen = useRef(new Set<string>())
@@ -365,16 +370,21 @@ export function ChatApprovals({ id, changed, taskDetail, suspended }: {
     const request = (selected ? review.item : item).request!
     const task = (selected ? review.detail : data!).task
     const notice = request.communication, ready = notice?.state === 'ready'
-    const questions = ready ? questionList(request.params.questions, notice.questions ?? []) : []
+    const original = notice?.state === 'failed' && !!request.relay_original_hash
+    const questions = ready ? questionList(request.params.questions, notice.questions ?? []) : original ? questionList(request.params.questions) : []
     // Polling may bump the task version. Keep a draft only for the same invocation and form.
     const formKey = JSON.stringify([item.key, request.source, request.ticket_id, request.assignment_id, request.created_at, questions])
     return <QuestionDialog key={formKey} open={selected && !suspended} onOpen={() => open(item)} onClose={() => setReview(undefined)}
-      title={item.title} context={taskTitle(task) + ' · 任务版本 ' + task.version} reason={ready ? notice.reply : undefined}
-      status={ready ? undefined : notice?.state === 'failed' ? '总控暂时无法整理问题，请通过反馈调整继续。' : '总控正在整理工作项的问题…'}
+      title={item.title} context={taskTitle(task) + ' · 任务版本 ' + task.version + (request.source === 'orchestrator' ? '' : ' · 工作项 ' + request.ticket_id)}
+      reason={ready ? notice.reply : original ? '总控转交失败，工作项仍在等待。可直接回答以下原题或取消回答。' : undefined}
+      status={ready || original ? undefined : notice?.state === 'failed' ? '总控无法转交，原题无法核对。请取消回答以结束等待。' : '总控正在整理工作项的问题…'}
+      retry={original && !request.relay_retry_key ? () => {
+        void action.mutate('POST task-groups/:id/native-requests/:request/retry-relay', { id, request: request.id, body: { expected_version: task.version } })
+      } : undefined}
       questions={questions}
       blocked={stale ? '任务版本或请求已变化，请关闭后重新审阅。' : error ? '刷新失败：' + error.message + '。恢复连接后才能确认。' : undefined}
-      error={answer.error} busy={busy} submitLabel="回复总控" respond={(decision, answers) => {
-        if (!selected || !ready || busy || stale || error) return
+      error={answer.error ?? action.error} busy={busy} submitLabel={original ? '回复工作项' : '回复总控'} respond={(decision, answers) => {
+        if (!selected || decision === 'approve' && !ready && !original || busy || stale || error) return
         void answer.mutate('POST task-groups/:id/native-requests/:request/respond', { id, request: request.id,
           body: { expected_version: task.version, decision, ...(answers ? { answers } : {}) } })
       }} />

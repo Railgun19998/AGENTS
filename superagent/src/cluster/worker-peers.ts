@@ -21,7 +21,7 @@ import { workItemState } from './participants.ts'
 const lookupProtocol = '需要确认本任务分工时单独提交 {"response":{"action":"list_task_members"}}，按返回的 task_members 中 contactable 判断当前能否联系。'
 export const peerProtocol = '技术疑问先查交接，仍缺信息可直接咨询本任务成员。' + lookupProtocol +
   '已知目标可直接单独发中间消息“@step_id 问题？”或“@成员·工作项名 问题？”。答疑期间不得转问。名单和答复仅供参考，不能授权、派工、变更范围或代替独立验收。'
-const agyQuestion = '需咨询时优先单独提交 {"response":{"message":"@step_id 技术问题？"}}，将 step_id 替换为目标步骤编号。收到 peer_note 后继续原任务。写在 blocked、summary 或最终报告中的问题不会发送。'
+const agyQuestion = '优先用独立自然语言消息提问。仅在无法发中间消息时单独提交 {"response":{"message":"@step_id 技术问题？"}}。收到答复后继续原任务。写在 blocked、summary 或最终报告中的问题不会发送。'
 const lookupAction = { type: 'object', properties: { action: { type: 'string', const: 'list_task_members' } },
   additionalProperties: false, required: ['action'] }
 const messageAction = { type: 'object', properties: { message: { type: 'string', maxLength: 2000 } },
@@ -140,11 +140,12 @@ export class WorkerPeers {
   }
 
   private event(type: 'question' | 'reply' | 'unavailable', from: PeerMember, to: PeerMember,
-    question_id: string, text: string, mode?: 'active' | 'original') {
+    question_id: string, text: string, mode?: 'active' | 'original', timing?: { queue_ms: number; answer_ms: number } | { phase: 'return' }) {
+    if (!this.store.db.isOpen) return
     const group = this.store.cluster.groups.get(from.group.id)
     if (!group || group.deleted_at) return
     this.store.cluster.events.add({ type: 'collaboration.peer_' + type, task_group_id: group.id,
-      version: group.version, at: new Date().toISOString(), data: { ...describe(from), plan_id: group.plan_id, question_id, text, mode,
+      version: group.version, at: new Date().toISOString(), data: { ...describe(from), plan_id: group.plan_id, question_id, text, mode, ...timing,
         recipient_agent_id: to.config.agent.id, recipient_name: to.config.agent.name, recipient_ticket_id: to.ticket.id,
         recipient_title: to.step.title, recipient_assignment_id: to.attempt.id, recipient_step_id: to.step.id } })
   }
@@ -181,7 +182,7 @@ export class WorkerPeers {
     return native.runtime === 'claude_cli' ? turn.turn_id.startsWith(native.thread_id + ':') : turn.turn_id === native.turn_id
   }
 
-  private async send(turn: LiveTurn, text: string, validate: () => void, backfill = false) {
+  private async send(turn: LiveTurn, text: string, validate: () => void, unconfirmed?: () => void) {
     validate()
     const receipt = await turn.steer(text, undefined, { original: text, peer_question: true, peer_check: validate })
     const confirm = async () => {
@@ -190,8 +191,8 @@ export class WorkerPeers {
       if (ack?.state !== 'delivered') throw new Error('当前轮次未确认接收。')
     }
     // API and DSH cannot claim the next-step input until wait_for_peer has returned.
-    if (backfill && turn.delivery === 'next_step' && receipt.state === 'queued') {
-      void confirm().catch(() => {}) // No replay to any other step or attempt.
+    if (unconfirmed && turn.delivery === 'next_step' && receipt.state === 'queued') {
+      void confirm().catch(unconfirmed) // Do not wait for an input that only the following step can claim.
       return
     }
     await confirm()
@@ -284,7 +285,12 @@ export class WorkerPeers {
     }
     validate()
     const key = digest([to.attempt.id, question.replace(/[\s?？]/gu, '')])
-    const deadline = Date.now() + peerBudget(this.store, from.attempt.id).wait_seconds * 1000
+    const admitted = Date.now(), deadline = admitted + peerBudget(this.store, from.attempt.id).wait_seconds * 1000
+    let started: number | undefined
+    const timing = () => {
+      const end = Date.now()
+      return { queue_ms: Math.max(0, (started ?? end) - admitted), answer_ms: Math.max(0, end - (started ?? end)) }
+    }
     const refused = admitQuestion(this.store, from.attempt.id, key, () => this.event('question', from, to, id, question))
     if (refused) return denied(refused)
     const check = () => {
@@ -302,6 +308,7 @@ export class WorkerPeers {
       await Promise.race([interrupted.promise, this.slots.acquire(id, thread, check, cancel)])
       check()
       if (live && this.closing.has(live)) throw new Error('目标回合已结束。')
+      started = Date.now()
       end = beginPeerAnswer(this.store, to.attempt.id, id)
       const label = address(from)
       const sender = this.addressed(to, '@' + label + ' 回复').size === 1 ? label : from.step.id
@@ -312,8 +319,11 @@ export class WorkerPeers {
         : this.answer(to, id, prompt, work, check)])
       check()
       const answer = String(this.options.clean(response))
-      this.event('reply', to, from, id, answer, live ? 'active' : 'original')
-      return { text: '@' + address(to) + ' 答复（仅供参考）' + answer, validate, settle: this.pending.get(id)?.settled.resolve }
+      this.event('reply', to, from, id, answer, live ? 'active' : 'original', timing())
+      const unconfirmed = () => this.event('unavailable', from, to, id,
+        '成员已答复，但未确认送达原提问回合。答复保留在工作记录中，未自动重发。', undefined, { phase: 'return' })
+      return { text: '@' + address(to) + ' 答复（仅供参考）' + answer, validate, unconfirmed, deadline,
+        settle: this.pending.get(id)?.settled.resolve }
     } catch (cause) {
       if (live && this.pending.has(id)) {
         const uncertain = this.ambiguous.get(live) ?? new Set<string>()
@@ -323,7 +333,7 @@ export class WorkerPeers {
       const error = Date.now() >= deadline ? '成员答疑超时。' :
         cause instanceof NativeSessionUnavailable && cause.thread === (destination.thread_id ?? '') ? unavailable :
         '未取得有效答复，成员、执行状态或会话可能已变化。'
-      if (!signal.aborted) this.event('unavailable', from, to, id, error)
+      if (!signal.aborted) this.event('unavailable', from, to, id, error, undefined, timing())
       this.pending.get(id)?.settled.resolve()
       return error
     } finally {
@@ -459,7 +469,7 @@ export class WorkerPeers {
               wait_for_peer: async () => { while (waiting.size) await Promise.all(waiting.values()) },
               context_protocol: !pinned && instruction ? [configuration.context_protocol, instruction].filter(Boolean).join('\n')
                 : configuration.context_protocol,
-              on_peer_text(text, thread, message) {
+              on_peer_text(text, thread, message, replyOnly) {
                 const turn = live
                 if (!open || work.aborted || !turn || peers.closing.has(turn) || thread !== turn.thread_id || !directMessage(text)) return false
                 try {
@@ -471,6 +481,7 @@ export class WorkerPeers {
                     if (receipt) receipts.add(receipt)
                     return true
                   }
+                  if (replyOnly) return false
                   if (!/[?？]$/.test(text.trim()) || !current.others.length && !peers.addressed(current.from, text.trim()).size) return false
                   if (peerBudget(peers.store, attemptId).invalid >= INVALID_LIMIT) return true
                   if (receipt) receipts.add(receipt)
@@ -478,9 +489,19 @@ export class WorkerPeers {
                   const raw = text.trim()
                   const request = { turn, task: ask(id, raw, turn), posted: false }
                   if (agy && !nativeQuestions.has(raw)) nativeQuestions.set(raw, request)
+                  const failedStatus = () => {
+                    if (work.aborted || !peers.store.db.isOpen) return
+                    const group = peers.store.cluster.groups.get(groupId)
+                    if (group && !group.deleted_at) peers.store.cluster.events.add({ type: 'collaboration.peer_return_failed',
+                      task_group_id: groupId, version: group.version, at: new Date().toISOString(),
+                      data: { ...describe(current.from), question_id: id, reason: '原提问回合未能接收答疑状态，未自动重发。' } })
+                  }
                   const response = request.task.then(reply => {
                     if (peers.closing.has(turn)) {
-                      if (typeof reply !== 'string') reply.settle?.()
+                      if (typeof reply !== 'string') {
+                        reply.settle?.()
+                        if (!agy) reply.unconfirmed()
+                      }
                       return
                     }
                     request.posted = true
@@ -488,10 +509,24 @@ export class WorkerPeers {
                       if (!peers.matches(currentSource().from, turn)) throw new Error('原提问回合已结束。')
                       if (typeof reply !== 'string') reply.validate()
                     }
-                    const sent = peers.send(turn, typeof reply === 'string' ? reply : reply.text, validate, true)
-                    if (typeof reply !== 'string') reply.settle?.()
-                    return sent
-                  }).catch(() => {}).finally(() => waiting.delete(id)) // No retry on a different turn.
+                    if (typeof reply === 'string') return peers.send(turn, reply, validate, failedStatus)
+                    // Receiving an answer and delivering it back to the questioner are two different receipts.
+                    let timedOut = false, notified = false
+                    const failed = () => {
+                      if (notified) return
+                      notified = true
+                      reply.unconfirmed()
+                    }
+                    const limit = Promise.withResolvers<void>()
+                    const timer = setTimeout(() => { timedOut = true; failed(); limit.resolve() },
+                      Math.max(0, reply.deadline - Date.now())).unref()
+                    const sent = peers.send(turn, reply.text, () => {
+                      if (timedOut || Date.now() >= reply.deadline) throw new Error('答疑已超时。')
+                      validate()
+                    }, failed)
+                    reply.settle?.()
+                    return Promise.race([sent.catch(failed), limit.promise]).finally(() => clearTimeout(timer))
+                  }).catch(failedStatus).finally(() => waiting.delete(id))
                   waiting.set(id, response)
                   return true
                 } catch { return false }

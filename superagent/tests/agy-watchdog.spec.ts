@@ -1,4 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest'
+import { z } from 'zod'
+import { FormalOutputSchema, RevisionOutputSchema } from '../src/cluster/schema.ts'
+import { workerSchema as workItemSchema } from '../src/cluster/worker-output.ts'
+import { markHostEnvelope } from '../src/executor/adapters/host-envelope.ts'
 import { EventEmitter } from 'node:events'
 import { channel } from 'node:diagnostics_channel'
 import { PassThrough } from 'node:stream'
@@ -14,7 +18,8 @@ vi.mock('../src/executor/adapters/agy-rule-cache.ts', () => ({
 }))
 afterEach(() => { vi.useRealTimers(); vi.clearAllMocks() })
 
-async function fixture(stallFirst = false, request = vi.fn(), noClose = false, disconnected = false, defaultTimeouts = false, managed = false) {
+async function fixture(stallFirst = false, request = vi.fn(), noClose = false, disconnected = false, defaultTimeouts = false, managed = false,
+  schema?: Record<string, unknown>, planning = false) {
   vi.useFakeTimers()
   const progress = vi.fn(), event = vi.fn(), prompts: any[] = [], stop = vi.fn()
   const controller = new AbortController()
@@ -37,16 +42,18 @@ async function fixture(stallFirst = false, request = vi.fn(), noClose = false, d
         return
       }
       write({ id, result: method === 'initialize' ? { protocolVersion: 1, agentCapabilities: { loadSession: true, _meta: { antigravity: { systemPrompt: { append: true } } } } }
-        : { sessionId: 'original', modes: { availableModes: [{ id: 'default' }] } } })
+        : { sessionId: 'original', modes: { availableModes: [{ id: planning ? 'plan' : 'default' }] } } })
     })
     vi.mocked(cleanupEnvironmentProcess).mockImplementationOnce(async target => { stop(); if (!noClose) target.emit('close') })
     return child as unknown as ReturnType<typeof spawnEnvironment>
   })
-  const config = { agent: { id: 'analyst', runtime: 'antigravity_cli' }, runtime: {}, on_progress: progress } as unknown as ReasoningConfiguration
+  const config = { agent: { id: planning ? 'orchestrator' : 'analyst', runtime: 'antigravity_cli' },
+    ...(planning && { mode: 'plan', prompt_purpose: 'plan' }), runtime: {}, on_progress: progress } as unknown as ReasoningConfiguration
   const clock = managed && defaultTimeouts ? executionClock('antigravity_cli') : undefined
-  const running = agyNative('synthetic task', {}, clock ? AbortSignal.any([clock.signal, controller.signal]) : controller.signal, config, {
+  const running = agyNative('synthetic task', schema ?? {}, clock ? AbortSignal.any([clock.signal, controller.signal]) : controller.signal, config, {
+    ...planning ? { purpose: 'master_readonly' as const, no_subagents: true } : schema && { formal_worker: true },
     activity: clock?.activity,
-    directory: process.cwd(), read_only: false, network_access: false, event, request, submission: managed ? vi.fn() : undefined,
+    directory: process.cwd(), read_only: planning, network_access: false, event, request, submission: managed ? vi.fn() : undefined,
   }, { binary: 'synthetic', ...defaultTimeouts ? {} : {
     startup_timeout_ms: 50, idle_timeout_ms: 100, heartbeat_ms: 25, timeout_ms: 2000, steering_timeout_ms: 60,
   } },
@@ -60,8 +67,246 @@ async function fixture(stallFirst = false, request = vi.fn(), noClose = false, d
   const finishTogether = (...indices: number[]) => stdout.write(indices.map(index => JSON.stringify({ jsonrpc: '2.0', ...end(index) }) + '\n').join(''))
   const frame = (update: object) => write({ method: 'session/update', params: { sessionId: 'original', update } })
   const thought = () => frame({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'synthetic private thought' } })
-  return { live, prompts, finish, finishTogether, write, frame, thought, update, progress, stderr, stop, event, outcome, controller, running }
+  const chunk = (messageId: string, text: string) => frame({ sessionUpdate: 'agent_message_chunk', messageId, content: { type: 'text', text } })
+  const messages = () => progress.mock.calls.map(([p]) => p).filter(p => p.kind === 'native_message' || p.assistant_text).map(p => p.text)
+  return { live, prompts, finish, finishTogether, write, frame, thought, update, chunk, messages, progress, stderr, stop, event, outcome, controller, running }
 }
+
+const workerSchema = { type: 'object', required: ['state', 'summary'], additionalProperties: false,
+  properties: { state: { enum: ['ready', 'blocked'] }, summary: { type: 'string' } } }
+const worker = () => fixture(false, vi.fn(), false, false, false, false, workerSchema)
+const report = '{"state":"ready","summary":"done"}'
+
+const proposal = {
+  title: '合成计划', goal: '检查样本', constraints: [], deliverables: ['记录'], approach: '依次检查', blocks: [],
+  execution: { working_directory: process.cwd(), runtime: 'agent_profiles', tools: ['native-read-only'],
+    network_access: false, external_data: '无', max_workers: 1 },
+  steps: Array.from({ length: 10 }, (_, i) => ({ id: 's' + i, title: '检查 ' + i, role: 'executor', agent_id: 'executor',
+    acceptance: '核对结果', depends_on: i ? ['s' + (i - 1)] : [], references: [], reuse_artifact_ids: [],
+    input_files: [], output_files: [], write_paths: [] })),
+}
+const planText = JSON.stringify({ response: proposal })
+const planner = (revision = false) => fixture(false, vi.fn(), false, false, false, false, markHostEnvelope({
+  type: 'object', required: ['response'], additionalProperties: false, properties: { response: { anyOf: [
+    z.toJSONSchema(revision ? RevisionOutputSchema : FormalOutputSchema),
+    z.toJSONSchema(z.object({ action: z.literal('search_history') }).strict()),
+  ] } },
+}), true)
+
+it('keeps the ten-step plan from step 37 when inputs 38–40 yield only a single reply at step 41', async () => {
+  expect(FormalOutputSchema.parse(proposal).steps).toHaveLength(10)
+  const h = await planner()
+  const first = await h.live.steer('怎么回事？在干什么呢')
+  h.finish(0)
+  await vi.advanceTimersByTimeAsync(61)
+  expect(await first.confirmation).toMatchObject({ state: 'unknown' })
+  h.chunk('step-37', planText.slice(0, 90))
+  const second = await h.live.steer('刚刚网络中断了吗')
+  h.finish(1)
+  await vi.advanceTimersByTimeAsync(61)
+  expect(await second.confirmation).toMatchObject({ state: 'unknown' })
+  const third = await h.live.steer('刚刚网络中断了吗')
+  h.finish(2)
+  h.chunk('step-37', planText.slice(90))
+  h.chunk('step-41', '刚才在规划。'); h.chunk('step-41', '已收到消息。')
+  h.finish(3)
+  for (const ack of [first.late_confirmation, second.late_confirmation, third.confirmation])
+    expect(await ack).toMatchObject({ state: 'delivered' })
+  expect(h.messages()).toEqual(['刚才在规划。已收到消息。'])
+  expect(await h.outcome).toMatchObject({ output: planText })
+  expect(h.prompts).toHaveLength(4)
+})
+
+it('keeps the latest validated revision for approval through commentary and replay, including empty deltas', async () => {
+  const h = await planner(true)
+  const delta = (reason: string) => JSON.stringify({ response: { revision_request: { reason }, steps: [] } })
+  h.chunk('first', delta('初稿'))
+  await h.live.steer('补充约束')
+  h.chunk('second', delta('已增加约束'))
+  h.chunk('reply', '已更新。'); h.chunk('first', delta('初稿'))
+  await h.live.steer('进度如何')
+  h.chunk('reply2', '等待审阅。')
+  h.finishTogether(0, 1, 2)
+  expect(h.messages()).toEqual(['已更新。', '等待审阅。'])
+  expect(await h.outcome).toMatchObject({ output: delta('已增加约束') })
+})
+
+it('retains the formal result when primary end_turn publishes a reply before the final receipt', async () => {
+  const h = await planner()
+  h.chunk('plan', planText)
+  await h.live.steer('进度')
+  h.chunk('reply', '等待确认。')
+  h.finish(0)
+  expect(h.messages()).toEqual(['等待确认。'])
+  h.finish(1)
+  expect(await h.outcome).toMatchObject({ output: planText })
+  expect(h.messages()).toHaveLength(1)
+})
+
+it('uses a primary end_turn to separate a complete anonymous plan from the next reply', async () => {
+  const h = await planner()
+  h.update(planText)
+  await h.live.steer('进度')
+  h.finish(0)
+  h.update('计划等待确认。')
+  h.finish(1)
+  expect(await h.outcome).toMatchObject({ output: planText })
+  expect(h.messages()).toEqual(['计划等待确认。'])
+})
+
+it('does not split an anonymous plan at a steering receipt or an incomplete primary result', async () => {
+  const h = await planner()
+  await h.live.steer('进度'); await h.live.steer('还有吗')
+  h.update(planText.slice(0, 50)); h.finish(0)
+  h.update(planText.slice(50, 100)); h.finish(1)
+  h.update(planText.slice(100)); h.finish(2)
+  expect(await h.outcome).toMatchObject({ output: planText })
+  expect(h.messages()).toEqual([])
+})
+
+it('keeps a complete worker report when only unsolicited progress follows it', async () => {
+  const h = await worker()
+  h.chunk('final', report)
+  h.chunk('note', '核对结束。'); h.finish(0)
+  expect(await h.outcome).toMatchObject({ output: report })
+  expect(h.messages()).toEqual(['核对结束。'])
+})
+
+it.each(['action', 'invalid', 'tool', 'rejected', 'missing'] as const)('does not promote a planning candidate after %s', async reason => {
+  const h = await planner()
+  await h.live.steer('进度')
+  if (reason !== 'missing') h.chunk('plan', planText)
+  if (reason === 'action') h.chunk('next', '{"response":{"action":"search_history"}}')
+  if (reason === 'invalid') h.chunk('next', '{"response":{"steps":[]}}')
+  if (reason === 'tool') h.frame({ sessionUpdate: 'tool_call', toolCallId: 'x', kind: 'think', status: 'completed' })
+  h.chunk('reply', '收到。')
+  if (reason === 'rejected') h.write({ id: h.prompts[1].id, error: { code: -32602 } })
+  else h.finish(1)
+  h.finish(0)
+  expect(await h.outcome).toContain('原任务缺少最终结果')
+  expect(h.messages()).toEqual(['收到。'])
+})
+
+it('preserves the independently validated verifier checks when its last message answers the user', async () => {
+  const schema = workItemSchema({ id: 'verify', title: '复核', role: 'verifier', acceptance: '核实', depends_on: ['build'] })
+  const h = await fixture(false, vi.fn(), false, false, false, false, schema)
+  const checked = JSON.stringify({ state: 'ready', summary: '核对通过', blocks: [], delivery: { checks: [
+    { artifact_id: 'sample', sha256: 'a'.repeat(64), status: 'passed', method: '读取样本', evidence: '内容一致' },
+  ] } })
+  await h.live.steer('进度')
+  h.chunk('verification', checked); h.chunk('reply', '已检查。')
+  h.finishTogether(1, 0)
+  expect(await h.outcome).toMatchObject({ output: checked })
+  expect(h.messages()).toEqual(['已检查。'])
+})
+
+it('keeps three equal replies and proactive messages in order through late receipts and replayed old IDs', async () => {
+  const h = await worker()
+  h.chunk('p1', '检查中。'); h.chunk('p2', '已核对。')
+  const sends = await Promise.all(['一','二','三'].map(text => h.live.steer(text)))
+  h.chunk('a', '你')
+  await vi.advanceTimersByTimeAsync(61)
+  expect(h.messages()).toEqual(['检查中。', '已核对。'])
+  for (const sent of sends) expect(await sent.confirmation).toMatchObject({ state: 'unknown' })
+  h.chunk('a', '好！'); h.chunk('b', '你好！'); h.chunk('a', '你好！'); h.chunk('c', '你好！')
+  h.chunk('final', report); h.chunk('b', '你好！')
+  expect(h.messages()).toEqual(['检查中。', '已核对。', '你好！', '你好！', '你好！'])
+  h.finishTogether(2, 3, 1, 0)
+  for (const sent of sends) expect(await sent.late_confirmation).toMatchObject({ state: 'delivered' })
+  expect(await h.outcome).toMatchObject({ output: report })
+  expect(h.messages()).toHaveLength(5)
+  expect(h.prompts.slice(1).map(p => p.params.prompt[0].text)).toEqual(['一','二','三'])
+})
+
+it('buffers anonymous fragments through receipt-only frames and splits a terminal work report without a tool', async () => {
+  const h = await worker(), sent = await h.live.steer('回复我一句你好')
+  h.update('你'); h.finish(1)
+  expect(await sent.confirmation).toMatchObject({ state: 'delivered' })
+  h.update('好！\n\n{'); h.update(report.slice(1))
+  expect(h.messages()).toEqual([])
+  h.finish(0)
+  expect(await h.outcome).toMatchObject({ output: report })
+  expect(h.messages()).toEqual(['你好！'])
+})
+
+it('preserves a complete anonymous reply at primary end_turn while another prompt is still running', async () => {
+  const h = await worker(), sent = await h.live.steer('回复我一句你好')
+  h.update('你好！'); h.finish(0)
+  await vi.advanceTimersByTimeAsync(61)
+  expect(h.messages()).toEqual(['你好！'])
+  expect(await sent.confirmation).toMatchObject({ state: 'unknown' })
+  h.update(report); h.finish(1)
+  expect(await h.outcome).toMatchObject({ output: report })
+  expect(await sent.late_confirmation).toMatchObject({ state: 'delivered' })
+  expect(h.messages()).toHaveLength(1)
+})
+
+it('preserves the last unsolicited message without manufacturing a worker report', async () => {
+  const h = await worker()
+  h.chunk('p1', '正在核对。'); h.chunk('p2', '还有一项。'); h.finish(0)
+  expect(await h.outcome).toContain('原任务缺少最终结果')
+  expect(h.messages()).toEqual(['正在核对。', '还有一项。'])
+  expect(h.prompts).toHaveLength(1)
+  expect(h.event.mock.calls.some(([type]) => type === 'native.result')).toBe(false)
+})
+
+it('retains the checked report when ACP sends more distinct replies after it in the same guided batch', async () => {
+  const h = await worker()
+  for (const text of ['a', 'b', 'c']) await h.live.steer(text)
+  h.finishTogether(0, 1, 3)
+  h.chunk('m1', '第一条。\n\n' + report)
+  h.chunk('m2', '第二条。'); h.chunk('m3', '第三条。')
+  h.finish(2)
+  expect(await h.outcome).toMatchObject({ output: report })
+  expect(h.messages()).toEqual(['第一条。', '第二条。', '第三条。'])
+})
+
+it('keeps one multi-paragraph reply together when ACP supplies only one native message ID', async () => {
+  const h = await worker()
+  await h.live.steer('一'); await h.live.steer('二')
+  h.chunk('same', '第一段。\n\n')
+  await vi.advanceTimersByTimeAsync(45)
+  expect(h.messages()).toEqual([])
+  h.chunk('same', '第二段。'); h.chunk('final', report)
+  h.finishTogether(0, 1, 2)
+  expect(await h.outcome).toMatchObject({ output: report })
+  expect(h.messages()).toEqual(['第一段。\n\n第二段。'])
+})
+
+it('does not restore a report buffered before a new steer', async () => {
+  const h = await worker()
+  await h.live.steer('一')
+  h.chunk('old', report)
+  await h.live.steer('二')
+  h.chunk('answer', '你好！')
+  h.finishTogether(0, 1, 2)
+  expect(await h.outcome).toContain('原任务缺少最终结果')
+  expect(h.messages()).toEqual(['你好！'])
+})
+
+it.each(['tool','invalid-report','rejection'])('invalidates an earlier candidate on %s before the last plain reply', async reason => {
+  const h = await worker()
+  await h.live.steer('progress')
+  h.chunk('m1', report); h.chunk('m2', '检查中。')
+  if (reason === 'tool') h.frame({ sessionUpdate: 'tool_call', toolCallId: 'tool', kind: 'read', status: 'in_progress' })
+  if (reason === 'invalid-report') h.chunk('invalid', '{"state":"ready"}')
+  h.chunk('m3', '没有提交新报告。')
+  if (reason === 'rejection') h.write({ id: h.prompts[1].id, error: { code: -32602 } })
+  else h.finish(1)
+  h.finish(0)
+  expect(await h.outcome).toContain('原任务缺少最终结果')
+  expect(h.messages()).toEqual(['检查中。', '没有提交新报告。'])
+})
+
+it.each(['示例：\n' + report, '示例\n```json\n' + report + '\n```', '你好！\n' + report + '\n尾注',
+  '你好！\n{"state":"ready"}', '你好！\n{"response":{"action":"list_task_members"}}'])(
+  'never extracts a report from a quote, invalid suffix or host action (%#)', async text => {
+    const h = await worker()
+    await h.live.steer('hello')
+    h.update(text); h.finishTogether(0, 1)
+    expect(await h.outcome).toMatchObject({ output: text })
+    expect(h.messages()).toEqual([])
+  })
 
 it('traces only lifecycle metadata, with independent primary, timeout, late response and release times', async () => {
   const events: any[] = [], record = (data: unknown) => { events.push(data) }

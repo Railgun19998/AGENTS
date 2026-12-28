@@ -18,6 +18,11 @@ it('queries a native metadata command with the saved proxy and explicitly enable
 it.each(['old', 'model', 'foreign', 'broken', 'logged-out'])('rejects %s metadata instead of falling back to an inference answer', async scenario => {
   await expect(agyMetadataCommand(process.execPath, 'usage', proxy, options(scenario))).rejects.toThrow()
 })
+it.each(['network', 'timeout', 'rate_limited'])('classifies a native %s without passing private diagnostics to the host', async reason => {
+  const failure = await agyMetadataCommand(process.execPath, 'usage', proxy, options(reason)).catch(error => error)
+  expect(failure).toMatchObject({ status: 'unavailable', reason })
+  expect(String(failure) + JSON.stringify(failure)).not.toContain('fixture-private')
+})
 it('requires an empty conversation, zero model turns and zero tokens on every accepted envelope', () => {
   const envelope = { status: 'SUCCESS', conversation_id: '', num_turns: 0, usage: { total_tokens: 0 }, command: { name: 'usage', data: { groups: [] } } }
   expect(agyCommandData(envelope, 'usage')).toEqual({ groups: [] })

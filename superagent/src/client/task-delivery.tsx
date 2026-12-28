@@ -5,7 +5,7 @@ import { currentEvidence } from '../cluster/continuity.ts'
 import { Button, Modal } from './controls.tsx'
 import { Message, useMutation } from './cluster-actions.tsx'
 import { useTaskLive } from './task-live.tsx'
-import type { DeliveryArtifact, MasterDecision, TaskDeliveryState } from '../cluster/delivery-model.ts'
+import { manifestArtifactIds, type DeliveryArtifact, type MasterDecision, type TaskDeliveryState } from '../cluster/delivery-model.ts'
 
 export function resultUrl(taskId: string, artifactId: string, action: 'preview' | 'download' | 'working', revision?: number, accepted = false) {
   const query = new URLSearchParams()
@@ -141,7 +141,9 @@ export function currentDeliveryArtifacts(state?: TaskDeliveryState): DeliveryArt
   if (!state) return []
   const latest = new Map<string, DeliveryArtifact>()
   for (const artifact of state.artifacts) if (!state.archived_artifact_ids?.includes(artifact.id)) latest.set(artifact.path?.toLowerCase() ?? artifact.source_key ?? `report:${artifact.ticket_id}`, artifact)
-  return state.manifest ? state.artifacts.filter(item => state.manifest!.artifact_ids.includes(item.id)) : [...latest.values()]
+  if (!state.manifest) return [...latest.values()]
+  const included = new Set(manifestArtifactIds(state.manifest))
+  return state.artifacts.filter(item => included.has(item.id))
 }
 /** Supplemental verification tickets follow the frozen plan's original work items. */
 export function hasIndependentReview(detail: TaskGroupDetail) {

@@ -184,6 +184,174 @@ it('rejects the old thread when the approved revision requires a new one', async
   expect(h.calls.some(c => c.id === 'after')).toBe(false)
 })
 
+type ReportHost = Awaited<ReturnType<typeof sample>>
+function proposeEdit(h: ReportHost, session: 'new' | 'resume' | 'prefer_resume', change: Partial<PlanStep> = {}) {
+  const { task, plan } = h.read()
+  return h.engine.saveTaskPlan(h.id, { expected_version: task.version,
+    revision_request: { base_hash: plan!.hash, reason: '修复回归夹具', links: [],
+      actions: [{ step_id: 'integration', action: 'modify', session, reason: '保留原失败断言' }] },
+    steps: [{ id: 'integration', ...change }] }, auth())
+}
+
+function confirmEdit(h: ReportHost, d: ReturnType<typeof proposeEdit>, identity = auth()) {
+  return h.engine.approveTaskStage(h.id, { stage: 'plan', decision: 'approve', target_hash: d.pending_plan!.hash,
+    expected_version: d.task.version, execution_hash: d.pending_envelope!.hash }, identity)
+}
+
+const wider = { write_paths: ['integration', 'fixture'] }
+it.each([wider, { exclusive_resources: ['db:test'] }])('shows a fresh session before approval of a changed scope %j', async change => {
+  const h = await sample()
+  expect(() => proposeEdit(h, 'resume', change)).toThrow(/严格接续/)
+  expect(h.read().pending_plan).toBeUndefined()
+  const draft = proposeEdit(h, 'prefer_resume', change)
+  const action = draft.pending_plan?.changes?.actions?.[0]
+  expect(action).toMatchObject({ session: 'new', reason: expect.stringMatching(/保留原失败断言[\s\S]*新建会话/) })
+  expect(h.calls.filter(c => c.id === 'integration')).toHaveLength(1)
+  confirmEdit(h, draft)
+  await h.effects.idle()
+  expect(h.calls.filter(c => c.id === 'integration').map(c => c.prior)).toEqual([undefined, undefined])
+  expect(h.calls.at(-1)?.id).toBe('after')
+})
+
+async function pausedRevision(mode: 'manual' | 'wrong-thread' = 'manual') {
+  const h = await sample(mode)
+  // Stage a legacy proposal without the new preview. Dispatch and all approval checks stay enabled.
+  const preview = h.dispatcher.policy.previewContinuation
+  delete h.dispatcher.policy.previewContinuation
+  const old = proposeEdit(h, 'prefer_resume', wider)
+  h.dispatcher.policy.previewContinuation = preview
+  confirmEdit(h, old)
+  await h.effects.idle()
+  const current = h.read()
+  const hold = current.task.blocked_items!.find(b => b.step_id === 'integration')!
+  expect(hold).toMatchObject({ kind: 'preflight', diagnostic: { code: 'native_binding_changed' } })
+  const paused = h.store.tickets.get(hold.ticket_id)!
+  expect(paused.assignments[0]).toMatchObject({ state: 'pending', deferred: true })
+  expect(paused.assignments[0]?.native).toBeUndefined()
+  expect(h.source().assignments[0]).toMatchObject({ state: 'ended', native: { state: 'failed' }, report: { state: 'blocked' } })
+  return { h, paused }
+}
+
+it('replaces a never-started revision after a reported block only once under a new grant', async () => {
+  const { h, paused } = await pausedRevision()
+  for (const session of ['resume', 'prefer_resume'] as const) {
+    expect(() => proposeEdit(h, session)).toThrow(/新建会话/)
+    expect(h.read().pending_plan).toBeUndefined()
+  }
+  const audit = h.dispatcher.recovery(h.original.id)
+  expect(audit).toMatchObject({ submission: 'accepted', worker_report: true, side_effects: 'external_or_unknown' })
+  const previous = h.source()
+  const draft = proposeEdit(h, 'new'), identity = auth()
+  const next = confirmEdit(h, draft, identity)
+  confirmEdit(h, draft, identity)
+  await h.effects.idle()
+  expect(next.task.grant_id).not.toBe(draft.task.grant_id)
+  expect(next.task.ticket_ids.filter(id => draft.task.ticket_ids.includes(id))).toHaveLength(3)
+  expect(h.read().plan?.revision).toBe(3)
+  expect(h.source()).toEqual(previous)
+  expect(h.dispatcher.recovery(h.original.id)).toEqual(audit)
+  expect(h.store.tickets.get(paused.id)?.assignments[0]?.native).toBeUndefined()
+  expect(h.calls.map(c => c.id)).toEqual(['practice', 'unrelated', 'integration', 'integration', 'after'])
+  expect(h.calls[3]?.prior).toBeUndefined()
+  expect(h.calls[3]?.input.worker_authorization.grant_id).toBe(next.task.grant_id)
+  expect(h.calls[3]?.input.instruction).toContain('禁止重放已完成或结果未确认的外部操作')
+  expect(h.calls[3]?.input.prior_blocker).toBeUndefined()
+})
+
+it('does not treat a member change as an explicit restart of a paused revision', async () => {
+  const { h } = await pausedRevision()
+  const { id, version, ...profile } = h.settings.agents().find(a => a.id === 'executor')!
+  const other = h.settings.saveAgent(undefined, { ...profile, name: '第二执行员' }, auth())
+  expect(() => proposeEdit(h, 'prefer_resume', { agent_id: other.id })).toThrow(/新建会话/)
+  expect(h.read().pending_plan).toBeUndefined()
+  expect(h.calls.filter(c => c.id === 'integration')).toHaveLength(1)
+})
+
+it('requires the release of the exact recorded worker process before crossing an unsent revision', async () => {
+  const { h, paused } = await pausedRevision()
+  const d = proposeEdit(h, 'new'), instance = crypto.randomUUID()
+  const events = h.store.cluster.events, history = events.processHistory!(h.id)
+  for (const e of history) if (e.data.assignment_id === h.original.id &&
+      ['native.session.started', 'native.session.turn'].includes(e.type)) e.data.process_instance = instance
+  events.processHistory = () => history
+  const refused = () => expect(() => confirmEdit(h, d)).toThrow(expect.objectContaining({ code: 'previous_running' }))
+  refused()
+  const release = { seq: events.lastSeq(h.id) + 1, task_group_id: h.id, version: d.task.version,
+    at: new Date().toISOString(), type: 'native.session.released',
+    data: { ticket_id: h.source().id, assignment_id: h.original.id, step_id: 'integration',
+      thread_id: h.original.native!.thread_id, runtime: h.original.native!.runtime, exit_confirmed: true,
+      process_instance: crypto.randomUUID() } }
+  history.push(release)
+  refused()
+  release.data.process_instance = instance
+  release.data.exit_confirmed = false
+  refused()
+  release.data.exit_confirmed = true
+  history.push(release)
+  refused()
+  history.pop()
+  const first = history.find(e => e.type === 'native.session.started' && e.data.assignment_id === h.original.id)!
+  history.unshift({ ...first, seq: 0, data: { ...first.data, process_instance: crypto.randomUUID() } })
+  refused()
+  history.shift()
+  history.push({ ...first, seq: release.seq + 1, data: { ...first.data, ticket_id: paused.id, assignment_id: paused.assignments[0]!.id } })
+  refused()
+  history.pop()
+  confirmEdit(h, d)
+  await h.effects.idle()
+  expect(h.calls.at(-1)?.id).toBe('after')
+})
+
+it('rejects reuse of the first thread through a pending intermediate revision', async () => {
+  const { h } = await pausedRevision('wrong-thread')
+  confirmEdit(h, proposeEdit(h, 'new'))
+  await h.effects.idle()
+  expect(h.calls.some(c => c.id === 'after')).toBe(false)
+  const id = h.read().work_items.find(t => t.step_id === 'integration')!.id
+  expect(h.store.tickets.get(id)?.assignments[0]?.native?.state).toBe('interrupted')
+})
+
+it('rechecks the original receipt and unsent assignment at approval and rolls back every unsafe replacement', async () => {
+  const { h, paused } = await pausedRevision()
+  const d = proposeEdit(h, 'new'), before = h.source()
+  const key = 'native-recovery:' + h.original.id
+  const receipt = h.dispatcher.recovery(h.original.id)!
+  const refused = () => {
+    expect(() => confirmEdit(h, d)).toThrow(expect.objectContaining({ code: 'previous_running' }))
+    expect(h.read().task.grant_id).toBe(d.task.grant_id)
+    expect(h.read().approvals).toEqual(d.approvals)
+  }
+  for (const entry of ['native-exit-hold:' + h.original.id, 'native-peer-pending:' + h.original.id,
+    'cluster-native-child-lease:test', 'native-recovery:' + paused.assignments[0]!.id]) {
+    h.store.set(entry, { assignment_id: h.original.id })
+    refused()
+    h.store.delete(entry)
+  }
+  for (const changed of [{ ...receipt, submission: 'sending' }, { ...receipt, tool_records_complete: false },
+    { ...receipt, worker_report: false }, { ...receipt, submission: undefined },
+    { ...receipt, audit: { ...receipt.audit, pending: 1 } }]) {
+    h.store.set(key, changed)
+    refused()
+  }
+  h.store.delete(key)
+  refused()
+  h.store.set(key, receipt)
+  const t = h.source()
+  t.assignments[0]!.native!.exit_unknown = true
+  h.store.tickets.save(t)
+  refused()
+  h.store.tickets.save(before)
+  const sent = structuredClone(paused)
+  sent.assignments[0]!.startedAt = new Date().toISOString()
+  h.store.tickets.save(sent)
+  refused()
+  h.store.tickets.save(paused)
+  expect(h.calls.filter(c => c.id === 'integration')).toHaveLength(1)
+  confirmEdit(h, d)
+  await h.effects.idle()
+  expect(h.calls.at(-1)?.id).toBe('after')
+})
+
 it.each(['missing', 'strict', 'submitted', 'revision'] as const)('checks the new submission before replacing a missing session (%s)', async mode => {
   const h = await sample(mode === 'submitted' ? 'submitted' : 'missing')
   if (mode === 'revision') await revise(h, 'prefer_resume')

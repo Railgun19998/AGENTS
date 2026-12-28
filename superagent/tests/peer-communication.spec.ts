@@ -219,7 +219,8 @@ it.each(['current','unconfirmed'])('uses a live turn without consuming user mess
         config!.on_progress!({ kind: 'native_message', state: 'completed', text: '用户插话已收到', thread_id })
         receipts.push(config!.on_peer_text!('正在处理', thread_id))
         receipts.push(config!.on_peer_text!('@文档员 非本线程', 'other-thread'))
-        receipts.push(config!.on_peer_text!('@文档员 接口采用 snake_case', thread_id))
+        receipts.push(config!.on_peer_text!('@文档员 这是用户的问题？', thread_id, 'user', true))
+        receipts.push(config!.on_peer_text!('@文档员 接口采用 snake_case', thread_id, 'answer', true))
         if (scenario === 'unconfirmed') return { state: 'queued', code: 'queued', message: '排队',
           confirmation: Promise.resolve({ state: 'unknown' as const, code: 'missing', message: '无回执' }) }
         return { state: 'delivered', code: 'runtime_accepted', message: '已送达' }
@@ -240,7 +241,7 @@ it.each(['current','unconfirmed'])('uses a live turn without consuming user mess
   try { await vi.waitFor(() => expect(results).toHaveLength(1), { timeout: 3500 }) }
   finally { active.resolve(); incoming.resolve(); await h.effects.idle() }
   expect(builds).toBe(1)
-  expect(receipts).toEqual([false, false, true])
+  expect(receipts).toEqual([false, false, false, true])
   expect(steered).toEqual([expect.stringContaining('字段如何命名？')])
   expect(steered[0]).not.toMatch(/question_id|reply_agent/)
   expect(results[0]).toContain(scenario === 'current' ? 'snake_case' : '未取得有效答复')

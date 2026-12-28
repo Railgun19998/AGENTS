@@ -52,6 +52,8 @@ export function migrateCluster(db: DatabaseSync): void {
       WHERE key GLOB 'cluster-token-call:*';
     CREATE INDEX IF NOT EXISTS chat_linked_task ON kv(value ->> '$.task_id',value ->> '$.owner')
       WHERE key GLOB 'master-chat:*';
+    CREATE INDEX IF NOT EXISTS chat_waiting_consultations ON kv(value ->> '$.conversation_id')
+      WHERE key GLOB 'master-chat-message:*' AND value ->> '$.waiting_consultations'=1;
     CREATE INDEX IF NOT EXISTS cluster_event_work_time ON cluster_event(group_id, seq)
       WHERE value ->> '$.type' IN ('execution.paused','execution.resuming','task.cancelled','task.cancelling','plan.revised')
         OR (value ->> '$.type'='native.native.tool' AND value ->> '$.data.request_id' IS NOT NULL);
@@ -120,6 +122,23 @@ export function clusterRepository(db: DatabaseSync, release?: (scope: string, ke
     } },
     events: { add: event => {
       db.prepare('INSERT INTO cluster_event (group_id,value) VALUES (?,?)').run(event.task_group_id, JSON.stringify(event))
+      // Carry the exact deferred form through a display-only transition. A different
+      // execution decision closes it explicitly in this same event transaction.
+      if (event.version_impact) {
+        const key = 'master-question:' + event.task_group_id
+        const row = db.prepare('SELECT value FROM kv WHERE key=?').get(key)
+        const saved = row && JSON.parse(String(row.value)) as import('./master-questions.ts').QuestionRecord
+        if (saved?.version !== undefined && saved.version < event.version) {
+          if (event.version_impact === 'display' && saved.version + 1 === event.version) {
+            db.prepare('UPDATE kv SET value=json_set(value,\'$.version\',?) WHERE key=?').run(event.version, key)
+          } else {
+            db.prepare('DELETE FROM kv WHERE key=?').run(key)
+            db.prepare('INSERT INTO cluster_event (group_id,value) VALUES (?,?)').run(event.task_group_id,
+              JSON.stringify({ task_group_id: event.task_group_id, version: event.version, at: event.at,
+                type: 'orchestrator.question_expired', data: { request_id: saved.request.id, reason: event.type } }))
+          }
+        }
+      }
       // Drafts, rejections and rolled-back approvals leave all original processes untouched.
       // release is scheduled after commit. Historical bindings and receipts are never deleted.
       if (release && event.type === 'revision.applied') {

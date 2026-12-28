@@ -38,6 +38,7 @@ export class MasterQuestions {
 
   private publish(task: TaskGroup, turn: string, input: unknown, reply?: string) {
     const questions = UserQuestionsSchema.parse(redactValue(input, { secrets: this.secrets(), maxArrayItems: 64 }))
+    this.clearDeferred(task.id)
     const request: NativeRequest = { id: 'master-' + randomUUID(), source: 'orchestrator',
       ticket_id: 'orchestrator', assignment_id: turn, method: 'item/tool/requestUserInput',
       params: { questions }, state: 'pending', created_at: new Date().toISOString(),
@@ -52,7 +53,8 @@ export class MasterQuestions {
   }
   private event(task: TaskGroup, request: NativeRequest, state: 'requested' | 'answered' | 'cancelled' | 'expired') {
     this.store.cluster.events.add({ task_group_id: task.id, version: task.version, at: new Date().toISOString(),
-      type: 'orchestrator.question_' + state, data: { request_id: request.id } })
+      type: 'orchestrator.question_' + state, data: { request_id: request.id,
+        ...(state === 'expired' && { reason: 'turn_ended_or_replaced' }) } })
   }
   /** Callback never enters a stored model configuration or a worker's authorization. */
   bind(task: TaskGroup, turn: string, signal: AbortSignal, validate: () => void): AskUser {

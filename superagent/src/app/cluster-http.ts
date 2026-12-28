@@ -153,6 +153,7 @@ export interface ClusterApi {
   'GET task-groups/:id/resume-review/:ticket': { response: ReturnType<EngineForCluster['reviewTaskResume']> }
   'POST task-groups/:id/resume-item': Mutation & { body: Parameters<EngineForCluster['resumeTaskItem']>[1]; response: TaskGroupDetail }
   'POST task-groups/:id/native-requests/:request/respond': Mutation & { body: Versioned & { decision: 'approve' | 'reject'; answers?: Record<string, string[]> }; response: { answered: string } }
+  'POST task-groups/:id/native-requests/:request/retry-relay': Mutation & { body: Versioned; response: { queued: string } }
   'GET task-groups/:id/memory': { query?: { after_seq?: number; ticket_id?: string }; response: MemoryView }
   'GET task-groups/:id/memory/context': { query?: { ticket_id?: string }; response: MemoryContext }
   'GET task-groups/:id/memory/entries/:seq': { query?: { ticket_id?: string }; response: MemoryEntry }
@@ -434,6 +435,10 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
       const result = engine.stopTaskGroup(params.id!, await body() as Versioned, identity(headers))
       if (engine.taskGroup(params.id!, identity(headers).actor).task.version === result.task.version) orchestrator.cancel(params.id!)
       return result
+    },
+    'POST task-groups/:id/native-requests/:request/retry-relay': async ({ params, body, headers }) => {
+      if (!native) throw new ClusterError(503, 'native_unavailable', '当前宿主没有原生执行服务。')
+      return native.retryRelay(params.id!, params.request!, await body(), identity(headers))
     },
     'POST task-groups/:id/native-requests/:request/respond': async ({ params, body, headers }) => {
       if (params.request!.startsWith('master-')) return orchestrator.questions.respond(params.id!, params.request!, await body(), identity(headers))

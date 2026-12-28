@@ -98,6 +98,8 @@ export interface RevisionRequest {
   remove_acceptance_ids?: string[]
 }
 export interface PlanRevision extends PlanBusiness {
+  /** Unstarted at preview. Never supersede an operation that started while approval was pending. */
+  rebound_steps?: string[]
   /** Host evidence for new work after cancellation. Never a retry or an input-file receipt. */
   restart_review?: { step_id: string; pending: number; unknown: number; evidence: string }[]
   changes?: RevisionRequest & { changed: string[]; removed: string[]; downstream: string[]; preserved: string[] }
@@ -237,6 +239,7 @@ export function resumptionLabel(state: unknown): string {
   }
 }
 export interface TaskGroupDetail {
+  resume_check?: { ok: true; fresh_ticket_ids?: string[]; review_ticket_ids?: string[] } | { ok: false; code: string; reason: string }
   concurrency?: import('./collaboration-limits.ts').ConcurrencySnapshot
   /** Union of Agent work intervals in this conversation, including any currently running interval. */
   work_time?: { elapsed_ms: number; active: boolean; partial?: true }
@@ -277,6 +280,9 @@ export interface NativeRequest {
   state: 'pending' | 'answered' | 'expired'; created_at: string
   response_key?: string; response_hash?: string
   communication?: { state: 'pending' | 'ready' | 'failed'; reply?: string; questions?: { id: string; question: string }[] }
+  /** A failed relay may expose only its verified, unchanged worker form. */
+  relay_original_hash?: string
+  relay_retry_key?: string
 }
 export interface RuntimeProfile {
   id: RuntimeId; label: string; status: 'integrated' | 'unverified' | 'not_installed'; detail: string
@@ -300,6 +306,7 @@ export interface SubmitGoal { goal: string; mode?: 'agent' | 'plan'; project_id?
 export interface RequestPlan extends Versioned { feedback: string; attachment_ids?: string[]; intent?: 'diagnose' | 'retry' }
 export interface TaskMessageInput { text: string; attachment_ids?: string[]; reference_attachment_ids?: string[] }
 export interface TaskMessage {
+  submission?: { runtime: RuntimeId; stage: 'startup_timeout' | 'other'; state: 'not_sent' | 'submitted' | 'unknown' }
   qq?: import('./qq-model.ts').QQSource
   id: string; task_id: string; actor: string; key: string; hash: string; text: string; created_at: string
   state: 'queued' | 'running' | 'replied' | 'failed' | 'unknown' | 'cancelled' | 'steering' | 'steered' | 'withdrawn'
@@ -313,6 +320,13 @@ export interface TaskMessage {
   /** A denied request is separate from a committed control, even if the chat reply succeeded. */
   control_rejection?: { action: 'resume' | 'deliver' | 'deliver_with_issues'; code: string; reason: string; version: number; host_receipt?: boolean }
   control?: { action: 'review_evidence' | 'deliver' | 'deliver_with_issues' | 'rework_steps' | 'dispatch_verification' | 'replan' | 'resume' | 'pause' | 'stop' | 'approve_plan' | 'approve_plan_and_execution' | 'approve_execution' | 'reject_plan' | 'reject_execution' | 'approve_delivery' | 'reject_delivery'; version: number; planning_id?: string; fresh_ticket_ids?: string[]; review_ticket_ids?: string[] }
+}
+/** New receipts take precedence. Only exact historical host notices have no structured status. */
+export function canResendTaskMessage(message: Pick<TaskMessage, 'state' | 'submission' | 'error' | 'qq'>) {
+  if (message.state !== 'failed' || message.qq) return false
+  const receipt = message.submission
+  if (receipt) return receipt.runtime === 'antigravity_cli' && receipt.stage === 'startup_timeout' && receipt.state === 'not_sent'
+  return /^(?:总控模型调用失败。)?原生 AGY 启动超时，未发送(?:工作项目标|本轮内容)。(?:第 [12] 次，等待 [^。\r\n]+，共 \d+ms（[^。\r\n]+）。)?$/.test(message.error ?? '')
 }
 interface CompletePlan extends PlanBusiness { revision_request?: RevisionRequest; steps: PlanStep[]; execution?: ExecutionScope }
 export type SavePlan = Versioned & (CompletePlan | (PlanBusiness & {

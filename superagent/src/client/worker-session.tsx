@@ -92,7 +92,7 @@ export function WorkerSession({ detail, ticket, record, planStatus }: { detail: 
     : item.resumption === 'requested' || item.resumption === 'unconfirmed' ? resumptionLabel(item.resumption)
     : startupLabel(session.session_action) || (resume === 'confirmed' ? results.confirmed : '')
   const stats = ['执行 ' + item.attempts + ' 次', '返工 ' + (session.reworks === null ? '待核实' : session.reworks + ' 次'),
-    '成员答疑 ' + session.answers + ' 次'].join(' · ')
+    '成员答疑 ' + session.answers + ' 次' + (session.peer_pending ? ' · 答疑结果待核实' : '')].join(' · ')
   const sameState = state === 'running' && planStatus === '执行中'
   const { task } = detail
   const blocked = !record && task.stage === 'waiting_input' && !task.paused && !task.pending_revision &&
@@ -104,7 +104,7 @@ export function WorkerSession({ detail, ticket, record, planStatus }: { detail: 
     {planStatus ? <summary>
       <Icon name="session" /><span>会话详情</span>
       <small>{[!sameState && states[state], startup, runtime].filter(Boolean).join(' · ')}
-        {(session.reworks !== 0 || session.answers > 0) && <span>{stats}</span>}
+        {(session.reworks !== 0 || session.answers > 0 || session.peer_pending) && <span>{stats}</span>}
       </small>
     </summary> : <summary>
       {record && <strong>{item.title}{item.outcome === 'completed' ? ' · 已完成' : item.reworking ? ' · 返工中' : ''}</strong>}
@@ -125,6 +125,7 @@ export function WorkerSession({ detail, ticket, record, planStatus }: { detail: 
       <dt>最近活动</dt><dd>{time(session.last_activity)}</dd>
       <dt>空闲驻留</dt><dd>{api ? '不适用' : session.resident ? '是' : '否'}</dd>
       <dt>接续回执</dt><dd>{resume ? results[resume] : switched ? states.unavailable : '无恢复记录'}</dd>
+      {session.peer_pending && <><dt>成员答疑</dt><dd>答疑结果待核实，暂不重发。请在执行记录中按本工单核对答疑、工具操作和文件变化。</dd></>}
       {switched && <>
         <dt>切换时间</dt><dd>{time(switched.at)}</dd>
         <dt>切换原因</dt><dd>原生会话无法恢复</dd>

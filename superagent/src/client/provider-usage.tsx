@@ -25,8 +25,9 @@ function agyRingQuota(limits: UsageLimit[], models: string[]) {
   }
   return { limits, group: '全部模型组' }
 }
+const hasReading = (provider: ProviderUsage) => provider.status === 'available' || provider.status === 'stale'
 function remaining(provider: ProviderUsage, limits = provider.limits): number | undefined {
-  if (provider.status !== 'available') return
+  if (!hasReading(provider)) return
   if (provider.id === 'deepseek' || provider.id === 'deepseek_dsh') {
     const balance = provider.balances.find(balance => balance.currency === 'CNY') ?? provider.balances[0]
     if (!balance) return
@@ -41,19 +42,21 @@ function UsageRing({ providers, agyModels }: { providers: ProviderUsage[]; agyMo
     {!count && <circle cx="18" cy="18" r="13" fill="none" stroke="currentColor" strokeWidth="4" opacity=".25" />}
     {providers.map((provider, index) => {
       const quota = provider.id === 'antigravity' ? agyRingQuota(provider.limits, agyModels) : undefined
-      const percent = remaining(provider, quota?.limits), available = provider.status === 'available'
+      const percent = remaining(provider, quota?.limits), stale = provider.status === 'stale'
       const hint = quota && percent !== undefined ? `${quota.group} · 最低剩余 ${Number(percent.toFixed(1))}%`
         : percent !== undefined ? `${provider.kind === 'balance' ? '余额显示比例' : '剩余'} ${percent}%`
-        : available ? '按量计费，点击查看余额' : '额度未知'
+        : hasReading(provider) ? '点击查看详情' : provider.status === 'unconfigured' ? '未配置订阅账号' : '额度未知'
       return <g key={provider.id} data-provider={provider.id} transform={`rotate(${-90 + index * 360 / count} 18 18)`}>
         <circle cx="18" cy="18" r="13" fill="none" stroke={color(provider.id)} strokeWidth="4" opacity=".2"
           strokeDasharray={`${segment - gap} ${circumference - segment + gap}`} />
-        {available && <circle cx="18" cy="18" r="13" fill="none" stroke={color(provider.id)} strokeWidth="4"
+        {hasReading(provider) && <circle cx="18" cy="18" r="13" fill="none" stroke={color(provider.id)} strokeWidth={stale ? 2 : 4}
           strokeDasharray={`${(segment - gap) * (percent === undefined ? 1 : percent / 100)} ${circumference}`} />}
-        <title>{provider.label}：{hint}</title>
+        <title>{provider.label}：{stale && '刷新失败 · 上次结果 · '}{hint}</title>
       </g>
     })}
-    <circle cx="18" cy="18" r="2" fill="currentColor" opacity=".45" />
+    {providers.some(provider => provider.status === 'stale')
+      ? <text x="18" y="23" textAnchor="middle" fill="currentColor" fontSize="15" fontWeight="bold">!</text>
+      : <circle cx="18" cy="18" r="2" fill="currentColor" opacity=".45" />}
   </svg>
 }
 const time = (value: string) => new Date(value).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
@@ -99,6 +102,8 @@ export function ProviderUsageControl({ compact = false, agents }: {
   const enabled = new Set(active.map(agent => agent.runtime))
   const agyModels = active.filter(agent => agent.runtime === 'antigravity_cli').map(agent => agent.model)
   const ringProviders = providers.filter(provider => provider.runtimes.some(runtime => enabled.has(runtime)))
+  const staleLabels = ringProviders.filter(provider => provider.status === 'stale').map(provider => provider.label)
+  const staleNotice = staleLabels.length ? `${staleLabels.join('、')} 刷新失败，显示上次结果` : undefined
   const providerCount = data && agents ? `已启用的 Agent 使用 ${ringProviders.length} 个提供商` : undefined
   const refresh = useCallback(async () => {
     if (pending.current) return
@@ -131,7 +136,8 @@ export function ProviderUsageControl({ compact = false, agents }: {
   }, [snapshot, refresh])
   return <div className={'fc-usage' + (compact ? ' is-compact' : '')}>
     <button ref={anchor} type="button" className="fc-usage-trigger" aria-label="查看模型用量、额度与余额" aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? id : undefined}
-      title={providerCount ? `${providerCount} · 点击查看全部详情` : '查看消耗、额度与余额'} onClick={() => { if (!open) void refresh(); setOpen(!open) }}>
+      aria-description={staleNotice} title={providerCount ? [providerCount, staleNotice, '点击查看全部详情'].filter(Boolean).join(' · ') : '查看消耗、额度与余额'}
+      onClick={() => { if (!open) void refresh(); setOpen(!open) }}>
       <UsageRing providers={ringProviders} agyModels={agyModels} /><span className={compact ? 'fc-sr-only' : undefined}>用量与额度{tokens ? <>
         <small>今日 {tokens.today.total_tokens.toLocaleString('zh-CN')} Token</small>
         <small>累计 {tokens.cumulative.total_tokens.toLocaleString('zh-CN')} Token</small>
@@ -153,9 +159,13 @@ export function ProviderUsageControl({ compact = false, agents }: {
           <h3><span className="fc-usage-dot" style={{ background: color(provider.id) }} /><span>{provider.label}</span><small>{provider.kind === 'balance' ? '按量计费' : '订阅额度'}</small></h3>
           {provider.source && <p className="fc-usage-source">{provider.source}</p>}
           {provider.models.length > 0 && <p className="fc-usage-models" title={provider.models.join('、')}>已选模型：{provider.models.join('、')}</p>}
-          {provider.status !== 'available' ? <p className="fc-usage-notice"><strong>{provider.status === 'unsupported' ? '暂不支持查询' : '暂时无法查询'}</strong>{provider.detail}</p>
+          {!hasReading(provider) ? <p className="fc-usage-notice">
+            <strong>{provider.status === 'unconfigured' ? '未配置订阅账号' : provider.status === 'unsupported' ? '暂不支持查询' : '暂时无法查询'}</strong>{provider.detail}</p>
             : <>
-              {provider.detail && <p className="fc-usage-notice">{provider.detail}</p>}
+              {provider.status === 'stale' ? <p className="fc-usage-notice" role="status">
+                <strong>刷新失败{provider.failed_at && <> · <time dateTime={provider.failed_at}>{time(provider.failed_at)}</time></>}</strong>
+                {provider.detail}<br />以下为上次成功查询的结果（<time dateTime={provider.checked_at}>{time(provider.checked_at)}</time>）
+              </p> : provider.detail && <p className="fc-usage-notice">{provider.detail}</p>}
               {provider.limits.map(limit => <div className="fc-usage-window" key={limit.id}>
                 <div className="fc-usage-row"><span>{limit.label}</span><strong>剩余 {Number(limit.remaining_percent.toFixed(1))}%</strong></div>
                 <progress value={limit.remaining_percent} max={100} aria-label={`${provider.label} ${limit.label}剩余额度`} style={{ '--usage-color': limit.remaining_percent <= 10 ? '#c65050' : color(provider.id) } as CSSProperties} />
@@ -167,7 +177,7 @@ export function ProviderUsageControl({ compact = false, agents }: {
                 <div className="fc-usage-row"><span>赠送余额</span><span>{money(balance.granted, balance.currency)}</span></div>
               </div>)}
               {provider.credits && <div className="fc-usage-row"><span>Credits</span><span>{provider.credits.unlimited ? '不限量' : provider.credits.balance === undefined ? '未提供余额' : `${provider.credits.balance} credits`}</span></div>}
-              {provider.checked_at && <p className="fc-usage-updated">更新于 {time(provider.checked_at)}</p>}
+              {provider.status === 'available' && provider.checked_at && <p className="fc-usage-updated">更新于 {time(provider.checked_at)}</p>}
             </>}
         </section>)}
       </div>

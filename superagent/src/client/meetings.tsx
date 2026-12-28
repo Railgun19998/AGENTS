@@ -5,6 +5,7 @@ import type { AgentProfile } from '../cluster/configuration-model.ts'
 import { usePanel } from './provider.tsx'
 import { NativeChildren } from './native-children.tsx'
 import { ApiError, usePoll } from './api.ts'
+import { usePagePoll, usePageScroll, usePageSlot } from './page-cache.ts'
 import type { ChatMessage } from './chat-message.ts'
 import { Button, Icon, Modal, Select, StateDot, type IconName } from './controls.tsx'
 import { useMutation, Message } from './cluster-actions.tsx'
@@ -46,6 +47,8 @@ function MeetingReview({ project, id, candidateId, close, changed, current, erro
     if (!snapshot && live?.candidate?.id === candidateId) setSnapshot(live)
   }, [snapshot, live, candidateId])
   const action = useMutation(changed), candidate = snapshot?.candidate
+  const [excluded, setExcluded] = useState(false)
+  const excludedInputs = candidate?.excluded_inputs ?? []
   const replaced = live && (live.candidate?.id !== candidateId || snapshot && live.version !== snapshot.version)
   // A revision is pinned to its reviewed inputs. The host rechecks those and the source hash at confirmation.
   const stale = replaced || live?.candidate?.stale || !!live?.unresolved?.length || snapshot && (!candidate?.plan.changes && live?.task_version !== snapshot.task_version ||
@@ -55,6 +58,7 @@ function MeetingReview({ project, id, candidateId, close, changed, current, erro
     if (!snapshot || !candidate || disabled || start && stale) return
     const result = await action.mutate('POST meetings/:id', { id, body: start
       ? { action: 'confirm', expected_version: snapshot.version, task_version: candidate.plan.changes ? candidate.task_version : snapshot.task_version,
+          ...(excludedInputs.length && excluded ? { acknowledge_excluded: true as const } : {}),
           candidate_id: candidate.id, target_hash: candidate.plan.hash, execution_hash: candidate.envelope.hash }
       : { action: 'back', expected_version: snapshot.version } })
     if (!result) { void (current ? changed() : page.reload()); return }
@@ -67,12 +71,14 @@ function MeetingReview({ project, id, candidateId, close, changed, current, erro
       <Button variant="outline" disabled={action.busy} onClick={close}>稍后处理</Button>
       {candidate && <>
         <Button variant="outline" disabled={disabled} onClick={() => void decide(false)}>返回讨论</Button>
-        <Button variant="primary" disabled={disabled || !!stale} onClick={() => void decide(true)}>确认计划并开始执行</Button>
+        <Button variant="primary" disabled={disabled || !!stale || !!excludedInputs.length && !excluded} onClick={() => void decide(true)}>确认计划并开始执行</Button>
       </>}
     </>}>
     {failure && <Message error>刷新失败，恢复连接后才能确认。{failure.message}</Message>}
     {stale && <Message error>{live?.state === 'transferred' ? '这份计划已处理，请查看执行进度。' : '计划、任务或执行范围已变化，请返回会议室重新核对。'}</Message>}
     {action.error && <Message error>{action.error}</Message>}
+    {!!excludedInputs.length && <label><input type="checkbox" checked={excluded} onChange={e => setExcluded(e.target.checked)} />
+      确认排除原对话第 {excludedInputs.join('、')} 条引导。接收结果未知，未重发。若这些内容仍有用，请返回讨论重新表述。</label>}
     {candidate ? <PlanReview detail={{ ...candidate, concurrency: stale ? undefined : live?.candidate?.concurrency }} /> : !stale && !failure && <p>正在核对正式计划…</p>}
   </Modal>
 }
@@ -89,7 +95,7 @@ function LinkedReview({ project, id, candidateId, changed }: {
 
 function useMeetingList(project: string, interval: number) {
   const { call } = usePanel()
-  return usePoll(async () => {
+  return usePagePoll('meeting-list:' + project, async () => {
     const list = await call('GET projects/:id/meetings', { id: project })
     if (!Array.isArray(list)) throw new Error('会议列表格式异常')
     return list
@@ -436,7 +442,9 @@ export function MeetingLinks({ project, conversation, task }: { project: string;
 export function MeetingsPage({ project, selected, source }: { project: string; selected?: string; source?: string }) {
   const nav = useContext(MeetingNavigation)!, { call } = usePanel()
   const rooms = useMeetingList(project, 5000)
-  const profiles = usePoll(() => call('GET agent-profiles'), [])
+  const last = usePageSlot<string>('meeting-list:' + project, 'selection')
+  useLayoutEffect(() => { last.data = selected }, [last, selected])
+  const profiles = usePagePoll('profiles', () => call('GET agent-profiles'), [])
   const [open, setOpen] = useState(false)
   const [membersOpen, setMembersOpen] = useState(false)
   return <div className="fc-workspace fc-collaboration-workspace">
@@ -510,7 +518,8 @@ function Room({ project, id, source, open, toggle, membersOpen, toggleMembers, p
   membersOpen: boolean; toggleMembers: () => void; profiles?: AgentProfile[]; reload: () => Promise<unknown>
 }) {
   const nav = useContext(MeetingNavigation)!, { call } = usePanel()
-  const page = usePoll(async () => id ? call('GET meetings/:id', { id }) : undefined, [id], id ? value => value?.state === 'discussing' || reviewPending(value?.recovery_review) ? 1300 : 12000 : null)
+  const cacheKey = 'room:' + project + ':' + (id ?? 'new')
+  const page = usePagePoll(cacheKey, async () => id ? call('GET meetings/:id', { id }) : undefined, [id], id ? value => value?.state === 'discussing' || reviewPending(value?.recovery_review) ? 1300 : 12000 : null)
   const preview = usePoll(async () => {
     const value = await call('GET projects/:id/meetings', { id: project, query: { view: 'capabilities', conversation_id: source } })
     return { project, source, value: Array.isArray(value) ? undefined : value }
@@ -537,7 +546,7 @@ function Room({ project, id, source, open, toggle, membersOpen, toggleMembers, p
   const refresh = async () => { await Promise.all([page.reload(), reload()]) }
   const action = useMutation(refresh)
   const files = useAttachmentDraft(action.busy), permissions = usePermissionDraft()
-  const scroll = useRef<HTMLDivElement>(null), follow = useRef(true)
+  const scroll = useRef<HTMLDivElement>(null), follow = usePageScroll(cacheKey, scroll, !!m)
   const composerRef = useRef<HTMLDivElement>(null), inputRef = useRef<HTMLTextAreaElement>(null)
   const mentionListId = useId()
   const mention = useMemo(() => findMeetingMention(text, cursor), [text, cursor])

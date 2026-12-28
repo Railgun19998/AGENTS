@@ -122,6 +122,32 @@ it('shows one real session action per startup, preserving the custom dispatch an
   expect(document.querySelector('.fc-message-preview')?.textContent).toContain('实际原生回执')
 })
 
+it('keeps parallel workers, repeated greetings and proactive messages in separate original bubbles after the report', async () => {
+  const a = { ...worker(11), agent_id: 'analyst', agent_name: '遥奈', role: 'analyst' }
+  const b = { ...worker(12), agent_name: '琴纱月', step_title: '实现G1归属与答疑闭环' }
+  const greeting = { kind: 'native_message', text: '你好！', state: 'completed' }
+  events = [event(1, 'collaboration.progress', { ...a, ...greeting }),
+    event(2, 'collaboration.progress', { ...b, ...greeting }, 1),
+    event(3, 'collaboration.progress', { ...a, ...greeting }, 1),
+    event(4, 'collaboration.progress', { ...a, ...greeting }, 1),
+    ...['正在核对。', '已核对。'].map((text, i) => event(5 + i, 'collaboration.progress',
+      { ...a, kind: 'progress', assistant_text: true, text, state: 'completed' }))]
+  await task()
+  expect(rows().map(row => row.querySelector('header strong')?.textContent)).toEqual(['遥奈', '琴纱月', '遥奈', '遥奈', '遥奈', '遥奈'])
+  expect(rows().map(row => row.querySelector('.fc-message-body')?.textContent)).toEqual(['你好！', '你好！', '你好！', '你好！', '正在核对。', '已核对。'])
+  const before = rows()
+  for (const [i, row] of before.entries()) {
+    expect(row.querySelector('.fc-chat-avatar')?.getAttribute('data-agent-id')).toBe(i === 1 ? 'executor' : 'analyst')
+    expect(row.querySelector('.fc-work-item-tag')?.textContent).toContain(i === 1 ? '#12 实现G1归属与答疑闭环' : '#11 检查类型')
+    expect(row.querySelector('time')?.dateTime).toBe(events[i]!.at)
+    expect(row.querySelector('.fc-message-actions button')).toBeTruthy()
+  }
+  events.push(event(7, 'collaboration.reply', { ...a, state: 'ready', text: '完成报告' }))
+  await refresh()
+  await vi.waitFor(() => expect(rows()).toHaveLength(7))
+  expect(rows().slice(0, 6).every((row, i) => row === before[i])).toBe(true)
+})
+
 it('links legacy intermediate replies to the exact worker and assignment, including steered inputs', async () => {
   const analysis = { ...worker(2), agent_id: 'analyst', agent_name: '分析', role: 'analyst', step_title: '汇总量化数据与M1归因' }
   const reply = { id: 'a', agent_id: 'analyst', parent_input_id: analysis.assignment_id, input_id: 'guide', created_at: at(3), text: '开始核对' }

@@ -3,6 +3,7 @@ import { invitesPlanner, MeetingLinks, MeetingNavigation } from './meetings.tsx'
 import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type Dispatch, type SetStateAction } from 'react'
 import { usePanel } from './provider.tsx'
 import { usePoll } from './api.ts'
+import { usePagePoll, usePageScroll, usePageState } from './page-cache.ts'
 import { Button, Icon, Input, Modal } from './controls.tsx'
 import { Message, useConversationDeletion, useMutation } from './cluster-actions.tsx'
 import { conclusionCards, assistantChatMessage, GroupChatMessages, orchestratorName, TaskConversation, type ChatMessage } from './agents.tsx'
@@ -98,25 +99,22 @@ function chatMessages(messages: ConversationMessage[], images: ReturnType<typeof
 function ConversationView({ id, outbox }: { id: string; outbox: MessageOutbox }) {
   const { call } = usePanel(), page = useConversationPage(id)
   const [drawerOpen, setDrawerOpen] = useState(false)
-  const [profiles, setProfiles] = useState<AgentProfile[]>()
-  const [history, setHistory] = useState<ConversationMessage[]>([]), [before, setBefore] = useState<number>(), [hasOlder, setHasOlder] = useState(false)
+  const { data: profiles } = usePagePoll('profiles', () => call('GET agent-profiles'), [], 300000)
+  const [olderPage, setHistory] = usePageState<{ history: ConversationMessage[]; before?: number; hasOlder: boolean; generation: number } | undefined>(
+    'thread:' + id, 'history', undefined)
+  const { history, before, hasOlder } = olderPage?.generation === page.data?.generation ? olderPage ?? {} : {}
   const [loadingOlder, setLoadingOlder] = useState(false), [historyError, setHistoryError] = useState('')
   const [references, setReferences] = useComposerDraft<AttachmentRef[]>('chat:' + id + ':references', [])
-  const scroll = useRef<HTMLDivElement>(null), follow = useRef(true), anchor = useRef<{ top: number; height: number }>()
+  const scroll = useRef<HTMLDivElement>(null), anchor = useRef<{ top: number; height: number }>()
   const action = useMutation(page.reload), chat = page.data?.conversation
+  const follow = usePageScroll('thread:' + id, scroll, !!chat && !chat.task_id && !chat.history_task_id)
   const [title, setTitle] = useState<string>()
   const rename = useMutation(page.reload)
   const saveTitle = () => {
     if (title?.trim() && !rename.busy) void rename.mutate('PUT conversations/:id/title', { id, body: { title } }, () => setTitle(undefined))
   }
-  useEffect(() => {
-    if (profiles !== undefined) return
-    let cancelled = false
-    void call('GET agent-profiles').then(value => { if (!cancelled) setProfiles(value) }, () => {})
-    return () => { cancelled = true }
-  }, [call, profiles])
   const masterName = orchestratorName(profiles)
-  const rows = useMemo(() => [...new Map([...history, ...(page.data?.messages ?? [])].map(message => [message.id, message])).values()].sort((a, b) => a.seq - b.seq), [history, page.data?.messages])
+  const rows = useMemo(() => [...new Map([...(history ?? []), ...(page.data?.messages ?? [])].map(message => [message.id, message])).values()].sort((a, b) => a.seq - b.seq), [history, page.data?.messages])
   const [images, setImages] = useState(() => imageIndex())
   const fileKey = useMemo(() => [...new Set(rows.flatMap(attachmentIds))].join(','), [rows])
   useEffect(() => {
@@ -140,14 +138,15 @@ function ConversationView({ id, outbox }: { id: string; outbox: MessageOutbox })
     else if (follow.current) scroll.current.scrollTop = scroll.current.scrollHeight
   }, [page.data, history, outbox.entries, images])
   async function older(beforeMerge?: () => void) {
-    if (loadingOlder || !rows.length) return
+    if (loadingOlder || !rows.length || !page.data) return
     follow.current = false
     setLoadingOlder(true); setHistoryError('')
     try {
       const result = await call('GET conversations/:id', { id, query: { before_seq: before ?? rows[0]!.seq } })
       beforeMerge?.()
       if (scroll.current) anchor.current = { top: scroll.current.scrollTop, height: scroll.current.scrollHeight }
-      setHistory([...rows, ...result.messages]); setBefore(result.messages[0]?.seq); setHasOlder(result.has_older)
+      setHistory({ history: [...(history ?? []), ...result.messages], before: result.messages[0]?.seq, hasOlder: result.has_older,
+        generation: page.data.generation })
     } catch (error) { setHistoryError(error instanceof Error ? error.message : '历史读取失败。') }
     finally { setLoadingOlder(false) }
   }
@@ -177,7 +176,7 @@ function ConversationView({ id, outbox }: { id: string; outbox: MessageOutbox })
     {olderAvailable && !chat?.task_id && !chat?.history_task_id && <Button variant="ghost" disabled={loadingOlder} onClick={() => { void older() }}>加载更早消息</Button>}
     {!chat && messages.length > 0 && <section className="fc-conversation is-chat" aria-label="Agent 对话"><div className="fc-conversation-scroll" ref={scroll}><GroupChatMessages id={id} messages={messages} active={busy} /></div></section>}
     {chat && <>
-      {!chat.task_id && <ChatToolInbox id={id} tools={page.data?.tools} error={page.error} changed={page.reload} />}
+      {!chat.task_id && !page.restoring && <ChatToolInbox id={id} tools={page.data?.tools} error={page.error} changed={page.reload} />}
       {chat.task_id || chat.history_task_id ? <TaskConversation key={chat.task_id ?? chat.history_task_id} id={(chat.task_id ?? chat.history_task_id)!} chatOnly compose={!!chat.task_id} approvals={!!chat.task_id} title={chat.title} headerActions={meetingLinks} intro={messages} toolEvents={page.data?.tools?.events}
         goalSourceMessageId={chat.task_id ? chat.task_source_message_id : undefined}
         originalHistory={{ has_older: !!olderAvailable, loading: loadingOlder, load: older }} />

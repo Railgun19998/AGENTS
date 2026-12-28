@@ -376,6 +376,18 @@ it.each(['approve', 'reject'] as const)('opens a new native request during polli
   expect(dialog()).toBeTruthy(); expect(button('允许本次操作').disabled).toBe(false)
 })
 
+it.each([true, false])('allows cancellation after a failed relay and shows only validated originals (%s)', async valid => {
+  const task = planned().task
+  task.stage = 'running'; host.store.cluster.groups.save(task)
+  native.push({ ...request(), method: 'item/tool/requestUserInput', params: { questions: [{ id: 'target', question: '哪个目标？' }] },
+    communication: { state: 'failed' }, ...(valid && { relay_original_hash: 'validated' }) })
+  await render(task.id)
+  expect(dialog()?.textContent?.includes('哪个目标？')).toBe(valid)
+  expect(dialog()?.textContent?.includes('重试转交')).toBe(valid)
+  await click('取消回答')
+  expect(posts[0]!.body).toEqual({ expected_version: task.version, decision: 'reject' })
+})
+
 it('waits for master question wording and replies through the existing request', async () => {
   const detail = planned(), task = host.store.cluster.groups.get(detail.task.id)!
   task.stage = 'running'; host.store.cluster.groups.save(task)

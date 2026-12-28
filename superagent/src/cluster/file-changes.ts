@@ -8,6 +8,7 @@ import type { Conversation } from './conversations.ts'
 import { ClusterError } from './model.ts'
 import { projectDirectory } from './paths.ts'
 import { TaskDelivery } from './delivery.ts'
+import { manifestArtifactIds } from './delivery-model.ts'
 import { canonical, normalizeFilePath } from './file-storage.ts'
 
 export interface FileChange {
@@ -184,7 +185,7 @@ export function fileChanges(store: Store, id: string, owner: string, details = t
     const delivery = store.cluster.deliveries.get(taskId)
     const current = new Map<string, NonNullable<typeof delivery>['artifacts'][number]>()
     for (const artifact of delivery?.artifacts ?? []) {
-      if (delivery?.manifest && !delivery.manifest.artifact_ids.includes(artifact.id)) continue
+      if (delivery?.manifest && !manifestArtifactIds(delivery.manifest).includes(artifact.id)) continue
       current.set(artifact.path ?? artifact.source_key ?? `report:${artifact.ticket_id}`, artifact)
     }
     for (const artifact of current.values()) {
@@ -415,6 +416,7 @@ export function observeFileChanges(store: Store, id: string, owner: string, sess
         ? { ...previous, last: previous.last ?? {} }
         : { owner, directory: root, base: {}, last: {}, files: {}, partial: false, updated_at: '' }
       const changed: FileChange[] = []
+      let retained = Object.keys(value.base).length
       for (const path of new Set([...before.files.keys(), ...after.files.keys(), ...hints])) {
         if (scratch(path)) continue
         const oldMeta = before.files.get(path), newMeta = after.files.get(path)
@@ -431,7 +433,10 @@ export function observeFileChanges(store: Store, id: string, owner: string, sess
         if (changed.length < MAX_TRACKED) changed.push({ path, kind, bytes: current?.bytes ?? 0, ...difference(kind, path, oldVersion, current) })
         else limited = true
         if (!Object.hasOwn(value.base, path)) {
-          if (Object.keys(value.base).length >= MAX_TRACKED) { limited = true; break }
+          // The cumulative display may be full even when this entire attempt fits.
+          // Keep scanning the attempt and updating any baselines we already hold.
+          if (retained >= MAX_TRACKED) { value.partial = true; continue }
+          retained++
           Object.defineProperty(value.base, path, { value: oldVersion ?? (oldMeta ? { hash: '', bytes: oldMeta.size } : null), enumerable: true, writable: true, configurable: true })
         }
         if (current) Object.defineProperty(value.last!, path, { value: current, enumerable: true, writable: true, configurable: true })

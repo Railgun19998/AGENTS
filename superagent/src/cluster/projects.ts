@@ -17,6 +17,9 @@ import { purgeVisuals } from './visuals.ts'
 import { purgeFileChanges } from './file-changes.ts'
 import { purgeTurnRecords } from './store.ts'
 import { runtimePool } from './runtime-pool.ts'
+import { detachProjectHolds } from '../executor/exit-holds.ts'
+import { TaskDelivery } from './delivery.ts'
+import type { WriteReservation } from './delivery-model.ts'
 
 function existingFolder(requested: string): string {
   if (!localFolderPath(requested)) throw new ClusterError(400, 'invalid_directory', '请输入此电脑上的绝对文件夹路径。')
@@ -188,11 +191,23 @@ export class TaskProjects {
         || groups.some(group => this.store.memory.jobs.list(group.id).some(job => job.state === 'running')))
         throw new ClusterError(409, 'project_busy', '项目仍有处理中任务，请结束当前处理后再彻底删除。')
       const db = this.store.db
+      // Other projects may have suspended candidates under this project's writer.
+      // Recheck them while the original assignment and its evidence are still available.
+      const owned = new Set(tickets.map(t => t.id)), touched = new Set<string>()
+      for (const key of this.store.keys('cluster-file-edit:')) {
+        const edit = this.store.get<WriteReservation>(key)
+        if (edit && owned.has(edit.ticket_id) && !groupIds.has(edit.task_id)) touched.add(edit.task_id)
+      }
+      for (const task of touched) new TaskDelivery(this.store, () => new Date().toISOString()).refresh(task)
+      detachProjectHolds(this.store, tickets)
       purgeMeetings(this.store, id, identity.actor)
       purgeConversations(this.store, id, identity.actor)
       for (const group of groups) {
         this.store.afterCommit(this.store.cluster.attachments.purgeScope(group.id, identity.actor))
-        for (const artifact of this.store.cluster.deliveries.get(group.id)?.artifacts ?? []) this.store.delete('cluster-delivery-file:' + artifact.id)
+        for (const artifact of this.store.cluster.deliveries.get(group.id)?.artifacts ?? []) {
+          this.store.delete('cluster-delivery-file:' + artifact.id)
+          this.store.delete('cluster-file-edit:' + artifact.id)
+        }
         this.store.delete('cluster-delivery:' + group.id)
         purgeVisuals(this.store, group.id)
         purgeFileChanges(this.store, group.id)

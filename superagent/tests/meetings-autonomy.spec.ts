@@ -99,6 +99,27 @@ describe('meeting autonomous speaking and termination', () => {
     expect(result.stdout.text).not.toContain('superPrivateValue')
   })
 
+  it('keeps cached meeting evidence during unrelated settings changes and repeated reads', async () => {
+    const run: Reasoner['run'] = async (_role, input) => {
+      const context = JSON.parse(input)
+      if (context.recovered_results) return reply({ text: '仅续答', next: 'done', draft: '' })
+      if (context.inspection_results?.length) throw new Error('failed speech')
+      return reply({ response: { action: 'project_read', path: 'README.md', start_line: 1, lines: 10 } })
+    }
+    host = clusterHost({ run })
+    textFileApi(host.store, { run })
+    makeProjectDir({ 'README.md': 'private fixture' })
+    const { body } = await post('meetings', { project_id, text: '检查', permission_mode: 'full' })
+    const m = await waitState(body.id, 'paused')
+    expect(m.recovery?.token).toBeTruthy()
+    const settings = new ClusterSettings(host.store), config = settings.read()
+    config.harness = { ...settings.harness(), lan_port: 4180 }
+    host.store.set('cluster-configuration', config)
+    for (let i = 0; i < 2; i++) expect(get(m.id).recovery?.token).toBe(m.recovery!.token)
+    expect((await post('meetings/' + m.id, { action: 'resume_answer', expected_version: m.version, token: m.recovery?.token })).status).toBe(200)
+    await waitState(body.id, 'idle')
+  })
+
   it.each(['restart', 'expiry', 'configuration', 'permission'])('rejects cached project evidence after %s', async mode => {
     const run: Reasoner['run'] = async (_role, input) => {
       if (JSON.parse(input).inspection_results?.length) throw new Error('failed speech')

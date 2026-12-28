@@ -18,6 +18,18 @@ afterEach(() => { host.close(); vi.unstubAllGlobals(); vi.unstubAllEnvs() })
 const runtime = { expected_version: 0, path: 'C:\\Tools\\codex.exe', model: 'configured-model', api_key_env: '' }
 const fields = { name: '材料研究', description: '核对文献来源', role: 'researcher', runtime: 'codex_app_server', model: 'child-model', enabled: true,
   agent_md: '保留证据', skills: [{ id: 'source', name: '来源核对', content: '引用原始来源' }], prompts: [{ id: 'report', name: '回答规则', content: '使用中文' }] }
+it('reads runtime, harness and shared skills without rebuilding every agent or caching stale settings', () => {
+  const settings = new ClusterSettings(host.store)
+  const agent = settings.agents()[0]!
+  const all = vi.spyOn(settings, 'read')
+  const before = settings.reasoning(agent)
+  settings.skills()
+  settings.providerSecrets()
+  expect(all).not.toHaveBeenCalled()
+  settings.saveRuntime('codex_app_server', runtime, { actor: 'local-owner', idempotency_key: crypto.randomUUID() })
+  expect(settings.reasoning(agent).runtime.model).toBe(runtime.model)
+  expect(before.runtime.model).not.toBe(runtime.model)
+})
 it('reads a compact master default without rewriting persisted profiles or worker configuration', async () => {
   const stored = new ClusterSettings(host.store).read(), master = stored.agents.find(agent => agent.id === 'orchestrator')!
   Object.assign(master, { runtime: 'antigravity_cli', model: 'native-test-model',

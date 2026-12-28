@@ -121,6 +121,9 @@ it('14) clarifies mid-turn natural steering replies only for native tool session
   expect(delivery.schemaText).toContain('JSON Schema')
   expect(delivery.schemaText).not.toMatch(/emit_user_message|agents-message|\[AGENTS input_id=/)
   expect(NATIVE_INTERMEDIATE_INSTRUCTIONS).not.toMatch(/emit_user_message|agents-message|\[AGENTS input_id=/)
+  expect(NATIVE_INTERMEDIATE_INSTRUCTIONS).toContain('无需为了回复而额外调用工具')
+  expect(NATIVE_INTERMEDIATE_INSTRUCTIONS).toContain('继续尚未完成的原任务')
+  expect(NATIVE_INTERMEDIATE_INSTRUCTIONS + delivery.schemaText).not.toMatch(/仍需继续调用工具|仍会继续调用工具|一并写入|下一次工具调用前/)
 
   const dir = tempDir('agents-native-steer-prompt-')
   const store = new Store(join(dir, 'state.sqlite'))

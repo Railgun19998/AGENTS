@@ -286,17 +286,28 @@ it.each(['new', 'resume', 'prefer_resume', 'binding', 'incomplete receipt', 'mis
       const key = h.store.keys('cluster-runtime-session:' + id + ':worker:')[0]!
       h.store.set(key, { ...h.store.get<object>(key), completed: false })
     }
-    const pending = h.engine.saveTaskPlan(id, { expected_version: first.task.version,
+    const propose = () => h.engine.saveTaskPlan(id, { expected_version: first.task.version,
       revision_request: { base_hash: first.plan!.hash, reason: '运费调整', links: [], actions: [
         { step_id: step.id, action: 'modify', ...(mode === 'new' ? { source_step_id: step.id } : {}),
           session: mode === 'new' ? 'new' :
           ['resume', 'revoked input', 'binding', 'incomplete receipt'].includes(mode) ? 'resume' : 'prefer_resume' }] },
       steps: [{ id: step.id, acceptance: '更新运费',
         ...(['revoked input', 'prefer with new scope'].includes(mode) ? { write_paths: ['new.txt'] } : {}) }] }, deliveryIdentity())
+    if (mode === 'revoked input') {
+      expect(propose).toThrow(/写入范围.*严格接续/)
+      expect(h.engine.taskGroup(id, 'local-owner').pending_plan).toBeUndefined()
+      expect(requests).toEqual([undefined])
+      return
+    }
+    const pending = propose()
     const preflight = pending.pending_plan!.changes!.actions![0]!.reason
     if (mode === 'binding') expect(preflight).toContain('没有匹配的记录')
     if (mode === 'incomplete receipt') expect(preflight).toContain('完成回执不完整')
-    if (mode === 'revoked input' || mode === 'prefer with new scope') expect(preflight).toContain('写入范围')
+    if (mode === 'prefer with new scope') {
+      expect(preflight).toContain('写入范围')
+      expect(pending.pending_plan!.changes!.actions![0]!.session).toBe('new')
+      expect(requests).toEqual([undefined])
+    }
     if (mode === 'resume' || mode === 'prefer_resume') expect(preflight).toBeUndefined()
     const approved = acceptRevision(h, pending)
     if (mode === 'resume') {
@@ -309,17 +320,17 @@ it.each(['new', 'resume', 'prefer_resume', 'binding', 'incomplete receipt', 'mis
     await h.effects.idle()
     const item = h.store.tickets.get(approved.task.ticket_ids[0]!)!, native = item.assignments[0]?.native
     const detail = h.engine.taskGroup(id, 'local-owner')
-    if (mode === 'new' || mode === 'prefer_resume') {
+    if (mode === 'new' || mode === 'prefer_resume' || mode === 'prefer with new scope') {
       expect(sent, detail.task.blocker).toEqual(['核对初版', '更新运费'])
-      expect(requests).toEqual(mode === 'new' ? [undefined, undefined] : [undefined, 'original', undefined])
-      expect(native).toMatchObject({ thread_id: 'fresh', resumption: 'fresh', session_action: mode === 'new' ? 'new' : 'switched' })
+      expect(requests).toEqual(mode === 'prefer_resume' ? [undefined, 'original', undefined] : [undefined, undefined])
+      expect(native).toMatchObject({ thread_id: 'fresh', resumption: 'fresh', session_action: mode === 'prefer_resume' ? 'switched' : 'new' })
       if (mode === 'prefer_resume') {
         expect(native?.switched?.from).toBe('original')
         expect(detail.events.filter(e => e.type === 'native.rework_session_unavailable')).toHaveLength(1)
       }
     } else {
       expect(sent).toEqual(['核对初版'])
-      expect(requests).toEqual(['binding', 'incomplete receipt', 'revoked input', 'prefer with new scope'].includes(mode) ? [undefined] : [undefined, 'original'])
+      expect(requests).toEqual(['binding', 'incomplete receipt'].includes(mode) ? [undefined] : [undefined, 'original'])
       expect(detail.task.stage).toBe('waiting_input')
       expect(detail.delivery?.manifest).toBeUndefined()
       if (['resume', 'binding', 'incomplete receipt'].includes(mode)) {

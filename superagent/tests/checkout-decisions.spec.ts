@@ -66,6 +66,11 @@ it('binds one controller turn, preserves a failed scenario and does not claim a 
   expect(detail.task.stage, JSON.stringify(detail.events.slice(-4))).toBe('completed')
   expect(detail.delivery!.manifest).toMatchObject({ verification: 'reported', master_decision: { action: 'deliver_with_issues' } })
   expect(detail.delivery!.manifest!.artifact_ids).toHaveLength(1)
+  expect(h.contexts[0].delivery_preflight.joint_scope.artifact_ids).toHaveLength(2)
+  expect(detail.delivery!.manifest!.linked_artifact_ids).toHaveLength(1)
+  expect(detail.delivery!.manifest!.check_ids).toHaveLength(2)
+  expect(new Set([...detail.delivery!.manifest!.artifact_ids, ...detail.delivery!.manifest!.linked_artifact_ids!]))
+    .toEqual(new Set(detail.delivery!.artifacts.map(f => f.id)))
   expect(detail.delivery!.scenarios?.[0]?.status).toBe('failed')
   expect(detail.grant?.revoked_at).toBeTruthy()
   h.orchestrator!.recover()
@@ -82,6 +87,22 @@ it('takes no action on a changed file during decision', async () => {
   expect(h.read().task.stage).toBe('verifying')
   expect(h.read().delivery!.manifest).toBeUndefined()
   expect(h.read().grant!.revoked_at).toBeUndefined()
+})
+
+it.each(['passed', 'failed'] as const)('23 keeps every jointly tested version in scope for a %s finding', async status => {
+  const h = await checkout(status)
+  const { task, delivery } = h.read()
+  const [one, two] = delivery!.artifacts
+  const submit = (action: 'deliver_with_issues' | 'deliver') => h.engine.deliverTask(h.id, task.version, {
+    action, basis: new TaskDelivery(h.store, () => '').decisionBasis(task), at: new Date().toISOString(),
+    thread_id: 'review', turn_id: 'selected', explanation: '仅列出一个工单'
+  }, [one!.id], deliveryIdentity())
+  expect(() => submit('deliver')).toThrow()
+  expect(() => submit('deliver_with_issues')).toThrow(/必交|联合/)
+  writeFileSync(join(h.directory, two!.path!), 'changed')
+  expect(() => submit('deliver_with_issues')).toThrow()
+  expect(h.read().delivery!.manifest).toBeUndefined()
+  expect(h.read().delivery!.scenarios).toEqual(delivery!.scenarios)
 })
 
 it('runs only named rework and retest once after an unattributed joint failure', async () => {

@@ -42,6 +42,14 @@ export function agyTools(session: ProfileSession, config?: ReasoningConfiguratio
     ...session.network_access ? ['generate_image', 'search_web'] : [], ...ask]
 }
 
+/** The selected worker tools, not the CLI-wide init inventory, govern this prompt. */
+export function agyBackgroundInstructions(session: ProfileSession, config?: ReasoningConfiguration) {
+  if (session.peer_answer || config?.auxiliary_instruction || config?.prompt_purpose === 'format_correction') return ''
+  const tools = agyTools(session, config)
+  return ['run_command', 'command_status', 'send_command_input'].every(name => tools.includes(name))
+    ? '提交最终工作报告前，检查当前会话中由自己启动的后台任务。确认不再需要的任务应主动终止，仍需执行的任务应等待完成并核实结果。不得误停用户或其他 Agent 的任务，不得在后台任务状态不明时宣称工作已完成。' : ''
+}
+
 export function agyProfile(name: string, tools: string[], instructions: string, mcpServers: string[] = []) {
   if (!tools.length) throw new AgyProfileError('AGY 工具白名单不能为空。', '空白名单')
   // AGY 1.6.4 silently skips the entire profile if a server is a bare string.

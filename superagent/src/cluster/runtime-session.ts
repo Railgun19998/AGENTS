@@ -277,7 +277,8 @@ function workerRelease(store: Store, scope: string, taskId: string, ticketId: st
   }
 }
 
-export function persistentReasoner(store: Store, scope: string, reasoner: Reasoner): Reasoner {
+export function persistentReasoner(store: Store, scope: string, reasoner: Reasoner,
+  peerProcess?: (lease: { process_instance: string; resident: boolean }) => void): Reasoner {
   const bound: Reasoner = { supportsSteering: reasoner.supportsSteering, capabilities: reasoner.capabilities, async run(role, input, schema, signal, configuration, session, observe) {
     const scopeTaskId = scope.split(':')[0]
     if (configuration && scopeTaskId && !configuration.task_id) configuration = { ...configuration, task_id: scopeTaskId }
@@ -443,6 +444,14 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
       if (worker && !answering) checkpoint(thread_id)
       else if (saved?.thread_id !== thread_id) saveIfCurrent({ thread_id })
     }
+    const trackProcess = (thread: string) => {
+      if (!worker || !attempt || !config.task_id || !config.ticket_id) return
+      const auth = value?.worker_authorization as Record<string, unknown>
+      if (auth.task_id !== config.task_id || auth.ticket_id !== config.ticket_id) return
+      const lease = observeWorkerExit(config, thread, workerRelease(store, scope, config.task_id, config.ticket_id,
+        attempt, thread, config.agent.runtime, config.agent.id))
+      if (lease && answering) peerProcess?.(lease)
+    }
     const native = session ? { ...session, resumed_thread: resumedThread,
       event(type: string, data: Record<string, unknown>, sourceThread?: string) {
         if (attempt && store.get(generationKey) !== generation) return
@@ -466,12 +475,7 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
         }
         session.event(type, hostSessionEvent(type, data, config, sourceThread && sourceThread !== started ? undefined : started),
           sourceThread && (!expected || expected === sourceThread) ? sourceThread : undefined)
-        if (type === 'session.started' && worker && attempt && started && config.task_id && config.ticket_id) {
-          const auth = value?.worker_authorization as Record<string, unknown>
-          if (auth.task_id === config.task_id && auth.ticket_id === config.ticket_id)
-            observeWorkerExit(config, started, workerRelease(store, scope, config.task_id, config.ticket_id,
-              attempt, started, config.agent.runtime, config.agent.id))
-        }
+        if (type === 'session.started' && started && !answering) trackProcess(started)
       } } : undefined
     const base = { ...configuration, attachments, context_protocol: [configuration.context_protocol, contextDeltaProtocol(value)].filter(Boolean).join('\n') }
     const config = session ? base : { ...base,
@@ -486,7 +490,9 @@ export function persistentReasoner(store: Store, scope: string, reasoner: Reason
       !['format_correction', 'project_memory', 'self_check', 'memory', 'permission_review', 'attachment_read'].includes(config.prompt_purpose ?? '')
     bindRuntime(store, config, scope, digest([transportBinding, answering && saved?.static_context || staticContext,
       ...(session?.delegation_policy ? [null] : [])]), resumedThread,
-    retain)
+    // An answer always resumes an authenticated thread. Account for its lease even if
+    // loading the session fails before the adapter can report session.started.
+    retain, answering && resumedThread ? () => trackProcess(resumedThread) : undefined)
     let reusable = false
     try {
       if (worker && resumedThread && offered.length && !signal.aborted && !checkpoint(resumedThread)) throw new NativeSessionMismatch()

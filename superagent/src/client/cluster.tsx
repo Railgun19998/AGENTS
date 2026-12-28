@@ -1,9 +1,11 @@
 /** Local task workspace. All counts, approvals and status come from persistent host records. */
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { usePoll } from './api.ts'
+import { usePagePoll, usePageState } from './page-cache.ts'
 import { usePanel } from './provider.tsx'
 import { Button, Icon, Input, Modal, Select } from './controls.tsx'
 import { acceptanceText, resumptionLabel, taskStatus, taskTitle, type ApprovalStage, type TaskGroup, type TaskGroupDetail } from '../cluster/model.ts'
+import { firstLaunchRecheck } from '../cluster/preflight-resume.ts'
 import { AcceptanceSummary, hasIndependentReview } from './task-delivery.tsx'
 import { roleName } from '../cluster/configuration-model.ts'
 import { Message, StopTaskButton, useMutation } from './cluster-actions.tsx'
@@ -104,26 +106,30 @@ export function TaskDetail({ id, back, showGuidance = true, chatApprovals = fals
 function TaskDetailContent({ id, back, showGuidance, chatApprovals }: { id: string; back: () => void; showGuidance: boolean; chatApprovals: boolean }) {
   const outbox = useMessageOutbox()
   const { call } = usePanel()
-  const { data, error, reload } = useTaskLive(id)
-  const agents = usePoll(() => call('GET agent-profiles'), [])
+  const { data, error, reload, restoring } = useTaskLive(id)
+  const agents = usePagePoll('profiles', () => call('GET agent-profiles'), [])
   const action = useMutation(reload), [confirm, setConfirm] = useState<ApprovalStage>(), [editing, setEditing] = useState(false)
   const review = useRef<TaskGroupDetail>()
   const opened = useRef<string>()
   useEffect(() => {
     const pending = data?.task.pending_revision
-    if (chatApprovals || confirm || editing || error || !data || data.task.id !== id || !pending ||
+    if (restoring || chatApprovals || confirm || editing || error || !data || data.task.id !== id || !pending ||
         data.pending_plan?.id !== pending.plan_id || !data.pending_envelope || data.pending_envelope.id !== pending.envelope_id) return
     const key = pending.plan_id + ':' + pending.version
     if (opened.current === key) return
     opened.current = key
     review.current = approvalDetail(data)
     setConfirm(pending.stage)
-  }, [chatApprovals, confirm, editing, error, data, id])
-  if (!data) return <Message error={!!error}>{error?.message ?? '正在读取任务…'}</Message>
+  }, [restoring, chatApprovals, confirm, editing, error, data, id])
+  if (!data) return <Message error={!!error}>{error?.message ?? '正在读取任务…'}
+    {error && <Button variant="ghost" onClick={back}>返回任务列表</Button>}</Message>
   const { task, plan, envelope, approvals } = data
+  const hasAttempts = data.work_items.some(item => item.attempts)
+  const showResume = task.stage === 'waiting_input' && (hasAttempts || firstLaunchRecheck(data))
+  const exitHold = task.blocked_items?.some(item => item.kind === 'preflight' && item.diagnostic?.code === 'native_exit_unknown')
   const candidate = approvalDetail(data), reviewed = review.current ?? candidate
   const stale = reviewChanged(candidate, reviewed)
-  const currentStage = task.pending_revision?.stage ?? (task.stage === 'awaiting_plan_approval' ? 'plan' : task.stage === 'awaiting_execution_approval' ? 'execution' : undefined)
+  const currentStage = restoring ? undefined : task.pending_revision?.stage ?? (task.stage === 'awaiting_plan_approval' ? 'plan' : task.stage === 'awaiting_execution_approval' ? 'execution' : undefined)
   const canRevise = !task.pending_revision && !['queued', 'running'].includes(task.planning?.state ?? '') &&
     ['awaiting_plan_approval', 'preparing_execution', 'awaiting_execution_approval', 'waiting_input', 'running', 'verifying', 'awaiting_delivery_approval', 'completed', 'cancelled'].includes(task.stage)
   const approved = (stage: ApprovalStage) => approvals.some(item => item.stage === stage && item.decision === 'approve'
@@ -153,7 +159,7 @@ function TaskDetailContent({ id, back, showGuidance, chatApprovals }: { id: stri
     {!chatApprovals && <><RevisionStatus detail={data} changed={reload} /><AcceptanceSummary detail={data} /></>}
     {chatApprovals && <section className="fc-card"><TaskConversation key={id} id={id} chatOnly approvals /></section>}
     {task.planning?.kind !== 'chat' && <MemoryPanel key={`memory:${id}`} detail={data} />}
-    {task.blocker && <Message>{task.stage === 'waiting_input' && data.work_items.some(item => item.attempts) && !task.blocker.startsWith('总控') ? '任务等待处理，请查看总控说明或提交反馈。' : task.blocker}</Message>}
+    {task.blocker && <Message>{task.stage === 'waiting_input' && hasAttempts && !exitHold && !task.blocker.startsWith('总控') ? '任务等待处理，请查看总控说明或提交反馈。' : task.blocker}</Message>}
     {task.planning?.kind === 'self_check' && <section className="fc-card"><h3>子 Agent 可达性自检</h3><p>按本次处理时的 Agent 配置逐项探测独立文本会话。可达只证明本次能响应；业务工具和执行能力仍需独立验收。</p><div className="fc-check-grid">
       {task.planning.checks?.map(check => <div key={check.agent_id ?? check.role} className="fc-check-row" data-status={check.status}><strong>{check.agent_name ?? roleName(check.role)}</strong><span>{check.status === 'reachable' ? '可达' : check.status === 'unreachable' ? '不可达' : '未检查'}</span><p>{check.detail}</p>{check.duration_ms !== undefined && <small>{check.duration_ms} ms · {check.checked_at && date(check.checked_at)}</small>}</div>)}
       {!task.planning.checks?.length && <p>等待总控读取子 Agent 配置…</p>}</div></section>}
@@ -176,7 +182,13 @@ function TaskDetailContent({ id, back, showGuidance, chatApprovals }: { id: stri
     {envelope && task.stage !== 'planning' && <section className="fc-card"><h3>执行范围</h3><Scope detail={data} />
       <details className="fc-hash"><summary>查看执行包指纹</summary><code>{envelope.hash}</code></details></section>}
     {!chatApprovals && <ChatApprovals key={id} id={id} taskDetail suspended={!!confirm} />}
-    {task.stage === 'waiting_input' && data.work_items.some(item => item.attempts) && <section className="fc-card"><p>恢复沿用原计划和已确认的范围。要求接续原会话的工作项无法恢复时将暂停。仅在允许切换、确认原会话无法加载且已有操作通过安全核查时，才会申请新会话。已撤销的授权不能恢复。</p><Button variant="outline" disabled={action.busy} onClick={() => { void action.mutate('POST task-groups/:id/resume', { id, body: { expected_version: task.version } }) }}>核对并恢复工作项</Button>{action.error && <Message error>{action.error}</Message>}</section>}
+    {showResume && <section className="fc-card">
+      {data.resume_check?.ok === false && <p>上次核对未通过。{data.resume_check.reason}</p>}
+      {exitHold && <p>上次派工时无法确认旧任务是否已退出。点击下方按钮会重新核对占用、授权和文件交接，通过后继续原计划。</p>}
+      {hasAttempts && <p>恢复沿用原计划和已确认的范围。要求接续原会话的工作项无法恢复时将暂停。仅在允许切换、确认原会话无法加载且已有操作通过安全核查时，才会申请新会话。已撤销的授权不能恢复。</p>}
+      <Button variant="outline" disabled={action.busy} onClick={() => { void action.mutate('POST task-groups/:id/resume', { id, body: { expected_version: task.version } }) }}>核对并恢复工作项</Button>
+      {action.error && <Message error>{action.error}</Message>}
+    </section>}
     {!!data.work_items.length && <section className="fc-card"><h3>工作项执行</h3>{data.work_items.map(item => {
       const requested = item.fresh_requested && !item.resumption
       const state = resolvePlanStepStatus(data, data.participants?.find(p => p.ticket_id === item.id), item).status
@@ -204,8 +216,11 @@ function TaskDetailContent({ id, back, showGuidance, chatApprovals }: { id: stri
 }
 export function ClusterPage({ initialId, inbox = false, compose, projectId, canCreate = true }: { initialId?: string; inbox?: boolean; compose?: () => void; projectId?: string | null; canCreate?: boolean }) {
   const { call } = usePanel()
-  const [id, setId] = useState(initialId), [creating, setCreating] = useState(false), [query, setQuery] = useState(''), [filter, setFilter] = useState('all')
-  const { data, error, reload } = usePoll(() => call('GET task-groups', { query: { project_id: projectId ?? undefined, ...(projectId === null ? { unassigned: '1' as const } : {}) } }), [projectId])
+  const key = 'tasks:' + JSON.stringify({ projectId, inbox, canCreate, initialId })
+  const [id, setId] = usePageState(key, 'selection', initialId)
+  const [creating, setCreating] = useState(false)
+  const [query, setQuery] = usePageState(key, 'query', ''), [filter, setFilter] = usePageState(key, 'filter', 'all')
+  const { data, error, reload } = usePagePoll(key, () => call('GET task-groups', { query: { project_id: projectId ?? undefined, ...(projectId === null ? { unassigned: '1' as const } : {}) } }), [projectId])
   const tasks = data?.items ?? [], pending = tasks.filter(actionable)
   const shown = (inbox ? pending : tasks).filter(task => (filter === 'all' || (filter === 'cancelled' ? task.stage === 'cancelled' : actionable(task)))
     && `${task.title} ${task.goal}`.toLowerCase().includes(query.toLowerCase()))
@@ -226,7 +241,7 @@ export function ClusterPage({ initialId, inbox = false, compose, projectId, canC
   </div></>
 }
 export function RuntimeProfilesPage({ asAgents = false, profiles }: { asAgents?: boolean; profiles?: AgentProfileData } = {}) {
-  const { call } = usePanel(), { data, error, reload } = usePoll(() => call('GET runtime-profiles'), [])
+  const { call } = usePanel(), { data, error, reload } = usePagePoll('runtime-profiles', () => call('GET runtime-profiles'), [])
   const [section, setSection] = useState<'agents' | 'skills'>('agents')
   return <><style>{STYLES}</style><div className="fc-workspace"><header className="fc-page-heading"><div><p className="fc-eyebrow">{asAgents ? 'AGENTS' : 'RUNTIMES'}</p><h2>{asAgents ? 'Agents' : '运行时'}</h2><p>查看实际接入路径、配置模型并检查连接。</p></div></header>{error && <Message error>{error.message}</Message>}
     {asAgents && <div className="fc-actions fc-agents-sections" aria-label="Agents 设置项"><Button variant={section === 'agents' ? 'primary' : 'outline'} aria-pressed={section === 'agents'} onClick={() => setSection('agents')}>Agent 配置</Button><Button variant={section === 'skills' ? 'primary' : 'outline'} aria-pressed={section === 'skills'} onClick={() => setSection('skills')}>Skill</Button></div>}

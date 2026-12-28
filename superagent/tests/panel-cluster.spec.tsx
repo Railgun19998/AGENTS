@@ -94,6 +94,39 @@ beforeEach(() => {
 })
 afterEach(() => { act(() => root.unmount()); container.remove(); host.close(); vi.unstubAllGlobals() })
 
+it.each(['native_exit_unknown', 'native_binding_changed', 'revoked'])('offers a first launch recheck only for an authorized exit hold (%s)', async reason => {
+  const owner = () => ({ actor: LOCAL_OWNER, idempotency_key: crypto.randomUUID() })
+  const { task: { id } } = host.engine.createTaskGroup({ title: '旧任务占用', goal: '核对派工入口' }, owner())
+  let d = host.engine.saveTaskPlan(id, { expected_version: 1, steps: [
+    { id: 'one', role: 'executor', title: '核对文件', acceptance: '保存证据', depends_on: [] },
+  ] }, owner())
+  d = host.engine.saveTaskEnvelope(id, { expected_version: d.task.version, runtime: 'agent_profiles',
+    working_directory: 'C:\\Projects\\exit-hold', tools: ['native'], external_data: '当前项目', max_workers: 1 }, owner())
+  d = host.engine.approveTaskStage(id, { expected_version: d.task.version, stage: 'plan',
+    target_hash: d.plan!.hash, execution_hash: d.envelope!.hash, decision: 'approve' }, owner())
+  expect(d.work_items).toMatchObject([{ attempts: 0 }])
+  const code = reason === 'revoked' ? 'native_exit_unknown' : reason
+  d.task.blocked_items = [{ kind: 'preflight', step_id: 'one', ticket_id: d.work_items[0]!.id, reason: '旧会话待核对',
+    paths: [], affected_steps: [], resume_when: '等待核对', diagnostic: { phase: 'handoff', code, message: '旧会话待核对',
+      changed_paths: [], affected_ids: [], review: [], partial: false, resume_when: '等待核对' } }]
+  host.store.cluster.groups.save(d.task)
+  if (reason === 'revoked') host.store.cluster.grants.revoke(d.grant!.id, new Date().toISOString())
+  const resume = vi.spyOn(host.engine, 'resumeTaskExecution')
+  await render(id)
+  expect(resume).not.toHaveBeenCalled()
+  if (reason !== 'native_exit_unknown') {
+    expect(button('核对并恢复工作项')).toBeUndefined()
+    return
+  }
+  expect(contents()).toContain('重新核对占用、授权和文件交接')
+  await click('核对并恢复工作项')
+  expect(resume).toHaveBeenCalledExactlyOnceWith(id, { expected_version: d.task.version }, expect.objectContaining({ actor: LOCAL_OWNER }))
+  // The fixture has no dispatcher. A refused recheck must not claim that any work started.
+  expect(host.engine.taskGroup(id, LOCAL_OWNER).work_items[0]?.attempts).toBe(0)
+  expect(document.querySelector('[role="alert"]')).toBeTruthy()
+  expect(contents()).not.toContain('已恢复执行')
+})
+
 it('deletes a cancelled task from the list after confirmation and keeps it removed on remount', async () => {
   const owner = () => ({ actor: LOCAL_OWNER, idempotency_key: crypto.randomUUID() })
   const created = host.engine.createTaskGroup({ title: '可删除任务', goal: '删除入口验收' }, owner())
@@ -221,6 +254,7 @@ it('creates a legacy task, prepares its scope and starts it with one combined co
   await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
   await flush()
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain('计划批准上限 1 个工作项 · 当前可用并发 0 个')
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('等待全局并发名额')
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain('整个项目目录（.）')
   await click('确认计划并开始执行')
   await vi.waitFor(() => expect(contents()).toContain('等待处理'))

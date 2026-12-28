@@ -1,5 +1,6 @@
 import { textFileApi } from './fixtures/file-api.ts'
 import { afterEach, expect, it, vi } from 'vitest'
+import { NativeExitUnconfirmed } from '../src/cluster/runtime-pool.ts'
 import { Store } from '../src/app/store.ts'
 import { Orchestrator } from '../src/cluster/orchestrator.ts'
 import { RESULT_REPORTING_INSTRUCTIONS } from '../src/cluster/master-prompts.ts'
@@ -36,7 +37,7 @@ const decisionQuestion = { id: 'p6_delivery_decision', question: '接下来如�
   options: [{ label: '补打包并复验' }, { label: '暂缓交付' }] }
 const finishedWorker: Reasoner = { async run() { return reply({ state: 'ready', summary: '报告已生成，仍需确认' }, 'worker') } }
 
-it.runIf(process.platform === 'win32')('keeps rejected AGY reads informational in both the blocked notice and the task inbox', async () => {
+function blockedAgyNotice(scenario: 'secret' | 'metering-batch-first' | 'metering-batch-result-plain' | 'metering-batch-result-control') {
   const worker = vi.fn<Reasoner['run']>(async (_, _input, _schema, _signal, _config, session) => {
     session!.event('session.started', { thread_id: 'worker' })
     throw Object.assign(new Error('network timeout'), { retryAfter: '0' })
@@ -56,9 +57,15 @@ it.runIf(process.platform === 'win32')('keeps rejected AGY reads informational i
       if (purpose === 'result') expect(JSON.parse(input).available_controls).toContain('resume_stalled')
       const dir = resolve(h.directory, purpose), project = resolve(dir, 'project')
       mkdirSync(project, { recursive: true })
-      writeFileSync(resolve(project, 'notes.txt'), 'password = "private-test-marker"\npublic line')
+      if (scenario === 'secret') writeFileSync(resolve(project, 'notes.txt'), 'password = "private-test-marker"\npublic line')
+      else {
+        expect(config?.attachment_context?.archived).toBe(true)
+        expect(config?.attachments).toEqual([])
+        writeFileSync(resolve(project, 'request.py'), 'import secrets\ndef make():\n    password = secrets.token_urlsafe(24)\n    return password\n')
+        for (const name of ['entry.txt', 'guide.txt']) writeFileSync(resolve(project, name), 'first\nprivate-test-marker\n')
+      }
       const agy = new AgyReasoner({ binary: process.execPath, directory: resolve(dir, 'rules'), timeout_ms: 10000,
-        prefix: [resolve('tests/fixtures/agy-planning-read.mjs'), 'secret', project] })
+        prefix: [resolve('tests/fixtures/agy-planning-read.mjs'), scenario, project] })
       agy.runRaw = correction
       return agy.run(role, input, schema, signal, { ...config!, ask_user: undefined }, session, observe)
     },
@@ -68,8 +75,13 @@ it.runIf(process.platform === 'win32')('keeps rejected AGY reads informational i
   h.settings.saveAgent(id, { ...profile, runtime: 'antigravity_cli', model: 'fixture', expected_version: version }, deliveryIdentity())
   const controller = new Orchestrator(h.store, h.engine, finishedWorker, master, h.effects, undefined, h.dispatcher)
   close.push(async () => { try { controller.close(); await h.close() } finally { vi.unstubAllEnvs() } })
-  const { task, grant } = h.prepare([step])
+  const { task, grant, approvals } = h.prepare([step])
   const detail = () => h.engine.taskGroup(task.id, task.owner)
+  return { h, task, grant, approvals, controller, detail, worker, correction, purposes }
+}
+
+it.runIf(process.platform === 'win32')('keeps rejected AGY reads informational in both the blocked notice and the task inbox', async () => {
+  const { h, task, grant, controller, detail, worker, correction, purposes } = blockedAgyNotice('secret')
   h.effects.start()
   await h.effects.idle()
   const blocked = detail()
@@ -93,6 +105,40 @@ it.runIf(process.platform === 'win32')('keeps rejected AGY reads informational i
     expect(readFileSync(resolve(h.directory, purpose, 'prompts.jsonl'), 'utf8').trim().split('\n')).toHaveLength(1)
   }
 }, 25000)
+
+it.runIf(process.platform === 'win32').each(['metering-batch-first', 'metering-batch-result-plain', 'metering-batch-result-control'] as const)(
+  'reports partial AGY reads for a stalled worker with historical attachments and no new batch (%s)', async scenario => {
+  const { h, task, grant, approvals, detail, worker, correction, purposes } = blockedAgyNotice(scenario)
+  const archive = h.store.cluster.attachments
+  const prior = await archive.save({ name: 'previous.txt', data: Buffer.from('private-archive-marker').toString('base64') }, task.owner)
+  archive.bind([prior.id], task.id, task.owner)
+  h.effects.start()
+  await h.effects.idle()
+  const after = detail()
+  expect(purposes).toEqual(['result'])
+  expect(after.task.stage).toBe('waiting_input')
+  expect(after.grant).toEqual(grant)
+  expect(after.approvals).toEqual(approvals)
+  expect(after.task.blocked_items).toHaveLength(1)
+  expect(after.task.blocker).toContain('network timeout')
+  expect(after.task.reply, JSON.stringify(after.events.find(e => e.type === 'orchestrator.notice_failed'))).toContain('工作项仍受阻')
+  expect(after.task.reply).toContain('network timeout')
+  expect(after.task.reply).toContain('核验通过 3 次')
+  expect(after.task.reply).toContain('文件缺失 1 次')
+  expect(after.task.reply?.includes('已核对部分文件')).toBe(scenario === 'metering-batch-result-plain')
+  expect(after.task.reply).not.toContain('resume_stalled')
+  expect(after.task.reply).not.toBe(after.task.blocker)
+  expect(after.events.filter(e => e.type === 'orchestrator.message')).toMatchObject([{ version_impact: 'display', data: { action: null } }])
+  expect(after.events.some(e => e.data.reviewed_assignments || e.type === 'orchestrator.notice_failed')).toBe(false)
+  const messages = h.store.memory.entries.list(task.id).filter(entry => entry.kind === 'agent.reply')
+  expect(messages).toContainEqual(expect.objectContaining({ actor: 'host', content: after.task.reply }))
+  expect(JSON.stringify([after.events, messages])).not.toMatch(/private-test-marker|private-archive-marker|request\.py|gone\.txt|entry\.txt|guide\.txt|token_urlsafe|def make/)
+  expect(archive.list(task.id, task.owner)).toEqual([prior])
+  expect(h.store.tickets.get(task.ticket_ids[0]!)!.assignments).toHaveLength(1)
+  expect(worker).toHaveBeenCalledOnce()
+  expect(correction).not.toHaveBeenCalled()
+  expect(readFileSync(resolve(h.directory, 'result', 'prompts.jsonl'), 'utf8').trim().split('\n')).toHaveLength(1)
+}, 16000)
 
 it('transports a final delivery decision through the real host and a scripted ACP process in the same turn', async () => {
   const h = deliveryHost(finishedWorker)
@@ -186,6 +232,27 @@ it.each(['approve', 'reject'])('keeps a new question in a submitted decision sep
   expect(h.detail().native_requests).toEqual([])
   expect(h.detail().task.grant_id).toBe(before.task.grant_id)
   expect(h.detail().task.stage).toBe('verifying')
+})
+
+it.each(['display', 'execution'] as const)('tracks deferred question scope across %s updates', async impact => {
+  const h = incident(finishedWorker, { async run() { return reply({ reply: '待确认', control: null, questions: [decisionQuestion] }) } })
+  await h.effects.idle()
+  const { task, native_requests } = h.detail(), item = native_requests![0]!
+  task.version++
+  h.store.cluster.groups.save(task)
+  h.store.cluster.events.add({ task_group_id: task.id, type: impact === 'display' ? 'orchestrator.message' : 'execution.paused',
+    version_impact: impact, version: task.version, data: { request_id: 'different-worker' }, at: new Date().toISOString() })
+  const cmd = deliveryIdentity(), answer = () => h.controller.questions.respond(task.id, item.id,
+    { decision: 'reject', expected_version: task.version }, cmd)
+  if (impact === 'display') {
+    expect(h.detail().native_requests?.map(q => q.id)).toContain(item.id)
+    answer(); answer()
+    expect(h.events().filter(e => e.type === 'orchestrator.question_cancelled')).toHaveLength(1)
+  } else {
+    expect(h.detail().native_requests).toEqual([])
+    expect(answer).toThrow()
+    expect(h.events().filter(e => e.type === 'orchestrator.question_expired')).toHaveLength(1)
+  }
 })
 
 it('expires controller questions on cancellation and never resumes a later turn', async () => {
@@ -432,7 +499,8 @@ it.each(['fake timeout', 'cleanup failed', 'approval pending'])('never replays a
       session!.submission!('accepted')
       void session!.request('item/commandExecution/requestApproval', { command: 'echo test' }).catch(() => {})
     }
-    throw new Error(kind === 'cleanup failed' ? '原生进程清理超时，无法确认退出' : 'Codex 启动超时，尚未发送任务。')
+    if (kind === 'cleanup failed') throw new NativeExitUnconfirmed()
+    throw new Error('Codex 启动超时，尚未发送任务。')
   } }, resume)
   await h.effects.idle()
   expect(h.dispatcher.recovery(h.attempt().id)).toMatchObject({ side_effects: 'external_or_unknown' })

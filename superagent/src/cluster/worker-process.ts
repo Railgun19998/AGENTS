@@ -1,13 +1,45 @@
 import type { Store } from '../app/store.ts'
-import type { Ticket } from '../core/model.ts'
+import type { Assignment, Ticket } from '../core/model.ts'
 import type { Repositories } from '../core/ports.ts'
 import { currentTicket } from './continuity.ts'
 import { independentVerification, isApiRuntime, type ClusterEvent, type PlanRevision, type TaskGroup } from './model.ts'
 import { runtimePool } from './runtime-pool.ts'
-import { peerEvidence } from './peer-evidence.ts'
+import { peerEvidence, peerOutcome } from './peer-evidence.ts'
 
 const instanceId = (id: unknown): id is string =>
   typeof id === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)
+
+/** A host-tracked process needs its own release. Adapters without a process lease
+ * still have to match the recorded start and final turn of the returned report. */
+export function reportedProcessSettled(store: Store, ticket: Ticket, attempt: Assignment, unsent?: Assignment) {
+  const native = attempt.native, link = ticket.cluster
+  if (!native || !link) return false
+  const events = store.cluster.events.processHistory?.(link.taskGroupId) ?? []
+  if (unsent && events.some(e => e.data.assignment_id === unsent.id && e.type.startsWith('native.'))) return false
+  const own = events.filter(e => e.data.assignment_id === attempt.id && e.type.startsWith('native.session.'))
+  if (own.some(e => e.data.ticket_id !== ticket.id || e.data.step_id !== link.stepId ||
+      e.data.thread_id !== native.thread_id)) return false
+  const start = own.findLast(e => e.type === 'native.session.started')
+  const turn = own.findLast(e => e.type === 'native.session.turn')
+  if (!start || !turn || start.seq >= turn.seq || turn.data.turn_id !== native.turn_id ||
+      start.data.process_instance !== turn.data.process_instance) return false
+  if (own.every(e => e.data.process_instance === undefined)) return !!unsent && !own.some(e => e.type === 'native.session.released')
+  // One assignment may have used multiple processes. A later release cannot fill an earlier gap.
+  const instances = new Map<string, number>()
+  for (const e of own) {
+    const instance = e.data.process_instance
+    if (!instanceId(instance)) return false
+    if (e.type !== 'native.session.released') instances.set(instance, e.seq)
+    else if (!instances.has(instance)) return false
+  }
+  for (const [instance, last] of instances) {
+    const exits = events.filter(e => e.type === 'native.session.released' && e.data.process_instance === instance)
+    const exit = exits.length === 1 && exits[0]
+    if (!exit || !own.includes(exit) || exit.seq <= last || exit.data.exit_confirmed !== true ||
+        exit.data.runtime !== native.runtime) return false
+  }
+  return true
+}
 
 /** Resolve only the process owned by this work item. Never infer exit from an absent pool entry. */
 export function processEvidence(store: Pick<Store, 'cluster'>, groupId: string, timeline: ClusterEvent[],
@@ -60,7 +92,7 @@ export function verificationProcesses(repo: Repositories, group: TaskGroup, plan
   const events = repo.cluster?.events.processHistory?.(group.id) ?? []
   const proof = peerEvidence(events)
   const questions = new Map(events.filter(e => e.type === 'collaboration.peer_question').map(e => [e.data.question_id, e.seq]))
-  const replies = new Map(events.filter(e => e.type === 'collaboration.peer_reply').map(e => [e.data.question_id, e]))
+  const replies = new Map(events.filter(peerOutcome).map(e => [e.data.question_id, e]))
   type Release = { step_id: string; exit_confirmed: boolean; release_seq?: number; ticket_id?: string
     assignment_id?: string; thread_id?: string; process_instance?: string }
   return targets.flatMap<Release>(({ step, id }) => {
@@ -84,8 +116,19 @@ export function verificationProcesses(repo: Repositories, group: TaskGroup, plan
         // A non-resident child can exit before its audit is flushed, but never before its question.
         const reply = replies.get(d.question_id)
         const evidence = reply && proof(reply, attempt)
-        if (evidence?.audit_seq !== event.seq || evidence.resumption !== 'confirmed') { incomplete = true; continue }
+        if (evidence?.audit_seq !== event.seq || evidence.resumption === 'failed') { incomplete = true; continue }
         lower = questions.get(d.question_id)!
+        // The pool also observes a cold process which fails before session.started.
+        // Each acquisition needs its own exit proof, including earlier startup retries.
+        const ids = d.process_instances
+        if (Array.isArray(ids) && ids.every(instanceId)) {
+          for (const instance of ids) instances.set(instance, Math.max(lower, instances.get(instance) ?? 0))
+          if (d.submission === 'not_sent' && evidence.resumption === 'unknown' &&
+              (d.process_instance === undefined || instanceId(d.process_instance) && ids.includes(d.process_instance)) &&
+              (ids.length ? d.process_state === 'created' || d.process_state === 'resident' : d.process_state === 'none'))
+            continue
+        }
+        if (evidence.resumption !== 'confirmed') { incomplete = true; continue }
       } else if (event.type === 'native.session.started') started = true
       else if (event.type !== 'native.session.turn') continue
       if (!instanceId(d.process_instance) || d.thread_id !== native.thread_id) { incomplete = true; continue }

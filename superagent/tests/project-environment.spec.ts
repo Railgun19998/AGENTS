@@ -2,8 +2,9 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { execFile, execFileSync, spawn } from 'node:child_process'
 import { PassThrough } from 'node:stream'
-import { EventEmitter } from 'node:events'
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { EventEmitter, once } from 'node:events'
+import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { Store } from '../src/app/store.ts'
@@ -12,6 +13,7 @@ import { TaskProjects } from '../src/cluster/projects.ts'
 import { readonlyInvestigation } from '../src/cluster/master-readonly.ts'
 import { environmentCatalog, verifyEnvironment, ProjectEnvironmentSchema } from '../src/cluster/project-environment.ts'
 import { spawnEnvironment, cleanupEnvironmentProcess, condaRuntimeIdentity } from '../src/executor/adapters/environment-process.ts'
+import { ResidentCli } from '../src/executor/adapters/resident-cli.ts'
 import { HarnessTools } from '../src/executor/adapters/dsh-runtime.ts'
 import type { ProjectEnvironment } from '../src/cluster/model.ts'
 
@@ -152,6 +154,39 @@ it.runIf(process.platform === 'win32')('binds ACP diagnostics to the inner Windo
   } finally { await cleanupEnvironmentProcess(launched) }
   expect(condaRuntimeIdentity(launched)).toBeUndefined()
   expect(existsSync(path)).toBe(false)
+})
+for (const [image, script, argument] of [['codex.exe', 'app-server', '--stdio'], ['agy.exe', 'acp', '--sandbox'],
+  ['claude.exe', 'agent', '--print']] as const)
+it.runIf(process.platform === 'win32')('checks the Windows Conda ' + image + ' image and keeps the outer launcher out of recovery', async ({ onTestFinished }) => {
+  const directory = mkdtempSync(join(tmpdir(), 'conda-codex-'))
+  // Windows can retain a short-lived image mapping after the wrapper reports close.
+  onTestFinished(() => rm(directory, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }))
+  // Synthetic stdio peer, no CLI account. Only the outer Conda invocation is replaced.
+  const binary = join(directory, image)
+  copyFileSync(process.execPath, binary)
+  writeFileSync(join(directory, script), 'console.log(process.pid); process.stdin.resume(); setTimeout(() => process.exit(), 10000).unref()')
+  const real = await vi.importActual<typeof import('node:child_process')>('node:child_process')
+  vi.mocked(spawn).mockImplementationOnce(((_exe: string, args: string[]) =>
+    real.spawn(process.execPath, args.slice(5), { cwd: directory, windowsHide: true })) as typeof spawn)
+  const launched = spawnEnvironment(binary, [script, argument], { cwd: directory },
+    { kind: 'conda', executable: process.execPath, prefix: directory })
+  const closed = once(launched, 'close')
+  try {
+    const cli = new ResidentCli(launched, undefined, false)
+    const [line] = await once(cli.lines, 'line')
+    expect(cli.recoveryPid).toBeUndefined()
+    expect(cli.wrappedRecoveryPid()).toBe(Number(line))
+    expect(Number(line)).not.toBe(launched.pid)
+    const args = vi.mocked(spawn).mock.calls[0]![1]!
+    const path = join(dirname(args[5]!), 'runtime.json')
+    const identity = JSON.parse(readFileSync(path, 'utf8'))
+    writeFileSync(path, JSON.stringify({ ...identity, pid: process.pid }))
+    expect(cli.wrappedRecoveryPid()).toBeUndefined()
+  } finally {
+    launched.stdin.end()
+    await closed
+    await cleanupEnvironmentProcess(launched)
+  }
 })
 it('launches native processes through Conda or Docker with argument boundaries and owns Docker cleanup', async () => {
   const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() })

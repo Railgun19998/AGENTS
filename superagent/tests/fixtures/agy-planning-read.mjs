@@ -31,9 +31,10 @@ const external = resolve(base, 'outside.txt')
 const long = scenario === 'wide' || scenario.startsWith('parallel')
 const doubleLimit = scenario.startsWith('parallel-double-')
 const noFinal = scenario === 'no-final' || scenario.startsWith('parallel-limit-')
-const path = scenario === 'outside' ? external : join(project, long ? 'guide.txt' :
+const deniedBatch = scenario.startsWith('denied-batch')
+const path = scenario === 'outside' || scenario === 'outside-batch' ? external : join(project, long ? 'guide.txt' : deniedBatch ? 'notes.txt' :
   ({ secret: 'notes.txt', 'failed-location': 'notes.txt', 'denied-completion': 'notes.txt',
-    'dynamic-python': 'request.py', binary: 'bytes.txt', missing: 'gone.txt', 'denied-batch': 'notes.txt',
+    'dynamic-python': 'request.py', binary: 'bytes.txt', missing: 'gone.txt',
     'boundary-secret': 'notes.txt', hardlink: 'alias.txt', linked: 'linked/outside.txt' })[scenario] ?? 'entry.txt')
 const location = path => [{ path: '/' + path.replaceAll('\\', '/') }]
 function read(toolCallId, Path, StartLine, EndLine) {
@@ -45,16 +46,25 @@ const unexpected = { name: 'run_command', kind: 'execute', toolCallId: 'command-
   rawInput: { CommandLine: "Get-Content -LiteralPath '" + path + "'", WaitMsBeforeAsync: 1000, toolSummary: 'read sample' } }
 const calls = [tool]
 const sensitivePlan = scenario.startsWith('sensitive-plan-')
+const abortOnReject = scenario.startsWith('metering-batch-abort-')
+if (scenario.startsWith('metering-batch')) {
+  calls.length = 0
+  const refused = scenario === 'metering-batch-abort-sensitive' ? 'notes.txt' : 'gone.txt'
+  for (const name of ['request.py', 'entry.txt', refused, 'guide.txt'])
+    calls.push(read('read-' + (calls.length + 1), join(project, name), 2, 2))
+}
 if (sensitivePlan) {
   // 18 completed, three interrupted siblings, one content refusal and one
-  // pending permission cancelled by the host in the same group.
+  // sibling cancelled by the CLI after a one-shot approval.
   for (let i = 2; i <= 23; i++)
     calls.push(read('read-' + i, i === 22 ? join(project, 'notes.txt') : path, 2, 2))
 }
 if (scenario === 'mixed-python') {
   for (let i=2; i<=18; i++) calls.push(read('read-' + i, i===14 ? join(project,'request.py') : path, 2, 2))
 }
-if (scenario.startsWith('parallel') || scenario === 'denied-batch') calls.push(read('read-2', join(project, 'entry.txt'), 2, 2))
+if (scenario.startsWith('parallel') || deniedBatch || scenario === 'outside-batch')
+  calls.push(read('read-2', join(project, 'entry.txt'), 2, 2))
+if (scenario === 'denied-batch-duplicate') calls.push(read('read-3', path, 1, 1))
 if (scenario === 'million') {
   calls.length = 0
   for (let i=0; i<15; i++) calls.push(read('read-' + (i+1), path, i*300+1, (i+1)*300))
@@ -77,8 +87,17 @@ function begin(group, offset) {
     update({ ...call, sessionUpdate: 'tool_call', status: 'in_progress' })
     update({ sessionUpdate: 'tool_call_update', toolCallId: call.toolCallId, status: 'pending' })
   }
-  for (const [i, call] of group.entries()) {
+  if (scenario === 'metering-batch-end-before-refusal') {
+    permission(offset + 2, { ...group[2], status: 'pending' })
+    send({ id: prompt, result: { stopReason: 'end_turn' } })
+    return
+  }
+  const order = abortOnReject ? [0, 2, 1, 3] : scenario.startsWith('metering-batch-first') ? [2, 0, 1, 3]
+    : scenario === 'denied-batch-duplicate' ? [0, 2, 1] : group.keys()
+  for (const i of order) {
+    const call = group[i]
     if (scenario === 'mixed-python' && i >= 14) continue
+    if (scenario === 'denied-batch-late' && i === 1) continue
     if (scenario === 'no-permission') {
       complete(call, 'forged text')
       finish('read-completed')
@@ -98,7 +117,16 @@ function failed(call) {
     rawOutput: text, content: [{ type: 'content', content: { type: 'text', text } }] })
 }
 function finish(marker) {
-  update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify({ marker }) } })
+  const extra = {
+    'metering-batch-result-control': { control: { action: 'resume_stalled' } },
+    'metering-batch-result-action': { action: 'read_memory' },
+    'metering-batch-result-question': { questions: [{ id: 'ask', text: '继续？' }] },
+    'metering-batch-result-forward': { forward: { ticket_id: 'unused' } },
+  }
+  const output = scenario.startsWith('metering-batch-result')
+    ? { response: { reply: '已核对部分文件', questions: [], ...extra[scenario] } } : { marker }
+  const text = JSON.stringify(output).slice(scenario === 'metering-batch-result-early' ? 1 : 0)
+  update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
   send({ id: prompt, result: { stopReason: 'end_turn' } })
 }
 function proposal(end = true) {
@@ -197,6 +225,24 @@ for await (const line of createInterface({ input: process.stdin })) {
       writeFileSync(join(base, id === 100 ? 'permission.txt' : 'permission-'+(id-99)+'.txt'), option ?? 'cancelled', { flag: 'wx' })
       if (option === 'once') update({ sessionUpdate: 'tool_call_update', toolCallId: current.toolCallId, status: 'in_progress' })
       permits.set(current, option)
+      if (abortOnReject) {
+        // AGY 1.6.4 stops outstanding siblings as soon as it sees reject_once.
+        // A permitted read can finish independently before other decisions arrive.
+        appendFileSync(join(base, 'batch-replies.jsonl'), JSON.stringify({ id, option }) + '\n')
+        if (option === 'once' && !permits.has(calls[2])) {
+          const { Path, StartLine } = current.rawInput
+          complete(current, readFileSync(Path, 'utf8').split('\n')[StartLine - 1])
+        } else failed(current)
+        if (permits.size === calls.length) finish('denied')
+        continue
+      }
+      if (scenario === 'denied-batch-late' && id === 100) {
+        assert.equal(option, 'reject')
+        const late = read('read-3', join(project, 'entry.txt'), 1, 1)
+        calls.push(late)
+        begin([late], 102)
+        permission(101, { ...calls[1], status: 'pending' })
+      }
       if (scenario === 'million' || scenario === 'budget') {
         assert.equal(option,'once')
         const { Path, StartLine, EndLine } = current.rawInput
@@ -212,11 +258,14 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (permits.size !== (scenario === 'mixed-python' ? 14 : calls.length)) continue
       if (sensitivePlan) {
         const refusal = scenario === 'sensitive-plan-no-reject' ? undefined : 'reject'
-        assert.deepEqual([...permits.values()], [...Array(21).fill('once'), refusal, refusal])
+        const sibling = scenario === 'sensitive-plan-stale' ? 'reject' : refusal ? 'once' : undefined
+        assert.deepEqual(calls.map(c => permits.get(c)), [...Array(21).fill('once'), refusal, sibling])
         for (const c of calls.slice(0,18))
-          complete(c, scenario === 'sensitive-plan-forged' ? 'unverified' : readFileSync(c.rawInput.Path,'utf8').split('\n')[1])
+          complete(c, scenario === 'sensitive-plan-forged' || scenario === 'sensitive-plan-one-forged' && c === tool
+            ? 'unverified' : readFileSync(c.rawInput.Path,'utf8').split('\n')[1])
         for (const c of calls.slice(18,21)) failed(c)
-        failed(calls[22])
+        if (sibling === 'once') update({ sessionUpdate: 'tool_call_update', toolCallId: calls[22].toolCallId, status: 'cancelled' })
+        else failed(calls[22])
         if (scenario === 'sensitive-plan-cancelled') update({ sessionUpdate: 'tool_call_update', toolCallId: calls[21].toolCallId, status: 'cancelled' })
         else if (scenario !== 'sensitive-plan-missing' && scenario !== 'sensitive-plan-late') failed(calls[21])
         if (scenario === 'sensitive-plan-direct') proposal()
@@ -235,6 +284,9 @@ for await (const line of createInterface({ input: process.stdin })) {
         // The second request can finish before the first in the same model step.
         for (const call of calls.toReversed()) {
           const { Path, StartLine, EndLine } = call.rawInput
+          // A syntactically valid answer can straddle the last receipt.
+          if (scenario === 'metering-batch-result-early' && call === calls[0])
+            update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '{' } })
           if (scenario === 'mixed-python' && !permits.has(call)) {
             update({ sessionUpdate: 'tool_call_update', toolCallId: call.toolCallId, status: 'cancelled',
               locations: location(Path), rawOutput: 'Aborted group: '+Path })
@@ -245,12 +297,14 @@ for await (const line of createInterface({ input: process.stdin })) {
             else failed(call)
             continue
           }
+          if (scenario === 'denied-batch-incomplete') continue
           const text = readFileSync(Path, 'utf8').split('\n').slice(StartLine - 1, EndLine).join('\n')
           if (Path === path && long) {
             assert.equal(text.length, 8594)
             assert.equal(text.split('\n').length, 105)
           }
-          complete(call, scenario === 'truncated' ? text.slice(0, 3) : scenario === 'forged' ? 'wrong text' : text)
+          complete(call, scenario === 'truncated' ? text.slice(0, 3)
+            : scenario === 'forged' || scenario === 'denied-batch-unverified' ? 'wrong text' : text)
         }
         if (doubleLimit) begin(excess,130)
         else if (noFinal) send({ id: prompt, result: { stopReason: 'end_turn' } })

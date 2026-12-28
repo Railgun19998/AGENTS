@@ -16,6 +16,10 @@ const id = (value: unknown): value is string => typeof value === 'string' && !!v
 const instance = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
 const participants = ['ticket_id', 'assignment_id', 'agent_id', 'step_id']
 
+/** Delivery back to the asker is independent from the answering worker's outcome. */
+export const peerOutcome = (event: ClusterEvent) => event.type === 'collaboration.peer_reply' ||
+  event.type === 'collaboration.peer_unavailable' && event.data.phase !== 'return'
+
 function matchesRoute(q: ClusterEvent['data'], r: ClusterEvent['data'], unavailable: boolean) {
   // A successful reply reverses the route. An unavailable notice is sent on the questioner's behalf.
   if (!id(q.plan_id) || q.plan_id !== r.plan_id || q.ticket_id === q.recipient_ticket_id ||
@@ -40,7 +44,8 @@ export function peerEvidence(events: ClusterEvent[]) {
       if (id(event.data.turn_id)) for (const key of turnKeys(event)) turns.set(key, (turns.get(key) ?? 0) + 1)
       if (event.type === 'native.session.turn') continue
     }
-    if (!id(event.data.question_id) || event.type !== 'native.peer_audit' && !event.type.startsWith('collaboration.peer_')) continue
+    if (!id(event.data.question_id) || event.type !== 'native.peer_audit' &&
+        event.type !== 'collaboration.peer_question' && !peerOutcome(event)) continue
     const key = exchangeKey(event)
     const rows = exchanges.get(key)
     if (rows) rows.push(event)
@@ -73,6 +78,12 @@ export function peerEvidence(events: ClusterEvent[]) {
     // A mismatch may abort before a turn ever starts. No answer or process data is then attributable.
     if (a.resumption === 'failed' || a.thread_id !== native.thread_id)
       return { resumption: 'failed', session_action: 'unknown', audit_seq: audit.seq }
+    // A validated attempt with no submitted turn is evidence for process accounting
+    // only. It cannot prove that an answer was received or the session resumed.
+    if (unavailable && a.submission === 'not_sent' && a.turn_id === undefined && a.complete === true &&
+        a.unresolved === false && a.partial === false && a.observed_changes === 0 &&
+        a.original_turn_id === native.turn_id && a.plan_id === q.plan_id)
+      return { ...unknown, audit_seq: audit.seq }
     // "partial" concerns file observation, not whether the native turn was confirmed.
     if (unavailable || a.complete !== true || a.unresolved !== false || !id(a.turn_id) ||
       a.resumption !== undefined && a.resumption !== 'confirmed' || a.turn_id === native.turn_id ||

@@ -53,6 +53,7 @@ it('routes only the first post-steer reply outside and returns subsequent Codex 
   const progressEvents = h.engine.taskGroup(d.task.id, 'local-owner').events.filter(event => event.type === 'collaboration.progress')
   expect(progressEvents.filter(event => event.data.kind === 'native_message').map(event => event.data.text)).toEqual(['正在比对数据。'])
   expect(progressEvents.filter(event => event.data.kind === 'progress').map(event => event.data.text)).toEqual(['继续执行后续校验。'])
+  expect(progressEvents.every(event => !event.data.assistant_text)).toBe(true)
 })
 
 it('steers the same owned Codex process once across concurrent HTTP retries and completes the original attempt', async () => {

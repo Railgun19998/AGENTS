@@ -1,6 +1,16 @@
 import { expect, it } from 'vitest'
-import { agyProfile, agyTools } from '../src/executor/adapters/agy-tool-policy.ts'
+import { agyBackgroundInstructions, agyProfile, agyTools } from '../src/executor/adapters/agy-tool-policy.ts'
 import { delegationTool } from '../src/executor/adapters/single-agent.ts'
+
+it('limits background cleanup advice to AGY sessions allowed to manage their own commands', () => {
+  const scope = { read_only: false, network_access: false, formal_worker: true } as const
+  const text = agyBackgroundInstructions(scope)
+  for (const part of ['当前会话中由自己启动', '主动终止', '等待完成并核实结果', '不得误停用户或其他 Agent', '状态不明'])
+    expect(text).toContain(part)
+  expect(agyBackgroundInstructions({ ...scope, read_only: true })).toBe('')
+  expect(agyBackgroundInstructions({ ...scope, purpose: 'master_readonly' })).toBe('')
+  expect(agyBackgroundInstructions({ ...scope, peer_answer: true })).toBe('')
+})
 
 it.each([false, true])('keeps chat tools independent of delegation, network=%s', network_access => {
   const tools = agyTools({ read_only: false, network_access })

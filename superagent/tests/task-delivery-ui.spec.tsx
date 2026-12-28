@@ -407,6 +407,20 @@ it('distinguishes a fresh same-plan session request from a confirmed native cont
   expect(status).not.toMatch(/已确认续接|已启动|已通过原授权校验并提交恢复/)
   expect(posts).toEqual([])
 })
+it.each(['legacy', 'typed', 'unknown'] as const)('uses the same AGY resend gate on the button and the API (%s)', async kind => {
+  const id = detail.task.id, messageId = crypto.randomUUID()
+  const message = { id: messageId, task_id: id, actor: 'local-owner', text: '测试消息', state: 'failed', created_at: new Date().toISOString(),
+    error: kind === 'typed' ? 'startup timeout' : '总控模型调用失败。原生 AGY 启动超时，未发送本轮内容。',
+    ...(kind !== 'legacy' && { submission: { runtime: 'antigravity_cli', stage: 'startup_timeout', state: kind === 'typed' ? 'not_sent' : 'unknown' } }) }
+  h.store.cluster.events.add({ task_group_id: id, at: new Date().toISOString(), version: detail.task.version, type: 'conversation.failed', data: message })
+  await act(async () => root.render(<PanelProvider loadState={false} t={((key: string) => key) as T}><TaskConversation id={id} chatOnly /></PanelProvider>))
+  await flush()
+  expect(container.textContent?.includes('重新发送')).toBe(kind !== 'unknown')
+  const retry = () => h.orchestrator.resendMessage(id, messageId, { actor: 'local-owner', idempotency_key: crypto.randomUUID() })
+  if (kind === 'unknown') expect(retry).toThrow('状态已变更')
+  else expect(retry().text).toBe(message.text)
+})
+
 it('retires only settled AGY notices and resends the failed task message once', async () => {
   const id = detail.task.id, messageId = crypto.randomUUID()
   const add = (type: string, data: Record<string, unknown>) => h.store.cluster.events.add({ task_group_id: id,

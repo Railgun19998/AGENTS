@@ -16,7 +16,7 @@ import { BeforePromptFailure, BeforePromptTimeout, NativeProviderFailure, Native
 import { accessDenied, agyModelDecision, agyModelFailure, agyModelLogEvidence, agyProfileEvidence, agyProfileFallback, agyStartupModelEvidence,
   agyStartupProfile, authenticationFailed, isAgyConfigDisconnect, quotaExceeded, rateLimited, type AgyModelFailure } from './agy-startup-log.ts'
 import { acquireAgyRules, type RuleLease } from './agy-rule-cache.ts'
-import { AgyProfileError, agyCanAsk, agyFormCapability, agyProfile, agyScopedProfile, agyTools } from './agy-tool-policy.ts'
+import { AgyProfileError, agyBackgroundInstructions, agyCanAsk, agyFormCapability, agyProfile, agyScopedProfile, agyTools } from './agy-tool-policy.ts'
 import { agyForm } from './agy-elicitation.ts'
 import { projectFileOperation } from '../../cluster/investigation-tools.ts'
 import { investigationServer, openInvestigationMcp } from './investigation-mcp.ts'
@@ -63,7 +63,7 @@ const startupEvents = channel('agents.agy.startup')
 const lifecycleEvents = channel('agents.agy.lifecycle')
 /** Only pre-prompt setup checks can issue this. CLI output cannot authorize replay. */
 class RetryableStartup extends Error {
-  constructor(message: string, readonly thread: string) { super(message) }
+  constructor(message: string, readonly thread: string, readonly timeout = false) { super(message) }
 }
 /** Classify only after the failed transport has closed and its buffered log has been flushed. */
 class ModelSetupRejection extends Error {
@@ -130,6 +130,24 @@ function guidedOutput(text: string, schema: Record<string, unknown>, accepted: n
   return !depth && reports.length > 1 ? reports.at(-1) : text
 }
 
+/** Some ACP versions return a single assistant message for a reply and the
+ * following report. Only consider a complete, separate JSON document at the
+ * native end. Never extract examples, actions, a partial object or a JSON field. */
+function workerMessage(text: string, schema: Record<string, unknown>) {
+  const start = text.indexOf('{')
+  if (start < 0) return
+  const prefix = text.slice(0, start), reply = prefix.trim(), report = text.slice(start).trimEnd()
+  if (reply && (!/\n[ \t]*$/.test(prefix) || !nativeMessageText(reply) || /[`~{}]|^["@>]|[：:]$/u.test(reply))) return
+  try {
+    const raw = JSON.parse(report)
+    const body = raw.response ?? raw
+    if (!['ready', 'blocked', 'failed'].includes(body.state) || typeof body.summary !== 'string'
+      || 'action' in raw || 'action' in body || 'control' in body || 'message' in body) return
+    new OutputFormat(schema).read(report)
+    return { reply, report }
+  } catch { return }
+}
+
 // The host envelope also accepts actions (history, snapshots, ...). A plan
 // completed after a refusal must not dispatch any such follow-up operation.
 function finalPlan(text: string, schema: Record<string, unknown>) {
@@ -139,6 +157,23 @@ function finalPlan(text: string, schema: Record<string, unknown>) {
     const body = 'response' in output ? output.response : output
     if (body && typeof body === 'object' && !('action' in body) && 'steps' in body && Array.isArray(body.steps)) return output
   } catch { /* An invalid reply cannot replace the original refusal or enter format repair. */ }
+}
+
+/** The original turn may already include a read-only conclusion. Inspect one
+ * complete JSON document, never a repair or an executable envelope branch. */
+function readOnlyConclusion(text: string, schema: Record<string, unknown>): string | undefined {
+  try {
+    const raw = JSON.parse(text)
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return
+    if ('response' in raw && Object.keys(raw).some(k => k !== 'response' &&
+        !(k === 'attachment_notes' && Array.isArray(raw[k]) && !raw[k].length))) return
+    const body = 'response' in raw ? raw.response : raw
+    if (!body || typeof body.reply !== 'string' || !body.reply.trim() || !Array.isArray(body.questions) ||
+        body.questions.length || Object.keys(body).some(k => k !== 'reply' && k !== 'questions' &&
+          !(k === 'control' && body.control === null))) return
+    new OutputFormat(schema).read(raw)
+    return body.reply.trim()
+  } catch { return }
 }
 
 export async function agyNative(input: string, schema: Record<string, unknown>, signal: AbortSignal,
@@ -193,7 +228,10 @@ export async function agyNative(input: string, schema: Record<string, unknown>, 
       }
       // Keep the established timeout/incomplete-mode policy separate from model disconnects.
       if (!(error instanceof RetryableStartup) || attempt !== 1 || signal.aborted || options.tool_free
-        || deadline - performance.now() < 1000) throw error
+        || deadline - performance.now() < 1000) {
+        if (error instanceof RetryableStartup && error.timeout) throw new BeforePromptTimeout(error.message, attempt > 1)
+        throw error
+      }
       if (error.thread) session = { ...session, resumed_thread: error.thread }
       reportProgress(configuration, { kind: 'progress', state: 'completed',
         text: error.message + ' 已关闭上次进程，准备重试一次。' })
@@ -211,8 +249,12 @@ async function attemptNative(input: string, schema: Record<string, unknown>, sig
     throw new AgyProfileError('AGY 只读调查权限配置冲突。', '只读调查权限配置冲突')
   const baseInstructions = options.tool_free || options.instructions?.startsWith(NATIVE_SAFETY_INSTRUCTIONS)
     ? options.instructions ?? NATIVE_SAFETY_INSTRUCTIONS : [NATIVE_SAFETY_INSTRUCTIONS, options.instructions].filter(Boolean).join('\n\n')
-  const instructions = !options.tool_free && agyFormCapability(session, configuration)
-    ? baseInstructions + '\n若需用户决定，可用 ask_question。成员答疑期间禁止向用户提问。禁止索取凭据，回答不能替代审批或扩大授权。' : baseInstructions
+  const background = options.tool_free ? '' : agyBackgroundInstructions(session, configuration)
+  // A peer continuation shares the producer's ACP rules, but not its reporting duties.
+  if (session.formal_worker && background) input = background + '\n\n' + input
+  const instructions = options.tool_free ? baseInstructions : [baseInstructions,
+    agyFormCapability(session, configuration) && '若需用户决定，可用 ask_question。成员答疑期间禁止向用户提问。禁止索取凭据，回答不能替代审批或扩大授权。',
+    !session.formal_worker && background].filter(Boolean).join('\n')
   let transferred = false
   let pinned: (RuleLease & { profile?: string }) | undefined
   if (session.investigation_tools?.definitions.some(t => projectFileOperation(t.name)) ||
@@ -304,7 +346,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
   const outputSource: { thread_id?: string; message_id?: string } = {}
   let visible = outputParser(configuration, outputSource)
   let failure: Error | undefined, denied = false, denialSummary = '', denialReason = '', configOptions: any[] = []
-  let unsafeToFinish = false, finishingPlan = false
+  let unsafeToFinish = false, finishingPlan = false, answerBeforeReceipts = false
   let contextWindow: number | undefined, lastContextTokens: number | undefined
   const pending = new Map<number, { method: string; resolve(value: any): void; reject(error: Error): void }>()
   let acceptingGuidance = false, primaryPromptId = -1, primaryEnded = false, guidanceCount = 0, acceptedGuidance = 0, pendingGuidanceReplies = 0
@@ -325,16 +367,19 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
     if (lifecycleEvents.hasSubscribers) lifecycleEvents.publish(data)
     console.info('[agy.lifecycle] ' + JSON.stringify(data))
   }
-  let guidedSegment = false, hadNativeMessage = false
+  // A plan or revision is a proposal for host validation and user approval.
+  // A worker/verifier result can advance work, so it must cover the latest steer.
+  const planning = configuration?.prompt_purpose === 'plan' && configuration.mode === 'plan'
+    && !configuration.visible_output && !configuration.auxiliary_instruction && !session.formal_worker && !session.peer_answer
+  let guidedSegment = false, segmentGuidance = 0, hadNativeMessage = false, priorResult: string | undefined
+  let primaryBoundary: 'result' | 'reply' | undefined
   const completedMessages = new Set<string>()
   const publishSegment = (text: string) => {
     if (messageId && completedMessages.has(messageId)) return
     if (messageId) completedMessages.add(messageId)
     const kind = reportAssistantText(configuration, guidedSegment, text, thread, messageId)
-    if (kind === 'native_message') {
-      hadNativeMessage = true
-      pendingGuidanceReplies = Math.max(0, pendingGuidanceReplies - 1)
-    }
+    if (kind && !configuration?.visible_output) hadNativeMessage = true
+    if (kind === 'native_message') pendingGuidanceReplies = Math.max(0, pendingGuidanceReplies - 1)
   }
   const toolProgress = new Map<string, { status?: string; content?: string; output?: string }>()
   const permissions = new Set<string | number>(), tools = new Map<string, Record<string, any>>()
@@ -372,6 +417,34 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
       || /^⚠\uFE0F?\s*[^\r\n]*(?:network issue|connecting to the server|connection reset|TLS handshake timeout|bad record mac|ECONNRESET|ETIMEDOUT|EOF)\b/i.test(trimmed)
       || /^⚠\uFE0F?\s*(?:网络连接(?:异常|中断|断开)|连接服务器时出现网络问题)/.test(trimmed)
   }
+  const throttled = (text: string) => /^\s*(?:⚠\uFE0F?\s*)?(?:Rate limit exceeded|Too many requests|请求频率过高|请求过于频繁)(?:[.!:。！：]|$)/i.test(text)
+  const plainReply = (text: string) => !configuration?.visible_output && nativeMessageText(text)
+    && !/^\s*"/.test(text) && !agyQuotaNotice(text) && !throttled(text) && !upstreamNetworkError(text)
+  const workerOutput = (text: string) => session.formal_worker && !session.peer_answer && !configuration?.visible_output
+    ? workerMessage(text, schema) : undefined
+  const planOutput = (text: string) => planning && text.trimStart().startsWith('{') && finalPlan(text, schema)
+  const splitReport = (text: string) => {
+    const separate = reportEnded && workerOutput(text)
+    return separate && separate.reply && plainReply(separate.reply) ? separate : undefined
+  }
+  const finishMessage = (text: string) => {
+    // Only a complete message can become a candidate. Keep the original envelope
+    // intact for normal validation, including attachment notes and revision fields.
+    if (planOutput(text)) {
+      priorResult = text
+      publishSegment('')
+      return
+    }
+    const parts = workerOutput(text)
+    if (parts && (!parts.reply || plainReply(parts.reply))) {
+      // A steer may have arrived after this message began, before its ID changed.
+      priorResult = segmentGuidance === guidanceCount ? parts.report : undefined
+      publishSegment(parts.reply)
+    } else {
+      if (!plainReply(text)) priorResult = undefined
+      publishSegment(text)
+    }
+  }
   const fail = (message: string | Error, reason = prompting ? 'protocol_error' : 'startup_failure') => {
     if (terminal) return
     closeReason = reason
@@ -385,6 +458,19 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
   const send = (message: unknown) => {
     if (!terminal && !signal.aborted) child.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message as object }) + '\n',
       error => { if (error) fail('原生 AGY 输入连接断开。') })
+  }
+  // AGY 1.6.4 may abort all outstanding reads on receiving reject_once.
+  // Record the refusal immediately. Hold only its negative RPC response until
+  // the already registered siblings finish, with one deadline for the batch.
+  const deferredRejects = new Map<string, { id: string | number; optionId: string }>()
+  let rejectionTimer: NodeJS.Timeout | undefined
+  let rejectionWindowClosed = false
+  const flushRejects = () => {
+    clearTimeout(rejectionTimer)
+    rejectionWindowClosed = true
+    for (const { id, optionId } of deferredRejects.values())
+      send({ id, result: { outcome: { outcome: 'selected', optionId } } })
+    deferredRejects.clear()
   }
   const requestRpc = (method: string, params: unknown, resolve: (value: any) => void, reject: (error: Error) => void) => {
     if (terminal) { reject(failure ?? new Error('原生 AGY 会话已结束。')); return }
@@ -436,9 +522,11 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
   // Both an ordinary tool and a standalone ACP question can follow a text preamble with no messageId.
   const beginTool = () => {
     reportThoughtBoundary(configuration)
+    primaryBoundary = undefined
     latestIsAnswer = false
     try {
-      publishSegment(visible?.finish() ?? answer)
+      finishMessage(visible?.finish() ?? answer)
+      priorResult = undefined
       visible = outputParser(configuration, outputSource)
     } catch { fail('AGY 中间输出尚未完整结束。'); return false }
     answer = ''; messageId = ''
@@ -472,7 +560,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
     try { message = JSON.parse(line) } catch { fail('原生 AGY 返回无效协议数据。'); return }
     if (!message || message.jsonrpc !== '2.0') { fail('原生 AGY 返回无效协议数据。'); return }
     if (message.id !== undefined && message.method) {
-      if (toolsSealed()) {
+      if (toolsSealed() || denied && reads && message.method !== 'session/request_permission') {
         send({ id: message.id, error: { code: -32601, message: 'No tools or questions during finalization' } })
         fail(policyFailure()); return
       }
@@ -568,6 +656,13 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
               tool: toolName, kind: tool.kind, ...details, reason })
           }
         }
+        if (!accepted && reject && !unsafeToFinish && !rejectionWindowClosed && reads?.pendingSiblings() &&
+            reads.denial(tool.toolCallId)) {
+          deferredRejects.set(tool.toolCallId, { id: message.id, optionId: reject.optionId })
+          rejectionTimer ??= setTimeout(flushRejects, Math.min(600, idleMs / 3))
+          return
+        }
+        if (deferredRejects.size && (unsafeToFinish || !reads?.pendingSiblings())) flushRejects()
         const option = accepted ? once : reject
         send({ id: message.id, result: { outcome: option ? { outcome: 'selected', optionId: option.optionId } : { outcome: 'cancelled' } } })
       }
@@ -581,11 +676,15 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
       if (session.peer_answer) { respond(false, '答疑不接受操作审批。'); return }
       if (reading) {
         try {
-          const accepted = reads.permit(tool, denied ? 'cancelled' : once ? 'once' : 'unavailable')
+          // Keep the refusal terminal for actions. Only independent reads
+          // already registered before an isolated file denial can still apply.
+          const stop = denied && (unsafeToFinish || !reads.independent(tool.toolCallId))
+          const accepted = reads.permit(tool, stop ? 'cancelled' : once ? 'once' : 'unavailable')
           respond(accepted, once ? readReasons[reads.denial(tool.toolCallId)?.reason ?? 'unknown'] : noOnce)
         } catch (error) { respond(false, '本次原生读取与申请不一致。'); rejectReceipt(tool, true, error) }
         return
       }
+      if (denied && reads) { respond(false, '本轮读取已受限，未授予新的工具权限。'); return }
       if (controlled(tool)) {
         respond(!!mcp?.listed && !!receipts?.permits(tool), '本次只读调查仅允许登记的受管工具。'); return
       }
@@ -606,10 +705,26 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
       const request = pending.get(message.id)
       if (!request) return
       if (request.method === 'session/prompt' && pending.size === 1 && asking) { fail('原生 AGY 在用户回答前提前结束，未接收结果。'); return }
-      if (request.method === 'session/prompt' && pending.size === 1 && approvals) { fail('原生 AGY 在权限审批答复前提前结束，未接收结果。', 'approval_incomplete'); return }
-      pending.delete(message.id)
+      if (request.method === 'session/prompt' && (pending.size === 1 && approvals || deferredRejects.size)) { fail('原生 AGY 在权限审批答复前提前结束，未接收结果。', 'approval_incomplete'); return }
       if (request.method === 'session/prompt' && !message.error && message.result?.stopReason === 'end_turn'
-        && (message.result.sessionId === undefined || message.result.sessionId === thread)) reportEnded = latestIsAnswer
+        && (message.result.sessionId === undefined || message.result.sessionId === thread)) {
+        reportEnded = latestIsAnswer
+        // The primary end can precede a further generation. A steering RPC
+        // alone may arrive between two text deltas and cannot split them.
+        if (message.id === primaryPromptId && pending.size > 1 && !denied) {
+          if (plainReply(answer)) {
+            try { publishSegment(answer) }
+            catch { fail('AGY 中间输出无法保存，已停止调用。'); return }
+            answer = ''; messageId = ''; latestIsAnswer = false; reportEnded = false
+            primaryBoundary = 'reply'
+          } else if (!messageId && (planOutput(answer) || workerOutput(answer))) {
+            // Without IDs defer the split until a new message actually starts.
+            // A lone receipt must leave the original report intact.
+            primaryBoundary = 'result'
+          }
+        }
+      }
+      pending.delete(message.id)
       if (message.id === primaryPromptId) {
         primaryEnded = true
         if (!message.error && message.result?.stopReason === 'end_turn')
@@ -693,6 +808,8 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
       if (typeof update?.toolCallId === 'string') unavailable.add(update.toolCallId)
       return // Loading a session replays history; it is not this turn's answer.
     }
+    if (update?.sessionUpdate === 'agent_message_chunk' &&
+      (!generationOpen() || completedMessages.has(update.messageId))) return
     if (['agent_message_chunk', 'agent_thought_chunk', 'tool_call'].includes(update?.sessionUpdate)) session.submission?.('accepted')
     if (['tool_call', 'tool_call_update'].includes(update?.sessionUpdate) &&
       (update.name === 'ask_question' || askCalls.has(update.toolCallId))) {
@@ -725,14 +842,19 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
     if (update?.sessionUpdate === 'agent_thought_chunk' && update.content?.type === 'text') {
       reportProgress(configuration, { kind: 'thinking', text: update.content.text, thread_id: thread, message_id: update.messageId })
     } else if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
+      if (session.on_read_gap && reads && !reads.complete() && update.content.text.trim()) answerBeforeReceipts = true
       reportThoughtBoundary(configuration)
       try {
-        if (update.messageId && messageId && update.messageId !== messageId) {
+        if (primaryBoundary === 'result' || update.messageId && messageId && update.messageId !== messageId) {
           const text = visible?.finish() ?? answer
-          publishSegment(text)
+          finishMessage(text)
           visible = outputParser(configuration, outputSource); answer = ''
         }
-        if (!answer) guidedSegment = pendingGuidanceReplies > 0
+        primaryBoundary = undefined
+        if (!answer) {
+          guidedSegment = pendingGuidanceReplies > 0
+          segmentGuidance = guidanceCount
+        }
         outputSource.thread_id = thread; outputSource.message_id = update.messageId
         configuration?.on_runtime_text?.({ type: 'delta', thread_id: thread, message_id: update.messageId, text: update.content.text })
         visible?.push(update.content.text)
@@ -759,6 +881,9 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
       let data: Record<string, unknown>
       if (reads && (merged.name === 'read_file' || reads.owns(merged.toolCallId))) {
         if (previous && previous.name !== merged.name) { rejectReceipt(merged, true); return }
+        if (deferredRejects.has(merged.toolCallId) && ['completed', 'failed', 'cancelled'].includes(merged.status)) {
+          rejectReceipt(merged, true); return
+        }
         try {
           const verified = reads.frame({ ...merged, rawOutput: update.rawOutput })
           data = agyToolFields(merged, thread, turnId)
@@ -791,6 +916,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
         tools.set(update.toolCallId, managed || merged.name === 'read_file' ? metadata : merged)
       }
       record('native.tool', data)
+      if (deferredRejects.size && !reads?.pendingSiblings()) flushRejects()
     }
   })
   const onAbort = () => fail('原生调用已取消。', signal.reason instanceof ExecutionTimeout ? signal.reason.phase + '_timeout'
@@ -823,7 +949,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
     const history = [...stages, stage + ' ' + Math.round(performance.now() - since) + 'ms']
     const message = '原生 AGY 启动超时，未发送本轮内容。第 ' + attempt + ' 次，等待 ' + stage
       + '，共 ' + Math.round(performance.now() - started) + 'ms（' + history.join('，') + '）。'
-    fail(session.submission ? new BeforePromptTimeout(message, attempt > 1) : new RetryableStartup(message, thread))
+    fail(session.submission ? new BeforePromptTimeout(message, attempt > 1) : new RetryableStartup(message, thread, true))
   }, limit)
   const timeout = setTimeout(() => fail('原生 AGY 调用超时，已达总时限，未自动重试。', 'total_timeout'), total)
   conn.listen(child, 'error', () => fail('原生 AGY 无法启动，请检查路径与登录。'))
@@ -985,6 +1111,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
         ...attachmentImages(attachments).map(file => ({ type: 'image', mimeType: file.media_type, data: file.data })),
       ]
       context?.peer_check?.()
+      if (!planning) priorResult = undefined
       guidanceCount++
       if (!context?.peer_question) pendingGuidanceReplies++
       const id = conn.sequence + 1
@@ -1043,7 +1170,7 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
       if (!waitingAcks && !approvals && latestIsAnswer && reportEnded
         && (!receipts || receipts.complete()) && (!reads || reads.complete())
         && ![...toolProgress.values()].some(t => t.status === 'in_progress' || t.status === 'pending')
-        && validReport(guidedOutput(visible?.preview() ?? answer, schema, acceptedGuidance))) break
+        && (validReport(guidedOutput(visible?.preview() ?? answer, schema, acceptedGuidance)) || splitReport(answer))) break
       await new Promise<void>(resolve => { wake = resolve })
       wake = undefined
     }
@@ -1097,7 +1224,11 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
     session.activity?.('report')
     const blocked = denied && !output
     if (!blocked && !output) {
-      const finalText = visible?.finish() ?? answer
+      let finalText = visible?.finish() ?? answer
+      // A final primary reply may already have been displayed while awaiting
+      // its steering receipt. A receipt alone must never manufacture a result.
+      const retained = !pending.size && acceptedGuidance === guidanceCount ? priorResult : undefined
+      if (!finalText && primaryBoundary === 'reply' && retained) finalText = retained
       if (!finalText.trim()) {
         validation = 'missing'
         const hint = diagnostic()
@@ -1109,8 +1240,13 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
         throw new Error(hadNativeMessage ? 'AGY 已输出中间消息，但原任务缺少最终结果；未自动重试。'
           : 'AGY 本轮返回空响应，未产出有效答复；未自动重试。')
       }
+      const separate = splitReport(finalText)
+      if (separate) {
+        publishSegment(separate.reply)
+        finalText = separate.report
+      }
       if (agyQuotaNotice(finalText)) throw new NativeProviderFailure(agyQuotaMessage(finalText), 'quota')
-      const throttle = /^\s*(?:⚠\uFE0F?\s*)?(?:Rate limit exceeded|Too many requests|请求频率过高|请求过于频繁)(?:[.!:。！：]|$)/i.test(finalText)
+      const throttle = throttled(finalText)
       if (throttle || upstreamNetworkError(finalText)) {
         if (quotaExceeded.test(finalText)) throw new NativeProviderFailure(agyQuotaMessage(finalText), 'quota')
         if (authenticationFailed.test(finalText)) throw new NativeProviderFailure('AGY 认证失败，本轮未完成。', 'authentication')
@@ -1118,10 +1254,14 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
         throw new NativeProviderFailure(throttle ? rateLimitMessage : 'AGY 网络连接中断（上游返回网络错误），本轮未完成；请检查网络或代理连接。', 'transient')
       }
       // Plain steering replies cannot prove task completion. Never ask a format repair to invent the report.
-      if (guidedSegment && !configuration?.visible_output && nativeMessageText(finalText) && !/^\s*"/.test(finalText)) {
-        validation = 'intermediate_only'
+      if ((guidedSegment || hadNativeMessage || session.formal_worker || schema.type === 'object') && plainReply(finalText)) {
         publishSegment(finalText)
-        throw new Error('AGY 已输出中间消息，但原任务缺少最终结果；未自动重试。')
+        if (!retained || !reportEnded) {
+          validation = 'intermediate_only'
+          throw new Error('AGY 已输出中间消息，但原任务缺少最终结果，未取得正式的最终报告，未自动重试。')
+        }
+        finalText = retained
+        if (agyQuotaNotice(finalText)) throw new NativeProviderFailure(agyQuotaMessage(finalText), 'quota')
       }
       output = guidedOutput(finalText, schema, acceptedGuidance)
     }
@@ -1147,6 +1287,13 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
       if (refusedReads) denialSummary = denialReason + refusedReads.text
       const summary = `AGY 原生工具权限请求未获批准。被拒绝的操作未执行，也未自动重试。\n${denialSummary}\n请核对工具记录。`
       output = nativePermissionNotice(schema, configuration?.prompt_purpose, session, summary)
+      if (session.on_read_gap && investigation && configuration?.prompt_purpose === 'result' && refusedReads?.isolated &&
+          !unsafeToFinish && !guidanceCount && !pending.size && !approvals && !asking && !askCalls.size) {
+        reads!.assertScope()
+        const analysis = refusedReads.canAnalyze && latestIsAnswer && reportEnded && !answerBeforeReceipts && !hadNativeMessage
+          ? readOnlyConclusion(answer, schema) : undefined
+        session.on_read_gap(refusedReads.scope, analysis)
+      }
     }
     const report = { output, thread_id: thread, turn_id: turnId, ...(blocked ? { native_output: false as const } : {}) }
     observeReportValidation(report, status => {
@@ -1168,6 +1315,8 @@ async function runPinned(input: string, schema: Record<string, unknown>, signal:
     if (error instanceof ModelSetupRejection && failure) throw failure
     throw error
   } finally {
+    clearTimeout(rejectionTimer)
+    deferredRejects.clear()
     acceptingGuidance = false; clearTimeout(idle); clearInterval(heartbeat)
     lifecycle('release')
     for (const request of pending.values()) request.reject(new Error('原生 AGY 会话已结束。'))

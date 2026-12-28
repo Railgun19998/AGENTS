@@ -9,6 +9,8 @@ export interface ProviderUsage {
   id: string; label: string; runtimes: RuntimeId[]; models: string[]; kind: 'quota' | 'balance'
   /** Absent on usage snapshots saved before the configuration flag was added. */
   configured?: boolean
-  status: 'available' | 'unavailable' | 'unsupported'; source: string; detail: string; checked_at: string
+  status: 'available' | 'stale' | 'unavailable' | 'unsupported' | 'unconfigured'
+  /** Stale rows keep the original successful checked_at. Only failed_at advances. */
+  source: string; detail: string; checked_at: string; failed_at?: string
   limits: UsageLimit[]; balances: UsageBalance[]; credits?: { balance?: string; unlimited: boolean }
 }

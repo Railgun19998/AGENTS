@@ -64,10 +64,15 @@ export interface VerificationRound {
   inputs: VerificationReceipt['inputs']
   /** Only a new, independently audited report may replace a quarantined result. */
   review_id?: string
+  /** A targeted review consumes a rework round, never another supplemental test allowance. */
+  incident_review?: boolean
   missing_checks: string[]
   incident_ids: string[]
 }
 export interface VerificationReceipt extends EvidenceSource {
+  /** Host-only classification. Localized display text does not determine eligibility. */
+  review_cause?: 'denied' | 'session_missing' | 'approval_unconfirmed' | 'tool_unconfirmed'
+    | 'interruption_unverified' | 'independent_observation_missing'
   /** Original redacted worker output. Derived annotations never mutate this copy. */
   raw_report?: { summary: string; delivery?: DeliveryOutput }
   supplement_for?: { ticket_id: string; assignment_id: string }
@@ -106,7 +111,12 @@ export interface MasterDecision {
   basis: string
   at: string
 }
+/** Primary items and their inseparable companions form one delivery. */
+export function manifestArtifactIds(manifest: DeliveryManifest) {
+  return manifest.linked_artifact_ids ? [...manifest.artifact_ids, ...manifest.linked_artifact_ids] : manifest.artifact_ids
+}
 export interface DeliveryManifest {
+  linked_artifact_ids?: string[]
   master_decision?: MasterDecision
   receipt_ids?: string[]
   id: string; hash: string; plan_hash: string; artifact_ids: string[]; check_ids: string[]; created_at: string
@@ -135,7 +145,16 @@ export interface EvidenceReview {
   event_digest: string
   receipt_digest: string
 }
+export interface DeliveryOptions {
+  required_ids: string[]
+  selectable_ids: string[]
+  excluded: { artifact_id: string; reason: string }[]
+}
 export interface DeliveryPreflight {
+  /** Each key selects this entire set with one named primary artifact. */
+  joint_scope?: { artifact_ids: string[]; keys: string[] }
+  /** Only a proposal. A controller must still supply an explicit list to omit any candidate. */
+  selection?: DeliveryOptions
   deliver: { available: boolean; reason?: string }
   deliver_with_issues: { available: boolean; reason?: string }
 }
@@ -163,7 +182,18 @@ export interface TaskDeliveryState {
   legacy_import_issues?: { ticket_id: string; message: string }[]
 }
 export interface DeliveryFile extends DeliveryArtifact { task_group_id: string; owner: string; data: string }
+/** Private to the host. Cross-project ownership data never enters the delivered file metadata. */
+export interface WriteReservation {
+  task_id: string; ticket_id: string; assignment_id: string; scope: string; revision: number; sha256: string
+  prior: import('./file-storage.ts').FileMetadata
+}
 export interface DeliveryRepository {
+  edits?: {
+    save(id: string, value: WriteReservation): void
+    get(id: string): WriteReservation | undefined
+    delete(id: string): void
+    settled(path: string, writer: WriteReservation): boolean
+  }
   visual(id: string): import('./visual-model.ts').VisualArtifact | undefined
   get(taskId: string): TaskDeliveryState | undefined
   save(taskId: string, state: TaskDeliveryState): void

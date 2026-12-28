@@ -7,7 +7,7 @@ import { acceptanceText, independentVerification, type ExecutionDiagnostic, type
 import { scratchArea } from './verify-scratch.ts'
 import { realpathSync, statSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
-import { childThreadKey, finishRuntime, NativeExitUnconfirmed } from '../cluster/runtime-pool.ts'
+import { childThreadKey, finishRuntime, NativeExitUnconfirmed, runtimePool } from '../cluster/runtime-pool.ts'
 import { delegationPolicy, unsettledAssignments } from '../cluster/native-delegation.ts'
 import { dirname, isAbsolute, join, relative, resolve, posix } from 'node:path'
 import { z } from 'zod'
@@ -32,9 +32,10 @@ import { WorkerPeers } from '../cluster/worker-peers.ts'
 import { answerFromWorker } from '../cluster/peer-answer.ts'
 import { replayProof, reportedBlock } from '../cluster/branch-scheduling.ts'
 import type { RevisionPreflight } from '../cluster/plan-revision.ts'
-import { continuationIssue, priorWorker, workerExecution } from '../cluster/worker-continuation.ts'
+import { continuationIssue, priorWorker, replacedReport, workerExecution } from '../cluster/worker-continuation.ts'
+import { reportedProcessSettled } from '../cluster/worker-process.ts'
 import { cancelledHandoff } from '../cluster/handoff-history.ts'
-import { sameWorkItem, ticketPlan } from '../cluster/continuity.ts'
+import { executionPlan, sameWorkItem, ticketPlan } from '../cluster/continuity.ts'
 import { attachmentReasoner } from '../cluster/attachment-context.ts'
 import { CodexReasoner, type Reasoner } from './adapters/codex-reasoner.ts'
 import { BeforePromptFailure, BeforePromptTimeout, NativeProviderFailure, NativeSessionMismatch, NativeSessionUnavailable, sessionDiagnostic, type NativeSession } from './adapters/native-session.ts'
@@ -50,10 +51,11 @@ import { AgyNativeImageCapture } from './adapters/agy-native-images.ts'
 import { TaskDelivery } from '../cluster/delivery.ts'
 import { reviewContinuation, workingEdits, type WorkingVersion } from '../cluster/working-version.ts'
 import { WorkerOutput as OUTPUT, workerSchema, parseWorkerResult } from '../cluster/worker-output.ts'
-import type { DeliveryOutput } from '../cluster/delivery-model.ts'
+import type { DeliveryOutput, WriteReservation } from '../cluster/delivery-model.ts'
 import { classifyChanges, monitorInputs, saveVerifierReportReviews, writtenReports, type VerificationWindow, type Writer } from '../cluster/verification-window.ts'
 import { verificationProtocol } from '../cluster/verification-protocol.ts'
 import { executionClock, ExecutionTimeout } from './execution-clock.ts'
+import { exitHoldKey, registerExitProbes, retiredExitHold, type ExitHold } from './exit-holds.ts'
 import { observeFileChanges, observeDeliveryFiles } from '../cluster/file-changes.ts'
 import { FileWriteCoordinator, HandoffFileError, projectFileScope, projectHostPath, writePaths, pathsOverlap, type FileClaim } from '../cluster/file-handoff.ts'
 import { canonical, fingerprint } from '../cluster/file-storage.ts'
@@ -182,9 +184,6 @@ function toolAudit(scope: string, requestedThread?: string) {
   }
 }
 
-interface ExitHold { ticket: string; paths: string[]; resources: string[] }
-const exitHoldKey = 'native-exit-hold:'
-
 /** Maps approved local work items to provider sessions through the original durable effect queue. */
 export class NativeDispatcher {
   private readonly activeScratchDirs = new Set<string>()
@@ -217,6 +216,9 @@ export class NativeDispatcher {
     if (config.agent.runtime === 'antigravity_cli' && !envelope.network_access && envelope.environment?.kind !== 'docker')
       throw planError(new ClusterError(409, 'network_policy_unsupported', 'AGY 当前尚未支持本机 / Conda 的工具禁网执行，请选择支持此范围的运行时或环境。'),
         { stepId, field: 'execution.network_access', message: '任务执行范围禁止工具联网，AGY 在本机或 Conda 中不支持该限制。' })
+    this.validateWorkspace(envelope, stepId)
+  }
+  private validateWorkspace(envelope: import('../cluster/model.ts').ExecutionScope, stepId?: string) {
     let directory: string
     try { directory = realpathSync(envelope.working_directory); if (!statSync(directory).isDirectory()) throw new Error() }
     catch { throw new ClusterError(409, 'workspace_missing', '批准的工作目录不存在或不可访问，未派发。') }
@@ -230,6 +232,14 @@ export class NativeDispatcher {
   constructor(private readonly store: Store, private readonly effects: Effects,
     adapters?: Partial<Record<string, Reasoner>>, secretsFile?: string, private readonly riskReviewer?: Reasoner) {
     this.settings = new ClusterSettings(store, secretsFile)
+    registerExitProbes(store, { active: id => this.active.has(id),
+      answering: (group, runtime, thread) => this.peers.busy(group, runtime, thread) })
+    store.cluster.deliveries.edits = {
+      get: id => store.get<WriteReservation>('cluster-file-edit:' + id),
+      save: (id, edit) => store.set('cluster-file-edit:' + id, edit),
+      delete: id => store.delete('cluster-file-edit:' + id),
+      settled: (path, edit) => this.writerSettled(path, edit),
+    }
     this.fileReview = observeDeliveryFiles(store)
     this.adapters = adapters ?? { codex_app_server: new CodexReasoner(),
       antigravity_cli: new NativeCli('antigravity_cli'), claude_cli: new NativeCli('claude_cli'),
@@ -259,7 +269,7 @@ export class NativeDispatcher {
     })
     this.policy = {
       active: assignmentId => this.active.has(assignmentId),
-      canReplaceUnsent: ticket => this.canReplaceUnsent(ticket),
+      canReplaceUnsent: (ticket, fresh) => this.canReplaceUnsent(ticket, fresh),
       reviewCancelledHandoff: (ticket, envelope) => ticket.assignments.some(a =>
         this.active.has(a.id) || store.get(exitHoldKey + a.id)) ? undefined : cancelledHandoff(store, ticket, envelope),
       reviewResume: (ticket, envelope, manual = true) => this.reviewEditor(ticket, envelope, manual).review,
@@ -345,12 +355,13 @@ export class NativeDispatcher {
           return { step_id: step.id, configuration, native_delegation: delegationPolicy(agent.runtime, eligible) }
         })
       },
-      validate: (ticket, envelope) => {
+      validate: (ticket, envelope, phase) => {
         if (ticket.cluster && this.store.cluster.groups.get(ticket.cluster.taskGroupId)?.paused
           && [...this.active.values()].some(item => item.taskId === ticket.cluster!.taskGroupId))
           throw new ClusterError(409, 'pause_in_progress', '正在停止原生调用，请等待退出后恢复。')
         const config = this.binding(ticket, envelope)
-        this.validateRuntime(config, envelope)
+        if (phase === 'delivery') this.validateWorkspace(envelope)
+        else this.validateRuntime(config, envelope)
         this.checkExitHolds(ticket, envelope)
       },
     }
@@ -385,14 +396,35 @@ export class NativeDispatcher {
   private fileClaims(step: PlanStep, envelope: ExecutionEnvelope): FileClaim[] {
     return writePaths(step, envelope.tools.includes('native-read-only')).map(path => ({ path: projectFileScope(envelope.working_directory, path), write: true }))
   }
+  /** Re-probe each file after a lost callback. A completed worker and an unchanged file are separate proofs. */
+  private writerSettled(path: string, edit: WriteReservation) {
+    if (!pathsOverlap(path, edit.scope) || this.writes.conflict([{ path, write: true }]) ||
+        this.active.has(edit.assignment_id) || this.store.cluster.peerPending?.(edit.assignment_id) ||
+        unsettledAssignments(this.store).has(edit.assignment_id)) return false
+    let retired = false
+    for (const key of this.store.keys(exitHoldKey)) {
+      const hold = this.store.get<ExitHold>(key)!, id = key.slice(exitHoldKey.length)
+      if (id !== edit.assignment_id && !hold.paths.some(scope => pathsOverlap(path, scope))) continue
+      if (!retiredExitHold(this.store, hold, id, '')) return false
+      if (id === edit.assignment_id && hold.ticket === edit.ticket_id) retired = true
+    }
+    if (retired) return true
+    const ticket = this.store.tickets.get(edit.ticket_id)
+    const writer = ticket?.assignments.find(a => a.id === edit.assignment_id), n = writer?.native
+    if (!ticket?.cluster || !n || n.exit_unknown || n.requests?.some(r => r.state === 'pending') ||
+        n.thread_id && (this.peers.busy(ticket.cluster.taskGroupId, n.runtime, n.thread_id) ||
+          runtimePool(this.store)?.exitPending(n.runtime, n.thread_id))) return false
+    if (writer?.state === 'ended' && n.thread_id && n.turn_id && ['completed', 'failed'].includes(n.state)) return true
+    return !!writer && reportedProcessSettled(this.store, ticket, writer)
+  }
   /** Unknown exits are never released by dropping the in-memory file coordinator during restart. */
-  private retainExit(ticket: Ticket, assignment: string, step: PlanStep, envelope: ExecutionEnvelope) {
+  private retainExit(ticket: Ticket, assignment: string, step: PlanStep, envelope: ExecutionEnvelope, prior_owner?: string) {
     const key = exitHoldKey + assignment
     if (this.store.get(key)) return
     let paths: string[]
     try { paths = this.fileClaims(step, envelope).map(c => c.path) }
     catch { paths = [canonical(envelope.working_directory)] }
-    this.store.set<ExitHold>(key, { ticket: ticket.id, paths, resources: step.exclusive_resources ?? [] })
+    this.store.set<ExitHold>(key, { ticket: ticket.id, paths, resources: step.exclusive_resources ?? [], prior_owner })
   }
   private checkExitHolds(ticket: Ticket, envelope: ExecutionEnvelope) {
     const holds = this.store.keys(exitHoldKey)
@@ -403,9 +435,18 @@ export class NativeDispatcher {
     const paths = [...this.fileClaims(step, envelope).map(c => c.path), ...step.input_files?.map(f => projectFileScope(envelope.working_directory, f.path)) ?? []]
     for (const key of holds) {
       const hold = this.store.get<ExitHold>(key)!
-      if (ticket.id === hold.ticket || step.exclusive_resources?.some(name => hold.resources.includes(name)) ||
-        paths.some(path => hold.paths.some(other => pathsOverlap(path, other))))
-        throw new ClusterError(409, 'native_exit_unknown', '与未确认退出的原生操作冲突，请先核对旧会话、子运行和文件。')
+      const resource = step.exclusive_resources?.find(name => hold.resources.includes(name))
+      const path = paths.find(path => hold.paths.some(other => pathsOverlap(path, other)))
+      if (ticket.id !== hold.ticket && !resource && !path) continue
+      if (retiredExitHold(this.store, hold, key.slice(exitHoldKey.length), ticket.cluster.taskGroupId)) continue
+      const old = this.store.tickets.get(hold.ticket)?.cluster
+      const source = old && group && this.store.cluster.groups.get(old.taskGroupId)
+      if (!old && !hold.detached) throw new ClusterError(409, 'native_exit_unknown',
+        '旧项目已删除，缺少原始进程或子运行凭据，无法安全解除该范围占用。请从删除前的备份核实，或改用不冲突的工作范围。')
+      const origin = source && source.owner === group.owner && source.project_id === group.project_id
+        ? `任务 ${source.id.slice(0, 8)} 的工作项 ${old!.stepId}` : '旧任务'
+      throw new ClusterError(409, 'native_exit_unknown',
+        `${origin}仍保留${resource ? '独占资源' : '文件范围'}占用，尚未确认退出。请核对旧会话、子运行和文件后再尝试恢复。`)
     }
   }
   private fileReady(ticketId: string, assignmentId: string): boolean {
@@ -465,8 +506,8 @@ export class NativeDispatcher {
     if (ticket.cluster && this.store.cluster.groups.get(ticket.cluster.taskGroupId)?.paused) return
     try { this.engine.authorizeTicketExecution(ticket); return ticket }
     catch (error) {
-      // Expired grants and superseded assignments stay inert. A live launch must account for an environmental refusal.
-      if (!(error instanceof ClusterError && error.code === 'execution_not_authorized')) onRefusal?.(error)
+      // deferLaunch owns the current-attempt check. Even a revoked grant needs a visible reason.
+      onRefusal?.(error)
       return
     }
   }
@@ -504,6 +545,16 @@ export class NativeDispatcher {
   }
   private event(ticketId: string, assignmentId: string, type: string, data: Record<string, unknown>): void {
     this.store.atomic(() => {
+      // Late approval decisions are evidence only. Never wake or mutate a finished attempt.
+      if (type === 'item/autoApprovalReview/completed' && !this.current(ticketId, assignmentId)) {
+        const ticket = this.store.tickets.get(ticketId), group = ticket?.cluster && this.store.cluster.groups.get(ticket.cluster.taskGroupId)
+        const attempt = ticket?.assignments.find(a => a.id === assignmentId)
+        if (ticket?.cluster?.role === 'verifier' && group && !group.deleted_at && attempt?.native?.runtime === 'codex_app_server')
+          this.store.cluster.events.add({ task_group_id: group.id, version: group.version, at: new Date().toISOString(),
+            type: 'native.' + type, data: { ...this.visible(autoReviewMetadata(data)) as Record<string, unknown>,
+              ticket_id: ticketId, assignment_id: assignmentId, step_id: ticket.cluster.stepId } })
+        return
+      }
       // Terminal tool receipts remain auditable after cancellation revoked the grant.
       const receipt = type === 'native.tool' && ['completed', 'failed', 'cancelled'].includes(String(data.status))
       const ticket = receipt ? this.store.tickets.get(ticketId) : this.current(ticketId, assignmentId), assignment = ticket?.assignments.find(item => item.id === assignmentId)
@@ -648,6 +699,30 @@ export class NativeDispatcher {
     } finally { execution.removeEventListener('abort', expire) }
   }
   isRequestLive(requestId: string): boolean { return this.requests.has(requestId) }
+  retryRelay(taskId: string, requestId: string, input: unknown, identity: CommandIdentity) {
+    const request = z.object({ expected_version: z.number().int().positive() }).strict().parse(input)
+    return this.store.atomic(() => {
+      const group = this.engine.taskGroup(taskId, identity.actor, false).task
+      if (!identity.idempotency_key) throw new ClusterError(400, 'idempotency_key_required', '请提供幂等键。')
+      for (const ticketId of group.ticket_ids) {
+        const ticket = this.store.tickets.get(ticketId)!, assignment = ticket.assignments.at(-1)
+        const item = assignment?.native?.requests?.find(r => r.id === requestId)
+        if (!item || !assignment) continue
+        if (item.relay_retry_key === identity.idempotency_key) return { queued: requestId }
+        if (request.expected_version !== group.version) throw new ClusterError(409, 'version_conflict', '任务版本已变化，请刷新。')
+        if (item.method !== 'item/tool/requestUserInput' || item.state !== 'pending' || item.communication?.state !== 'failed' ||
+            item.ticket_id !== ticketId || item.assignment_id !== assignment.id || item.relay_retry_key ||
+            item.relay_original_hash !== digest(item.params.questions) || !this.isRequestLive(item.id) || !this.current(ticketId, assignment.id)) break
+        item.relay_retry_key = identity.idempotency_key
+        delete item.relay_original_hash
+        item.communication = { state: 'pending' }
+        this.store.tickets.save(ticket)
+        this.effects.enqueue('communication', item.id, { ticketId, assignmentId: assignment.id, requestId, reconsider: 1 })
+        return { queued: requestId }
+      }
+      throw new ClusterError(409, 'request_expired', '原提问已失效、已重试或无法核对。')
+    })
+  }
   liveRequestTasks() { return new Set([...this.requests.values()].map(request => request.taskId)) }
   respond(taskId: string, requestId: string, input: unknown, identity: CommandIdentity): { answered: string } {
     return this.respondAs(taskId, requestId, input, identity, false)
@@ -669,13 +744,15 @@ export class NativeDispatcher {
         if (group.version !== request.expected_version) throw new ClusterError(409, 'version_conflict', '任务版本已变化，请刷新。')
         if (!this.current(ticket.id, assignment!.id) || pending.state !== 'pending' || !this.requests.has(requestId))
           throw new ClusterError(409, 'request_expired', '原生请求已结束或失效，不能再次回应。')
-        if (internal && (pending.method !== 'item/tool/requestUserInput' || pending.communication?.state !== 'pending' ||
+        if (internal && (pending.method !== 'item/tool/requestUserInput' || pending.communication?.state !== 'pending' || pending.relay_retry_key ||
           pending.assignment_id !== assignment!.id || pending.ticket_id !== ticketId))
           throw new ClusterError(409, 'request_expired', '总控只能代答尚未转交用户的技术提问。')
-        if (!internal && pending.method === 'item/tool/requestUserInput' && request.decision === 'approve' && pending.communication?.state !== 'ready')
+        const original = pending.communication?.state === 'failed' && !!pending.relay_original_hash &&
+          pending.relay_original_hash === digest(pending.params.questions)
+        if (!internal && pending.method === 'item/tool/requestUserInput' && request.decision === 'approve' && pending.communication?.state !== 'ready' && !original)
           throw new ClusterError(409, 'master_review_required', '问题尚未由总控整理，请等待总控处理。')
         if (pending.method === 'item/tool/requestUserInput' && request.decision === 'approve') {
-          const questions = internal ? z.array(z.object({ id: z.string().min(1), question: z.string().min(1) })).min(1).parse(pending.params.questions) : pending.communication!.questions!
+          const questions = internal || original ? z.array(z.object({ id: z.string().min(1), question: z.string().min(1) })).min(1).parse(pending.params.questions) : pending.communication!.questions!
           const ids = questions.map(item => item.id), answers = checkedAnswers(pending.params.questions, request.answers ?? {})
           if (internal && (new Set(ids).size !== ids.length || questions.some(q =>
             !/命令|路径|文件|目录|字段|接口|规范|测试|command|path|file|field|interface|convention|test/i.test(q.question) ||
@@ -736,7 +813,7 @@ export class NativeDispatcher {
     return audit
   }
   /** Separate permission to start a new operation from eligibility to retry an interrupted one. */
-  private canReplaceUnsent(ticket: Ticket): boolean {
+  private canReplaceUnsent(ticket: Ticket, fresh: boolean): boolean {
     const last = ticket.assignments.at(-1), native = last?.native
     if (!ticket.cluster || ticket.ended || !last || this.active.has(last.id)) return false
     const group = this.store.cluster.groups.get(ticket.cluster.taskGroupId)
@@ -748,13 +825,31 @@ export class NativeDispatcher {
     if (!origin) return false
     // The host can pause before writing a native marker. A later revision must not hide an unresolved source operation.
     if (!native) {
-      if (last.state !== 'pending' || last.startedAt || last.deliveredAt || last.report || !last.deferred) return false
+      if (ticket.assignments.length !== 1 || last.state !== 'pending' || !last.deferred || last.startedAt ||
+          last.deliveredAt || last.idleAt || last.endedAt || last.report || last.input_snapshot || last.input_artifact_ids ||
+          last.input_reports || last.resumeThreadId || last.resumeSourceId || last.freshAfter || last.replacedThread ||
+          this.store.get('native-recovery:' + last.id) || this.store.get(exitHoldKey + last.id) ||
+          this.store.get('native-peer-pending:' + last.id)) return false
       const id = origin.prior_tickets?.[step.id]
       if (!id) return true
       const prior = this.store.tickets.get(id), source = prior?.assignments.at(-1)
-      return !!prior && sameWorkItem(origin, step.id, prior, key => this.store.cluster.plans.get(key)) &&
-        (!source || source.state === 'ended' && source.native?.state === 'completed' && !source.native.exit_unknown &&
-          !source.native.requests?.some(r => r.state === 'pending') && !this.store.get('native-peer-pending:' + source.id))
+      if (!prior || !sameWorkItem(origin, step.id, prior, key => this.store.cluster.plans.get(key))) return false
+      if (!source) return true
+      const original = source.native
+      if (source.state !== 'ended' || !original || original.exit_unknown || original.late_receipt ||
+          original.requests?.some(r => r.state === 'pending') || this.active.has(source.id) ||
+          this.store.get(exitHoldKey + source.id) || this.store.get('native-peer-pending:' + source.id)) return false
+      if (original.state === 'completed') return true
+      // An unsent revision can sit between a returned business failure and a new owner-approved
+      // operation. The old report is evidence of a finished turn, never a retry or delivery receipt.
+      if (!fresh || !group.blocked_items?.some(b => b.kind === 'preflight' && b.ticket_id === ticket.id &&
+          b.assignment_id === last.id && b.step_id === step.id && b.diagnostic?.code === 'native_binding_changed') ||
+          !replacedReport(this.store, origin, prior) || !executionPlan(this.store.cluster, prior, source) || !original.thread_id ||
+          runtimePool(this.store)?.exitPending(original.runtime, original.thread_id)) return false
+      const receipt = this.store.get<NativeRecovery>('native-recovery:' + source.id)
+      const children = unsettledAssignments(this.store)
+      return receipt?.worker_report === true && receipt.submission === 'accepted' &&
+        !children.has(source.id) && !children.has(last.id) && reportedProcessSettled(this.store, prior, source, last)
     }
     if (!last.resumeThreadId || native.state !== 'interrupted' ||
         native.resumption !== 'unconfirmed' || native.thread_id || native.turn_id || native.late_receipt ||
@@ -913,6 +1008,7 @@ export class NativeDispatcher {
     })
     let check: (output?: DeliveryOutput) => string = () => ''
     let violation = '', exitUnknown = false, started = false
+    let priorOwner: string | undefined
     let phase: ExecutionDiagnostic['phase'] = 'handoff'
     let handoffFailure: unknown
     let edits: ReturnType<typeof workingEdits> | undefined
@@ -1136,7 +1232,7 @@ export class NativeDispatcher {
       if (writing.length) for (const target of this.store.cluster.groups.list()) {
         const scope = target.envelope_id && this.store.cluster.envelopes.get(target.envelope_id)
         if (scope && canonical(scope.working_directory) === canonical(envelope.working_directory))
-          writes.push(delivery.beginWrite(target.id, writing, assignment.reworkFeedback ? ticketId : undefined))
+          writes.push(delivery.beginWrite(target.id, writing, { ticket_id: ticketId, assignment_id: assignmentId }))
       }
       const snapshotInputs = (attempt: typeof assignment, includeReports: boolean) => {
         const reports = includeReports ? dependencies : []
@@ -1195,6 +1291,7 @@ export class NativeDispatcher {
         network_access: envelope.network_access ?? false, external_data: envelope.external_data },
         file_handoff: handoff, file_writes: scratch ? [...writing, scratch.relative] : writing,
         instruction: instruction + (references.length ? ' reference_artifacts 为只读历史参考，不在本步验收或交付，不得用于 checks、scenarios 或沿用通过结论。' : '') + (verifying ? verificationProtocol(step, recheck, supplement) : '') + (scratch ? ' 在项目相对路径 verify_scratch_dir 内独立编写、修改并运行正常、边界和反例测试，确认实际用例数大于零，记录输入、预期、实际与复现方法。仅此临时区允许测试写入，由宿主在进程退出后清理 verify_scratch_dir，验证者不得删除、移动或替换临时区本身及其父目录，不提交临时文件，不启动后台进程。' : '') +
+          (predecessor && action?.session === 'new' ? ' 本次修订新建会话，先核对授权范围内的已有文件和交接记录，保留已完成的修改。禁止重放已完成或结果未确认的外部操作，证据不足时报告阻塞。' : '') +
           (returned ? ' 按总控本轮指令和最新交接继续。prior_blocker 为上次报告，保留失败依据及原断言，核对现状，勿重复提交结果未确认的操作。' : '') +
           (working.size ? ' state=working 是本工作项中断时的工作版本，original_sha256 保留上游登记摘要。保留已有修改和原始断言，完成后作为新版本提交，须重新验收。' : '') +
           (assignment.resumeReviewToken ? ' 已按项核对接续。先查原线程的操作终态、已有产物和临时资源，禁止重放未确认操作。证据不足时报告阻塞。' : '') +
@@ -1417,16 +1514,19 @@ export class NativeDispatcher {
         verification.report_state = output.state
         const receipts = audit.finish(envelope, own, changes)
         const code = !result.thread_id?.trim() || !result.turn_id?.trim() ? 'session_missing'
-          : ticket.cluster.supplement?.round?.review_id && !receipts.audit.readonly && !receipts.audit.local && !receipts.audit.unknown
+          : (ticket.cluster.supplement?.round?.review_id || ticket.cluster.supplement?.round?.incident_review) &&
+              !receipts.audit.readonly && !receipts.audit.local && !receipts.audit.unknown
             ? 'independent_observation_missing'
           : interruption && (!interruption.tool_records_complete || interruption.error_class !== 'unknown'
             || interruption.side_effects === 'external_or_unknown') ? 'interruption_unverified' : undefined
         recordAudit(receipts, result, code)
         if (code || !receipts.complete || receipts.denied) {
-          const reason = receipts.denied ? '授权已被拒绝' : code === 'session_missing' ? '会话或轮次编号缺失'
-            : code === 'independent_observation_missing' ? '独立补验缺少新的工具实测记录'
-            : receipts.issues.some(row => row.code.startsWith('review_')) ? '自动审批与工具调用的对应关系或终态尚未核实'
-            : '操作终态或副作用尚未核实'
+          verification.review_cause = receipts.denied ? 'denied' : code ??
+            (receipts.issues.some(row => row.code.startsWith('review_')) ? 'approval_unconfirmed' : 'tool_unconfirmed')
+          const reason = { denied: '授权已被拒绝', session_missing: '会话或轮次编号缺失',
+            independent_observation_missing: '独立补验缺少新的工具实测记录', interruption_unverified: '中断操作及其影响尚未核实',
+            approval_unconfirmed: '自动审批与工具调用的对应关系或终态尚未核实',
+            tool_unconfirmed: '操作终态或副作用尚未核实' }[verification.review_cause]
           verification.review_reason = reason + '，已保留原始检查，待独立复核，不自动重试。'
         }
       }
@@ -1526,7 +1626,8 @@ export class NativeDispatcher {
         this.effects.enqueue('communication', assignmentId, { ticketId, assignmentId })
     } catch (error) {
       if (!started) { defer(error); return }
-      exitUnknown = error instanceof NativeExitUnconfirmed || /无法确认退出|进程清理超时|原生进程退出未确认/.test(String(error))
+      exitUnknown = error instanceof NativeExitUnconfirmed
+      if (error instanceof NativeExitUnconfirmed && error.priorOwner) priorOwner = digest(error.priorOwner)
       if (clock?.signal.aborted) {
         const timeout = clock.signal.reason as ExecutionTimeout
         record('native.execution_timeout', { phase: timeout.phase })
@@ -1576,7 +1677,7 @@ export class NativeDispatcher {
         const fresh = this.store.tickets.get(ticketId), previous = fresh?.assignments.find(item => item.id === assignmentId)
         const native = previous?.native
         if (exitUnknown) {
-          this.retainExit(ticket, assignmentId, step, envelope)
+          this.retainExit(ticket, assignmentId, step, envelope, priorOwner)
           if (fresh && native) { native.exit_unknown = true; this.store.tickets.save(fresh) }
           return
         }
@@ -1650,7 +1751,10 @@ export class NativeDispatcher {
     }
     for (const ticket of this.store.tickets.list()) for (const assignment of ticket.assignments) {
       if (this.active.has(assignment.id)) continue
-      if (assignment.native && pendingChildren.has(assignment.id)) {
+      const native = assignment.native, thread = native?.thread_id ?? assignment.resumeThreadId
+      const orphan = native && thread && ['starting', 'running'].includes(native.state) &&
+        runtimePool(this.store)?.exitPending(native.runtime, thread)
+      if (assignment.native && (pendingChildren.has(assignment.id) || orphan)) {
         assignment.native.exit_unknown = true
         this.store.tickets.save(ticket)
       }
@@ -1667,7 +1771,9 @@ export class NativeDispatcher {
         this.block(ticket.id, assignment.id, '主机退出中断了原生会话，结果待核对；没有自动重发。')
       this.expire(ticket.id, assignment.id)
     }
+    const edits = new Set(this.store.keys('cluster-file-edit:').map(key => this.store.get<WriteReservation>(key)?.task_id))
     for (const group of this.store.cluster.groups.list()) {
+      if (edits.has(group.id)) new TaskDelivery(this.store, () => new Date().toISOString()).refresh(group.id)
       if (group.stage === 'running' || group.dispatch_pending && !group.draining_assignments?.length
         || group.stage === 'waiting_input' && !group.paused && group.blocked_items?.some(b => b.kind !== 'preflight'))
         this.engine.dispatchTaskGroup(group.id)

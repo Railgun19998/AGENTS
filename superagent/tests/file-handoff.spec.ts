@@ -5,10 +5,12 @@ import { createHash } from 'node:crypto'
 import { FileWriteCoordinator, projectFileScope, projectHostPath, projectRuntimePath } from '../src/cluster/file-handoff.ts'
 import { fileError, normalizeFilePath } from '../src/cluster/file-storage.ts'
 import { TaskDelivery } from '../src/cluster/delivery.ts'
+import { Store } from '../src/app/store.ts'
+import { enableRuntimePool, nativeOwnerKey } from '../src/cluster/runtime-pool.ts'
 import { PlanSchema } from '../src/cluster/schema.ts'
 import type { PlanStep } from '../src/cluster/model.ts'
 import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
-import { decideDelivery, deliveryHost, deliveryIdentity } from './fixtures/task-delivery.ts'
+import { decideDelivery, deliveryHost, deliveryIdentity, deliveryRuntime } from './fixtures/task-delivery.ts'
 
 const clean: (() => Promise<void>)[] = []
 afterEach(async () => { for (const close of clean.splice(0).reverse()) await close() })
@@ -156,6 +158,39 @@ async function completed() {
   const detail = h.prepare([step('build', 'result.txt')]); h.effects.start(); await h.effects.idle()
   return { h, id: detail.task.id, path: join(h.directory, 'result.txt'), original: decideDelivery(h, detail.task.id) }
 }
+it.each(['intact', 'changed', 'replaced', 'unsettled', 'missing-owner', 'outstanding-lease'])('reconciles abandoned write reservations only with a settled attempt and original version (%s)', async scenario => {
+  const { h, id, path, original } = await completed()
+  const file = original.delivery!.artifacts[0]!
+  const delivery = new TaskDelivery(h.store, () => new Date().toISOString())
+  const owner = { ticket_id: file.ticket_id, assignment_id: scenario === 'missing-owner' ? 'unknown' : file.assignment_id }
+  delivery.beginWrite(id, ['.'], owner)
+  if (scenario === 'unsettled') h.store.set('native-peer-pending:' + file.assignment_id, { question_id: 'open' })
+  if (scenario === 'changed') writeFileSync(path, 'changes')
+  if (scenario === 'replaced') { unlinkSync(path); writeFileSync(path, 'original') }
+  h.dispatcher.close()
+  const db = new Store(h.filename)
+  const pool = enableRuntimePool(db)
+  const runtime = deliveryRuntime(db, { async run() { throw Error('must not dispatch on recovery') } })
+  clean.push(async () => { runtime.dispatcher.close(); await runtime.effects.drain(); await pool.close(); db.close() })
+  if (scenario === 'outstanding-lease') {
+    const native = db.tickets.get(owner.ticket_id)!.assignments.at(-1)!.native!
+    db.set(nativeOwnerKey(native.runtime, native.thread_id!), { token: 'uncertain', pid: process.pid })
+  }
+  const restarted = new TaskDelivery(db, () => new Date().toISOString())
+  runtime.dispatcher.recover()
+  restarted.refresh(id)
+  const read = () => restarted.state(id).artifacts[0]!.file!
+  if (scenario === 'intact') expect(read()).toMatchObject({ state: file.file!.state })
+  else if (scenario === 'unsettled' || scenario === 'missing-owner' || scenario === 'outstanding-lease') {
+    expect(read().error_code).toBe('editing')
+    if (scenario === 'unsettled') {
+      db.delete('native-peer-pending:' + file.assignment_id)
+      restarted.refresh(id)
+      expect(read().state).toBe(file.file!.state)
+    }
+  } else expect(read()).toMatchObject({ state: 'dirty', invalidated_at: expect.any(String) })
+  expect(restarted.state(id).manifest!.hash).toBe(original.delivery!.manifest!.hash)
+})
 it('reviews external changes and deletion while preserving completion, revision, expected hash and history', async () => {
   const { h, id, path, original } = await completed(), artifact = original.delivery!.artifacts[0]!
   writeFileSync(path, 'changed')

@@ -10,7 +10,8 @@ import type { ProxySettings } from './configuration-model.ts'
 const execute = promisify(execFile)
 /** Public status classification, without forwarding native diagnostics or authentication secrets. */
 export class AgyMetadataError extends Error {
-  constructor(readonly status: 'logged_out' | 'unsupported', message: string) { super(message) }
+  constructor(readonly status: 'logged_out' | 'unsupported' | 'unavailable', message: string,
+    readonly reason?: 'timeout' | 'network' | 'rate_limited') { super(message) }
 }
 type Options = { prefix?: string[]; directory?: string; timeout_ms?: number }
 const directoryFor = (options: Options) => {
@@ -45,6 +46,12 @@ export async function agyMetadataReader(binary: string, proxy: ProxySettings, op
     } catch (error) {
       const diagnostic = `${(error as { stdout?: string }).stdout ?? ''}\n${(error as { stderr?: string }).stderr ?? ''}`
       if (/authentication required|not signed in|not logged in/i.test(diagnostic)) throw new AgyMetadataError('logged_out', '当前 Antigravity CLI 未登录账号，请先在终端登录。')
+      if (/resource.?exhausted|rate limit exceeded|too many requests|HTTP 429/i.test(diagnostic))
+        throw new AgyMetadataError('unavailable', 'Antigravity 查询受到限流。', 'rate_limited')
+      if ((error as { killed?: boolean }).killed || /\b(?:ETIMEDOUT|i\/o timeout|deadline exceeded)\b/i.test(diagnostic))
+        throw new AgyMetadataError('unavailable', 'Antigravity 查询超时。', 'timeout')
+      if (/\b(?:ECONNRESET|ECONNREFUSED|EAI_AGAIN|connection reset by peer|network is unreachable)\b/i.test(diagnostic))
+        throw new AgyMetadataError('unavailable', 'Antigravity 网络连接失败。', 'network')
       throw error
     }
   }

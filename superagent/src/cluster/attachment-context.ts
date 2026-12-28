@@ -28,8 +28,17 @@ function unconfirmedGuidance(run: AttachmentRun) {
 
 function finishBatches(run: AttachmentRun) {
   if (run.state === 'cancelled') return
-  run.state = run.batches.some(batch => ['pending', 'unknown', 'failed'].includes(batch.state))
-    || run.withheld_attachment_ids?.length && unconfirmedGuidance(run) ? 'paused' : 'completed'
+  const withheld = run.withheld_attachment_ids?.length && unconfirmedGuidance(run)
+  run.state = run.batches.some(batch => ['pending', 'unknown', 'failed'].includes(batch.state)) || withheld ? 'paused' : 'completed'
+  if (withheld) run.result = '引导接收结果未知，相关附件未读取。手动继续只处理已确认批次，不重发引导。'
+}
+
+function checkPause(store: Store, run: AttachmentRun) {
+  if (run.state === 'cancelled') throw new AttachmentError('附件处理已取消。')
+  if (run.state !== 'paused') return
+  run.result ??= '附件读取已暂停，可手动继续剩余批次。'
+  saveAttachmentRun(store, run)
+  throw new AttachmentError(run.result)
 }
 
 function appendBatches(run: AttachmentRun, files: ModelAttachment[], budget: AttachmentRun['budget']) {
@@ -183,13 +192,15 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
     const transport = envelope.schema
     currentFiles ??= run.batches.length === 1 && run.batches[0]!.state === 'pending' ? await materialize(run.batches[0]!) : []
     let files = currentFiles, request = currentRequest, active = run.batches.find(batch => batch.state === 'pending' && files.length && JSON.stringify(batch.files) === JSON.stringify(files.map(({ id, selection }) => ({ id, ...(selection ? { selection } : {}) }))))
-    let lastQuery = '', repeats = 0
+    const manual = configuration?.prompt_purpose === 'attachment_read'
+    const queries = new Map<string, number>()
     for (;;) {
       signal.throwIfAborted()
       run = store.get<AttachmentRun>(attachmentRunKey(scope, turn)) ?? run
+      checkPause(store, run)
       if (active) {
         active = run.batches.find(batch => batch.id === active!.id)!
-        if (run.state === 'paused' || run.state === 'cancelled' || active.state !== 'pending') { files = []; active = undefined }
+        if (active.state !== 'pending') { files = []; active = undefined }
         else { active.state = 'running'; active.attempts++; active.started_at = new Date().toISOString(); request = active.id; saveAttachmentRun(store, run) }
       }
       const pending = run.batches.filter(batch => batch.state === 'pending').map(batch => ({ id: batch.id, files: batch.files }))
@@ -213,7 +224,13 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
       catch { prompt = `${input}\n${JSON.stringify({ attachment_capability: capability, attachment_results: results.slice(-8), attachment_handoff: run.handoff })}` }
       let result
       try {
-        result = await adapter.run(role, prompt, transport, signal, { ...configuration!, attachments: files,
+        // A blocked-item inspection with only an archive index has no new
+        // attachment to summarize. A later read_attachments restores the full
+        // contract on its first real batch. Never manufacture an observation.
+        const indexOnly = session?.on_read_gap && configuration?.prompt_purpose === 'result' &&
+          !submittedCount && !run.batches.length && !run.failures.length && !active && !files.length
+        const requestSchema = indexOnly ? { ...transport, required: transport.required.filter((k: string) => k !== 'attachment_notes') } : transport
+        result = await adapter.run(role, prompt, requestSchema, signal, { ...configuration!, attachments: files,
           attachment_context: { turn, request, archived: all.length > 0, batch: request },
           context_protocol: [configuration?.context_protocol, protocol].filter(Boolean).join('\n') }, session, live => observe?.(live && {
             ...live, steer: (...args) => steerForBatch(store, scope, owner, turn, input, visible, budget, live, resumePaths, ...args),
@@ -227,8 +244,8 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
         const activeId = active?.id
         run = store.get<AttachmentRun>(attachmentRunKey(scope, turn)) ?? run
         active = activeId ? run.batches.find(batch => batch.id === activeId) : undefined
-        if (run.state === 'active' && unconfirmedGuidance(run)) {
-          run.state = 'paused'; run.result = '有引导尚未确认接收，后续附件批次已暂停；未重发引导或重跑已完成批次。'
+        if (!manual && run.state === 'active' && unconfirmedGuidance(run)) {
+          run.state = 'paused'; run.result = '有引导尚未确认接收，后续附件批次已暂停。手动继续只处理已确认批次，不重发引导。'
         }
       } catch (error) {
         const activeId = active?.id
@@ -256,19 +273,18 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
         finishBatches(run)
         saveAttachmentRun(store, run); currentFiles = files; currentRequest = request; return { ...result, output: envelope.finish(result.output) }
       }
-      const key = JSON.stringify(action.data)
-      repeats = key === lastQuery ? repeats + 1 : 0; lastQuery = key
-      if (repeats >= 4 && (action.data.action !== 'continue_attachments' || !pending.length)) {
-        run.state = 'paused'; saveAttachmentRun(store, run)
-        throw new AttachmentError('附件查询连续重复且没有进展，已暂停；原件与进度保留。')
-      }
+      checkPause(store, run)
       files = []; active = undefined
       let value: unknown
+      let progress = ''
       try {
-        if (action.data.action === 'list_attachments') value = { total: all.length, files: all.slice(action.data.offset, action.data.offset + 20),
-          next_offset: action.data.offset + 20 < all.length ? action.data.offset + 20 : null }
-        else {
+        if (action.data.action === 'list_attachments') {
+          const page = all.slice(action.data.offset, action.data.offset + 20)
+          if (page.length) progress = JSON.stringify(page.map(file => file.id))
+          value = { total: all.length, files: page, next_offset: action.data.offset + 20 < all.length ? action.data.offset + 20 : null }
+        } else {
           if (action.data.action === 'read_attachments') {
+            if (manual) throw new AttachmentError('手动继续限于原有待处理范围，请使用 continue_attachments。')
             if (action.data.attachment_ids.some(id => !visible.has(id))) throw new AttachmentError('附件不属于当前对话或任务的本轮读取范围。')
             const read = action.data, originals = await resolveFiles(archive.selected(read.attachment_ids, scope, owner)), selections = read.selections ?? []
             if (originals.length !== read.attachment_ids.length) throw new AttachmentError(extractionFailures.at(-1)?.error ?? '原件未读取。')
@@ -291,16 +307,38 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
             for (const batch of run.batches) if (batch.state === 'pending') { batch.state = 'skipped'; batch.error = '按明确读取范围重新组批；未读范围已保留在后续队列。' }
             const previousCount = run.batches.length
             appendBatches(run, selected, budget)
-            if (run.state !== 'paused' && run.state !== 'cancelled') active = run.batches.slice(previousCount).find(batch => batch.state === 'pending')
+            active = run.batches.slice(previousCount).find(batch => batch.state === 'pending')
             appendBatches(run, remaining, budget)
           }
-          if (run.state !== 'paused' && run.state !== 'cancelled') active ??= run.batches.find(batch => batch.state === 'pending')
-          if (active) files = await materialize(active)
+          active ??= run.batches.find(batch => batch.state === 'pending')
+          if (active) {
+            files = await materialize(active)
+            progress = JSON.stringify(active.files)
+          }
           // The selected batch becomes running on the next loop; only subsequent batches remain.
           value = { loaded: files.map(({ id, name, selection }) => ({ id, name, selection })), remaining_batches: run.batches.filter(batch => batch.state === 'pending' && batch.id !== active?.id).length,
             state: run.state, failures: run.failures }
         }
-      } catch (error) { value = { error: error instanceof Error ? error.message : '附件读取被拒绝。' } }
+      } catch (error) {
+        active = undefined
+        value = { error: error instanceof Error ? error.message : '附件读取被拒绝。' }
+      }
+      // File extraction can yield to a user pause or skip. Do not overwrite that decision.
+      const current = store.get<AttachmentRun>(attachmentRunKey(scope, turn))
+      if (current) {
+        checkPause(store, current)
+        if (current.revision !== run.revision) { run = current; files = []; active = undefined; continue }
+      }
+      // Count actual pages and ranges. Changing an invalid ID or an empty offset is still no progress.
+      if (progress) queries.delete('')
+      const repeats = queries.get(progress) ?? 0
+      if (repeats >= 4) {
+        run.state = 'paused'
+        run.result = '附件查询重复且没有进展，已暂停；原件与进度保留。'
+        saveAttachmentRun(store, run)
+        throw new AttachmentError(run.result)
+      }
+      queries.set(progress, repeats + 1)
       saveAttachmentRun(store, run)
       results.push({ request: action.data, result: value })
     }

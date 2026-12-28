@@ -3,7 +3,8 @@ import { isDeepStrictEqual } from 'node:util'
 import type { Ticket } from '../core/model.ts'
 import type { TaskDeliveryState } from './delivery-model.ts'
 import type { MemoryContext } from './memory-model.ts'
-import { ClusterError, independentVerification, type ExecutionEnvelope, type ExecutionScope, type PlanRevision, type PlanStep, type RevisionRequest, type TaskGroup } from './model.ts'
+import { ClusterError, independentVerification, writePaths, type ExecutionEnvelope, type ExecutionScope, type NativeRecovery, type PlanRevision, type PlanStep, type RevisionRequest, type TaskGroup } from './model.ts'
+import { reportedBlock } from './branch-scheduling.ts'
 import { ExecutionProposalSchema, PlanSchema, RevisionInputSchema } from './schema.ts'
 import { parsePlanInput, planError } from './plan-correction.ts'
 
@@ -135,19 +136,49 @@ export function mergeRevision(base: PlanRevision, input: unknown) {
 const semantics = ({ title, phase, agent_id, release_after_verification, ...step }: PlanStep) => JSON.parse(JSON.stringify(step))
 export interface RevisionPreflight {
   previewContinuation?(group: TaskGroup, plan: PlanRevision, envelope: ExecutionEnvelope, step: PlanStep, source: Ticket): string | undefined
+  recovery?(id: string): NativeRecovery | undefined
+}
+
+export function sameWorkerScope(before: PlanStep, step: PlanStep) {
+  return isDeepStrictEqual([...writePaths(before)].sort(), [...writePaths(step)].sort()) &&
+    isDeepStrictEqual([...(before.exclusive_resources ?? [])].sort(), [...(step.exclusive_resources ?? [])].sort())
 }
 
 /** Display host findings in the existing approval diff. A possible future
  * handoff is never permission to dispatch or to alter old evidence. */
-export function previewContinuations(group: TaskGroup, plan: PlanRevision, envelope: ExecutionEnvelope, tickets: Ticket[],
-  policy?: RevisionPreflight) {
+export function previewContinuations(group: TaskGroup, base: PlanRevision, plan: PlanRevision, envelope: ExecutionEnvelope, tickets: Ticket[],
+  request: RevisionRequest, policy?: RevisionPreflight) {
   if (!policy?.previewContinuation || !plan.changes) return
+  const actions = plan.changes.actions ?? []
   for (const step of plan.steps) {
     const id = plan.prior_tickets?.[step.id]
-    const action = plan.changes.actions?.find(a => a.step_id === step.id)
-    if (!id || action?.session === 'new') continue
+    const index = actions.findIndex(a => a.step_id === step.id)
+    const action = actions[index]
+    if (!id) continue
     const source = tickets.find(t => t.id === id)
-    if (!source || !action?.session && !source.assignments.at(-1)?.native) continue
+    if (!source) continue
+    const attempt = source.assignments.at(-1)
+    // Reassignment can normalize a preference to "new". Check the submitted action first.
+    if (!attempt?.native && group.blocked_items?.some(b => b.kind === 'preflight' && b.ticket_id === id &&
+        b.diagnostic?.code === 'native_binding_changed') &&
+        !request.actions?.some(a => a.step_id === step.id && a.session === 'new' && a.action !== 'keep'))
+      deltaConflict('原工作项在接续前已暂停，请明确选择新建会话：' + step.id,
+        'revision_request.actions', '请为暂停的工作项明确指定 session=new。', step.id)
+    if (action?.session === 'new' || !action?.session && !attempt?.native) continue
+    const before = base.steps.find(s => s.id === step.id)
+    if (before && attempt?.native && action && !sameWorkerScope(before, step)) {
+      if (action.session === 'resume')
+        deltaConflict('写入范围或独占资源已变化，不能严格接续原会话：' + step.id,
+          'revision_request.actions[' + index + '].session', '请保留原范围或明确选择新建会话。', step.id)
+      // Only a completed result or a returned report may propose a fresh session.
+      // Never turn a failed load or a cancelled operation into an explicit restart.
+      if (action.session === 'prefer_resume' && (source.ended?.outcome === 'completed' && attempt.native.state === 'completed' ||
+          !source.ended && reportedBlock(source, key => policy.recovery?.(key)))) {
+        const note = '宿主接续预检（' + step.id + '）写入范围或独占资源已变化，批准后将新建会话。'
+        actions[index] = { ...action, session: 'new', reason: [action.reason, note].filter(Boolean).join('\n') }
+        continue
+      }
+    }
     const reason = policy.previewContinuation(group, plan, envelope, step, source)
     if (!reason) continue
     const note = '宿主接续预检（' + step.id + '）' + reason
@@ -158,11 +189,30 @@ export function previewContinuations(group: TaskGroup, plan: PlanRevision, envel
 
 export const executionBoundary = (e: ExecutionScope) => [e.working_directory, e.tools, e.permission_mode, e.environment, e.network_access, e.external_data]
 const binding = (e: ExecutionEnvelope, id: string) => e.bindings?.find(b => b.step_id === id)?.configuration
+/** Keep diagnostic probes in settings, outside new executable snapshots. */
+export function executableBinding(entry: NonNullable<ExecutionEnvelope['bindings']>[number]) {
+  if (!entry.configuration.runtime.last_check) return entry
+  const { last_check, ...runtime } = entry.configuration.runtime
+  return { ...entry, configuration: { ...entry.configuration, runtime } }
+}
+export function sameStepBinding(before: ExecutionEnvelope, after: ExecutionEnvelope, id: string) {
+  const entry = (scope: ExecutionEnvelope) => {
+    const row = scope.bindings?.find(b => b.step_id === id)
+    return row && JSON.parse(JSON.stringify(executableBinding(row)))
+  }
+  return isDeepStrictEqual(entry(before), entry(after))
+}
+
+export function unstarted(ticket: Ticket) {
+  return !ticket.ended && ticket.assignments.every(a => a.state === 'pending' && !a.native && !a.startedAt &&
+    !a.deliveredAt && !a.idleAt && !a.endedAt && !a.report && !a.resumeThreadId && !a.freshAfter && !a.reworkFeedback)
+}
 
 /** Dependents include recorded handoffs even when later plans no longer mention those paths. */
 export function revisionImpact(base: PlanRevision, next: PlanRevision, request: RevisionRequest, tickets: Ticket[],
   state: TaskDeliveryState, oldScope: ExecutionEnvelope, newScope: ExecutionEnvelope) {
   const changed = new Set<string>(), removed = request.links.flatMap(link => link.from)
+  const rebound: string[] = []
   const prior = new Map(tickets.filter(t => !t.cluster?.supplement).map(t => [t.cluster!.stepId, t]))
   const actions = new Map(request.actions?.map(action => [action.step_id, action]))
   for (const step of next.steps) {
@@ -188,9 +238,15 @@ export function revisionImpact(base: PlanRevision, next: PlanRevision, request: 
     if (edited) deltaConflict('保留的工作项定义发生变化，请明确指定修改或复验：' + step.id,
       'revision_request.actions', '声明保留的工作项定义或成员发生变化。', step.id)
     const ticket = previous
-    if (!ticket.ended && ticket.assignments.some(a => a.native && ['running', 'starting'].includes(a.native.state)) &&
-      (!isDeepStrictEqual(executionBoundary(oldScope), executionBoundary(newScope)) ||
-       !isDeepStrictEqual(oldScope.bindings?.find(b => b.step_id === step.id), newScope.bindings?.find(b => b.step_id === step.id))))
+    if (ticket.ended) continue
+    if (!sameStepBinding(oldScope, newScope, step.id)) {
+      if (!unstarted(ticket) || base.prior_tickets?.[step.id])
+        conflict('原工作项有历史操作或接续来源，成员绑定已变化，请明确修订并核实会话：' + step.id)
+      changed.add(step.id)
+      rebound.push(step.id)
+      actions.delete(step.id)
+    } else if (ticket.assignments.some(a => a.native && ['running', 'starting'].includes(a.native.state)) &&
+      !isDeepStrictEqual(executionBoundary(oldScope), executionBoundary(newScope)))
       conflict('运行中的工作项授权或成员已变化，请先暂停并核实：' + step.id)
   }
   const affected = new Set([...changed, ...removed])
@@ -247,7 +303,9 @@ export function revisionImpact(base: PlanRevision, next: PlanRevision, request: 
     return t && !inherit.some(([, id]) => id === t.id) ? [[s.id, t.id]] : []
   })
   return {
-    changes: { ...request, ...(request.actions && { actions: [...actions.values()] }), changed: [...changed], downstream, preserved, removed },
+    ...(rebound.length && { rebound_steps: rebound }),
+    changes: { ...request, ...(request.actions && { actions: [...actions.values()] }), changed: [...changed], downstream, preserved, removed,
+      reason: rebound.length ? request.reason + '\n以下未启动工作项的执行绑定已变化，确认后按新绑定派工：' + rebound.join('、') : request.reason },
     inherited_tickets: Object.fromEntries(inherit) as Record<string, string>,
     prior_tickets: Object.fromEntries(priorTickets) as Record<string, string>,
     baseline: [...prior].map(([step_id, t]) => ({ step_id, ticket_id: t.id, attempts: t.assignments.length, outcome: t.ended?.outcome })),

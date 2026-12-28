@@ -1,6 +1,7 @@
 /** Merge changed message revisions and appended tools without retransmitting old replies. */
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { usePoll } from './api.ts'
+import { usePageSlot } from './page-cache.ts'
 import { usePanel } from './provider.tsx'
 import type { ConversationPage } from '../cluster/conversations.ts'
 import type { ChatToolEvent } from '../cluster/chat-tools.ts'
@@ -31,8 +32,10 @@ export function progressPreview(text: string, summary?: string): string {
 export function useProgressTranslations(scope: string, messages: ChatMessage[]) {
   const { call } = usePanel()
   type Results = Record<string, string | null>
-  const [snapshot, setSnapshot] = useState<{ scope: string; values: Results }>({ scope, values: {} })
-  const values = snapshot.scope === scope ? snapshot.values : {}
+  const saved = usePageSlot<Results>('thread:' + scope, 'translations')
+  const [snapshot, setSnapshot] = useState<{ saved: typeof saved; values: Results }>(() => ({ saved, values: saved.data ?? {} }))
+  const values = snapshot.saved === saved ? snapshot.values : saved.data ?? {}
+  if (snapshot.saved !== saved) setSnapshot({ saved, values })
   const pending = messages.flatMap(({ progress }) =>
     progress?.kind === 'thinking' && progress.translation_id && !Object.hasOwn(values, progress.translation_id)
       ? [progress.translation_id] : []).join(',')
@@ -54,24 +57,30 @@ export function useProgressTranslations(scope: string, messages: ChatMessage[]) 
         if (disposed) return
         if (++errors >= 3) for (const id of ids) next[id] ??= null
       }
-      if (Object.keys(next).length) setSnapshot(previous => ({ scope, values: { ...(previous.scope === scope && previous.values), ...next } }))
-      else timer = setTimeout(refresh, document.hidden ? 5000 : 600)
+      if (Object.keys(next).length) {
+        // A transport error only affects this visit. Cache successful lookups by the host-assigned ID.
+        const stored = { ...saved.data }
+        for (const [id, value] of Object.entries(next)) if (typeof value === 'string') stored[id] = value
+        saved.data = stored
+        setSnapshot(previous => ({ saved, values: { ...previous.values, ...next } }))
+      } else timer = setTimeout(refresh, document.hidden ? 5000 : 600)
     }
     void refresh()
     return () => { disposed = true; clearTimeout(timer) }
-  }, [scope, call, pending])
+  }, [saved, call, pending])
   return values
 }
 
 const equal = (a: unknown, b: unknown) => a === b || JSON.stringify(a) === JSON.stringify(b)
+type SavedPage = ConversationPage & { generation: number }
 export function useConversationPage(id: string) {
-  const { call } = usePanel(), ref = useRef<{ id: string; data?: ConversationPage }>({ id })
-  if (ref.current.id !== id) ref.current = { id }
-  const feed = ref.current
+  const { call } = usePanel(), saved = usePageSlot<SavedPage>('thread:' + id, 'conversation')
   return usePoll(async () => {
+    // Publish the new cursor together with its merged page only while this subscription is active.
+    let data = saved.data
     let update: ConversationPage
     do {
-      const previous = feed.data
+      const previous: SavedPage | undefined = data
       // Receipt changes arrive with their message revision. Only live targets are needed separately.
       update = await call('GET conversations/:id', { id, query: { guidance: 'targets',
         ...(previous?.next_revision === undefined ? {} : { after_revision: previous.next_revision, after_tool: previous.next_tool }) } })
@@ -88,15 +97,17 @@ export function useConversationPage(id: string) {
       const consultations = equal(previous?.consultations, update.consultations) ? previous?.consultations : update.consultations
       const participants = equal(previous?.participants, update.participants) ? previous?.participants : update.participants
       const hasOlder = update.incremental ? previous?.has_older ?? false : update.has_older
-      feed.data = previous && previous.messages === messages && previous.tools === tools && previous.conversation === conversation
+      const reset = previous?.next_revision !== undefined && !update.incremental
+      const generation = (previous?.generation ?? 0) + (reset ? 1 : 0)
+      data = previous && previous.messages === messages && previous.tools === tools && previous.conversation === conversation
         && previous.guidance === guidance && previous.consultations === consultations && previous.participants === participants
         && equal(previous.native_children, update.native_children)
         && previous.has_older === hasOlder && previous.next_revision === update.next_revision
-        && previous.next_tool === update.next_tool ? previous : { ...update, conversation, messages, tools, guidance, consultations, participants, has_older: hasOlder }
+        && previous.next_tool === update.next_tool ? previous : { ...update, generation, conversation, messages, tools, guidance, consultations, participants, has_older: hasOlder }
     } while (update.has_more)
-    return feed.data!
+    return data
   }, [id], data => !data || data.messages.some(message => ['queued', 'running', 'steering'].includes(message.state)
     || ['pending', 'queued'].includes(message.steering?.state ?? ''))
     || data.consultations?.some(item => item.state === 'queued' || item.state === 'running')
-    || data.tools?.requests.some(request => request.state === 'pending') ? 1000 : 15000)
+    || data.tools?.requests.some(request => request.state === 'pending') ? 1000 : 15000, saved)
 }

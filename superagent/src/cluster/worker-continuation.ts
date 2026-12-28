@@ -8,7 +8,7 @@ import { currentEvidence, currentTicket, sameWorkItem, ticketPlan } from './cont
 import { reportedBlock } from './branch-scheduling.ts'
 import { digest } from './engine.ts'
 import { independentVerification, isApiRuntime, writePaths, type ExecutionEnvelope, type PlanRevision, type PlanStep, type TaskGroup } from './model.ts'
-import { executionBoundary } from './plan-revision.ts'
+import { executionBoundary, sameWorkerScope } from './plan-revision.ts'
 
 type Execution = NonNullable<NonNullable<Assignment['native']>['execution']>
 
@@ -30,9 +30,7 @@ function historyIssue(store: Repositories, group: TaskGroup, before: PlanStep, s
   plan: PlanRevision, preview = false) {
   if (before.role !== step.role || independentVerification(before) !== independentVerification(step))
     return '角色或独立验收身份已变化。'
-  if (digest([...writePaths(before)].sort()) !== digest([...writePaths(step)].sort()) ||
-      digest([...(before.exclusive_resources ?? [])].sort()) !== digest([...(step.exclusive_resources ?? [])].sort()))
-    return '写入范围或独占资源已变化。'
+  if (!sameWorkerScope(before, step)) return '写入范围或独占资源已变化。'
   if (!before.depends_on.every(id => step.depends_on.includes(id)) ||
       before.input_files === undefined && step.input_files !== undefined && before.depends_on.length ||
       before.references?.some(old => !step.references?.some(next => old.source_task_id === next.source_task_id &&
@@ -173,6 +171,14 @@ export function retainedPeerBinding(store: Store, group: TaskGroup, plan: PlanRe
   return binding
 }
 
+/** Only a ticket still open when its replacement was proposed can supply a returned block. */
+export function replacedReport(store: Store, origin: PlanRevision, ticket: Ticket) {
+  return ticket.ended?.outcome === 'stopped' &&
+    origin.baseline?.some(row => row.step_id === ticket.cluster?.stepId && row.ticket_id === ticket.id &&
+      !row.outcome && row.attempts === ticket.assignments.length) &&
+    reportedBlock(ticket, key => store.get('native-recovery:' + key))
+}
+
 /** The adjacent revision and any intervening inherited tickets must authenticate the same logical step. */
 export function priorWorker(store: Store, group: TaskGroup, plan: PlanRevision, envelope: ExecutionEnvelope, step: PlanStep, origin: PlanRevision) {
   const id = origin.prior_tickets?.[step.id]
@@ -181,12 +187,7 @@ export function priorWorker(store: Store, group: TaskGroup, plan: PlanRevision, 
   const ticket = store.tickets.get(id), attempt = ticket?.assignments.at(-1)
   if (!ticket || !sameWorkItem(origin, step.id, ticket, key => store.cluster.plans.get(key)) ||
     !attempt || attempt.state !== 'ended') return
-  // The revision stops the old open ticket. A ticket already stopped when the
-  // revision was proposed (e.g. cancellation) is never a continuation source.
-  const returned = ticket.ended?.outcome === 'stopped' &&
-    origin.baseline?.some(row => row.step_id === step.id && row.ticket_id === id &&
-      !row.outcome && row.attempts === ticket.assignments.length) &&
-    reportedBlock(ticket, key => store.get('native-recovery:' + key))
+  const returned = replacedReport(store, origin, ticket)
   if (!returned && (ticket.ended?.outcome !== 'completed' || attempt.report?.state !== 'ready' ||
     attempt.native?.state !== 'completed')) return
   const binding = compatible(store, group, plan, envelope, step, ticket, attempt)

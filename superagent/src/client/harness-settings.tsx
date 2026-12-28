@@ -1,6 +1,7 @@
 /** The index mounts only the selected editor. */
 import { useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { useBusyAttachments, usePoll } from './api.ts'
+import { usePagePoll } from './page-cache.ts'
 import { usePanel } from './provider.tsx'
 import { Button, Icon, Input, Modal, Select } from './controls.tsx'
 import { forgetDraftAttachment } from './composer-drafts.ts'
@@ -50,7 +51,7 @@ export function SettingsMenu({ appUpdate, active, onSelect }: {
   appUpdate: ReturnType<typeof useAppUpdate>; active?: SettingId; onSelect: (id?: SettingId) => void
 }) {
   const { call } = usePanel()
-  const { data, error, reload } = usePoll(() => call('GET harness-settings'), [call])
+  const { data, error, reload } = usePagePoll('settings', () => call('GET harness-settings'), [call])
   const { preference, choose } = useThemePreference()
   const [query, setQuery] = useState('')
   const prefix = useId()

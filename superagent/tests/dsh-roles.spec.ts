@@ -25,6 +25,7 @@ vi.mock('../src/executor/adapters/dsh-runtime.ts', async original => {
 })
 const observed: GenerateOptions[] = [], directories: string[] = []
 const reportOutputs: string[] = []
+const commentary: string[] = []
 let skipTools = false
 let holdFirst: (() => Promise<void>) | undefined
 
@@ -71,10 +72,11 @@ class FixtureAdapter extends LlmAdapter {
       yield { type: 'block-start', index: 0, blockType: 'tool-call' }
       yield { type: 'tool-call-delta', index: 0, id, name: call[0], argumentsDelta: arguments_ }
       yield { type: 'block-end', index: 0, block: { type: 'tool-call', id, name: call[0], arguments: arguments_ } }
-      if (holdFirst && this.round === 2) {
-        const text = '已收到补充，正在检查。'
+      const text = commentary.shift() ?? (holdFirst && this.round === 2 ? '已收到补充，正在检查。' : '')
+      if (text) {
         yield { type: 'block-start', index: 1, blockType: 'text' }
-        yield { type: 'text-delta', index: 1, text }
+        yield { type: 'text-delta', index: 1, text: text.slice(0, 1) }
+        yield { type: 'text-delta', index: 1, text: text.slice(1) }
         yield { type: 'block-end', index: 1, block: { type: 'text', text } }
       }
       yield { type: 'finish', reason: { kind: 'tool-calls' } }
@@ -87,7 +89,7 @@ class FixtureAdapter extends LlmAdapter {
     }
   }
 }
-afterEach(() => { skipTools = false; holdFirst = undefined; observed.length = 0; reportOutputs.length = 0; for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }) })
+afterEach(() => { skipTools = false; holdFirst = undefined; observed.length = 0; reportOutputs.length = 0; commentary.length = 0; for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true }) })
 function configuration(role: string): ReasoningConfiguration {
   return { runtime: { version: 0, path: '', model: 'runtime-default', api_key_env: '' }, proxy: { mode: 'direct', url: '', no_proxy: '' },
     agent: { id: 'role-agent', version: 0, name: role, role, description: 'Role-specific duty', runtime: 'dsh', model: 'selected-role-model',
@@ -190,6 +192,67 @@ it.each(['normalize', 'repair'])('uses program-first report %s in the real DSH l
   expect(observed).toHaveLength(mode === 'normalize' ? 4 : 5)
   if (mode === 'repair') expect(observed.at(-1)?.tools ?? []).toHaveLength(0)
   expect(event.mock.calls.filter(([type, value]) => type === 'native.tool' && value.status === 'completed')).toHaveLength(3)
+})
+it('publishes each committed DSH commentary once before any steering without exposing the tool or report', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-commentary-')); directories.push(directory)
+  writeFileSync(join(directory, 'sample.ts'), 'role-marker')
+  commentary.push('正在检查。', '正在检查。', '已完成 fixture-credential 的核验。')
+  const updates = vi.fn()
+  const result = await new DshInProcess({ apiKey: () => 'fixture-credential', sessionsDirectory: join(directory, 'sessions'), timeout_ms: 10000 })
+    .run('analyst', 'original', {}, new AbortController().signal, { ...configuration('analyst'), on_progress: updates },
+      { directory, read_only: false, network_access: false, event() {}, request: async () => ({}) })
+  expect(result.output).toEqual({ state: 'ready', summary: 'checked native tools' })
+  const rows = updates.mock.calls.map(([value]) => value)
+  expect(rows.map(row => row.text)).toEqual(['正在检查。', '正在检查。', '已完成 [REDACTED] 的核验。'])
+  expect(new Set(rows.map(row => row.message_id)).size).toBe(3)
+  for (const row of rows) expect(row).toMatchObject({ kind: 'progress', state: 'completed', thread_id: result.thread_id, assistant_text: true })
+  expect(JSON.stringify(rows)).not.toMatch(/fixture-credential|role-marker|checked native tools/)
+})
+it.each([true, false])('retains committed no-tool DSH text separately from the final report (report=%s)', async withReport => {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-no-tool-')); directories.push(directory)
+  const release = Promise.withResolvers<void>(), active = Promise.withResolvers<LiveTurn>()
+  skipTools = true
+  holdFirst = () => { holdFirst = undefined; return release.promise }
+  reportOutputs.push('正在核对。', withReport ? '{"state":"blocked","summary":"缺少样品"}' : '你好！')
+  const updates = vi.fn(), event = vi.fn()
+  const run = new DshInProcess({ apiKey: () => undefined, sessionsDirectory: join(directory, 'sessions'), timeout_ms: 10000 })
+    .run('analyst', 'original', {}, new AbortController().signal, { ...configuration('analyst'), on_progress: updates },
+      { directory, formal_worker: true, read_only: true, network_access: false, event, request: async () => ({}) },
+      turn => { if (turn) active.resolve(turn) })
+  await vi.waitFor(() => expect(observed).toHaveLength(1))
+  const delivery = await (await active.promise).steer('补充资料')
+  release.resolve()
+  if (withReport) await expect(run).resolves.toMatchObject({ output: { state: 'blocked', summary: '缺少样品' } })
+  else await expect(run).rejects.toThrow('缺少最终结果')
+  expect((await delivery.confirmation ?? delivery).state).toBe('delivered')
+  expect(observed).toHaveLength(2)
+  expect(event.mock.calls.map(([type]) => type)).not.toContain('report.format_correction')
+  const rows = updates.mock.calls.map(([row]) => [row.kind, row.text])
+  expect(rows).toEqual([['progress', '正在核对。'], ...withReport ? [] : [['native_message', '你好！']]])
+})
+it.each([true, false])('routes only a verified pending DSH peer answer alongside user guidance (matched=%s)', async matched => {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-overlap-')); directories.push(directory)
+  const release = Promise.withResolvers<void>(), active = Promise.withResolvers<LiveTurn>()
+  skipTools = true
+  holdFirst = () => { holdFirst = undefined; return release.promise }
+  reportOutputs.push('正在核对。', '@Web 空列表返回 []。', '你好！')
+  const on_progress = vi.fn(), on_peer_text = vi.fn(() => matched)
+  const run = new DshInProcess({ apiKey: () => undefined, sessionsDirectory: join(directory, 'sessions'), timeout_ms: 10000 })
+    .run('analyst', 'original', {}, new AbortController().signal, { ...configuration('analyst'), on_progress, on_peer_text },
+      { directory, formal_worker: true, read_only: true, network_access: false, event() {}, request: async () => ({}) },
+      turn => { if (turn) active.resolve(turn) })
+  await vi.waitFor(() => expect(observed).toHaveLength(1))
+  const turn = await active.promise
+  const peer = await turn.steer('空列表？', undefined, { original: '空列表？', peer_question: true })
+  const user = await turn.steer('你好')
+  release.resolve()
+  await expect(run).rejects.toThrow('缺少最终结果')
+  for (const input of [user, peer]) expect((await input.confirmation ?? input).state).toBe('delivered')
+  expect(on_peer_text).toHaveBeenCalledExactlyOnceWith('@Web 空列表返回 []。', turn.thread_id, expect.any(String), true)
+  expect(observed).toHaveLength(matched ? 3 : 2)
+  expect(on_progress.mock.calls.map(([row]) => [row.kind, row.text])).toEqual([
+    ['progress', '正在核对。'], ['native_message', matched ? '你好！' : '@Web 空列表返回 []。'],
+  ])
 })
 it.each(['member', 'user'])('uses the real DSH next-step inbox for %s input without restarting or replaying completed tools', async source => {
   let release!: () => void, ready!: (turn: LiveTurn) => void

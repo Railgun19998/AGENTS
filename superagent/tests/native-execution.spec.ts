@@ -668,6 +668,40 @@ it.each(['id', 'text', 'count', 'duplicate', 'blank', 'timeout'] as const)('reje
   await vi.waitFor(() => expect(h.engine.taskGroup(task.id, 'owner').native_requests?.[0]?.communication).toEqual({ state: 'failed' }))
   expect(h.store.cluster.events.list(0, task.id).some(e => e.type === 'worker.questions_answered')).toBe(false)
 })
+it.each(['answer', 'retry', 'reject'] as const)('keeps the original live request actionable after a relay timeout (%s)', async action => {
+  const questions = [{ id: 'scope', question: '范围？' }], received = vi.fn()
+  const h = host({ run: async (_role, _input, _schema, _signal, _config, session) => {
+    received(await session!.request('item/tool/requestUserInput', { questions }))
+    return success()
+  } })
+  let calls = 0
+  const master: Reasoner = { async run() {
+    if (!calls++) throw new Error('timeout')
+    return { thread_id: 'master', turn_id: 'turn', output: { reply: '补充', questions } }
+  } }
+  const orchestrator = new Orchestrator(h.store, h.engine, master, master, h.effects, undefined, h.dispatcher)
+  clean.push(() => orchestrator.close())
+  const { task } = h.approve(h.create(['executor'])); h.effects.start()
+  const detail = () => h.engine.taskGroup(task.id, 'owner'), current = () => detail().native_requests![0]!
+  await vi.waitFor(() => expect(current()?.communication?.state).toBe('failed'))
+  const original = current()
+  expect(original.relay_original_hash).toBeTruthy()
+  expect(detail().task.blocker).toBeUndefined()
+  if (action === 'retry') {
+    const retry = identity(), version = detail().task.version
+    for (let i = 0; i < 2; i++) h.dispatcher.retryRelay(task.id, original.id, { expected_version: version }, retry)
+    await vi.waitFor(() => expect(current().communication?.state).toBe('ready'))
+    expect(current().id).toBe(original.id)
+    expect(calls).toBe(2)
+  }
+  const answer = { expected_version: detail().task.version, ...(action === 'reject' ? { decision: 'reject' } :
+    { decision: 'approve', answers: { scope: ['当前项目'] } }) }
+  const command = identity()
+  for (let i = 0; i < 2; i++) h.dispatcher.respond(task.id, original.id, answer, command)
+  await h.effects.idle()
+  expect(received).toHaveBeenCalledExactlyOnceWith({ answers: action === 'reject' ? {} : { scope: { answers: ['当前项目'] } } })
+})
+
 it('keeps a worker question internal when the master changes its request identity', async () => {
   const h = host({ run: async (_role, _input, _schema, _signal, _config, session) => {
     await session!.request('item/tool/requestUserInput', { questions: [{ id: 'audience', question: '内部问题' }] })

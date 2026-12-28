@@ -61,22 +61,9 @@ export function estimateAuxiliaryTokens(value: string) {
   const ascii = value.match(/[\x00-\x7f]/g)?.length ?? 0
   return Math.ceil((ascii / 3 + (Buffer.byteLength(value) - ascii) / 2) * 1.15) + 32
 }
-function checkOutput(route: AuxiliaryRoute, input: string, value: unknown): string {
+function checkOutput(route: AuxiliaryRoute, value: unknown): string {
   if (typeof value !== 'string' || !value.trim() || /<\/?(?:think|thinking|tool_call)\b/i.test(value)) throw new Error('辅助输出无效。')
   const text = value.trim()
-  if (route.feature === 'translation') {
-    const script = route.target_language === '한국어' ? /\p{Script=Hangul}/u
-      : route.target_language === '日本語' ? /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u : /\p{Script=Han}/u
-    const protectedParts = input.match(/\x60[^\x60\n]+\x60|https?:\/\/[^\s)\]<>，。]+|\b[vV]?\d+(?:\.\d+){1,}\b|\b[A-Za-z]:\\[^\s<>"]+/gu) ?? []
-    // Translating technical prose must not silently drop, change or invent measurements.
-    const numbers = (s: string) => (s.match(/\d+(?:[.,]\d+)*/g) ?? []).sort().join('|')
-    const measures = (s: string) => (s.match(/\d+(?:\.\d+)?[ \t]*(?:[KMGTPE]i?B|[kMG]?Hz|[kMG]?Pa|[mun]?s|[mun]?m|[mk]?g|°[CF]|%)(?![a-zA-Z])/g) ?? [])
-      .map(value => value.replace(/[ \t]/g, '')).sort().join('|')
-    if (numbers(input) !== numbers(text) || measures(input) !== measures(text)
-      || protectedParts.some(value => !text.includes(value.replace(/[.,;:!?]+$/, '')))
-      || !script.test(text) || text === input.trim() || text.length > Math.max(120, input.length * 5)
-      || /^(?:以下是|翻译结果|译文[：:]|translation:|[\[{]"|\x60{3})/i.test(text)) throw new Error('译文未通过校验。')
-  }
   if (route.feature === 'title') {
     if (text.length > 60 || /[\r\n]|^[#>{\["'“「]|^(?:会话|会议)?标题[：:]|^以下是|[”」"']$/u.test(text) || !/\p{Script=Han}/u.test(text)) throw new Error('会话标题未通过校验。')
   }
@@ -255,7 +242,7 @@ export class AuxiliaryService {
       }
       if (signal.aborted || !options.valid?.()) throw cancelled()
       this.status.delete(id); this.status.delete(modelKey(route))
-      const text = checkOutput(route, options.input, options.validate ? response :
+      const text = checkOutput(route, options.validate ? response :
         redactValue(response, { secrets: [key], maxLength: Infinity }))
       const output = options.validate ? options.validate(text, route) : text as T
       success = true

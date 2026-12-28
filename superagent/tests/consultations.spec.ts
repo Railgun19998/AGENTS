@@ -403,6 +403,33 @@ it('does not run a member that was disabled while queued', async () => {
   expect(run.mock.calls.filter(c => c[0] === 'researcher')).toHaveLength(0)
 })
 
+it.each([['queue', 3, false], ['auto', 1, true]] as const)('resumes the original consultation before %s follow-ups (%i)', async (delivery, count, fail) => {
+  const gate = Promise.withResolvers<void>(), goals: string[] = []
+  const run = vi.fn<Reasoner['run']>(async (role, input) => {
+    if (role !== 'orchestrator') {
+      await gate.promise
+      if (fail) throw new Error('consultation failed')
+      return reply({ state: 'completed', reply: '完成', evidence: [], read_scope: [] }, 'consult')
+    }
+    const { goal, consultation_results } = JSON.parse(input)
+    goals.push(goal)
+    if (goal === 'original' && !consultation_results?.length) return reply({ response: {
+      action: 'consult_agents', mode: 'wait', requests: [{ agent_id: 'researcher', question: '查证' }] } })
+    return reply({ response: { title: '答复', reply: goal } })
+  })
+  host = clusterHost({ run })
+  const id = (await post('conversations', { project_id, text: 'original' })).body.conversation.id
+  const rows = () => host.orchestrator.conversations.page(id, owner).messages
+  try {
+    await vi.waitFor(() => expect(rows()[0]?.waiting_consultations).toBe(true))
+    for (let n = 1; n <= count; n++)
+      expect((await post('conversations/' + id + '/messages', { text: 'follow-' + n, ...(delivery === 'queue' && { delivery }) })).status).toBe(200)
+    expect(goals).toEqual(['original'])
+  } finally { gate.resolve() }
+  await vi.waitFor(() => expect(rows().map(row => row.state)).toEqual(Array(count + 1).fill('replied')))
+  expect(goals).toEqual(['original', 'original', ...Array.from({ length: count }, (_, i) => 'follow-' + (i + 1))])
+})
+
 it('prevents slot deadlock when 7 concurrent conversations all wait on consultations', async () => {
   const run = vi.fn<Reasoner['run']>(async (role, input) => {
     const context = JSON.parse(input)

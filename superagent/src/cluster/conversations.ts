@@ -166,8 +166,9 @@ export class Conversations {
     this.meetings = deps.meetings ?? this.meetings
   }
   blockedByWaitingConsultation(conversationId: string, messageId: string): boolean {
-    return this.rows(conversationId).some(row => row.state === 'running' && row.waiting_consultations
-      && (row.id !== messageId || !!this.consultations?.hasActive(conversationId, row.id)))
+    const waiting = this.store.db.prepare(`SELECT value ->> '$.id' AS id FROM kv WHERE key GLOB 'master-chat-message:*'
+      AND value ->> '$.waiting_consultations'=1 AND value ->> '$.conversation_id'=? AND value ->> '$.state'='running' LIMIT 1`).get(conversationId)
+    return !!waiting && (waiting.id !== messageId || !!this.consultations?.hasActive(conversationId, messageId))
   }
   assignProject(id: string, projectId: string, owner: string): Conversation {
     const chat = this.get(id, owner)
@@ -263,7 +264,9 @@ export class Conversations {
       ? "SELECT value FROM kv WHERE key LIKE ? ESCAPE '\\' AND COALESCE(value ->> '$.revision',0)>? ORDER BY value ->> '$.revision' LIMIT 51"
       : "SELECT value FROM kv WHERE key LIKE ? ESCAPE '\\' AND value ->> '$.seq'<? ORDER BY value ->> '$.seq' DESC LIMIT 51")
       .all(prefix, incremental ? afterRevision! : before).map(row => JSON.parse(String(row.value)) as ConversationMessage)
-    const selected = rows.slice(0, 50), tools = this.tools.state(id), resetTools = afterTool !== undefined && afterTool > tools.events.length
+    const selected = rows.slice(0, 50), tools = this.tools.state(id)
+    // When a saved revision is ahead of this store the client replaces the entire page, including tools.
+    const resetTools = afterTool !== undefined && (afterTool > tools.events.length || afterRevision !== undefined && !incremental)
     // Older failures have no timestamp on the message. Project the matching closed input without rewriting history.
     for (const message of selected) if (message.state === 'failed' && !message.failed_at) {
       const input = getOutputInput(this.store, id, message.id)
@@ -475,24 +478,32 @@ export class Conversations {
   }
   meetingSource(chat: Conversation) {
     const rows = this.rows(chat.id)
-    if (rows.some(row => ['queued', 'running', 'steering', 'unknown'].includes(row.state)))
+    if (rows.some(row => ['queued', 'running', 'steering'].includes(row.state) ||
+      row.state === 'unknown' && row.steering?.state !== 'unknown' || row.state === 'steered' && row.steering?.state === 'queued'))
       throw new ClusterError(409, 'conversation_busy', '原对话仍有未决消息，请先核对。')
     // A late display title is unrelated to the approved source, unlike a user edit.
     const source = chat.auxiliary_title && !chat.custom_title ? { ...chat, title: '' } : chat
-    return { revision: digest([source, rows.map(row => [row.id, row.revision, row.state, row.superseded_by])]),
+    const excluded = rows.filter(row => row.state === 'unknown')
+    const confirmed = new Set(rows.filter(row => row.state === 'replied' || row.steering?.state === 'delivered')
+      .flatMap(row => [...row.attachment_ids ?? [], ...row.reference_attachment_ids ?? []]))
+    return { revision: digest([source, rows.map(row => [row.id, row.revision, row.state, row.superseded_by, row.text,
+      row.steering?.state, row.attachment_ids, row.reference_attachment_ids])]),
+      excluded_inputs: excluded.map(row => row.seq), excluded_files: excluded.flatMap(row => row.attachment_ids ?? []).filter(id => !confirmed.has(id)),
       users: this.context(chat).filter(row => row.role === 'user').map(row => row.text) }
   }
-  bindApprovedMeeting(chat: Conversation, taskId: string) {
+  bindApprovedMeeting(chat: Conversation, taskId: string, userReferences: ReadonlySet<string>) {
     if (chat.task_id) throw new ClusterError(409, 'conversation_busy', '原对话已启动其他任务。')
-    this.meetingSource(chat)
+    const excluded_files = this.meetingSource(chat).excluded_files.filter(id => !userReferences.has(id))
     if (chat.history_task_id) {
       for (const file of this.store.cluster.attachments.list(chat.id, chat.owner)) {
+        if (excluded_files.includes(file.id)) continue
         const id = randomUUID()
         this.store.db.prepare(`INSERT INTO cluster_attachment (id,owner,group_id,value,data,text,pages,upload_key)
           SELECT ?,owner,?,json_set(value,'$.id',?),data,text,pages,NULL FROM cluster_attachment WHERE id=? AND owner=?`)
           .run(id, taskId, id, file.id, chat.owner)
       }
-    } else this.store.db.prepare('UPDATE cluster_attachment SET group_id=? WHERE group_id=? AND owner=?').run(taskId, chat.id, chat.owner)
+    } else this.store.db.prepare('UPDATE cluster_attachment SET group_id=? WHERE group_id=? AND owner=? AND id NOT IN (SELECT value FROM json_each(?))')
+      .run(taskId, chat.id, chat.owner, JSON.stringify(excluded_files))
     this.store.set(chats(chat.id), { ...chat, task_id: taskId, updated_at: new Date().toISOString() })
     cancelTitle(this.store, chats(chat.id))
     this.store.delete('cluster-memory-candidate:' + chat.id)

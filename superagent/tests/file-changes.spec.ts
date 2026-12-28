@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { createHash } from 'node:crypto'
 import { clusterHost } from './fixtures/cluster.ts'
@@ -7,6 +7,9 @@ import { bindFileChanges, fileChanges, observeFileChanges, purgeFileChanges } fr
 import { linkedFile } from '../src/cluster/file-links.ts'
 import { appendMemory } from '../src/cluster/memory-store.ts'
 import { deliveryHost } from './fixtures/task-delivery.ts'
+import { TaskDelivery } from '../src/cluster/delivery.ts'
+import { classifyChanges, type VerificationWindow } from '../src/cluster/verification-window.ts'
+import { canonical } from '../src/cluster/file-storage.ts'
 
 let h: ReturnType<typeof clusterHost> | undefined
 const directories: string[] = []
@@ -17,6 +20,56 @@ function setup() {
   const root = directory(), task = h.engine.createTaskGroup({ title: '自动文件清单', goal: '核查文件' }, { actor: 'local-owner', idempotency_key: crypto.randomUUID() }).task
   return { root, id: task.id, observe: () => observeFileChanges(h!.store, task.id, 'local-owner', { directory: root }) }
 }
+function verification(history: number) {
+  const { root, id } = setup(), store = h!.store
+  const observe = () => observeFileChanges(store, id, 'local-owner', { directory: root }, new Set(), true)
+  const previous = observe()
+  for (let index = 0; index < history; index++) writeFileSync(join(root, 'prior-' + index), 'old')
+  previous.finish()
+  const review = () => {
+    const current = observe()
+    return () => {
+      const summary = current.finish()!
+      const window: VerificationWindow = { inputs: [], review: [], incidents: [] }
+      classifyChanges(store, new TaskDelivery(store, () => new Date().toISOString()), root, window, [canonical(join(root, 'report'))], [], summary)
+      return { summary, incidents: window.incidents, history: fileChanges(store, id, 'local-owner') }
+    }
+  }
+  return { root, review }
+}
+it.each([0, 255, 256])('14 isolates current verifier changes from %i cumulative entries', count => {
+  const { root, review } = verification(count), finish = review()
+  writeFileSync(join(root, 'report'), 'new')
+  const { summary, incidents, history } = finish()
+  expect(summary).toMatchObject({ partial: false, files: [{ path: 'report', kind: 'added' }], verification: { unreadable: [] } })
+  expect(incidents).toEqual([])
+  expect(history.partial).toBe(count === 256)
+  expect(history.files).toHaveLength(Math.min(256, count + 1))
+})
+it('14 keeps observing after a history overflow, including later overwrites and deletions', () => {
+  const { root, review } = verification(256)
+  writeFileSync(join(root, 'a'), 'old')
+  writeFileSync(join(root, 'z'), 'old')
+  const finish = review()
+  writeFileSync(join(root, 'a'), 'replacement')
+  unlinkSync(join(root, 'z'))
+  const { summary, incidents } = finish()
+  expect(summary.files).toMatchObject([{ path: 'a', kind: 'modified' }, { path: 'z', kind: 'deleted' }])
+  expect(incidents.map(row => row.path).sort()).toEqual(['a', 'z'])
+  expect(incidents.every(row => row.kind === 'unresolved')).toBe(true)
+})
+it('14 leaves a real incomplete scan or more than 256 new changes unresolved', () => {
+  const { root, review } = verification(0), missing = review()
+  renameSync(root, root + '-hidden')
+  try {
+    expect(missing()).toMatchObject({ summary: { partial: true, verification: { unreadable: ['.'] } }, incidents: [{ path: '.', kind: 'unresolved' }] })
+  } finally { renameSync(root + '-hidden', root) }
+  const overflow = review()
+  for (let index = 0; index < 257; index++) writeFileSync(join(root, 'new-' + index), 'new')
+  const { summary, incidents } = overflow()
+  expect(summary.partial).toBe(true)
+  expect(incidents).toContainEqual(expect.objectContaining({ path: '.', kind: 'unresolved' }))
+})
 it('observes script outputs, text edits, deletions and binary bytes, with exact net changes across runs', () => {
   const { root, id, observe } = setup()
   writeFileSync(join(root, 'edit.txt'), 'first\nold\nlast\n')

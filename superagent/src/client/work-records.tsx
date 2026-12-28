@@ -102,6 +102,9 @@ function EventRow({ event, owner }: { event: ClusterEvent; owner?: Member }) {
     {['collaboration.peer_question', 'collaboration.peer_reply'].includes(event.type) && <p className="fc-preserve">
       <bdi className="fc-peer-mention">@{text(event.data.recipient_name) ?? text(event.data.recipient_agent_id)}</bdi> {text(event.data.text)}</p>}
     {event.type === 'collaboration.peer_unavailable' && <p className="fc-preserve">{text(event.data.text)}</p>}
+    {event.type === 'collaboration.peer_return_failed' && <p>{text(event.data.reason)}</p>}
+    {typeof event.data.queue_ms === 'number' && typeof event.data.answer_ms === 'number' &&
+      <p>排队 {(event.data.queue_ms / 1000).toFixed(1)} 秒 · 答疑 {(event.data.answer_ms / 1000).toFixed(1)} 秒</p>}
     {(event.type.startsWith('native.') || event.type.startsWith('steering.')) && <details>
       <summary>{event.type.startsWith('steering.') ? '查看引导原文、接收方和结果' : '查看原生执行记录'}</summary>
       <pre className="fc-preserve">{JSON.stringify(event.data, null, 2)}</pre>

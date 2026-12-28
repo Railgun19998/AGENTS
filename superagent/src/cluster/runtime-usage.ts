@@ -1,11 +1,10 @@
 /** Read account metadata only. No inference, CLI login, token refresh or credential writes. */
 import { readFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
 import { fetch } from 'undici'
 import { codexMetadata } from '../executor/adapters/codex-models.ts'
 import { networkDispatcher } from './network.ts'
 import { agyMetadataReader } from './agy-metadata.ts'
+import { claudeApiBilling, claudeCredentialFile, creditFailure, readWithRetry, usageHttpError, UsageReadError } from './usage-refresh.ts'
 import type { ProxySettings } from './configuration-model.ts'
 import type { ProviderUsage, UsageLimit } from './usage-model.ts'
 
@@ -96,7 +95,7 @@ async function json(url: string, key: string, proxy: ProxySettings, headers: Rec
   try {
     const response = await fetch(url, { dispatcher, signal: AbortSignal.timeout(10000), redirect: 'error',
       headers: { Authorization: `Bearer ${key}`, ...headers } })
-    if (!response.ok) { await response.body?.cancel(); throw new Error(`usage HTTP ${response.status}`) }
+    if (!response.ok) { await response.body?.cancel(); throw usageHttpError(response.status) }
     const chunks: Buffer[] = []
     let bytes = 0
     for await (const chunk of response.body!) {
@@ -112,24 +111,27 @@ export async function runtimeUsage(source: UsageSource, proxy: ProxySettings): P
   if (source.type === 'agy') {
     const read = await agyMetadataReader(source.path, proxy)
     const [reading, credits] = await Promise.all([
-      read('usage').then(agyUsage),
-      read('credits').then(agyCredits).catch(() => undefined),
+      readWithRetry('antigravity', () => read('usage')).then(agyUsage),
+      readWithRetry('antigravity.credits', () => read('credits')).then(agyCredits).catch(creditFailure),
     ])
-    if (credits) reading.credits = credits
-    else reading.detail = '模型组限额已读取，AI Credits 暂时无法查询。'
+    if (typeof credits === 'string') reading.detail = credits
+    else reading.credits = credits
     return reading
   }
   if (source.type === 'deepseek') {
-    if (!source.key) throw new Error('missing key')
+    if (!source.key) throw new UsageReadError('credentials')
     // Only the configured official endpoint is eligible; never send the key to a guessed host.
     const base = new URL(source.path)
     if (base.origin !== 'https://api.deepseek.com' || !['', '/', '/v1', '/v1/'].includes(base.pathname) || base.username || base.password || base.search || base.hash)
       throw new Error('unsupported balance endpoint')
     return deepseekUsage(await json(`${base.origin}/user/balance`, source.key, proxy))
   }
-  if (process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_BASE_URL || process.env.CLAUDE_CODE_USE_BEDROCK === '1' || process.env.CLAUDE_CODE_USE_VERTEX === '1')
-    throw new Error('Claude is configured for API billing')
-  const token = process.env.CLAUDE_CODE_OAUTH_TOKEN || JSON.parse(readFileSync(join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), '.credentials.json'), 'utf8')).claudeAiOauth?.accessToken
-  if (typeof token !== 'string' || !token) throw new Error('Claude subscription login unavailable')
+  if (claudeApiBilling()) throw new UsageReadError('no_subscription')
+  let token: unknown = process.env.CLAUDE_CODE_OAUTH_TOKEN
+  if (!token) {
+    try { token = JSON.parse(readFileSync(claudeCredentialFile(), 'utf8'))?.claudeAiOauth?.accessToken }
+    catch (error) { throw new UsageReadError((error as NodeJS.ErrnoException).code === 'ENOENT' ? 'no_subscription' : 'credentials') }
+  }
+  if (typeof token !== 'string' || !token.trim()) throw new UsageReadError('no_subscription')
   return claudeUsage(await json('https://api.anthropic.com/api/oauth/usage', token, proxy, { 'anthropic-beta': 'oauth-2025-04-20' }))
 }

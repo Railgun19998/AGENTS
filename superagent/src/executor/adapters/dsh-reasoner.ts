@@ -1,6 +1,6 @@
 /** DSH's own Agent loop, session log, tools and Windows sandbox; never a Codex protocol emulation. */
 import { randomUUID } from 'node:crypto'
-import { useNativeRuntime } from '../../cluster/runtime-pool.ts'
+import { NativeExitUnconfirmed, useNativeRuntime } from '../../cluster/runtime-pool.ts'
 import { fork } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
@@ -29,7 +29,7 @@ import { formattedRun } from './output-format.ts'
 import { runtimeTimeout } from '../execution-clock.ts'
 import { visibleText } from './visible-output.ts'
 import { redactValue } from '../../cluster/redaction.ts'
-import { createProgressBroadcast, reportAssistantText, reportProgress } from '../../cluster/progress-broadcast.ts'
+import { createProgressBroadcast, nativeMessageText, reportAssistantText, reportProgress } from '../../cluster/progress-broadcast.ts'
 
 const PROVIDER = 'deepseek-official' // Official Harness route ID, not a model name.
 function checkCommandScope(config?: ReasoningConfiguration, session?: NativeSession) {
@@ -70,7 +70,8 @@ export async function dshModels(runtime: RuntimeConfiguration, proxy?: Reasoning
 export class DshInProcess implements Reasoner {
   readonly supportsSteering = true
   readonly capabilities = { steer: 'next_step', intermediate: 'native', attribution: 'unknown', streaming: false, investigation: investigationCapability(this.run) } as const
-  constructor(private readonly options: { apiKey: (runtime: RuntimeConfiguration) => string | undefined; sessionsDirectory?: string; timeout_ms?: number }) {}
+  constructor(private readonly options: { apiKey: (runtime: RuntimeConfiguration) => string | undefined; sessionsDirectory?: string; timeout_ms?: number },
+    private readonly routePeer?: (text: string, thread: string, id: string, replyOnly?: boolean) => Promise<boolean>) {}
   async run(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal,
     configuration?: ReasoningConfiguration, session?: NativeSession, observe?: Parameters<Reasoner['run']>[6]): Promise<ReasoningResult> {
     checkCommandScope(configuration, session)
@@ -97,6 +98,7 @@ export class DshInProcess implements Reasoner {
     let handle: AgentHandle | undefined
     const guidance = new GuidanceInbox(), guided = new Map<string, { input: GuidanceInput; inserted(): void }>()
     let failure: unknown, steps = 0, bytes = 0
+    const missingReport = new Error('DSH 已输出中间消息，但原任务缺少最终结果，未自动重试。')
     const stop = () => handle?.agent.cancel({ kind: 'user' })
     combined.addEventListener('abort', stop, { once: true })
     try {
@@ -115,7 +117,7 @@ export class DshInProcess implements Reasoner {
         session?.no_subagents ? SINGLE_AGENT_INSTRUCTIONS : '', configuration?.context_protocol,
         `身份 ${role}；${session ? '最终结束本轮时' : '最终'}仅输出符合以下 JSON Schema 的纯 JSON：${JSON.stringify(schema)}`].filter(Boolean).join('\n\n') })
       ctx.on('agent/error', ({ error }) => { failure = error })
-      let prompting = false, activeThread = '', hadGuidance = false, pendingGuidanceReplies = 0
+      let prompting = false, activeThread = '', pendingGuidanceReplies = 0
       // Only the active attempt is tracked; committed reasoning blocks fill in blocks without deltas.
       const streamedReasoning = new Set<number>()
       ctx.on('agent/assistant-stream', ({ agent, frame }) => {
@@ -130,28 +132,39 @@ export class DshInProcess implements Reasoner {
         if (frame.type === 'end') { progress.flush(); streamedReasoning.clear() }
       })
       const visibleBySequence = new Map<number, string>()
-      const directed = new Set<number>()
+      const routePeer = this.routePeer ?? configuration?.on_peer_text
+      const directed = new Map<number, boolean>()
+      const nativeText = (body: string) => !session?.peer_answer && !configuration?.visible_output &&
+        !configuration?.auxiliary_instruction && configuration?.prompt_purpose !== 'format_correction' &&
+        nativeMessageText(body) && !/^\s*"/.test(body)
+      const publish = (body: string, seq: number) => {
+        // Only a stand-alone message at the peer boundary below may address a member.
+        if (reportAssistantText({ ...configuration!, on_peer_text: undefined }, pendingGuidanceReplies > 0,
+          body, activeThread, String(seq)) === 'native_message') pendingGuidanceReplies--
+      }
       let steered = 0
       ctx.on('session/event', (_session, event) => {
         if (!prompting || _session.id !== activeThread) return
         if (event.type === 'assistant/message') {
-          session?.activity?.(event.data.message.content.some(block => block.type === 'tool-call') ? 'progress' : 'report')
+          if (visibleBySequence.has(event.seq)) return
           event.data.message.content.forEach((block, index) => {
             if (block.type === 'reasoning' && !streamedReasoning.has(index)) progress.push({ kind: 'thinking', text: block.text,
               state: 'completed', thread_id: _session.id, message_id: String(event.seq) })
           })
           progress.flush()
-          const text = event.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
+          const blocks = event.data.message.content.filter(block => block.type === 'text')
+          const text = blocks.map(block => block.text).join('\n')
           const body = visibleText(String(safe(text)), configuration, { thread_id: _session.id, message_id: String(event.seq) })
           const mixed = event.data.message.content.some(block => block.type === 'tool-call')
-          if (!mixed && !pendingGuidanceReplies && configuration?.on_peer_text &&
-            event.data.message.content.filter(block => block.type === 'text').length === 1 && /^@[^@\r\n]+$/u.test(body.trim()))
-            directed.add(event.seq)
-          if (hadGuidance && !visibleBySequence.has(event.seq) && mixed) {
-            if (reportAssistantText({ ...configuration!, on_peer_text: undefined }, pendingGuidanceReplies > 0, body, _session.id, String(event.seq)) === 'native_message')
-              pendingGuidanceReplies = Math.max(0, pendingGuidanceReplies - 1)
-          }
+          const plain = nativeText(body)
+          session?.activity?.(mixed || plain ? 'progress' : 'report')
+          // A committed assistant/message is the boundary, even when steering keeps
+          // the agent busy through another no-tool step before whenIdle() resolves.
           visibleBySequence.set(event.seq, body)
+          if (!mixed && plain && routePeer && blocks.length === 1 && /^@[^@\r\n]+$/u.test(body.trim())
+            && (!pendingGuidanceReplies || !/[?？]$/.test(body.trimEnd())))
+            directed.set(event.seq, pendingGuidanceReplies > 0)
+          else if (plain) publish(body, event.seq)
         }
         if (event.type === 'assistant/message') configuration?.on_token_usage?.({ id: `${_session.id}:${event.seq}`,
           kind: 'request', counts: disjointTokens(event.data.usage, 'dsh') })
@@ -216,7 +229,6 @@ export class DshInProcess implements Reasoner {
         if (agent.id !== native.id) return
         const item = guided.get(message.id)?.input
         if (item) {
-          hadGuidance = true
           if (!item.peer_question) pendingGuidanceReplies++
           item.confirm(guidanceAccepted); guided.delete(message.id)
         }
@@ -251,19 +263,28 @@ export class DshInProcess implements Reasoner {
         const text = last.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
         const output = safe(visibleBySequence.get(last.seq) ?? visibleText(String(safe(text)), configuration, { thread_id: native.id, message_id: String(last.seq) }))
         const prior = steered
-        if (directed.delete(last.seq) && configuration?.on_peer_text?.(output, native.id, String(last.seq))) {
+        const replyOnly = directed.get(last.seq)
+        if (directed.delete(last.seq) && routePeer && await (replyOnly
+          ? routePeer(output, native.id, String(last.seq), true)
+          : routePeer(output, native.id, String(last.seq)))) {
           if (round >= 31) throw new Error('DSH 成员问答回合已达上限。')
-          await configuration.wait_for_peer?.()
+          await configuration?.wait_for_peer?.()
           combined.throwIfAborted()
           if (prior === steered) native.followup({ id: MessageId(randomUUID()), role: 'user',
             content: [{ type: 'text', text: '请继续本工作项，最终单独提交工作报告。' }], source: { kind: 'dsh-superagent', form: 'relay' } })
           continue
         }
+        // A chat message cannot seed a repair that fabricates a work report.
+        if (nativeText(output)) {
+          if (replyOnly !== undefined) publish(output, last.seq)
+          throw missingReport
+        }
         // step/start identifies a loop step. The completed peer reply is the final assistant message.
         if (session?.peer_answer) session.event('session.turn', { turn_id: `${native.id}:${last.seq}` }, native.id)
         return { output, thread_id: native.id, turn_id: `${native.id}:${last.seq}` }
       }
-    } catch {
+    } catch (error) {
+      if (error === missingReport) throw error
       throw new Error(combined.aborted ? 'DSH 调用已取消或超时；请核对真实执行记录，没有自动重放。' : 'DSH 调用未确认成功，请检查宿主、凭据、模型、工具记录与文件；没有自动重放。')
     } finally {
       progress.close()
@@ -351,7 +372,7 @@ export class DshReasoner implements Reasoner {
           let timer: NodeJS.Timeout | undefined
           try {
             await Promise.race([stopOwnedProcess(child).then(() => closed), new Promise<never>((_, reject) => {
-              timer = setTimeout(() => reject(new Error('DSH 子进程退出未确认。')), 5000)
+              timer = setTimeout(() => reject(new NativeExitUnconfirmed(undefined, 'DSH 子进程退出未确认。')), 5000)
             })])
           } finally { clearTimeout(timer) }
         } }
@@ -413,12 +434,18 @@ export class DshReasoner implements Reasoner {
             else if (message.type === 'activity' && message.runId === runId && ['running', 'progress', 'report'].includes(message.kind))
               session?.activity?.(message.kind)
             else if (message.type === 'request' && message.method === 'agents/wait-peer' && message.runId === runId) {
-              const turn = activeTurn
+              // Only the owner of this live turn can confirm an addressed message.
+              // An unmatched @mention remains a user-visible reply in the worker.
+              const turn = activeTurn, candidate = message.params
+              const matched = !!turn && !failure && !signal.aborted && candidate?.thread === turn.thread_id &&
+                typeof candidate.id === 'string' && typeof candidate.text === 'string' && candidate.text.length <= 3000 &&
+                !!configuration.on_peer_text?.(candidate.text, candidate.thread, candidate.id, candidate.replyOnly === true)
               const complete = () => {
                 if (!ended && child.connected) child.send({ type: 'request-response', runId, id: message.id,
-                  error: !turn || turn !== activeTurn || signal.aborted || !!failure }, () => {})
+                  value: matched, error: !turn || turn !== activeTurn || signal.aborted || !!failure }, () => {})
               }
-              void Promise.resolve(configuration.wait_for_peer?.()).then(complete, stop)
+              if (matched) void Promise.resolve(configuration.wait_for_peer?.()).then(complete, stop)
+              else complete()
             }
             else if (message.type === 'request' && (session || ask)) {
               const investigate = message.method === 'agents/investigate'
@@ -439,9 +466,6 @@ export class DshReasoner implements Reasoner {
               }, () => { if (!ended && child.connected) child.send({ type: 'request-response', runId, id: message.id, error: true }, () => {}) })
             }
             else if (message.type === 'usage') configuration.on_token_usage?.(message.usage)
-            else if (message.type === 'peer-text' && message.runId === runId && activeTurn && !failure && !signal.aborted &&
-              message.thread === activeTurn.thread_id && typeof message.text === 'string')
-              configuration.on_peer_text?.(message.text, message.thread, message.id)
             else if (message.type === 'progress') reportProgress(configuration, message.update)
             else if (message.type === 'visible-message') configuration.visible_output?.emit(message.action, message.source)
             else if (message.type === 'text-session') {

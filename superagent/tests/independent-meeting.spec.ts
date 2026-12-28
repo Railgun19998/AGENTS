@@ -4,6 +4,7 @@ import { textFileApi } from './fixtures/file-api.ts'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
+import { NativeExitUnconfirmed } from '../src/cluster/runtime-pool.ts'
 import { Orchestrator } from '../src/cluster/orchestrator.ts'
 import { Effects } from '../src/app/effects.ts'
 import { Store } from '../src/app/store.ts'
@@ -407,7 +408,7 @@ it.each(['abort', 'exit', 'unknown'])('A7 A9 waits for the old writer to really 
     session!.event('session.started', { thread_id: 'old-writer' })
     signal = oldSignal
     await gate
-    if (route === 'unknown') throw new Error('原生进程清理超时，无法确认退出')
+    if (route === 'unknown') throw new NativeExitUnconfirmed()
     writeFileSync(join(session!.directory, 'button.html'), '<button id="export">v1</button>')
     return response({ state: 'ready', summary: '旧版交付', delivery: { files: [{ path: 'button.html', name: 'button.html' }], checks: [] } }, 'old-writer')
   })

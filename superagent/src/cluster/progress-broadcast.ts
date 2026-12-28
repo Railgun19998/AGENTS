@@ -5,6 +5,8 @@ import { redactText } from './redaction.ts'
 
 export interface ProgressUpdate {
   kind: 'progress' | 'thinking' | 'native_message'
+  /** Complete unsolicited assistant text. Keep the progress budget separate from user replies. */
+  assistant_text?: true
   text: string
   summary?: string
   state?: 'streaming' | 'completed'
@@ -36,6 +38,7 @@ export const PROGRESS_LIMITS: Readonly<ProgressLimits> = {
 export function reportProgress(configuration: ReasoningConfiguration | undefined, update: ProgressUpdate): void {
   if (!configuration?.on_progress || !update.text) return
   try { configuration.on_progress({ kind: update.kind, text: update.text, summary: update.summary ?? '',
+    ...(update.assistant_text && { assistant_text: true }),
     state: update.state ?? 'streaming', truncated: update.truncated ?? false,
     thread_id: update.thread_id ?? null, message_id: update.message_id ?? null }) } catch { /* Display failures cannot change execution. */ }
 }
@@ -53,10 +56,18 @@ export function nativeMessageText(text: string): boolean {
 export function reportAssistantText(configuration: ReasoningConfiguration | undefined, guided: boolean,
   text: string, thread_id: string, message_id?: string): 'native_message' | 'progress' | undefined {
   if (!text || (!configuration?.visible_output && !nativeMessageText(text))) return undefined
-  if (!guided && configuration?.on_peer_text && text.trimStart().startsWith('@') &&
-      configuration.on_peer_text(text, thread_id, message_id)) return undefined
+  // Codex already distinguishes user replies from ordinary commentary by phase.
+  const runtime = configuration?.agent?.runtime
+  const independent = !configuration?.visible_output &&
+    (runtime === 'antigravity_cli' || runtime === 'claude_cli' || runtime === 'dsh')
+  // While a user reply is pending, only an exact answer to an open peer question can be routed.
+  const peer = configuration?.on_peer_text
+  if (peer && text.trimStart().startsWith('@') && (guided
+    ? independent && !/[?？]$/.test(text.trimEnd()) && peer(text, thread_id, message_id, true)
+    : peer(text, thread_id, message_id))) return undefined
   const kind = guided && !configuration?.visible_output ? 'native_message' : 'progress'
-  reportProgress(configuration, { kind, text, state: 'completed', thread_id, message_id })
+  reportProgress(configuration, { kind, text, state: 'completed', thread_id, message_id,
+    ...(kind === 'progress' && independent && { assistant_text: true }) })
   return kind
 }
 
@@ -114,6 +125,7 @@ export function createProgressBroadcast(emit: (update: ProgressBroadcast) => unk
       if (!text) continue
       const summary = text.split('\n').slice(0, limits.summary_lines).join('\n').slice(0, limits.summary_chars)
       const value: ProgressBroadcast = { kind: update.kind, text, summary,
+        ...(update.assistant_text && { assistant_text: true }),
         state: update.state === 'completed' ? 'completed' : 'streaming', truncated: !!update.truncated || safe.length > budget,
         thread_id: typeof update.thread_id === 'string' ? redactText(update.thread_id, { secrets: options.secrets, maxLength: 200 }) : null,
         message_id: typeof update.message_id === 'string' ? redactText(update.message_id, { secrets: options.secrets, maxLength: 200 }) : null }
@@ -136,7 +148,8 @@ export function createProgressBroadcast(emit: (update: ProgressBroadcast) => unk
     },
     push(update: ProgressUpdate) {
       // Keep individual native messages separate, even when several arrive within the debounce window.
-      if (update?.kind === 'native_message' && update.state === 'completed' && typeof update.text === 'string') {
+      if ((update?.kind === 'native_message' || update?.kind === 'progress' && update.assistant_text === true)
+        && update.state === 'completed' && typeof update.text === 'string') {
         if (closed || !nativeMessageText(update.text)) return
         flush()
         pending.push(update)

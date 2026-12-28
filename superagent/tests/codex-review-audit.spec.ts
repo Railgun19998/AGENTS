@@ -3,7 +3,8 @@ import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { observeTools } from '../src/executor/tool-audit.ts'
 import { CodexReasoner } from '../src/executor/adapters/codex-reasoner.ts'
-import { decideDelivery, deliveryHost } from './fixtures/task-delivery.ts'
+import { Orchestrator } from '../src/cluster/orchestrator.ts'
+import { decideDelivery, deliveryHost, deliveryIdentity } from './fixtures/task-delivery.ts'
 
 const session = { threadId: 'thread', turnId: 'turn' }
 const item = { id: 'exec-1', type: 'commandExecution', status: 'completed', exitCode: 0 }
@@ -75,10 +76,22 @@ it('retains only verified edit IDs and paths, invalidating them on a later confl
 })
 
 // Controlled stdio peer, real Codex adapter, dispatcher and SQLite. No account or network.
-it.each(['approved', 'denied', 'timedOut', 'aborted', 'missing'])('records a redacted %s verdict before verifier acceptance', async status => {
+it.each(['approved', 'denied', 'timedOut', 'aborted', 'missing', 'recovered'])('records a redacted %s verdict before verifier acceptance', async mode => {
+  const status = mode === 'recovered' ? 'missing' : mode
   let adapter: CodexReasoner
+  let late: (verdict: string) => void
+  let investigations = 0
   const h = deliveryHost({ async run(role, input, _schema, signal, config, session) {
     if (role !== 'verifier') return { thread_id: 'producer', turn_id: 'build', output: { state: 'ready', summary: '检查对象' } }
+    if (++investigations === 2) {
+      const file = JSON.parse(input).delivery_candidates[0]
+      const item = { type: 'imageView', id: 'observation' }
+      session!.event('item/started', { item })
+      session!.event('item/completed', { item: { ...item, status: 'completed' } })
+      return { thread_id: 'fresh', turn_id: 'inspect', output: { state: 'ready', summary: '新会话复核', delivery: { files: [],
+        checks: [{ artifact_id: file.id, sha256: file.sha256, status: 'passed', method: '复核', evidence: '新依据' }] } } }
+    }
+    late = verdict => session!.event(end, review(verdict))
     const result = await adapter.run(role, input, { type: 'object' }, signal, config, session)
     const file = JSON.parse(input).delivery_candidates[0]
     return { ...result, output: { state: 'ready', summary: '独立核查', delivery: { files: [], checks: [
@@ -128,6 +141,70 @@ it.each(['approved', 'denied', 'timedOut', 'aborted', 'missing'])('records a red
       expect(receipt!.review_reason).toBeTruthy()
       expect(task.delivery?.checks[0]?.review_reason).toBeTruthy()
       expect(task.delivery?.manifest).toBeUndefined()
+      const inspect = () => h.engine.reviewTaskEvidence(id, { expected_version: h.store.cluster.groups.get(id)!.version },
+        { actor: task.task.owner, idempotency_key: crypto.randomUUID() })
+      expect(inspect().delivery?.evidence_reviews?.at(-1)?.outcome).toBe('blocked')
+      expect(h.engine.canVerify(id)).toBe(false)
+      if (mode === 'recovered') {
+        const controls: string[][] = []
+        const master = { async run(_role: string, input: string) {
+          const ctx = JSON.parse(input)
+          if (ctx.purpose === 'task_message') controls.push(ctx.available_controls)
+          return { thread_id: crypto.randomUUID(), turn_id: crypto.randomUUID(),
+            output: { response: { reply: '核对现状', control: null, forward: null } } }
+        } }
+        const controller = new Orchestrator(h.store, h.engine, master, master, h.effects, undefined, h.dispatcher)
+        const probe = async () => {
+          controller.message(id, { text: '核查当前可用的验收动作' }, deliveryIdentity())
+          await h.effects.idle()
+          return controls.at(-1)
+        }
+        try {
+          expect(await probe()).not.toContain('review_evidence')
+          h.store.cluster.events.add({ task_group_id: id, at: new Date().toISOString(), version: task.task.version,
+            type: 'native.item/autoApprovalReview/completed', data: { assignment_id: 'unrelated' } })
+          expect(await probe()).not.toContain('review_evidence')
+          late!('approved')
+          expect(await probe()).toContain('review_evidence')
+          expect(controls).toHaveLength(3)
+        } finally { controller.close() }
+      } else late!('approved')
+      const revised = inspect()
+      expect(JSON.stringify(h.store.cluster.events.list(0,id,500))).not.toContain('PRIVATE')
+      if (status === 'missing') {
+        expect(revised.delivery?.evidence_reviews?.at(-1), JSON.stringify(h.store.cluster.events.list(0,id,200).filter(e =>
+          e.data.assignment_id === receipt!.assignment_id).map(e => e.type))).toMatchObject({ outcome: 'supplement', commands: 1 })
+        expect(receipt).toMatchObject({ review_cause: 'approval_unconfirmed' })
+        expect(h.engine.canVerify(id)).toBe(true)
+        expect(() => decideDelivery(h, id, 'deliver_with_issues')).toThrow('待复核')
+        if (mode === 'recovered') {
+          expect(investigations).toBe(1)
+          h.engine.dispatchVerification(id, { expected_version: revised.task.version, step_id: 'verify' },
+            { actor: task.task.owner, idempotency_key: crypto.randomUUID() })
+          await h.effects.idle()
+          expect(investigations).toBe(2)
+          const done = decideDelivery(h, id)
+          expect(done.task.stage).toBe('completed')
+          expect(done.delivery!.manifest!.receipt_ids).not.toContain(receipt!.id)
+          expect(done.delivery!.receipts![0]).toEqual(receipt)
+          return
+        }
+        // Text-only historical rows remain reviewable using the same immutable journal.
+        const state = h.store.cluster.deliveries.get(id)!
+        delete state.receipts![0]!.review_cause
+        for (const wording of ['会话、操作终态或副作用尚未核实，已保留原始检查，不放行或自动重试。', 'waiting for review']) {
+          state.receipts![0]!.review_reason = wording
+          h.store.cluster.deliveries.save(id, state)
+          expect(inspect().delivery?.evidence_reviews?.at(-1)?.outcome).toBe('supplement')
+        }
+        late!('denied')
+        expect(h.engine.canVerify(id)).toBe(false)
+        expect(inspect().delivery?.evidence_reviews?.at(-1)?.outcome).toBe('blocked')
+      } else {
+        expect(revised.delivery?.evidence_reviews?.at(-1)?.outcome).toBe('blocked')
+        expect(h.engine.canVerify(id)).toBe(false)
+      }
+      expect(revised.delivery?.manifest).toBeUndefined()
     }
   } finally { await h.close() }
 })

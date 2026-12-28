@@ -1,6 +1,7 @@
 /** Task memory review: originals, master summaries, scoped notes and cited cross-role handoffs. */
 import { useState, type FormEvent } from 'react'
 import { usePoll } from './api.ts'
+import { usePagePoll } from './page-cache.ts'
 import { usePanel } from './provider.tsx'
 import { Button, Modal, Select } from './controls.tsx'
 import { Message, useMutation } from './cluster-actions.tsx'
@@ -84,7 +85,7 @@ export function MemoryPanel({ detail }: { detail: TaskGroupDetail }) {
 
 export function ProjectMemoryPanel({ id, standalone = false }: { id: string; standalone?: boolean }) {
   const { call } = usePanel(), [content, setContent] = useState(''), [readError, setReadError] = useState('')
-  const { data, error, reload } = usePoll(() => call('GET projects/:id/memory', { id }), [id])
+  const { data, error, reload } = usePagePoll('project-memory:' + id, () => call('GET projects/:id/memory', { id }), [id])
   const action = useMutation(reload)
   const size = (value: number) => `${(value / 1024).toFixed(1)} KiB`
   const revision = data?.revision ? ` · v${data.revision}` : ''

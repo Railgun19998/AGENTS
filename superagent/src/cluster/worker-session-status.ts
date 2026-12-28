@@ -43,6 +43,7 @@ export interface WorkerSessionStatus {
   switched?: { from: string; to: string; at: string; rework: boolean }
   reworks: number | null
   answers: number
+  peer_pending?: boolean
 }
 
 /** Called only by the owner-checked HTTP detail route, never by model input construction. */
@@ -112,6 +113,7 @@ export function workerSessionStatus(store: Store, detail: TaskGroupDetail,
       activity.get(attempt.id), native.last_activity, peer?.at, switched?.at, answer?.at].filter((t): t is string => !!t)
     return [{ ticket_id: ticket.id, assignment_id: attempt.id, thread_id: thread, turn_id: answer?.turn ?? peer?.turn ?? native.turn_id,
       state, resident, last_activity: times.sort().at(-1)!, resume, session_action: native.session_action, answers: counts.get(ticket.id) ?? 0,
+      ...!questions?.size && store.cluster.peerPending?.(attempt.id) && { peer_pending: true },
       reworks: legacy && ticket.assignments.some(a => a.reworkFeedback) ? null : repairs.get(ticket.id) ?? 0,
       switched: switched && native.thread_id && native.thread_id !== switched.from
         ? { ...switched, to: native.thread_id, rework: !!attempt.reworkFeedback } : undefined }]

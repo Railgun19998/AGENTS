@@ -17,6 +17,21 @@ import { executionRecordsReasoner } from './execution-records.ts'
 export const WORKER_REPORT_ITEM_LIMIT = 3200
 export const WORKER_REPORT_TOTAL_LIMIT = 18000
 export const WORKER_ORIGINAL_PAGE_LIMIT = 6000
+const ORIGINAL_ROUNDS = 128
+
+/** Merge overlapping UTF-16 intervals. Reslicing an already supplied page adds no coverage. */
+function recordRange(ranges: [number, number][], start: number, end: number) {
+  if (end <= start || ranges.some(([a, b]) => a <= start && b >= end)) return false
+  for (let i = ranges.length - 1; i >= 0; i--) {
+    const [a, b] = ranges[i]!
+    if (a > end || b < start) continue
+    start = Math.min(a, start)
+    end = Math.max(b, end)
+    ranges.splice(i, 1)
+  }
+  ranges.push([start, end])
+  return true
+}
 export const WORKER_ORIGINAL_PROTOCOL = '工作项报告投影仅是索引，不代替原文验收。read_worker_original 按本轮 ref、sha256、offset、length 读取宿主授权的确定版本，单页最多6000个UTF-16单元。worker_original_results 返回原文、版本及 next_offset；分片按offset还原。冻结文本候选必须完整读取后才能填 passed；读不到则填 pending。引用不扩大工具、网络、文件或执行授权。'
 const readSchema = z.object({ action: z.literal('read_worker_original'), ref: z.string().min(1).max(500), sha256: z.string().regex(/^[a-f0-9]{64}$/),
   offset: z.number().int().min(0), length: z.number().int().min(1).max(WORKER_ORIGINAL_PAGE_LIMIT) }).strict()
@@ -262,11 +277,12 @@ export function workerContextReasoner(store: Store, ticketId: string, assignment
       if (agy) value.instruction = [value.instruction, originalProtocol].filter(Boolean).join('\n')
       const config = agy ? configuration : { ...configuration,
         context_protocol: [configuration.context_protocol, originalProtocol].filter(Boolean).join('\n') }
-      for (let round = 0; round < 128; round++) {
+      for (let round = 0; round < ORIGINAL_ROUNDS; round++) {
         authorize()
         if (round) session?.assertWork?.()
-        const result = await adapter.run(role, JSON.stringify({ ...value, worker_original_results: results }), envelope.schema, signal,
-          config, session, observe)
+        const remaining = ORIGINAL_ROUNDS - round
+        const result = await adapter.run(role, JSON.stringify({ ...value, worker_original_results: results,
+          worker_original_rounds_remaining: remaining }), remaining > 1 ? envelope.schema : schema, signal, config, session, observe)
         authorize()
         const output = envelope.value(result.output), action = readSchema.safeParse(output)
         const pages = action.success ? [action.data] : batch ? batchSchema.safeParse(output).data?.pages : undefined
@@ -298,21 +314,23 @@ export function workerContextReasoner(store: Store, ticketId: string, assignment
             if (assigned.get(id)?.sha256 !== source.original.sha256) throw new Error('工作项验收未对应冻结原文版本。')
             // Only compressed candidates require host page receipts; short originals were supplied verbatim.
             if (!source.requires_read) continue
-            const intervals = [...source.read].sort(([a], [b]) => a - b)
-            let through = 0
-            for (const [start, end] of intervals) { if (start > through) break; through = Math.max(through, end) }
-            if (through < source.text.length) throw new Error('工作项冻结候选原文尚未完整读取，不能仅凭摘要验收通过；应标记 pending。')
+            if (!source.read.some(([start, end]) => !start && end === source.text.length))
+              throw new Error('工作项冻结候选原文尚未完整读取，不能仅凭摘要验收通过；应标记 pending。')
           }
           return { ...result, output: envelope.finish(result.output) }
         }
+        if (remaining === 1) break
+        let advanced = false
         for (const request of pages) {
           const source = sources.get(request.ref)
           if (!source || source.original.sha256 !== request.sha256 || request.offset > source.text.length) throw new Error('工作项原文引用越权、失效或版本不匹配。')
           source.validate(); authorize()
           const end = Math.min(source.text.length, request.offset + request.length), text = source.text.slice(request.offset, end)
-          source.read.push([request.offset, end])
+          if (!recordRange(source.read, request.offset, end)) continue
+          advanced = true
           results.push({ request, result: { ...source.original, ref: request.ref, offset: request.offset, text, next_offset: end < source.text.length ? end : null } })
         }
+        if (!advanced) throw new Error('重复请求没有新增原文，已停止调用。请从未读位置继续或分批验收。')
       }
       throw new Error('工作项原文读取达到128轮预算，请分批验收；未声明验收通过。')
     } }

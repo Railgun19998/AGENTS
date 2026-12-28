@@ -7,47 +7,81 @@ import { runtimeEntry } from '../../cluster/runtime-entry.ts'
 import type { ProxySettings, RuntimeModels } from '../../cluster/configuration-model.ts'
 import { stopOwnedProcess } from './native-session.ts'
 
+const metadataErrors = {
+  timeout: 'Codex 元数据查询超时。', network: 'Codex 元数据连接失败。', auth: 'Codex 登录或账号权限异常。',
+  rate_limited: 'Codex 请求过于频繁。', upstream: 'Codex 服务暂时不可用。', rpc: 'Codex 拒绝读取元数据。',
+  protocol: 'Codex 返回的元数据格式无效。', cli: 'Codex CLI 无法启动或提前退出。',
+}
+/** Maps metadata RPC failures to safe messages shared by catalog and quota readers. */
+export class CodexMetadataError extends Error {
+  constructor(readonly kind: keyof typeof metadataErrors, readonly httpStatus?: number) { super(metadataErrors[kind]) }
+}
+
+/** Only the matched quota RPC may supply hints. Never retain raw messages, URLs or stderr. */
+function quotaError(error: any): CodexMetadataError {
+  const info = error?.data?.codexErrorInfo
+  const message = typeof error?.message === 'string' ? error.message.slice(0, 4096).replace(/https?:\/\/\S+/gi, '') : ''
+  const status = [error?.data?.httpStatusCode, error?.data?.statusCode, info?.httpConnectionFailed?.httpStatusCode,
+    Number(/\b(?:http(?: status(?: code)?)?|unexpected status(?: code)?|status code)[:= ]+([45]\d\d)\b/i.exec(message)?.[1])]
+    .find(value => Number.isInteger(value) && value >= 400 && value <= 599)
+  if (status) return new CodexMetadataError(status === 401 || status === 403 ? 'auth' : status === 429 ? 'rate_limited'
+    : status === 408 ? 'timeout' : status >= 500 ? 'upstream' : 'rpc', status)
+  if (info === 'unauthorized' || /\b(?:not (?:logged|signed) in|unauthorized|authentication required|invalid token|token expired)\b/i.test(message))
+    return new CodexMetadataError('auth')
+  if (info === 'rateLimitExceeded' || info === 'usageLimitExceeded' || /\b(?:too many requests|rate limit exceeded)\b/i.test(message))
+    return new CodexMetadataError('rate_limited')
+  if (/\b(?:timed out|timeout|ETIMEDOUT|deadline exceeded)\b/i.test(message)) return new CodexMetadataError('timeout')
+  if (info?.httpConnectionFailed || /\b(?:ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|error sending request|connection (?:reset|refused)|dns error|failed to connect)\b/i.test(message))
+    return new CodexMetadataError('network')
+  return new CodexMetadataError('rpc')
+}
+
 /** Shared read-only metadata connection; callers never start a model thread or turn. */
 export async function codexMetadata<T>(path: string, proxy: ProxySettings | undefined,
   read: (rpc: (method: string, params: unknown) => Promise<any>) => Promise<T>,
   options: { prefix?: string[]; timeout_ms?: number; directory?: string } = {}): Promise<T> {
   const binary = runtimeEntry('codex_app_server', path).path
-  if (!binary) throw new Error('找不到 Codex 入口。')
+  if (!binary) throw new CodexMetadataError('cli')
   // Match CodexReasoner's config resolution and suppress startup hooks/notifications.
-  const child = spawn(binary, [...options.prefix ?? [], 'app-server', '--stdio', '-c', 'features.hooks=false', '-c', 'notify=[]'],
-    { cwd: process.cwd(), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: runtimeEnvironment(proxy) })
+  let child
+  try {
+    child = spawn(binary, [...options.prefix ?? [], 'app-server', '--stdio', '-c', 'features.hooks=false', '-c', 'notify=[]'],
+      { cwd: process.cwd(), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: runtimeEnvironment(proxy) })
+  } catch { throw new CodexMetadataError('cli') }
   const exited = new Promise<void>(yes => child.once('close', () => yes()))
   const lines = createInterface({ input: child.stdout })
   let sequence = 0, bytes = 0, failure: Error | undefined
-  const pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void }>()
-  const fail = () => {
-    failure = new Error('Codex 元数据读取失败，请检查入口、登录和网络后重试。')
+  const pending = new Map<number, { method: string; resolve: (value: any) => void; reject: (error: Error) => void }>()
+  const fail = (kind: 'cli' | 'protocol' | 'timeout') => {
+    failure ??= new CodexMetadataError(kind)
     for (const item of pending.values()) item.reject(failure)
     pending.clear()
   }
-  const send = (value: unknown) => child.stdin.write(`${JSON.stringify(value)}\n`, error => { if (error) fail() })
+  const cliFailed = () => fail('cli')
+  const send = (value: unknown) => child.stdin.write(`${JSON.stringify(value)}\n`, error => { if (error) cliFailed() })
   const rpc = (method: string, params: unknown): Promise<any> => new Promise((yes, no) => {
     if (failure) { no(failure); return }
     const id = ++sequence
-    pending.set(id, { resolve: yes, reject: no }); send({ id, method, params })
+    pending.set(id, { method, resolve: yes, reject: no }); send({ id, method, params })
   })
   lines.on('line', line => {
     bytes += Buffer.byteLength(line)
-    if (bytes > 2 * 1024 * 1024) { fail(); return }
+    if (bytes > 2 * 1024 * 1024) { fail('protocol'); return }
     try {
       const message = JSON.parse(line)
       if (message.method && message.id !== undefined) {
-        send({ id: message.id, error: { code: -32601, message: 'Metadata discovery does not accept requests' } }); fail(); return
+        send({ id: message.id, error: { code: -32601, message: 'Metadata discovery does not accept requests' } }); fail('protocol'); return
       }
       const item = pending.get(message.id)
       if (!item) return
-      pending.delete(message.id)
-      if (message.error) item.reject(new Error('Codex 拒绝读取元数据。'))
+      if (!message.error && !Object.hasOwn(message, 'result')) { fail('protocol'); return }
+      if (message.error) item.reject(item.method === 'account/rateLimits/read' ? quotaError(message.error) : new CodexMetadataError('rpc'))
       else item.resolve(message.result)
-    } catch { fail() }
+      pending.delete(message.id)
+    } catch { fail('protocol') }
   })
-  child.on('error', fail); child.on('exit', fail); child.stdin.on('error', fail); child.stderr.resume()
-  const timeout = setTimeout(fail, options.timeout_ms ?? 15000)
+  child.on('error', cliFailed); child.on('exit', cliFailed); child.stdin.on('error', cliFailed); child.stderr.resume()
+  const timeout = setTimeout(() => fail('timeout'), options.timeout_ms ?? 15000)
   try {
     await rpc('initialize', { clientInfo: { name: 'windows_cluster_planner', version: '0.2.0' }, capabilities: { experimentalApi: false } })
     send({ method: 'initialized', params: {} })

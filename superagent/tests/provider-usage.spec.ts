@@ -1,4 +1,8 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { CodexMetadataError } from '../src/executor/adapters/codex-models.ts'
+import { UsageReadError, usageHttpError } from '../src/cluster/usage-refresh.ts'
 import { codexUsage, claudeUsage, deepseekUsage, agyUsage, agyCredits, runtimeUsage } from '../src/cluster/runtime-usage.ts'
 import { codexAccount, claudeAccount, runtimeAccount } from '../src/cluster/runtime-account.ts'
 import { ClusterSettings } from '../src/cluster/configuration.ts'
@@ -16,7 +20,7 @@ const balance = { is_available: true, balance_infos: [{ currency: 'CNY', total_b
 const reading = { limits: [{ id: '5h', label: '5 小时限额', remaining_percent: 8 }], balances: [], source: 'fixture' }
 const identity = (key: string) => ({ actor: 'local-owner', idempotency_key: key })
 beforeEach(() => { host = clusterHost(); vi.mocked(runtimeUsage).mockReset().mockResolvedValue(reading); vi.mocked(runtimeAccount).mockReset().mockResolvedValue({ status: 'available', email: 'account@example.com', plan: 'plus', detail: '', checked_at: '' }) })
-afterEach(() => { host.close(); vi.restoreAllMocks(); vi.unstubAllEnvs() })
+afterEach(() => { vi.useRealTimers(); host.close(); vi.restoreAllMocks(); vi.unstubAllEnvs() })
 
 it('reads every Codex bucket without duplicating the legacy bucket, retaining zero and reset times', () => {
   const primary = { usedPercent: 92, windowDurationMins: 300, resetsAt: 1796000000 }
@@ -50,12 +54,17 @@ it('includes a configured AGY source in the existing quota endpoint and keeps it
   let now = Date.now(); vi.spyOn(Date, 'now').mockImplementation(() => now)
   const settings = new ClusterSettings(host.store)
   settings.saveRuntime('antigravity_cli', { expected_version: 0, path: 'configured-agy.exe', model: '', api_key_env: '' }, identity('agy'))
-  expect((await settings.usage()).find(row => row.id === 'antigravity')).toMatchObject({ configured: true, status: 'available', kind: 'quota', limits: reading.limits })
+  const prior = (await settings.usage()).find(row => row.id === 'antigravity')!
+  expect(prior).toMatchObject({ configured: true, status: 'available', kind: 'quota', limits: reading.limits })
   expect(runtimeUsage).toHaveBeenCalledWith({ type: 'agy', path: 'configured-agy.exe' }, expect.anything())
   vi.mocked(runtimeUsage).mockRejectedValue(new Error('private-diagnostic'))
   now += 300000
   const row = (await settings.usage(true)).find(row => row.id === 'antigravity')!
-  expect(row).toMatchObject({ configured: true, status: 'unavailable', limits: [] }); expect(row.detail).toContain('Antigravity'); expect(JSON.stringify(row)).not.toContain('private-diagnostic')
+  expect(row).toMatchObject({ configured: true, status: 'stale', limits: prior.limits, checked_at: prior.checked_at })
+  expect(row.failed_at).toBeTruthy(); expect(row.detail).toContain('Antigravity'); expect(JSON.stringify(row)).not.toContain('private-diagnostic')
+  vi.mocked(runtimeUsage).mockRejectedValue(new AgyMetadataError('logged_out', 'private-diagnostic'))
+  now += 300000
+  expect((await settings.usage()).find(item => item.id === 'antigravity')).toMatchObject({ status: 'unavailable', limits: [] })
 })
 it('starts AGY quota and credits together after a single CLI check', async () => {
   const actual = await vi.importActual<typeof import('../src/cluster/runtime-usage.ts')>('../src/cluster/runtime-usage.ts')
@@ -73,6 +82,22 @@ it('starts AGY quota and credits together after a single CLI check', async () =>
     expect(read).toHaveBeenCalledWith('usage'); expect(read).toHaveBeenCalledWith('credits')
   } finally { gate.resolve() }
   expect(await result).toMatchObject({ limits: [{ remaining_percent: 0 }], credits: { balance: '0' } })
+})
+it.each(['usage', 'credits'])('retries only the failed AGY %s command without repeating startup', async command => {
+  const actual = await vi.importActual<typeof import('../src/cluster/runtime-usage.ts')>('../src/cluster/runtime-usage.ts')
+  vi.useFakeTimers()
+  let failed = false
+  const read = vi.fn(async (part: 'usage' | 'credits') => {
+    if (part === command && !failed) { failed = true; throw new AgyMetadataError('unavailable', 'not for logs', 'network') }
+    if (part === 'credits') return { remaining_credits: 6 }
+    return { groups: [{ name: 'group', buckets: [{ id: 'limit', window: '5h', remaining_fraction: 0.5 }] }] }
+  })
+  vi.mocked(agyMetadataReader).mockClear().mockResolvedValueOnce(read)
+  const result = actual.runtimeUsage({ type: 'agy', path: 'fake-agy' }, { mode: 'direct', url: '', no_proxy: '' })
+  await vi.advanceTimersByTimeAsync(1000)
+  expect(await result).toMatchObject({ limits: [{ remaining_percent: 50 }], credits: { balance: '6' } })
+  expect(agyMetadataReader).toHaveBeenCalledOnce()
+  expect(read.mock.calls).toEqual([['usage'], ['credits'], [command]])
 })
 it.each(['failed', 'invalid'])('preserves AGY quota on %s credits without forwarding CLI diagnostics', async outcome => {
   const actual = await vi.importActual<typeof import('../src/cluster/runtime-usage.ts')>('../src/cluster/runtime-usage.ts')
@@ -155,6 +180,132 @@ it('coalesces slow queries and starts the cooldown after completion, including f
   await settings.usage(true); expect(runtimeUsage).toHaveBeenCalledTimes(2)
   now += 1
   await settings.usage(true); expect(runtimeUsage).toHaveBeenCalledTimes(4)
+})
+it('coalesces one delayed Codex retry, preserves the successful timestamp across failures and clears stale state on recovery', async () => {
+  vi.useFakeTimers()
+  const messages = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  const settings = new ClusterSettings(host.store)
+  const [initial] = await settings.usage()
+  const stored = host.store.get('cluster-memory-quota:codex')
+  const calls = () => vi.mocked(runtimeUsage).mock.calls.map(([source]) => source.type)
+  const other = { ...reading, credits: { balance: '42', unlimited: false } }
+  vi.mocked(runtimeUsage).mockClear().mockImplementation(async source => {
+    if (source.type === 'codex') throw new CodexMetadataError('timeout')
+    return other
+  })
+  await vi.advanceTimersByTimeAsync(300000)
+  const first = settings.usage()
+  await vi.advanceTimersByTimeAsync(999)
+  const concurrent = settings.usage(true)
+  expect(calls()).toEqual(['codex', 'claude'])
+  await vi.advanceTimersByTimeAsync(1)
+  const result = await first
+  expect(await concurrent).toEqual(result)
+  expect(calls()).toEqual(['codex', 'claude', 'codex'])
+  expect(result[0]).toMatchObject({ status: 'stale', checked_at: initial!.checked_at, failed_at: new Date().toISOString(), limits: reading.limits })
+  expect(result[0]!.detail).toContain('超时')
+  expect(result[1]).toMatchObject({ status: 'available', credits: other.credits })
+  expect(messages.mock.calls.map(([, entry]) => entry.action)).toEqual(['retry', 'failed'])
+  await vi.advanceTimersByTimeAsync(299999)
+  expect((await settings.usage(true))[0]).toEqual(result[0])
+  expect(calls().filter(id => id === 'codex')).toHaveLength(2)
+  await vi.advanceTimersByTimeAsync(1)
+  const again = settings.usage()
+  await vi.advanceTimersByTimeAsync(1000)
+  const [stale] = await again
+  expect(stale).toMatchObject({ status: 'stale', checked_at: initial!.checked_at, failed_at: new Date().toISOString() })
+  expect(host.store.get('cluster-memory-quota:codex')).toEqual(stored)
+  await vi.advanceTimersByTimeAsync(300000)
+  vi.mocked(runtimeUsage).mockResolvedValue(other)
+  const [fresh] = await settings.usage()
+  expect(fresh).toMatchObject({ status: 'available', checked_at: new Date().toISOString(), credits: other.credits, detail: '' })
+  expect(fresh?.failed_at).toBeUndefined()
+})
+it('recovers on one retry, never logs raw diagnostics and does not rerun a healthy provider', async () => {
+  vi.useFakeTimers()
+  const log = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  const settings = new ClusterSettings(host.store)
+  vi.mocked(runtimeUsage).mockRejectedValueOnce(new TypeError('private URL', { cause: Object.assign(new Error('secret'), { code: 'ECONNRESET' }) }))
+  const pending = settings.usage()
+  await vi.advanceTimersByTimeAsync(1000)
+  const rows = await pending
+  expect(rows.every(row => row.status === 'available')).toBe(true)
+  expect(vi.mocked(runtimeUsage).mock.calls.map(([source]) => source.type)).toEqual(['codex', 'claude', 'codex'])
+  expect(log).toHaveBeenCalledExactlyOnceWith('[provider-usage]', expect.objectContaining({ provider: 'codex', action: 'retry', kind: 'network' }))
+  expect(JSON.stringify([log.mock.calls, rows])).not.toMatch(/secret|private URL/)
+})
+it.each([401, 403, 429, 503])('handles HTTP %i with a bounded retry policy and sanitized failure details', async status => {
+  vi.useFakeTimers()
+  const log = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  const settings = new ClusterSettings(host.store)
+  await settings.usage()
+  await vi.advanceTimersByTimeAsync(300000)
+  vi.mocked(runtimeUsage).mockClear().mockImplementation(async source => {
+    if (source.type === 'claude') throw usageHttpError(status)
+    return reading
+  })
+  const pending = settings.usage()
+  await vi.advanceTimersByTimeAsync(1000)
+  const [, row] = await pending
+  expect(runtimeUsage).toHaveBeenCalledTimes(status === 503 ? 3 : 2)
+  expect(row?.detail).toContain('HTTP ' + status)
+  expect(log).toHaveBeenLastCalledWith('[provider-usage]', expect.objectContaining({ provider: 'claude', action: 'failed', httpStatus: status }))
+  if (status === 401 || status === 403) {
+    expect(row).toMatchObject({ status: 'unavailable', limits: [] })
+    await vi.advanceTimersByTimeAsync(300000)
+    vi.mocked(runtimeUsage).mockRejectedValue(new Error('unknown'))
+    expect((await settings.usage())[1]).toMatchObject({ status: 'unavailable', limits: [] })
+  } else expect(row).toMatchObject({ status: 'stale', limits: reading.limits })
+})
+it('keeps missing Claude subscriptions, API billing and unreadable credentials distinct without making a request', async () => {
+  const actual = await vi.importActual<typeof import('../src/cluster/runtime-usage.ts')>('../src/cluster/runtime-usage.ts')
+  const dir = dirname(String(host.store.db.prepare('PRAGMA database_list').get()!.file))
+  for (const name of ['ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX'])
+    vi.stubEnv(name, undefined)
+  vi.stubEnv('CLAUDE_CONFIG_DIR', dir)
+  vi.mocked(fetch).mockClear()
+  vi.mocked(runtimeUsage).mockImplementation(async (source, proxy) => source.type === 'claude' ? actual.runtimeUsage(source, proxy) : reading)
+  const settings = new ClusterSettings(host.store)
+  const rows = await settings.usage()
+  expect(rows[1]).toMatchObject({ status: 'unconfigured', limits: [], balances: [] })
+  expect(rows[1]?.detail).toContain('订阅登录')
+  writeFileSync(join(dir, '.credentials.json'), 'broken-private-value')
+  expect((await settings.usage())[1]).toMatchObject({ status: 'unavailable', detail: expect.stringContaining('凭据') })
+  vi.stubEnv('ANTHROPIC_BASE_URL', 'https://example.invalid')
+  vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', 'fake-secret')
+  expect((await settings.usage())[1]?.status).toBe('unconfigured')
+  expect(fetch).not.toHaveBeenCalled()
+  vi.stubEnv('ANTHROPIC_BASE_URL', undefined)
+  vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ five_hour: { utilization: 0 } })) as never)
+  expect((await settings.usage())[1]).toMatchObject({ status: 'available', limits: [{ remaining_percent: 100 }] })
+  vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', 'new-account')
+  vi.mocked(fetch).mockResolvedValueOnce(new Response('private-response', { status: 429 }) as never)
+  const switched = (await settings.usage())[1]
+  expect(switched).toMatchObject({ status: 'unavailable', limits: [] })
+  expect(JSON.stringify(switched)).not.toMatch(/new-account|private-response|fake-secret/)
+  expect(fetch).toHaveBeenCalledTimes(2)
+})
+it('drops old quota when the CLI identity, entry or proxy changes and ignores a late previous read', async () => {
+  const settings = new ClusterSettings(host.store)
+  await settings.account('codex_app_server')
+  await settings.usage()
+  vi.mocked(runtimeAccount).mockResolvedValueOnce({ status: 'available', email: 'replacement@example.com', checked_at: '', detail: '' })
+  await settings.account('codex_app_server', true)
+  vi.mocked(runtimeUsage).mockRejectedValueOnce(new Error('private'))
+  expect((await settings.usage())[0]).toMatchObject({ status: 'unavailable', limits: [] })
+  settings.saveRuntime('codex_app_server', { expected_version: 0, path: 'other.exe', model: '', api_key_env: '' }, identity('quota-path'))
+  const pending = Promise.withResolvers<typeof reading>()
+  vi.mocked(runtimeUsage).mockImplementationOnce(() => pending.promise)
+  const delayed = settings.usage()
+  settings.saveHarness({ expected_version: 0, proxy: { mode: 'direct', url: '', no_proxy: '' }, lan_port: 4179 }, identity('proxy'))
+  const fresh = { ...reading, source: 'new' }
+  vi.mocked(runtimeUsage).mockResolvedValue(fresh)
+  expect((await settings.usage())[0]?.source).toBe('new')
+  pending.resolve(reading); await delayed
+  expect(host.store.get('cluster-memory-quota:codex')).toMatchObject({ source: 'new' })
+  settings.saveRuntime('codex_app_server', { expected_version: 1, path: 'third.exe', model: '', api_key_env: '' }, identity('quota-path-2'))
+  vi.mocked(runtimeUsage).mockRejectedValueOnce(new UsageReadError('protocol'))
+  expect((await settings.usage())[0]).toMatchObject({ status: 'unavailable', limits: [] })
 })
 it('groups the same DeepSeek credential across API and DSH, but preserves separate accounts', async () => {
   const settings = new ClusterSettings(host.store)

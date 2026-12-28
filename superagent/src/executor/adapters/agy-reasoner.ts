@@ -9,7 +9,7 @@ import { type Reasoner, type ReasoningResult } from './codex-reasoner.ts'
 import { agentInstructions, HOST_ACTION_TEXT_INSTRUCTIONS } from './agent-instructions.ts'
 import { runtimeEnvironment } from '../../cluster/network.ts'
 import { runtimeEntry } from '../../cluster/runtime-entry.ts'
-import { executionInstructions, nativePrompt, nativeRuleIdentity } from './native-session.ts'
+import { executionInstructions, nativePrompt, nativeRuleIdentity, NATIVE_INTERMEDIATE_INSTRUCTIONS } from './native-session.ts'
 import { SINGLE_AGENT_INSTRUCTIONS } from './single-agent.ts'
 import { investigationCapability, markInvestigation } from '../../cluster/investigation-tools.ts'
 import { acquireAgyRules } from './agy-rule-cache.ts'
@@ -89,10 +89,10 @@ export class AgyReasoner implements Reasoner {
       { purpose: configuration?.prompt_purpose, mode: configuration?.mode })
     const submission = canAsk
       ? '遇到需要用户决定的问题，使用 ask_question 并等待真实回答。禁止其他原生工具，不索取凭据。回答不构成操作授权，取消不代表同意。最终按 JSON Schema 回复，新问题不能写入转交工作项的 questions。'
-      : multimodal ? '本轮资料通过消息原文和原图直接输入。阅读图像不需要文件或工具；禁止任何工具调用，直接返回符合 JSON Schema 的对象。'
+      : multimodal ? '本轮资料通过消息原文和原图直接输入。阅读图像不需要文件或工具，禁止任何工具调用。最终返回符合 JSON Schema 的对象。'
         : '结构化结果提交：仅允许原生内部 finish 提交答案。提交参数必须是下方 JSON Schema 要求的对象；对象和数组字段必须保留原类型，不得 JSON.stringify 成字符串。尤其 response 字段要求对象时，直接提交该对象。如果 finish 报参数类型错误，根据原生错误在本轮内修正后重新提交，不能改用其他工具。'
     ruleFiles['.agents/agents/cluster-text.md'] = agyProfile('cluster-text', canAsk ? ['finish', 'ask_question'] : ['finish'],
-      `本次身份为 ${role}。仅输出指定 JSON。${HOST_ACTION_TEXT_INSTRUCTIONS}\n${instructions}\n${configuration?.mode === 'agent' && configuration?.prompt_purpose !== 'chat' ? '本次使用普通 Agent 模式，直接回复用户，不生成正式计划或要求阶段确认。' : ''}\n${configuration?.context_protocol ?? ''}\n${submission}\nJSON Schema：\n${JSON.stringify(schema)}`)
+      `本次身份为 ${role}。${multimodal ? NATIVE_INTERMEDIATE_INSTRUCTIONS : '仅输出指定 JSON。'}${HOST_ACTION_TEXT_INSTRUCTIONS}\n${instructions}\n${configuration?.mode === 'agent' && configuration?.prompt_purpose !== 'chat' ? '本次使用普通 Agent 模式，直接回复用户，不生成正式计划或要求阶段确认。' : ''}\n${configuration?.context_protocol ?? ''}\n${submission}\nJSON Schema：\n${JSON.stringify(schema)}`)
     if (configuration?.auxiliary_instruction) ruleFiles['.agents/agents/cluster-text.md'] = agyProfile('cluster-text', ['finish'],
       instructions + '\n仅允许用 finish 提交符合下列结构的 JSON。\n' + JSON.stringify(schema))
     // Empty tool lists inherit defaults in the real CLI; its init inventory is not an effective permission list.

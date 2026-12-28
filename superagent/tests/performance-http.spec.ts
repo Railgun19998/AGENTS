@@ -61,6 +61,9 @@ it('returns a changed old message when its reply finishes and only appends new t
   expect(delta.tools.events).toEqual([])
   const empty = (await host.request('GET', `conversations/${id}?after_revision=${delta.next_revision}&after_tool=${delta.next_tool}`)).body
   expect(empty.messages).toEqual([]); expect(empty.tools.events).toEqual([])
+  const reset = (await host.request('GET', `conversations/${id}?after_revision=${delta.next_revision + 1}&after_tool=${delta.next_tool}`)).body
+  expect(reset).toMatchObject({ incremental: false, reset_tools: true, next_tool: delta.next_tool })
+  expect(reset.tools.events).toEqual(initial.tools.events)
   expect((await host.request('GET', `conversations/${id}?after_revision=-1`)).status).toBe(400)
   expect((await host.request('GET', `conversations/${id}?after_tool=NaN`)).status).toBe(400)
   const tools = host.orchestrator.conversations.tools.state(id)

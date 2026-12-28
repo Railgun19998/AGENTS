@@ -1,4 +1,4 @@
-/** Only attest positions of Python header keys. Never evaluate the file, resolve
+/** Only attest positions of dynamic Python expressions. Never evaluate the file, resolve
  * its imports or substitute a value into the original bytes being inspected. */
 import type { SyntaxNode } from '@lezer/common'
 import { parser } from '@lezer/python'
@@ -50,15 +50,35 @@ function binding(node: SyntaxNode): boolean {
   return false
 }
 
-export function pythonBearerOffsets(text: string): Set<number> | undefined {
+// Lezer also parses repeated keywords and positional arguments after them.
+// Accept only a single optional base mapping followed by distinct keywords.
+function dictionaryArguments(args: SyntaxNode, raw: (n: SyntaxNode) => string) {
+  const seen = new Set<string>()
+  let arg = args.firstChild?.nextSibling
+  if (arg && arg.nextSibling?.name === ',') arg = arg.nextSibling.nextSibling
+  while (arg && arg.name !== ')') {
+    if (arg.name !== 'VariableName' || arg.nextSibling?.name !== 'AssignOp') return false
+    const id = raw(arg).normalize('NFKC')
+    if (seen.has(id)) return false
+    seen.add(id)
+    const end = arg.nextSibling.nextSibling?.nextSibling
+    if (end?.name === ')') return true
+    if (end?.name !== ',') return false
+    arg = end.nextSibling
+  }
+  return arg?.name === ')'
+}
+
+export function pythonSafeOffsets(text: string): Set<number> | undefined {
   // Bound the optional exception, never the mandatory scan of the entire file.
-  if (text.length > 1024 * 1024 || !text.includes('Bearer ') || !text.includes('os.')) return
+  if (text.length > 1024 * 1024 || !(text.includes('Bearer ') && text.includes('os.') || text.includes('password'))) return
   try {
     const tree = python.parse(text)
     const raw = (n: SyntaxNode) => text.slice(n.from, n.to)
     const writes = new Map<string, SyntaxNode[]>(), headers: SyntaxNode[] = [], imports: SyntaxNode[] = []
+    const keywords: SyntaxNode[] = []
     const indent = new Map<number, string>()
-    let safe = true
+    let safe = true, directSecrets = true
     tree.iterate({ enter(ref) {
       if (!safe) return false
       const n = ref.node, parent = n.parent
@@ -81,8 +101,14 @@ export function pythonBearerOffsets(text: string): Set<number> | undefined {
       }
       if (n.name === 'String' && parent?.name === 'DictionaryExpression' && n.nextSibling?.name === ':' &&
           /^(["'])Authorization\1$/i.test(raw(n))) headers.push(n)
-      if (n.name !== 'VariableName' || !parent || !binding(n)) return
+      if (n.name !== 'VariableName' || !parent) return
+      if (parent.name === 'ArgList' && n.nextSibling?.name === 'AssignOp' && /^(?:password|[A-Z][A-Z0-9_]*_PASSWORD)$/.test(raw(n)))
+        keywords.push(n)
       const id = raw(n).normalize('NFKC')
+      if (id === 'secrets' && parent.name !== 'ImportStatement' &&
+          !(parent.name === 'MemberExpression' && parent.parent?.name === 'CallExpression' &&
+            parent.parent.firstChild?.from === n.from && n.nextSibling?.name === '.')) directSecrets = false
+      if (!binding(n)) return
       if (id === 'os') {
         if (parent.name === 'ImportStatement' && /^import\s+(?:\w+\s*,\s*)*os(?:\s*,\s*\w+)*$/.test(raw(parent)) && directBody(parent.parent)) imports.push(parent)
         else safe = false
@@ -91,22 +117,57 @@ export function pythonBearerOffsets(text: string): Set<number> | undefined {
       found.push(n)
       writes.set(id, found)
     } })
-    if (!safe || !imports.length || headers.length > 256) return
+    if (!safe || headers.length + keywords.length + (writes.get('password')?.length ?? 0) > 256) return
     const allowed = new Set<number>()
+    // Sibling functions have independent locals. Enclosing, nested and
+    // unrecognized scopes can indicate shadowing or mutations of the source.
+    const uniqueBinding = (id: string, owner: SyntaxNode) => {
+      const targets = writes.get(id)?.filter(n => {
+        const other = scope(/^(?:Function|Class)Definition$/.test(n.parent!.name) ? n.parent! : n)
+        return !other || (owner.from < other.to && other.from < owner.to)
+      })
+      return targets?.length === 1 && raw(targets[0]!) === id ? targets[0] : undefined
+    }
+    const sources = new Map<number, number>()
+    for (const target of writes.get('password') ?? []) {
+      const owner = scope(target), source = target.parent!, value = source.lastChild
+      if (owner?.name !== 'FunctionDefinition' || uniqueBinding('password', owner)?.from !== target.from ||
+          source.name !== 'AssignStatement' || !directBody(source.parent) || source.firstChild?.from !== target.from ||
+          target.nextSibling?.name !== 'AssignOp' || !value || value.prevSibling?.from !== target.nextSibling.from) continue
+      if (value.name === 'CallExpression' && /^secrets\.token_urlsafe\([1-9]\d{0,3}\)$/.test(raw(value))) {
+        const imp = uniqueBinding('secrets', owner)?.parent
+        if (!directSecrets || imp?.name !== 'ImportStatement' || imp.to >= source.from || !directBody(imp.parent) ||
+            !/^import\s+secrets$/.test(raw(imp)) || !(imp.parent?.name === 'Script' || inScope(imp, owner))) continue
+      } else {
+        // The credential is supplied at runtime through a required parameter.
+        // No calls, default values, computed keys or fallbacks in this expression.
+        const match = value.name === 'MemberExpression' && /^([A-Za-z_]\w*)(?:\.[A-Za-z_]\w*){0,2}\.creds\[(["'])password\2\]$/.exec(raw(value))
+        if (!match) continue
+        const param = uniqueBinding(match[1]!, owner)
+        if (param?.parent?.name !== 'ParamList' || !inScope(param, owner) ||
+            !['(', ','].includes(param.prevSibling?.name ?? '') || ![',', ')'].includes(param.nextSibling?.name ?? '')) continue
+      }
+      allowed.add(target.from)
+      sources.set(owner.from, source.to)
+    }
+    for (const key of keywords) {
+      const args = key.parent!, callee = args.parent?.firstChild, variable = key.nextSibling?.nextSibling
+      const owner = scope(key)
+      if (owner?.name !== 'FunctionDefinition' || (sources.get(owner.from) ?? Infinity) >= key.from ||
+          args.parent?.name !== 'CallExpression' || callee?.name !== 'VariableName' || raw(callee) !== 'dict' ||
+          writes.has('dict') || !dictionaryArguments(args, raw) || variable?.name !== 'VariableName' || raw(variable) !== 'password' ||
+          ![',', ')'].includes(variable.nextSibling?.name ?? '')) continue
+      // The content scanner starts at the suffix of an environment keyword.
+      allowed.add(key.to - 'password'.length)
+    }
     for (const key of headers) {
       const expr = key.nextSibling!.nextSibling, prefix = expr?.firstChild, op = prefix?.nextSibling, variable = op?.nextSibling
       if (expr?.name !== 'BinaryExpression' || prefix?.name !== 'String' || !/^(["'])Bearer \1$/.test(raw(prefix)) ||
           op?.name !== 'ArithOp' || raw(op) !== '+' || variable?.name !== 'VariableName' || variable.nextSibling) continue
       const id = raw(variable), owner = scope(expr)
       if (!owner || !/^[a-zA-Z_]\w*$/.test(id)) continue
-      const targets = writes.get(id)?.filter(n => {
-        // Sibling functions have independent locals. Any enclosing,
-        // nested or unrecognized scope can still indicate shadowing.
-        const other = scope(/^(?:Function|Class)Definition$/.test(n.parent!.name) ? n.parent! : n)
-        return !other || (owner.from < other.to && other.from < owner.to)
-      })
-      const target = targets?.[0]
-      if (!target || targets?.length !== 1 || raw(target) !== id) continue
+      const target = uniqueBinding(id, owner)
+      if (!target) continue
       const source = target.parent!, value = source.lastChild
       if (source.name !== 'AssignStatement' || source.to >= key.from || !directBody(source.parent) ||
           !inScope(source, owner) || source.firstChild?.from !== target.from ||

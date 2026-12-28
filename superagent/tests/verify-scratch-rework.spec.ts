@@ -1,3 +1,4 @@
+import { NativeExitUnconfirmed } from '../src/cluster/runtime-pool.ts'
 import { afterEach, expect, it, vi } from 'vitest'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -142,6 +143,7 @@ it.each(['worker timeout', '进程清理超时'])('does not infer replay eligibi
     session!.event('session.started', { thread_id: 'test' })
     session!.submission?.('accepted')
     rmdirSync(join(session!.directory, JSON.parse(input).verify_scratch_dir))
+    if (message === '进程清理超时') throw new NativeExitUnconfirmed(undefined, message)
     throw new Error(message)
   } })
   const end = await run(h)

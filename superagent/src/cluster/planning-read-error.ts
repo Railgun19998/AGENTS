@@ -1,6 +1,7 @@
 /** No native provider strings, paths or source snippets in the public reason. */
 export const readReasons = {
   scope: '读取路径不在允许的项目范围内。',
+  missing: '项目文件不存在。',
   file: '文件不可用，无法核验其身份、链接或读取锁。',
   format: '文件格式或文本编码不支持本次读取。',
   sensitive: '文件命中敏感内容检查。',

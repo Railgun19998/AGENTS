@@ -2,13 +2,18 @@ import { resolve } from 'node:path'
 import { expect, it } from 'vitest'
 import { NativeCli } from '../src/executor/adapters/cli-native.ts'
 import type { SteeringDelivery } from '../src/executor/adapters/codex-reasoner.ts'
+import type { ProgressUpdate } from '../src/cluster/progress-broadcast.ts'
 
-function scenario(name: string) {
+function scenario(name: string, updates?: ProgressUpdate[]) {
   const options = { binary: process.execPath, prefix: [resolve('tests/fixtures/claude-guided-results.mjs'), name],
     timeout_ms: 4000, steering_timeout_ms: 200 }
   const adapter = new NativeCli('claude_cli', options)
   const results: Record<string, unknown>[] = [], requests: string[] = [], receipts: Promise<SteeringDelivery>[] = []
-  const running = adapter.run('analyst', 'original', {}, new AbortController().signal, undefined, {
+  const running = adapter.run('analyst', 'original', {}, new AbortController().signal, updates && {
+    runtime: { version: 0, path: '', model: '', api_key_env: '' },
+    agent: { id: 'analyst', name: 'Analyst', version: 0, role: 'analyst', runtime: 'claude_cli', enabled: true, model: '', description: '', skills: [], prompts: [], agent_md: '' },
+    on_progress: update => updates.push(update),
+  }, {
     directory: resolve('.'), permission_mode: 'ask', read_only: false, network_access: true,
     event(type, data) { if (type === 'native.result') results.push(data) },
     async request(method) {
@@ -21,9 +26,51 @@ function scenario(name: string) {
     if (!turn) return
     receipts.push(turn.steer('private guidance'))
     if (name === 'merged') receipts.push(turn.steer('second message'))
+    if (name === 'natural') receipts.push(turn.steer('second'), turn.steer('third'))
   })
   return { running, results, requests, receipts }
 }
+
+it('publishes complete Claude replies in order before the replay, without a tool or a duplicate', async () => {
+  const updates: ProgressUpdate[] = [], h = scenario('natural', updates)
+  await expect(h.running).resolves.toMatchObject({ output: { summary: 'original' } })
+  const messages = updates.filter(row => row.kind !== 'thinking')
+  expect(messages.map(row => [row.message_id, row.text])).toEqual([
+    ['first', '你好！'], ['second', '你好！'], ['third', '第三次'], ['progress', '检查完毕'],
+  ])
+  expect(messages.slice(0, 3).every(row => row.kind === 'native_message' && row.state === 'completed' && row.thread_id === 'guided-session')).toBe(true)
+  expect(updates.filter(row => row.kind === 'thinking').map(row => row.text)).toEqual(['thinking'])
+  for (const receipt of h.receipts) await expect((await receipt).confirmation).resolves.toMatchObject({ state: 'delivered' })
+  expect(JSON.stringify(h.results)).not.toContain('你好')
+})
+
+it.each(['echo', 'echo-after-report', 'result-only'])('publishes a plain Claude guidance result once and keeps the original report (%s)', async name => {
+  const updates: ProgressUpdate[] = [], h = scenario(name, updates)
+  await expect(h.running).resolves.toMatchObject({ output: { summary: 'original' }, turn_id: 'guided-session:out-' + (name === 'echo-after-report' ? 1 : 2) })
+  expect(updates).toMatchObject([{ kind: 'native_message', text: '你好！', state: 'completed' }])
+})
+
+it('keeps distinct Claude result text and structured_output fields separate', async () => {
+  const updates: ProgressUpdate[] = [], h = scenario('result-and-report', updates)
+  await expect(h.running).resolves.toMatchObject({ output: { summary: 'original' } })
+  expect(updates).toMatchObject([{ kind: 'native_message', text: '你好！', message_id: 'out-1' }])
+})
+
+it('does not count a completed Claude reply as a timely receipt or duplicate the late result echo', async () => {
+  const updates: ProgressUpdate[] = [], h = scenario('late-text', updates)
+  await expect(h.running).resolves.toMatchObject({ output: { summary: 'original' } })
+  expect(updates).toMatchObject([{ kind: 'native_message', text: '已看过', message_id: 'late' }])
+  const receipt = await h.receipts[0]!
+  await expect(receipt.confirmation).resolves.toMatchObject({ state: 'unknown', code: 'receipt_lost' })
+  await expect(receipt.late_confirmation).resolves.toMatchObject({ state: 'delivered' })
+})
+
+it('preserves a plain reply without manufacturing a Claude report even with a combined input UUID', async () => {
+  const updates: ProgressUpdate[] = [], h = scenario('only-text', updates)
+  await expect(h.running).rejects.toThrow(/原任务缺少最终结果/)
+  expect(updates).toMatchObject([{ kind: 'native_message', text: '你好！' }])
+  await expect((await h.receipts[0]!).confirmation).resolves.toMatchObject({ state: 'delivered' })
+})
 
 it.each(['controls', 'legacy-controls', 'approval-overlap'])('keeps the original Claude connection through approval and a question after a result (%s)', async name => {
   const h = scenario(name)

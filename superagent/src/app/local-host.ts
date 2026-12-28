@@ -49,7 +49,7 @@ const orchestrator = new Orchestrator(store, engine, new CodexReasoner({ directo
 const qq = new QQBridge(store, engine, orchestrator, effects, secretsFile, native)
 let stopHost = () => {}
 let pendingWrites = 0
-const hasLiveTurn = () => store.cluster.groups.list().some(group => taskSteering(store).view(group.id, group.owner, true).targets.length)
+const hasLiveTurn = () => effects.activeCount > 0 || runtimes.counts.active > 0 || store.cluster.groups.list().some(group => taskSteering(store).view(group.id, group.owner, true).targets.length)
 const updater = new AppUpdater(store, new ClusterSettings(store, secretsFile), {
   runningVersion: __AGENTS_BUILD_VERSION__,
   superagentDir,
@@ -96,12 +96,14 @@ server.on('request', (req, res) => {
       res.writeHead(403); res.end(); return
     }
     // No await between checking the live store and closing intake. A prior idle check cannot authorize a later stop.
-    let idle = false
+    let reason: string | null
     try {
-      idle = !pendingWrites && updater.status().phase === 'idle' && !findActiveWork(store) && !hasLiveTurn()
-    } catch { /* A failed check must leave the service running. */ }
+      reason = pendingWrites ? '管理请求仍在写入。' : updater.status().phase !== 'idle' ? '正在检查或切换版本。'
+        : findActiveWork(store) ?? (hasLiveTurn() ? '运行时还有活动轮次。' : null)
+    } catch { reason = '无法确认宿主空闲状态。' }
+    const idle = !reason
     res.writeHead(idle ? 200 : 409, headers)
-    res.end(JSON.stringify({ idle, pid: process.pid }))
+    res.end(JSON.stringify({ idle, pid: process.pid, reason }))
     if (idle && action === 'stop') stopHost()
     return
   }

@@ -1,5 +1,6 @@
 /** Independent acceptance. No live service, real account, private task or personal folder is used. */
 import { afterEach, expect, it, vi } from 'vitest'
+import { NativeExitUnconfirmed } from '../src/cluster/runtime-pool.ts'
 import { copyFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -207,7 +208,7 @@ it.each(['late reply', 'unknown exit'])('isolates a retiring writer and overlapp
       oldSignal = signal
       session!.event('session.started', { thread_id: 'original-writer' })
       await hold.stop
-      if (route === 'unknown exit') throw new Error('原生进程清理超时，无法确认退出')
+      if (route === 'unknown exit') throw new NativeExitUnconfirmed()
       return { thread_id: 'original-writer', turn_id: 'late', output: { state: 'ready', summary: 'obsolete result' } }
     }
     calls.push(item.id)

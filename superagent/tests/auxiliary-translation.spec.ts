@@ -178,6 +178,27 @@ it('keeps Chinese, native messages, code blocks, ordinary progress and truncated
   expect(payload).not.toMatch(/Regular progress|Plain native|Incomplete input|const blocked|README.md|discarded event|indented/)
 })
 
+it('links out-of-order replies by summary ID even when the translator condenses repeated numbers', async () => {
+  const first = '141 of 141 server checks passed.', second = 'Checking browser integrations.'
+  let release!: () => void
+  const gate = new Promise<void>(done => { release = done })
+  const { store, requests, begin } = await fixture(async body => {
+    if (body.messages[1]!.content === first) { await gate; return '服务端 141 项检查全部通过。' }
+    return '正在检查浏览器集成。'
+  })
+  const translation = begin()!
+  const a = translation.submit(first, () => true)!, b = translation.submit(second, () => true)!
+  expect(a).not.toBe(b)
+  const read = () => readTranslations(store, owner, [a, b].join(','))
+  try {
+    await vi.waitFor(() => expect(read()).toEqual({ [b]: '正在检查浏览器集成。' }))
+  } finally { release() }
+  await vi.waitFor(() => expect(read()).toEqual({ [a]: '服务端 141 项检查全部通过。', [b]: '正在检查浏览器集成。' }))
+  expect(requests.map(body => body.messages[1]!.content).sort()).toEqual([first, second])
+  for (const id of [a, b]) expect(JSON.stringify(requests)).not.toContain(id)
+  expect(auxiliaryUsage(store)).toMatchObject([{ calls: 2, successes: 2, failures: 0 }])
+})
+
 it('stores a stable translation link for the exact owner, survives a store restart and coalesces duplicate requests', async () => {
   let release!: () => void
   const gate = new Promise<void>(done => { release = done })

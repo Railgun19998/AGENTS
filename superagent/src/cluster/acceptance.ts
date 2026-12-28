@@ -7,7 +7,7 @@ import { normalizeFilePath } from './file-storage.ts'
 import { digest } from './engine.ts'
 import { reviewedHandoff, stillReviewed } from './receipt-review.ts'
 import { verifiedRevision } from './delivery-model.ts'
-import type { DeliveryArtifact, DeliveryCheck, EvidenceSource, ScenarioResult, StageConclusion, TaskDeliveryState, VerificationReceipt } from './delivery-model.ts'
+import type { DeliveryArtifact, DeliveryCheck, EvidenceSource, ScenarioResult, StageConclusion, TaskDeliveryState, VerificationReceipt, VerificationIncident } from './delivery-model.ts'
 
 /** A recorded partial result never completes a ticket. Recheck its real host receipt
  * before advising repair or letting a later completed reviewer retain a check. */
@@ -106,6 +106,29 @@ export function previousFailures(state: TaskDeliveryState, ticketId: string, ste
     scenarios: (state.scenarios ?? []).filter(s => s.status === 'failed' && !resolved.has(s.id) &&
       step.acceptance_items?.some(item => item.id === s.item_id) && covered(s, s.artifact_ids)),
   }
+}
+
+/** A supplemental observation belongs to one original handoff, not every verifier in the task. */
+export function supplementalIncident(source: Ticket | undefined, origin: Ticket, original: VerificationReceipt,
+  receipt: VerificationReceipt | undefined, incident: VerificationIncident) {
+  const link = source?.cluster?.supplement, attempt = source?.assignments.at(-1)
+  if (!receipt || !link || source?.ended?.outcome !== 'completed' || attempt?.id !== incident.assignment_id ||
+    attempt.report?.state !== 'ready' || attempt.native?.state !== 'completed' || attempt.native.exit_unknown ||
+    attempt.native.requests?.some(r => r.state === 'pending') || receipt.report_state !== 'ready' || receipt.review_reason ||
+    source.id !== incident.ticket_id || receipt.ticket_id !== source.id || receipt.assignment_id !== attempt.id || receipt.agent_id !== incident.agent_id ||
+    receipt.plan_hash !== source.cluster?.planHash || receipt.plan_hash !== incident.plan_hash || link.binding.configuration.agent.id !== receipt.agent_id ||
+    source.cluster.taskGroupId !== origin.cluster?.taskGroupId || origin.id !== original.ticket_id ||
+    link.step.depends_on.length !== 1 || link.step.depends_on[0] !== origin.cluster.stepId) return false
+  for (const handoff of [receipt.supplement_for, link.round])
+    if (handoff && (handoff.ticket_id !== original.ticket_id || handoff.assignment_id !== original.assignment_id)) return false
+  // Before round IDs existed only one original attempt, one declared dependency
+  // and a matching frozen target set can disambiguate the handoff.
+  if (!receipt.supplement_for && !link.round &&
+    (origin.assignments.length !== 1 || origin.assignments[0]?.id !== original.assignment_id ||
+      link.target_ids?.length !== original.inputs.length || original.inputs.some(i => !link.target_ids!.includes(i.artifact_id)))) return false
+  const sameInputs = (inputs: VerificationReceipt['inputs']) => inputs.length === receipt.inputs.length &&
+    inputs.every(i => receipt.inputs.some(other => i.artifact_id === other.artifact_id && digest(i) === digest(other)))
+  return sameInputs(original.inputs) && (!link.round || sameInputs(link.round.inputs))
 }
 
 export function evaluateAcceptance(repo: Repositories, group: TaskGroup, state: TaskDeliveryState, files: DeliveryArtifact[]) {
@@ -207,7 +230,15 @@ export function evaluateAcceptance(repo: Repositories, group: TaskGroup, state: 
       }))
   })
   const incidents = (state.incidents ?? []).filter(i => currentEvidence(group, plan.hash, i) && i.kind === 'unresolved'
-    && !receipts.some(r => r.incident_reviews?.some(review => review.incident_id === i.id)))
+    && !receipts.some(r => {
+      const round = reviewers.get(r.ticket_id)?.round
+      if (!round?.incident_ids.includes(i.id) || !r.incident_reviews?.some(review => review.incident_id === i.id)) return false
+      if (!round.incident_review) return i.ticket_id === round.ticket_id
+      const origin = reviewers.get(round.ticket_id), original = byAssignment.get(round.assignment_id)
+      return !!origin && !!original && supplementalIncident(reviewers.get(i.ticket_id)?.ticket, origin.ticket, original,
+        byAssignment.get(i.assignment_id), i) && round.inputs.every(input =>
+        valid.some(c => c.assignment_id === r.assignment_id && c.artifact_id === input.artifact_id && c.status === 'passed'))
+    }))
   // A joint scenario remains usable only if *every* participating check was explicitly
   // retained from that same experiment. One changed member requires a fresh joint test.
   const covers = (item: ScenarioResult) => item.status === 'passed' && item.artifact_ids.every(id =>
@@ -218,7 +249,7 @@ export function evaluateAcceptance(repo: Repositories, group: TaskGroup, state: 
   const scenarios = eligibleScenarios.filter(s => !retested.has(s.id))
   const replaced = new Set(receipts.flatMap(r => {
     const round = reviewers.get(r.ticket_id)?.round
-    if (!round?.review_id || r.report_state !== 'ready') return []
+    if (!round?.review_id || round.incident_review || r.report_state !== 'ready') return []
     const items = reviewers.get(round.ticket_id)?.step.acceptance_items ?? []
     if (round.inputs.some(input => !valid.some(c => c.assignment_id === r.assignment_id && c.artifact_id === input.artifact_id &&
       (c.status === 'passed' || c.status === 'failed'))) ||

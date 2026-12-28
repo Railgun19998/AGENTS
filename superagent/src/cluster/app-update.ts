@@ -166,22 +166,25 @@ export function findActiveWork(store: Store): string | null {
   const parsed = (table: string): Record<string, any>[] => store.db.prepare(`SELECT value FROM ${table}`).all()
     .map(row => JSON.parse(String((row as { value: string }).value)) as Record<string, any>)
   const groups = parsed('cluster_task_group')
-  if (groups.some(row => ['queued', 'running'].includes(row.planning?.state)
-    || ['running', 'verifying', 'delivering', 'cancelling', 'preparing_execution'].includes(row.stage))) {
-    return '存在运行中的任务或规划'
-  }
+  const busy = groups.find(row => ['queued', 'running'].includes(row.planning?.state) ||
+    ['running', 'delivering', 'cancelling'].includes(row.stage) || row.draining_assignments?.length)
+  if (busy) return '任务 ' + String(busy.id).slice(0, 8) + ' 正在执行、规划或等待操作退出。'
   if (parsed('cluster_memory_job').some(row => ['queued', 'running'].includes(row.state))) {
     return '存在运行中的记忆整理作业'
   }
   if (parsed('ticket').some(row => Array.isArray(row.assignments) && row.assignments.some((item: Record<string, any>) => {
-    const settled = item.native?.state === 'interrupted' && item.report?.state === 'blocked'
-      && groups.find(group => group.id === row.cluster?.taskGroupId)?.stage === 'waiting_input'
+    const waiting = groups.find(group => group.id === row.cluster?.taskGroupId)?.stage === 'waiting_input'
+    if (waiting && item.deferred && !item.native && !item.startedAt && !item.deliveredAt) return false
+    const settled = waiting && ['interrupted', 'failed'].includes(item.native?.state) && item.report?.state === 'blocked'
     return item.state === 'pending' || (item.state === 'running' && !settled) || ['starting', 'running'].includes(item.native?.state)
   }))) {
     return '存在活跃的执行工作项'
   }
-  const effects = Number((store.db.prepare('SELECT COUNT(*) AS n FROM effect').get() as { n: number } | undefined)?.n ?? 0)
-  if (effects > 0) return '存在待处理的后台队列事件'
+  // A queued preflight explanation contains no work instruction. The host separately checks live effects.
+  const effect = store.db.prepare(`SELECT kind FROM effect WHERE NOT
+    (kind = 'communication' AND json_type(value, '$.reason') IS 'text' AND json_type(value, '$.taskId') IS 'text'
+      AND json_type(value, '$.ticketId') IS NULL AND attempts = 0) ORDER BY seq LIMIT 1`).get()
+  if (effect) return '存在待处理的后台队列事件 ' + effect.kind
   const kvRows = store.db.prepare('SELECT key, value FROM kv').all() as { key: string; value: string }[]
   for (const row of kvRows) {
     if (row.key.startsWith('master-chat-message:')) {
@@ -313,6 +316,7 @@ function canReplaceBundle(root: string, dir: string) {
   } catch { return false }
 }
 
+/** Tracks the running build and checks live work again before a staged update takes over. */
 export class AppUpdater {
   private readonly runningVersion: string
   private readonly projectRoot: string

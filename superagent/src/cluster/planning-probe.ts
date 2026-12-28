@@ -11,7 +11,7 @@ import { MAX_ATTACHMENT_BYTES, MAX_TEXT_BYTES, type AttachmentRef, type ModelAtt
 import { ClusterError } from './model.ts'
 import { verifyAgyRead } from '../executor/adapters/agy-read-evidence.ts'
 import { ProbeDenied, type ReadReason } from './planning-read-error.ts'
-import { pythonBearerOffsets } from './planning-probe-python.ts'
+import { pythonSafeOffsets } from './planning-probe-python.ts'
 
 const path = z.string().min(1).max(512)
 const sha256 = z.string().regex(/^[0-9a-f]{64}$/).optional()
@@ -157,9 +157,18 @@ export function fixedVolume(root: string, api: {
     && api.type(root) === 3
 }
 
-function checkedStat(path: string): Stats {
+function checkedStat(path: string, distinguishMissing = false): Stats {
   // FILE_ATTRIBUTE_REPARSE_POINT also covers volume mounts. INVALID_FILE_ATTRIBUTES fails closed.
-  if (windows && (windows.attributes(path) & 0x400)) deny()
+  const attributes = windows?.attributes(path)
+  if (attributes !== undefined && (attributes & 0x400)) {
+    if (distinguishMissing && attributes === 0xffffffff) {
+      // Only classify a missing leaf when both Windows and lstat agree.
+      try { lstatSync(path) } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') deny('missing')
+      }
+    }
+    return deny()
+  }
   try { return lstatSync(path) } catch { return deny() }
 }
 
@@ -215,15 +224,17 @@ export class PlanningProbe {
     if (!stat.isDirectory() || stat.isSymbolicLink() || !same(stat, this.identity)
       || normalized(realpathSync(this.root)) !== normalized(this.root)) deny()
   }
-  private locate(input: string): { absolute: string; stat: Stats } {
+  private locate(input: string, distinguishMissing = false): { absolute: string; stat: Stats } {
     this.checkRoot()
     if (SENSITIVE_CONTENT.test(input) || this.secrets.some(secret => secret.length > 0 && input.includes(secret))) deny('scope')
     if (input !== '.' && (isAbsolute(input) || win32.isAbsolute(input) || input.split('/').some(part => !allowedName(part) || part === '..'))) deny('scope')
     let absolute = this.root, stat = checkedStat(this.root)
     if (!same(this.identity, stat)) deny()
-    for (const part of input === '.' ? [] : input.split('/')) {
+    const parts = input === '.' ? [] : input.split('/')
+    for (const [index, part] of parts.entries()) {
+      if (!stat.isDirectory()) deny()
       absolute = join(absolute, part)
-      stat = checkedStat(absolute)
+      stat = checkedStat(absolute, distinguishMissing && index === parts.length - 1)
       if (stat.isSymbolicLink() || normalized(realpathSync(absolute)) !== normalized(absolute)) deny()
     }
     return { absolute, stat }
@@ -251,10 +262,14 @@ export class PlanningProbe {
     if (extension === '.json' && onlyTestStatuses(text)) return
     if (directRead && extension === '.ts' && !/\.d\.ts$/i.test(path) && onlyCatchResponses(text)) return
     if (!directRead || extension !== '.py') return deny('sensitive')
-    const prefix = /^Authorization["']\s*:\s*["']Bearer$/i
-    const offsets = prefix.test(first[0]) && pythonBearerOffsets(text)
-    for (const match of text.matchAll(new RegExp(SENSITIVE_CONTENT.source, 'gi'))) {
-      if (offsets && offsets.has(match.index) && prefix.test(match[0])) continue
+    const offsets = pythonSafeOffsets(text)
+    const scan = new RegExp(SENSITIVE_CONTENT.source, 'gi')
+    for (let match; (match = scan.exec(text));) {
+      if (offsets?.has(match.index) && /^(?:password\s*=|Authorization["']\s*:\s*["']Bearer$)/i.test(match[0])) {
+        // Rescan the right-hand side even when the outer assignment is safe.
+        scan.lastIndex = match.index + 1
+        continue
+      }
       // Only a previously resolved project source path with simple display
       // characters can be shown to the owner, never a supplied query or command.
       if (!/^[\w./-]{1,160}$/.test(path) || /secret|token|password|auth|key|cookie|credential|session/i.test(path))
@@ -264,10 +279,10 @@ export class PlanningProbe {
       throw new ProbeDenied('sensitive', path + ' 第 ' + line + ' 行')
     }
   }
-  private nativePath(absolute: string) {
+  private nativePath(absolute: string, distinguishMissing = false) {
     if (!isAbsolute(absolute) || normalized(resolve(absolute)) !== normalized(absolute.replaceAll('/', sep))) return deny('scope')
     const path = relative(this.root, absolute).split(sep).join('/') || '.'
-    const selected = this.locate(path)
+    const selected = this.locate(path, distinguishMissing)
     if (!selected.stat.isDirectory() && (!selected.stat.isFile() || selected.stat.nlink !== 1)) return deny()
     return { path, ...selected }
   }
@@ -291,7 +306,7 @@ export class PlanningProbe {
     if (!api || process.platform !== 'win32') return deny('authorization')
     if (!/^[a-z]:[\\/]/i.test(absolute)) return deny('scope')
     if (!Number.isSafeInteger(first) || first < 1 || last !== undefined && (!Number.isSafeInteger(last) || last < first)) return deny('format')
-    const selected = this.nativePath(absolute), { path } = selected
+    const selected = this.nativePath(absolute, keepForVerification && purpose === 'read'), { path } = selected
     if (!selected.stat.isFile()) return deny()
     if (structuredInput(path)) return deny('format')
     // GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT.

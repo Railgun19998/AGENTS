@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path'
 import { ClusterSettings } from '../src/cluster/configuration.ts'
 import { Store } from '../src/app/store.ts'
 import { persistentReasoner } from '../src/cluster/runtime-session.ts'
-import { RuntimePool, enableRuntimePool, bindRuntime, finishRuntime, NativeExitUnconfirmed, useNativeRuntime } from '../src/cluster/runtime-pool.ts'
+import { RuntimePool, enableRuntimePool, bindRuntime, finishRuntime, nativeOwnerKey, NativeExitUnconfirmed, useNativeRuntime } from '../src/cluster/runtime-pool.ts'
 import type { ReasoningConfiguration } from '../src/cluster/configuration-model.ts'
 import { CodexReasoner, type LiveTurn } from '../src/executor/adapters/codex-reasoner.ts'
 import { ResidentCli } from '../src/executor/adapters/resident-cli.ts'
@@ -384,6 +384,69 @@ it('does not hide an unconfirmed exit underneath an overlapping cancellation', a
     throw new NativeExitUnconfirmed()
   }, vi.fn())
   await expect(failed).rejects.toBeInstanceOf(NativeExitUnconfirmed)
+})
+
+it.each([true, false])('persists only the confirmed inner PID of a wrapped session (resumed=%s)', async resumed => {
+  const { pool, store } = host('codex')
+  const runtime = 'codex_app_server', thread = 'wrapped-thread', key = nativeOwnerKey(runtime, thread)
+  const lease = pool.acquire('worker', runtime + ':binding', resumed ? thread : undefined, () => ({
+    child: { pid: 121 }, recoveryPid: undefined, wrappedRecoveryPid: () => process.pid,
+    healthy: () => true, close: async () => {},
+  }))
+  const before = store.get<{ token: string; pid?: number }>(key)
+  expect(before?.pid).toBeUndefined()
+  expect(!!before).toBe(resumed)
+  lease.confirm(thread)
+  const owner = store.get<{ token: string; pid?: number }>(key)
+  expect(owner?.pid).toBe(process.pid)
+  if (resumed) expect(owner?.token).toBe(before?.token)
+  expect(pool.hasNativeOwner(runtime, thread)).toBe(true)
+  expect(pool.hasNativeOwner('other', thread)).toBe(false)
+  await lease.release(thread)
+  expect(pool.hasNativeOwner(runtime, thread)).toBe(true)
+  const closing = pool.release('worker')
+  expect(pool.hasNativeOwner(runtime, thread)).toBe(true)
+  await closing
+  expect(pool.hasNativeOwner(runtime, thread)).toBe(false)
+  expect(store.get(key)).toBeUndefined()
+})
+
+it('never overwrites another owner when a wrapped session confirms its PID late', async () => {
+  const { pool, store } = host('codex')
+  const key = nativeOwnerKey('codex_app_server', 'wrapped-thread')
+  const lease = pool.acquire('worker', 'codex_app_server:binding', 'wrapped-thread', () => ({
+    wrappedRecoveryPid: () => process.pid, healthy: () => true, close: async () => {},
+  }))
+  store.set(key, { token: 'replacement' })
+  expect(() => lease.confirm('wrapped-thread')).toThrow(NativeExitUnconfirmed)
+  await lease.release()
+  expect(store.get(key)).toEqual({ token: 'replacement' })
+  expect(pool.hasNativeOwner('codex_app_server', 'wrapped-thread')).toBe(false)
+})
+
+it('attaches only a valid prior owner to a pre-spawn conflict and keeps it out of serializable errors', () => {
+  const { pool, store } = host('codex')
+  const key = nativeOwnerKey('codex_app_server', 'thread')
+  const create = vi.fn(() => ({ healthy: () => true, close: async () => {} }))
+  const conflict = (value: { token?: string; pid?: number }) => {
+    store.set(key, value)
+    try { pool.acquire('worker', 'codex_app_server:binding', 'thread', create) }
+    catch (error) {
+      expect(error).toBeInstanceOf(NativeExitUnconfirmed)
+      expect(JSON.stringify(error)).not.toContain('private-id')
+      expect(String(error)).not.toContain('private-id')
+      return (error as NativeExitUnconfirmed).priorOwner
+    }
+    throw new Error('Expected an ownership conflict')
+  }
+  const valid = { token: 'private-id', pid: process.pid }
+  expect(conflict(valid)).toEqual({ key, ...valid })
+  expect(conflict({ token: 'private-id' })).toBeUndefined()
+  expect(conflict({ token: 'private-id', pid: 0xffffffff })).toBeUndefined()
+  expect(conflict({ token: ' ', pid: process.pid })).toBeUndefined()
+  expect(conflict({ pid: process.pid })).toBeUndefined()
+  expect(create).not.toHaveBeenCalled()
+  expect(pool.hasNativeOwner('codex_app_server', 'thread')).toBe(false)
 })
 
 it('requires a confirmed process exit after reopening the same database and reclaims only the stale PID', async () => {

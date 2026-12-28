@@ -35,11 +35,12 @@ function OptionLabel({ label }: { label: string }) {
 }
 
 /** Keep the draft with its pending request, including while the modal is dismissed. */
-export function QuestionDialog({ open, onOpen, onClose, title, context, reason, status, questions, busy, blocked, error, submitLabel, respond }: {
+export function QuestionDialog({ open, onOpen, onClose, title, context, reason, status, questions, busy, blocked, error, submitLabel, respond, retry }: {
   open: boolean; onOpen: () => void; onClose: () => void; title: string
   context?: string; reason?: string; status?: string; blocked?: string; error?: string
   questions: UserQuestion[]; busy: boolean; submitLabel: string
   respond: (decision: 'approve' | 'reject', answers?: Answers) => void
+  retry?: () => void
 }) {
   const group = useId()
   const [drafts, setDrafts] = useState(new Map<string, Draft>())
@@ -58,9 +59,10 @@ export function QuestionDialog({ open, onOpen, onClose, title, context, reason, 
     questions.some(parent => parent.id === q.supplement_for && parent.options?.length && !parent.multi_select))
   const primary = questions.filter(q => !notes.includes(q))
   const footer = <>
-    {!status && <Button className="fc-question-cancel" disabled={disabled} title="结束本次提问，不发送已填答案"
+    <Button className="fc-question-cancel" disabled={disabled} title="结束本次提问，不发送已填答案"
       aria-busy={busy && cancelling} icon={busy && cancelling ? <StateDot state="ongoing" /> : undefined}
-      onClick={() => { setCancelling(true); respond('reject') }}>取消回答</Button>}
+      onClick={() => { setCancelling(true); respond('reject') }}>取消回答</Button>
+    {retry && <Button variant="outline" disabled={disabled} onClick={retry}>重试转交</Button>}
     <Button variant="outline" disabled={busy} onClick={onClose}>稍后处理</Button>
     {!status && <Button variant="primary" disabled={disabled || !complete} aria-busy={busy && !cancelling}
       icon={busy && !cancelling ? <StateDot state="ongoing" /> : undefined}

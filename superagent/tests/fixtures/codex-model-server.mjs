@@ -7,7 +7,13 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (!['initialize', 'config/read', 'model/list', 'account/read', 'account/rateLimits/read'].includes(method)) process.exit(9)
   if (method === 'initialize') { send({ id, result: {} }); return }
   if (method === 'account/read') { if (params.refreshToken !== false) process.exit(11); send({ id, result: { account: { type: 'chatgpt', email: 'fixture@example.com', planType: 'plus' } } }); return }
-  if (method === 'account/rateLimits/read') { send({ id, result: { rateLimits: { primary: { usedPercent: 92, windowDurationMins: 300 } } } }); return }
+  if (method === 'account/rateLimits/read') {
+    if (scenario === 'quota-exit') process.exit(12)
+    if (scenario === 'quota-malformed') return send({ id })
+    if (scenario === 'quota-stderr') process.stderr.write('marketplace: error sending request for url https://private.invalid/\n')
+    if (scenario.startsWith('quota-rpc:')) return send({ id, error: JSON.parse(scenario.slice('quota-rpc:'.length)) })
+    send({ id, result: { rateLimits: { primary: { usedPercent: 92, windowDurationMins: 300 } } } }); return
+  }
   if (method === 'config/read') { send({ id, result: { config: { model: scenario === 'configured' ? 'chosen' : null, model_reasoning_effort: scenario === 'configured' ? 'ultra' : null,
     service_tier: scenario === 'speed' ? 'priority' : null, features: { fast_mode: scenario !== 'disabled' } } } }); return }
   if (scenario === 'hang') return

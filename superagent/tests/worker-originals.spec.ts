@@ -145,6 +145,27 @@ it.each(['provider_api', 'local_api', 'codex_app_server'] as const)('restricts %
     expect(host.store.cluster.groups.get(id)?.stage).toBe('waiting_input')
   } finally { await host.close() }
 })
+it('stops duplicate original reads with no new coverage, including shorter aliases of a prior page', async () => {
+  let reads = 0
+  const h = deliveryHost({ async run(role, input) {
+    if (role !== 'verifier') return { thread_id: 'producer', turn_id: 'p', output: { state: 'ready', summary: 'x'.repeat(8500) } }
+    const candidate = JSON.parse(input).delivery_candidates[0]
+    if (++reads > 4) throw Error('fixture: stopped nonprogressing calls')
+    return { thread_id: 'verifier', turn_id: String(reads), output: { response: {
+      action: 'read_worker_original', ref: candidate.report_original.ref, sha256: candidate.sha256, offset: reads - 1, length: 6001 - reads,
+    } } }
+  } })
+  try {
+    const { task } = h.prepare()
+    h.effects.start()
+    await h.effects.idle()
+    expect(reads).toBe(2)
+    const detail = h.engine.taskGroup(task.id, task.owner)
+    expect(detail.task.blocker).toContain('没有新增原文')
+    expect(detail.delivery?.checks).toEqual([])
+  } finally { await h.close() }
+})
+
 it('fits a 50-step plan and verifies every authorized report in bounded batches', async () => {
   let calls = 0, zoneSize = 0, id = ''
   const reads = new Map<string, string>()

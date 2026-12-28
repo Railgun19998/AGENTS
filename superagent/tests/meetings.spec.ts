@@ -18,6 +18,90 @@ async function wait(id: string, state = 'ready') {
   await vi.waitFor(() => expect(get(id).state, get(id).error).toBe(state))
   return get(id)
 }
+it('excludes unconfirmed steering from a reviewed plan, requires acknowledgment and invalidates it on a late receipt', async () => {
+  const draftInputs: string[] = []
+  host = clusterHost({ async run(_, input, _schema, _signal, config) {
+    if (config?.prompt_purpose === 'meeting_plan') { draftInputs.push(input); return reply(planFor('确认的需求')) }
+    return reply(ready)
+  } })
+  host.store.cluster.projects.save({ ...host.store.cluster.projects.get(project_id)!, working_directory: fixtureDirectory })
+  const chat = host.orchestrator.conversations.create({ project_id }, { actor: owner, idempotency_key: 'chat' }).conversation
+  const key = 'master-chat-message:' + chat.id + ':unknown'
+  const unknown = { id: 'unknown', seq: 1, revision: 1, conversation_id: chat.id, text: 'UNCONFIRMED_INPUT', state: 'unknown', steering: { state: 'unknown', code: 'receipt_lost' } }
+  host.store.set(key, { ...unknown, state: 'steering' })
+  expect(() => host.orchestrator.conversations.meetingSource(chat)).toThrow('未决消息')
+  host.store.set(key, unknown)
+  const { body } = await post('meetings', { project_id, conversation_id: chat.id, text: '确认的需求' })
+  const request = await reviewPlan(host, await wait(body.id))
+  expect(get(body.id).candidate?.excluded_inputs).toEqual([1])
+  expect(draftInputs).toHaveLength(1)
+  expect(draftInputs[0]).not.toContain('UNCONFIRMED_INPUT')
+  expect((await post('meetings/' + body.id, request)).status).toBe(409)
+  host.store.set(key, { ...unknown, state: 'steered', revision: 2, steering: { state: 'delivered' } })
+  expect(get(body.id).candidate?.stale).toBe(true)
+  expect((await post('meetings/' + body.id, { ...request, acknowledge_excluded: true })).status).toBe(409)
+  expect(host.store.cluster.groups.list()).toEqual([])
+})
+
+it('transfers an acknowledged proposal excluding unknown steering and its unconfirmed attachment', async () => {
+  host = clusterHost({ async run(_, _input, _schema, _signal, config) {
+    return reply(config?.prompt_purpose === 'meeting_plan' ? planFor('确认的需求') : ready)
+  } })
+  host.store.cluster.projects.save({ ...host.store.cluster.projects.get(project_id)!, working_directory: fixtureDirectory })
+  const chat = host.orchestrator.conversations.create({ project_id }, { actor: owner, idempotency_key: 'chat' }).conversation
+  const file = await host.store.cluster.attachments.save({ name: 'only-unknown.txt', data: Buffer.from('draft').toString('base64') }, owner)
+  host.store.cluster.attachments.bind([file.id], chat.id, owner)
+  host.store.set('master-chat-message:' + chat.id + ':unknown', { id: 'unknown', seq: 1, revision: 1, conversation_id: chat.id,
+    text: 'UNCONFIRMED_INPUT', state: 'unknown', attachment_ids: [file.id], steering: { state: 'unknown', code: 'receipt_lost' } })
+  const { body } = await post('meetings', { project_id, conversation_id: chat.id, text: '确认的需求' })
+  const request = await reviewPlan(host, await wait(body.id))
+  const result = await post('meetings/' + body.id, { ...request, acknowledge_excluded: true })
+  expect(result.status, result.body.error).toBe(200)
+  expect(result.body.state).toBe('transferred')
+  expect(host.store.cluster.attachments.list(result.body.task_id, owner)).toEqual([])
+  expect(host.store.cluster.attachments.list(chat.id, owner).map(row => row.id)).toEqual([file.id])
+})
+
+it.each(['conversation', 'meeting'])('preserves an explicit later %s reference while excluding the unknown message', async origin => {
+  host = clusterHost({ async run(_, _input, _schema, _signal, config) {
+    return reply(config?.prompt_purpose === 'meeting_plan' ? planFor('确认的需求') : ready)
+  } })
+  host.store.cluster.projects.save({ ...host.store.cluster.projects.get(project_id)!, working_directory: fixtureDirectory })
+  const chat = host.orchestrator.conversations.create({ project_id }, { actor: owner, idempotency_key: 'chat' }).conversation
+  const file = await host.store.cluster.attachments.save({ name: 'confirmed.txt', data: Buffer.from('draft').toString('base64') }, owner)
+  host.store.cluster.attachments.bind([file.id], chat.id, owner)
+  host.store.set('master-chat-message:' + chat.id + ':first', { id: 'first', seq: 1, revision: 1, conversation_id: chat.id,
+    text: 'UNCONFIRMED_INPUT', state: 'unknown', attachment_ids: [file.id], steering: { state: 'unknown', code: 'receipt_lost' } })
+  if (origin === 'conversation') host.store.set('master-chat-message:' + chat.id + ':later', {
+    id: 'later', seq: 2, revision: 1, conversation_id: chat.id, text: '请使用已存的文件', state: 'replied', reply: '收到',
+    attachment_ids: [], reference_attachment_ids: [file.id] })
+  const { body } = await post('meetings', { project_id, conversation_id: chat.id, text: '确认的需求',
+    ...(origin === 'meeting' && { reference_attachment_ids: [file.id] }) })
+  const request = await reviewPlan(host, await wait(body.id))
+  expect(get(body.id).candidate?.excluded_inputs).toEqual([1])
+  const result = await post('meetings/' + body.id, { ...request, acknowledge_excluded: true })
+  expect(result.status, result.body.error).toBe(200)
+  expect(host.store.cluster.attachments.list(result.body.task_id, owner).map(row => row.id)).toEqual([file.id])
+})
+
+it('keeps the reviewed plan across unrelated settings and detects participating agent changes', async () => {
+  host = clusterHost({ async run(_, _input, _schema, _signal, config) {
+    return reply(config?.prompt_purpose === 'meeting_plan' ? planFor('确认的需求') : ready)
+  } })
+  host.store.cluster.projects.save({ ...host.store.cluster.projects.get(project_id)!, working_directory: fixtureDirectory })
+  const { body } = await post('meetings', { project_id, text: '确认的需求' })
+  await reviewPlan(host, await wait(body.id))
+  const settings = new ClusterSettings(host.store)
+  const config = settings.read()
+  config.harness = { ...settings.harness(), lan_port: 4180 }
+  config.agents.find(a => a.id === 'researcher')!.description += ' changed'
+  host.store.set('cluster-configuration', config)
+  expect(get(body.id).candidate?.stale).not.toBe(true)
+  config.agents.find(a => a.id === 'orchestrator')!.model += ' changed'
+  host.store.set('cluster-configuration', config)
+  expect(get(body.id).candidate?.stale).toBe(true)
+})
+
 it('keeps distinct image IDs in message order for same-name pastes and invitations', async () => {
   host = clusterHost({ run: async () => reply(ready) })
   const chat = host.orchestrator.conversations.create({ project_id }, { actor: owner, idempotency_key: 'chat' }).conversation

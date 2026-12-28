@@ -9,8 +9,8 @@ import { executionBoundary } from './plan-revision.ts'
 import { digest } from './engine.ts'
 import { recordedInputs } from './delivery.ts'
 import { observeTools } from '../executor/tool-audit.ts'
+import { isAutoReview } from '../executor/adapters/codex-tools.ts'
 
-const legacyReason = '会话、操作终态或副作用尚未核实，已保留原始检查，不放行或自动重试。'
 const relevant = (e: ClusterEvent) => e.type.startsWith('native.') || e.type === 'verification.changes' || e.type === 'delivery.recorded'
 
 /** Original event rows are append-only. A late result invalidates the earlier review. */
@@ -59,9 +59,21 @@ export function reviewReceipts(repo: Repositories, group: TaskGroup, state: Task
     const frozen = a && recordedInputs(repo, group, state.artifacts, a)
     const current = currentEvidence(group, plan.hash, r)
     function replay() {
-      if (r.review_reason !== legacyReason) {
-        const audit = events.find(e => e.type === 'native.tool_audit')
-        review.reason = audit?.data.denied ? '原审批已拒绝，保留原报告，不得重放。' : '需核查本轮审计异常与操作影响，禁止重放未决操作。'
+      const audits = events.filter(e => e.type === 'native.tool_audit')
+      const audit = audits[0]?.data
+      if (r.review_cause === 'denied' || audits.some(e => e.data.denied)) {
+        review.reason = '原审批已拒绝，保留原报告，不得重放。'
+        return
+      }
+      // Before structured audits, the strict lifetime and tool journal below is the only proof.
+      // A later approval receipt can close a matching gap, never a timeout, denial or tool gap.
+      if (r.review_cause && (r.review_cause !== 'approval_unconfirmed' || !audit) ||
+          audit && (audits.length !== 1 || audit.thread_id !== native?.thread_id || audit.turn_id !== native?.turn_id ||
+            audit.denied !== false || !Array.isArray(audit.issues) || !audit.issues.length ||
+            audit.issues.some(i => i?.code !== 'review_missing_end' || !i.review_id ||
+              !events.some(e => e.type === 'native.item/autoApprovalReview/completed' &&
+                e.data.reviewId === i.review_id && e.data.turnId === i.turn_id && e.data.targetItemId === i.item_id)))) {
+        review.reason = '需核查本轮审计异常与操作影响，禁止重放未决操作。'
         return
       }
       if (!t?.cluster || t.cluster.taskGroupId !== group.id || t.cluster.planHash !== r.plan_hash || t.cluster.supplement ||
@@ -98,6 +110,13 @@ export function reviewReceipts(repo: Repositories, group: TaskGroup, state: Task
       const tools = observeTools()
       let turn: unknown
       for (const e of events) {
+        if (e.type === 'native.tool_audit') continue
+        const method = e.type.slice('native.'.length)
+        if (isAutoReview(method)) {
+          if (e.data.threadId !== native.thread_id || !turns.some(t => t.data.turn_id === e.data.turnId)) return
+          tools.event(method, e.data)
+          continue
+        }
         if (e.type === 'verification.changes') {
           if (e.data.partial !== false || !Array.isArray(e.data.review) || e.data.review.length) {
             review.reason = '观察不完整或被测文件有变化，须先核查输入与影响。'
@@ -142,7 +161,8 @@ export function reviewReceipts(repo: Repositories, group: TaskGroup, state: Task
         return
       }
       review.outcome = 'supplement'
-      review.reason = '工具起止与执行终态已核对。旧版未保存自动审批裁定，原结论不采信，仅允许独立补核对应交接与场景。'
+      review.reason = (audit ? '自动审批与对应工具终态已重新核对。' : '工具起止与执行终态已核对。旧版未保存自动审批裁定。') +
+        '原结论不采信，仅允许独立补核对应交接与场景。'
     }
     replay()
     const old = state.evidence_reviews?.findLast(row => row.receipt_id === r.id)

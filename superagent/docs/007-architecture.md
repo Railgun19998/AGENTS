@@ -1,5 +1,17 @@
 # 007 Architecture
 
+## Host recovery, work isolation and evidence (2026-12-29 candidate)
+
+The engine projects first-launch eligibility into task details. The panel and controller consume the same result. A new resume command revalidates ownership, scope, pause and the attempt's evidence in its transaction. Revision approval preserves completed work and its original authorization trail. A never-started item with a changed execution binding receives a new ticket under the new grant. A refused launch remains visible after the effect is acknowledged.
+
+Rework validates the selected items, their dependencies and consumers, and conflicting leases. A delivery authenticates all work and the selected artifacts without launching a runtime. A supplement requires a usable verifier before reserving its round. Approval probes do not alter the execution identity. The dispatcher still enforces the approved model, tools, paths, network, budget and delegation policy on launch.
+
+File selection is explicit. A failed optional file may be omitted with a reason. A joint selection key refers to the whole verified set with one primary item. The manifest hashes the primary and linked artifacts together, and readers use `manifestArtifactIds` to recover the complete set. A bare item ID cannot stand in for a joint set. A failed joint finding remains failed. Runtime settings, skill libraries and harness fields are read directly from current storage without regenerating every agent's instructions.
+
+The process ledger records ownership separately from message submission. Releasing a write reservation requires positive evidence for the original process instance and all known writers. A returned peer answer retains its own receipt even if it cannot be delivered to the sender. File observation uses an attempt-local window independent of bounded history. Incomplete observations, unresolved operations and explicit refusals cannot count as a pass.
+
+Static waits with no active operation can survive maintenance. Both an idle probe and the actual stop check the live store, in-flight writes, active effects and runtime leases. An idle result does not authorize a later stop.
+
 ## Planning with a skipped read, 1.5.9
 
 The project reader checks the full text before approval. For direct TypeScript reads it verifies the declaration positions of guarded error responses without executing project code. Search, commands and snapshots keep their original checks.
@@ -160,6 +172,8 @@ Core classes own domain concepts and external boundaries behind small interfaces
 The workbench sidebar restores quota readings, failure state and the next refresh time from origin-scoped localStorage on mount. It requests `GET provider-usage` when the cache is missing or expires, even with the popover closed. A tab that becomes visible checks for overdue readings. Opening the popover, refreshing manually and retrying follow the same rules. The browser coalesces in-flight requests and schedules the next refresh 300 seconds after completion, including failures. Closing the workbench stops the timer.
 
 `ClusterSettings.usage()` groups connected providers and shared DeepSeek credentials, queries them through the configured proxy and returns the results together. The host coalesces concurrent reads and caches each result for 300 seconds after completion. Antigravity checks the CLI version once per uncached read, then runs the native zero-turn commands `/usage` and `/credits` in parallel. A failed credit lookup leaves valid quota windows visible with a separate warning. Credits alone cannot establish a quota reading.
+
+The host retries the affected metadata read once after one second on timeout, transient connection errors or HTTP 500, 502, 503 and 504. The cooldown starts after that attempt. Authentication, throttling and unknown failures do not trigger retries. Diagnostic logs use fixed provider and error categories and optional HTTP status codes. When a read fails, the same host can return a scoped last success as `stale`, keeping its `checked_at` separate from `failed_at`. The browser never merges provider rows by id. Confirmed identity changes, credential changes and authentication failures prevent reuse. Missing Claude subscription credentials and API billing have a distinct `unconfigured` state. Only fresh success updates the background memory quota snapshot.
 
 Expanded CLI configuration reads `GET runtime-profiles/:id/account` once on mounting, with no timer or visibility polling. Public account snapshots persist in project KV and origin-scoped browser storage, bound to the saved/resolved CLI entry without a time expiry. Only an uncached entry or explicit refresh starts a native identity read. Proxy/model edits do not invalidate identity. Transient refresh failures retain the previous identity and timestamp with explicit stale feedback. Confirmed logout or missing-entry results replace it. External login changes require manual refresh. AGY's first/manual identity collection retains its headless zero-turn authentication guard before opening its owned terminal. Quota availability is not required to keep displaying a saved identity. These reads create no inference turns and persist no credentials. Unavailable and unknown data remain explicit. Historical local-provider evidence is recorded in `docs/acceptance-provider-usage-2026-11-29.md`, and account-cache validation in `docs/acceptance-runtime-account-cache-2026-12-12.md`.
 
@@ -578,6 +592,8 @@ AGY text sessions include the requested JSON Schema in their instructions and us
 
 | Path | Responsibility |
 | --- | --- |
+| `src/cluster/preflight-resume.ts` | Project first-launch recovery from the current task and engine eligibility |
+| `src/executor/exit-holds.ts` | Recheck process ownership, child runs and stale resource holds without altering original receipts |
 | `src/cluster/master-questions.ts` | Task-owned controller prompts, committed responses, expiration and continuation through the task inbox for a previously submitted report |
 | `src/executor/adapters/user-questions.ts`, `request-input.ts`, `agy-elicitation.ts` | Answer validation, question-only function definitions, ACP form negotiation and typed replies |
 | `src/client/question-form.tsx` | Shared single-choice, multiple-choice and text entry for tasks and ordinary conversations |
@@ -723,7 +739,7 @@ AGY text sessions include the requested JSON Schema in their instructions and us
 | `src/cluster/skills.ts` | Project skill validation, SKILL.md metadata import and bounded master install/uninstall response protocol |
 | `src/cluster/network.ts`, `runtime-entry.ts` | Harness-scoped HTTP and child-process proxy policy; executable resolution shared by provider status and calls, including registered Windows Codex desktop discovery across updates |
 | `src/cluster/runtime-models.ts` | Model catalogs from the selected native CLI, with no static cross-provider fallback |
-| `src/cluster/usage-model.ts`, `runtime-usage.ts` | Read-only Codex account metadata, Claude subscription usage, concurrent Antigravity quota and credit queries, and official DeepSeek balances |
+| `src/cluster/usage-model.ts`, `runtime-usage.ts`, `usage-refresh.ts` | Read-only Codex, Claude, Antigravity and DeepSeek quota and balance queries, scoped stale readings, bounded retries and sanitized diagnostics |
 | `src/cluster/token-usage.ts` | AGENTS-only token normalization, invocation metering, cumulative thread cursors and persistent overall/provider totals in the existing SQLite KV |
 | `src/cluster/work-time.ts` | Per-conversation work time from overlapping Agent calls, excluding pauses and waits |
 | `src/client/token-usage.tsx` | Overall daily/cumulative token consumption and provider breakdown with missing-usage and stale-read feedback |
@@ -874,6 +890,7 @@ AGY text sessions include the requested JSON Schema in their instructions and us
 | `src/client/text.ts` | Copy by key and the wording of domain values, reasons, senders and times |
 | `src/client/marks.ts` | The marks of the states the views classify: a Ticket's or a Thread's stage, a Source's state and a Decision's outcome, each as a dot, an icon, a tone and a label |
 | `src/client/locales.ts` | All copy in both languages, and the glossary of [001 Domain model](001-domain.md) |
+| `src/client/page-cache.ts` | In-memory workbench page snapshots and eviction on navigation or project changes |
 | `src/client/client.css`, `css.d.ts` | The panel's stylesheet, loaded as text |
 
 `src/sources/github.ts` and `src/sources/feishu.ts` are also the entries of the two Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch` and `./feishu-watch`. The bundle's `cordis.patch.yml` inserts the three plugins, with Feishu disabled.
@@ -882,6 +899,9 @@ AGY text sessions include the requested JSON Schema in their instructions and us
 
 | Test | Covers |
 | --- | --- |
+| `tests/host-autonomy.spec.ts` | First launch, local rework, approval identity, verifier availability and idle maintenance |
+| `tests/host-delivery.spec.ts` | Delivery selection, incident reviews and immutable evidence across verification rounds |
+| `tests/exit-holds.spec.ts` | Exit classification, conflicting roots, process instances, child runs, restarts and deletion |
 | `tests/agy-elicitation.spec.ts` | Scripted ACP peer, form and tool profiles, typed responses, cancellation and stale prompts |
 | `tests/cross-step-continuation.spec.ts` | Recheck dependencies and evidence for an updated artifact across work items |
 | `tests/p6-continuation.spec.ts` | Opt-in read-only checks of P6 worker session bindings |
@@ -923,6 +943,7 @@ AGY text sessions include the requested JSON Schema in their instructions and us
 | `tests/redaction.spec.ts` | Known/environment credentials, provider/GitHub/AWS patterns, Bearer and sensitive English/Chinese pairs, URL credentials, PEM blocks, encrypted-field/control removal and bounded text/object traversal |
 | `tests/progress-broadcast.spec.ts` | Merge windows, redaction across chunks, encrypted-field removal, invocation limits, step/attempt identity, Codex/AGY/Claude extraction and isolation from memory, acceptance and QQ |
 | `tests/group-chat-progress.spec.tsx` | Chronological light bubbles, truncated task titles, retry labels, summary dialogs, progress collapse, work-item highlighting and unnumbered ordinary chat |
+| `tests/workbench-page-cache.spec.tsx` | Cached page restoration, project changes and isolation of late workbench responses |
 | `tests/peer-chat-ui.spec.tsx` | Addressed questions and replies, jump to earlier pages, attribution and system notices in chat and work records |
 | `tests/peer-communication.spec.ts`, `peer-revision.spec.ts` | SQLite-backed peer routing, asynchronous reads, version changes, frozen evidence, cancellation, redaction and independent checks |
 | `tests/task-members.spec.ts`, `tests/task-members-provider.spec.ts` | On-demand work item discovery, live availability, lookup limits, revoked grants, attachment envelopes and API tool continuity with a loopback model |

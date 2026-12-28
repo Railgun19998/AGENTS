@@ -22,7 +22,7 @@ import type { Reasoner } from '../executor/adapters/codex-reasoner.ts'
 import { family } from '../kv.ts'
 import { digest } from './engine.ts'
 import { ClusterError, isApiRuntime, taskStatus, type CommandIdentity, type RuntimeId } from './model.ts'
-import type { ClusterSettings } from './configuration.ts'
+import { ClusterSettings } from './configuration.ts'
 import type { ClusterConfiguration } from './configuration-model.ts'
 import type { Conversations } from './conversations.ts'
 import { claimMeetingTitle, cancelTitle } from './auxiliary-title.ts'
@@ -58,7 +58,7 @@ const create = message.extend({ project_id: z.string().min(1), conversation_id: 
 const version = z.number().int().positive()
 const control = z.object({ expected_version: version, action: z.enum(['pause', 'continue', 'summarize', 'end', 'confirm', 'return', 'delete', 'finalize', 'back']),
   speaker: z.enum(['orchestrator', 'planner']).optional(), candidate_id: z.string().optional(), target_hash: z.string().optional(), execution_hash: z.string().optional(),
-  task_version: version.optional() }).strict()
+  task_version: version.optional(), acknowledge_excluded: z.literal(true).optional() }).strict()
 const command = z.union([control, z.object({ action: z.literal('resume_answer'), expected_version: version, token: z.string().uuid() }).strict(), message.extend({ action: z.literal('send'), expected_version: version }),
   z.object({ action: z.literal('decide_test'), expected_version: version, request_id: z.string().uuid(),
     decision: z.enum(['approve', 'reject']) }).strict()])
@@ -118,6 +118,7 @@ interface Objection {
   response_version?: number | null
 }
 export interface MeetingCandidate {
+  excluded_inputs?: number[]
   concurrency?: import('./collaboration-limits.ts').ConcurrencySnapshot
   id: string; title: string; plan: PlanRevision; envelope: ExecutionEnvelope; source_hash: string; task_version?: number
   previous_plan?: PlanRevision; previous_envelope?: ExecutionEnvelope; active_work?: number; stale?: boolean
@@ -329,6 +330,7 @@ export function purgeMeetings(store: Store, project: string, owner: string) {
 }
 const recoveryTTL = 10 * 60_000
 interface Recovery {
+  evidence: string
   token: string; version: number; binding: string; expires: number; results: string[]
   timer: ReturnType<typeof setTimeout>
 }
@@ -356,11 +358,25 @@ export class Meetings {
     }
   }
   private readonly recoveries = new Map<string, Recovery>()
-  private binding(m: Meeting, task = m.task_id ? this.engine.taskGroup(m.task_id, m.owner) : undefined) {
+  private participants(plan?: PlanRevision, configuration?: ClusterConfiguration) {
+    const settings = new ClusterSettings(this.store)
+    const { proxy, permission_mode } = settings.harness()
+    const ids = new Set(['orchestrator', 'planner', ...(plan?.steps.map(step => step.agent_id ?? step.role) ?? [])])
+    const { agents, runtimes } = configuration ?? settings.read()
+    return [proxy, permission_mode, agents.filter(agent => ids.has(agent.id)).map(agent => {
+      const { last_check, ...runtime } = runtimes[agent.runtime] ?? {}
+      return [agent.skill_ids?.length ? settings.resolveAgentSkills(agent) : agent, runtime]
+    })]
+  }
+  private evidenceRevision(m: Meeting) {
+    return digest([m.draft_version, m.draft, m.evidence, m.entries, this.store.cluster.attachments
+      .list(m.task_id ?? m.conversation_id ?? m.id, m.owner).map(f => [f.id, f.revision, f.sha256, f.bytes, f.file])])
+  }
+  private binding(m: Meeting, task = m.task_id ? this.engine.taskGroup(m.task_id, m.owner) : undefined, configuration?: ClusterConfiguration) {
     const project = this.project(m.project_id, m.owner)
     return digest([m.owner, m.project_id, m.id, m.speaker, m.permission_mode, m.network_access,
       project.working_directory, project.environment, m.task_id, task?.task.permission_mode, task?.task.network_access, task?.envelope,
-      this.store.get<ClusterConfiguration>('cluster-configuration')])
+      task?.task.grant_id, task?.grant?.revoked_at, this.participants(undefined, configuration)])
   }
   private forget(id: string) {
     clearTimeout(this.recoveries.get(id)?.timer)
@@ -375,7 +391,7 @@ export class Meetings {
     if (!saved) return { reason: m.recovery_until ? '服务已重启，暂存结果已清除。' : '没有可恢复的调查或测试输出。' }
     if (saved.results.length && saved.expires > Date.now() && saved.version === m.version) {
       try {
-        if (saved.binding === this.binding(m)) return { token: saved.token }
+        if (saved.binding === this.binding(m) && saved.evidence === this.evidenceRevision(m)) return { token: saved.token }
       } catch { /* revoked scope */ }
     }
     // Retain only the invalidation marker until expiry, even if the settings revert.
@@ -712,20 +728,19 @@ export class Meetings {
     if (chat.project_id && chat.project_id !== m.project_id || chat.task_id !== m.task_id) conflict('原对话归属或任务已变化，请重新发起讨论。')
     return chat
   }
-  private sourceHash(m: Meeting) {
+  private sourceHash(m: Meeting, plan = m.candidate?.plan) {
     const chat = this.source(m)
     const task = m.task_id ? this.store.cluster.groups.get(m.task_id) : undefined
     if (m.task_id && (!task || task.deleted_at || task.owner !== m.owner || task.project_id !== m.project_id))
       return conflict('关联任务已变化。')
-    const attachments = this.store.cluster.attachments.list(m.task_id ?? chat?.id ?? m.id, m.owner)
     const notes = task && this.store.db.prepare("SELECT MAX(seq) seq FROM cluster_event WHERE group_id=? AND value ->> '$.type' LIKE 'conversation.%'").get(task.id)?.seq
-    return digest([m.id, m.owner, this.project(m.project_id, m.owner), m.draft_version, m.draft, m.entries.length,
+    return digest([m.id, m.owner, this.project(m.project_id, m.owner), this.evidenceRevision(m),
       m.permission_mode, m.network_access, chat && this.chats.meetingSource(chat).revision,
       task && [task.id, task.grant_id ? task.pending_revision : task.version, task.paused, task.plan_id, task.envelope_id,
         task.grant_id, task.network_access, notes, task.grant_id ? this.store.db.prepare(
           "SELECT MAX(seq) seq FROM cluster_memory_entry WHERE group_id=? AND value ->> '$.trust'='user'").get(task.id)?.seq :
           this.store.memory.entries.last(task.id)],
-      attachments.map(f => [f.id, f.revision, f.sha256, f.bytes, f.file]), this.store.get<ClusterConfiguration>('cluster-configuration')])
+      task?.permission_mode, task?.grant_id && this.store.cluster.grants.get(task.grant_id)?.revoked_at, this.participants(plan)])
   }
   private planInput(m: Meeting, task_id: string, task_version: number | undefined, title: string,
     proposal: MeetingPlanInput['proposal'], source: MeetingPlanInput['source']): MeetingPlanInput {
@@ -754,7 +769,8 @@ export class Meetings {
     }
     const agent = settings.read().agents.find(a => a.id === m.speaker && a.enabled)!
     const user = m.entries.slice(m.topic_start ?? 0).filter(e => e.author === 'user').map(e => e.text)
-    const conversation = chat && !task ? this.chats.meetingSource(chat).users : undefined
+    const inputs = chat ? this.chats.meetingSource(chat) : undefined
+    const conversation = !task ? inputs?.users : undefined
     const legacy = task && task.task.memory_boundary === undefined ? this.store.cluster.legacyTransfers?.(task.task.id, m.owner) ?? [] : []
     const previous = task && !legacy.length ? contextPlan(this.store, task.task) : undefined
     const priorNotes = task && this.store.db.prepare(`SELECT value ->> '$.content' content FROM cluster_memory_entry
@@ -819,7 +835,8 @@ export class Meetings {
           thread_id: result.thread_id, turn_id: result.turn_id, native_output: result.native_output }
         const submitted = revision_request && structuredClone(revision_request)
         const { plan, envelope } = this.engine.previewMeetingPlan(this.planInput(m, taskId, task?.task.version, title, proposal, source))
-        m.candidate = { id: randomUUID(), title, plan, envelope, source_hash: sourceHash, task_version: task?.task.version,
+        m.candidate = { id: randomUUID(), title, plan, envelope, source_hash: this.sourceHash(m, plan), task_version: task?.task.version,
+          ...(inputs?.excluded_inputs.length ? { excluded_inputs: inputs.excluded_inputs } : {}),
           ...submitted ? { revision_request: submitted } : {},
           previous_plan: task?.plan, previous_envelope: task?.envelope, active_work: task?.work_items.filter(item => !item.outcome).length }
         m.state = 'ready'
@@ -1128,6 +1145,8 @@ export class Meetings {
             (c.plan.changes ? request.task_version !== c.task_version && request.task_version !== task_version :
               c.task_version !== task_version || request.task_version !== task_version) || c.source_hash !== this.sourceHash(m))
             return conflict('请先审阅最新的正式计划和执行范围，草稿和过期版本不能执行。')
+          if (c.excluded_inputs?.length && !request.acknowledge_excluded)
+            return conflict('原对话有未确认的引导，请确认排除后执行，或返回讨论重新表述。')
           const chat = this.source(m)
           const { goal, constraints, deliverables, approach, execution, steps, generated_by } = c.plan
           if (!goal || !constraints || !deliverables || !approach || !generated_by || generated_by.meeting_id !== m.id)
@@ -1144,7 +1163,8 @@ export class Meetings {
           if (!m.task_id) {
             const target = chat ?? this.chats.create({ title: c.title, project_id: m.project_id },
               { ...auth, idempotency_key: 'anchor:' + c.id }).conversation
-            this.chats.bindApprovedMeeting(target, task.id)
+            const references = m.entries.slice(m.topic_start ?? 0).flatMap(entry => entry.author === 'user' ? entry.attachment_ids ?? [] : [])
+            this.chats.bindApprovedMeeting(target, task.id, new Set(references))
             m.conversation_id = target.id
           }
           this.store.db.prepare('UPDATE cluster_attachment SET group_id=? WHERE group_id=? AND owner=?').run(task.id, id, owner)
@@ -1228,8 +1248,9 @@ export class Meetings {
       live()
       if (m.resuming && (!saved || !this.recovery(m)?.token)) conflict('续答已失效。')
       const chat = this.source(m), task = m.task_id ? this.engine.taskGroup(m.task_id, m.owner) : undefined
-      binding = this.binding(m, task)
-      const agents = settings.read().agents
+      const configuration = settings.read()
+      binding = this.binding(m, task, configuration)
+      const agents = configuration.agents
       const agent = agents.find(a => a.id === m.speaker)!
       if (!agent || !agent.enabled) throw new Error('speaker unavailable')
       if (m.finalizing) {
@@ -1641,7 +1662,8 @@ export class Meetings {
           if (!results.length || !binding) return
           const timer = setTimeout(() => this.forget(id), recoveryTTL)
           timer.unref()
-          this.recoveries.set(id, { token: randomUUID(), version: latest.version, binding, results, expires: latest.recovery_until!, timer })
+          this.recoveries.set(id, { token: randomUUID(), version: latest.version, binding, results, evidence: this.evidenceRevision(latest),
+            expires: latest.recovery_until!, timer })
         })
       })
     } finally {
