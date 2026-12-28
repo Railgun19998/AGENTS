@@ -73,7 +73,7 @@ function MeetingReview({ project, id, candidateId, close, changed, current, erro
     {failure && <Message error>刷新失败，恢复连接后才能确认。{failure.message}</Message>}
     {stale && <Message error>{live?.state === 'transferred' ? '这份计划已处理，请查看执行进度。' : '计划、任务或执行范围已变化，请返回会议室重新核对。'}</Message>}
     {action.error && <Message error>{action.error}</Message>}
-    {candidate ? <PlanReview detail={candidate} /> : !stale && !failure && <p>正在核对正式计划…</p>}
+    {candidate ? <PlanReview detail={{ ...candidate, concurrency: stale ? undefined : live?.candidate?.concurrency }} /> : !stale && !failure && <p>正在核对正式计划…</p>}
   </Modal>
 }
 

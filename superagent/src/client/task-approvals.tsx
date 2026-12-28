@@ -7,6 +7,7 @@ import { Message, useMutation } from './cluster-actions.tsx'
 import { QuestionDialog, questionList } from './question-form.tsx'
 import { codexSpeedLabel } from './codex-speed.tsx'
 import { roleName } from '../cluster/configuration-model.ts'
+import { availableWorkers } from '../cluster/collaboration-limits.ts'
 import { acceptanceText, independentVerification, MAX_PLAN_WORKERS, taskStatus, taskTitle, writePaths, type ExecutionScope, type NativeRequest, type PlanRevision, type TaskGroupDetail } from '../cluster/model.ts'
 import { artifactLabel, hasIndependentReview } from './task-delivery.tsx'
 import { projectEnvironmentLabel } from './project-environment.tsx'
@@ -36,7 +37,7 @@ export function EnvelopeEditor({ detail, changed, onBusyChange }: { detail: Task
     <div className="fc-form-grid"><label>执行入口<Select value={runtime}
       options={[{ value: 'agent_profiles', label: '按各 Agent 的运行时配置' }, ...(profiles.data?.map(profile => ({ value: profile.id, label: profile.label })) ?? [])]}
       onChange={next => setRuntime(next as ExecutionScope['runtime'])} /></label>
-      <label>后台并发上限<Input type="number" min={1} max={MAX_PLAN_WORKERS} required value={workers} onChange={event => setWorkers(Number(event.target.value))} /></label></div>
+      <label>计划批准上限<Input type="number" min={1} max={MAX_PLAN_WORKERS} required value={workers} onChange={event => setWorkers(Number(event.target.value))} /></label></div>
     <label>工作目录<Input required value={directory} placeholder="C:\Projects\your-project" onChange={event => setDirectory(event.target.value)} /></label>
     <label>允许的工具<Select value={tools}
       options={[{ value: 'native', label: '运行时原生工具（含已配置的 MCP 与插件）' }, { value: 'native-read-only', label: '运行时原生工具 · 只读模式' }]}
@@ -48,10 +49,18 @@ export function EnvelopeEditor({ detail, changed, onBusyChange }: { detail: Task
     <div className="fc-actions"><Button variant="primary" type="submit" disabled={action.busy || !profiles.data}>保存范围并审阅</Button></div>
   </form>
 }
-type ReviewData = Pick<TaskGroupDetail, 'plan' | 'envelope' | 'delivery' | 'previous_plan' | 'previous_envelope'> & {
+type ReviewData = Pick<TaskGroupDetail, 'plan' | 'envelope' | 'delivery' | 'previous_plan' | 'previous_envelope' | 'concurrency'> & {
   task?: Pick<TaskGroupDetail['task'], 'goal' | 'permission_mode'>
   active_work?: number
 }
+
+/** Live capacity is advisory. Approval always uses the pinned plan and execution hashes. */
+function capacity(approved: number, slots: ReviewData['concurrency']) {
+  if (!slots) return '暂时无法确认'
+  const free = availableWorkers(slots, approved)
+  return `${free} 个（可新增名额，实际启动还需满足依赖和资源锁）`
+}
+
 export function Scope({ detail, showBindings = true }: { detail: ReviewData; showBindings?: boolean }) {
   const envelope = detail.envelope ?? detail.plan?.execution
   if (!envelope) return null
@@ -66,7 +75,8 @@ export function Scope({ detail, showBindings = true }: { detail: ReviewData; sho
     <div><dt>工具权限</dt><dd>{envelope.tools.join('、') || '未授权工具'}</dd></div>
     <div><dt>工具网络</dt><dd>{envelope.network_access ? '允许' : '未授权额外网络访问'}</dd></div>
     <div><dt>对外数据</dt><dd>{envelope.external_data}</dd></div>
-    <div><dt>后台并发上限</dt><dd>{envelope.max_workers}</dd></div>
+    <div><dt>计划批准上限</dt><dd>{envelope.max_workers} 个工作项</dd></div>
+    {showBindings && detail.concurrency && <div><dt>当前可用并发</dt><dd>{capacity(envelope.max_workers, detail.concurrency)}</dd></div>}
     <div><dt>原生子 Agent</dt><dd>{detail.envelope?.bindings?.some(b => b.native_delegation?.enabled)
       ? '原审批允许 Codex 只读派发。AGENTS 已移除该工具。' : '本次批准未开放'}</dd></div>
   </dl>
@@ -202,6 +212,8 @@ export function PlanReview({ detail }: { detail: ReviewData }) {
       <div className="fc-plan-modal-hero-title"><strong>正式执行计划 v{plan.revision}</strong>
         {generated && <span>{generated.role === 'planner' ? '规划 Agent ' : '总控'}定稿 · {generated.runtime}</span>}</div>
       {!revision && <PlanOverview detail={detail} />}
+      <span>计划批准上限 {envelope.max_workers} 个工作项 · 当前可用并发 {capacity(envelope.max_workers, detail.concurrency)}</span>
+      <span>正式成员可在本任务内互相提问，受内部设置限制。答复仅供参考。</span>
       <strong>{plan.steps.some(independentVerification) ? '本轮已安排独立验收。' : '本轮未安排独立验收。'}</strong>
     </div>
     {!!detail.active_work && <Message>当前有 {detail.active_work} 个在途工作项。{plan.changes ? '未受影响的分支继续执行。替代操作须等待原操作确认退出。' : '批准后将停止旧版工作项，待旧写入停止后再启动新版。'}</Message>}
@@ -212,7 +224,7 @@ export function PlanReview({ detail }: { detail: ReviewData }) {
         {steps}
       </details>
     </PlanChanges> : <>
-      <details className="fc-plan-modal-extra"><summary>执行环境、权限与并发上限（{envelope.max_workers}）</summary><Scope detail={detail} showBindings={false} /></details>
+      <details className="fc-plan-modal-extra"><summary>执行环境、权限与计划批准上限</summary><Scope detail={detail} showBindings={false} /></details>
       {steps}
     </>}
     <details className="fc-hash"><summary>计划与执行范围指纹</summary><code>{plan.hash}{'\n'}{envelope.hash}</code></details>
@@ -227,7 +239,7 @@ function ReviewSteps({ plan, envelope, delivery, previous }: { plan: PlanRevisio
       const config = binding?.configuration, delegation = binding?.native_delegation
       return <li key={step.id}>
         <div className="fc-plan-modal-step-head"><strong>#{index + 1} {step.title}</strong></div>
-        <p className="fc-plan-modal-step-meta">{step.phase && step.phase + ' · '}{step.id} · {roleName(step.role)}{step.duty === 'document' && ' · 文档制作'} · {config ? `${config.agent.name}（${config.agent.id}）` : step.agent_id ?? '未保存成员快照'}
+        <p className="fc-plan-modal-step-meta">{step.phase && step.phase + ' · '}{step.id} · {roleName(step.role)} · {config ? `${config.agent.name}（${config.agent.id}）` : step.agent_id ?? '未保存成员快照'}
           {step.depends_on.length ? ` · 依赖 ${step.depends_on.join('、')}` : ' · 无前置依赖'}</p>
         {config && <p className="fc-plan-modal-step-meta">{config.agent.runtime} · {config.agent.model || config.runtime.model || '原生默认模型'} · 配置版本 {config.agent.version}
           {config.agent.reasoning_effort && ' · 推理强度 ' + config.agent.reasoning_effort}
@@ -374,7 +386,7 @@ export function ChatApprovals({ id, changed, taskDetail, suspended }: {
     else if (item.kind === 'prepare') content = <EnvelopeEditor key={item.key} detail={detail} changed={answered} onBusyChange={setChildBusy} />
     else if (item.kind === 'plan' || item.kind === 'execution') content = <>
       <p>{item.kind === 'plan' ? '本次同时确认计划与以下执行范围、Agent 配置。确认后开始执行。' : '本次授权以下执行范围与 Agent 配置。确认后将启动原生工具执行。'}</p>
-      <PlanReview detail={detail} />
+      <PlanReview detail={{ ...detail, concurrency: stale ? undefined : data?.concurrency }} />
     </>
   }
   return <>

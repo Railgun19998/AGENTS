@@ -196,7 +196,7 @@ function TaskDetailContent({ id, back, showGuidance, chatApprovals }: { id: stri
           approve={restart => { void decision('approve', restart) }} /></>}>
       <p><strong>{reviewed.task.title}</strong> · 版本 {reviewed.task.version}</p>
       {confirm && stale && <Message error>任务版本已变化，请返回后重新审阅。当前弹窗保留了你打开时的版本。</Message>}
-      {confirm && <PlanReview detail={reviewed} />}
+      {confirm && <PlanReview detail={{ ...reviewed, concurrency: stale ? undefined : data.concurrency }} />}
       {action.error && <Message error>{action.error}</Message>}
     </Modal>
     {showGuidance && <>{outbox.entries.length > 0 && <section className="fc-conversation is-chat"><div className="fc-conversation-scroll"><GroupChatMessages id={id} messages={outbox.merge([], id)} /></div></section>}<GuidanceComposer key={id} id={id} outbox={outbox} /></>}

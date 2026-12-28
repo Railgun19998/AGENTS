@@ -92,6 +92,25 @@ function configuration(role: string): ReasoningConfiguration {
     agent: { id: 'role-agent', version: 0, name: role, role, description: 'Role-specific duty', runtime: 'dsh', model: 'selected-role-model',
       agent_md: 'Configured agent instructions', enabled: true, skills: [], prompts: [] } }
 }
+it('sends an independent member question and claims the answer in the same DSH loop', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-peer-')); directories.push(directory)
+  const adapter = new DshInProcess({ apiKey: () => undefined, sessionsDirectory: join(directory, 'sessions'), timeout_ms: 10000 })
+  let live: LiveTurn | undefined, delivered: string | undefined
+  const on_peer_text = vi.fn(() => true)
+  skipTools = true
+  reportOutputs.push('@Web 空列表？', '{"state":"blocked","summary":"@Web 最终报告？"}')
+  const result = await adapter.run('executor', 'check', {}, new AbortController().signal, {
+    ...configuration('executor'), on_peer_text, wait_for_peer: async () => {
+      const ack = await live!.steer('空数组', undefined, { peer_question: true, original: '空数组' })
+      delivered = (await ack.confirmation ?? ack).state
+    } }, { directory, read_only: true, network_access: false, formal_worker: true, event() {}, request: async () => ({}) },
+  turn => { live = turn })
+  expect(result.output).toMatchObject({ state: 'blocked' })
+  expect(on_peer_text).toHaveBeenCalledExactlyOnceWith('@Web 空列表？', result.thread_id, expect.any(String))
+  expect(delivered).toBe('delivered')
+  expect(observed).toHaveLength(2)
+  expect(JSON.stringify(observed[1]?.messages)).toContain('空数组')
+})
 it('mounts only the official DSH question tool for controller results and returns the answer to the same loop', async () => {
   const ask_user = vi.fn(async () => ({ answers: { scope: ['Only repack'] } }))
   reportOutputs.push('{"reply":"decision"}')

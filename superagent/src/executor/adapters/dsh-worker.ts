@@ -73,6 +73,7 @@ if (process.send) process.on('message', async (message: any) => {
       { ...message.configuration,
         ask_user: message.askUser ? (questions: unknown) => request('item/tool/requestUserInput', { questions }) : undefined,
         on_progress: progress.push,
+        wait_for_peer: message.peerText ? async () => { await request('agents/wait-peer', {}) } : undefined,
         on_peer_text: message.peerText ? (text: string, thread: string, id?: string) => {
           if (text.length > 3000 || !/^@[^@\r\n]+$/u.test(text.trim())) return false
           send({ type: 'peer-text', text: redactText(text, { secrets: [message.key], maxLength: 3000 }), thread, id })

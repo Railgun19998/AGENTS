@@ -7,7 +7,7 @@ import type { PlanStep } from '../src/cluster/model.ts'
 import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import { OutputFormat } from '../src/executor/adapters/output-format.ts'
 import { NativeSessionUnavailable } from '../src/executor/adapters/native-session.ts'
-import { canAsk } from '../src/cluster/worker-peers.ts'
+import { peerProtocol } from '../src/cluster/worker-peers.ts'
 import { unavailable } from '../src/cluster/peer-answer.ts'
 import { deliveryHost, deliveryIdentity } from './fixtures/task-delivery.ts'
 
@@ -82,12 +82,35 @@ it('routes a follow-up to the completed producer and resumes the verifier withou
   expect(h.events().some(e => ['execution.rework', 'collaboration.question', 'worker.questions_answered'].includes(e.type))).toBe(false)
 })
 
-it.each(['executor', 'analyst', 'researcher', 'verifier'])('does not grant %s the ability to ask as an ordinary worker', role => {
-  const step = { id: 'a', title: '独立验收报告', role, depends_on: [], acceptance: 'doc' }
-  expect(canAsk(step)).toBe(false)
-  expect(canAsk({ ...step, role: 'custom' })).toBe(false)
-  expect(canAsk({ ...step, role: 'custom', duty: 'document' })).toBe(true)
-  expect(canAsk({ ...step, role: 'reporter' })).toBe(true)
+it.each(['executor', 'analyst', 'researcher', 'verifier', '接口复核'])('authorizes %s by approved attempt, including a custom role', async role => {
+  const received: string[] = [], protocols: string[] = []
+  const h = deliveryHost({ async run(_, input, _schema, _signal, config, session) {
+    const data = JSON.parse(input)
+    if (data.peer_question) {
+      expect(data.file_writes).toEqual([])
+      expect(config?.on_peer_text).toBeUndefined()
+      return reply({ answer: '返回空数组' }, session?.resumed_thread)
+    }
+    protocols.push(config?.context_protocol ?? '')
+    const id = data.work_item.id
+    if (id === 'caller' && !data.peer_note) return reply(ask('空列表返回什么？', 'producer'), id)
+    if (data.peer_note) received.push(data.peer_note)
+    return reply(ready(id), id)
+  } })
+  cleanup.push(() => h.close())
+  const { id, version, ...base } = h.settings.agents().find(a => a.role === 'executor')!
+  const profile = role === '接口复核' && h.settings.saveAgent(undefined, { ...base, role, name: '接口检查员', agent_md: '' }, deliveryIdentity())
+  const { task } = h.prepare([
+    { id: 'producer', title: '后端', role: 'executor', depends_on: [], acceptance: '定义字段' },
+    { id: 'caller', title: '查询', role, ...profile && { agent_id: profile.id }, depends_on: ['producer'], acceptance: '核实字段' },
+  ])
+  h.effects.start()
+  await h.effects.idle()
+  expect(protocols[0]).not.toContain(peerProtocol)
+  expect(protocols[1]).toContain(peerProtocol)
+  expect(received, h.engine.taskGroup(task.id, 'local-owner').task.blocker).toEqual([expect.stringContaining('返回空数组')])
+  expect(h.store.cluster.events.list(0, task.id, 1000).filter(e => e.type === 'collaboration.peer_question'))
+    .toMatchObject([{ data: { role, step_id: 'caller', recipient_step_id: 'producer' } }])
 })
 
 it.each(['message', 'blocked'] as const)('handles AGY peer questions by exact step ID and never parses a final report (%s)', async mode => {
@@ -101,10 +124,10 @@ it.each(['message', 'blocked'] as const)('handles AGY peer questions by exact st
         return reply({ answer: '满 100 元免运费，否则收取 6 元。' }, session!.resumed_thread)
       }
       if (role === 'executor') {
-        ordinary.push((config?.context_protocol ?? '') + JSON.stringify(schema))
+        ordinary.push(value.instruction + JSON.stringify(schema))
         return reply(ready('已制作'), value.work_item.id)
       }
-      protocols.push(config!.context_protocol!)
+      protocols.push(value.instruction)
       if (value.peer_note) notes.push(value.peer_note)
       const response = mode === 'blocked' ? { state: 'blocked', summary: question }
         : value.peer_note ? ready('已独立核对并更新说明') : { message: question }
@@ -122,7 +145,8 @@ it.each(['message', 'blocked'] as const)('handles AGY peer questions by exact st
   h.effects.start(); await h.effects.idle()
   const detail = h.engine.taskGroup(task.id, 'local-owner')
   expect(ordinary).toHaveLength(2)
-  expect(ordinary.join('')).not.toMatch(/@工作项名|@step_id|peer_note|"message":\{"type":"string","maxLength":2000/)
+  expect(ordinary[0]).not.toMatch(/@工作项名|@step_id|peer_note|"message":\{"type":"string","maxLength":2000/)
+  expect(ordinary[1]).toContain(peerProtocol)
   expect(protocols[0], detail.task.blocker).toContain('{"response":{"message":"@step_id')
   const events = detail.events.filter(e => e.type.startsWith('collaboration.peer_'))
   const report = h.store.tickets.get(task.ticket_ids.at(-1)!)!.assignments.at(-1)?.report
@@ -143,7 +167,7 @@ it.each(['message', 'blocked'] as const)('handles AGY peer questions by exact st
 
 it('uses work titles to separate multiple sessions of the same member, offers candidates on ambiguity and bounds repeated questions', async () => {
   const threads: string[] = [], notes: string[] = [], packets: string[] = []
-  const questions = ['执行员', 'Web', 'Web', 'Android', 'Web', 'Android']
+  const questions = ['执行员', 'Web', 'Web', 'Android', 'Web', 'Android', 'Web']
   const h = start(async (role, input, schema, _signal, config, session) => {
     const ctx = JSON.parse(input)
     if (ctx.peer_question) {
@@ -155,7 +179,7 @@ it('uses work titles to separate multiple sessions of the same member, offers ca
       return reply(ready(ctx.work_item.title + '已完成'), ctx.work_item.id)
     }
     if (ctx.peer_note) notes.push(ctx.peer_note)
-    return reply(notes.length < 5 ? ask('入口在哪？', questions[notes.length]) : ready('记录完毕'), 'writer')
+    return reply(notes.length < 7 ? ask(notes.length < 4 ? '入口在哪？' : '选项' + notes.length + '？', questions[notes.length]) : ready('记录完毕'), 'writer')
   }, [
     { id: 'first', role: 'executor', title: 'Android', acceptance: '首版', depends_on: [] },
     { id: 'second', role: 'executor', title: 'Web', acceptance: '次版', depends_on: [] },
@@ -169,8 +193,10 @@ it('uses work titles to separate multiple sessions of the same member, offers ca
   expect(notes[1]).toContain('second配置')
   expect(notes[2]).toContain('相同问题')
   expect(notes[3]).toContain('first配置')
-  expect(notes[4]).toContain('提问上限')
-  expect(threads).toEqual(['second', 'first'])
+  expect(notes[4]).toContain('second配置')
+  expect(notes[5]).toContain('first配置')
+  expect(notes[6]).toContain('提问上限')
+  expect(threads).toEqual(['second', 'first', 'second', 'first'])
   expect(h.read().task.stage).toBe('verifying')
 })
 
@@ -297,4 +323,125 @@ it.each(['cancel', 'revoke'])('discards a late peer answer after %s', async scen
   expect(verifierCalls).toBe(1)
   expect(h.peers().some(e => e.type === 'collaboration.peer_reply')).toBe(false)
   expect(JSON.stringify(h.events())).not.toContain('迟到内容不得转发')
+})
+
+it.each(['pending', 'write', 'permission', 'readonly'])('only forwards a checked original-session answer (%s)', async mode => {
+  const notes: string[] = [], decisions: unknown[] = []
+  const h = start(async (role, input, _, _signal, config, session) => {
+    const data = JSON.parse(input)
+    if (data.peer_question) {
+      if (mode === 'write') writeFileSync(join(session!.directory, 'forbidden.txt'), 'unexpected mutation')
+      if (mode === 'permission') decisions.push(await session!.request('item/fileChange/requestApproval', { itemId: 'edit' }))
+      if (mode === 'pending' || mode === 'readonly') {
+        const call = { name: 'read_file', call_id: 'test' }
+        session!.event('native.tool', { ...call, status: 'started' })
+        if (mode === 'readonly') session!.event('native.tool', { ...call, status: 'completed' })
+      }
+      return reply({ answer: '候选说明' }, session!.resumed_thread)
+    }
+    if (role === 'executor') return reply(ready('原制作报告'), 'build')
+    if (!data.peer_note) return reply(ask('原始说明？'), 'check')
+    notes.push(data.peer_note)
+    return reply(ready('独立复核'), 'check')
+  })
+  await h.effects.idle()
+  expect(decisions).toEqual(mode === 'permission' ? [{ decision: 'decline' }] : [])
+  expect(notes).toEqual([expect.stringContaining(mode === 'readonly' ? '候选说明' : '未取得有效答复')])
+  expect(h.events().find(e => e.type === 'native.peer_audit')?.data).toMatchObject({ unresolved: mode !== 'readonly' })
+  expect(h.read().native_requests ?? []).toHaveLength(0)
+  if (mode !== 'readonly') expect(JSON.stringify(h.peers())).not.toContain('候选说明')
+})
+
+it('accepts an AGY response.message answer only for the delivered original live turn', async () => {
+  const live = Promise.withResolvers<void>(), delivered = Promise.withResolvers<void>()
+  const steered: string[] = [], received: string[] = [], outcomes: string[] = []
+  const h = deliveryHost({ supportsSteering: true, capabilities: { steer: 'native', intermediate: 'native', attribution: 'unknown', streaming: false },
+    async run(_, input, schema, _signal, _config, session, observe) {
+      const data = JSON.parse(input), id = data.work_item?.id ?? session!.resumed_thread!.slice(7)
+      const thread_id = 'thread-' + id, turn_id = 'turn-' + crypto.randomUUID()
+      session!.event('session.started', { thread_id })
+      session!.event('session.turn', { thread_id, turn_id })
+      const respond = (message: string) => ({ thread_id, turn_id,
+        output: new OutputFormat(schema).read(JSON.stringify({ response: { message } })) })
+      if (id === 'target' && !data.peer_note) {
+        observe?.({ thread_id, turn_id, delivery: 'native', async steer(text) {
+          steered.push(text)
+          delivered.resolve()
+          return { state: 'queued', code: 'queued', message: '排队',
+            confirmation: Promise.resolve({ state: 'delivered' as const, code: 'runtime_accepted', message: '已送达' }) }
+        } })
+        live.resolve()
+        await delivered.promise
+        observe?.()
+        return respond('@caller 可返回空数组。')
+      }
+      if (id === 'caller') {
+        await live.promise
+        if (!data.peer_note) return respond('@target 空列表返回什么？')
+        received.push(data.peer_note)
+      }
+      outcomes.push(id)
+      return { thread_id, turn_id, output: ready(id) }
+    } })
+  cleanup.push(() => h.close())
+  h.settings.saveRuntime('antigravity_cli', { path: process.execPath, model: 'controlled', api_key_env: '', expected_version: 0 }, deliveryIdentity())
+  const { id, version, ...profile } = h.settings.agents().find(a => a.id === 'executor')!
+  h.settings.saveAgent(id, { ...profile, runtime: 'antigravity_cli', expected_version: version }, deliveryIdentity())
+  const { task } = h.prepare(['base', 'target', 'caller'].map(id => ({ id, title: id, role: 'executor', depends_on: id === 'base' ? [] : ['base'],
+    acceptance: '复核接口', write_paths: [] })), undefined, ['native'], 2)
+  h.effects.start()
+  try { await vi.waitFor(() => expect(outcomes, h.engine.taskGroup(task.id, 'local-owner').task.blocker).toHaveLength(3), { timeout: 6000 }) }
+  finally { live.resolve(); delivered.resolve(); await h.effects.idle() }
+  expect(steered).toEqual([expect.stringContaining('{"response":{"message":"@')])
+  expect(received).toEqual([expect.stringContaining('可返回空数组')])
+  expect(h.store.cluster.events.list(0, task.id, 1000).filter(e => e.type.startsWith('collaboration.peer_'))).toMatchObject([
+    { type: 'collaboration.peer_question', data: { step_id: 'caller', recipient_step_id: 'target' } },
+    { type: 'collaboration.peer_reply', data: { step_id: 'target', recipient_step_id: 'caller', mode: 'active' } },
+  ])
+}, 16000)
+
+it.each([true, false])('charges one AGY question across native and structured channels with early close=%s', async early => {
+  const messages: string[] = [], notes: string[] = [], instructions: string[] = []
+  const h = deliveryHost({ supportsSteering: true, capabilities: { steer: 'native', intermediate: 'native', attribution: 'unknown', streaming: false },
+    async run(_, input, schema, _signal, config, session, observe) {
+      const data = JSON.parse(input)
+      if (data.peer_question) return reply({ answer: '原始答复' }, session!.resumed_thread)
+      if (data.work_item?.id === 'base') return reply(ready('完成'), 'base')
+      const thread_id = 'caller', turn_id = crypto.randomUUID()
+      session!.event('session.started', { thread_id })
+      session!.event('session.turn', { thread_id, turn_id })
+      instructions.push(data.instruction)
+      const question = '@base 字段在哪？'
+      const respond = (message: string) => ({ thread_id, turn_id,
+        output: new OutputFormat(schema).read(JSON.stringify({ response: { message } })) })
+      if (!data.peer_note) {
+        h.settings.saveCollaboration({ ...h.settings.collaboration(), questions: 8, wait_seconds: 150 }, deliveryIdentity())
+        observe?.({ thread_id, turn_id, async steer(text) {
+          messages.push(text)
+          return { state: 'delivered', code: 'runtime_accepted', message: '已送达' }
+        } })
+        config!.on_peer_text!(question, thread_id)
+        if (!early) await config!.wait_for_peer!()
+        observe?.()
+        return respond(question)
+      }
+      notes.push(data.peer_note)
+      if (notes.length === 1) return respond('@base 第二问？')
+      return { thread_id, turn_id, output: ready('已复核') }
+    } })
+  cleanup.push(() => h.close())
+  h.settings.saveRuntime('antigravity_cli', { path: process.execPath, model: 'controlled', api_key_env: '', expected_version: 0 }, deliveryIdentity())
+  const { id, version, ...profile } = h.settings.agents().find(a => a.id === 'executor')!
+  h.settings.saveAgent(id, { ...profile, runtime: 'antigravity_cli', expected_version: version }, deliveryIdentity())
+  h.settings.saveCollaboration({ ...h.settings.collaboration(), questions: 1, wait_seconds: 30 }, deliveryIdentity())
+  const { task } = h.prepare(['base', 'caller'].map(id => ({ id, title: id, role: 'executor', depends_on: id === 'base' ? [] : ['base'],
+    acceptance: '复核接口', write_paths: [] })))
+  h.effects.start()
+  await h.effects.idle()
+  expect(messages).toEqual(early ? [] : [expect.stringContaining('原始答复')])
+  expect(notes, h.engine.taskGroup(task.id, 'local-owner').task.blocker).toEqual([
+    expect.stringContaining(early ? '原始答复' : '相同问题'), expect.stringContaining('提问上限')])
+  expect(instructions[0]).toContain('最多1问，剩余1问，每问最多等待30秒')
+  expect(instructions[1]).toContain('最多1问，剩余0问，每问最多等待30秒')
+  expect(h.store.cluster.events.list(0, task.id, 1000).filter(e => e.type === 'collaboration.peer_question')).toHaveLength(1)
 })

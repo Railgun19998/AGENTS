@@ -16,7 +16,9 @@ import type { Ticket } from '../core/model.ts'
 import type { Store } from '../app/store.ts'
 import { Effects, Later } from '../app/effects.ts'
 import { ClusterSettings } from '../cluster/configuration.ts'
-import { ClusterError, isApiRuntime, isLocalRuntime, MAX_PLAN_WORKERS, type CommandIdentity, type ExecutionEnvelope, type NativeRequest, type RuntimeId } from '../cluster/model.ts'
+import { collaborationDispatchers } from '../cluster/collaboration-settings.ts'
+import { availableWorkers } from '../cluster/collaboration-limits.ts'
+import { ClusterError, isApiRuntime, isLocalRuntime, type CommandIdentity, type ExecutionEnvelope, type NativeRequest, type RuntimeId } from '../cluster/model.ts'
 import { planError } from '../cluster/plan-correction.ts'
 import { digest, workerInputHash } from '../cluster/engine.ts'
 import { projectDirectory } from '../cluster/paths.ts'
@@ -194,7 +196,7 @@ export class NativeDispatcher {
   private readonly peers: WorkerPeers
   private readonly adapters: Partial<Record<string, Reasoner>>
   private readonly active = new Map<string, { taskId: string; abort: AbortController; thread?: string; resources?: string[] }>()
-  private readonly requests = new Map<string, { taskId: string; peerCheck?: () => void; resolve(value: unknown): void; reject(error: Error): void }>()
+  private readonly requests = new Map<string, { taskId: string; resolve(value: unknown): void; reject(error: Error): void }>()
   private closed = false
   private readonly writes = new FileWriteCoordinator()
   private readonly fileWaits = new Set<string>()
@@ -251,10 +253,7 @@ export class NativeDispatcher {
           Object.assign(binding.authorization, { grant_id: original.grant_id, envelope_hash: prior.hash, plan_hash: prior.plan_hash })
         }
         const check = () => { if (this.closed) throw new Error('服务已关闭。'); validate() }
-        try {
-          return await answerFromWorker(store, member, id, prompt, signal, check, adapter, binding,
-            (method, params) => this.request(ticket.id, attempt.id, method, params, signal, check), this.activeScratchDirs)
-        } finally { this.expire(ticket.id, attempt.id) }
+        return answerFromWorker(store, member, id, prompt, signal, check, adapter, binding, this.activeScratchDirs)
       },
     })
     this.policy = {
@@ -365,8 +364,18 @@ export class NativeDispatcher {
         this.finishCancellation(ticket.cluster?.taskGroupId)
       }),
     }
+    collaborationDispatchers.set(store, {
+      capacity: id => this.capacity(id),
+      refresh: () => { this.effects.kick(); this.peers.refresh() },
+    })
     effects.handle('launch', payload => this.launch(payload.ticketId, payload.assignmentId), {
-      limit: () => this.closed ? 0 : MAX_PLAN_WORKERS, quiet: true, ready: payload => this.fileReady(payload.ticketId, payload.assignmentId) })
+      limit: () => this.closed ? 0 : this.settings.collaboration().global_workers,
+      quiet: true, ready: payload => this.fileReady(payload.ticketId, payload.assignmentId) })
+  }
+  private capacity(taskId?: string) {
+    const { global_workers, task_workers } = this.settings.collaboration()
+    const task_running = [...this.active.values()].filter(item => item.taskId === taskId).length
+    return { global_remaining: Math.max(0, global_workers - this.active.size), task_workers, task_running }
   }
   attach(engine: Engine): void { this.engine = engine }
   private resourceConflict(step: PlanStep) {
@@ -404,7 +413,7 @@ export class NativeDispatcher {
     const task = this.store.cluster.groups.get(ticket.cluster.taskGroupId)!, envelope = this.store.cluster.envelopes.get(task.envelope_id!)!
     const latest = ticket.assignments.at(-1)!, source = ticket.assignments.find(a => a.id === latest.resumeSourceId) ?? ticket.assignments.at(-2)
     if (source?.native && this.peers.busy(task.id, source.native.runtime, latest.resumeThreadId)) return false
-    if ([...this.active.values()].filter(item => item.taskId === task.id).length >= envelope.max_workers) return false
+    if (!availableWorkers(this.capacity(task.id), envelope.max_workers)) return false
     try {
       const step = ticket.cluster.supplement?.step ?? this.store.cluster.plans.get(task.plan_id!)!.steps.find(s => s.id === ticket.cluster!.stepId)!
       const resource = this.resourceConflict(step)
@@ -551,13 +560,8 @@ export class NativeDispatcher {
       }
     })
   }
-  private async request(ticketId: string, assignmentId: string, method: string, params: Record<string, unknown>, execution: AbortSignal, peerCheck?: () => void): Promise<unknown> {
-    const current = () => {
-      if (!peerCheck) return this.current(ticketId, assignmentId)
-      peerCheck()
-      const t = this.store.tickets.get(ticketId)
-      if (t?.ended?.outcome === 'completed' && t.assignments.at(-1)?.id === assignmentId) return t
-    }
+  private async request(ticketId: string, assignmentId: string, method: string, params: Record<string, unknown>, execution: AbortSignal): Promise<unknown> {
+    const current = () => this.current(ticketId, assignmentId)
     execution.throwIfAborted()
     if (!['item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'item/tool/requestUserInput', 'item/permissions/requestApproval'].includes(method))
       throw new Error('此原生请求类型尚未接入，未自动批准。')
@@ -619,7 +623,7 @@ export class NativeDispatcher {
       params: this.visible(params, method === 'item/tool/requestUserInput' ? 64 : 50) as Record<string, unknown>,
       state: 'pending', created_at: new Date().toISOString(),
       ...method === 'item/tool/requestUserInput' ? { communication: { state: 'pending' as const } } : {} }
-    const response = new Promise<unknown>((resolve, reject) => { this.requests.set(request.id, { taskId: group.id, peerCheck, resolve, reject }) })
+    const response = new Promise<unknown>((resolve, reject) => { this.requests.set(request.id, { taskId: group.id, resolve, reject }) })
     this.store.atomic(() => {
       const fresh = current()
       if (!fresh) throw new Error('执行授权已失效。')
@@ -662,9 +666,7 @@ export class NativeDispatcher {
         const hash = digest(internal ? { actor: 'orchestrator', request } : request)
         if (pending.response_key === identity.idempotency_key && pending.response_hash === hash) return { answered: requestId }
         if (group.version !== request.expected_version) throw new ClusterError(409, 'version_conflict', '任务版本已变化，请刷新。')
-        const peer = this.requests.get(requestId)?.peerCheck
-        peer?.()
-        if ((!peer && !this.current(ticket.id, assignment!.id)) || pending.state !== 'pending' || !this.requests.has(requestId))
+        if (!this.current(ticket.id, assignment!.id) || pending.state !== 'pending' || !this.requests.has(requestId))
           throw new ClusterError(409, 'request_expired', '原生请求已结束或失效，不能再次回应。')
         if (internal && (pending.method !== 'item/tool/requestUserInput' || pending.communication?.state !== 'pending' ||
           pending.assignment_id !== assignment!.id || pending.ticket_id !== ticketId))
@@ -841,7 +843,7 @@ export class NativeDispatcher {
     const ticket = this.current(ticketId, assignmentId, defer), assignment = ticket?.assignments.at(-1)
     if (!ticket?.cluster || !assignment || assignment.state !== 'pending') return
     const group = this.store.cluster.groups.get(ticket.cluster.taskGroupId)!, envelope = this.store.cluster.envelopes.get(group.envelope_id!)!
-    if ([...this.active.values()].filter(item => item.taskId === group.id).length >= envelope.max_workers) throw new Later()
+    if (!availableWorkers(this.capacity(group.id), envelope.max_workers)) throw new Later()
     // A persisted starting/running marker means the previous request may have had side effects. Never replay it.
     if (assignment.native) { this.block(ticketId, assignmentId, '上次原生调用结果待核对，没有自动重发；请明确恢复。'); return }
     const plan = this.store.cluster.plans.get(group.plan_id!)!, step = ticket.cluster.supplement?.step ?? plan.steps.find(step => step.id === ticket.cluster!.stepId)!
@@ -1046,6 +1048,7 @@ export class NativeDispatcher {
           execution: workerExecution(group, envelope, step),
           resumption: assignment.resumeThreadId ? 'requested' : predecessor ? 'fresh' : undefined }
         this.store.tickets.save(ticket); this.engine.assignmentStarted(ticketId, assignmentId)
+        this.peers.start(assignmentId)
         if (predecessor) record('native.revision_session', { source_ticket_id: predecessor,
           source_assignment_id: assignment.resumeSourceId, resumption: assignment.native.resumption,
           reason: action?.session === 'new' ? '按已批准的修订新建会话。' : prior ? '已核实原执行、人员、可见范围和策略，按当前授权请求续接。' :

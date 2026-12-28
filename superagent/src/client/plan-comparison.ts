@@ -25,9 +25,9 @@ export interface PlanComparison {
 
 const businessFields = [['goal', '业务目标'], ['deliverables', '交付物'], ['approach', '技术路线'], ['constraints', '业务约束']] as const
 const scopeFields = [['working_directory', '工作目录'], ['environment', '执行环境'], ['runtime', '执行入口'], ['permission_mode', '操作权限'],
-  ['tools', '工具权限'], ['network_access', '联网'], ['external_data', '对外数据'], ['max_workers', '并发上限']] as const
+  ['tools', '工具权限'], ['network_access', '联网'], ['external_data', '对外数据'], ['max_workers', '计划批准上限']] as const
 const stepFields = [['title', '步骤'], ['phase', '阶段'], ['role', '角色'], ['agent_id', '成员'], ['depends_on', '依赖'], ['acceptance', '验收'],
-  ['duty', '工作职责'], ['exclusive_resources', '独占资源'], ['acceptance_items', '验收场景'], ['requires_acceptance', '启动条件'],
+  ['exclusive_resources', '独占资源'], ['acceptance_items', '验收场景'], ['requires_acceptance', '启动条件'],
   ['release_after_verification', '验收后释放'], ['input_files', '输入'], ['output_files', '输出'], ['write_paths', '写入'],
   ['reuse_artifact_ids', '复用'], ['reference_artifact_ids', '参考资料'], ['references', '历史引用']] as const
 

@@ -33,12 +33,13 @@ const registered = actions.map(option => {
 type Receipt = (action: string, value: Record<string, unknown>) => void
 type NativePolicy = 'agy' | 'claude' | 'dsh'
 
-function nativeAccess(probe: PlanningProbe, check: () => void) {
+function nativeAccess(probe: PlanningProbe, check: () => void, directRead: boolean) {
   return {
     check(absolute: string) { check(); probe.checkNativePath(absolute) },
-    pin(absolute: string) {
+    pin(absolute: string, purpose?: 'read') {
       check()
-      const lock = probe.authorizeNativeText(absolute, 1, undefined, false)
+      if (purpose === 'read' && !directRead) throw new Error('本轮未开放直接读取。')
+      const lock = probe.authorizeNativeText(absolute, 1, undefined, false, purpose ?? 'search')
       return { close() {
         try { if (!lock.validate()) throw new Error('文件已变化，无法确认读取范围。') }
         finally { lock.close() }
@@ -85,8 +86,8 @@ function functions(runtime: RuntimeId | undefined, names: readonly string[], pro
   return {
     identity, definitions, command,
     ...native === 'agy' ? { nativeRead: agyRead(probe!, check, receive) } : {},
-    ...native === 'dsh' ? { dsh: nativeAccess(probe!, check), dsh_tools: nativeFiles } : {},
-    ...native === 'claude' ? { claude: { ...nativeAccess(probe!, check), tools: nativeFiles } } : {},
+    ...native === 'dsh' ? { dsh: nativeAccess(probe!, check, nativeFiles.includes('read')), dsh_tools: nativeFiles } : {},
+    ...native === 'claude' ? { claude: { ...nativeAccess(probe!, check, nativeFiles.includes('Read')), tools: nativeFiles } } : {},
     assertScope() { check(); probe?.checkRoot() },
     validate(name, args) {
       if (!allowed.has(name) || !args || typeof args !== 'object' || Array.isArray(args) || 'action' in args) return false
@@ -156,7 +157,7 @@ export function bindProjectCompatibility(store: Store, group: Pick<TaskGroup, 'p
   const probe = boundProbe(store, group, session.directory, signal, check, secrets)
   if (!probe) return
   if (api) session.compatibility_read = functions(runtime, projectFileActions, probe, undefined, undefined, true, undefined, check)
-  if (dsh) session.dsh_files = nativeAccess(probe, check)
+  if (dsh) session.dsh_files = nativeAccess(probe, check, true)
   if (agy) session.agy_read = agyRead(probe, check)
 }
 

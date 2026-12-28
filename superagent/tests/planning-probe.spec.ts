@@ -104,6 +104,126 @@ it('omits sensitive names and contents while keeping unsupported file metadata d
   expect(listed).not.toContain('hidden-marker')
   expect(await probe.execute(search('hidden-marker'))).toMatchObject({ matches: [] })
 })
+const tokenSource = 'token = os.environ.get("MODEL_TOKEN", "").strip()'
+const header = 'headers = {"Authorization": "Bearer " + token}'
+const client = ['import os', 'def build():', ...Array<string>(12).fill(''), '    ' + tokenSource,
+  ...Array<string>(31).fill(''), '    ' + header, '    return headers'].join('\r\n')
+
+it('recognizes the Python header prefix on line 47 using the environment binding on line 15', async () => {
+  const { root, probe } = fixture()
+  const name = 'src/request.py', path = join(root, name)
+  writeFileSync(path, client)
+  expect(await probe.execute({ ...read(name), lines: 60 })).toMatchObject({ content: client })
+  expect(probe.apiText(path).text).toBe(client)
+  expect(() => probe.apiText(path, 'search')).toThrow()
+  expect(await probe.execute(search('MODEL_TOKEN'))).toMatchObject({ matches: [] })
+  if (process.platform === 'win32') {
+    const lock = probe.authorizeNativeText(path, 47, 47)
+    try { expect(lock.validate()).toBe(true) } finally { lock.close() }
+    expect(() => probe.authorizeNativeText(path, 1, undefined, false).close()).toThrow()
+  }
+  expect(() => probe.checkCommandText(client)).toThrow()
+  const guarded = new PlanningProbe(root, () => {}, new AbortController().signal, ['MODEL_TOKEN'])
+  expect(await guarded.execute(read(name))).toEqual({ error: 'project_probe_denied' })
+  const publish = vi.fn()
+  const publisher = new PlanningProbe(root, () => {}, new AbortController().signal, [], publish)
+  expect(await publisher.execute({ action: 'project_snapshot', path: name })).toEqual({ error: 'project_probe_denied' })
+  expect(publish).not.toHaveBeenCalled()
+})
+it('checks independent function scopes and preserves every original prefix', async () => {
+  const { root, probe } = fixture()
+  const source = ['import os, sys', 'def first():', '    ' + tokenSource, '    ' + header,
+    'def other():', "    token = os.getenv('TOKEN_2', '')", "    if token:", "        return {'Authorization': 'Bearer ' + token}"].join('\n')
+  writeFileSync(join(root, 'functions.py'), source)
+  expect(await probe.execute(read('functions.py'))).toMatchObject({ content: source })
+})
+it('refuses uncertain Python bindings, other credentials and deceptive comments or strings', async () => {
+  const { root, probe } = fixture()
+  const refused = [
+    header, header + '\n' + tokenSource, tokenSource.replace('""', '"fallback"') + '\n' + header,
+    tokenSource.replace('"MODEL_TOKEN"', 'dynamic_name') + '\n' + header,
+    tokenSource + '\n' + header.replace('"Bearer " + token', '"Bearer plaintext"'),
+    tokenSource + '\n' + header.replace('token}', 'token + "suffix"}'),
+    tokenSource + '\n' + header.replace('token}', 'token if valid else "other"}'),
+    tokenSource + '\n' + header + '\npassword = "plain"',
+    tokenSource + '\n' + header + '\n# Authorization: other',
+    tokenSource + '\n' + header + '\nif :',
+    ...['return', 'continue', 'break', 'yield 1', 'await build()'].map(line => tokenSource + '\n' + line + '\n' + header),
+    tokenSource + '\n# ' + header, '# ' + tokenSource + '\n' + header,
+    tokenSource + '\nf"""fake { {"Authorization": "Bearer " + token} }"""',
+    '"""' + tokenSource + '\n' + header + '\n"""', '"""' + tokenSource + '\n"""\n' + header,
+    tokenSource + '\n    ' + header, tokenSource + '\ndef build():\n    ' + header,
+    'def build(token):\n    ' + tokenSource + '\n    ' + header,
+    'if cond:\n    ' + tokenSource + '\n' + header,
+    ...['token = "other"', 'token += "other"', 'token, other = pair', 'for token in data:\n    pass',
+      'import x as token', 'with source as token:\n    pass', 'del token', 'if (token := "x"):\n    pass',
+      'os = substitute', 'os.environ.get = substitute', 'os.environ["MODEL_TOKEN"] = "plain"',
+      'os . environ . update(new)', 's = f"{(token := 1)}"', 'xs = [t for token in things]', 'def token():\n    pass']
+      .map(s => tokenSource + '\n' + s + '\n' + header),
+    tokenSource + '\n' + header + '\ntoken = "other"',
+  ]
+  for (const [i, source] of [...refused, client].entries()) {
+    const name = i === refused.length ? 'request.txt' : 'request-' + i + '.py'
+    writeFileSync(join(root, name), 'import os\n' + source)
+    expect(await probe.execute(read(name)), name).toEqual({ error: 'project_probe_denied' })
+    if (process.platform === 'win32') expect(() => probe.authorizeNativeText(join(root, name), 1), name).toThrow()
+  }
+})
+const handler = [
+  'export function run(input: string) {', '  try { return parse(input); } catch (error) {',
+  '    const authorization = modelAuthorizationResponse(error);', '    if (authorization) return authorization;',
+  '    throw error;', '  }', '}',
+].join('\r\n')
+it('allows only direct reads of a TypeScript rejection handler and preserves its original text', async () => {
+  const { root, probe } = fixture()
+  const name = 'src/handler.ts', path = join(root, name)
+  writeFileSync(path, handler)
+  expect(await probe.execute(read(name))).toMatchObject({ content: handler })
+  expect(probe.apiText(path).text).toBe(handler)
+  expect(() => probe.apiText(path, 'search')).toThrow()
+  expect(await probe.execute(search('modelAuthorizationResponse'))).toMatchObject({ matches: [] })
+  expect(() => probe.checkCommandText(handler)).toThrow()
+  const guarded = new PlanningProbe(root, () => {}, new AbortController().signal, ['modelAuthorizationResponse'])
+  expect(await guarded.execute(read(name))).toEqual({ error: 'project_probe_denied' })
+  const publish = vi.fn()
+  const publisher = new PlanningProbe(root, () => {}, new AbortController().signal, [], publish)
+  expect(await publisher.execute({ action: 'project_snapshot', path: name })).toEqual({ error: 'project_probe_denied' })
+  expect(publish).not.toHaveBeenCalled()
+  if (process.platform === 'win32') {
+    const lock = probe.authorizeNativeText(path, 3, 3)
+    try { expect(lock.validate()).toBe(true) } finally { lock.close() }
+    expect(() => probe.authorizeNativeText(path, 1, undefined, false).close()).toThrow()
+    expect(() => guarded.authorizeNativeText(path, 1).close()).toThrow()
+  }
+  const other = handler.replace('run(', 'second(').replaceAll('error', 'err').replace('modelAuthorizationResponse', 'recover')
+  const both = '// 两处独立处理\n' + handler + '\n' + other.replaceAll('\r\n', '\n')
+  writeFileSync(path, both)
+  expect(await probe.execute({ ...read(name), lines: 20 })).toMatchObject({ content: both })
+})
+it('keeps ambiguous TypeScript assignments, disguised declarations and mixed content blocked', async () => {
+  const { root, probe } = fixture()
+  const replaceCall = (value: string) => handler.replace('modelAuthorizationResponse(error)', value)
+  const refused = [
+    ...['"hardcoded"', 'plaintext', 'recover("literal")', 'recover(other)', 'recover(error, "fallback")',
+      'recover(error) || "fallback"', 'recover(error /* secret */)', 'recover(error).value',
+      'void(error)', 'import(error)', 'error(error)', 'ghp_' + 'x'.repeat(24) + '(error)'].map(replaceCall),
+    handler.replace('const authorization', 'let authorization'), handler.replace('if (authorization)', 'if (input)'),
+    'const authorization = recover(error);', handler + '\nif (', handler + '\nconst password = "private";',
+    'const apiKey = "private";\n' + handler, handler + '\n// Bearer abcdefgh12345',
+    '/* ' + handler + ' */', 'const example = `' + handler + '`;',
+    'const example = "' + handler.replaceAll('\r\n', ' ') + '";',
+    'const pattern = /' + handler.replaceAll('\r\n', ' ') + '/;',
+    handler + '\n// ' + handler.replaceAll('\r\n', ' '),
+    handler + '\n' + ' '.repeat(1024 * 1024),
+  ]
+  for (const [i, text] of [...refused, handler].entries()) {
+    const name = i === refused.length ? 'handler.txt' : 'handler-' + i + '.ts'
+    const path = join(root, name)
+    writeFileSync(path, text)
+    expect(await probe.execute({ ...read(name), lines: 1 }), name).toEqual({ error: 'project_probe_denied' })
+    if (process.platform === 'win32') expect(() => probe.authorizeNativeText(path, 1, 1).close(), name).toThrow()
+  }
+})
 it('reads JSON test statuses in nested cases without changing the evidence or command checks', async () => {
   const { root, probe } = fixture()
   const path = join(root, 'results.json')

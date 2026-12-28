@@ -103,7 +103,7 @@ it('rejects cross-branch native receipts without preventing unrelated workers fr
   expect(end.delivery?.manifest).toBeUndefined()
 })
 
-it('keeps the approved scope behind model deltas and treats changes of custom duty as a different worker binding', () => {
+it('keeps the approved scope behind model deltas and treats changes of role as a different worker binding', () => {
   const h = deliveryHost({ run: async () => { throw new Error('must not run') } })
   hosts.push(h)
   const a = h.prepare([step('A')]), base = boundBase(a.plan!, a.envelope)
@@ -112,14 +112,15 @@ it('keeps the approved scope behind model deltas and treats changes of custom du
   expect(mergeRevision(base, edit)).toMatchObject({ execution: { ...base.execution, max_workers: 4 },
     revision_request: { base_hash: a.plan!.hash, links: [] } })
   expect(() => mergeRevision(base, { ...edit, revision_request: { reason: '过期', base_hash: 'sha256:' + '0'.repeat(64) } })).toThrow('基准')
-  const custom = { ...step('writing'), role: '排版员' }, document = { ...custom, duty: 'document' as const }
+  const custom = { ...step('writing'), role: '排版员' }, document = { ...custom, role: 'document_builder' }
   expect(workerExecution(a.task, a.envelope!, custom).visibility).not.toBe(workerExecution(a.task, a.envelope!, document).visibility)
   expect(PlanSchema.safeParse({ expected_version: 1, steps: [document] }).success).toBe(true)
-  for (const role of ['analyst', 'executor', 'researcher', 'planner', 'verifier'])
-    expect(PlanSchema.safeParse({ expected_version: 1, steps: [{ ...document, role }] }).success).toBe(false)
+  for (const role of ['排版员', 'document_builder', 'analyst', 'executor', 'researcher', 'planner', 'verifier'])
+    expect(PlanSchema.safeParse({ expected_version: 1, steps: [{ ...document, role, duty: 'document' }] }).success).toBe(false)
+  expect(MASTER_PLAN_INSTRUCTIONS).not.toContain('duty')
   for (const key of ['port:0', 'port:65536', 'db:user:password', 'device:'])
     expect(PlanSchema.safeParse({ expected_version: 1, steps: [{ ...step('a'), exclusive_resources: [key] }] }).success).toBe(false)
-  for (const term of ['同一成员多会话并行', '指定的串行', '真实前置条件', '接口约定', '数据库', '独立验收', 'max_workers', 'duty=document'])
+  for (const term of ['同一成员多会话并行', '指定的串行', '真实前置条件', '接口约定', '数据库', '独立验收', 'max_workers'])
     expect(MASTER_PLAN_INSTRUCTIONS).toContain(term)
   expect(MASTER_CHAT_INSTRUCTIONS).not.toContain('max_workers')
 })

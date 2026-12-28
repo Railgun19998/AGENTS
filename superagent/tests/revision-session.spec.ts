@@ -479,9 +479,9 @@ it.each(['new item', 'reassigned', 'changed configuration', 'provider collision'
 /** Both real adapter protocols run through local pipes against synthetic peers. No credentials or accounts. */
 const shoppingPeer = String.raw`
 const rl=require('node:readline'), send=value=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',...value})+'\n')
-let thread='session-'+process.pid, runs=0
+let thread='session-'+process.pid, runs=0, currentMode
 const reply=text=>{
-  const out={state:'ready',summary:JSON.stringify({pid:process.pid,runs:++runs})}
+  const out={state:'ready',summary:JSON.stringify({pid:process.pid,runs:++runs,currentMode})}
   if(text.includes('"peer_question":'))return {answer:out.summary}
   if(text.includes('"id":"shipping"')){
     require('node:fs').writeFileSync('shipping.py', '# '+out.summary)
@@ -497,6 +497,7 @@ rl.createInterface({input:process.stdin}).on('line',line=>{
    thread=params.sessionId||thread
    return send({id,result:{sessionId:thread,modes:{availableModes:[{id:'default'},{id:'auto'},{id:'plan'}]}}})
  }
+ if(method==='session/set_mode'){currentMode=params.modeId;return send({id,result:{}})}
  if(method==='session/prompt'){
    send({method:'session/update',params:{sessionId:thread,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:JSON.stringify(reply(params.prompt[0].text))}}}})
    return send({id,result:{sessionId:thread,stopReason:'end_turn'}})
@@ -546,7 +547,7 @@ it('keeps the AGY producer process through a peer answer and a strictly approved
   expect(peer?.data).toMatchObject({ mode: 'original', step_id: 'shipping' })
   const attempt = () => h.store.tickets.get(read().work_items.find(t => t.step_id === 'shipping')!.id)!.assignments.at(-1)!
   const source = attempt(), { pid } = JSON.parse(source.report!.summary)
-  expect(JSON.parse(String(peer!.data.text))).toMatchObject({ pid, runs: 2 })
+  expect(JSON.parse(String(peer!.data.text))).toMatchObject({ pid, runs: 2, currentMode: 'plan' })
   const done = decideDelivery(h, task.id)
   const pending = h.engine.saveTaskPlan(task.id, { expected_version: done.task.version, goal: '调整运费',
     steps: [{ id: 'shipping', acceptance: '新运费' }], revision_request: { base_hash: done.plan!.hash,
@@ -555,7 +556,7 @@ it('keeps the AGY producer process through a peer answer and a strictly approved
   await h.effects.idle()
   expect(read().task.stage, read().task.blocker).toBe('verifying')
   expect(attempt().native).toMatchObject({ thread_id: source.native!.thread_id, resumption: 'confirmed', session_action: 'continued' })
-  expect(JSON.parse(attempt().report!.summary)).toMatchObject({ pid, runs: 3 })
+  expect(JSON.parse(attempt().report!.summary)).toMatchObject({ pid, runs: 3, currentMode: 'default' })
   expect(pool.usage).toEqual({ started: 1, reused: 2 })
   expect(turns.map(t => t.tools)).toEqual([true, false, true])
   expect(turns.map(t => t.instructions)).toEqual([true, false, true])

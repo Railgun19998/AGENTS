@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path'
 import { readVerifiedBuild } from '../scripts/build-manifest.ts'
 import { DshInProcess, DshReasoner } from '../src/executor/adapters/dsh-reasoner.ts'
 import { HarnessTools } from '../src/executor/adapters/dsh-runtime.ts'
-import { dshFileLeases, dshWorkerCommand } from '../src/executor/adapters/dsh-files.ts'
+import { dshFileLeases, dshWorkerCommand, dshWorkerPermissions } from '../src/executor/adapters/dsh-files.ts'
 import { CommandScopeError } from '../src/cluster/investigation-tools.ts'
 import { routeInvestigation } from '../src/cluster/investigation-routing.ts'
 import { PlanningProbe } from '../src/cluster/planning-probe.ts'
@@ -118,6 +118,27 @@ it.each([['project_read', 'read'], ['project_find', 'glob'], ['project_search', 
   const tools = await h.tools(route.session!)
   expect(tools.schemas().map(tool => tool.name)).toEqual([name])
   expect(route.capabilities.native_project_tools).toEqual([name])
+})
+
+it.runIf(process.platform === 'win32')('limits the Python exception to DSH read and revalidates the tool subset at the lease boundary', async () => {
+  const h = fixture(), path = join(h.directory, 'client.py')
+  const source = 'import os\ntoken = os.getenv("MODEL_TOKEN", "")\nheaders = {"Authorization": "Bearer " + token}'
+  writeFileSync(path, source)
+  const scoped = h.route()
+  const leases = dshFileLeases(scoped.investigation_tools!.dsh, () => h.signal.throwIfAborted())
+  cleanup.push(() => leases.close())
+  scoped.investigation_tools = { ...scoped.investigation_tools!,
+    dsh: dshWorkerPermissions(async (_method, params) => leases.request(params)) }
+  const tools = await h.tools(scoped)
+  expect((await tools.execute('read1', 'read', { file_path: path })).isError).toBeFalsy()
+  expect((await tools.execute('grep1', 'grep', { path, pattern: 'MODEL_TOKEN' })).isError).toBeTruthy()
+  expect((await tools.execute('glob1', 'glob', { pattern: '*.py' })).isError).toBeTruthy()
+  const grep = routeInvestigation(['project_search'], h.config, h.session, h.probe).session!.investigation_tools!.dsh!
+  const restricted = dshFileLeases(grep, () => h.signal.throwIfAborted())
+  cleanup.push(() => restricted.close())
+  await expect(restricted.request({ operation: 'pin_read', path })).rejects.toThrow('未开放直接读取')
+  writeFileSync(path, source + '\npassword = "plain"')
+  expect((await tools.execute('read2', 'read', { file_path: path })).isError).toBeTruthy()
 })
 
 it('reassembles all native lines beyond 1 million characters and retains native long-line truncation', async () => {

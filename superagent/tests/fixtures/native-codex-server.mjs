@@ -5,7 +5,7 @@ const scenario = process.argv[2]
 const permissionScenario = scenario.startsWith('permission-')
 const workerSchema = scenario.startsWith('worker-schema-')
 const send = value => process.stdout.write(`${JSON.stringify(value)}\n`)
-let directory = '', attachmentEnvelope = false, responseEnvelope = false
+let directory = '', answer = false, attachmentEnvelope = false, responseEnvelope = false
 const strictSchema = schema => !schema || typeof schema !== 'object' || !schema.oneOf
   && (!schema.properties || schema.additionalProperties === false && Object.keys(schema.properties).every(key => schema.required?.includes(key)))
   && Object.values(schema).every(strictSchema)
@@ -50,11 +50,15 @@ createInterface({ input: process.stdin }).on('line', line => {
         approvalsReviewer: scenario === 'permission-auto-unsupported' ? 'user' : params.approvalsReviewer,
         sandbox: { type: full ? 'dangerFullAccess' : 'workspaceWrite' } } }); return
     }
-    if ((scenario === 'online' && params.config) || params.config?.features?.shell_tool === false || params.config?.features?.apply_patch_freeform === false || params.baseInstructions || params.ephemeral || params.approvalPolicy !== 'on-request' || !params.developerInstructions.includes('原生工具'))
+    answer = scenario === 'native-input' && params.config?.features?.hooks === false
+    if (answer && (params.config.features.apply_patch_freeform !== false || params.config.web_search !== 'disabled' ||
+      params.config.features.multi_agent !== false || params.config.mcp_servers.original.enabled !== false)) process.exit(45)
+    if ((scenario === 'online' && params.config) || params.config?.features?.shell_tool === false || (!answer && params.config?.features?.apply_patch_freeform === false) || params.baseInstructions || params.ephemeral || params.approvalPolicy !== 'on-request' || !params.developerInstructions.includes('原生工具'))
       send({ id, error: { code: -32001 } })
     else send({ id, result: { thread: { id: 'native-thread' }, approvalPolicy: 'on-request', sandbox: { type: params.sandbox === 'read-only' ? 'readOnly' : 'workspaceWrite' } } })
   }
   if (method === 'turn/start') {
+    if (answer && (params.approvalPolicy !== 'never' || params.sandboxPolicy?.type !== 'readOnly' || params.sandboxPolicy.networkAccess !== false)) process.exit(46)
     attachmentEnvelope = !!params.outputSchema?.properties?.attachment_notes
     responseEnvelope = !!params.outputSchema?.properties?.response
     const response = params.outputSchema?.properties?.response
@@ -76,6 +80,13 @@ createInterface({ input: process.stdin }).on('line', line => {
     if (params.sandboxPolicy.type === 'workspaceWrite' && (params.sandboxPolicy.writableRoots[0] !== directory || params.sandboxPolicy.networkAccess !== ['online', 'single-agent', 'single-agent-schema'].includes(scenario))) { send({ id, error: { code: -32002 } }); return }
     send({ id, result: { turn: { id: 'native-turn' } } })
     if (attachmentEnvelope) { finish(); return }
+    if (scenario === 'peer-standalone') {
+      for (const [id, phase, turnId] of [['past', 'commentary', 'old'], ['unknown', 'commentary'], ['other', 'status', 'native-turn'],
+        ['ok', 'commentary', 'native-turn'], ['ok', 'commentary', 'native-turn'], ['end', 'final_answer', 'native-turn']])
+        send({ method: 'item/completed', params: { threadId: 'native-thread', turnId, item: { type: 'agentMessage', id, phase, text: '@backend 字段是什么？' } } })
+      finish()
+      return
+    }
     if (scenario === 'native-input') {
       if (!process.argv.includes('features.default_mode_request_user_input=true')) process.exit(44)
       send({ id: 903, method: 'item/tool/requestUserInput', params: { threadId: 'native-thread', turnId: 'native-turn', itemId: 'ask',

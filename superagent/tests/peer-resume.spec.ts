@@ -63,14 +63,14 @@ function run(mode: string, options: Partial<ReasoningConfiguration> = {}) {
   return { result, requests, usage }
 }
 
-it('restores the exact original in the same approved permission mode, preserving usage', async () => {
+it('checks the original approval when resuming and narrows just the answer turn to offline read-only, preserving usage', async () => {
   const { result, requests, usage } = run('ok')
   await expect(result).resolves.toEqual({ output: { answer: 'build/app.apk' }, thread_id: 'origin', turn_id: 'answer' })
   const sent = requests()
   expect(sent.map(m => m.method)).toEqual(['initialize', 'initialized', 'config/read', 'thread/resume', 'turn/start'])
   expect(sent[3].params).toMatchObject({ threadId: 'origin', sandbox: 'workspace-write', approvalPolicy: 'on-request' })
-  expect(sent[4].params).toMatchObject({ threadId: 'origin', approvalPolicy: 'on-request',
-    sandboxPolicy: { type: 'workspaceWrite', networkAccess: false } })
+  expect(sent[4].params).toMatchObject({ threadId: 'origin', approvalPolicy: 'never',
+    sandboxPolicy: { type: 'readOnly', networkAccess: false } })
   expect(usage).toEqual([expect.objectContaining({ id: 'origin', resumed: true, kind: 'counter' })])
 })
 

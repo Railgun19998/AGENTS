@@ -1,6 +1,7 @@
 /** Normalize unambiguous representation differences before asking a model to repair a report. */
 import { rejectedProjectAction } from '../../cluster/investigation-tools.ts'
 import { z } from 'zod'
+import { resourceKey } from '../../cluster/resource-key.ts'
 import { isDeepStrictEqual } from 'node:util'
 import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
 import { NativeExitUnconfirmed } from '../../cluster/runtime-pool.ts'
@@ -214,6 +215,36 @@ const withoutDefaults = (schema: Schema): Schema => {
   for (const key of ['anyOf', 'oneOf', 'allOf', 'prefixItems']) if (Array.isArray(schema[key])) result[key] = schema[key].map(withoutDefaults)
   return result
 }
+// Zod 4.4 compiles JSON Schema patterns without flags. Only touch fresh checks in
+// this validator, after references are resolved. The model's schema stays intact.
+function localValidator(schema: Schema) {
+  const result = z.fromJSONSchema(withoutDefaults(schema))
+  const visited = new Set<z.core.$ZodType>()
+  function visit(node?: z.core.$ZodType) {
+    if (!node || visited.has(node)) return
+    visited.add(node)
+    const def = (node as z.core.$ZodTypes)._zod.def
+    switch (def.type) {
+      case 'string':
+        for (const check of def.checks ?? []) {
+          const spec = check._zod.def
+          if ('pattern' in spec && spec.pattern instanceof RegExp && spec.pattern.source === resourceKey.source)
+            spec.pattern = new RegExp(resourceKey.source, resourceKey.flags)
+        }
+        break
+      case 'object': Object.values(def.shape).forEach(visit); visit(def.catchall); break
+      case 'array': visit(def.element); break
+      case 'tuple': def.items.forEach(visit); visit(def.rest ?? undefined); break
+      case 'union': def.options.forEach(visit); break
+      case 'intersection': visit(def.left); visit(def.right); break
+      case 'record': visit(def.keyType); visit(def.valueType); break
+      case 'lazy': visit(def.getter()); break
+      case 'optional': case 'nonoptional': case 'nullable': case 'readonly': visit(def.innerType); break
+    }
+  }
+  visit(result)
+  return result
+}
 /** Validates structured replies and coordinates format correction. */
 export class OutputFormat {
   private readonly validators = new Map<Schema, z.ZodType>()
@@ -229,8 +260,9 @@ export class OutputFormat {
     let validator = this.validators.get(schema)
     if (!validator) {
       validator = typeof schema === 'boolean' ? schema ? z.unknown() : z.never()
-        : z.fromJSONSchema(withoutDefaults({ ...schema,
-          ...(this.schema.$defs || schema.$defs ? { $defs: { ...schema.$defs, ...this.schema.$defs } } : {}) }))
+        : localValidator({ ...schema,
+          ...(this.schema.$defs || schema.$defs ? { $defs: { ...schema.$defs, ...this.schema.$defs } } : {}),
+          ...(this.schema.definitions ? { definitions: this.schema.definitions } : {}) })
       this.validators.set(schema, validator)
     }
     return validator
@@ -308,6 +340,12 @@ export class OutputFormat {
   }
   preserve(before: unknown, after: unknown, schema = this.schema, depth = 0): void {
     if (depth > 64 || before === undefined) return
+    // A malformed unwrapped proposal may require both a field repair and a
+    // response envelope. Compare the actual proposal against the same branch.
+    if (isHostEnvelope(schema) && schema.properties?.response && before && typeof before === 'object' && !('response' in before)) {
+      this.preserve(before, (after as any)?.response, schema.properties.response, depth + 1)
+      return
+    }
     if (this.accepts(schema, before)) {
       if (!isDeepStrictEqual(before, after)) throw new OutputFormatError('格式纠正改变了已有的有效字段或数据。', after)
       return
@@ -317,7 +355,11 @@ export class OutputFormat {
     if (before && typeof before === 'object' && !Array.isArray(before) && schema.properties) {
       for (const [name, property] of Object.entries<Schema>(schema.properties))
         this.preserve((before as any)[name], (after as any)?.[name], property, depth + 1)
-    } else if (Array.isArray(before) && schema.items && Array.isArray(after)) {
+    } else if (Array.isArray(before) && schema.items) {
+      if (!Array.isArray(after)) {
+        before.forEach(item => this.preserve(item, undefined, schema.items, depth + 1))
+        return
+      }
       if (before.length !== after.length) throw new OutputFormatError('格式纠正改变了已有数组长度。', after)
       before.forEach((item, index) => this.preserve(item, after[index], schema.items, depth + 1))
     }

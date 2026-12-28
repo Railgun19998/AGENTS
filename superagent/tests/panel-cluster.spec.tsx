@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:
 import { join } from 'node:path'
 import { documentsDirectory } from '../src/cluster/paths.ts'
 import { ClusterSettings } from '../src/cluster/configuration.ts'
+import { collaborationDispatchers } from '../src/cluster/collaboration-settings.ts'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -194,6 +195,10 @@ it('shows the 5000-character ordinary-chat policy and retries a failed chat from
 })
 
 it('creates a legacy task, prepares its scope and starts it with one combined confirmation', async () => {
+  let free = 5
+  collaborationDispatchers.set(host.store, {
+    capacity: () => ({ global_remaining: free, task_running: 0, task_workers: 8 }), refresh() {},
+  })
   await render()
   expect(contents()).toContain('开始你的第一个协作任务')
   await click('新任务')
@@ -210,6 +215,12 @@ it('creates a legacy task, prepares its scope and starts it with one combined co
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain('native')
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain('检查真实管理接口与持久化')
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain('保存证据')
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('正式成员可在本任务内互相提问')
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('计划批准上限 1 个工作项 · 当前可用并发 1 个')
+  free = 0
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+  await flush()
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('计划批准上限 1 个工作项 · 当前可用并发 0 个')
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain('整个项目目录（.）')
   await click('确认计划并开始执行')
   await vi.waitFor(() => expect(contents()).toContain('等待处理'))
@@ -217,6 +228,7 @@ it('creates a legacy task, prepares its scope and starts it with one combined co
   expect(host.store.cluster.approvals.list(group.id)).toHaveLength(2)
   expect(host.store.tickets.get(group.ticket_ids[0]!)?.assignments).toEqual([])
   expect(contents()).toContain('执行尝试 0 个')
+  expect([...container.querySelectorAll('.fc-scope')].some(scope => scope.textContent.includes('当前可用并发'))).toBe(true)
   expect(contents()).not.toContain('正在执行')
 })
 it('shows the exact business intent, revision impact, bindings and effective permissions for a formal review', async () => {
@@ -232,13 +244,16 @@ it('shows the exact business intent, revision impact, bindings and effective per
     runtime: 'agent_profiles', working_directory: 'C:\\Projects\\exports', tools: ['native'], max_workers: 2, network_access: false,
     external_data: '仅脱敏样例', environment: { kind: 'conda', executable: 'conda.exe', prefix: 'base' }, bindings: [{ step_id: 'ship', configuration }] }
   await act(async () => root.render(<PlanReview detail={{ plan, envelope, active_work: 2,
+    concurrency: { global_remaining: 4, task_running: 2, task_workers: 1 },
     previous_plan: { ...plan, id: 'old', revision: 1, goal: '只导出 CSV', steps: plan.steps.slice(0, 1) },
     previous_envelope: { ...envelope, network_access: true } }} />))
   const overview = container.querySelector('.fc-plan-overview')!.textContent
   for (const text of ['实现导出按钮', '不得修改原始数据', '可用的 TSV 导出按钮', '复用格式转换模块', 'src/download.ts', '不允许', '仅脱敏样例'])
     expect(overview).toContain(text)
   expect(container.querySelector('[data-revision-step="review"] [data-kind]')?.textContent).toBe('新增')
-  expect(container.querySelector('.fc-revision-scope summary')?.textContent).toContain('并发 2')
+  expect(container.querySelector('.fc-revision-scope summary')?.textContent).toContain('计划批准上限 2')
+  expect(container.textContent).toContain('当前可用并发 0 个')
+  expect(container.textContent).toContain('正式成员可在本任务内互相提问')
   expect([...container.querySelectorAll('[data-field="network_access"] td')].map(td => td.textContent)).toEqual(['允许', '不允许'])
   for (const text of ['正式执行计划 v2', '规划 Agent 定稿', '本轮已安排独立验收', '2 个在途工作项', '与 v1 相比', '只导出 CSV', '小王', 'test-frozen', '速度设置 标准',
     '保留 null', '样例哈希不变', '依赖 ship', 'src/download.ts（来自 ship）', '无项目写入', 'Conda · base', 'conda.exe', plan.hash, envelope.hash])

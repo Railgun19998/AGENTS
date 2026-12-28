@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { readVerifiedBuild } from './build-manifest.ts'
 import { defaultAuxiliary } from '../src/cluster/auxiliary-model.ts'
+import { DEFAULT_COLLABORATION_SETTINGS } from '../src/cluster/collaboration-limits.ts'
 import pkg from '../package.json' with { type: 'json' }
 
 const files = readVerifiedBuild('.', resolve(process.env.CLUSTER_BUILD_DIR ?? '.local-cluster/app'), pkg.version)
@@ -22,6 +23,8 @@ const data = {
   'harness-settings': harness,
   'app-update': { current_version: pkg.version, repo: 'Railgun19998/AGENTS', phase: 'idle', supported: true, config: { version: 1, mirror_url: '' } },
   'auxiliary-settings': defaultAuxiliary(),
+  'runtime-residency': { version: 0, source: 'default', idle_seconds: 900, idle_limit: 4 },
+  'collaboration-settings': DEFAULT_COLLABORATION_SETTINGS,
   'attachment-drafts': { items: [{ id: 'example', name: '项目研究报告.pdf', bytes: 12550, created_at: new Date().toISOString() }], total: 1, next_offset: null },
   'qq-bot': { config: { enabled: false, app_id: '', sandbox: false, version: 1 }, connection: 'disabled', capabilities: {}, deliveries: [], records: [] },
   conversations: { items: [] },
@@ -50,9 +53,9 @@ try {
   await page.goto(origin)
   await button('设置').click()
   await page.locator('.fc-setting-value').getByText('4179').waitFor()
-  assert.equal(await page.locator('.fc-setting').count(), 8)
+  assert.equal(await page.locator('.fc-setting').count(), 10)
   assert.equal(await page.locator('main form').count(), 0)
-  assert(!requests.includes('qq-bot') && !requests.includes('attachment-drafts'))
+  assert(!requests.includes('qq-bot') && !requests.includes('attachment-drafts') && !requests.includes('collaboration-settings'))
   const search = by('searchbox', '搜索设置')
   await search.fill('不匹配')
   await button('清空搜索').click()
@@ -82,6 +85,7 @@ try {
       await entry.click()
       await dialog.waitFor()
       if (id === 'auxiliary') await by('combobox', '默认辅助模型接口').waitFor()
+      if (id === 'collaboration') await by('spinbutton', '全局并发上限').waitFor()
       if (id === 'qq') await by('button', '保存 QQ 配置').waitFor()
       if (id === 'attachments') await by('button', '移除副本 项目研究报告.pdf').waitFor()
       if (id === 'update') await button('检查更新').waitFor()
@@ -90,6 +94,24 @@ try {
         const box = el.getBoundingClientRect(), body = el.querySelector('.dt-modal-body')
         return box.left >= 0 && box.top >= 0 && box.right <= innerWidth + 1 && box.bottom <= innerHeight + 1 && body.scrollWidth <= body.clientWidth + 1
       }), label + ' overflows at ' + width)
+      if (id === 'collaboration') {
+        const preview = dialog.locator('.fc-collab-result')
+        const editor = await dialog.locator('fieldset').boundingBox(), simulation = await dialog.locator('aside').boundingBox()
+        assert(width >= 800 ? simulation.x >= editor.x + editor.width : simulation.y >= editor.y + editor.height)
+        assert.match(await preview.textContent(), /可立即启动 5 个工作项/)
+        await by('spinbutton', '单任务并发上限').fill('2')
+        assert.match(await preview.textContent(), /可立即启动 2 个工作项/)
+        await button('成员问答').click()
+        await by('spinbutton', '每次执行最多提问').fill('0')
+        assert.match(await preview.textContent(), /已关闭主动提问/)
+        await by('spinbutton', '单问等待时间').fill('14')
+        assert(await button('保存设置').isDisabled())
+        assert.match(await preview.textContent(), /等待有效设置/)
+        await button('撤销修改').click()
+        assert.equal(await by('spinbutton', '单问等待时间').inputValue(), '90')
+        await preview.scrollIntoViewIfNeeded()
+        await shot('collaboration-peer-' + width)
+      }
       if (id === 'proxy') {
         await by('combobox', '代理方式').click()
         await page.keyboard.press('Escape')

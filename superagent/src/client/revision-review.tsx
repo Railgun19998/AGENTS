@@ -154,7 +154,7 @@ export function RevisionReview({ plan, prior, envelope, previous, permissionMode
     {!!removals?.length && <div className="fc-revision-warning"><strong>移除或降为可后补的必要验收条件</strong> · {removals.join('、')}</div>}
     {current && <details className="fc-revision-scope">
       <summary><strong>执行范围</strong>
-        <span>{permissionLabel(current.permission_mode ?? permissionMode)} · {writeSummary(after)} · {current.network_access ? '允许工具联网' : '工具禁网'} · 并发 {current.max_workers}</span>
+        <span>{permissionLabel(current.permission_mode ?? permissionMode)} · {writeSummary(after)} · {current.network_access ? '允许工具联网' : '工具禁网'} · 计划批准上限 {current.max_workers}</span>
       </summary>
       {scopeDetails}
     </details>}

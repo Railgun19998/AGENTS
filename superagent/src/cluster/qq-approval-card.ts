@@ -1,6 +1,7 @@
 /** Deterministic approval presentation. Frozen domain objects remain authoritative. */
 import type { TaskGroupDetail, ExecutionScope } from './model.ts'
 import { acceptanceText, independentVerification } from './model.ts'
+import { availableWorkers } from './collaboration-limits.ts'
 import { roleName } from './configuration-model.ts'
 import { permissionLabel } from './workflow-permissions.ts'
 
@@ -13,7 +14,8 @@ function scopeBlocks(scope: ExecutionScope, detail: TaskGroupDetail): string[] {
   return [
     ['执行范围', `工作目录：${scope.working_directory}`, `操作权限：${permissionLabel(detail.task.permission_mode ?? scope.permission_mode)}`,
       `工具权限：${scope.tools.map(tool => ({ native: '原生工具', 'native-read-only': '原生工具 · 只读' }[tool] ?? tool)).join('、') || '未授权工具'}`,
-      `允许联网：${scope.network_access ? '是' : '否'}`, `最大并行数：${scope.max_workers}`, `执行入口：${runtimeName(scope.runtime)}`,
+      `允许联网：${scope.network_access ? '是' : '否'}`, `计划批准上限：${scope.max_workers}`,
+      ...(detail.concurrency ? [`当前可用并发：${availableWorkers(detail.concurrency, scope.max_workers)} 个（仍受依赖和资源占用限制）`] : []), `执行入口：${runtimeName(scope.runtime)}`,
       `执行环境：${!environment || environment.kind === 'local' ? '本机' : environment.kind === 'conda' ? `Conda\n解释器：${environment.executable}\n环境目录：${environment.prefix}` : `容器 ${environment.container_id}\n容器目录：${environment.directory}\n容器入口：${environment.executable}`}`].join('\n'),
     `对外数据范围：${scope.external_data}`,
   ]
@@ -47,7 +49,7 @@ export function stageApprovalCard(detail: TaskGroupDetail, stage: 'plan' | 'exec
     const index = (id: string) => { const step = plan.steps.findIndex(step => step.id === id); return step < 0 ? id : `第 ${step + 1} 步` }
     for (const [i, step] of plan.steps.entries()) {
       const binding = envelope?.bindings?.find(binding => binding.step_id === step.id)?.configuration.agent
-      blocks.push([`步骤 ${i + 1}：${step.title}`, `执行者：${binding?.name ?? ((step.agent_id && agentName(step.agent_id)) || roleName(step.role))}${step.duty === 'document' ? ' · 文档制作' : ''}`,
+      blocks.push([`步骤 ${i + 1}：${step.title}`, `执行者：${binding?.name ?? ((step.agent_id && agentName(step.agent_id)) || roleName(step.role))}`,
         `依赖：${step.depends_on.map(index).join('、') || '无'}`, `验收标准：${acceptanceText(step)}`].join('\n'))
       if (step.exclusive_resources?.length) blocks.push('独占资源　' + step.exclusive_resources.join('、'))
       if (plan.changes) blocks.push([`步骤编号　${step.id}`, '写入　' + (step.write_paths ?? step.output_files ?? ['未声明']).join('、'),
@@ -56,6 +58,7 @@ export function stageApprovalCard(detail: TaskGroupDetail, stage: 'plan' | 'exec
       for (const reference of step.references ?? []) blocks.push(`步骤 ${i + 1} 的参考要求：${reference.text}`)
     }
   }
+  blocks.push('正式成员可在本任务内互相提问。答复仅供参考，验收仍须独立核验。')
   const scope = envelope ?? plan?.execution
   if (scope) blocks.push(...scopeBlocks(scope, detail))
   if (stage === 'execution' || combined) for (const binding of envelope?.bindings ?? []) {
@@ -69,6 +72,7 @@ export function stageApprovalCard(detail: TaskGroupDetail, stage: 'plan' | 'exec
   const summary = stage === 'plan' && plan ? [
     `${combined ? '计划与执行范围概览' : '计划概览'} · 共 ${plan.steps.length} 步`,
     plan.steps.some(step => independentVerification(step)) ? '本轮已安排独立验收。' : '本轮未安排独立验收。',
+    '正式成员可在本任务内互相提问。',
     ...plan.steps.slice(0, 5).map((step, index) => `${index + 1}. ${brief(step.title)}`),
     ...(plan.steps.length > 5 ? [`其余 ${plan.steps.length - 5} 步见详情。`] : []),
     combined ? '本次将同时确认计划、执行范围与执行者配置；请查看完整验收标准、参考要求、执行范围及执行者配置后决定。'

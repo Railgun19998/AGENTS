@@ -37,8 +37,6 @@ export interface PlanStep {
   phase?: string
   id: string
   role: AgentRole
-  /** Approved responsibility of a custom role for this step only. */
-  duty?: 'document'
   /** Host-local shared database, port or device aliases, never connection strings. */
   exclusive_resources?: string[]
   agent_id?: string
@@ -239,6 +237,7 @@ export function resumptionLabel(state: unknown): string {
   }
 }
 export interface TaskGroupDetail {
+  concurrency?: import('./collaboration-limits.ts').ConcurrencySnapshot
   /** Union of Agent work intervals in this conversation, including any currently running interval. */
   work_time?: { elapsed_ms: number; active: boolean; partial?: true }
   worker_sessions?: import('./worker-session-status.ts').WorkerSessionStatus[]

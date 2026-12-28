@@ -2,6 +2,7 @@ import { z } from 'zod'
 import type { RuntimeId } from './model.ts'
 import { redactText } from './redaction.ts'
 import { displayIssue } from './plan-correction.ts'
+import { planningReadFailure, type ReadReason } from './planning-read-error.ts'
 
 /** Persist only bounded, redacted error metadata, never provider responses or tool output. */
 export interface PlanningDiagnostic {
@@ -15,6 +16,7 @@ export interface PlanningDiagnostic {
   /** Present only for grouped errors. Older events contain at most 12 details and no reliable total. */
   issue_count?: number
   initial_failure?: string
+  read_reason?: ReadReason
 }
 const PHASES = { prepare: '总控准备失败', runtime: '总控运行时调用失败', output: '总控结果处理失败', save: '总控结果保存失败' }
 const MAX_DETAILS = 12
@@ -80,6 +82,14 @@ export function planningError(error: unknown, phase: PlanningDiagnostic['phase']
       ...(typeof row?.code === 'string' || typeof row?.code === 'number' ? { code: clean(String(row.code), 120) } : {}) }
   }
   const diagnostic: PlanningDiagnostic = { phase, runtime, ...describe(error), causes: [] }
+  const deniedRead = error instanceof Error && planningReadFailure.get(error)
+  if (deniedRead) {
+    diagnostic.read_reason = deniedRead.reason
+    // The owner's task may show a verified locator. The event carries only
+    // the classification and summary, even when the source was safe to name.
+    const location = deniedRead.location && clean(deniedRead.location, 200) === deniedRead.location ? deniedRead.location : ''
+    return { reason: diagnostic.message + (location ? '\n' + location : ''), diagnostic }
+  }
   if (firstDiagnostic) {
     const first = firstDiagnostic.issues?.[0]
     const count = firstDiagnostic.issues?.length ?? 0

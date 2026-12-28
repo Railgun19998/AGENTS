@@ -63,6 +63,30 @@ it.runIf(process.platform === 'win32')('approves an unchanged Claude call once, 
   policy.close()
 })
 
+it.runIf(process.platform === 'win32')('checks only direct Claude Read against verified dynamic headers', () => {
+  const { signal, session, directory } = fixture(true)
+  const path = join(directory, 'src', 'client.py')
+  const source = 'import os\ntoken = os.getenv("MODEL_TOKEN", "")\nheaders = {"Authorization": "Bearer " + token}'
+  writeFileSync(path, source)
+  const policy = claudePlanningRead(session, signal)!
+  function decide(name: string, input: object) {
+    const id = crypto.randomUUID()
+    policy.observe({ type: 'assistant', session_id: 't', message: { content: [{ type: 'tool_use', name, input, id }] } }, 't')
+    const response = policy.decide(id, { tool_name: name, tool_use_id: id, input })
+    policy.observe({ type: 'user', session_id: 't', message: { content: [{ type: 'tool_result',
+      tool_use_id: id, is_error: response.behavior !== 'allow' }] } }, 't')
+    return response.behavior
+  }
+  try {
+    expect(decide('Read', { file_path: path })).toBe('allow')
+    expect(decide('Grep', { path, pattern: 'MODEL_TOKEN' })).toBe('deny')
+    expect(decide('Glob', { path: directory, pattern: 'src/client.py' })).toBe('deny')
+    expect(decide('Bash', { command: 'Get-Content -LiteralPath src/client.py' })).toBe('deny')
+    writeFileSync(path, source + '\npassword = "plain"')
+    expect(decide('Read', { file_path: path })).toBe('deny')
+  } finally { policy.close() }
+})
+
 it.runIf(process.platform === 'win32')('binds Claude commands to approval, replaces input, and denies execution controls', () => {
   const { path, signal, session } = fixture(true)
   const policy = claudePlanningRead(session, signal)!

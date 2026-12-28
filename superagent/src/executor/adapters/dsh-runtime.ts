@@ -95,6 +95,7 @@ export class HarnessTools {
       }
       if (scope || commands) {
         const LocalSubprocess = await dshPlugin('dsh-subprocess-local')
+        /** Pin DSH searches to the checked project files and preserve separately approved commands. */
         class FileSearch extends LocalSubprocess {
           constructor(context: Context) { super(context) }
           spawn(spec: any) {

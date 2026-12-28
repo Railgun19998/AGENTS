@@ -330,9 +330,10 @@ export class ProviderReasoner implements Reasoner {
       const seen = continued?.seen ?? new Set<string>()
       // In-memory host receipts belong to this request loop, never to durable worker dialogue.
       const transient = new Set<object>()
-      observe?.({ thread_id: thread, turn_id: `${thread}:loop`, delivery: 'next_step',
-        steer: async (text, attachments) => combined.aborted ? { state: 'rejected', code: 'turn_ended', message: '原调用已取消。' } : guidance.enqueue(text, attachments) })
       let successfulTools = 0, corrections = 0, correcting = false, baseline: unknown
+      observe?.({ thread_id: thread, turn_id: `${thread}:loop`, delivery: 'next_step',
+        steer: async (text, attachments, context) => combined.aborted || correcting && context?.peer_question
+          ? { state: 'rejected', code: 'turn_ended', message: '原执行回合已结束。' } : guidance.enqueue(text, attachments, context) })
       let submitted = messages.length - 1
       const pages = new FileExchanges()
       session?.activity?.('running')
@@ -366,13 +367,18 @@ export class ProviderReasoner implements Reasoner {
           throw new ProviderError('模型 API 未返回支持的完整结果或请求了未接入的工具协议；未自动重试。')
         if (round && (choice.finish_reason === 'tool_calls' || choice.finish_reason === 'stop')) investigation?.confirm?.(thread)
         if (round && choice.finish_reason === 'stop') compatibility?.confirm?.(invocation)
-        for (const item of supplemental) item.confirm(guidanceAccepted)
+        const complete = choice.finish_reason === 'stop' && typeof message.content === 'string' && !message.tool_calls?.length
+        for (const item of supplemental) {
+          if (!item.peer_question || complete || choice.finish_reason === 'tool_calls' && Array.isArray(message.tool_calls) && message.tool_calls.length)
+            item.confirm(guidanceAccepted)
+        }
         const content = typeof response.outputContent === 'string' ? String(safe(response.outputContent)) : message.content
         const visibleContent = !correcting && typeof content === 'string'
           ? visibleText(content, configuration, { thread_id: thread, message_id: response.id }) : content
         session?.event('session.turn', { turn_id: response.id })
-        if (!correcting && typeof visibleContent === 'string' && visibleContent.trimStart().startsWith('@') &&
-          configuration?.on_peer_text?.(String(safe(visibleContent)), thread, response.id) && !message.tool_calls?.length) {
+        if (complete && !correcting && !supplemental.some(item => !item.peer_question) &&
+          typeof visibleContent === 'string' && visibleContent.trimStart().startsWith('@') &&
+          configuration?.on_peer_text?.(String(safe(visibleContent)), thread, response.id)) {
           messages.push(message)
           await configuration.wait_for_peer?.()
           if (!guidance.waiting) messages.push({ role: 'user', content: '请继续本工作项，最终单独提交工作报告。' })

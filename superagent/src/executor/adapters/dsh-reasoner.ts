@@ -130,6 +130,8 @@ export class DshInProcess implements Reasoner {
         if (frame.type === 'end') { progress.flush(); streamedReasoning.clear() }
       })
       const visibleBySequence = new Map<number, string>()
+      const directed = new Set<number>()
+      let steered = 0
       ctx.on('session/event', (_session, event) => {
         if (!prompting || _session.id !== activeThread) return
         if (event.type === 'assistant/message') {
@@ -141,8 +143,12 @@ export class DshInProcess implements Reasoner {
           progress.flush()
           const text = event.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
           const body = visibleText(String(safe(text)), configuration, { thread_id: _session.id, message_id: String(event.seq) })
-          if (hadGuidance && !visibleBySequence.has(event.seq) && event.data.message.content.some(block => block.type === 'tool-call')) {
-            if (reportAssistantText(configuration, pendingGuidanceReplies > 0, body, _session.id, String(event.seq)) === 'native_message')
+          const mixed = event.data.message.content.some(block => block.type === 'tool-call')
+          if (!mixed && !pendingGuidanceReplies && configuration?.on_peer_text &&
+            event.data.message.content.filter(block => block.type === 'text').length === 1 && /^@[^@\r\n]+$/u.test(body.trim()))
+            directed.add(event.seq)
+          if (hadGuidance && !visibleBySequence.has(event.seq) && mixed) {
+            if (reportAssistantText({ ...configuration!, on_peer_text: undefined }, pendingGuidanceReplies > 0, body, _session.id, String(event.seq)) === 'native_message')
               pendingGuidanceReplies = Math.max(0, pendingGuidanceReplies - 1)
           }
           visibleBySequence.set(event.seq, body)
@@ -222,10 +228,10 @@ export class DshInProcess implements Reasoner {
       observe?.({ thread_id: native.id, turn_id: `${native.id}:loop`, delivery: 'next_step', steer: async (text, attachments, context) => {
         if (combined.aborted) return { state: 'rejected', code: 'turn_ended', message: '原调用已取消。' }
         rejectImages(attachments, 'DSH')
-        const delivery = guidance.enqueue(text, attachments)
+        const delivery = guidance.enqueue(text, attachments, context)
         if (delivery.state !== 'queued') return delivery
         const item = guidance.take()[0]!, id = MessageId(randomUUID())
-        if (context?.peer_question) item.peer_question = true
+        steered++
         const inserted = Promise.withResolvers<SteeringDelivery>()
         guided.set(id, { input: item, inserted: () => inserted.resolve({ ...delivery,
           code: 'dsh_inbox_inserted', message: '引导已进入原 DSH 收件箱，等待 Agent 领取。' }) })
@@ -234,15 +240,29 @@ export class DshInProcess implements Reasoner {
         // discard (or closing the inbox) still settles the request without a second steer.
         return Promise.race([inserted.promise, delivery.confirmation!])
       } })
-      await native.whenIdle()
-      combined.throwIfAborted()
-      if (failure) throw failure
-      const last = native.session.snapshotEvents().filter(event => event.type === 'assistant/message' && event.seq > beforeSequence).at(-1)
-      if (last?.type !== 'assistant/message') throw new Error('DSH 没有返回完整回复')
-      const text = last.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
-      // step/start identifies a loop step. The completed peer reply is the final assistant message.
-      if (session?.peer_answer) session.event('session.turn', { turn_id: `${native.id}:${last.seq}` }, native.id)
-      return { output: safe(visibleBySequence.get(last.seq) ?? visibleText(String(safe(text)), configuration, { thread_id: native.id, message_id: String(last.seq) })), thread_id: native.id, turn_id: `${native.id}:${last.seq}` }
+      // A stand-alone member message ends one model step. Keep the same agent and
+      // inbox open while the host routes it. Never process a tool batch as a question.
+      for (let round = 0; ; round++) {
+        await native.whenIdle()
+        combined.throwIfAborted()
+        if (failure) throw failure
+        const last = native.session.snapshotEvents().filter(event => event.type === 'assistant/message' && event.seq > beforeSequence).at(-1)
+        if (last?.type !== 'assistant/message') throw new Error('DSH 没有返回完整回复')
+        const text = last.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
+        const output = safe(visibleBySequence.get(last.seq) ?? visibleText(String(safe(text)), configuration, { thread_id: native.id, message_id: String(last.seq) }))
+        const prior = steered
+        if (directed.delete(last.seq) && configuration?.on_peer_text?.(output, native.id, String(last.seq))) {
+          if (round >= 31) throw new Error('DSH 成员问答回合已达上限。')
+          await configuration.wait_for_peer?.()
+          combined.throwIfAborted()
+          if (prior === steered) native.followup({ id: MessageId(randomUUID()), role: 'user',
+            content: [{ type: 'text', text: '请继续本工作项，最终单独提交工作报告。' }], source: { kind: 'dsh-superagent', form: 'relay' } })
+          continue
+        }
+        // step/start identifies a loop step. The completed peer reply is the final assistant message.
+        if (session?.peer_answer) session.event('session.turn', { turn_id: `${native.id}:${last.seq}` }, native.id)
+        return { output, thread_id: native.id, turn_id: `${native.id}:${last.seq}` }
+      }
     } catch {
       throw new Error(combined.aborted ? 'DSH 调用已取消或超时；请核对真实执行记录，没有自动重放。' : 'DSH 调用未确认成功，请检查宿主、凭据、模型、工具记录与文件；没有自动重放。')
     } finally {
@@ -365,6 +385,7 @@ export class DshReasoner implements Reasoner {
         if (activeTurn !== turn || ended || failure || signal.aborted || !child.connected)
           return { state: 'rejected', code: 'turn_ended', message: '原 DSH 调用已结束。' }
         rejectImages(attachments, 'DSH')
+        context?.peer_check?.()
         const id = randomUUID(), pending = dshReceipt(turn, !!context?.peer_question)
         steering.set(id, pending)
         try { child.send({ type: 'steer', runId, id, turn, text, attachments, peer_question: context?.peer_question }, pending.sent) }
@@ -391,6 +412,14 @@ export class DshReasoner implements Reasoner {
             }
             else if (message.type === 'activity' && message.runId === runId && ['running', 'progress', 'report'].includes(message.kind))
               session?.activity?.(message.kind)
+            else if (message.type === 'request' && message.method === 'agents/wait-peer' && message.runId === runId) {
+              const turn = activeTurn
+              const complete = () => {
+                if (!ended && child.connected) child.send({ type: 'request-response', runId, id: message.id,
+                  error: !turn || turn !== activeTurn || signal.aborted || !!failure }, () => {})
+              }
+              void Promise.resolve(configuration.wait_for_peer?.()).then(complete, stop)
+            }
             else if (message.type === 'request' && (session || ask)) {
               const investigate = message.method === 'agents/investigate'
               const bundle = session?.investigation_tools
@@ -410,7 +439,8 @@ export class DshReasoner implements Reasoner {
               }, () => { if (!ended && child.connected) child.send({ type: 'request-response', runId, id: message.id, error: true }, () => {}) })
             }
             else if (message.type === 'usage') configuration.on_token_usage?.(message.usage)
-            else if (message.type === 'peer-text' && message.runId === runId && typeof message.text === 'string')
+            else if (message.type === 'peer-text' && message.runId === runId && activeTurn && !failure && !signal.aborted &&
+              message.thread === activeTurn.thread_id && typeof message.text === 'string')
               configuration.on_peer_text?.(message.text, message.thread, message.id)
             else if (message.type === 'progress') reportProgress(configuration, message.update)
             else if (message.type === 'visible-message') configuration.visible_output?.emit(message.action, message.source)

@@ -1,8 +1,29 @@
 import { z } from 'zod'
 import { ClusterError } from './model.ts'
+import { resourceKey } from './resource-key.ts'
 import { redactText, redactValue } from './redaction.ts'
 
 export const PLAN_CORRECTION_INSTRUCTION = '依据原需求、最新反馈和校验事实修正计划。保留交付目标和必要验收要求，遵守现有权限，禁止调用工具或执行任务。'
+
+/** Business repair may fix the graph and invalid aliases. A valid reservation
+ * follows its step ID even if the repair reorders steps or only returns a delta. */
+export function preserveReservations(original: unknown, corrected: { id: string; exclusive_resources?: string[] }[]) {
+  if (!original || typeof original !== 'object' || !('steps' in original) || !Array.isArray(original.steps)) return
+  const remaining = new Map(corrected.map(step => [step.id, [...step.exclusive_resources ?? []]]))
+  for (const [index, step] of original.steps.entries()) {
+    if (typeof step?.id !== 'string' || !Array.isArray(step.exclusive_resources)) continue
+    const keys = remaining.get(step.id.trim()) ?? []
+    for (const [i, raw] of step.exclusive_resources.entries()) {
+      if (typeof raw !== 'string') continue
+      const key = raw.trim().toLowerCase()
+      if (key.length > 100 || !resourceKey.test(key)) continue
+      const found = keys.indexOf(key)
+      if (found < 0) throw new z.ZodError([{ code: 'custom', path: ['steps', index, 'exclusive_resources', i],
+        message: '计划纠正删除或替换了原步骤已声明的有效独占资源。' }])
+      keys.splice(found, 1)
+    }
+  }
+}
 
 export function rejectedPlan(output: unknown, secrets: string[], meeting = false) {
   return redactValue(output, { secrets, omitKeys: ['blocks', 'reasoning', 'analysis', 'attachments', 'attachment_notes'],

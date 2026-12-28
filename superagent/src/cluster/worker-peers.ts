@@ -8,19 +8,16 @@ import type { Assignment, Ticket } from '../core/model.ts'
 import type { LiveTurn, Reasoner } from '../executor/adapters/codex-reasoner.ts'
 import { extendHostEnvelope } from '../executor/adapters/host-envelope.ts'
 import type { ReasoningConfiguration } from './configuration-model.ts'
-import { independentVerification, isApiRuntime, ROLES, type ExecutionEnvelope, type PlanStep, type TaskGroup } from './model.ts'
+import { isApiRuntime, type ExecutionEnvelope, type PlanStep, type TaskGroup } from './model.ts'
 import { digest } from './engine.ts'
 import { peerPrompt, unavailable, type PeerRequest } from './peer-answer.ts'
 import { NativeSessionUnavailable } from '../executor/adapters/native-session.ts'
 import { retainedPeerBinding, workerExecution } from './worker-continuation.ts'
+import { admitQuestion, invalidQuestion, peerBudget, PeerSlots, INVALID_LIMIT } from './peer-limits.ts'
+import { readCollaborationSettings } from './collaboration-settings.ts'
 
-const LIMIT = 4
-export const peerProtocol = '技术疑问先查交接，仍缺信息可单独发中间消息“@工作项名 问题？”（可用精确 step_id，最多4问）。答复仅供参考，不能授权、派工或代替验收。'
+export const peerProtocol = '技术疑问先查交接，仍缺信息可在本任务单独发中间消息“@成员·工作项名 问题？”或“@step_id 问题？”。答疑期间不得转问。答复仅供参考，不能授权、派工、变更范围或代替独立验收。'
 const agyQuestion = '需咨询时优先单独提交 {"response":{"message":"@step_id 技术问题？"}}，将 step_id 替换为目标步骤编号。收到 peer_note 后继续原任务。写在 blocked、summary 或最终报告中的问题不会发送。'
-export function canAsk(step: PlanStep) {
-  return independentVerification(step) || step.role === 'document_builder' || step.role === 'reporter' ||
-    step.duty === 'document' && !ROLES.some(role => role === step.role) && step.role !== 'planner'
-}
 
 export interface PeerMember {
   group: TaskGroup; envelope: ExecutionEnvelope; ticket: Ticket; attempt: Assignment
@@ -29,6 +26,9 @@ export interface PeerMember {
 }
 interface Pending {
   to: string; from: string; sender: PeerMember; turn: LiveTurn; validate(): void
+  answered?: boolean
+  replyTarget?: string
+  settled: PromiseWithResolvers<void>
   confirmation: PromiseWithResolvers<boolean>
   resolve(answer: string): void; reject(error: Error): void
 }
@@ -49,20 +49,30 @@ function sameSource(left: PeerMember, right?: PeerMember) {
     left.rebound === right.rebound && (!left.rebound || left.group.grant_id === right.group.grant_id) &&
     (!left.attempt.native!.thread_id || left.attempt.native!.thread_id === right.attempt.native!.thread_id) &&
     left.attempt.native!.configuration_hash === right.attempt.native!.configuration_hash &&
-    left.attempt.native!.execution?.visibility === right.attempt.native!.execution?.visibility
+    digest(left.attempt.native!.execution) === digest(right.attempt.native!.execution)
 }
 
 /** Routes technical questions between attempts after rechecking their current plan and execution authority. */
 export class WorkerPeers {
   private readonly turns = new Map<string, LiveTurn>()
+  private readonly closing = new WeakSet<LiveTurn>()
+  // Untagged late answers cannot be attributed to another question on this same live turn.
+  private readonly ambiguous = new WeakMap<LiveTurn, Set<string>>()
   private readonly channels = new Map<string, AbortController>()
   private readonly pending = new Map<string, Pending>()
-  constructor(private readonly store: Store, private readonly options: Options) {}
+  private readonly slots: PeerSlots
+  constructor(private readonly store: Store, private readonly options: Options) {
+    this.slots = new PeerSlots(store, key => this.answers.has(key))
+  }
+
+  start(attemptId: string) { peerBudget(this.store, attemptId) }
+  refresh() { this.slots.refresh() }
 
   close(attemptId: string) {
     this.channels.get(attemptId)?.abort()
     this.channels.delete(attemptId)
     this.turns.delete(attemptId)
+    for (const route of this.routes.values()) if (route.to === attemptId || route.from === attemptId) route.cancel()
     for (const request of this.pending.values()) if (request.to === attemptId) {
       request.confirmation.resolve(false)
       request.reject(new Error('接收轮次已结束。'))
@@ -81,22 +91,24 @@ export class WorkerPeers {
     const index = plan.steps.findIndex(step => step.id === ticket.cluster!.stepId)
     const step = ticket.cluster.supplement?.step ?? plan.steps[index]
     const config = (ticket.cluster.supplement?.binding ?? envelope.bindings?.find(row => row.step_id === step?.id))?.configuration
-    if (!step || !config?.agent.enabled || !enabled.has(config.agent.id) || config.agent.role !== step.role ||
+    if (!step || step.id !== ticket.cluster.stepId || step.role !== ticket.cluster.role ||
+      !config?.agent.enabled || !enabled.has(config.agent.id) || config.agent.role !== step.role ||
       (step.agent_id && step.agent_id !== config.agent.id) || native.runtime !== config.agent.runtime ||
       native.configuration_hash !== digest(config) || native.execution.visibility !== workerExecution(group, envelope, step).visibility) return
     const origin = native.execution, link = group.continuity?.[ticket.id]
+    if (origin.grant_id === group.grant_id && (origin.envelope_id !== envelope.id || origin.plan_id !== plan.id)) return
     const rebound = origin.grant_id !== group.grant_id &&
       (link?.grant_id !== origin.grant_id || link.envelope_id !== origin.envelope_id)
     if (rebound && !retainedPeerBinding(this.store, group, plan, envelope, step, ticket, attempt, question)) return
     return { ticket, attempt, step, config, group, envelope, rebound, index: ticket.cluster.supplement ? plan.steps.length + 1 : index + 1 }
   }
 
-  private participants(ticketId: string, attemptId: string, question?: string) {
+  private participants(ticketId: string, attemptId: string, question?: string, targetId?: string) {
     const ticket = this.store.tickets.get(ticketId), enabled = this.options.enabled()
     const from = ticket && this.member(ticket, enabled)
     if (!from || from.ticket.ended || from.attempt.id !== attemptId) return
-    const others = from.group.ticket_ids.flatMap(id => {
-      if (id === ticketId) return []
+    const others = (targetId ? [targetId] : from.group.ticket_ids).flatMap(id => {
+      if (id === ticketId || !from.group.ticket_ids.includes(id)) return []
       const peer = this.store.tickets.get(id)
       if (!peer || peer.cluster?.taskGroupId !== from.group.id) return []
       try {
@@ -117,8 +129,8 @@ export class WorkerPeers {
         recipient_title: to.step.title, recipient_assignment_id: to.attempt.id, recipient_step_id: to.step.id } })
   }
 
-  private readonly answers = new Map<string, Promise<void>>()
-  private readonly routes = new Map<string, { from: string; to: string }>()
+  private readonly answers = new Set<string>()
+  private readonly routes = new Map<string, { from: string; to: string; cancel(): void }>()
 
   // Serialise questions for a completed native thread even when idle retention is disabled.
   busy(group: string, runtime: string, thread?: string) {
@@ -129,17 +141,15 @@ export class WorkerPeers {
     const native = to.attempt.native!
     if (!native.thread_id || !native.turn_id) throw new Error('缺少原会话回执。')
     const key = JSON.stringify([to.group.id, native.runtime, native.thread_id])
-    const prior = this.answers.get(key)
-    const task = (async () => {
-      await prior
+    if (this.answers.has(key)) throw new Error('原会话仍在答疑。')
+    this.answers.add(key)
+    try {
       validate()
-      return this.options.answer(to, id, prompt, signal, validate)
-    })()
-    const done = task.then(() => {}, () => {}).finally(() => {
-      if (this.answers.get(key) === done) this.answers.delete(key)
-    })
-    this.answers.set(key, done)
-    return task
+      return await this.options.answer(to, id, prompt, signal, validate)
+    } finally {
+      this.answers.delete(key)
+      this.refresh()
+    }
   }
 
   private matches(member: PeerMember, turn?: LiveTurn): turn is LiveTurn {
@@ -151,19 +161,28 @@ export class WorkerPeers {
     return native.runtime === 'claude_cli' ? turn.turn_id.startsWith(native.thread_id + ':') : turn.turn_id === native.turn_id
   }
 
-  private async send(turn: LiveTurn, text: string, waitForReceipt = true) {
-    const receipt = await turn.steer(text, undefined, { original: text, peer_question: true })
-    if (!waitForReceipt && receipt.state === 'queued') return
-    const ack = receipt.state === 'queued' ? await receipt.confirmation : receipt
-    if (ack?.state !== 'delivered') throw new Error('当前轮次未确认接收。')
+  private async send(turn: LiveTurn, text: string, validate: () => void, backfill = false) {
+    validate()
+    const receipt = await turn.steer(text, undefined, { original: text, peer_question: true, peer_check: validate })
+    const confirm = async () => {
+      const ack = receipt.state === 'queued' ? await receipt.confirmation : receipt
+      validate()
+      if (ack?.state !== 'delivered') throw new Error('当前轮次未确认接收。')
+    }
+    // API and DSH cannot claim the next-step input until wait_for_peer has returned.
+    if (backfill && turn.delivery === 'next_step' && receipt.state === 'queued') {
+      void confirm().catch(() => {}) // No replay to any other step or attempt.
+      return
+    }
+    await confirm()
   }
 
-  private async deliver(turn: LiveTurn, from: PeerMember, to: PeerMember, id: string, text: string, validate: () => void) {
+  private async deliver(turn: LiveTurn, from: PeerMember, to: PeerMember, id: string, text: string, validate: () => void, replyTarget?: string) {
     const response = Promise.withResolvers<string>()
-    const pending: Pending = { from: from.attempt.id, sender: from, to: to.attempt.id, turn, validate,
+    const pending: Pending = { from: from.attempt.id, sender: from, to: to.attempt.id, turn, validate, replyTarget, settled: Promise.withResolvers<void>(),
       confirmation: Promise.withResolvers<boolean>(), resolve: response.resolve, reject: response.reject }
     this.pending.set(id, pending)
-    const confirm = this.send(turn, text).then(() => {
+    const confirm = this.send(turn, text, validate).then(() => {
       validate()
       if (this.pending.get(id) !== pending) throw new Error('目标回合已结束。')
       pending.confirmation.resolve(true)
@@ -178,50 +197,86 @@ export class WorkerPeers {
     return reachable.has(source)
   }
 
-  private async exchange(from: PeerMember, to: PeerMember, question: string, signal: AbortSignal) {
-    const id = randomUUID(), timeout = AbortSignal.timeout(90_000), work = AbortSignal.any([timeout, signal])
-    const live = this.turns.get(to.attempt.id)
+  private async exchange(id: string, from: PeerMember, to: PeerMember, question: string, signal: AbortSignal,
+    sourceTurn: LiveTurn | undefined, denied: (reason: string) => string) {
+    const active = !to.ticket.ended
+    const live = active ? this.turns.get(to.attempt.id) : undefined
+    const destination = to.attempt.native!
+    if (active ? !this.matches(to, live) || this.closing.has(live) : !destination.thread_id || !destination.turn_id)
+      return denied('成员暂无可核验的原会话或活动回合。')
+    if (this.hasCycle(from.attempt.id, to.attempt.id)) return denied('成员正等待你的答复，请先处理已有问题。')
+    if ([...this.pending.values()].some(p => p.to === from.attempt.id))
+      return denied('答疑期间不能转问其他成员，请先答复已有问题。')
+    if ([...this.routes.values()].some(r => r.to === to.attempt.id && r.from === from.attempt.id))
+      return denied('该成员尚未答复，请先等待。')
+
+    const controller = new AbortController()
+    const cancel = () => controller.abort()
+    const work = AbortSignal.any([signal, controller.signal])
     const validate = () => {
       work.throwIfAborted()
-      const current = this.participants(from.ticket.id, from.attempt.id, id)
+      const current = this.participants(from.ticket.id, from.attempt.id, id, to.ticket.id)
       const target = current?.others.find(m => sameSource(to, m))
       if (!sameSource(from, current?.from) || !target || !!target.ticket.ended !== !!to.ticket.ended ||
-        (to.ticket.ended ? digest(target.attempt.report) !== digest(to.attempt.report) : !this.matches(target, live)))
+        (sourceTurn ? !this.matches(current!.from, sourceTurn)
+          : from.attempt.native!.turn_id !== current!.from.attempt.native!.turn_id) ||
+        (active ? !this.matches(target, live) : target.attempt.native!.turn_id !== destination.turn_id ||
+          digest(target.attempt.report) !== digest(to.attempt.report)))
         throw new Error('工作项、回合、授权或版本已变化。')
     }
-    if (this.hasCycle(from.attempt.id, to.attempt.id)) return '成员正等待你的答复，请先处理已有问题。'
-    if ([...this.routes.values()].some(r => r.to === to.attempt.id && r.from === from.attempt.id))
-      return '该成员尚未答复，请先等待。'
+    validate()
+    const key = digest([to.attempt.id, question.replace(/[\s?？]/gu, '')])
+    const deadline = Date.now() + peerBudget(this.store, from.attempt.id).wait_seconds * 1000
+    const refused = admitQuestion(this.store, from.attempt.id, key, () => this.event('question', from, to, id, question))
+    if (refused) return denied(refused)
+    const check = () => {
+      if (Date.now() >= deadline) throw new Error('答疑已超时。')
+      validate()
+    }
+    const timer = setTimeout(cancel, Math.max(0, deadline - Date.now())).unref()
     const interrupted = Promise.withResolvers<never>()
-    const cancel = () => interrupted.reject(work.reason)
+    const interrupt = () => interrupted.reject(work.reason)
+    const thread = active ? undefined : JSON.stringify([to.group.id, destination.runtime, destination.thread_id])
     let end: (() => void) | undefined
     try {
-      validate()
-      this.routes.set(id, { from: from.attempt.id, to: to.attempt.id })
-      this.event('question', from, to, id, question)
+      this.routes.set(id, { from: from.attempt.id, to: to.attempt.id, cancel })
+      work.addEventListener('abort', interrupt, { once: true })
+      await Promise.race([interrupted.promise, this.slots.acquire(id, thread, check, cancel)])
+      check()
+      if (live && this.closing.has(live)) throw new Error('目标回合已结束。')
       end = beginPeerAnswer(this.store, to.attempt.id, id)
-      work.addEventListener('abort', cancel, { once: true })
-      const prompt = peerPrompt(address(from), question, !!live)
+      const label = address(from)
+      const sender = this.addressed(to, '@' + label + ' 回复').size === 1 ? label : from.step.id
+      const replyTarget = live && this.ambiguous.get(live)?.has(from.step.id) ? from.step.id + '~' + id.slice(0, 12) : undefined
+      const prompt = peerPrompt(replyTarget ?? sender, question, !!live, destination.runtime === 'antigravity_cli')
       const response = await Promise.race([interrupted.promise, live
-        ? this.deliver(live, from, to, id, prompt, validate)
-        : this.answer(to, id, prompt, work, validate)])
-      validate()
+        ? this.deliver(live, from, to, id, prompt, check, replyTarget)
+        : this.answer(to, id, prompt, work, check)])
+      check()
       const answer = this.options.clean(response)
       this.event('reply', to, from, id, answer, live ? 'active' : 'original')
-      return '@' + address(to) + ' 答复（仅供参考）' + answer
+      return { text: '@' + address(to) + ' 答复（仅供参考）' + answer, validate, settle: this.pending.get(id)?.settled.resolve }
     } catch (cause) {
-      const error = timeout.aborted ? '成员答疑超时。' :
-        cause instanceof NativeSessionUnavailable && cause.thread === (to.attempt.native?.thread_id ?? '') ? unavailable :
+      if (live && this.pending.has(id)) {
+        const uncertain = this.ambiguous.get(live) ?? new Set<string>()
+        uncertain.add(from.step.id)
+        this.ambiguous.set(live, uncertain)
+      }
+      const error = Date.now() >= deadline ? '成员答疑超时。' :
+        cause instanceof NativeSessionUnavailable && cause.thread === (destination.thread_id ?? '') ? unavailable :
         '未取得有效答复，成员、执行状态或会话可能已变化。'
-      if (!signal.aborted && this.routes.has(id)) this.event('unavailable', from, to, id, error)
+      if (!signal.aborted) this.event('unavailable', from, to, id, error)
+      this.pending.get(id)?.settled.resolve()
       return error
     } finally {
-      work.removeEventListener('abort', cancel)
+      clearTimeout(timer)
+      work.removeEventListener('abort', interrupt)
       this.pending.get(id)?.confirmation.resolve(false)
       this.pending.get(id)?.reject(new Error('本次答疑已关闭。'))
       this.pending.delete(id)
       this.routes.delete(id)
       end?.()
+      this.slots.release(id)
     }
   }
 
@@ -241,113 +296,197 @@ export class WorkerPeers {
 
   private receive(member: PeerMember, turn: LiveTurn, text: string) {
     const targets = this.addressed(member, text)
+    if (targets.size > 1) return false
     const matches = longest([...this.pending.values()].flatMap(p => {
       if (p.to !== member.attempt.id || p.turn !== turn) return []
-      const body = targets.get(p.sender.step.id) ?? (!targets.size && p.sender.ticket.cluster?.supplement
+      const body = p.replyTarget ? text.startsWith('@' + p.replyTarget + ' ') && text.slice(p.replyTarget.length + 2).trim()
+        : targets.get(p.sender.step.id) ?? (!targets.size && p.sender.ticket.cluster?.supplement
         ? directed(text, p.sender.step, p.sender.config.agent) : undefined)
       return body ? [{ p, body }] : []
     }), row => row.body)
     if (matches.length !== 1) return false
     const { p, body } = matches[0]!
     if (body.length > 2400 || /[?？]$/.test(body)) return false
+    if (p.answered) return p
+    p.answered = true
     void p.confirmation.promise.then(ok => {
       if (!ok) return
       try { p.validate(); p.resolve(body) } catch { p.reject(new Error('问题已失效。')) }
     })
-    return true
+    return p
   }
 
   wrap(ticketId: string, attemptId: string, adapter: Reasoner): Reasoner {
-    const peers = this, owner = new AbortController(), seen = new Set<string>()
+    const peers = this, owner = new AbortController()
+    if (this.channels.has(attemptId)) this.close(attemptId)
     this.channels.set(attemptId, owner)
-    let used = 0
     return { supportsSteering: adapter.supportsSteering, capabilities: adapter.capabilities,
       async run(role, input, schema, signal, configuration, session, observe) {
         const groupId = peers.store.tickets.get(ticketId)?.cluster?.taskGroupId
-        if (!configuration || !groupId || (peers.store.cluster.groups.get(groupId)?.ticket_ids.length ?? 0) < 2)
+        if (!configuration || !groupId || !session?.formal_worker || session.peer_answer || configuration.auxiliary_instruction ||
+            configuration.prompt_purpose === 'format_correction' || (peers.store.cluster.groups.get(groupId)?.ticket_ids.length ?? 0) < 2)
           return adapter.run(role, input, schema, signal, configuration, session, observe)
-        const work = AbortSignal.any([owner.signal, signal])
         const source = peers.participants(ticketId, attemptId)
-        const active = source && canAsk(source.from.step)
-        // AGY can stream native text, but a turn may contain only the structured response.
-        // Keep both paths behind the same sender, authorization, duplicate and question limits.
-        const agy = configuration.agent.runtime === 'antigravity_cli'
-        const fallback = active && !isApiRuntime(configuration.agent.runtime) && (agy || adapter.capabilities?.intermediate !== 'native')
+        if (!source || source.from.config.agent.id !== configuration.agent.id || source.from.step.role !== role ||
+            configuration.ticket_id !== ticketId || configuration.task_id !== groupId)
+          return adapter.run(role, input, schema, signal, configuration, session, observe)
+        const invocation = new AbortController()
+        const work = AbortSignal.any([owner.signal, signal, invocation.signal])
+        const snapshot = peerBudget(peers.store, attemptId)
+        const available = source.others.some(m => !m.ticket.ended ||
+          m.attempt.native!.thread_id && m.attempt.native!.turn_id)
+        const runtime = configuration.agent.runtime, agy = runtime === 'antigravity_cli'
+        const pinned = agy || runtime === 'claude_cli'
+        const fallback = available && !isApiRuntime(runtime) && (agy || snapshot.questions > 0 && adapter.capabilities?.intermediate !== 'native')
           ? extendHostEnvelope(schema, [{ type: 'object', properties: { message: { type: 'string', maxLength: 2000 } },
               additionalProperties: false, required: ['message'] }]) : undefined
-        const ask = async (text: string) => {
+        const denied = (reason: string) => {
+          if (!invalidQuestion(peers.store, attemptId)) throw new Error('无效成员消息已达上限。')
+          return reason
+        }
+        const currentSource = () => {
           work.throwIfAborted()
-          session?.assertWork?.()
+          session.assertWork?.()
           const current = peers.participants(ticketId, attemptId)
-          if (!current || !active || !canAsk(current.from.step)) throw new Error('提问工作项或授权已变化。')
-          if (++used > LIMIT) return '已达到提问上限，请根据已有资料继续工作。'
+          if (!current || !sameSource(source.from, current.from)) throw new Error('提问工作项或授权已变化。')
+          return current
+        }
+        const ask = async (id: string, text: string, turn?: LiveTurn) => {
+          const current = currentSource()
+          if (!directMessage(text)) return denied('请单独发送一条定向技术问题。')
           const targets = peers.addressed(current.from, text)
           const candidates = longest(current.others.flatMap(m => {
             const question = targets.get(m.step.id) ?? (!targets.size && m.ticket.cluster?.supplement
               ? directed(text, m.step, m.config.agent) : undefined)
             return question ? [{ m, question }] : []
           }), row => row.question)
-          const closest = candidates.filter(({ m }) => current.from.step.depends_on.includes(m.step.id) ||
-            current.from.step.input_files?.some(f => f.from_step === m.step.id))
-          const match = candidates.length === 1 ? candidates[0] : closest.length === 1 ? closest[0] : undefined
-          if (!match) {
-            const choices = candidates.length ? candidates.map(c => c.m) : current.others.filter(m =>
-              current.from.step.depends_on.includes(m.step.id))
-            return '请明确工作项。' + choices.slice(0, 6).map(m => '@' + address(m)).join('、')
+          if (targets.size > 1 || candidates.length !== 1) {
+            const choices = candidates.length ? candidates.map(c => c.m) : current.others
+            return denied('请明确工作项。' + choices.slice(0, 6).map(m => '@' + address(m) + '（@' + m.step.id + '）').join('、'))
           }
-          const { m, question } = match
-          if (question.length > 1600 || !/[?？]$/.test(question)) return '请用简短的技术问题。'
-          const old = source?.others.find(item => item.step.id === m.step.id)
-          if (old && !sameSource(old, m)) return '原工作项已变更，请重新核对交接。'
-          const key = JSON.stringify([m.attempt.id, question.replace(/[\s?？]/g, '')])
-          if (seen.has(key)) return '相同问题已提交，请根据已有资料继续工作。'
-          seen.add(key)
-          return peers.exchange(current.from, m, peers.options.clean(question), work)
+          const { m, question } = candidates[0]!
+          if (question.length > 1600 || !/[?？]$/.test(question) || !question.replace(/[\s?？]/gu, ''))
+            return denied('请用简短的技术问题。')
+          const old = source.others.find(item => item.step.id === m.step.id)
+          if (old && !sameSource(old, m)) return denied('原工作项已变更，请重新核对交接。')
+          return peers.exchange(id, current.from, m, peers.options.clean(question), work, turn, denied)
         }
-        let waiting: Promise<void> | undefined
-        const config: ReasoningConfiguration = { ...configuration,
-          wait_for_peer: async () => { await waiting },
-          context_protocol: active ? [configuration.context_protocol, peerProtocol, agy ? agyQuestion : fallback ? '用 message 发送。' : ''].filter(Boolean).join('\n')
-            : configuration.context_protocol,
-          on_peer_text(text, thread) {
-            const turn = peers.turns.get(attemptId)
-            if (work.aborted || !turn || thread !== turn.thread_id || !directMessage(text)) return false
-            try {
-              const current = peers.participants(ticketId, attemptId)
-              if (!current || !peers.matches(current.from, turn)) return false
-              if (peers.receive(current.from, turn, text.trim())) return true
-              if (!active || !/[?？]$/.test(text.trim())) return false
-              if (used > LIMIT) return true
-              waiting = ask(text.trim()).then(note => {
-                if (work.aborted) return
-                const updated = peers.participants(ticketId, attemptId)
-                if (sameSource(current.from, updated?.from) && peers.matches(updated!.from, turn))
-                  return peers.send(turn, note, false)
-              }).catch(() => {}) // A closed handle never falls through to another turn.
-              return true
-            } catch { return false }
-          } }
-        let prompt = input
+        const waiting = new Map<string, Promise<void>>()
+        const receipts = new Set<string>()
+        let note: string | undefined
         try {
-          for (let round = 0; round < LIMIT + 2; round++) {
+          for (let round = 0; round <= snapshot.questions + INVALID_LIMIT; round++) {
+            const budget = peerBudget(peers.store, attemptId)
+            const instruction = !available ? '' : !budget.questions ? '本次执行已关闭主动提问，仍可直接答复本任务成员。' :
+              [peerProtocol, '本次执行最多' + budget.questions + '问，剩余' + (budget.questions - budget.accepted.length) +
+               '问，每问最多等待' + budget.wait_seconds + '秒（含排队），全局同时' +
+               readCollaborationSettings(peers.store.db).peer_slots + '组。', agy ? agyQuestion : fallback ? '用 message 发送。' : ''].filter(Boolean).join('\n')
+            let live: LiveTurn | undefined, open = true
+            const nativeQuestions = new Map<string, { turn: LiveTurn; task: ReturnType<typeof ask>; posted: boolean }>()
+            const config: ReasoningConfiguration = { ...configuration,
+              wait_for_peer: async () => { while (waiting.size) await Promise.all(waiting.values()) },
+              context_protocol: !pinned && instruction ? [configuration.context_protocol, instruction].filter(Boolean).join('\n')
+                : configuration.context_protocol,
+              on_peer_text(text, thread, message) {
+                const turn = live
+                if (!open || work.aborted || !turn || peers.closing.has(turn) || thread !== turn.thread_id || !directMessage(text)) return false
+                try {
+                  const current = currentSource()
+                  if (!peers.matches(current.from, turn)) return false
+                  const receipt = message && digest([thread, turn.turn_id, message, text.trim()])
+                  if (receipt && receipts.has(receipt)) return true
+                  if (peers.receive(current.from, turn, text.trim())) {
+                    if (receipt) receipts.add(receipt)
+                    return true
+                  }
+                  if (!/[?？]$/.test(text.trim()) || !current.others.length) return false
+                  if (peerBudget(peers.store, attemptId).invalid >= INVALID_LIMIT) return true
+                  if (receipt) receipts.add(receipt)
+                  const id = randomUUID()
+                  const raw = text.trim()
+                  const request = { turn, task: ask(id, raw, turn), posted: false }
+                  if (agy && !nativeQuestions.has(raw)) nativeQuestions.set(raw, request)
+                  const response = request.task.then(reply => {
+                    if (peers.closing.has(turn)) {
+                      if (typeof reply !== 'string') reply.settle?.()
+                      return
+                    }
+                    request.posted = true
+                    const validate = () => {
+                      if (!peers.matches(currentSource().from, turn)) throw new Error('原提问回合已结束。')
+                      if (typeof reply !== 'string') reply.validate()
+                    }
+                    const sent = peers.send(turn, typeof reply === 'string' ? reply : reply.text, validate, true)
+                    if (typeof reply !== 'string') reply.settle?.()
+                    return sent
+                  }).catch(() => {}).finally(() => waiting.delete(id)) // No retry on a different turn.
+                  waiting.set(id, response)
+                  return true
+                } catch { return false }
+              } }
             work.throwIfAborted()
-            const result = await adapter.run(role, prompt, fallback?.schema ?? schema, signal, config, session, turn => {
+            // AGY and Claude pin process rules. Do not bind attempt quotas to the original session profile.
+            const payload = JSON.parse(input)
+            if (instruction && pinned) payload.instruction = [payload.instruction, instruction].filter(Boolean).join('\n')
+            if (note) payload.peer_note = note
+            const result = await adapter.run(role, JSON.stringify(payload), fallback?.schema ?? schema, signal, config, session, turn => {
+              if (!open || work.aborted) return
               if (turn) peers.turns.set(attemptId, turn)
-              else peers.turns.delete(attemptId)
+              // The terminal AGY message can answer a previously delivered question.
+              // Keep only its old identity until the exact result is checked, never send to it again.
+              else if (live && agy && fallback && (nativeQuestions.size || [...peers.pending.values()].some(p => p.turn === live))) {
+                peers.closing.add(live)
+                observe?.()
+                return
+              }
+              else if (peers.turns.get(attemptId) === live) peers.turns.delete(attemptId)
+              live = turn
               observe?.(turn)
             })
-            peers.turns.delete(attemptId)
+            open = false
+            if (live) peers.closing.add(live)
             if (!fallback) return result
             const output = fallback.value(result.output) as { message?: string } | undefined
-            if (!output?.message || !directMessage(output.message) || Object.keys(output).length !== 1)
+            if (result.native_output === false || typeof output?.message !== 'string' || Object.keys(output).length !== 1 ||
+              result.output !== output && Object.keys(result.output as object).length !== 1)
               return { ...result, output: fallback.finish(result.output) }
-            const peer_note = await ask(output.message.trim())
-            work.throwIfAborted()
-            session?.assertWork?.()
-            prompt = JSON.stringify({ ...JSON.parse(input), peer_note })
+            const member = currentSource().from, origin = member.attempt.native!
+            if (!result.thread_id?.trim() || !result.turn_id?.trim() || origin.thread_id && origin.thread_id !== result.thread_id ||
+              origin.turn_id && origin.turn_id !== result.turn_id) throw new Error('提问会话或回合不匹配。')
+            if (agy && live && result.thread_id === live.thread_id && result.turn_id === live.turn_id && directMessage(output.message)) {
+              const pending = peers.receive(member, live, output.message.trim())
+              if (pending) {
+                await pending.settled.promise
+                currentSource()
+                note = '本次答疑已结束，请继续本工作项。'
+                peers.turns.delete(attemptId)
+                continue
+              }
+              // Native text and the terminal structured message can represent one
+              // question. Transfer only an unsent note from this exact turn, never replay it.
+              const prior = nativeQuestions.get(output.message.trim())
+              if (prior && prior.turn === live && !prior.posted) {
+                const reply = await prior.task
+                currentSource()
+                if (typeof reply !== 'string') reply.validate()
+                note = typeof reply === 'string' ? reply : reply.text
+                peers.turns.delete(attemptId)
+                continue
+              }
+            }
+            if (peers.turns.get(attemptId) === live) peers.turns.delete(attemptId)
+            const reply = await ask(randomUUID(), output.message.trim())
+            try {
+              currentSource()
+              if (typeof reply !== 'string') reply.validate()
+              note = typeof reply === 'string' ? reply : reply.text
+            } finally { if (typeof reply !== 'string') reply.settle?.() }
           }
-          throw new Error('本次工作项的提问次数已达上限。')
-        } finally { peers.turns.delete(attemptId) }
+          throw new Error('本次成员交流回合已达上限。')
+        } finally {
+          invocation.abort()
+          if (peers.channels.get(attemptId) === owner) peers.turns.delete(attemptId)
+        }
       } }
   }
 }
@@ -355,7 +494,7 @@ export class WorkerPeers {
 const titles: Record<string, string> = { verifier: '验收员', document_builder: '文档员', executor: '执行员', analyst: '分析员', researcher: '调研员' }
 const address = (m: PeerMember) => m.config.agent.name + '·' + m.step.title
 function directMessage(text: string) {
-  return typeof text === 'string' && text.length <= 3000 && /^@[^@\r\n]+$/u.test(text.trim())
+  return typeof text === 'string' && text.length <= 3000 && /^@[^@\r\n\u2028\u2029]+$/u.test(text.trim())
 }
 // Prefer the longest complete addressee before applying dependency hints (e.g. Android vs Android Native).
 function longest<T>(rows: T[], body: (item: T) => string) {
@@ -363,8 +502,8 @@ function longest<T>(rows: T[], body: (item: T) => string) {
   return rows.filter(item => body(item).length === length)
 }
 function directed(text: string, step: PlanStep, agent: ReasoningConfiguration['agent']) {
-  const names = [agent.name, roleName(agent.role), titles[agent.role], agent.role].filter((x): x is string => !!x)
-  const labels = [step.title, ...names.flatMap(name => [name, name + '·' + step.title])]
+  const names = [agent.id, agent.name, roleName(agent.role), titles[agent.role], agent.role].filter((x): x is string => !!x)
+  const labels = [step.id, step.title, ...names.flatMap(name => [name, name + '·' + step.title])]
   for (const label of labels.sort((a, b) => b.length - a.length)) {
     if (!text.startsWith('@' + label)) continue
     const rest = text.slice(label.length + 1)

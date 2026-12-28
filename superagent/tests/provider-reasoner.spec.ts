@@ -357,6 +357,21 @@ it('does not send queued API guidance after the original call is cancelled', asy
   expect(requests).toBe(1)
 })
 
+it('never routes a mixed API tool call or truncated message to the member channel', async () => {
+  let count = 0
+  const url = await endpoint(async (req, res) => {
+    for await (const _ of req) { /* drain */ }
+    const mixed = !count++
+    res.end(JSON.stringify({ id: 'reply', choices: [{ finish_reason: mixed ? 'tool_calls' : 'length',
+      message: { role: 'assistant', content: '@Web 问题？', ...(mixed ? { tool_calls: [{ id: 'x' }] } : {}) } }] }))
+  })
+  const config = { ...configuration(url), on_peer_text: vi.fn(() => true) }
+  const adapter = new ProviderReasoner({ apiKey: () => 'test-only' })
+  for (let i = 0; i < 2; i++)
+    await expect(adapter.run('executor', 'work', schema, new AbortController().signal, config)).rejects.toThrow()
+  expect(config.on_peer_text).not.toHaveBeenCalled()
+})
+
 it('waits for the technical answer before making a follow-up API call', async () => {
   const requests: any[] = []
   const url = await endpoint(async (req, res) => {

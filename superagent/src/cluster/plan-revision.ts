@@ -88,7 +88,7 @@ export function mergeRevision(base: PlanRevision, input: unknown) {
   // A release instruction belongs to its approved verification run. Never copy it into the next grant.
   const steps = [...base.steps.filter(s => !removed.has(s.id)).map(({ release_after_verification, ...s }) => {
     const edit = updates.get(s.id)
-    return { ...s, ...(edit?.role && edit.role !== s.role ? { agent_id: undefined, duty: undefined } : {}), ...edit }
+    return { ...s, ...(edit?.role && edit.role !== s.role ? { agent_id: undefined } : {}), ...edit }
   }),
     ...edits.filter(s => !old.has(s.id))]
   const scope = execution ? { ...base.execution, ...execution } : base.execution

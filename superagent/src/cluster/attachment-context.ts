@@ -44,6 +44,7 @@ function appendBatches(run: AttachmentRun, files: ModelAttachment[], budget: Att
 async function steerForBatch(store: Store, scope: string, owner: string, turn: string, input: string, visible: Set<string>,
   budget: ReturnType<typeof attachmentBudget>, live: LiveTurn, resumePaths: readonly string[] | undefined,
   text: string, files: ModelAttachment[] = [], context?: Parameters<LiveTurn['steer']>[2]) {
+  if (context?.peer_question) return live.steer(text, undefined, context)
   let run = store.get<AttachmentRun>(attachmentRunKey(scope, turn))
   if (!run) {
     let goal = input; try { goal = String(JSON.parse(input).goal ?? input) } catch { /* Plain role probes. */ }

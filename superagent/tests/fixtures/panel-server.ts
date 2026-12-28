@@ -5,6 +5,7 @@
 import { afterEach, beforeEach, expect, vi } from 'vitest'
 import { z } from 'zod'
 import { defaultAuxiliary } from '../../src/cluster/auxiliary-model.ts'
+import { DEFAULT_COLLABORATION_SETTINGS } from '../../src/cluster/collaboration-limits.ts'
 import type { ConfigForm, ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { Api, ApiResponse, RouteParams } from '../../src/app/api.ts'
 import { SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInPart, builtInParts, composePrompt, composeSkill, defaultPrompts,
@@ -374,6 +375,8 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'POST task-groups/:id/history/query': { body: true, answer: () => refuse(400, 'History scope denied') },
   'GET harness-settings': { answer: () => ({ version: 0, proxy: { mode: 'environment', url: '', no_proxy: 'localhost,127.0.0.1,::1' }, lan_port: 4179 }) },
   'PUT harness-settings': { body: true, answer: () => refuse(400, 'Use the cluster integration fixture') },
+  'GET collaboration-settings': { answer: () => ({ ...DEFAULT_COLLABORATION_SETTINGS }) },
+  'PUT collaboration-settings': { body: true, answer: () => refuse(400, 'Use the cluster integration fixture') },
   'GET runtime-residency': { answer: () => ({ version: 0, source: 'default', idle_seconds: 900, idle_limit: 4 }) },
   'PUT runtime-residency': { body: true, answer: () => refuse(400, 'Use the cluster integration fixture') },
   'GET task-groups/:id/activity': { query: ['after_event', 'after_entry', 'latest', 'before_event', 'before_entry', 'view'], answer: () => refuse(404, 'Task not found') },

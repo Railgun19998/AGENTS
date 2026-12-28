@@ -12,6 +12,7 @@ import MENU_STYLES from './harness-settings.css?raw'
 import { PERMISSION_MODES, permissionLabel, permissionMode } from '../cluster/workflow-permissions.ts'
 import { QQSettings } from './qq-settings.tsx'
 import { AuxiliaryModelSettings } from './auxiliary-settings.tsx'
+import { CollaborationEditor } from './collaboration-settings.tsx'
 import { AppUpdateSection, useAppUpdate } from './update-settings.tsx'
 
 const groups = [
@@ -23,6 +24,7 @@ const groups = [
   { name: '模型与协作', items: [
     { id: 'residency', name: '运行时驻留', icon: 'session', hint: '设置空闲进程的保留时间和数量', keywords: '内存 会话 回收 空闲 运行时 进程' },
     { id: 'auxiliary', name: '辅助模型', icon: 'sparkles', hint: '为摘要翻译、标题生成和记忆整理指定模型', keywords: '思考强度 并发 回退 接口 语言' },
+    { id: 'collaboration', name: '内部设置', icon: 'settings', hint: '工作项并发、成员提问次数和答疑等待时间', keywords: '问答 交流 全局 单任务 限额' },
     { id: 'permissions', name: '工作流操作权限', icon: 'shield', hint: '设置新工作流中所有 Agent 的默认权限', keywords: '审批 批准 完全访问 沙箱' },
     { id: 'qq', name: 'QQ 机器人', icon: 'message', hint: '配置单聊接入、账号绑定与消息投递', keywords: '通知 推送 appid appsecret 回执' },
   ] },
@@ -86,6 +88,7 @@ export function SettingsMenu({ appUpdate, active, onSelect }: {
       case 'attachments': return <DraftAttachments />
       case 'update': return <AppUpdateSection update={appUpdate} />
       case 'auxiliary': return <AuxiliaryModelSettings />
+      case 'collaboration': return <CollaborationEditor />
       case 'residency': return <ResidencyEditor />
       case 'qq': return <QQSettings />
       default: return <>

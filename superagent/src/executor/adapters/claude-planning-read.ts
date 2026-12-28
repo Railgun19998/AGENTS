@@ -105,7 +105,8 @@ export function claudePlanningRead(session: NativeSession, signal: AbortSignal) 
           const args = glob.parse(input)
           policy.check(args.path)
           call.lock = policy.pin(join(args.path, args.pattern))
-        } else call.lock = policy.pin(call.name === 'Read' ? read.parse(input).file_path : grep.parse(input).path)
+        } else if (call.name === 'Read') call.lock = policy.pin(read.parse(input).file_path, 'read')
+        else call.lock = policy.pin(grep.parse(input).path)
       } catch (error) {
         call.lock?.close()
         call.lock = undefined

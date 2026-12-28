@@ -60,6 +60,13 @@ createInterface({ input: process.stdin }).on('line', line => {
     }
     return
   }
+  if (scenario === 'peer-answer') {
+    if (args[args.indexOf('--tools') + 1] !== '' || !args.includes('--strict-mcp-config') || !args.includes('--setting-sources=')
+      || args[args.indexOf('--resume') + 1] !== 'native-cli' || args[args.indexOf('--permission-mode') + 1] !== 'dontAsk') process.exit(68)
+    send({ type: 'system', subtype: 'init', session_id: 'native-cli', tools: ['StructuredOutput'], mcp_servers: [], permissionMode: 'dontAsk' })
+    send({ type: 'result', uuid: 'answer', session_id: 'native-cli', subtype: 'success', structured_output: { answer: '字段为数组。' } })
+    return
+  }
   if (scenario === 'text-only' || scenario === 'text-image' || scenario === 'planning-host-action') {
     if (args[args.indexOf('--tools') + 1] !== '' || !args.includes('--strict-mcp-config') || !args.includes('--setting-sources=')) process.exit(42)
     if (scenario === 'text-image' && (input.message.content.length !== 4 || input.message.content.slice(1).some(block => block.source?.type !== 'base64'
@@ -90,6 +97,14 @@ createInterface({ input: process.stdin }).on('line', line => {
       return
     }
     if (scenario === 'control') { send({ type: 'control_request', request_id: 'permission-control', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'controlled' } } }); return }
+    if (scenario === 'peer-standalone') {
+      const block = { type: 'text', text: '@backend 字段是什么？' }
+      for (const [id, content] of [['mixed', [block, { type: 'tool_use', name: 'Read' }]], ['thought', [{ type: 'thinking', thinking: block.text }]],
+        ['child', [block]], ['ok', [block]], ['ok', [block]]])
+        send({ type: 'assistant', session_id: 'native-cli', parent_tool_use_id: id === 'child' ? 'sub' : null, message: { id, content } })
+      send({ type: 'result', session_id: 'native-cli', subtype: 'success', structured_output: { state: 'ready', summary: block.text } })
+      return
+    }
     if (scenario === 'intermediate') {
       const text = '<agents-message>' + JSON.stringify({ action: 'emit_user_message', id: 'hello', reply_to_input_id: 'root', text: '你好。', completes_input: false }) + '</agents-message>'
       send({ type: 'assistant', session_id: 'native-cli', message: { id: 'hello-message', content: [{ type: 'thinking', thinking: text.replace('hello', 'private') }, { type: 'text', text }] } })

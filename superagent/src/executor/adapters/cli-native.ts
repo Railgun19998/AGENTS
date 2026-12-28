@@ -80,9 +80,11 @@ export class NativeCli implements Reasoner {
     const agy = this.runtime === 'antigravity_cli', model = configuration?.agent.model || configuration?.runtime.model
     const mode = session.permission_mode ?? 'ask', full = mode === 'full'
     const managed = session.investigation_tools
-    const canAsk = !agy && !configuration?.auxiliary_instruction
+    const answering = !agy && !!session.peer_answer
+    if (answering && (!session.resumed_thread || managed)) throw new Error('Claude 答疑缺少可核验的原会话，工具和用户提问未获准。')
+    const canAsk = !agy && !answering && !configuration?.auxiliary_instruction
       && (!!configuration?.ask_user || !textOnly && session.purpose !== 'master_readonly')
-    const offline = !managed && !textOnly && !agy && !full && !session.network_access && session.environment?.kind !== 'docker' ? claudeOfflinePolicy(session, canAsk) : undefined
+    const offline = !managed && !textOnly && !answering && !agy && !full && !session.network_access && session.environment?.kind !== 'docker' ? claudeOfflinePolicy(session, canAsk) : undefined
     input = attachmentText(input, configuration?.attachments)
     const agent = configuration?.agent
     const instructions = textOnly && configuration?.auxiliary_instruction ? configuration.auxiliary_instruction : [textOnly ? HOST_ACTION_TEXT_INSTRUCTIONS : executionInstructions(session),
@@ -102,7 +104,7 @@ export class NativeCli implements Reasoner {
     const masterTools = [...mcpTools, ...builtins]
     const textMode = canAsk || reads ? 'default' : 'dontAsk'
     const args = ['--print', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json', '--json-schema', JSON.stringify(schema),
-        ...textOnly || managed ? ['--tools', builtins.join(','), '--strict-mcp-config', '--mcp-config', JSON.stringify({ mcpServers: mcp ? { [investigationServer]: mcp.config } : {} }),
+        ...textOnly || managed || answering ? ['--tools', builtins.join(','), '--strict-mcp-config', '--mcp-config', JSON.stringify({ mcpServers: mcp ? { [investigationServer]: mcp.config } : {} }),
           ...mcp ? ['--allowedTools', ...mcpTools] : [], '--setting-sources=',
           '--settings', JSON.stringify({ disableAllHooks: true, autoMemoryEnabled: false,
             ...reads ? { permissions: { ask: reads.tools } } : {} }), '--no-chrome', '--disable-slash-commands', '--permission-mode', textMode] : offline ? offline.args : ['--permission-mode', full ? 'bypassPermissions' : session.read_only ? 'plan' : mode === 'auto' ? 'auto' : 'default',
@@ -119,7 +121,7 @@ export class NativeCli implements Reasoner {
     if (agent?.reasoning_effort) args.push('--effort', agent.reasoning_effort)
     const binary = session.environment?.kind === 'docker' ? 'claude' : this.options.binary || runtimeEntry(this.runtime, configuration?.runtime.path).path
     const environment = runtimeEnvironment(configuration?.proxy)
-    const env = offline || managed ? claudeOfflineEnvironment(environment) : environment
+    const env = offline || managed || answering ? claudeOfflineEnvironment(environment) : environment
     if (managed) env.ENABLE_TOOL_SEARCH = 'false'
     if (reads?.tools.includes('Bash')) {
       env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = '1'
@@ -127,7 +129,7 @@ export class NativeCli implements Reasoner {
     }
     let transferred = false
     try {
-      const lease = await useNativeRuntime(configuration, 'claude', [binary, this.options.prefix, instructions, offline?.source, !!observe, env, mcp?.config, managed?.identity, builtins],
+      const lease = await useNativeRuntime(configuration, 'claude', [binary, this.options.prefix, instructions, offline?.source, !!observe, env, mcp?.config, managed?.identity, builtins, answering],
         signal, session.resumed_thread, () => {
         const child = spawnEnvironment(binary, [...this.options.prefix ?? [], ...args],
           { cwd: session.directory, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env }, session.environment)
@@ -195,9 +197,9 @@ export class NativeCli implements Reasoner {
           if (session.purpose === 'master_readonly' && event.type === 'assistant' && event.message?.content?.some((block: any) =>
             block.type === 'tool_use' && ![...masterTools, 'StructuredOutput'].includes(block.name))) { fail('Claude 总控返回只读范围外工具，已停止。'); return }
           const allowedQuestion = (tool: unknown) => canAsk && !session.peer_answer && tool === 'AskUserQuestion'
-          if (textOnly && event.type === 'system' && event.subtype === 'init' && (event.permissionMode !== textMode || !Array.isArray(event.tools)
+          if ((textOnly || answering) && event.type === 'system' && event.subtype === 'init' && (event.permissionMode !== textMode || !Array.isArray(event.tools)
             || event.tools.some((tool: string) => tool !== 'StructuredOutput' && !allowedQuestion(tool)) || event.mcp_servers?.length)) { fail('Claude 未接受无工具文本策略。'); return }
-          if (textOnly && configuration?.auxiliary_instruction) {
+          if (answering || textOnly && configuration?.auxiliary_instruction) {
             if (event.type === 'system' && event.subtype === 'init') {
               if (initSeen || !Array.isArray(event.mcp_servers)) { fail('Claude 辅助文本策略回执无效。'); return }
               initSeen = true
@@ -206,14 +208,14 @@ export class NativeCli implements Reasoner {
               fail('Claude 未确认辅助文本调用的无工具策略。'); return
             }
           }
-          if (textOnly && (event.type === 'control_request' && !allowedQuestion(event.request?.tool_name)
+          if ((textOnly || answering) && (event.type === 'control_request' && !allowedQuestion(event.request?.tool_name)
             || event.type === 'assistant' && event.message?.content?.some((block: any) => block.type === 'tool_use' && block.name !== 'StructuredOutput' && !allowedQuestion(block.name)))) {
             fail('Claude 文本调用尝试使用业务工具，已阻止。'); return
           }
           if (event.type === 'assistant' && event.message?.content?.some((block: { type?: string; name?: string }) =>
             block.type === 'tool_use' && forbidden(block.name ?? ''))) { fail(prohibition + '，已停止调用。'); return }
           if (!offline && (managed || session.permission_mode) && event.type === 'system' && event.subtype === 'init') {
-            const expected = managed ? textMode : full ? 'bypassPermissions' : session.read_only ? 'plan' : mode === 'auto' ? 'auto' : 'default'
+            const expected = managed || answering ? textMode : full ? 'bypassPermissions' : session.read_only ? 'plan' : mode === 'auto' ? 'auto' : 'default'
             if (event.permissionMode !== expected) { fail('Claude 未接受所选工作流权限档位，未降级或扩大权限。'); return }
             policyConfirmed = true
             session.event('session.permissions', { mode, native_mode: expected })
@@ -246,10 +248,11 @@ export class NativeCli implements Reasoner {
               session.activity?.('running')
               observe?.({ thread_id: thread, turn_id: `${thread}:${randomUUID()}`, delivery: 'native', steer: async (text, attachments, context) => {
                 if (failure || signal.aborted || inputClosed) return { state: 'rejected', code: 'turn_ended', message: '原 Claude 输入轮次已结束。' }
-                const delivery = guidance.enqueue(text, attachments)
+                const delivery = guidance.enqueue(text, attachments, context)
                 if (delivery.state !== 'queued') return delivery
-                const item = guidance.take()[0]!, uuid = randomUUID(), images = attachmentImages(attachments)
-                if (context?.peer_question) item.peer_question = true
+                const item = guidance.take()[0]
+                if (!item) return delivery.confirmation!
+                const uuid = randomUUID(), images = attachmentImages(attachments)
                 const pending: PendingClaudeInput = { receipt: item }
                 pendingResults.set(uuid, pending); guidanceCount++
                 let timedOut = false
@@ -297,7 +300,10 @@ export class NativeCli implements Reasoner {
               const source = { thread_id: thread, message_id: event.message?.id }
               const blocks = event.message.content.filter((block: any) => block.type === 'text' && typeof block.text === 'string')
               const text = blocks.map((block: any) => visibleText(block.text, configuration, source)).join('')
-              if (text && progress.some(update => update.kind === 'progress') && !shownMessages.has(source.message_id)) {
+              const directed = configuration?.on_peer_text && text.trimStart().startsWith('@')
+              const standalone = blocks.length === 1 && event.message.content.length === 1
+                && event.session_id === thread && !event.parent_tool_use_id && source.message_id
+              if (text && (directed ? standalone : progress.some(update => update.kind === 'progress')) && !shownMessages.has(source.message_id)) {
                 if (source.message_id) shownMessages.add(source.message_id)
                 const reply = pendingReplies.values().next().value
                 if (reportAssistantText(configuration, !!reply, text, thread, source.message_id) === 'native_message' && reply)

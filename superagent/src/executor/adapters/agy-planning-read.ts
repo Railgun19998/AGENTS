@@ -7,6 +7,7 @@ import { isAbsolute, join, resolve, sep } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import type { NativeSession } from './native-session.ts'
 import { AgyProtocolLimit, mcpFrame } from './agy-tool-receipts.ts'
+import { ProbeDenied } from '../../cluster/planning-read-error.ts'
 
 const key = (path: string) => resolve(path).toLowerCase()
 type AgyReadScope = Pick<NativeSession, 'directory' | 'environment' | 'read_only' | 'peer_answer' |
@@ -43,6 +44,7 @@ export function canGuardAgyRead(session: AgyReadScope) {
 
 type Frame = Record<string, any>
 type Call = { args: Record<string, any>; state: 'started' | 'approved' | 'denied' | 'ended'
+  denial?: ProbeDenied; outcome?: 'completed' | 'failed' | 'cancelled'; verified?: boolean
   lock?: { close(): void; completed(output: string, byteOffset?: number): boolean } }
 const invalid = (): never => { throw new Error('AGY 原生读取未通过本轮单次授权校验。') }
 const terminal = new Set(['completed', 'failed', 'cancelled'])
@@ -63,13 +65,21 @@ export function agyPlanningReads(session: NativeSession, signal: AbortSignal) {
   const originals = session.read_paths?.slice()
   if (!approve && !(originals?.length && canAskForAgyRead(session))) return
   const calls = new Map<string, Call>()
-  function check(tool: Frame, rendered = false) {
+  let firstDenial: ProbeDenied | undefined
+  function live() {
     signal.throwIfAborted()
-    session.assertWork?.()
-    api?.assertScope?.()
-    const args = tool.rawInput
+    try { session.assertWork?.(); api?.assertScope?.() }
+    catch (error) { throw error instanceof ProbeDenied ? error : new ProbeDenied('authorization') }
+  }
+  function assertScope() {
+    live()
     if (session.investigation_tools !== api || (api?.nativeRead ?? session.agy_read) !== approve ||
-        !isDeepStrictEqual(session.read_paths, originals) || !canAskForAgyRead(session) || tool.name !== 'read_file' ||
+        !isDeepStrictEqual(session.read_paths, originals) || !canAskForAgyRead(session)) throw new ProbeDenied('authorization')
+  }
+  function check(tool: Frame, rendered = false) {
+    assertScope()
+    const args = tool.rawInput
+    if (tool.name !== 'read_file' ||
         tool.kind !== 'read' || mcpFrame(tool) || typeof tool.toolCallId !== 'string' || !tool.toolCallId.trim() ||
         !args || typeof args !== 'object' || Array.isArray(args) || typeof args.Path !== 'string' || !isAbsolute(args.Path) ||
         Object.keys(args).some(k => !['Path', 'StartLine', 'EndLine', 'ByteOffset'].includes(k)) ||
@@ -85,6 +95,30 @@ export function agyPlanningReads(session: NativeSession, signal: AbortSignal) {
   }
   return {
     owns(id: string) { return calls.has(id) },
+    denial(id: string) { return calls.get(id)?.denial },
+    assertScope,
+    // A cancelled sibling is not evidence. Require an actual failed receipt
+    // for the refused file and at least one verified read in this invocation.
+    canFinishPlan() {
+      const all = [...calls.values()]
+      return !!api?.nativeRead && firstDenial?.reason === 'sensitive' &&
+        all.some(c => c.verified) && all.every(c => {
+          if (c.state !== 'ended') return false
+          if (c.denial === firstDenial) return c.outcome === 'failed'
+          if (c.denial && c.denial.reason !== 'cancelled') return false
+          return c.outcome === 'completed' ? c.verified === true : c.outcome === 'failed' || c.outcome === 'cancelled'
+        })
+    },
+    summary() {
+      if (!firstDenial) return
+      const all = [...calls.values()]
+      const refused = all.filter(c => c.denial && c.denial.reason !== 'cancelled').length
+      const cancelled = all.filter(c => c.denial ? c.denial.reason === 'cancelled' : c.outcome === 'cancelled').length
+      const completed = all.filter(c => c.outcome === 'completed').length
+      const failed = all.length - completed - refused - cancelled
+      return { first: firstDenial, text: '原生读取共 ' + all.length + ' 次，完成 ' + completed + ' 次，拒绝 ' + refused +
+        ' 次，同轮取消 ' + cancelled + ' 次' + (failed ? '，另有 ' + failed + ' 次失败或无法确认' : '') + '。' }
+    },
     frame(tool: Frame) {
       const done = terminal.has(tool.status)
       let call = check(tool, done && tool.sessionUpdate === 'tool_call_update')
@@ -101,30 +135,36 @@ export function agyPlanningReads(session: NativeSession, signal: AbortSignal) {
           !done && (tool.rawOutput != null || tool.content?.length))) invalid()
       if (done) {
         call.state = 'ended'
+        call.outcome = tool.status
         try {
-          if (tool.status === 'completed' && call.lock) return call.lock.completed(tool.rawOutput, call.args.ByteOffset)
+          if (tool.status === 'completed' && call.lock) {
+            call.verified = call.lock.completed(tool.rawOutput, call.args.ByteOffset)
+            return call.verified
+          }
         } finally { call.lock?.close(); call.lock = undefined }
       }
     },
-    permit(tool: Frame) {
+    permit(tool: Frame, mode: 'once' | 'unavailable' | 'cancelled' = 'once') {
       const call = check(tool)
       if (!call || call.state !== 'started') return invalid()
       call.state = 'denied'
       const { Path, StartLine, EndLine } = call.args
       try {
+        if (mode === 'cancelled') throw new ProbeDenied('cancelled')
+        if (mode === 'unavailable') throw new ProbeDenied('authorization')
         // Exact archive inputs are already verified and locked by guardInputs.
         if (!originals?.includes(Path)) {
-          if (!approve || process.env.CLUSTER_INVESTIGATION_TOOLS === '0') return false
+          if (!approve || process.env.CLUSTER_INVESTIGATION_TOOLS === '0') throw new ProbeDenied('authorization')
           call.lock = approve(Path, StartLine ?? 1, EndLine)
         }
-        signal.throwIfAborted()
-        session.assertWork!()
-        api?.assertScope?.()
+        live()
         call.state = 'approved'
         return true
-      } catch {
+      } catch (error) {
         call.lock?.close()
         call.lock = undefined
+        call.denial = error instanceof ProbeDenied ? error : new ProbeDenied('unknown')
+        firstDenial ??= call.denial
         return false
       }
     },

@@ -55,7 +55,7 @@ it('compares the effective envelopes and falls back to plan scopes when no envel
 it('retains the raw gate, history and write scope data for comparison, including explicit no-write', () => {
   const before = step('A', { acceptance_items: [{ id: 'device', outcome: '验收' }] })
   const after = step('A', {
-    title: '交付', phase: '四', role: 'document_builder', agent_id: 'writer', depends_on: ['B'], duty: 'document',
+    title: '交付', phase: '四', role: 'document_builder', agent_id: 'writer', depends_on: ['B'],
     acceptance: '发布', exclusive_resources: ['device:test'], acceptance_items: [{ id: 'device', outcome: '验收', required_environment: 'device',
       defer: { condition: '借到真机', owner: 'verifier', due_step: 'ship' } }], requires_acceptance: ['other'], release_after_verification: ['B'],
     input_files: [{ path: 'input.txt', from_step: 'B' }], output_files: ['output.txt'], write_paths: [],

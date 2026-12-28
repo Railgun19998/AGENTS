@@ -56,7 +56,7 @@ import { attachmentRunKey, controlAttachmentRun, recoverAttachmentRuns, saveAtta
 import { closeOutputInput, recordAssistantFinal, recoverAssistantMessages } from './assistant-messages.ts'
 import { deliveryNotice, evidenceReviewNotice, noticeCategory } from './delivery-notice.ts'
 import { planningError, type PlanningDiagnostic } from './planning-error.ts'
-import { correctionProblem, isPlanCorrectionError, PLAN_CORRECTION_INSTRUCTION, rejectedPlan } from './plan-correction.ts'
+import { correctionProblem, isPlanCorrectionError, PLAN_CORRECTION_INSTRUCTION, preserveReservations, rejectedPlan } from './plan-correction.ts'
 import { bindFileChanges } from './file-changes.ts'
 import { PlanningProbe, PlanningProbeActionSchema } from './planning-probe.ts'
 import { PlanningWeb } from './planning-web.ts'
@@ -1927,6 +1927,7 @@ export class Orchestrator {
             revision_request: { base_hash: job.base_hash, reason: job.feedback || '修订主计划', links: [] }, ...(reply.output as object) }) : undefined
           const { revision_request, ...merged } = revised ?? { revision_request: undefined }
           const proposal = formalPlan(revised ? { ...merged, title: revised.title ?? group.title } : reply.output, settings, read, directory)
+          if (firstDiagnostic) preserveReservations(result.output, proposal.steps)
           const output = { ...proposal, ...(revision_request ? { revision_request } : {}) }
           phase = 'save'
           // A preflight failure must not leave a rejected proposal in memory or consume the job's idempotency key.

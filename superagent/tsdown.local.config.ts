@@ -28,7 +28,7 @@ const banner = (chunk: { name: string }) => ['local-host', 'local-ui'].includes(
 export default defineConfig([
   { entry: { 'local-host': 'src/app/local-host.ts', 'dsh-worker': 'src/executor/adapters/dsh-worker.ts', 'pdf-worker': 'src/cluster/pdf-worker.ts', 'document-worker': 'src/cluster/document-worker.ts' }, outDir, format: 'esm', fixedExtension: false, platform: 'node', target: 'es2024', dts: false, clean: true,
     hooks: hooks('host'), define: { __AGENTS_BUILD_VERSION__: JSON.stringify(version) }, outputOptions: { banner },
-    deps: { neverBundle: [/^@deepseek-ai\//, 'zod', 'koffi', 'proper-lockfile', 'pdfjs-dist', '@napi-rs/canvas', 'node-pty', 'exceljs', 'mammoth'] } },
+    deps: { alwaysBundle: [/^@lezer\//], neverBundle: [/^@deepseek-ai\//, 'zod', 'koffi', 'proper-lockfile', 'pdfjs-dist', '@napi-rs/canvas', 'node-pty', 'exceljs', 'mammoth'] } },
   { entry: { 'local-ui': 'src/client/local.tsx' }, outDir, format: 'esm', platform: 'browser', target: 'es2022', dts: false, clean: false,
     hooks: hooks('ui'), outputOptions: { banner, chunkFileNames: 'visual-[name]-[hash].js' },
     plugins: [raw], deps: { alwaysBundle: [/./] }, env: { NODE_ENV: 'production' } },

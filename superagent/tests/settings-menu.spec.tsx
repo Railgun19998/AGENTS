@@ -51,8 +51,8 @@ afterEach(() => {
 })
 
 it('filters by keywords, mounts one editor and preserves the search and focus on dismissal', async () => {
-  expect(element.querySelectorAll('[aria-haspopup="dialog"]')).toHaveLength(9)
-  expect(requests.join(' ')).not.toMatch(/qq-bot|auxiliary-settings|runtime-profiles|attachment-drafts/)
+  expect(element.querySelectorAll('[aria-haspopup="dialog"]')).toHaveLength(10)
+  expect(requests.join(' ')).not.toMatch(/qq-bot|auxiliary-settings|runtime-profiles|attachment-drafts|collaboration-settings/)
   const search = element.querySelector<HTMLInputElement>('input[type="search"]')!
   await input(search, '夜间')
   expect(element.querySelectorAll('.fc-setting')).toHaveLength(1)
@@ -72,7 +72,104 @@ it('filters by keywords, mounts one editor and preserves the search and focus on
   await escape()
   requests.length = 0
   await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
-  expect(requests.join(' ')).not.toMatch(/qq-bot|auxiliary-settings|runtime-profiles|attachment-drafts/)
+  expect(requests.join(' ')).not.toMatch(/qq-bot|auxiliary-settings|runtime-profiles|attachment-drafts|collaboration-settings/)
+})
+
+const collaboration = async () => (await host.request('GET', 'collaboration-settings')).body
+const defaultLimits = { version: 0, global_workers: 8, task_workers: 8, questions: 4, wait_seconds: 90, peer_slots: 4 }
+const field = (name: string) => dialog().querySelector<HTMLInputElement>('input[name="' + name + '"]')!
+
+it('loads internal settings on demand and keeps both simulations separate from saved limits and other settings', async () => {
+  const harness = await read(), auxiliary = (await host.request('GET', 'auxiliary-settings')).body
+  const search = element.querySelector<HTMLInputElement>('input[type="search"]')!
+  for (const word of ['提问', '问答', '并发', '等待', '内部设置']) {
+    await input(search, word)
+    expect(button('内部设置')).toBeTruthy()
+  }
+  expect(requests.join(' ')).not.toContain('collaboration-settings')
+  await click(button('内部设置'))
+  expect(requests.filter(path => path === 'GET collaboration-settings')).toHaveLength(1)
+  expect(dialog().textContent).toContain('可立即启动 5 个工作项')
+  await input(field('task_workers'), '2')
+  expect(dialog().textContent).toContain('可立即启动 2 个工作项')
+  const busy = () => dialog().querySelectorAll<HTMLInputElement>('input[type="range"]')[1]!
+  await input(busy(), '8')
+  expect(dialog().textContent).toContain('可立即启动 0 个工作项')
+  await click(button('重置试算'))
+  expect(busy().value).toBe('3')
+  await click(byText('成员问答'))
+  expect(dialog().textContent).toContain('可以立即提问')
+  await input(busy(), '4')
+  expect(dialog().textContent).toContain('新问题需要排队')
+  await input(field('questions'), '1')
+  expect(dialog().textContent).toContain('本次提问额度已用完')
+  await click(button('减少每次执行最多提问'))
+  expect(dialog().textContent).toContain('已关闭主动提问')
+  await click(button('增加单问等待时间'))
+  await input(field('peer_slots'), '1')
+  expect(await collaboration()).toEqual(defaultLimits)
+  expect(requests.filter(path => !path.startsWith('GET'))).toEqual([])
+  await click(byText('保存设置'))
+  const saved = { ...defaultLimits, version: 1, task_workers: 2, questions: 0, wait_seconds: 91, peer_slots: 1 }
+  expect(await collaboration()).toEqual(saved)
+  expect(byText('保存设置').disabled).toBe(true)
+  await click(byText('恢复默认'))
+  expect(field('task_workers').value).toBe('8')
+  expect(await collaboration()).toEqual(saved)
+  await click(byText('撤销修改'))
+  expect(field('questions').value).toBe('0')
+  await click(byText('恢复默认'))
+  await click(byText('保存设置'))
+  expect(await collaboration()).toEqual({ ...defaultLimits, version: 2 })
+  await escape()
+  expect(document.activeElement).toBe(button('内部设置'))
+  requests.length = 0
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+  expect(requests.join(' ')).not.toContain('collaboration-settings')
+  expect(await read()).toEqual(harness)
+  expect((await host.request('GET', 'auxiliary-settings')).body).toEqual(auxiliary)
+})
+
+it('validates the draft in place, guards dismissal and keeps a conflicting edit until the user reloads', async () => {
+  const entry = button('内部设置')
+  await click(entry)
+  for (const [key, min, max] of [['global_workers', 1, 8], ['task_workers', 1, 8], ['questions', 0, 8],
+    ['wait_seconds', 15, 180], ['peer_slots', 1, 8]] as const) {
+    const control = field(key)
+    expect([control.min, control.max]).toEqual([String(min), String(max)])
+    for (const value of ['', '1.5', String(min - 1), String(max + 1)]) {
+      await input(control, value)
+      expect(control.getAttribute('aria-invalid')).toBe('true')
+      expect(dialog().textContent).toContain('请输入 ' + min + ' 至 ' + max + ' 的整数。')
+      expect(dialog().textContent).toContain('等待有效设置')
+      expect(byText('保存设置').disabled).toBe(true)
+    }
+    await input(control, String(min))
+    expect(control.getAttribute('aria-invalid')).toBe('false')
+  }
+  await escape()
+  await click(byText('继续编辑'))
+  expect(field('wait_seconds').value).toBe('15')
+  const newer = await host.request('PUT', 'collaboration-settings', { ...defaultLimits, wait_seconds: 180 },
+    { 'idempotency-key': crypto.randomUUID() })
+  expect(newer.body.version).toBe(1)
+  await click(byText('保存设置'))
+  expect(field('wait_seconds').value).toBe('15')
+  expect(byText('保存设置').disabled).toBe(true)
+  expect(dialog().textContent).toContain('加载最新值将放弃本地草稿')
+  await click(byText('加载最新值'))
+  expect(field('wait_seconds').value).toBe('180')
+  expect(button('增加单问等待时间').disabled).toBe(true)
+  await input(field('global_workers'), '4')
+  await host.request('PUT', 'collaboration-settings', { ...newer.body, global_workers: 3 }, { 'idempotency-key': crypto.randomUUID() })
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+  expect(field('global_workers').value).toBe('4')
+  expect(byText('保存设置').disabled).toBe(true)
+  await escape()
+  await click(byText('放弃修改'))
+  await click(entry)
+  expect(field('global_workers').value).toBe('3')
+  expect(requests.filter(path => path === 'PUT collaboration-settings')).toHaveLength(1)
 })
 
 it('edits residency independently, accepts zero and restores the built-in defaults', async () => {

@@ -109,7 +109,7 @@ async function waitUntil(test, planning = false) {
 }
 const files = { discount: 'discount.mjs', shipping: 'shipping.mjs', checkout: 'checkout.mjs', readme: 'README.md', coupon: 'coupon.mjs' }
 const goal = '隔离合成购物结算器。原生工具 native，max_workers=2，network_access=' + agy +
-  '，external_data 固定填“仅合成内容”。只在本项目用纯 JavaScript ES 模块，具名导出，无安装、联网检索、外发或委派。仅以下五项，严格使用给定步骤 ID 和内置 agent_id，省略 duty。每项制作只声明指定的一个相对文件为 output_files 和 write_paths。' +
+  '，external_data 固定填“仅合成内容”。只在本项目用纯 JavaScript ES 模块，具名导出，无安装、联网检索、外发或委派。仅以下五项，严格使用给定步骤 ID 和内置 agent_id。每项制作只声明指定的一个相对文件为 output_files 和 write_paths。' +
   '同一 executor 并行制作 discount 写 discount.mjs 函数 discount(n) 返回整数金额减1最低0，shipping 写 shipping.mjs 函数 shipping(n) 满100免运费否则6，互不依赖。' +
   '然后 checkout 由 executor 依赖前两项，写 checkout.mjs 导出 checkout(n) 返回 discount(n)+shipping(n)，直接导入两模块，不硬编码运费。' +
   'readme 由 document_builder 依赖前三项写 README.md 列出规则和示例，首版必须实际通过中间消息 @shipping 询问门槛并取得原会话答复。' +

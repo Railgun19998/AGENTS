@@ -48,7 +48,7 @@ export function apiSearch(ctx: Context, root: string, project: (path: string) =>
       try {
         if (path.length > 512) throw new Error()
         if (name === 'glob' && structuredInput(path)) probe.checkNativePath(file)
-        else source = probe.apiText(file)
+        else source = probe.apiText(file, 'search')
       } catch {
         probe.checkRoot()
         if (position.sha256) throw new Error('project_version_changed: 续查文件已变化或不可读。')
@@ -61,7 +61,7 @@ export function apiSearch(ctx: Context, root: string, project: (path: string) =>
         const start = position.line
         const lines = (await run(['--line-number', '--column', '--no-filename', '--max-columns=300', '--max-columns-preview',
           '--max-count=100', '--regexp=' + args.pattern, '--', '-'], source.text.slice(position.offset))).split('\n').filter(Boolean)
-        if (probe.apiText(file).sha256 !== source.sha256) throw new Error('project_version_changed: 检索期间文件已变化。')
+        if (probe.apiText(file, 'search').sha256 !== source.sha256) throw new Error('project_version_changed: 检索期间文件已变化。')
         for (const line of lines) {
           const match = /^(\d+):(\d+):/.exec(line)
           if (!match) throw new Error('检索协议无效，无法确认命中位置。')

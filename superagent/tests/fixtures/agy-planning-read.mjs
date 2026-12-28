@@ -33,6 +33,7 @@ const doubleLimit = scenario.startsWith('parallel-double-')
 const noFinal = scenario === 'no-final' || scenario.startsWith('parallel-limit-')
 const path = scenario === 'outside' ? external : join(project, long ? 'guide.txt' :
   ({ secret: 'notes.txt', 'failed-location': 'notes.txt', 'denied-completion': 'notes.txt',
+    'dynamic-python': 'request.py', binary: 'bytes.txt', missing: 'gone.txt', 'denied-batch': 'notes.txt',
     'boundary-secret': 'notes.txt', hardlink: 'alias.txt', linked: 'linked/outside.txt' })[scenario] ?? 'entry.txt')
 const location = path => [{ path: '/' + path.replaceAll('\\', '/') }]
 function read(toolCallId, Path, StartLine, EndLine) {
@@ -43,7 +44,17 @@ const tool = read('read-1', path, long ? 1 : 2, long ? 200 : scenario === 'too-m
 const unexpected = { name: 'run_command', kind: 'execute', toolCallId: 'command-1',
   rawInput: { CommandLine: "Get-Content -LiteralPath '" + path + "'", WaitMsBeforeAsync: 1000, toolSummary: 'read sample' } }
 const calls = [tool]
-if (scenario.startsWith('parallel')) calls.push(read('read-2', join(project, 'entry.txt'), 2, 2))
+const sensitivePlan = scenario.startsWith('sensitive-plan-')
+if (sensitivePlan) {
+  // 18 completed, three interrupted siblings, one content refusal and one
+  // pending permission cancelled by the host in the same group.
+  for (let i = 2; i <= 23; i++)
+    calls.push(read('read-' + i, i === 22 ? join(project, 'notes.txt') : path, 2, 2))
+}
+if (scenario === 'mixed-python') {
+  for (let i=2; i<=18; i++) calls.push(read('read-' + i, i===14 ? join(project,'request.py') : path, 2, 2))
+}
+if (scenario.startsWith('parallel') || scenario === 'denied-batch') calls.push(read('read-2', join(project, 'entry.txt'), 2, 2))
 if (scenario === 'million') {
   calls.length = 0
   for (let i=0; i<15; i++) calls.push(read('read-' + (i+1), path, i*300+1, (i+1)*300))
@@ -53,7 +64,8 @@ if (scenario === 'budget') for (let i=2;i<=9;i++) calls.push(read('read-'+i,path
 if (scenario === 'bad-args') tool.rawInput.StartLine = 1.5
 const permits = new Map()
 const excess = ['chapter-a.txt', 'chapter-b.txt'].map((name, i) => read('read-' + (3 + i), join(project, name), 1, 80))
-const choices = [{ optionId: 'always', kind: 'allow_always' }, { optionId: 'reject', kind: 'reject_once' }]
+const choices = [{ optionId: 'always', kind: 'allow_always' }]
+if (scenario !== 'sensitive-plan-no-reject') choices.push({ optionId: 'reject', kind: 'reject_once' })
 if (scenario !== 'no-once') choices.push({ optionId: 'once', kind: 'allow_once' })
 let prompt
 function permission(id, toolCall) {
@@ -66,6 +78,7 @@ function begin(group, offset) {
     update({ sessionUpdate: 'tool_call_update', toolCallId: call.toolCallId, status: 'pending' })
   }
   for (const [i, call] of group.entries()) {
+    if (scenario === 'mixed-python' && i >= 14) continue
     if (scenario === 'no-permission') {
       complete(call, 'forged text')
       finish('read-completed')
@@ -74,6 +87,7 @@ function begin(group, offset) {
     const toolCall = { ...call, status: 'pending' }
     if (scenario === 'changed-input') toolCall.rawInput = { ...call.rawInput, Path: external }
     if (scenario === 'changed-location') toolCall.locations = [{ path: external }]
+    if (scenario === 'sensitive-plan-stale' && i === 21) proposal(false)
     permission(offset + i, toolCall)
   }
 }
@@ -86,6 +100,15 @@ function failed(call) {
 function finish(marker) {
   update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify({ marker }) } })
   send({ id: prompt, result: { stopReason: 'end_turn' } })
+}
+function proposal(end = true) {
+  const step = { id: 'inspect', role: 'analyst', agent_id: 'analyst', title: '核查可用资料', acceptance: '整理可核实范围',
+    depends_on: [], references: [], reuse_artifact_ids: [], input_files: [], output_files: [], write_paths: [] }
+  const response = { title: '核对资料', goal: '核对可用资料', constraints: ['被拒文件未读取'], deliverables: ['核查结论'],
+    approach: '只使用已核实的资料', steps: [step], blocks: [], execution: { runtime: 'agent_profiles',
+      working_directory: project, tools: ['native'], network_access: false, external_data: '无', max_workers: 1 } }
+  update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify({ response }) } })
+  if (end) send({ id: prompt, result: { stopReason: 'end_turn', usage: { totalTokens: 30, outputTokens: 8 } } })
 }
 function complete(call, text) {
   update({ sessionUpdate: 'tool_call_update', toolCallId: call.toolCallId, status: 'completed',
@@ -116,6 +139,27 @@ for await (const line of createInterface({ input: process.stdin })) {
         pid: process.pid, id, session: params.sessionId, original: text.includes('inspect-project-fixture-092'),
         forbidsTools: text.includes('禁止') && text.includes('工具'), includesBody: /教材教材|PRIVATE-LINE-27|文{20}/.test(text),
       }) + '\n')
+      if (sensitivePlan && prior !== undefined) {
+        assert.equal(params.prompt.length, 1)
+        assert.equal(params.prompt[0].type, 'text')
+        assert.ok(!text.includes(project) && !text.includes('notes.txt') && !text.includes('CONFIDENTIAL-MARKER'))
+        if (scenario === 'sensitive-plan-progress') {
+          for (let i = 0; i < 7; i++) {
+            await new Promise(resolve => setTimeout(resolve, 100))
+            update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'progress' } })
+          }
+          proposal()
+        } else if (scenario === 'sensitive-plan-tool') permission(150, { ...read('read-24', path, 2, 2), status: 'pending' })
+        else if (scenario === 'sensitive-plan-question') send({ id: 150, method: 'elicitation/create', params: { sessionId } })
+        else if (scenario === 'sensitive-plan-frame') begin([read('read-24', path, 2, 2)], 150)
+        else if (scenario === 'sensitive-plan-action') {
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '{"response":{"action":"read_memory"}}' } })
+          send({ id: prompt, result: { stopReason: 'end_turn' } })
+        } else if (scenario === 'sensitive-plan-empty') send({ id: prompt, result: { stopReason: 'end_turn' } })
+        else if (scenario === 'sensitive-plan-mismatch') send({ id: prompt, result: { sessionId: 'different', stopReason: 'end_turn' } })
+        else proposal()
+        continue
+      }
       assert.equal(prior, undefined, 'host unexpectedly sent a second prompt')
       if (scenario === 'unexpected-command-approval') permission(99, { ...unexpected, status: 'pending' })
       else if (scenario === 'unexpected-command-receipt')
@@ -161,7 +205,21 @@ for await (const line of createInterface({ input: process.stdin })) {
         else finish('read-completed')
         continue
       }
-      if (permits.size !== calls.length) continue
+      if (permits.size !== (scenario === 'mixed-python' ? 14 : calls.length)) continue
+      if (sensitivePlan) {
+        const refusal = scenario === 'sensitive-plan-no-reject' ? undefined : 'reject'
+        assert.deepEqual([...permits.values()], [...Array(21).fill('once'), refusal, refusal])
+        for (const c of calls.slice(0,18))
+          complete(c, scenario === 'sensitive-plan-forged' ? 'unverified' : readFileSync(c.rawInput.Path,'utf8').split('\n')[1])
+        for (const c of calls.slice(18,21)) failed(c)
+        failed(calls[22])
+        if (scenario === 'sensitive-plan-cancelled') update({ sessionUpdate: 'tool_call_update', toolCallId: calls[21].toolCallId, status: 'cancelled' })
+        else if (scenario !== 'sensitive-plan-missing' && scenario !== 'sensitive-plan-late') failed(calls[21])
+        if (scenario === 'sensitive-plan-direct') proposal()
+        else send({ id: prompt, result: { stopReason: 'end_turn', usage: { totalTokens: 50, outputTokens: 6 } } })
+        if (scenario === 'sensitive-plan-late') failed(calls[21])
+        continue
+      }
       if (scenario==='disconnect') process.exit(42)
       if (scenario==='cancel-approved' || scenario==='revoke-approved') {
         await new Promise(resolve => setTimeout(resolve,80))
@@ -173,6 +231,11 @@ for await (const line of createInterface({ input: process.stdin })) {
         // The second request can finish before the first in the same model step.
         for (const call of calls.toReversed()) {
           const { Path, StartLine, EndLine } = call.rawInput
+          if (scenario === 'mixed-python' && !permits.has(call)) {
+            update({ sessionUpdate: 'tool_call_update', toolCallId: call.toolCallId, status: 'cancelled',
+              locations: location(Path), rawOutput: 'Aborted group: '+Path })
+            continue
+          }
           if (permits.get(call) !== 'once') {
             if (scenario === 'denied-completion') complete(call, 'forged text')
             else failed(call)

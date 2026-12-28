@@ -295,7 +295,7 @@ it.each(['single_worker', 'multiple_workers', 'parallel_workers', 'peer_followup
   const steps = names.map((title, i) => ({ ...production('s' + i), title }))
   if (peer) steps.push({ ...production('guide'), title: '编写文档', role: 'document_builder', depends_on: ['s0'] })
   else if (scenario === 'multiple_workers') steps[1]!.role = 'analyst'
-  let answers = 0, questions = 0, failedLoads = 0, peak = 0, active = 0
+  let answers = 0, questions = 0, failedLoads = 0, peak = 0, active = 0, offered = 0
   const gate = Promise.withResolvers<void>()
   const h = deliveryHost({ async run(role, raw, schema, signal, config, session) {
     const body = JSON.parse(raw), thread_id = session!.resumed_thread ?? crypto.randomUUID(), turn_id = crypto.randomUUID()
@@ -313,7 +313,14 @@ it.each(['single_worker', 'multiple_workers', 'parallel_workers', 'peer_followup
       load.capture(answers++ ? 'passive_followup' : 'passive_answer', raw, schema, config?.context_protocol)
       return reply({ answer: '沿用当前项目配置' })
     }
+    const protocol = config?.context_protocol ?? ''
+    const enabled = protocol.includes(peerProtocol)
+    if (enabled) {
+      offered++
+      expect(protocol).toMatch(/4问.*90秒/)
+    }
     if (role === 'document_builder') {
+      expect(enabled).toBe(true)
       load.capture(!questions ? 'active_question' : questions === 1 ? 'receive_answer' : 'receive_followup', raw, schema, config?.context_protocol)
       if (!questions) { questions++; return reply({ message: '@制作成果 默认地址在哪配置？' }) }
       if (scenario === 'peer_missing_session') expect(body.peer_note).toBe(unavailable)
@@ -322,10 +329,11 @@ it.each(['single_worker', 'multiple_workers', 'parallel_workers', 'peer_followup
         if (questions === 1) { questions++; return reply({ message: '@制作成果 离线场景也用该配置吗？' }) }
       }
     } else {
-      expect(config?.context_protocol ?? '').not.toContain(peerProtocol)
+      if (scenario === 'single_worker' || peer) expect(enabled).toBe(false)
+      if (scenario === 'multiple_workers') expect(enabled).toBe(body.work_item.id !== 's0')
       expect(JSON.stringify(schema)).not.toMatch(/ask_agent|reply_agent|wait_agents|responsible_artifact_id|retained_check_ids/)
       expect(body.peer_agents).toBeUndefined()
-      load.capture('no_communication', raw, schema, config?.context_protocol)
+      load.capture(enabled ? 'available_peer' : 'no_communication', raw, schema, config?.context_protocol)
       peak = Math.max(peak, ++active)
       if (parallel) {
         if (active === 3) gate.resolve()
@@ -345,7 +353,7 @@ it.each(['single_worker', 'multiple_workers', 'parallel_workers', 'peer_followup
     expect(peak).toBe(parallel ? 3 : 1)
     expect(answers).toBe(scenario === 'peer_followup' ? 2 : 0)
     expect(failedLoads).toBe(scenario === 'peer_missing_session' ? 1 : 0)
-    load.finish({ peak, failed_loads: failedLoads, active_instruction_utf8_bytes: peer ? Buffer.byteLength(peerProtocol) : 0 })
+    load.finish({ peak, failed_loads: failedLoads, offered, active_instruction_utf8_bytes: offered ? Buffer.byteLength(peerProtocol) : 0 })
   } finally { gate.resolve(); await h.close() }
 }, 15000)
 

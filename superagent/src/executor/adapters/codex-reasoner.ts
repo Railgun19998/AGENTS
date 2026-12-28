@@ -43,7 +43,7 @@ export interface LiveTurn {
   delivery?: 'native' | 'next_step' | 'next_turn'
   /** Host-only attachment bookkeeping. Never serialize this context into a native prompt. */
   steer(text: string, attachments?: import('../../cluster/attachment-model.ts').ModelAttachment[],
-    context?: { input_id?: string; original: string; peer_question?: true }): Promise<SteeringDelivery>
+    context?: { input_id?: string; original: string; peer_question?: true; peer_check?: () => void }): Promise<SteeringDelivery>
 }
 export interface Reasoner {
   readonly supportsSteering?: boolean
@@ -161,7 +161,7 @@ export class CodexReasoner implements Reasoner {
       tools.dynamicTools, session?.no_subagents, session?.formal_worker, noIntegrations, !!ask]
     const resumed = session?.resumed_thread ?? configuration?.text_session?.id
     if (isolated && !session?.read_only) throw new Error('隔离调查仅限原生只读线程。')
-    const lease = await useNativeRuntime(configuration, 'codex', identity, signal, resumed, () => {
+    const acquire = () => useNativeRuntime(configuration, 'codex', identity, signal, resumed, () => {
       const env = { ...runtimeEnvironment(configuration?.proxy) }
       if (isolated || !session) {
         env.GIT_ALLOW_PROTOCOL = ''
@@ -171,11 +171,20 @@ export class CodexReasoner implements Reasoner {
         ...tools.command && !configuredSandbox ? ['-c', 'windows.sandbox=unelevated'] : [],
         '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false', '-c', 'features.multi_agent_v2_dynamic_tools=false',
         '-c', 'features.default_mode_request_user_input=' + !!ask,
-        ...noIntegrations ? ['-c', 'features.plugins=false', '-c', 'features.remote_plugin=false', '-c', 'features.apps=false'] : [],
-        ...session && !isolated ? [] : ['-c', 'features.hooks=false', '-c', 'notify=[]']],
+        ...noIntegrations || session?.peer_answer ? ['-c', 'features.plugins=false', '-c', 'features.remote_plugin=false', '-c', 'features.apps=false'] : [],
+        ...session && !isolated && !session.peer_answer ? [] : ['-c', 'features.hooks=false', '-c', 'notify=[]']],
         { cwd: hostDirectory, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env }, environment)
-      return Object.assign(new ResidentCli(child, undefined, !environment || environment.kind === 'local'), { started: undefined as any })
+      return Object.assign(new ResidentCli(child, undefined, !environment || environment.kind === 'local'), {
+        started: undefined as any, answerOnly: !!session?.peer_answer, hasIntegrations: false,
+      })
     })
+    let lease = await acquire()
+    // A turn sandbox cannot revoke MCP, plugins or hooks inherited by a process.
+    // Keep ordinary residents, but reload this same thread if the process policy conflicts.
+    if (lease.warm && (session?.peer_answer ? lease.resource.hasIntegrations : lease.resource.answerOnly)) {
+      await lease.release()
+      lease = await acquire()
+    }
     if (isolated && resumed && !lease.warm) {
       // The pool may have evicted this ephemeral thread after the host computed its delta.
       // No handshake, request or input was sent. Require a fresh, complete context.
@@ -195,12 +204,14 @@ export class CodexReasoner implements Reasoner {
     const progressMessages = new Set<string>()
     const startedBeforeAck = new Set<string>()
     let pendingGuidanceReplies = 0
-    const commentary = (item: any, text: string) => {
+    const commentary = (item: any, text: string, current = false) => {
       if (progressMessages.has(item.id)) return
       progressMessages.add(item.id)
       const guided = pendingGuidanceReplies > 0 && item.phase === 'commentary' && !startedBeforeAck.has(item.id)
       startedBeforeAck.delete(item.id)
-      if (reportAssistantText(configuration, guided, text, threadId, item.id) === 'native_message')
+      const source = configuration?.on_peer_text && (!current || item.phase !== 'commentary' || !item.id)
+        ? { ...configuration, on_peer_text: undefined } : configuration
+      if (reportAssistantText(source, guided, text, threadId, item.id) === 'native_message')
         pendingGuidanceReplies = Math.max(0, pendingGuidanceReplies - 1)
     }
     const pending = new Map<number, { method: string; resolve: (value: any) => void; reject: (error: Error) => void }>()
@@ -385,6 +396,9 @@ export class CodexReasoner implements Reasoner {
         failure(session?.formal_worker ? '工作项禁止原生子 Agent 委派，已停止调用。'
           : 'Codex 返回了未经授权的子运行事件，已停止调用。'); return
       }
+      if (session?.peer_answer && items.some(item => ['mcpToolCall', 'fileChange', 'webSearch', 'dynamicToolCall'].includes(item?.type))) {
+        failure('答疑出现未授权的工具操作，已停止本轮。'); return
+      }
       if (isolated && items.some(item => !['userMessage', 'agentMessage', 'reasoning', 'plan', 'contextCompaction'].includes(item?.type)
         && !(item?.type === 'dynamicToolCall' && item.namespace == null && tools.names.has(item.tool)))) {
         failure('Codex 隔离调查出现未获授权的工具事件。'); return
@@ -418,7 +432,7 @@ export class CodexReasoner implements Reasoner {
         if (message.method === 'item/completed' && params.item?.type === 'agentMessage') {
           const text = visible.get(params.item.id)?.finish() ?? visibleText(params.item.text, configuration, { thread_id: threadId, message_id: params.item.id })
           if (!params.item.phase || params.item.phase === 'final_answer') messages.set(params.item.id, text)
-          else commentary(params.item, text)
+          else commentary(params.item, text, !!turnId && params.turnId === turnId)
         }
       } catch { failure('Codex 中间输出协议无效或无法保存。'); return }
       if (message.method === 'turn/completed') {
@@ -476,14 +490,19 @@ export class CodexReasoner implements Reasoner {
       const settings = lease.warm || isolated ? {} : await rpc('config/read', { includeLayers: false, cwd: directory })
       const mcp = Object.fromEntries(Object.keys(settings.config?.mcp_servers ?? {}).map(name => [name, { enabled: false }]))
       const plugins = Object.fromEntries(Object.keys(settings.config?.plugins ?? {}).map(name => [name, { enabled: false }]))
+      if (!lease.warm && session?.formal_worker && !session.peer_answer) {
+        const config = settings.config ?? {}
+        conn.hasIntegrations = !!(config.hooks || config.features?.hooks || config.notify?.length ||
+          !noIntegrations && (Object.keys(mcp).length || Object.keys(plugins).length || config.features?.apps))
+      }
       const instructions = [agentInstructions(role, configuration),
         (ask || askIsolated) && '需要用户选择时可调用 request_user_input。同伴答疑期间禁止提问。答复仅用于澄清，不能替代授权。'].filter(Boolean).join('\n')
       const model = agent?.model || configuration?.runtime.model
       // MCP/plugin servers run outside the command sandbox. An offline/read-only grant cannot authorize those integrations.
-      const nativeConfig = session && noIntegrations ? {
+      const nativeConfig = session && (noIntegrations || session.peer_answer) ? {
         mcp_servers: mcp, plugins: { ...plugins, _default: { enabled: false } }, features: { apps: false },
-        ...!session.network_access ? { web_search: 'disabled' } : session.purpose === 'master_readonly' ? { web_search: 'live' } : {},
-        ...session.purpose === 'master_readonly' ? { notify: [], features: { apps: false, hooks: false, apply_patch_freeform: false, multi_agent: false } } : {},
+        ...!session.network_access || session.peer_answer ? { web_search: 'disabled' } : session.purpose === 'master_readonly' ? { web_search: 'live' } : {},
+        ...session.purpose === 'master_readonly' || session.peer_answer ? { notify: [], features: { apps: false, hooks: false, apply_patch_freeform: false, multi_agent: false } } : {},
       } : undefined
       const full = !isolated && session?.permission_mode === 'full'
       const reviewer = !isolated && session?.permission_mode === 'auto' ? 'auto_review' : 'user'
@@ -549,7 +568,9 @@ export class CodexReasoner implements Reasoner {
       session?.submission?.('sending')
       const turn = await rpc('turn/start', { threadId, input: [{ type: 'text', text: input, text_elements: [] },
         ...images.map(file => ({ type: 'image', url: imageUrl(file) }))], outputSchema: codexChatSchema(schema),
-        approvalPolicy: policy, approvalsReviewer: reviewer, sandboxPolicy: nativePolicy, ...speed,
+        // Resume the reviewed thread, then narrow this answer turn only.
+        approvalPolicy: session?.peer_answer ? 'never' : policy, approvalsReviewer: reviewer,
+        sandboxPolicy: session?.peer_answer ? { type: 'readOnly', networkAccess: false } : nativePolicy, ...speed,
         ...(agent?.reasoning_effort ? { effort: agent.reasoning_effort } : {}) })
       turnId = turn.turn.id
       if (turnId) { session?.submission?.('accepted'); session?.activity?.('running') }
@@ -559,6 +580,7 @@ export class CodexReasoner implements Reasoner {
       session?.event('session.turn', { thread_id: threadId, turn_id: turnId })
       if (!terminal && !signal.aborted) observe?.({ thread_id: threadId, turn_id: turnId, steer: async (text, attachments, context) => {
         if (terminal || signal.aborted) return { state: 'rejected', code: 'turn_ended', message: '目标轮次已结束或取消，未发送。' }
+        context?.peer_check?.()
         const expectedTurnId = turnId
         const matches = (value: any) => value?.turnId === expectedTurnId && (value.threadId === undefined || value.threadId === threadId)
         const unknown: SteeringAck = { state: 'unknown', code: 'receipt_lost', message: '未收到运行时确认，接收结果未知；没有自动重发。' }

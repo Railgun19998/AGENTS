@@ -3,10 +3,44 @@ import { z } from 'zod'
 import { OutputFormat, OutputFormatError, formattedRun } from '../src/executor/adapters/output-format.ts'
 import { VisualBlocksSchema } from '../src/cluster/visual-model.ts'
 import { codexChatSchema } from '../src/executor/adapters/codex-chat-schema.ts'
+import { FormalOutputSchema, MeetingPlanSchema, RevisionOutputSchema } from '../src/cluster/schema.ts'
 
 const schema = z.toJSONSchema(z.object({ state: z.enum(['ready', 'blocked', 'failed']), summary: z.string(), blocks: VisualBlocksSchema }).strict())
 const report = { state: 'ready', summary: '已检查', blocks: [{ type: 'chart', chart_type: 'bar', title: '实测', labels: ['零值', '未测试'], series: [{ name: '强度', values: [0, null] }] }] }
 const receipt = (output: unknown) => ({ output, thread_id: 'original-thread', turn_id: 'original-turn' })
+
+it('applies the actual Unicode resource pattern inside references, wrapping and correction without changing the wire schema', () => {
+  const item = z.toJSONSchema(FormalOutputSchema.shape.steps.element.shape.exclusive_resources.unwrap().element)
+  const root = { type: 'object', properties: { response: { anyOf: [{ type: 'array', items: { $ref: '#/$defs/key' } }, { type: 'null' }] } },
+    required: ['response'], $defs: { key: item }, additionalProperties: false }
+  const before = structuredClone(root), format = new OutputFormat(root)
+  const response = ['db:课程_2.0', 'device:android-emulator', 'port:1', 'port:65535', 'device:𐐀']
+  expect(format.read({ response: JSON.stringify(response) })).toEqual({ response })
+  for (const key of ['device:{L}', 'db:', 'device:x/y', 'port:0', 'port:65536'])
+    expect(() => format.read({ response: [key] })).toThrow(OutputFormatError)
+  for (const changed of [[], response.slice(1), response.map(k => k.replace('课程', '学生'))])
+    expect(() => format.preserve({ response, extra: 1 }, { response: changed })).toThrow(OutputFormatError)
+  expect(root).toEqual(before)
+})
+
+it('accepts 19 formal steps with six device locks on the first submission including meeting and revision forms', async () => {
+  const steps = Array.from({ length: 19 }, (_, i) => {
+    const role = [7, 17].includes(i) ? 'document_builder' : 'executor'
+    return { id: 's' + i, title: 'Step ' + i, role, agent_id: role, acceptance: '检查', depends_on: i ? ['s' + (i - 1)] : [],
+      references: [], reuse_artifact_ids: [], input_files: [], output_files: [], write_paths: [],
+      exclusive_resources: i % 3 === 1 ? ['device:android-emulator'] : [] }
+  })
+  const plan = { title: '项目', goal: '检查', approach: '按顺序', constraints: [], deliverables: ['结果'], steps,
+    execution: { working_directory: 'C:/projects/demo', runtime: 'agent_profiles', tools: ['native-read-only'], network_access: false, external_data: '无', max_workers: 6 } }
+  const correct = vi.fn()
+  for (const [type, value] of [[FormalOutputSchema, { ...plan, blocks: [] }], [MeetingPlanSchema, plan],
+    [RevisionOutputSchema, { revision_request: { reason: '设备' }, steps }]] as const) {
+    const wire = z.toJSONSchema(type)
+    const result = await formattedRun(wire, new AbortController().signal, 5000, undefined, undefined, async () => receipt(value), correct)
+    expect(type.parse(result.output).steps.flatMap(s => s.exclusive_resources)).toEqual(Array(6).fill('device:android-emulator'))
+  }
+  expect(correct).not.toHaveBeenCalled()
+})
 
 it('normalizes whole JSON fences and encoded object/array fields before requesting a model', async () => {
   const correct = vi.fn()

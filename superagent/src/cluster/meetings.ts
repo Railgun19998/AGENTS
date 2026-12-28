@@ -2,13 +2,14 @@
 import { contextPlan, executionTeam, formalPlan, PLAN_BUSINESS_INSTRUCTIONS } from './formal-plan.ts'
 import { boundBase, mergeRevision, revisionScope } from './plan-revision.ts'
 import { MeetingPlanSchema, RevisionOutputSchema } from './schema.ts'
-import { correctionProblem, displayIssue, isDeltaConflict, isPlanCorrectionError, parsePlanInput, planError, PLAN_CORRECTION_INSTRUCTION, rejectedPlan } from './plan-correction.ts'
+import { correctionProblem, displayIssue, isDeltaConflict, isPlanCorrectionError, parsePlanInput, planError, PLAN_CORRECTION_INSTRUCTION, preserveReservations, rejectedPlan } from './plan-correction.ts'
 import { evidenceCollector, type MeetingEvidence } from './meeting-evidence.ts'
 import { markHostEnvelope } from '../executor/adapters/host-envelope.ts'
 import type { ExecutionEnvelope, GroupStage, MeetingPlanInput, PlanRevision } from './model.ts'
 import { MASTER_REVISION_INSTRUCTIONS, MASTER_PLAN_INSTRUCTIONS, MASTER_PLAN_DELIVERY_INSTRUCTIONS, MASTER_EXECUTION_PROPOSAL_INSTRUCTIONS } from './master-prompts.ts'
 import { existsSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
+import { collaborationDispatchers } from './collaboration-settings.ts'
 import { randomUUID } from 'node:crypto'
 import { runtimePool } from './runtime-pool.ts'
 import { purgeTurnRecords } from './store.ts'
@@ -117,6 +118,7 @@ interface Objection {
   response_version?: number | null
 }
 export interface MeetingCandidate {
+  concurrency?: import('./collaboration-limits.ts').ConcurrencySnapshot
   id: string; title: string; plan: PlanRevision; envelope: ExecutionEnvelope; source_hash: string; task_version?: number
   previous_plan?: PlanRevision; previous_envelope?: ExecutionEnvelope; active_work?: number; stale?: boolean
   /** Original validated delta. plan.changes also contains host-generated continuation findings. */
@@ -499,6 +501,7 @@ export class Meetings {
     }
     const capabilities = member_capabilities[m.speaker]
     if (m.candidate) {
+      m.candidate.concurrency = collaborationDispatchers.get(this.store)?.capacity(detail?.task.id)
       try { if (m.candidate.source_hash !== this.sourceHash(m)) m.candidate.stale = true }
       catch { m.candidate.stale = true }
     }
@@ -779,6 +782,7 @@ export class Meetings {
     const schema = markHostEnvelope({ type: 'object', additionalProperties: false, required: ['response'],
       properties: { response: { anyOf: [z.toJSONSchema(base ? RevisionOutputSchema : MeetingPlanSchema), z.toJSONSchema(clarification)] } } })
     let correction: { problem: string; previous: unknown } | undefined
+    let original: unknown
     for (;;) {
       checkFinalization()
       const input = correction ? { ...context, plan_rules: context.instruction, instruction: PLAN_CORRECTION_INSTRUCTION, correction } : context
@@ -801,6 +805,7 @@ export class Meetings {
           base_hash: base.hash, reason: user.at(-1) || '会议定稿', links: [] }, ...(clean as object) }) : undefined
         const { revision_request, blocks: _blocks, ...content } = merged ?? { revision_request: undefined, blocks: undefined }
         const { title, ...fields } = parsePlanInput(MeetingPlanSchema, merged ? { ...content, title: merged.title ?? task!.task.title } : clean, 'plan')
+        if (correction) preserveReservations(original, fields.steps)
         const proposal = { ...fields, ...(revision_request ? { revision_request } : {}) }
         const allowed = new Set(base ? base.steps.flatMap(s => s.references?.flatMap(r => r.source_ids) ?? []) : [])
         formalPlan({ title, ...fields }, settings, allowed, project.working_directory)
@@ -830,6 +835,7 @@ export class Meetings {
           m.error = '计划修正后仍有冲突，请澄清后重新定稿。' + meetingErrorMessage(m.speaker, error, secrets)
           break
         }
+        original = output
         correction = { problem: correctionProblem(error, secrets, 6), previous: rejectedPlan(result.output, secrets, true) }
       }
     }

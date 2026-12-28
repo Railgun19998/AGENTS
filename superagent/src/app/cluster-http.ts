@@ -21,6 +21,7 @@ import { planIndex, planProgress, planSnapshot, type PlanProgress } from '../clu
 import { Orchestrator } from '../cluster/orchestrator.ts'
 import type { ProjectMemoryView } from '../cluster/project-memory.ts'
 import { ClusterSettings } from '../cluster/configuration.ts'
+import type { CollaborationSettings } from '../cluster/collaboration-limits.ts'
 import { workerSessionStatus } from '../cluster/worker-session-status.ts'
 import type { RuntimeResidency, SaveResidency } from '../cluster/configuration-model.ts'
 import { auxiliaryService } from '../cluster/auxiliary.ts'
@@ -50,6 +51,8 @@ import { emptyAppUpdateStatus, type AppUpdater, type AppUpdateStatus, type SaveA
 
 interface Mutation { idempotency_key: string }
 export interface ClusterApi {
+  'GET collaboration-settings': { response: CollaborationSettings }
+  'PUT collaboration-settings': Mutation & { body: CollaborationSettings; response: CollaborationSettings }
   'GET app-update': { response: AppUpdateStatus }
   'PUT app-update/config': Mutation & { body: SaveAppUpdateConfig; response: AppUpdateStatus }
   'POST app-update/check': Mutation & { body: Record<string, never>; response: AppUpdateStatus }
@@ -303,6 +306,11 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
     'PUT auxiliary-settings': async ({ body, headers }) => auxiliaryService(store, settings).view(settings.saveAuxiliary(await body(), identity(headers))),
     'GET progress-translations': ({ query }) => readTranslations(store, LOCAL_OWNER, query.ids ?? ''),
     'GET harness-settings': () => settings.harness(),
+    'GET collaboration-settings': () => settings.collaboration(),
+    'PUT collaboration-settings': async ({ body, headers }) => {
+      const owner = identity(headers)
+      return settings.saveCollaboration(await body(), owner)
+    },
     'GET runtime-residency': () => settings.residency(),
     'PUT runtime-residency': async ({ body, headers }) => settings.saveResidency(await body(), identity(headers)),
     'PUT harness-settings': async ({ body, headers }) => settings.saveHarness(await body(), identity(headers)),

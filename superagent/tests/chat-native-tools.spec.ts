@@ -127,6 +127,21 @@ it.each(['codex_app_server', 'claude_cli'] as const)('keeps %s worker questions 
   expect(request).toHaveBeenCalledTimes(1)
   expect(ask_user).not.toHaveBeenCalled()
 })
+it.each(['codex_app_server', 'claude_cli'] as const)('routes only a standalone current %s intermediate message once', async runtime => {
+  const adapter = runtime === 'claude_cli' ? cli(runtime, 'peer-standalone') : new CodexReasoner({ binary: process.execPath,
+    prefix: [resolve('tests/fixtures/native-codex-server.mjs'), 'peer-standalone'], timeout_ms: 5000 })
+  const on_peer_text = vi.fn(() => true)
+  const native = session({ formal_worker: true, network_access: runtime === 'claude_cli' })
+  const config = { runtime: { version: 0, path: '', model: '', api_key_env: '' }, on_peer_text,
+    agent: { id: 'executor', role: 'executor', version: 0, name: '执行', description: '', runtime, model: '', enabled: true, agent_md: '', skills: [], prompts: [] } }
+  await adapter.run('executor', 'Receive', {}, new AbortController().signal, config, native)
+  expect(on_peer_text).toHaveBeenCalledExactlyOnceWith('@backend 字段是什么？', runtime === 'claude_cli' ? 'native-cli' : 'native-thread', 'ok')
+})
+it('restricts a Claude reply to the resumed thread without business tools even on a full grant', async () => {
+  const scope = session({ formal_worker: true, permission_mode: 'full', resumed_thread: 'native-cli', peer_answer: true })
+  await expect(cli('claude_cli', 'peer-answer').run('executor', 'Answer', {}, new AbortController().signal, undefined, scope))
+    .resolves.toMatchObject({ thread_id: 'native-cli', output: { answer: '字段为数组。' } })
+})
 it('keeps Claude tools enabled and refuses native Agent requests before presenting an approval', async () => {
   await expect(cli('claude_cli', 'single-agent').run('analyst', 'Use your tools.', {}, new AbortController().signal, undefined, session())).resolves.toMatchObject({ output: { state: 'ready' } })
   const request = vi.fn()

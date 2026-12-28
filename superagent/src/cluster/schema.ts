@@ -1,6 +1,7 @@
 /** Validate untrusted HTTP/model input before it can become a plan or an authorization scope. */
 import { z } from 'zod'
-import { independentVerification, MAX_PLAN_WORKERS, ROLES } from './model.ts'
+import { independentVerification, MAX_PLAN_WORKERS } from './model.ts'
+import { resourceKey } from './resource-key.ts'
 import { RUNTIME_IDS, type PlanningJob, type RuntimeId } from './model.ts'
 import { projectDirectory } from './paths.ts'
 import { AttachmentIds } from './attachments.ts'
@@ -58,13 +59,11 @@ function normalizeRelease<T extends { release_after_verification?: string[] }>(s
 }
 // Zod refinements alone are invisible to structured generation. Keep the wire and host
 // patterns identical, including Unicode aliases and the full port range (1..65535).
-const resourceKey = /^((db|device):[\p{L}\p{N}_.-]+|port:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))$/u
 const exclusiveResource = text(100).toLowerCase().refine(key => resourceKey.test(key),
   planConstraint('独占资源须用 db:别名、device:别名或 port:端口号，不可包含连接凭据'))
   .meta({ pattern: resourceKey.source, description: 'db:course、device:android-emulator、port:8080（1–65535）' })
 const planFields = z.object({ expected_version: version, ...business.partial().shape, steps: z.array(z.object({
   phase: text(120).optional(), id: text(64).regex(/^[a-zA-Z0-9_-]+$/), role: AgentRoleSchema, agent_id: text(100).optional(), title: text(300), acceptance: text(4000),
-  duty: z.literal('document').optional(),
   exclusive_resources: z.array(exclusiveResource).max(24).optional(),
   depends_on: z.array(text(64)).max(50),
   acceptance_items: z.array(acceptanceItem).max(100).optional(),
@@ -137,8 +136,6 @@ function validateSteps({ steps, execution }: Pick<z.infer<typeof planFields>, 's
         report(['steps', index, 'release_after_verification', i], '只有独立验收步骤可指定释放直接依赖的非验证工作项，各目标在计划内只能声明一次')
       releaseTargets.add(id)
     }
-    if (step.duty && [...ROLES, 'planner', 'reporter'].includes(step.role))
-      report(['steps', index, 'duty'], '仅自定义文档制作角色可声明文档职责')
     if (step.reference_artifact_ids?.some(id => step.reuse_artifact_ids?.includes(id)))
       report(['steps', index, 'reference_artifact_ids'], '同一步骤不能将同一成果同时列为历史参考和交付复用')
     const items = step.acceptance_items ?? []

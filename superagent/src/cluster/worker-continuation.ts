@@ -19,7 +19,7 @@ export function workerExecution(group: TaskGroup, envelope: ExecutionEnvelope, s
   return { plan_id: group.plan_id!, envelope_id: envelope.id, grant_id: group.grant_id!,
     effective_plan: memory_boundary === undefined ? undefined : envelope.plan_hash,
     visibility: digest({ owner, project_id, memory_boundary, working_directory, environment, tools, permission_mode, network_access, external_data, native_delegation,
-      id, role, duty: step.duty, exclusive_resources: step.exclusive_resources, depends_on, references, reuse_artifact_ids,
+      id, role, exclusive_resources: step.exclusive_resources, depends_on, references, reuse_artifact_ids,
       reference_artifact_ids, input_files, output_files, write_paths: writePaths(step) }) }
 }
 
@@ -27,8 +27,8 @@ export function workerExecution(group: TaskGroup, envelope: ExecutionEnvelope, s
  * provisional until the host can prove the exact handoff at dispatch. */
 function historyIssue(store: Repositories, group: TaskGroup, before: PlanStep, step: PlanStep, source: Ticket, attempt: Assignment,
   plan: PlanRevision, preview = false) {
-  if (before.role !== step.role || before.duty !== step.duty || independentVerification(before) !== independentVerification(step))
-    return '角色、职责或独立验收身份已变化。'
+  if (before.role !== step.role || independentVerification(before) !== independentVerification(step))
+    return '角色或独立验收身份已变化。'
   if (digest([...writePaths(before)].sort()) !== digest([...writePaths(step)].sort()) ||
       digest([...(before.exclusive_resources ?? [])].sort()) !== digest([...(step.exclusive_resources ?? [])].sort()))
     return '写入范围或独占资源已变化。'

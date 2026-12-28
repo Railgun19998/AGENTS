@@ -53,7 +53,7 @@ export function nativeMessageText(text: string): boolean {
 export function reportAssistantText(configuration: ReasoningConfiguration | undefined, guided: boolean,
   text: string, thread_id: string, message_id?: string): 'native_message' | 'progress' | undefined {
   if (!text || (!configuration?.visible_output && !nativeMessageText(text))) return undefined
-  if (configuration?.on_peer_text && text.trimStart().startsWith('@') &&
+  if (!guided && configuration?.on_peer_text && text.trimStart().startsWith('@') &&
       configuration.on_peer_text(text, thread_id, message_id)) return undefined
   const kind = guided && !configuration?.visible_output ? 'native_message' : 'progress'
   reportProgress(configuration, { kind, text, state: 'completed', thread_id, message_id })

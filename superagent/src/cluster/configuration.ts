@@ -6,6 +6,8 @@ import { promisify } from 'node:util'
 import { z } from 'zod'
 import { residencyKey, runtimePool, runtimeResidency } from './runtime-pool.ts'
 import { record, family } from '../kv.ts'
+import type { CollaborationSettings } from './collaboration-limits.ts'
+import { collaborationDispatchers, collaborationKey, CollaborationSettingsSchema, readCollaborationSettings } from './collaboration-settings.ts'
 import type { Store } from '../app/store.ts'
 import { digest } from './engine.ts'
 import { ClusterError, ROLES, RUNTIME_PROFILES, isApiRuntime, isLocalRuntime, type RuntimeId, type RuntimeProfile, type CommandIdentity } from './model.ts'
@@ -390,6 +392,21 @@ export class ClusterSettings {
       validateTargets(this, config)
       this.store.set(auxiliaryKey, config)
       this.store.set(receipts(identity.actor, identity.idempotency_key), { hash, result: config })
+      return config
+    })
+  }
+  collaboration() { return readCollaborationSettings(this.store.db) }
+  saveCollaboration(input: unknown, identity: CommandIdentity): CollaborationSettings {
+    if (identity.actor !== 'local-owner') throw new ClusterError(403, 'not_owner', '只有本机所有者可以修改内部设置。')
+    const fields = CollaborationSettingsSchema.parse(input)
+    return this.store.atomic(() => {
+      const hash = digest({ operation: 'collaboration', input: fields }), previous = this.previous(identity, hash)
+      if (previous !== undefined) return previous as CollaborationSettings
+      this.check(this.collaboration().version, fields.version)
+      const config = { ...fields, version: fields.version + 1 }
+      this.store.set(collaborationKey, config)
+      this.store.set(receipts(identity.actor, identity.idempotency_key), { hash, result: config })
+      this.store.afterCommit(() => collaborationDispatchers.get(this.store)?.refresh())
       return config
     })
   }

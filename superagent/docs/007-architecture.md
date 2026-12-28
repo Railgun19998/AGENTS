@@ -1,5 +1,11 @@
 # 007 Architecture
 
+## Planning with a skipped read, 1.5.9
+
+The project reader checks the full text before approval. For direct TypeScript reads it verifies the declaration positions of guarded error responses without executing project code. Search, commands and snapshots keep their original checks.
+
+The AGY planner keeps a sensitive-file denial in the audit. It can finish with verified evidence from the current invocation after a matching refusal and complete terminal receipts. It accepts only a valid plan or revision. An empty turn may trigger one final request on the same thread with tools, questions and host actions disabled. Both requests are metered independently. The normal plan validation and user approval gates still apply.
+
 ## Peer answers and native process receipts, 2026-12-27
 
 The host joins an original answer to its question and audit before pagination. A confirmed answer has the original thread, a distinct answer turn and matching participants. The query keeps the original assignment turn separately. Peer records use the revision of the exchange. Session records use the revision in which the assignment ran. Older data can prove continuity while leaving the process and the reuse method unknown.
@@ -11,6 +17,10 @@ An independent verifier can list direct non-verifier dependencies in `release_af
 ## Controller decisions and independent verification, 2026-12-26
 
 Older acceptance reports describe their own builds. The controller chooses plan edits, session sources, repair targets and verification scope. A change to the goal, constraints, approach or deliverables preserves existing work unless the controller requests a change. A prior handoff keeps its original versions. The controller can request compatibility tests for changed inputs.
+
+Approved formal workers in the same task can ask one another technical questions. A worker's attempt fixes its question budget and timeout. The global question queue counts wait time from admission and checks live authority again before delivery. Only confirmed replies on the intended session can return. Completed workers answer in their original session, without a new approval or work assignment.
+
+Local owners can edit five versioned limits through `GET` and `PUT /orchestrator/api/collaboration-settings`. Formal launches must fit the remaining global, per-task and approved capacity, and satisfy dependencies and exclusive locks. The settings preview is local to the editor.
 
 The controller and independent reviewers can query scoped execution records on demand. The host reports observed attempts, native receipts, peer questions and replies, versions and historical evidence. Reviewers decide what these observations prove. The host preserves original findings separately from the delivery decision.
 
@@ -580,6 +590,11 @@ AGY text sessions include the requested JSON Schema in their instructions and us
 | `src/client/plan-timers.tsx` | Host-reported work time and live revision elapsed time, displayed in whole minutes after the first minute |
 | `src/client/plan-comparison.ts`, `revision-review.tsx` | Compare frozen plan and scope fields, group work by revision impact, and display changes with version-specific step numbers and member names |
 | `src/client/plan-history.tsx` | Revision browser, step details and two-version comparison |
+| `src/client/collaboration-settings.tsx`, `collaboration-settings.css` | Lazy internal settings panel, validated saved and draft values, version conflicts and local capacity estimates |
+| `src/cluster/collaboration-settings.ts`, `collaboration-limits.ts` | Versioned limits, live dispatcher capacity and remaining slots within the approved plan |
+| `src/cluster/peer-limits.ts` | Persistent assignment budgets and a shared queue for timed same-task questions |
+| `src/cluster/planning-probe-python.ts`, `planning-read-error.ts` | Static Python environment binding checks and classified, redacted read failures |
+| `src/cluster/resource-key.ts` | Unicode resource alias pattern shared by plan validation and local output conversion |
 | `src/client/harness-settings.css`, `qq-settings.css` | Workbench settings and QQ configuration styling |
 | `src/cluster/plan-history.ts` | Owner-scoped revision summaries, progress and immutable attempt links |
 | `src/cluster/execution-records.ts` | Read-only, task-bound master and independent verifier lookups of attempts, native receipts, peer exchanges, file provenance, rework, reports and plan approvals |
@@ -604,7 +619,7 @@ AGY text sessions include the requested JSON Schema in their instructions and us
 | `src/cluster/native-context-delta.ts` | Per-field fingerprints, explicit field/file removal and input-scoped result replacement offsets, append and truncation |
 | `src/cluster/worker-context.ts` | TaskDelivery.inputs-scoped original pagination, frozen candidate read coverage, keyword-centered failure excerpts and short/long report budgets including references/escaping; APIs retain authorized full input |
 | `src/cluster/verification-round.ts` | Scope, input identity, retest and consumption checks for independent verification |
-| `src/cluster/worker-output.ts` | Per-duty wire schemas and complete worker result validation |
+| `src/cluster/worker-output.ts` | Role-based wire schemas and complete worker result validation |
 | `src/cluster/worker-session-status.ts`, `src/client/worker-session.tsx` | Runtime facts and the work item session display |
 | `src/cluster/peer-evidence.ts`, `worker-process.ts` | Per-question continuity, worker process provenance and approved idle releases |
 | `src/cluster/worker-peers.ts`, `peer-answer.ts` | Formal peer questions, confirmed live replies, original-session answers and bounded waits tied to both approved attempts. Only the host emits addressed events. A reply cannot serve as approval, acceptance or a work order. |
@@ -886,6 +901,8 @@ AGY text sessions include the requested JSON Schema in their instructions and us
 | `tests/revision-session.spec.ts` | Cross-revision continuation, rejection and receipts |
 | `tests/p5-acceptance.spec.ts` | Synthetic P5 checks, scenarios, blocked evidence, repairs and retest |
 | `tests/independent-plan-revision.spec.ts` | Independent integration counterexamples, limits, history and migration |
+| `tests/collaboration-settings.spec.ts`, `peer-limits.spec.ts` | Versioned settings, dynamic dispatch, attempt budgets, wait times and slot reclamation |
+| `tests/ver159-independent.spec.ts` | Independent plan approval, preservation of legal reservations and correct reply attribution |
 | `tests/settings-menu.spec.tsx` | Settings navigation and edit behavior |
 | `tests/auxiliary.spec.ts`, `meeting-titles.spec.ts`, `auxiliary-native.spec.ts`, `auxiliary-memory.spec.ts` | Routing, deadlines, scheduling, chat and meeting titles, usage, native protocol isolation and incremental memory integrity |
 | `tests/auxiliary-settings.spec.tsx`, `auxiliary-translation.spec.ts`, `auxiliary-translation-ui.spec.tsx` | Model controls, public thought boundaries, privacy, cache access, ordered steps and original text |

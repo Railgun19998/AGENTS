@@ -41,7 +41,7 @@ it('runs the complete master search/read/plan/worker handoff with same-title tas
       expect(node.oneOf).toBeUndefined()
       if (node.properties) {
         const optional = node.properties.action?.const === 'emit_user_message' ? ['blocks', 'revision', 'state']
-          : node.properties.depends_on ? ['phase', 'acceptance_items', 'requires_acceptance', 'reference_artifact_ids', 'duty', 'exclusive_resources']
+          : node.properties.depends_on ? ['phase', 'acceptance_items', 'requires_acceptance', 'reference_artifact_ids', 'exclusive_resources']
           : node.properties.outcome && node.properties.id ? ['required_environment', 'defer']
           : node.properties.action?.const === 'read_history' ? ['blocks', 'offset', 'limit'] : ['blocks']
         if (node.properties.depends_on) expect(node.properties.reference_artifact_ids).toMatchObject({ type: 'array', maxItems: 100 })

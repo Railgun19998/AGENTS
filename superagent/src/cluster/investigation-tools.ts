@@ -45,10 +45,10 @@ export interface InvestigationTools {
   readonly nativeRead?: (absolute: string, first: number, last?: number) => { close(): void; completed(output: string, byteOffset?: number): boolean }
   readonly dsh?: {
     check(absolute: string): void | Promise<void>
-    pin(absolute: string): { close(): void } | Promise<{ close(): void | Promise<void> }>
+    pin(absolute: string, purpose?: 'read'): { close(): void } | Promise<{ close(): void | Promise<void> }>
   }
   readonly dsh_tools?: readonly string[]
-  readonly claude?: { tools: readonly string[]; check(absolute: string): void; pin(absolute: string): { close(): void } }
+  readonly claude?: { tools: readonly string[]; check(absolute: string): void; pin(absolute: string, purpose?: 'read'): { close(): void } }
   assertScope?(): void
   validate?(name: string, args: unknown): boolean
   execute(name: string, args: unknown, owner?: string): Promise<Record<string, unknown>>

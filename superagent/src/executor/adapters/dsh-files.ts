@@ -63,8 +63,8 @@ export function dshFileLeases(scope: Permissions | undefined, assertLive: () => 
       }
       if (!scope || typeof params.path !== 'string' || !isAbsolute(params.path)) throw new Error(denied)
       if (params.operation === 'check') { await scope.check(params.path); return true }
-      if (params.operation !== 'pin') throw new Error(denied)
-      const lock = await scope.pin(params.path)
+      if (params.operation !== 'pin' && params.operation !== 'pin_read') throw new Error(denied)
+      const lock = await scope.pin(params.path, params.operation === 'pin_read' ? 'read' : undefined)
       try { assertLive() } catch (error) { await lock.close(); throw error }
       return keep(lock)
     },
@@ -97,8 +97,8 @@ export function dshWorkerPermissions(request: (method: string, params: Record<st
     async check(path) {
       if (await request(dshFileRequest, { operation: 'check', path }) !== true) throw new Error(denied)
     },
-    async pin(path) {
-      const id = await request(dshFileRequest, { operation: 'pin', path })
+    async pin(path, purpose) {
+      const id = await request(dshFileRequest, { operation: purpose === 'read' ? 'pin_read' : 'pin', path })
       if (typeof id !== 'string' || !id) throw new Error(denied)
       return { async close() {
         if (await request(dshFileRequest, { operation: 'release', id }) !== true) throw new Error(denied)
@@ -188,7 +188,7 @@ export function guardDshFiles(ctx: Context, session: NativeSession, scope: Permi
       }
       if (!scope || session.environment?.kind === 'docker' || session.purpose === 'master_readonly' && !session.investigation_tools?.dsh_tools?.includes(exec.name)) throw new Error(denied)
       const checked = async (path: string) => { live(); await scope.check(path); live() }
-      const pin = async (path: string) => { live(); locks.push(await scope.pin(path)); live() }
+      const pin = async (path: string) => { live(); locks.push(await scope.pin(path, exec.name === 'read' ? 'read' : undefined)); live() }
       if (exec.name === 'read') {
         await pin(file)
         const result = await next()

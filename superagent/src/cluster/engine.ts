@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { boundBase, executionBoundary, mergeRevision, previewContinuations, revisionImpact, type RevisionPreflight } from './plan-revision.ts'
 import { planError } from './plan-correction.ts'
 import { pathsOverlap, projectFileScope } from './file-handoff.ts'
+import { collaborationDispatchers } from './collaboration-settings.ts'
 import { writePaths } from './model.ts'
 import { currentTicket, sameWorkItem, ticketPlan } from './continuity.ts'
 import { verificationProcesses } from './worker-process.ts'
@@ -80,7 +81,7 @@ export class ClusterCommands {
     const task = this.require(id, actor), r = this.records
     this.delivery.refresh(id)
     const plan = task.plan_id ? r.plans.get(task.plan_id) : undefined
-    return { task,
+    return { task, concurrency: collaborationDispatchers.get(this.repo)?.capacity(id),
       ...(task.pending_revision ? { pending_plan: r.plans.get(task.pending_revision.plan_id),
         pending_envelope: task.pending_revision.envelope_id ? r.envelopes.get(task.pending_revision.envelope_id) : undefined } : {}),
       ...(plan ? { plan } : {}),
@@ -287,7 +288,8 @@ export class ClusterCommands {
     if (!group.planning.base_hash) group.blocker = message
     if (diagnostic) group.planning.diagnostic = diagnostic
     if (group.title === '总控正在创建任务…') group.title = group.goal.slice(0, 160)
-    this.event(group, 'planning.failed', { job_id: jobId, reason: message, ...(group.planning.base_hash ? { revision: true } : {}), ...(diagnostic ? { diagnostic } : {}) })
+    this.event(group, 'planning.failed', { job_id: jobId, reason: diagnostic?.read_reason ? diagnostic.message : message,
+      ...(group.planning.base_hash ? { revision: true } : {}), ...(diagnostic ? { diagnostic } : {}) })
     this.rememberPlanningFailure(group)
   }
   private rememberPlanningFailure(group: TaskGroup): void {

@@ -2,6 +2,7 @@
 import koffi from 'koffi'
 import { createHash, randomUUID } from 'node:crypto'
 import { constants as bufferLimits } from 'node:buffer'
+import { stripTypeScriptTypes } from 'node:module'
 import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync, type Stats } from 'node:fs'
 import { extname, isAbsolute, join, parse, relative, resolve, sep, win32 } from 'node:path'
 import { z } from 'zod'
@@ -9,6 +10,8 @@ import { decodeUtf8, prepareAttachment, structuredInput } from './attachment-inp
 import { MAX_ATTACHMENT_BYTES, MAX_TEXT_BYTES, type AttachmentRef, type ModelAttachment } from './attachment-model.ts'
 import { ClusterError } from './model.ts'
 import { verifyAgyRead } from '../executor/adapters/agy-read-evidence.ts'
+import { ProbeDenied, type ReadReason } from './planning-read-error.ts'
+import { pythonBearerOffsets } from './planning-probe-python.ts'
 
 const path = z.string().min(1).max(512)
 const sha256 = z.string().regex(/^[0-9a-f]{64}$/).optional()
@@ -61,6 +64,40 @@ function onlyTestStatuses(text: string): boolean {
     if (!allowed.has(match.index)) return false
   return true
 }
+/** A catch handler may name its response "authorization". Only accept an
+ * immediate guard on a single call with the caught error as its sole input. */
+function onlyCatchResponses(text: string): boolean {
+  if (text.length > 1024 * 1024) return false
+  const handler = /(\}\s*catch\s*\(\s*([A-Za-z_$][\w$]*)\s*\)\s*\{\s*const\s+)authorization\s*=\s*([A-Za-z_$][\w$]*)\s*\(\s*\2\s*\)\s*;\s*if\s*\(\s*authorization\s*\)\s*return[ \t]+authorization\s*;/g
+  const scan = new RegExp(SENSITIVE_CONTENT.source, 'gi')
+  const offsets: number[] = []
+  for (const match of text.matchAll(handler)) {
+    const start = match.index + match[1]!.length
+    const caught = match[2]!, callee = match[3]!
+    if (offsets.length >= 256 || scan.exec(text)?.index !== start || caught === callee || caught === 'authorization' ||
+        /^(?:authorization|await|delete|eval|false|import|new|null|super|this|true|typeof|void|yield)$/.test(callee)) return false
+    // Resume inside the match so a credential-shaped identifier is still checked.
+    scan.lastIndex = start + 'authorization'.length
+    offsets.push(scan.lastIndex)
+  }
+  if (!offsets.length || scan.test(text)) return false
+  // Verify the exact declaration positions with Node's TypeScript parser.
+  // A type inserted in a string, regex or comment would remain visible.
+  // Parse only, never execute or publish either copy.
+  const annotate = (source: string, annotation: string) => {
+    let previous = 0, result = ''
+    for (const end of offsets) {
+      result += source.slice(previous, end) + annotation
+      previous = end
+    }
+    return result + source.slice(previous)
+  }
+  try {
+    const stripped = stripTypeScriptTypes(text), type = ': unknown'
+    return offsets.every(end => stripped.endsWith('authorization', end)) &&
+      stripTypeScriptTypes(annotate(text, type)) === annotate(stripped, ' '.repeat(type.length))
+  } catch { return false }
+}
 const same = (a: Stats, b: Stats) => a.dev === b.dev && a.ino === b.ino && a.birthtimeMs === b.birthtimeMs
 const unchanged = (a: Stats, b: Stats) => same(a, b) && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs && a.nlink === b.nlink
 type ScanState = { binding: string; stack: { path: string; stat: Stats; position: number }[]
@@ -82,16 +119,15 @@ function lineOffset(source: Pick<TextVersion, 'text' | 'checkpoints' | 'lines'>,
   return offset
 }
 const normalized = (value: string) => process.platform === 'win32' ? value.toLowerCase() : value
-/** Fail closed without exposing filesystem details or rejected contents. */
-class ProbeDenied extends Error {}
 /** A discovered file has no supported binary or text decoder. */
 class ProbeUnsupported extends Error {}
 /** A supported format could not be converted completely within its limits. */
 class ProbeParseError extends Error {}
+/** A single API text file exceeds the host's preflight memory budget. */
 class ProbeSize extends Error {
   constructor() { super('文件超过单次安全预检的 24 MiB 上限，全文未读取。') }
 }
-const deny = (): never => { throw new ProbeDenied() }
+const deny = (reason: ReadReason = 'file'): never => { throw new ProbeDenied(reason) }
 function allowedName(name: string): boolean {
   return !!name && !name.startsWith('.') && !EXCLUDED.test(name) && !SENSITIVE_NAME.test(name)
     && !/[\\:\x00-\x1f]/.test(name) && !/[. ]$/.test(name) && !/\.(?:pem|key|pfx|p12|keystore|kdbx)$/i.test(name)
@@ -124,7 +160,7 @@ export function fixedVolume(root: string, api: {
 function checkedStat(path: string): Stats {
   // FILE_ATTRIBUTE_REPARSE_POINT also covers volume mounts. INVALID_FILE_ATTRIBUTES fails closed.
   if (windows && (windows.attributes(path) & 0x400)) deny()
-  return lstatSync(path)
+  try { return lstatSync(path) } catch { return deny() }
 }
 
 function localRoot(directory: string): Stats {
@@ -166,7 +202,7 @@ export class PlanningProbe {
   constructor(directory: string, private readonly live: () => void, private readonly signal: AbortSignal,
     private readonly secrets: readonly string[] = [], private readonly publish?: (file: ModelAttachment) => AttachmentRef) {
     this.live()
-    if (this.signal.aborted) deny()
+    if (this.signal.aborted) deny('cancelled')
     this.root = resolve(directory)
     this.identity = localRoot(this.root)
     this.checkRoot()
@@ -174,15 +210,15 @@ export class PlanningProbe {
   }
   checkRoot(): void {
     this.live()
-    if (this.signal.aborted) deny()
+    if (this.signal.aborted) deny('cancelled')
     const stat = localRoot(this.root)
     if (!stat.isDirectory() || stat.isSymbolicLink() || !same(stat, this.identity)
       || normalized(realpathSync(this.root)) !== normalized(this.root)) deny()
   }
   private locate(input: string): { absolute: string; stat: Stats } {
     this.checkRoot()
-    if (SENSITIVE_CONTENT.test(input) || this.secrets.some(secret => secret.length > 0 && input.includes(secret))) deny()
-    if (input !== '.' && (isAbsolute(input) || win32.isAbsolute(input) || input.split('/').some(part => !allowedName(part) || part === '..'))) deny()
+    if (SENSITIVE_CONTENT.test(input) || this.secrets.some(secret => secret.length > 0 && input.includes(secret))) deny('scope')
+    if (input !== '.' && (isAbsolute(input) || win32.isAbsolute(input) || input.split('/').some(part => !allowedName(part) || part === '..'))) deny('scope')
     let absolute = this.root, stat = checkedStat(this.root)
     if (!same(this.identity, stat)) deny()
     for (const part of input === '.' ? [] : input.split('/')) {
@@ -206,12 +242,30 @@ export class PlanningProbe {
       return { data: buffer.subarray(0, count), stat }
     } finally { closeSync(fd) }
   }
-  private checkText(text: string, path = ''): void {
-    if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text) || this.secrets.some(secret => secret.length > 0 && text.includes(secret))
-      || SENSITIVE_CONTENT.test(text) && !(extname(path).toLowerCase() === '.json' && onlyTestStatuses(text))) deny()
+  private checkText(text: string, path = '', directRead = false): void {
+    if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text)) deny('format')
+    if (this.secrets.some(secret => secret.length > 0 && text.includes(secret))) deny('sensitive')
+    const first = SENSITIVE_CONTENT.exec(text)
+    if (!first) return
+    const extension = extname(path).toLowerCase()
+    if (extension === '.json' && onlyTestStatuses(text)) return
+    if (directRead && extension === '.ts' && !/\.d\.ts$/i.test(path) && onlyCatchResponses(text)) return
+    if (!directRead || extension !== '.py') return deny('sensitive')
+    const prefix = /^Authorization["']\s*:\s*["']Bearer$/i
+    const offsets = prefix.test(first[0]) && pythonBearerOffsets(text)
+    for (const match of text.matchAll(new RegExp(SENSITIVE_CONTENT.source, 'gi'))) {
+      if (offsets && offsets.has(match.index) && prefix.test(match[0])) continue
+      // Only a previously resolved project source path with simple display
+      // characters can be shown to the owner, never a supplied query or command.
+      if (!/^[\w./-]{1,160}$/.test(path) || /secret|token|password|auth|key|cookie|credential|session/i.test(path))
+        return deny('sensitive')
+      let line = 1
+      for (let i = 0; i < match.index; i++) if (text.charCodeAt(i) === 10) line++
+      throw new ProbeDenied('sensitive', path + ' 第 ' + line + ' 行')
+    }
   }
   private nativePath(absolute: string) {
-    if (!isAbsolute(absolute) || normalized(resolve(absolute)) !== normalized(absolute.replaceAll('/', sep))) return deny()
+    if (!isAbsolute(absolute) || normalized(resolve(absolute)) !== normalized(absolute.replaceAll('/', sep))) return deny('scope')
     const path = relative(this.root, absolute).split(sep).join('/') || '.'
     const selected = this.locate(path)
     if (!selected.stat.isDirectory() && (!selected.stat.isFile() || selected.stat.nlink !== 1)) return deny()
@@ -223,20 +277,23 @@ export class PlanningProbe {
     this.nativePath(absolute)
   }
   /** An API execution tool must still bind the returned identity to its own handle. */
-  apiText(absolute: string) {
+  apiText(absolute: string, mode: 'read' | 'search' = 'read') {
     const { path } = this.nativePath(absolute)
     if (structuredInput(path)) return deny()
-    return this.projectText(path)
+    return this.projectText(path, mode === 'read')
   }
   /** A native reader opens its own handle after approval. Pin the checked file
    * against writes and replacement until its terminal event or disconnect. */
-  authorizeNativeText(absolute: string, first: number, last?: number, keepForVerification = true) {
+  authorizeNativeText(absolute: string, first: number, last?: number, keepForVerification = true,
+    purpose: 'read' | 'search' = keepForVerification ? 'read' : 'search') {
     this.checkRoot()
     const api = windows
-    if (!api || process.platform !== 'win32' || !/^[a-z]:[\\/]/i.test(absolute)
-      || !Number.isSafeInteger(first) || first < 1 || last !== undefined && (!Number.isSafeInteger(last) || last < first)) return deny()
+    if (!api || process.platform !== 'win32') return deny('authorization')
+    if (!/^[a-z]:[\\/]/i.test(absolute)) return deny('scope')
+    if (!Number.isSafeInteger(first) || first < 1 || last !== undefined && (!Number.isSafeInteger(last) || last < first)) return deny('format')
     const selected = this.nativePath(absolute), { path } = selected
-    if (!selected.stat.isFile() || structuredInput(path)) return deny()
+    if (!selected.stat.isFile()) return deny()
+    if (structuredInput(path)) return deny('format')
     // GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT.
     const handle = api.open(selected.absolute, 0x80000000, 1, null, 3, 0x00200000, null)
     if (handle === -1 || handle === -1n) return deny()
@@ -256,8 +313,8 @@ export class PlanningProbe {
       const memory = process.availableMemory()
       const { data, stat } = this.snapshot(path, Math.min(bufferLimits.MAX_STRING_LENGTH * 3, memory ? Math.floor(memory / 4) : bufferLimits.MAX_STRING_LENGTH))
       if (!unchanged(selected.stat, stat)) deny()
-      text = decodeUtf8(data)
-      this.checkText(text, path)
+      try { text = decodeUtf8(data) } catch { return deny('format') }
+      this.checkText(text, path, purpose === 'read')
       if (!keepForVerification) text = undefined
       this.checkRoot()
       const validate = () => {
@@ -271,24 +328,28 @@ export class PlanningProbe {
       }
       return { close, validate, verify, locator: { trust: 'untrusted_project_text', path, start_line: first,
         requested_end: last, sha256: keepForVerification ? createHash('sha256').update(data).digest('hex') : undefined } }
-    } catch {
+    } catch (error) {
       close()
-      return deny()
+      if (error instanceof ProbeDenied) throw error
+      return deny(this.signal.aborted ? 'cancelled' : 'unknown')
     }
   }
   /** Only API project text may reuse a bounded, immutable, already checked version.
    * The scope, pathname, file identity and timestamps are checked again on every hit. */
-  private projectText(path: string): TextVersion {
+  private projectText(path: string, directRead = false): TextVersion {
     const { stat } = this.locate(path)
     if (!stat.isFile() || stat.nlink !== 1) return deny()
     if (stat.size > API_TEXT_BYTES) throw new ProbeSize()
     const cached = this.validated.get(path)
-    if (cached && unchanged(stat, cached.stat)) return cached
+    if (cached && unchanged(stat, cached.stat)) {
+      if (!directRead && /\.(?:py|ts)$/i.test(path)) this.checkText(cached.text, path)
+      return cached
+    }
     const { data, stat: opened } = this.snapshot(path, API_TEXT_BYTES)
     if (!unchanged(stat, opened)) return deny()
     let text: string
     try { text = decodeUtf8(data, true) } catch { throw new ProbeUnsupported() }
-    this.checkText(text, path)
+    this.checkText(text, path, directRead)
     const version = { stat, text, sha256: createHash('sha256').update(data).digest('hex'), ...indexText(text) }
     if (cached) { this.validated.delete(path); this.validatedBytes -= cached.stat.size }
     while (this.validatedBytes + stat.size > API_TEXT_BYTES || this.validated.size >= ENTRIES) {
@@ -372,7 +433,7 @@ export class PlanningProbe {
       const source = file ? (() => {
         const text = file.text ?? file.pages?.map(page => '[第 ' + page.page + ' 页]\n' + (page.text || '〔无可提取文字，请读取对应页图〕')).join('\n\n') ?? ''
         return { text, sha256: file.sha256, ...indexText(text) }
-      })() : this.projectText(request.path)
+      })() : this.projectText(request.path, true)
       if (request.sha256 && request.sha256 !== source.sha256) return { value: { error: 'project_version_changed' } }
       if (request.start_line > source.lines) return { value: { error: 'project_range_not_found', total_lines: source.lines,
         message: '起始行超出文件范围，本次未取得正文。' } }
