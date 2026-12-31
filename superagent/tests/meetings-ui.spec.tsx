@@ -69,6 +69,28 @@ it('separates evidence and failure and disables stale recovery', async () => {
   } finally { await act(async () => root.unmount()) }
 })
 
+it('orders intermediate meeting replies by emission time across user interruptions and keeps a replay out of the transcript', async () => {
+  const node = document.createElement('div'), root = createRoot(node)
+  const at = (seq: number) => new Date(seq * 1000).toISOString()
+  const early = { id: 'early', scope: 'review', input_id: 'root', parent_input_id: 'root', run_id: 'run', seq: 1, revision: 2,
+    action_id: 'one', action_revision: 1, text: '正在查阅', state: 'completed', kind: 'intermediate', completes_input: false, created_at: at(2) } as const
+  const meeting: MeetingView = { id: 'review', project_id: 'project', owner: 'local-owner', version: 3, updated_at: at(6),
+    state: 'idle', speaker: 'planner', both: false, summary: false, budget: 6, remaining: 5, attachment_ids: [], title: '讨论',
+    entries: [{ author: 'user', text: '原问题', at: at(1) }, { author: 'user', text: '插话', at: at(3),
+      assistant_messages: [{ ...early, id: 'late', input_id: 'steer', text: '插话答复', created_at: at(4), seq: 2 }] },
+      { author: 'orchestrator', text: '最终答复', at: at(5), assistant_messages: [early] }],
+    active_assistant_messages: [{ ...early, text: '过时片段', revision: 1 }] }
+  vi.stubGlobal('fetch', async (path: string) => Response.json(path.endsWith('/meetings/review') ? meeting : []))
+  try {
+    await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}>
+      <MeetingNavigation.Provider value={{ room: vi.fn(), runtime: vi.fn() }}><MeetingsPage project="project" selected="review" /></MeetingNavigation.Provider>
+    </PanelProvider>))
+    await tick()
+    expect([...node.querySelectorAll('.fc-room-bubble')].map(row => row.textContent))
+      .toEqual(['原问题', '正在查阅', '插话', '插话答复', '最终答复'])
+  } finally { await act(async () => root.unmount()); vi.unstubAllGlobals() }
+})
+
 it('shows recovery coverage and the exact host refusal after a user requests continuation', async () => {
   const node = document.createElement('div'), root = createRoot(node)
   const at = new Date().toISOString(), reason = '会议复核条件失效。执行授权已撤销，请重新核对授权和执行范围。'
@@ -678,6 +700,37 @@ it('shows accurate meeting states for done, user, and ready without fake speakin
   } finally {
     await act(async () => root.unmount()); container.remove()
     await host.orchestrator.closeAndDrain(); host.close(); vi.unstubAllGlobals()
+  }
+})
+
+it.each(['approve', 'reject'])('shows the AGY file and range on a single-read approval card (%s)', async decision => {
+  const container = document.createElement('div'), root = createRoot(container)
+  document.body.append(container)
+  const meeting = { id: 'read-room', owner: 'local-owner', project_id: 'project', speaker: 'planner', version: 7,
+    state: 'discussing', entries: [], budget: 6, remaining: 5, attachment_ids: [], check: { kind: 'read', state: 'pending',
+      path: 'src/setup.ps1', range: '第 4 至 8 行', id: crypto.randomUUID(), description: '仅允许本次读取。' } }
+  const submitted: unknown[] = []
+  vi.stubGlobal('fetch', async (path: string, init: RequestInit = {}) => {
+    if (!path.endsWith('/meetings/read-room')) return Response.json([])
+    if (init.method === 'POST') submitted.push(JSON.parse(String(init.body)))
+    return Response.json(meeting)
+  })
+  try {
+    await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}>
+      <MeetingNavigation.Provider value={{ room: vi.fn(), runtime: vi.fn() }}>
+        <MeetingsPage project="project" selected="read-room" />
+      </MeetingNavigation.Provider>
+    </PanelProvider>))
+    await waitForMeeting(() => expect(container.querySelector('[aria-label="单次文件读取"]')).not.toBeNull())
+    const card = container.querySelector('.fc-room-check')!
+    expect(card.querySelector('pre')?.textContent).toBe('src/setup.ps1')
+    expect(card.textContent).toContain('第 4 至 8 行')
+    expect(card.textContent).toContain('仅允许本次读取。')
+    expect(card.textContent).not.toMatch(/测试|命令可联网|临时目录可写/)
+    await click(decision === 'approve' ? '批准本次读取' : '拒绝读取')
+    expect(submitted).toEqual([{ action: 'decide_read', expected_version: 7, request_id: meeting.check.id, decision }])
+  } finally {
+    await act(async () => root.unmount()); container.remove(); vi.unstubAllGlobals()
   }
 })
 

@@ -1,6 +1,8 @@
 /** Durable, read-only temporary consultations owned by the host for ordinary master chats. */
 import { randomUUID } from 'node:crypto'
+import { speech, textAvailable, TEXT_OUTPUT, TEXT_PROTOCOL, tool, withTools } from './communication.ts'
 import { z } from 'zod'
+import { CONSULT_AGENTS, REQUEST_TEAM } from './tool-names.ts'
 import type { Store } from '../app/store.ts'
 import type { Effects } from '../app/effects.ts'
 import type { Reasoner } from '../executor/adapters/codex-reasoner.ts'
@@ -73,7 +75,7 @@ export const ConsultItemSchema = z.object({
 }).strict()
 
 export const ConsultAgentsActionSchema = z.object({
-  action: z.literal('consult_agents'),
+  action: z.literal(CONSULT_AGENTS),
   requests: z.array(ConsultItemSchema).min(1).max(MAX_PARALLEL_CONSULTATIONS),
   mode: z.enum(['continue', 'wait']).default('wait'),
   note: z.string().trim().max(1000).optional(),
@@ -94,7 +96,7 @@ export const ConsultationOutputSchema = z.object({
   clarification: z.string().trim().max(4000).optional(),
 }).strict()
 
-export const CONSULTATION_PROTOCOL = '临时协作协议，当你需要已启用的成员协助只读调查、文献检索、代码审阅、数据分析或交叉验证时，可返回 action=consult_agents（requests 填写成员 agent_id、question、必要 context/expected_output/attachment_ids；针对同一成员追问或答复澄清时填写 follow_up_of）。不需要开启规划模式或创建正式计划。若你要在成员并行工作期间同步继续自己的分析，设置 mode="continue"，宿主会立即启动成员并把控制权交还给你，等你完成自己的工作后再返回 action=wait_consultations（可在 master_notes 保留你的阶段分析）收集结果并综合答复用户。若直接等待成员完成，设置 mode="wait"。临时成员仅具只读权限且不可另邀其他正式成员，每轮最多并行 2 名、累计最多 4 次。若需其他正式成员修改项目文件或承担正式交付，改用 action=request_team。'
+export const CONSULTATION_PROTOCOL = `临时协作协议，当你需要已启用的成员协助只读调查、文献检索、代码审阅、数据分析或交叉验证时，可返回 action=${ConsultAgentsActionSchema.shape.action.value}（requests 填写成员 agent_id、question、必要 context/expected_output/attachment_ids；针对同一成员追问或答复澄清时填写 follow_up_of）。不需要开启规划模式或创建正式计划。若你要在成员并行工作期间同步继续自己的分析，设置 mode="continue"，宿主会立即启动成员并把控制权交还给你，等你完成自己的工作后再返回 action=${WaitConsultationsActionSchema.shape.action.value}（可在 master_notes 保留你的阶段分析）收集结果并综合答复用户。若直接等待成员完成，设置 mode="wait"。临时成员仅具只读权限且不可另邀其他正式成员，每轮最多并行 2 名、累计最多 4 次。若需其他正式成员修改项目文件或承担正式交付，改用 action=${REQUEST_TEAM}。`
 
 const records = family<Consultation, [string, string]>('consultation:')
 const notes = family<string, [string, string]>('master-chat-consult-notes:')
@@ -380,7 +382,7 @@ export class Consultations {
         digest(fresh.attachment_ids) !== digest(initial.attachment_ids)) throw new Error('临时协作状态已变更。')
       const msg = this.store.get<ConversationMessage>('master-chat-message:' + conversationId + ':' + messageId)
       const chat = this.store.get<Conversation>('master-chat:' + conversationId)
-      if (!msg || msg.state !== 'running' || !chat || chat.task_id || chat.project_id !== initial.project_id)
+      if (!msg || msg.state !== 'running' || msg.permission_mode !== parentMessage.permission_mode || !chat || chat.task_id || chat.project_id !== initial.project_id)
         throw new Error('原对话状态或项目归属已变更。')
       if (initial.project_id) {
         const bound = this.store.cluster.projects.get(initial.project_id)
@@ -406,7 +408,8 @@ export class Consultations {
       if (initial.attachment_ids.some(id => !allowed.has(id))) throw new Error('附件不属于本轮读取范围。')
       // A new request can narrow its attachments even for the same member and message.
       const sessionScope = `${conversationId}:consult:${agent.id}:${initial.id}`
-      const native = directory ? await readonlyInvestigation(this.store, { project_id: initial.project_id, owner: initial.owner }, signal, live,
+      const native = directory ? await readonlyInvestigation(this.store, { project_id: initial.project_id, owner: initial.owner,
+        permission_mode: parentMessage.permission_mode }, signal, live,
         (type, data) => {
           if (type === 'native.tool' && data.status !== 'started' || type === 'item/started') {
             const item = data.item as Record<string, unknown> | undefined
@@ -416,11 +419,12 @@ export class Consultations {
             }
           }
         }, { network_access: initial.network_access, scope_id: sessionScope }) : undefined
+      if (native) native.review_read = this.tools.bindRead(conversationId, messageId, initial.owner, signal, live)
       let probe: PlanningProbe | undefined
       if (directory) {
         try {
           probe = new PlanningProbe(directory, live, signal, secrets,
-            file => { live(); return this.store.cluster.attachments.importProject(file, conversationId, initial.owner) })
+            file => { live(); return this.store.cluster.attachments.importProject(file, conversationId, initial.owner) }, parentMessage.permission_mode)
         } catch { live() }
       }
       const web = initial.network_access ? new PlanningWeb(live, signal, secrets) : undefined
@@ -433,6 +437,16 @@ export class Consultations {
       const attachments = initial.attachment_ids.length
         ? this.store.cluster.attachments.selected(initial.attachment_ids, conversationId, initial.owner) : []
       const prior = initial.follow_up_of ? this.get(conversationId, initial.follow_up_of) : undefined
+      const plain = textAvailable(adapter, settings.reasoning(agent), native, !!(native || web || attachments.length))
+      const record = ConsultationOutputSchema.omit({ reply: true })
+      let facts: z.infer<typeof record> = { state: 'completed', evidence: [], read_scope: [] }
+      const session = plain && native ? withTools(native, signal, [
+        tool('consultation_record', record, '按需记录已查来源、限制或向总控请求澄清。', value => {
+          live()
+          facts = value
+          return { state: 'accepted' }
+        }),
+      ]) : native
       const payload = {
         purpose: 'consultation',
         consultation_id: initial.id,
@@ -444,13 +458,13 @@ export class Consultations {
         ...(native ? { working_directory: native.environment?.kind === 'docker' ? native.environment.directory : native.directory } : {}),
         read_only: true,
         network_access: initial.network_access,
-        instruction: '你正在协助总控完成一项临时只读调查或分析。仅基于本轮提供的文字、附件、授权项目只读内容及当前允许的公开检索作答，不要修改文件、执行业务命令、向其他正式成员派工或批准权限。如信息不足需要总控澄清，返回 state="needs_clarification" 并在 clarification 中写清具体问题；如当前范围或工具受限无法核实，返回 state="blocked" 或在 limitations 中如实说明。evidence 列出实际依据/来源，read_scope 列出实际查看过的文件或范围。',
+        instruction: plain ? '直接回复总控。保留实际依据、受限范围和需要澄清的问题。' : '你正在协助总控完成一项临时只读调查或分析。仅基于本轮提供的文字、附件、授权项目只读内容及当前允许的公开检索作答，不要修改文件、执行业务命令、向其他正式成员派工或批准权限。如信息不足需要总控澄清，返回 state="needs_clarification" 并在 clarification 中写清具体问题；如当前范围或工具受限无法核实，返回 state="blocked" 或在 limitations 中如实说明。evidence 列出实际依据/来源，read_scope 列出实际查看过的文件或范围。',
       }
-      const result = await adapter.run(agent.role, JSON.stringify(payload), z.toJSONSchema(ConsultationOutputSchema), signal, {
+      const result = await adapter.run(agent.role, JSON.stringify(payload), plain ? TEXT_OUTPUT : z.toJSONSchema(ConsultationOutputSchema), signal, {
         ...settings.reasoning(agent),
         task_id: conversationId,
         input_id: messageId,
-        prompt_purpose: 'consultation',
+        prompt_purpose: 'consultation', output_mode: plain ? 'text' : 'legacy', context_protocol: plain ? TEXT_PROTOCOL : undefined,
         ...(translation && { on_thought_boundary: progress.boundary }),
         on_progress: update => {
           progress.push(update)
@@ -464,9 +478,9 @@ export class Consultations {
           }
         },
         attachments,
-      }, native)
+      }, session)
       live()
-      const output = ConsultationOutputSchema.parse(result.output)
+      const output = plain ? { ...facts, reply: speech.parse(result.output) } : ConsultationOutputSchema.parse(result.output)
       this.store.atomic(() => {
         const fresh = this.store.get(key)
         if (!fresh || fresh.state !== 'running') return

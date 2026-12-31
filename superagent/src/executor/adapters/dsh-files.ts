@@ -19,10 +19,15 @@ const denied = 'DSH 文件未获授权、已变化或无法安全核实，未返
 /** Session-header identity is checked before the first followup, independently
  * of the worker process lease and the host's task-session binding. */
 export function dshReadPreset(session: NativeSession | undefined, ctx: Context) {
-  if (session?.purpose !== 'master_readonly') return undefined
+  if (!session || session.purpose !== 'master_readonly' && !session.host_tools && !session.isolated_workspace && !session.direct_workspace) return undefined
   const fingerprint = createHash('sha256').update(JSON.stringify([
-    session.directory, session.environment, session.permission_mode, session.read_only, session.network_access,
+    // The worker authorization binds the envelope's file mode. Keep the
+    // original on-disk transport fingerprint for pre-split worker threads.
+    session.directory, session.environment, session.permission_mode, ...session.formal_worker ? [] : [session.file_permission_mode],
+    session.read_only, session.network_access,
+    ...session.isolated_workspace || session.direct_workspace ? [session.direct_workspace ? 'direct' : true, session.resourceBoundary, session.resourcePaths] : [],
     session.investigation_tools?.identity, session.read_paths, ctx.tools.schemas().map(tool => tool.name).sort(),
+    ...session.host_tools ? [session.host_tools.identity] : [],
   ])).digest('hex')
   return 'agents-read-v1-' + fingerprint
 }
@@ -31,13 +36,14 @@ export function dshReadPreset(session: NativeSession | undefined, ctx: Context) 
  * those whose acknowledgements were lost in flight. */
 export function dshFileLeases(scope: Permissions | undefined, assertLive: () => void, command?: InvestigationTools['command']) {
   const active = new Map<string, Lock>()
+  let lifetime = new AbortController()
   function keep(lock: Lock) {
     const id = randomUUID()
     active.set(id, lock)
     return id
   }
   return {
-    async request(params: { operation?: string; path?: string; id?: string; command?: string }) {
+    async request(params: { operation?: string; path?: string; id?: string; command?: string; offset?: number; limit?: number }) {
       if (params.operation === 'release' && params.id) {
         const lock = active.get(params.id)
         if (!lock) throw new Error(denied)
@@ -64,11 +70,16 @@ export function dshFileLeases(scope: Permissions | undefined, assertLive: () => 
       if (!scope || typeof params.path !== 'string' || !isAbsolute(params.path)) throw new Error(denied)
       if (params.operation === 'check') { await scope.check(params.path); return true }
       if (params.operation !== 'pin' && params.operation !== 'pin_read') throw new Error(denied)
-      const lock = await scope.pin(params.path, params.operation === 'pin_read' ? 'read' : undefined)
-      try { assertLive() } catch (error) { await lock.close(); throw error }
+      const signal = lifetime.signal
+      const lock = params.operation === 'pin_read'
+        ? await scope.pin(params.path, 'read', signal, { offset: params.offset, limit: params.limit })
+        : await scope.pin(params.path, undefined, signal)
+      try { signal.throwIfAborted(); assertLive() } catch (error) { await lock.close(); throw error }
       return keep(lock)
     },
     async close() {
+      lifetime.abort()
+      lifetime = new AbortController()
       const pending = [...active.values()]
       active.clear()
       await Promise.allSettled(pending.map(async lock => lock.close()))
@@ -97,8 +108,9 @@ export function dshWorkerPermissions(request: (method: string, params: Record<st
     async check(path) {
       if (await request(dshFileRequest, { operation: 'check', path }) !== true) throw new Error(denied)
     },
-    async pin(path, purpose) {
-      const id = await request(dshFileRequest, { operation: purpose === 'read' ? 'pin_read' : 'pin', path })
+    async pin(path, purpose, _signal, window) {
+      const id = await request(dshFileRequest, purpose === 'read'
+        ? { operation: 'pin_read', path, offset: window?.offset, limit: window?.limit } : { operation: 'pin', path })
       if (typeof id !== 'string' || !id) throw new Error(denied)
       return { async close() {
         if (await request(dshFileRequest, { operation: 'release', id }) !== true) throw new Error(denied)
@@ -140,10 +152,10 @@ const excludes = ['.*', 'node_modules', 'vendor', 'dist', 'build', 'coverage', '
 /** Only the packaged search plugin can reach this process seam. Never permit
  * recursive content reads after preflight: a newly inserted file would escape
  * inspection. Pass the plugin's regex and flags unchanged, only narrow paths. */
-export function guardedDshSearch(argv: string[], root: string) {
+export function guardedDshSearch(argv: string[], root: string, projectRead = false) {
   if (!/^rg(?:\.exe)?$/i.test(basename(argv[0]!)) || argv[1] !== '--no-config') throw new Error(denied)
   const separator = argv.indexOf('--'), flags = argv.slice(0, separator < 0 ? undefined : separator)
-  const controls = ['--no-follow', '--no-ignore-parent', '--no-ignore-global', ...excludes]
+  const controls = ['--no-follow', '--no-ignore-parent', '--no-ignore-global', ...projectRead ? ['--hidden', '--no-ignore'] : excludes]
   if (flags[2] === '--files') {
     const path = separator < 0 ? '.' : argv[separator + 1]!
     return [...flags, ...controls, '--', relative(root, resolve(root, path)) || '.']
@@ -153,9 +165,9 @@ export function guardedDshSearch(argv: string[], root: string) {
   return [...flags, ...controls, '--', ...selected]
 }
 
-function requestedPath(directory: string, path: unknown) {
+function requestedPath(directory: string, path: unknown, pinnedRead = false) {
   if (typeof path !== 'string' || !path || /[\x00-\x1f]|^(?:[\\/]{2}|[a-z]:[^\\/])/i.test(path)
-    || path.split(/[\\/]/).includes('..')) throw new Error(denied)
+    || !pinnedRead && path.split(/[\\/]/).includes('..')) throw new Error(denied)
   return resolve(directory, path)
 }
 
@@ -176,10 +188,11 @@ export function guardDshFiles(ctx: Context, session: NativeSession, scope: Permi
     }
     try {
       live()
-      const args = exec.arguments as { file_path?: string; path?: string; pattern?: string; include?: string }
+      const args = exec.arguments as { file_path?: string; path?: string; pattern?: string; include?: string; offset?: number; limit?: number }
       if (!args || typeof args !== 'object' || 'sandbox_permissions' in args || JSON.stringify(args).length > 1024 * 1024) throw new Error(denied)
       if (exec.agent && await (ctx as any).workingDirectory.ensure(exec.agent, exec.signal) !== root) throw new Error(denied)
-      const file = requestedPath(root, exec.name === 'read' ? args.file_path : args.path ?? '.')
+      const file = requestedPath(root, exec.name === 'read' ? args.file_path : args.path ?? '.',
+        exec.name === 'read' && !!scope && session.read_only && !session.isolated_workspace && !!session.file_permission_mode)
       // The attachment owner already pins each exact original for the whole turn.
       if (exec.name === 'read' && session.read_paths?.includes(file)) {
         const result = await next()
@@ -188,9 +201,15 @@ export function guardDshFiles(ctx: Context, session: NativeSession, scope: Permi
       }
       if (!scope || session.environment?.kind === 'docker' || session.purpose === 'master_readonly' && !session.investigation_tools?.dsh_tools?.includes(exec.name)) throw new Error(denied)
       const checked = async (path: string) => { live(); await scope.check(path); live() }
-      const pin = async (path: string) => { live(); locks.push(await scope.pin(path, exec.name === 'read' ? 'read' : undefined)); live() }
+      const pin = async (path: string, window?: { offset?: number; limit?: number }) => {
+        live()
+        locks.push(await scope.pin(path, window ? 'read' : undefined, AbortSignal.any([signal, exec.signal]), window))
+        live()
+      }
       if (exec.name === 'read') {
-        await pin(file)
+        const { file_path, offset, limit } = args
+        await pin(file, { offset, limit })
+        if (exec.arguments !== args || args.file_path !== file_path || args.offset !== offset || args.limit !== limit) throw new Error(denied)
         const result = await next()
         await checked(root)
         if (!result.isError && (result.value as { path: string }).path !== file) throw new Error(denied)

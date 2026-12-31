@@ -16,6 +16,9 @@ it('exposes real SQLite attempts, receipts, versioned checks and original peer t
       return { thread_id: 'shipping-thread', turn_id: 'shipping-turn', output: { state: 'ready', summary: 'shipping self-check' } }
     }
     expect(JSON.stringify(schema)).toContain('read_execution_records')
+    const action = config?.context_protocol?.match(/按需用 (\w+)。查询本任务执行记录/)?.[1]
+    expect(action).toBe('read_execution_records')
+    expect(session?.host_tools).toBeUndefined()
     const answer = (response: unknown) => ({ thread_id: 'independent', turn_id: 'turn-' + round, output: { response } })
     if (!round++) {
       expect(value.execution_records).toBeUndefined()
@@ -24,7 +27,7 @@ it('exposes real SQLite attempts, receipts, versioned checks and original peer t
         host.store.cluster.events.add({ task_group_id: group.id, type: 'collaboration.peer_' + kind, at: group.updated_at, version: group.version,
           data: { question_id: 'Q', ticket_id: from, recipient_ticket_id: to, text, reasoning: 'never expose', prompts: ['private-role'] } })
       }
-      return answer(request(['attempts', 'sessions', 'peers'], { step_id: 'build', detail: true }))
+      return answer({ action, kind: ['attempts', 'sessions', 'peers'], step_id: 'build', detail: true })
     }
     received = value.execution_records
     const artifact = value.delivery_candidates[0]

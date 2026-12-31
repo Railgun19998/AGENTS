@@ -39,6 +39,41 @@ function fixture() {
   const input = () => JSON.parse(raw.mock.calls.at(-1)![1])
   return { store, path, raw, invoke, input }
 }
+it.each(['codex_app_server', 'antigravity_cli', 'claude_cli', 'dsh'] as const)(
+  'refreshes %s chat rules, mode and bound host tools while preserving incremental history for matching calls', async runtime => {
+    const h = fixture(), cfg: ReasoningConfiguration = { ...config(runtime), prompt_purpose: 'chat', output_mode: 'text' }
+    const session: NativeSession = { directory: tmpdir(), read_only: false, network_access: true, no_subagents: true,
+      event() {}, request: async () => ({ decision: 'decline' }) }
+    const value = { purpose: 'chat', conversation: [{ role: 'user', text: '0 / null' }], instruction: 'test' }
+    let id = (await h.invoke(value, cfg, session)).thread_id
+    expect((await h.invoke(value, cfg, session)).thread_id).toBe(id)
+    expect(h.input().instruction).toBeUndefined()
+    if (runtime === 'codex_app_server') {
+      cfg.agent.version++
+      cfg.agent.service_tier = 'priority'
+      expect((await h.invoke(value, cfg, session)).thread_id).toBe(id)
+      expect(h.raw.mock.calls.at(-1)![4]!.agent.service_tier).toBe('priority')
+    }
+    for (const change of [
+      () => { cfg.agent.agent_md = '替换规则' },
+      () => { cfg.agent.skills = [{ id: 's', name: 'same', content: '重复原文' }] },
+      () => { cfg.agent.prompts = [{ id: 'p', name: 'same', content: '重复原文' }] },
+      () => { cfg.output_mode = 'legacy' },
+      () => { session.host_tools = { identity: 'progress-v1', definitions: [], async execute() { throw Error('unexpected call') } } },
+      () => { session.host_tools = { ...session.host_tools!, identity: 'progress-v2' } },
+      () => { session.network_access = false },
+    ]) {
+      change()
+      const next = (await h.invoke(value, cfg, session)).thread_id
+      expect(next).not.toBe(id)
+      expect(h.input()).toMatchObject(value)
+      expect(h.raw.mock.calls.at(-1)![4]!.agent).toEqual(cfg.agent)
+      expect((await h.invoke(value, cfg, session)).thread_id).toBe(next)
+      expect(h.input().instruction).toBeUndefined()
+      id = next
+    }
+  })
+
 it.each(['meeting', 'chat'] as const)('starts a fresh AGY profile once for legacy %s without losing host history', async purpose => {
   const h = fixture(), cfg = { ...config(), prompt_purpose: purpose }
   const session: NativeSession = { directory: tmpdir(), read_only: purpose === 'meeting', network_access: true,
@@ -59,6 +94,21 @@ it.each(['meeting', 'chat'] as const)('starts a fresh AGY profile once for legac
   expect(second.thread_id).toBe(first.thread_id)
   if (purpose === 'meeting') expect(h.input().conversation).toBeUndefined()
   else expect(h.input().conversation).toEqual([])
+})
+
+it('resends full history and tool scope on a cold Codex dynamic-tool turn without consuming the old lease', async () => {
+  const h = fixture(), cfg: ReasoningConfiguration = { ...config('codex_app_server'), prompt_purpose: 'chat', output_mode: 'text' }
+  const session: NativeSession = { directory: tmpdir(), read_only: false, network_access: true, no_subagents: true,
+    event() {}, request: async () => ({ decision: 'decline' }),
+    host_tools: { identity: 'progress', definitions: [], async execute() { throw Error('unexpected call') } } }
+  const input = { purpose: 'chat', instruction: 'scope', conversation: [{ role: 'user', text: '零值' }] }
+  const adapter = persistentReasoner(h.store, 'task:master', { run: h.raw,
+    capabilities: { steer: 'native', intermediate: 'native', attribution: 'unknown', streaming: false, host_tools: true } })
+  const run = () => adapter.run('orchestrator', JSON.stringify(input), {}, new AbortController().signal, cfg, session)
+  const first = await run(), second = await run()
+  expect(second.thread_id).not.toBe(first.thread_id)
+  expect(h.raw.mock.calls[1]![5]?.resumed_thread).toBeUndefined()
+  expect(h.input()).toMatchObject(input)
 })
 
 const source = { id: 'source', name: 'source.txt', kind: 'text' as const, media_type: 'text/plain', bytes: 1,
@@ -482,6 +532,23 @@ function workerInput(assignment_id: string) {
 }
 const workerSession: NativeSession = { directory: tmpdir(), read_only: false, network_access: true, event() {}, request: async () => ({}) }
 
+it('remembers direct worker tool registration across interruption but never stores an executor or extends the grant', async () => {
+  const h = fixture(), cfg = { ...config('codex_app_server'), ticket_id: 'A' }
+  const session = { ...workerSession, formal_worker: true as const, direct_workspace: true as const }
+  h.raw.mockImplementationOnce(async (_role, _input, _schema, _signal, _config, native) => {
+    native!.event('session.started', { thread_id: 'original', codex_direct_files: true })
+    throw new Error('interrupted')
+  })
+  await expect(h.invoke(workerInput('first'), cfg, session)).rejects.toThrow('interrupted')
+  expect(workerState(h)).toMatchObject({ thread_id: 'original', completed: false, codex_direct_files: true })
+  await h.invoke(workerInput('retry'), cfg, { ...session, resumed_thread: 'original', resourcePaths: ['current'] })
+  const current = h.raw.mock.calls.at(-1)![5]!
+  expect(current.continue_direct_files).toBe(true)
+  expect(current.resourcePaths).toEqual(['current'])
+  expect(current.host_tools).toBeUndefined()
+  expect(workerState(h)).toMatchObject({ completed: true, codex_direct_files: true })
+})
+
 it('does not confirm continuation on a conflicting native turn receipt even when the thread matches', async () => {
   const h = fixture(), cfg = { ...config('codex_app_server'), ticket_id: 'A' }
   const first = await h.invoke(workerInput('first'), cfg, workerSession)
@@ -543,6 +610,29 @@ it('honors a legacy empty-path key in place and fails closed on conflicting or c
   expect(h.raw).toHaveBeenCalledTimes(1)
   expect(h.store.get('cluster-runtime-generation:task:master')).toBe(generation)
 })
+
+it.each([['codex_app_server', 'auto', false], ['dsh', 'full', true], ['dsh', 'ask', false]] as const)(
+  'resumes a pre-split %s worker with %s in place and detects duplicate receipts', async (runtime, mode, read_only) => {
+    const h = fixture(), cfg = { ...config(runtime), ticket_id: 'A' }
+    const permission_mode = read_only ? 'ask' : mode
+    const before = { ...workerSession, formal_worker: true as const, permission_mode, read_only }
+    const first = await h.invoke(workerInput('first'), cfg, before)
+    const resume = { ...before, file_permission_mode: mode, resumed_thread: first.thread_id }
+    const prefix = 'cluster-runtime-session:task:master:'
+    const [key] = h.store.keys(prefix)
+    assertWorkerResumeBinding(h.store, 'task:master', 'orchestrator', cfg, resume, workerGrant, 'plan')
+    expect((await h.invoke(workerInput('retry'), cfg, resume)).thread_id).toBe(first.thread_id)
+    expect(h.store.keys(prefix)).toEqual([key])
+    expect(h.store.get(key!)).toMatchObject({ assignment_id: 'retry', completed: true })
+    expect(() => assertWorkerResumeBinding(h.store, 'task:master', 'orchestrator', cfg, resume,
+      { ...workerGrant, envelope_hash: 'different' }, 'plan')).toThrow(WorkerResumeBindingError)
+    const current = prefix + digest({ role: 'orchestrator', runtime, path: '', agent: cfg.agent.id, model: 'chosen',
+      directory: before.directory, read_only, network_access: true, permission_mode, file_permission_mode: mode,
+      text: false, worker_authorization: workerGrant, effectivePlan: 'plan' })
+    h.store.set(current, { thread_id: 'another', assignment_id: 'retry' })
+    await expect(h.invoke(workerInput('again'), cfg, resume)).rejects.toMatchObject({ reason: 'conflict' })
+    expect(h.raw).toHaveBeenCalledTimes(2)
+  })
 
 const workerConfig = (turn: string) => ({ ...config(), ticket_id: 'A', attachment_context: { turn, request: turn, archived: true } })
 function workerState(h: ReturnType<typeof fixture>) {

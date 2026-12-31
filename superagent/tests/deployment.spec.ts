@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Config, executable, machineOf, resolveDeployment, resolveFeishuBot, type Machine, type Probe } from '../src/deployment.ts'
-import { gitEnv } from './fixtures/git.ts'
+import { gitEnv, gitFixtureRoot, checkFixtureRoot } from './fixtures/git.ts'
 
 const exec = promisify(execFile)
 let dir: string
@@ -23,7 +23,7 @@ const probe: Probe = async argv => (await exec(argv[0]!, argv.slice(1), { env: {
 const setupError = (place: string, code: string, values: Record<string, unknown> = {}) => expect.objectContaining({ place, code, values: expect.objectContaining(values) })
 
 async function setupFixture() {
-  dir = mkdtempSync(join(tmpdir(), 'deployment-'))
+  dir = mkdtempSync(join(gitFixtureRoot(), 'deployment-'))
   mkdirSync(join(dir, 'bin')); mkdirSync(join(dir, 'state', 'worker-bin'), { recursive: true }); mkdirSync(join(dir, 'widgets', 'src'), { recursive: true })
   path = [join(dir, 'state-link', 'worker-bin'), `${join(dir, 'state', 'worker-bin')}/`, join(dir, 'bin'), '/usr/bin', '/bin'].join(':')
   gh(join(dir, 'bin', 'gh'), 'Agent-Bot')
@@ -31,7 +31,9 @@ async function setupFixture() {
   // Stale worker shims with the same binary name must be skipped regardless of PATH normalization or symlinks.
   program(join(dir, 'state', 'worker-bin', 'gh'))
   symlinkSync(join(dir, 'state'), join(dir, 'state-link'))
+  checkFixtureRoot(dir, 'widgets', true)
   await exec('git', ['init', '-q', join(dir, 'widgets')], { env: gitEnv() })
+  checkFixtureRoot(dir, 'widgets')
   await exec('git', ['-C', join(dir, 'widgets'), 'remote', 'add', 'origin', 'git@github.com:acme/widgets.git'], { env: gitEnv() })
 }
 
@@ -57,7 +59,7 @@ describe('configuration schema', () => {
 
 describe.skipIf(process.platform === 'win32' || !existsSync('/bin/sh'))('setup', () => {
   beforeEach(setupFixture)
-  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true, maxRetries: 5 }) })
   it('reads the repository from the GitHub Source and the accounts from their CLIs, skipping the worker shims', async () => {
     const deployment = await resolveDeployment(machine(), { repository: 'acme/widgets', cli: 'gh' }, probe, path)
     expect(deployment).toMatchObject({ repository: 'acme/widgets', github: { cli: join(dir, 'bin', 'gh'), login: 'Agent-Bot', noreply: '7+Agent-Bot@users.noreply.github.com' } })

@@ -5,6 +5,8 @@ import { caller, usePoll, type ApiMessages, type Call, type SetupView, type Stat
 import type { Route } from './route.ts'
 import STYLES from './client.css?raw'
 import VISUAL_STYLES from './visuals.css?raw'
+import DECISIONS from './decision-dialog.css?raw'
+import QUESTIONS from './question-options.css?raw'
 import { errorText, setupText, valueLabel, type T } from './text.ts'
 import { AgentAvatarProvider } from './agent-avatar.tsx'
 
@@ -105,7 +107,7 @@ export function PanelProvider({ t, interval = 5000, openSession = noSession, nav
   const data = useMemo(() => ({ state, error, reload, setup: state?.setup, running: state?.load.running ?? 0, restarts }), [state, error,
     reload, restarts])
   return <Panel.Provider value={context}><PanelState.Provider value={data}>
-    <style>{STYLES + VISUAL_STYLES}</style>
+    <style>{STYLES + VISUAL_STYLES + DECISIONS + QUESTIONS}</style>
     <AgentAvatarProvider call={call}>{children}</AgentAvatarProvider>
     {toast && <Toast key={toast.id} text={toast.text} onDone={() => setToast(undefined)} />}
   </PanelState.Provider></Panel.Provider>

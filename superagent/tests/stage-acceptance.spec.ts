@@ -29,7 +29,7 @@ async function exercise(allow: boolean, live: string, downstream = false) {
     if (role !== 'verifier') return reply()
     const { id: artifact_id, sha256 } = delivery_candidates[0]
     const fact = { ...sample, artifact_ids: [artifact_id], status: 'passed' }
-    if (thread_id !== 'audit') return reply({ files: [],
+    if ((work_item?.id ?? thread_id) !== 'audit') return reply({ files: [],
       checks: delivery_candidates.map((f: { id: string; sha256: string }) => ({ artifact_id: f.id, sha256: f.sha256,
         status: 'passed', method: '逐项验证', evidence: '完成' })),
       scenarios: [{ ...fact, item_id: 'live', ...(live === 'pending' ? { status: 'pending', cases: 0, actual: '仍缺凭据' } : {}),

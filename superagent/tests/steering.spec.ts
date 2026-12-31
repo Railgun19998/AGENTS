@@ -15,6 +15,39 @@ async function target(h: ReturnType<typeof host>, id: string) {
   return taskSteering(h.store).view(id, 'local-owner').targets.find(item => item.available)!
 }
 const protocol = (h: ReturnType<typeof host>) => readFileSync(join(h.directory, 'protocol.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+it.each(['sync', 'microtask', 'targets', 'disconnected'])('keeps guidance read-only during %s status lookup and concurrent replay', async scenario => {
+  const release = Promise.withResolvers<void>(), command = identity()
+  const body = { target_id: '', text: '附表保留实测零' }
+  const seen: string[] = []
+  let replay: ReturnType<TaskSteering['send']> | undefined
+  const steer: LiveTurn['steer'] = vi.fn(async () => {
+    if (scenario === 'microtask') await Promise.resolve()
+    seen.push(...registry.view(id, command.actor, scenario === 'targets').receipts.map(r => r.state))
+    replay = registry.send(id, body, command)
+    if (scenario === 'disconnected') throw new Error('connection lost')
+    return guidanceAccepted
+  })
+  const h = host('unused', { supportsSteering: true, async run(_r, _i, _s, _signal, _config, session, observe) {
+    session!.event('session.started', { thread_id: 'worker' }); session!.event('session.turn', { turn_id: 'turn' })
+    observe?.({ thread_id: 'worker', turn_id: 'turn', steer })
+    await release.promise
+    return { thread_id: 'worker', turn_id: 'turn', output: { state: 'ready', summary: '已完成' } }
+  } })
+  const id = h.start().task.id, registry = taskSteering(h.store)
+  try {
+    const recipient = await target(h, id)
+    body.target_id = recipient.id
+    const receipt = await registry.send(id, body, command)
+    expect(seen).toEqual(scenario === 'targets' ? [] : ['pending'])
+    expect(await replay).toEqual(receipt)
+    expect(await registry.send(id, body, command)).toEqual(receipt)
+    expect(receipt).toMatchObject(scenario === 'disconnected' ? { state: 'unknown', code: 'receipt_lost' } : { state: 'delivered' })
+    expect(steer).toHaveBeenCalledOnce()
+    expect(h.store.cluster.events.recent(id).filter(e => e.type.startsWith('steering.')).map(e => e.type))
+      .toEqual(['steering.pending', 'steering.' + receipt.state])
+  } finally { release.resolve(); await h.effects.idle('launch') }
+})
+
 it('queues steered image and text originals for a safe batch boundary while keeping live receipts free of binary data', async () => {
   const h = host(), d = h.start(), recipient = await target(h, d.task.id)
   const image = createCanvas(10, 10).toBuffer('image/png').toString('base64')
@@ -202,6 +235,8 @@ it('retains unknown durable receipts across a simulated restart instead of repla
   const h = host('steer-lost'), d = h.start(), recipient = await target(h, d.task.id), command = identity()
   const promise = taskSteering(h.store).send(d.task.id, { target_id: recipient.id, text: '原文' }, command)
   const restarted = new TaskSteering(h.store)
+  expect(restarted.view(d.task.id, command.actor).receipts).toMatchObject([{ state: 'unknown', code: 'host_restarted' }])
+  expect(h.store.cluster.events.recent(d.task.id).filter(e => e.type.startsWith('steering.')).map(e => e.type)).toEqual(['steering.pending'])
   expect(await restarted.send(d.task.id, { target_id: recipient.id, text: '原文' }, command)).toMatchObject({ state: 'unknown', code: 'host_restarted' })
   await promise
   expect(protocol(h).filter(item => item.method === 'turn/steer')).toHaveLength(1)

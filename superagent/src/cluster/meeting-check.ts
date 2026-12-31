@@ -1,5 +1,6 @@
 /** Meeting experiments use the host sandbox. Native investigation stays read-only. */
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { z } from 'zod'
@@ -22,7 +23,15 @@ export function recoveryCheck(input: MeetingCheck, output: Awaited<ReturnType<ty
   return { command: redactText(input.command, { secrets }).slice(0, 160), status: output.status, message: output.message,
     exit_code: output.exit_code ?? null, stdout: stream(output.stdout), stderr: stream(output.stderr) }
 }
-export interface CheckView {
+export type CheckView = {
+  kind: 'read'
+  id: string
+  path: string
+  range: string
+  description: string
+  state: 'pending'
+} | {
+  kind?: 'test'
   id: string
   description: string
   command: string
@@ -31,7 +40,8 @@ export interface CheckView {
   state: 'review' | 'pending' | 'running'
 }
 export const checkShell = process.platform === 'win32' ? 'PowerShell' : 'Bash'
-export const CHECK_PROTOCOL = '需要实际验证时可先返回宿主动作 meeting_test，提供 description 和 command，得到结果后继续讨论。仅按用户授权运行项目测试、构建、诊断或短时启动本地服务并在同一命令中验证和停止。禁止修改正式源码、破坏数据、安装、发布、访问凭据或生产系统、启动其他 Agent、绕过沙箱或遗留后台进程。项目只读，临时脚本、构建输出及缓存放到环境变量 AGENTS_TEST_DIR 指向的独立目录，每条命令结束即清理。命令和结果仅供验证，不构成正式验收。检查退出码、超时及截断，拒绝后不得换方式重试。'
+export const CHECK_DESCRIPTION = '提供 description 和 command，得到结果后继续讨论。仅按用户授权运行项目测试、构建、诊断或短时启动本地服务并在同一命令中验证和停止。禁止修改正式源码、破坏数据、安装、发布、访问凭据或生产系统、启动其他 Agent、绕过沙箱或遗留后台进程。项目只读，临时脚本、构建输出及缓存放到环境变量 AGENTS_TEST_DIR 指向的独立目录，每条命令结束即清理。命令和结果仅供验证，不构成正式验收。检查退出码、超时及截断，拒绝后不得换方式重试。'
+export const CHECK_PROTOCOL = `需要实际验证时可先返回宿主动作 ${MeetingCheckSchema.shape.action.value}，${CHECK_DESCRIPTION}`
 export const checkLimit = 120000
 
 const samePath = (a: string, b: string) => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
@@ -62,23 +72,32 @@ export async function runMeetingCheck(input: MeetingCheck, directory: string, en
   if (!samePath(realpathSync(base), base)) throw new Error('临时目录无效')
   const scratch = mkdtempSync(join(base, 'check-'))
   try {
-    // Never pass the project's directory or the workflow's full mode as a sandbox write grant.
+    // The meeting already obtained a one-shot decision for this exact test.
+    // Bind it to the translated command, without changing the scratch sandbox.
+    const windows = process.platform === 'win32'
+    const quoted = "'" + project.replaceAll("'", windows ? "''" : "'\\''") + "'"
+    const shell = windows
+      ? `$env:AGENTS_TEST_DIR = (Get-Location).Path\nSet-Location -LiteralPath ${quoted} -ErrorAction Stop\n`
+      : `export AGENTS_TEST_DIR="$PWD"\ncd -- ${quoted} || exit 1\n`
+    const script = shell + input.command + (windows ? '\nif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }' : '')
+    const command = environment?.kind === 'conda' ? condaShellCommand(environment, script) : script
+    const tool = windows ? 'pwsh' : 'bash'
+    const args = { description: input.description, command, timeoutMs: checkLimit }
+    let consumed = false
     const tools = await AgentsTools.create({ directory: scratch, read_only: false, network_access: true,
-      no_subagents: true, permission_mode: 'ask', event: () => {}, request: async () => ({ decision: 'decline' }) },
+      no_subagents: true, permission_mode: 'ask', event: () => {}, request: async (method, params) => {
+        live()
+        if (consumed || method !== 'item/commandExecution/requestApproval' || params.tool !== tool ||
+            params.cwd !== scratch || params.escalation || !isDeepStrictEqual(params.arguments, args))
+          throw new Error('会议测试与已批准命令不一致。')
+        consumed = true
+        return { decision: 'accept' }
+      } },
     signal, value => redactValue(value, { secrets, maxLength: 65536 }))
     try {
-      const windows = process.platform === 'win32'
-      const quoted = "'" + project.replaceAll("'", windows ? "''" : "'\\''") + "'"
-      const shell = windows
-        ? `$env:AGENTS_TEST_DIR = (Get-Location).Path\nSet-Location -LiteralPath ${quoted} -ErrorAction Stop\n`
-        : `export AGENTS_TEST_DIR="$PWD"\ncd -- ${quoted} || exit 1\n`
-      const script = shell + input.command + (windows ? '\nif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }' : '')
-      const command = environment?.kind === 'conda' ? condaShellCommand(environment, script) : script
       live()
       if (!samePath(realpathSync(directory), project)) throw new Error('项目目录已变化')
-      const result = await tools.execute(randomUUID(), windows ? 'pwsh' : 'bash', {
-        description: input.description, command, timeoutMs: checkLimit,
-      })
+      const result = await tools.execute(randomUUID(), tool, args)
       live()
       const output = result.value as { exitCode?: number | null; timedOut?: boolean; aborted?: boolean
         stdout?: { text: string; truncated: boolean }; stderr?: { text: string; truncated: boolean }; sandbox?: { denied?: boolean } } | undefined

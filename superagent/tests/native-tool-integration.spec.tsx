@@ -32,7 +32,7 @@ const cleanup: (() => void)[] = []
 afterEach(() => { for (const close of cleanup.splice(0).reverse()) close() })
 function setup() {
   const directory = mkdtempSync(join(tmpdir(), 'agents-native-tools-'))
-  cleanup.push(() => rmSync(directory, { recursive: true, force: true }))
+  cleanup.push(() => rmSync(directory, { recursive: true, force: true, maxRetries: 5 }))
   writeFileSync(join(directory, 'entry.txt'), 'HEAD\nTAIL-27')
   const host = clusterHost(), abort = new AbortController()
   cleanup.push(host.close, () => abort.abort())

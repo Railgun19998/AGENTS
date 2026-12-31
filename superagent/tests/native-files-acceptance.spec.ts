@@ -126,13 +126,13 @@ windows('limits Claude to the subset declared by this transport', () => {
   expect(policy?.tools).toEqual(['Read'])
 })
 
-windows('rejects a Claude Glob starting outside the approved project even if its target is approved', () => {
+windows('rejects a Claude Glob starting outside the approved project even if its target is approved', async () => {
   const { root, route, signal } = fixture('claude_cli')
   const policy = claudePlanningRead(route.session!, signal)!
   const input = { path: root, pattern: 'approved/src/doc.ts' }
   try {
     policy.observe({ type: 'assistant', session_id: 't', message: { content: [{ type: 'tool_use', name: 'Glob', id: 'g', input }] } }, 't')
-    expect(policy.decide('id', { tool_name: 'Glob', tool_use_id: 'g', input })).toMatchObject({ behavior: 'deny' })
+    expect(await policy.decide('id', { tool_name: 'Glob', tool_use_id: 'g', input })).toMatchObject({ behavior: 'deny' })
   } finally { policy.close() }
 })
 

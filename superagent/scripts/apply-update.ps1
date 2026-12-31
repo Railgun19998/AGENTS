@@ -11,7 +11,12 @@ $startCmdName = "$([char]0x542F)$([char]0x52A8)AGENTS.cmd"
 $stopCmdName = "$([char]0x7EC8)$([char]0x6B62)AGENTS.cmd"
 
 function Write-JsonFile {
-    param([string]$Path, [object]$Data)
+    param([string]$Path, [object]$Data, [string]$ExpectedRun)
+    $isStatus = $PSBoundParameters.ContainsKey('ExpectedRun')
+    if ($isStatus) {
+        if ($Path -ne (Join-Path $updatesDir 'status.json')) { throw 'Unexpected update status path.' }
+        Assert-InstallPath $Path
+    }
     $parent = Split-Path -Parent $Path
     if ($parent -and -not (Test-Path -LiteralPath $parent)) {
         New-Item -ItemType Directory -Path $parent -Force | Out-Null
@@ -19,8 +24,21 @@ function Write-JsonFile {
     $json = $Data | ConvertTo-Json -Depth 8
     $temp = $Path + '.' + [guid]::NewGuid().ToString() + '.tmp'
     [System.IO.File]::WriteAllText($temp, $json, $utf8NoBom)
+    $timer = [Diagnostics.Stopwatch]::StartNew()
     for ($attempt = 0; ; $attempt++) {
         try {
+            if ($isStatus) {
+                # An updater with a delayed write must not overwrite another handoff.
+                Assert-InstallPath $Path
+                Assert-InstallPath $temp
+                if ($ExpectedRun -or [IO.File]::Exists($Path)) {
+                    $prior = [IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8) | ConvertFrom-Json
+                    if ([string]$prior.run_id -cne $ExpectedRun -or
+                        $prior.state -notin @('applying','stopping','installing','verifying')) {
+                        throw 'Update status run ID or state changed.'
+                    }
+                }
+            }
             if ([System.IO.File]::Exists($Path)) {
                 # Windows PowerShell converts ordinary $null into an empty path here.
                 [System.IO.File]::Replace($temp, $Path, [System.Management.Automation.Language.NullString]::Value)
@@ -29,7 +47,12 @@ function Write-JsonFile {
             }
             return
         } catch {
-            if ($attempt -ge 5) { throw }
+            # A Windows reader can temporarily deny rename/delete sharing. Never
+            # delete status.json, change its ACL or retry the installation itself.
+            $cause = $_.Exception.GetBaseException()
+            if (($cause -isnot [IO.IOException] -and $cause -isnot [UnauthorizedAccessException]) -or
+                ($cause.HResult -band 0xffff) -notin @(5,32,33) -or $attempt -ge 50 -or
+                $timer.ElapsedMilliseconds -ge 4000 -or ![IO.File]::Exists($temp)) { throw }
             Start-Sleep -Milliseconds 80
         }
     }
@@ -39,6 +62,30 @@ function Normalize-Version {
     param([string]$Value)
     if (-not $Value) { return '' }
     return ($Value.Trim() -replace '^(?i)ver', '' -replace '^(?i)v', '')
+}
+
+function Assert-ResourceCompatibility {
+    param([string]$DatabasePath, [string]$PreviousPath = '')
+    # The original host checks before handing off. Recheck under the install lock:
+    # a failed candidate may have written a lease after the backup was taken.
+    $node = Join-Path $projectRoot 'runtime\node.exe'
+    if (![IO.File]::Exists($node)) { $node = (Get-Command node.exe -ErrorAction Stop).Source }
+    @'
+const { DatabaseSync } = require('node:sqlite')
+function version(path) {
+  const db = new DatabaseSync(path, { readOnly: true })
+  try {
+    if (db.prepare("SELECT 1 FROM kv WHERE key GLOB 'resource-lease:*' AND json_extract(value,'$.state') IS NOT 'released' LIMIT 1").get())
+      throw Error('Resource leases remain active or require review')
+    const schema = Number(db.prepare("SELECT value FROM kv WHERE key='schema'").get()?.value)
+    if (!Number.isSafeInteger(schema) || schema > 16 || schema < 10) throw Error('Unsupported store version')
+    return schema
+  } finally { db.close() }
+}
+const current = version(process.argv[2])
+if (process.argv[3] && current !== version(process.argv[3])) throw Error('Database version changed')
+'@ | & $node --no-warnings - $DatabasePath $PreviousPath
+    if ($LASTEXITCODE -ne 0) { throw 'Resource leases or database compatibility could not be verified. No version switch or database replacement is safe.' }
 }
 
 function Test-AllowedPatchEntry {
@@ -273,7 +320,7 @@ function Write-UpdateStatus {
     if ($BackupDir) { $payload.backup_dir = $BackupDir }
     if ($runId) { $payload.run_id = $runId }
     if ($full) { $payload.mode = 'full' }
-    Write-JsonFile -Path $StatusFile -Data $payload
+    Write-JsonFile -Path $StatusFile -Data $payload -ExpectedRun $runId
 }
 
 if (-not (Test-Path -LiteralPath $JobFile -PathType Leaf)) {
@@ -398,12 +445,14 @@ try {
 
     Write-UpdateStatus -StatusFile $statusFile -State 'installing' -FromVersion $fromVersion -TargetVersion $targetVersion -Message 'Backing up data and installing update files.'
 
+    # Both patch and full installs must exclude other hosts on all ports until launch.
+    $lease = [IO.File]::Open((Join-Path $dataDir 'local-host.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
     if ($full) {
-        # Do not touch SQLite while another instance owns this data directory on any port.
-        $lease = [IO.File]::Open((Join-Path $dataDir 'local-host.lock'), 'Open', 'ReadWrite', 'None')
         if (Test-Path -LiteralPath $backupDir) { throw 'Windows update backup already exists.' }
         if (![IO.File]::Exists((Join-Path $dataDir 'orchestrator.sqlite'))) { throw 'Cannot back up missing application database.' }
     }
+    $liveDatabase = Join-Path $dataDir 'orchestrator.sqlite'
+    Assert-ResourceCompatibility -DatabasePath $liveDatabase
     $backupDataDir = Join-Path $backupDir 'data'
     $backupFilesDir = Join-Path $backupDir 'files'
     New-Item -ItemType Directory -Path $backupDataDir -Force | Out-Null
@@ -521,20 +570,13 @@ try {
     } elseif ($modified) {
         try {
             Stop-UpdateCandidate -Port $port -Entrypoint $entrypoint -DataDirectory $dataDir -LaunchId $launchId
+            if (!$lease) {
+                $lease = [IO.File]::Open((Join-Path $dataDir 'local-host.lock'), 'Open', 'ReadWrite', 'None')
+            }
+            # A byte-for-byte SQLite restore would discard post-backup approvals, receipts
+            # and operation evidence. Roll back only the application, using the live data.
+            Assert-ResourceCompatibility -DatabasePath $liveDatabase -PreviousPath (Join-Path $backupDataDir 'orchestrator.sqlite')
             if ($full) {
-                if (!$lease) {
-                    $lease = [IO.File]::Open((Join-Path $dataDir 'local-host.lock'), 'Open', 'ReadWrite', 'None')
-                    # A failed candidate may already have migrated SQLite or created WAL/SHM files.
-                    foreach ($dbName in $dbNames) {
-                        $dbFile = Join-Path $dataDir $dbName
-                        $saved = Join-Path $backupDataDir $dbName
-                        if ([IO.File]::Exists($saved)) {
-                            [IO.File]::Copy($saved, $dbFile, $true)
-                        } elseif ($dbName -ne 'orchestrator.sqlite') {
-                            [IO.File]::Delete($dbFile)
-                        }
-                    }
-                }
                 foreach ($rel in $movedDirectories) {
                     $target = Join-Path $projectRoot $rel
                     if ([IO.Directory]::Exists($target)) {

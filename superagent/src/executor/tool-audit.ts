@@ -9,6 +9,7 @@ import { autoReviewMetadata, isAutoReview, receiptId } from './adapters/codex-to
 type Fields = Record<string, unknown>
 interface Call {
   name: string; kind: 'readonly' | 'local' | 'unknown'; paths: Set<string>; ended: boolean
+  deletes?: Set<string>
   thread?: string; turn?: string; status?: string; managed?: symbol
 }
 interface Review {
@@ -123,9 +124,10 @@ export function observeTools(scope?: string) {
       const paths = [args.file_path, args.path, args.TargetFile, args.AbsolutePath, args.destination, args.target_path]
       for (const list of [raw.changes, raw.locations]) if (Array.isArray(list)) for (const change of list) {
         const kind = fields(change).kind
-        if (kind === 'delete' || fields(kind).type === 'delete' || fields(kind).move_path || fields(kind).movePath) call.kind = 'unknown'
-        if (typeof fields(change).path !== 'string') call.kind = 'unknown'
-        paths.push(fields(change).path)
+        const path = fields(change).path
+        if (typeof path !== 'string' || !path || fields(kind).move_path || fields(kind).movePath) call.kind = 'unknown'
+        else if (kind === 'delete' || fields(kind).type === 'delete') (call.deletes ??= new Set()).add(path)
+        paths.push(path)
       }
       for (const path of paths) if (typeof path === 'string' && path) {
         if (step === 'summary' && !call.paths.has(path)) problem('tool_path_mismatch', id, undefined, turn)
@@ -207,7 +209,7 @@ export function observeTools(scope?: string) {
       tool('tool:', data.call_id ?? data.id, data, terminal ? 'end' : 'start')
     }
   }
-  function summary() {
+  function summary(privatePause = false) {
     const audit = { readonly: 0, local: 0, unknown: 0, pending: Math.max(0, approvals), verified_files: 0 }
     const issues = [...failures]
     if (approvals > 0) issues.push(issue('permission.requested', 'approval_missing_end', undefined, undefined, turnId))
@@ -228,7 +230,7 @@ export function observeTools(scope?: string) {
       }
     }
     for (const [key, call] of calls) {
-      audit[call.kind]++
+      audit[call.deletes && !privatePause ? 'unknown' : call.kind]++
       if (call.ended) continue
       audit.pending++
       issues.push(issue(key.startsWith('item:') ? 'item/started' : 'native.tool', 'tool_missing_end', key.slice(key.indexOf(':') + 1), undefined, call.turn))
@@ -239,30 +241,36 @@ export function observeTools(scope?: string) {
   }
   function completedEdits() {
     if (denied || !summary().complete) return []
-    return [...calls].flatMap(([key, call]) => call.kind === 'local' && call.ended
+    return [...calls].flatMap(([key, call]) => call.kind === 'local' && !call.deletes && call.ended
       ? [{ item_id: key.slice(key.indexOf(':') + 1), paths: [...call.paths] }] : [])
   }
-  function finish(envelope: ExecutionEnvelope, own: string[], observed?: FileChangeSummary) {
-    const result: ReturnType<typeof summary> & { proof?: RecoveryProof } = summary()
+  function finish(envelope: ExecutionEnvelope, own: string[], observed?: FileChangeSummary, pausedDeletions?: Set<string>) {
+    const result: ReturnType<typeof summary> & { proof?: RecoveryProof; removed?: Set<string> } = summary(!!pausedDeletions)
     const { complete, audit } = result
     if (!complete || opaque || audit.unknown || !observed || observed.partial || denied ||
       [...approvedWrites].some(key => calls.get(key)?.kind !== 'local'))
       return { ...result, unsafe: true }
     if (!audit.local) return { ...result, unsafe: observed.files.length > 0 }
     try {
-      const root = envelope.working_directory, paths = new Map<string, string>()
+      const root = envelope.working_directory, paths = new Map<string, string>(), removed = new Set<string>()
       for (const call of calls.values()) for (const raw of call.paths) {
         const path = projectHostPath(root, raw, envelope.environment), absolute = projectFileScope(root, path)
         if (!own.some(scope => isWithin(scope, absolute))) return { ...result, unsafe: true }
+        // Only a separately verified pause checkpoint can prove absence.
+        if (call.deletes?.has(raw)) {
+          if (!pausedDeletions?.has(path)) return { ...result, unsafe: true }
+          removed.add(path)
+        }
         paths.set(absolute, path)
       }
-      if (!paths.size || paths.size > 256 || observed.files.some(file => file.kind === 'deleted' || !paths.has(projectFileScope(root, file.path))))
+      if (!paths.size || paths.size > 256 || observed.files.some(file => file.kind === 'deleted' && !removed.has(file.path) ||
+          !paths.has(projectFileScope(root, file.path))))
         return { ...result, unsafe: true }
-      const proof = { envelope_id: envelope.id, files: [...paths.values()].map(path => pin(root, path)) }
-      audit.verified_files = proof.files.length
-      return { ...result, unsafe: false, proof }
+      const proof = { envelope_id: envelope.id, files: [...paths.values()].filter(path => !removed.has(path)).map(path => pin(root, path)) }
+      audit.verified_files = proof.files.length + removed.size
+      return { ...result, unsafe: false, proof, removed }
     } catch { return { ...result, unsafe: true } }
   }
-  return { event, finish, completedEdits, incompleteAcp: () => acp && (!!failures.length ||
+  return { event, finish, completedEdits, settled: () => !denied && summary().complete, incompleteAcp: () => acp && (!!failures.length ||
     [...calls].some(([key, call]) => key.startsWith('acp:') && !call.ended)) }
 }

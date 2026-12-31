@@ -9,6 +9,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fetch as undiciFetch, type Dispatcher } from 'undici'
 import { z } from 'zod'
 import type { Store } from '../app/store.ts'
+import { hasUnresolvedResources } from '../app/resource-schema.ts'
 import { ClusterSettings } from './configuration.ts'
 import { ClusterError } from './model.ts'
 import { networkDispatcher } from './network.ts'
@@ -163,6 +164,7 @@ function readLocalLockfileSha256(superagentDir: string): string | null {
 
 /** Check whether local tasks, chats, meetings, QQ queues, or effects are active in SQLite. */
 export function findActiveWork(store: Store): string | null {
+  if (hasUnresolvedResources(store.db)) return '存在运行中或待核查的写入占用，旧版本无法识别，暂不能切换版本'
   const parsed = (table: string): Record<string, any>[] => store.db.prepare(`SELECT value FROM ${table}`).all()
     .map(row => JSON.parse(String((row as { value: string }).value)) as Record<string, any>)
   const groups = parsed('cluster_task_group')

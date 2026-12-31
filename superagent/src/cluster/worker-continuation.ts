@@ -9,6 +9,10 @@ import { reportedBlock } from './branch-scheduling.ts'
 import { digest } from './engine.ts'
 import { independentVerification, isApiRuntime, writePaths, type ExecutionEnvelope, type PlanRevision, type PlanStep, type TaskGroup } from './model.ts'
 import { executionBoundary, sameWorkerScope } from './plan-revision.ts'
+import { verificationRound } from './verification-round.ts'
+import { hashInputs, integrationHead } from './workspace-integration.ts'
+import { reportReviewProof } from './workspace-reports.ts'
+import { loadWorkspace } from './workspace-store.ts'
 
 type Execution = NonNullable<NonNullable<Assignment['native']>['execution']>
 
@@ -19,7 +23,12 @@ export function workerExecution(group: TaskGroup, envelope: ExecutionEnvelope, s
   const { id, role, depends_on, references, reuse_artifact_ids, reference_artifact_ids, input_files, output_files } = step
   return { plan_id: group.plan_id!, envelope_id: envelope.id, grant_id: group.grant_id!,
     effective_plan: memory_boundary === undefined ? undefined : envelope.plan_hash,
-    visibility: digest({ owner, project_id, memory_boundary, working_directory, environment, tools, permission_mode, network_access, external_data, native_delegation,
+    visibility: digest({ ...(envelope.workspace_mode && { workspace_mode: envelope.workspace_mode }),
+      ...(envelope.workspace_inputs && { workspace_inputs: envelope.workspace_inputs }),
+      ...(envelope.workspace_policy && { workspace_policy: envelope.workspace_policy }),
+      ...(envelope.workspace_git_native && { workspace_git_native: true }),
+      ...(envelope.verification_reports && { verification_reports: true }),
+      ...(envelope.workspace_access && { workspace_access: envelope.workspace_access }), owner, project_id, memory_boundary, working_directory, environment, tools, permission_mode, network_access, external_data, native_delegation,
       id, role, exclusive_resources: step.exclusive_resources, depends_on, references, reuse_artifact_ids,
       reference_artifact_ids, input_files, output_files, write_paths: writePaths(step) }) }
 }
@@ -187,6 +196,9 @@ export function priorWorker(store: Store, group: TaskGroup, plan: PlanRevision, 
   const ticket = store.tickets.get(id), attempt = ticket?.assignments.at(-1)
   if (!ticket || !sameWorkItem(origin, step.id, ticket, key => store.cluster.plans.get(key)) ||
     !attempt || attempt.state !== 'ended') return
+  // The preview disclosed a new private tree. No implicit thread transfer
+  // across grants for a completed isolated step without a session request.
+  if (!action && (attempt.native?.workspace || envelope.workspace_mode) && ticket.ended?.outcome === 'completed') return
   const returned = replacedReport(store, origin, ticket)
   if (!returned && (ticket.ended?.outcome !== 'completed' || attempt.report?.state !== 'ready' ||
     attempt.native?.state !== 'completed')) return
@@ -194,23 +206,117 @@ export function priorWorker(store: Store, group: TaskGroup, plan: PlanRevision, 
   if (binding) return { ticket, attempt, binding }
 }
 
-/** Walk only the same logical work item. Old turns are exclusions, never credentials. */
+/** A supplement owns a new ticket. Its only possible source is the completed
+ * verifier on the exact handoff that the controller selected. No path, thread
+ * or permission is inferred from the new step's title or the worker's report. */
+export function verificationResumeSource(store: Store, group: TaskGroup, ticket: Ticket): Assignment | undefined {
+  const supplement = ticket.cluster?.supplement, round = supplement?.round
+  if (!supplement || !round || round.incident_review || round.review_id || ticket.ended ||
+      group.deleted_at || group.pending_revision || !group.plan_id || !group.envelope_id || !group.grant_id ||
+      !['verifying', 'running', 'waiting_input'].includes(group.stage)) return
+  const plan = store.cluster.plans.get(group.plan_id), envelope = store.cluster.envelopes.get(group.envelope_id)
+  const grant = store.cluster.grants.get(group.grant_id), project = group.project_id && store.cluster.projects.get(group.project_id)
+  if (!plan || !envelope || !grant || grant.revoked_at || grant.task_group_id !== group.id ||
+      plan.task_group_id !== group.id || envelope.task_group_id !== group.id || envelope.plan_hash !== plan.hash ||
+      grant.envelope_hash !== envelope.hash || grant.plan_hash !== plan.hash ||
+      digest(executionBoundary(grant.scope)) !== digest(executionBoundary(envelope)) ||
+      !store.cluster.approvals.list(group.id).some(row => row.id === grant.approval_id && row.task_group_id === group.id &&
+        row.actor === group.owner && row.stage === 'execution' && row.decision === 'approve' && row.target_hash === envelope.hash) ||
+      group.project_id && (!project || project.deleted_at || project.owner !== group.owner ||
+        project.working_directory && project.working_directory !== envelope.working_directory ||
+        digest(project.environment ?? { kind: 'local' }) !== digest(envelope.environment ?? { kind: 'local' }))) return
+  const source = store.tickets.get(round.ticket_id), step = plan.steps.find(item => item.id === round.step_id)
+  if (!step || !independentVerification(step) || writePaths(step).length ||
+      !currentTicket(group, plan.hash, source) || source.cluster.supplement ||
+      source.cluster.stepId !== step.id || source.cluster.planHash !== plan.hash || source.cluster.role !== 'verifier' ||
+      source.ended?.outcome !== 'completed' || group.pending_inputs?.includes(source.id) ||
+      !currentTicket(group, plan.hash, ticket) || ticket.cluster.planHash !== plan.hash || ticket.cluster.role !== 'verifier' ||
+      ticket.cluster.stepId !== supplement.step.id || supplement.step.id === step.id || !independentVerification(supplement.step) ||
+      supplement.step.depends_on.length !== 1 || supplement.step.depends_on[0] !== step.id || writePaths(supplement.step).length ||
+      digest(supplement.step.acceptance_items ?? []) !== digest(step.acceptance_items ?? [])) return
+  const attempt = source.assignments.at(-1), native = attempt?.native, first = ticket.assignments[0]
+  if (!attempt || attempt.id !== round.assignment_id || attempt.state !== 'ended' || attempt.report?.state !== 'ready' ||
+      !native || native.state !== 'completed' || !native.session_action || !native.thread_id?.trim() || !native.turn_id?.trim() ||
+      isApiRuntime(native.runtime) || native.runtime === 'claude_cli' || native.exit_unknown || native.late_receipt ||
+      native.requests?.some(r => r.state === 'pending') || !native.execution ||
+      digest(native.execution) !== digest(workerExecution(group, envelope, step)) ||
+      store.get('native-exit-hold:' + attempt.id) || store.get('native-peer-pending:' + attempt.id) ||
+      first?.resumeSourceId && first.resumeSourceId !== attempt.id || first?.resumeThreadId && first.resumeThreadId !== native.thread_id ||
+      first?.freshAfter || first?.replacedThread || first?.reworkSession === 'new') return
+  const peer = store.get<{ thread: string; result: string; turn?: string }>('native-peer-receipt:' + attempt.id)
+  if (peer && (peer.thread !== native.thread_id || peer.result !== 'confirmed' || !peer.turn)) return
+  const binding = envelope.bindings?.find(row => row.step_id === step.id), agent = binding?.configuration.agent
+  if (!binding || !agent?.enabled || agent.role !== 'verifier' || agent.runtime !== native.runtime ||
+      step.agent_id && step.agent_id !== agent.id || supplement.step.agent_id !== agent.id ||
+      digest(binding.configuration) !== native.configuration_hash ||
+      digest(supplement.binding) !== digest({ ...binding, step_id: supplement.step.id }) ||
+      digest(binding.native_delegation ?? null) !== digest(grant.native_delegation?.find(row => row.step_id === step.id)?.policy ?? null)) return
+  const state = store.cluster.deliveries.get(group.id)
+  const receipts = state?.receipts?.filter(row => row.assignment_id === attempt.id), receipt = receipts?.[0]
+  if (!state || !receipt || receipts?.length !== 1 || receipt.ticket_id !== source.id || receipt.agent_id !== agent.id ||
+      receipt.plan_hash !== plan.hash || receipt.review_reason || receipt.report_state !== 'ready' || receipt.supplement_for ||
+      !receipt.inputs.length || receipt.inputs.some(input => !state.artifacts.some(file =>
+        file.id === input.artifact_id && file.sha256 === input.sha256 && file.revision === input.revision &&
+        file.plan_hash === input.plan_hash && file.assignment_id === input.assignment_id && file.ticket_id === input.ticket_id &&
+        file.agent_id !== agent.id && file.file?.invalidated_at === undefined))) return
+  const ids = receipt.inputs.map(input => input.artifact_id)
+  const { workspace, ...scope } = round
+  if (digest(attempt.input_artifact_ids ?? []) !== digest(ids) || digest([...(supplement.target_ids ?? [])].sort()) !== digest([...ids].sort()) ||
+      digest(scope) !== digest(verificationRound(group, step, receipt, ids, round.incident_ids))) return
+  if (envelope.workspace_mode === 'isolated') {
+    const head = integrationHead(store, group.id)
+    if (!workspace && receipt.report_basis && native.workspace && head?.grantId !== grant.id) {
+      const work = loadWorkspace(store, native.workspace.id)
+      if (work.key !== attempt.id || !work.attempt?.settled || work.state !== 'delivered' ||
+          work.attempt.reviewProof !== reportReviewProof(receipt, state, envelope) ||
+          digest(step.reference_artifact_ids ?? []) !== digest(supplement.step.reference_artifact_ids ?? []) ||
+          !recordedInputs(store, group, state.artifacts, attempt)) return
+      return attempt
+    }
+    const proof = head?.proofs.find(row => row.assignment === attempt.id && row.reviewer === agent.id)
+    if (!native.workspace || !workspace || !head || !proof || head.id !== workspace.id || head.digest !== workspace.digest ||
+        head.grantId !== grant.id || head.planHash !== plan.hash || head.authorization !== envelope.hash ||
+        workspace.published !== (head.state === 'published') || proof.digest !== head.digest ||
+        proof.environment !== hashInputs([envelope.environment ?? 'local', process.platform, process.arch]) ||
+        proof.evidence !== hashInputs([receipt, state.checks.filter(c => c.assignment_id === attempt.id),
+          state.scenarios?.filter(s => s.assignment_id === attempt.id) ?? []])) return
+  } else if (workspace || native.workspace || !native.verificationRootId) return
+  return attempt
+}
+
+/** Turn IDs on a task's native thread are exclusions, never credentials. The
+ * original accept decisions also identify retired supplements after a retest. */
 export function workerTurnIds(store: Store, taskId: string, ticketId: string, thread: string, currentAttempt?: string) {
-  const turns = new Set<string>(), visited = new Set<string>()
-  const links = store.cluster.deliveries.get(taskId)?.previous_tickets
-  let ticket = store.tickets.get(ticketId)
-  const step = ticket?.cluster?.stepId
-  while (step && ticket?.cluster?.taskGroupId === taskId && ticket.cluster.stepId === step && !visited.has(ticket.id)) {
-    visited.add(ticket.id)
-    for (const { id, native } of ticket.assignments)
-      if (id !== currentAttempt && native?.thread_id === thread && native.turn_id) turns.add(native.turn_id)
-    const previous: string | undefined = links?.[ticket.id]
-    ticket = previous ? store.tickets.get(previous) : undefined
+  const turns = new Set<string>()
+  const attempts = store.db.prepare(`SELECT a.value ->> '$.id' id, a.value ->> '$.native.runtime' runtime,
+      a.value ->> '$.native.turn_id' turn, a.value ->> '$.native.late_receipt.thread_id' lateThread,
+      a.value ->> '$.native.late_receipt.turn_id' late
+    FROM ticket t, json_each(t.value, '$.assignments') a
+    WHERE t.id IN (SELECT value ->> '$.ticketId' FROM decision WHERE thread=? UNION SELECT ?)
+      AND t.value ->> '$.cluster.taskGroupId'=? AND a.value ->> '$.native.thread_id'=?
+      AND a.value ->> '$.id' IS NOT ?`).all('local:' + taskId, ticketId, taskId, thread, currentAttempt ?? null)
+  for (const row of attempts) {
+    if (row.turn) turns.add(String(row.turn))
+    if (row.lateThread === thread && row.late) turns.add(String(row.late))
   }
+  for (const runtime of new Set(attempts.map(row => row.runtime))) {
+    for (const turn of store.get<string[]>('native-peer-turns:' + JSON.stringify([taskId, runtime, thread])) ?? [])
+      turns.add(turn)
+  }
+  // A paged report can have several native turns, only the last is on the assignment.
+  // Match the partial cluster_event_sessions index. DSH reports a turn without
+  // a thread field, so only accept those exclusions from known assignments.
+  for (const row of store.db.prepare(`SELECT value ->> '$.data.turn_id' turn FROM cluster_event WHERE group_id=?
+      AND value ->> '$.type' IN ('execution.rework','collaboration.peer_reply','native.session.started','native.session.turn','native.rework_session_unavailable','collaboration.progress')
+      AND value ->> '$.type'='native.session.turn' AND value ->> '$.data.assignment_id' IS NOT ?
+      AND (value ->> '$.data.thread_id'=? OR value ->> '$.data.thread_id' IS NULL AND
+        value ->> '$.data.assignment_id' IN (SELECT value FROM json_each(?)))`)
+    .all(taskId, currentAttempt ?? null, thread, JSON.stringify(attempts.map(row => row.id))))
+    if (row.turn) turns.add(String(row.turn))
   return turns
 }
 
-/** Called only on explicit resume when the current binding has no history. No database writes. */
+/** Authenticate a prior binding for explicit continuation without changing either receipt. */
 export function previousWorkerBinding(store: Store, scope: string, role: string, agentId: string, thread: string,
   auth: Record<string, unknown>, answering = false) {
   if (typeof auth.task_id !== 'string' || typeof auth.ticket_id !== 'string') return
@@ -219,10 +325,24 @@ export function previousWorkerBinding(store: Store, scope: string, role: string,
     !['running', 'waiting_input'].includes(group.stage)) return
   const plan = store.cluster.plans.get(group.plan_id), envelope = store.cluster.envelopes.get(group.envelope_id)
   if (!envelope || !plan || envelope.hash !== auth.envelope_hash || plan.hash !== auth.plan_hash ||
-    !currentTicket(group, plan.hash, ticket) || ticket.cluster.supplement) return
+    !currentTicket(group, plan.hash, ticket)) return
+  const latest = ticket.assignments.at(-1)
+  if (ticket.cluster.supplement) {
+    const { round, binding } = ticket.cluster.supplement
+    if (answering || !round || role !== 'verifier' || binding.configuration.agent.id !== agentId ||
+        scope !== `${group.id}:worker:${agentId}:${ticket.cluster.stepId}` ||
+        ticket.assignments.length !== 1 || !latest || latest.resumeSourceId !== round.assignment_id ||
+        latest.resumeThreadId !== thread || latest.id !== auth.assignment_id || group.paused) return
+    const source = verificationResumeSource(store, group, ticket)
+    if (!source?.native || source.native.thread_id !== thread) return
+    const peer = store.get<{ turn?: string }>('native-peer-receipt:' + source.id)
+    return { attempt: source.id, scope: `${group.id}:worker:${agentId}:${round.step_id}`,
+      verificationTurn: peer?.turn ?? source.native.turn_id, completed: true, effectivePlan: source.native.execution?.effective_plan,
+      authorization: { valid: true, task_id: group.id, ticket_id: round.ticket_id, plan_hash: plan.hash,
+        envelope_hash: envelope.hash, grant_id: group.grant_id } }
+  }
   const step = plan.steps.find(item => item.id === ticket.cluster.stepId)
   if (!step || role !== step.role || scope !== `${group.id}:worker:${agentId}:${step.id}`) return
-  const latest = ticket.assignments.at(-1)
   if (answering) {
     if (!latest || latest.id !== auth.assignment_id || latest.native?.thread_id !== thread) return
     const binding = retainedPeerBinding(store, group, plan, envelope, step, ticket, latest)

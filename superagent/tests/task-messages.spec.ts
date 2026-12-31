@@ -136,9 +136,10 @@ it('does not accept an unsolicited model approval control in place of user revie
   expect(detail.grant).toBeUndefined()
   expect(detail.work_items).toHaveLength(0)
 })
-it('accepts an explicit chat confirmation of the reviewed plan and scope in one control action', async () => {
+it('keeps a combined confirmation on the owner review path even for legacy manual plans', async () => {
   const run = vi.fn<Reasoner['run']>(async (_role, input) => {
-    expect(JSON.parse(input)).toMatchObject({ available_controls: expect.arrayContaining(['approve_plan_and_execution']),
+    expect(JSON.parse(input).available_controls).not.toContain('approve_plan_and_execution')
+    expect(JSON.parse(input)).toMatchObject({
       execution_scope: { network_access: false } })
     return { thread_id: 'master-combined', turn_id: 'reply', output: { reply: '正在确认当前计划和范围并提交执行。', forward: null, control: 'approve_plan_and_execution' } }
   })
@@ -149,10 +150,14 @@ it('accepts an explicit chat confirmation of the reviewed plan and scope in one 
     tools: ['native'], network_access: false, external_data: '合成资料', max_workers: 1 }, identity())
   const receipt = h.orchestrator.message(d.task.id, { text: '确认当前计划和执行范围，开始执行' }, identity())
   h.effects.start(); await h.effects.idle('master_message')
+  expect(message(h, d.task.id, receipt.id).state).toBe('failed')
+  expect(h.engine.taskGroup(d.task.id, 'local-owner').approvals).toEqual([])
+  h.engine.approveTaskStage(d.task.id, { stage: 'plan', decision: 'approve', expected_version: d.task.version,
+    target_hash: d.plan!.hash, execution_hash: d.envelope!.hash }, identity())
   const after = h.engine.taskGroup(d.task.id, 'local-owner')
   expect(after.approvals.map(item => item.stage)).toEqual(['plan', 'execution'])
   expect(after.grant?.envelope_hash).toBe(d.envelope!.hash)
-  expect(message(h, d.task.id, receipt.id)).toMatchObject({ state: 'replied', control: { action: 'approve_plan_and_execution' } })
+  expect(message(h, d.task.id, receipt.id).control).toBeUndefined()
 })
 
 async function blockedHost(master: Reasoner) {
@@ -573,8 +578,36 @@ it.each(['pause', 'stop', 'replan'] as const)('lets a running task accept %s thr
   }
 })
 
-it.each(['approve_plan', 'reject_plan', 'approve_execution', 'reject_execution'] as const)('applies %s only to the current approval stage', async action => {
-  const h = host({ run: async () => ({ thread_id: 'master', turn_id: 'reply', output: { reply: '正在提交本阶段决定。', forward: null, control: action } }) })
+it.each(['read', 'question', 'deferred'] as const)('does not turn a %s decision into an owner rejection of the plan', async kind => {
+  let ask: (signal: AbortSignal) => Promise<unknown>
+  const h = host({ run: async (_role, _input, _schema, signal, config) => {
+    if (kind === 'read') await ask(signal)
+    if (kind === 'question') await config!.ask_user!([{ id: 'note', question: '核对哪个文件？' }])
+    return { thread_id: 'master', turn_id: 'reply', output: { reply: '退回计划。', forward: null, control: 'reject_plan' } }
+  } })
+  const group = h.engine.createTaskGroup({ title: '确认范围', goal: '只核对文件' }, identity())
+  const { task } = h.engine.saveTaskPlan(group.task.id, { expected_version: group.task.version, steps: [
+    { id: 'one', role: 'executor', title: '待授权执行', acceptance: '真实验证', depends_on: [] },
+  ] }, identity())
+  ask = signal => h.orchestrator.questions.bindRead(task, 'read-turn', signal, () => {})({ path: 'file.ps1', first: 1 }, signal)
+  h.effects.start()
+  if (kind === 'deferred')
+    h.orchestrator.questions.defer(task, 'previous', [{ id: 'note', question: '核对哪个文件？' }], '请补充文件名。')
+  else h.orchestrator.message(task.id, { text: '只讨论文件，不改变计划。' }, identity())
+  const detail = () => h.engine.taskGroup(task.id, task.owner)
+  await vi.waitFor(() => expect(detail().native_requests?.[0]).toBeDefined(), { timeout: 5000 })
+  const item = detail().native_requests![0]!
+  h.orchestrator.questions.respond(task.id, item.id, { expected_version: task.version, decision: 'approve',
+    ...(kind === 'read' ? {} : { answers: { note: ['file.ps1'] } }) }, identity())
+  await h.effects.idle('master_message')
+  expect(detail().task.stage).toBe('awaiting_plan_approval')
+  expect(detail().approvals).toHaveLength(0)
+  expect(detail().events.some(e => e.type === 'conversation.failed')).toBe(true)
+})
+
+it.each(['approve_plan', 'reject_plan', 'approve_execution', 'reject_execution'] as const)('reserves %s for the explicit owner review action', async action => {
+  const run = vi.fn<Reasoner['run']>(async () => ({ thread_id: 'master', turn_id: 'reply', output: { reply: '正在提交本阶段决定。', forward: null, control: action } }))
+  const h = host({ run })
   let d = h.engine.createTaskGroup({ title: '阶段确认', goal: '仅确认当前阶段' }, identity())
   d = h.engine.saveTaskPlan(d.task.id, { expected_version: d.task.version, steps: [
     { id: 'one', role: 'executor', title: '待授权执行', acceptance: '真实验证', depends_on: [] },
@@ -587,18 +620,28 @@ it.each(['approve_plan', 'reject_plan', 'approve_execution', 'reject_execution']
   h.effects.start()
   const receipt = h.orchestrator.message(d.task.id, { text: action.startsWith('approve') ? '我确认当前阶段' : '退回当前阶段' }, identity())
   await h.effects.idle('master_message')
-  expect(message(h, d.task.id, receipt.id)).toMatchObject({ state: 'replied', control: { action } })
+  const call = run.mock.calls[0]!
+  expect(JSON.parse(call[1]).available_controls).not.toContain(action)
+  expect(JSON.stringify(call[2])).not.toContain(action)
+  expect(message(h, d.task.id, receipt.id).state).toBe('failed')
+  const pending = h.engine.taskGroup(d.task.id, 'local-owner')
+  expect(pending.approvals).toEqual(d.approvals)
+  expect(pending.task).toMatchObject({ stage: d.task.stage, version: d.task.version })
+  h.engine.approveTaskStage(d.task.id, { stage: action.endsWith('_plan') ? 'plan' : 'execution',
+    decision: action.startsWith('approve') ? 'approve' : 'reject',
+    expected_version: d.task.version, target_hash: action.endsWith('_plan') ? d.plan!.hash : d.envelope!.hash }, identity())
   const after = h.engine.taskGroup(d.task.id, 'local-owner')
   expect(after.approvals.at(-1)).toMatchObject({ stage: action.endsWith('_plan') ? 'plan' : 'execution', decision: action.startsWith('approve') ? 'approve' : 'reject' })
   if (action === 'approve_plan') { expect(after.task.stage).toBe('preparing_execution'); expect(after.task.grant_id).toBeUndefined() }
 })
 
-it('waits for the paused runtime to exit before permitting recovery and ignores its late result', async () => {
+it.each(['new-turn', 'replayed-turn'])('waits for the paused runtime to exit before permitting recovery and ignores its late result (%s)', async mode => {
   let release!: () => void
   const worker = vi.fn<Reasoner['run']>(async (_role, _input, _schema, signal, _config, session) => {
     session!.event('session.started', { thread_id: 'paused-thread' })
     if (!session!.resumed_thread) await new Promise<void>(resolve => { signal.addEventListener('abort', () => { release = resolve }, { once: true }) })
-    return { thread_id: 'paused-thread', turn_id: 'turn', output: { state: 'ready', summary: '恢复后的有效结果' } }
+    const fresh = session!.resumed_thread && mode === 'new-turn'
+    return { thread_id: 'paused-thread', turn_id: fresh ? 'next' : 'turn', output: { state: 'ready', summary: fresh ? '恢复后的有效结果' : '暂停后迟到的旧结果' } }
   })
   const h = steeringHost('unused', { run: worker }, { run: async () => ({ thread_id: 'master', turn_id: 'reply', output: { reply: '正在暂停。', forward: null, control: 'pause' } }) }); hosts.push(h)
   const d = h.start()
@@ -614,7 +657,14 @@ it('waits for the paused runtime to exit before permitting recovery and ignores 
   await h.effects.idle('launch')
   expect(worker).toHaveBeenCalledTimes(2)
   expect(worker.mock.calls[1]![5]?.resumed_thread).toBe('paused-thread')
-  expect(h.engine.taskGroup(d.task.id, 'local-owner').work_items[0]?.outcome).toBe('completed')
+  const current = h.engine.taskGroup(d.task.id, 'local-owner').work_items[0]!
+  if (mode === 'new-turn') {
+    expect(current.outcome).toBe('completed')
+    expect(current.report).toBe('恢复后的有效结果')
+  } else {
+    expect(current.outcome).toBeUndefined()
+    expect(current.report).toContain('未确认续接原会话')
+  }
 })
 
 it('answers a progress message during execution without replanning, forwarding or changing the worker grant', async () => {

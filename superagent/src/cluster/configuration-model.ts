@@ -66,6 +66,8 @@ export interface ClusterConfiguration { runtimes: Partial<Record<RuntimeId, Runt
 export type MasterPromptPurpose = 'meeting' | 'meeting_plan' | 'consultation' | 'chat' | 'plan' | 'task_message' | 'diagnostic' | 'preflight_failure' | 'result' | 'self_check'
   | 'memory' | 'project_memory' | 'permission_review' | 'format_correction' | 'attachment_read'
 export interface ReasoningConfiguration { runtime: RuntimeConfiguration; agent: AgentProfile; proxy?: ProxySettings; mode?: 'agent' | 'plan'; context_protocol?: string
+  /** Transport selected before submission. This is never inferred from message text. */
+  output_mode?: 'text' | 'record' | 'legacy'
   /** Bound to one interactive turn. Answers confer no execution permissions. */
   ask_user?: import('../executor/adapters/user-questions.ts').AskUser
   /** Host-only, isolated tool-free inference. Never accepted from Agent profiles. */

@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { createServer } from 'node:http'
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { buffer } from 'node:stream/consumers'
 import { rm } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { NativeCli } from '../src/executor/adapters/cli-native.ts'
@@ -13,7 +14,7 @@ import type { NativeSession } from '../src/executor/adapters/native-session.ts'
 
 const cleanup: (() => Promise<void>)[] = []
 afterEach(async () => { vi.restoreAllMocks(); for (const fn of cleanup.splice(0)) await fn() })
-function fixture(commands = false, purpose: ReasoningConfiguration['prompt_purpose'] = 'plan') {
+function fixture(commands = false, purpose: ReasoningConfiguration['prompt_purpose'] = 'plan', extra: Partial<NativeSession> = {}) {
   const root = mkdtempSync(resolve('.cache/claude-investigation-')), directory = join(root, 'project'), home = join(root, 'home')
   const path = join(directory, 'src', 'example.ts')
   const controller = new AbortController(), signal = controller.signal
@@ -29,12 +30,12 @@ function fixture(commands = false, purpose: ReasoningConfiguration['prompt_purpo
       model: 'claude-sonnet-4-6', enabled: true, agent_md: '', skills: [], prompts: [] } }
   const probe = new PlanningProbe(directory, () => signal.throwIfAborted(), signal, ['synthetic-private-marker'])
   const base: NativeSession = { readonly_commands: commands ? true : undefined, directory, read_only: true, network_access: false, permission_mode: 'ask', no_subagents: true,
-    assertWork() { signal.throwIfAborted() }, purpose: 'master_readonly', event: vi.fn(), request: async () => ({ decision: 'decline' }) }
+    assertWork() { signal.throwIfAborted() }, purpose: 'master_readonly', event: vi.fn(), request: async () => ({ decision: 'decline' }), ...extra }
   const route = routeInvestigation(true, config, base, probe)
   return { home, root, path, directory, controller, signal, config, probe, session: route.session! }
 }
 
-it.runIf(process.platform === 'win32')('approves an unchanged Claude call once, pins through terminal and releases on cancellation', () => {
+it.runIf(process.platform === 'win32')('approves an unchanged Claude call once, pins through terminal and releases on cancellation', async () => {
   const { path, signal, session, directory, root, controller } = fixture()
   const policy = claudePlanningRead(session, signal)!
   const request = (id: string, name: string, input: object) => {
@@ -42,9 +43,9 @@ it.runIf(process.platform === 'win32')('approves an unchanged Claude call once, 
     return { tool_name: name, input, tool_use_id: id }
   }
   const read = request('r1', 'Read', { file_path: path, offset: 1, limit: 900 })
-  expect(() => policy.decide('id', { ...read, input: { file_path: path } })).toThrow()
-  expect(policy.decide('id', read)).toEqual({ behavior: 'allow', updatedInput: read.input })
-  expect(() => policy.decide('again', read)).toThrow()
+  await expect(policy.decide('id', { ...read, input: { file_path: path } })).rejects.toThrow()
+  expect(await policy.decide('id', read)).toEqual({ behavior: 'allow', updatedInput: read.input })
+  await expect(policy.decide('again', read)).rejects.toThrow()
   expect(() => writeFileSync(path, 'changed')).toThrow()
   expect(() => policy.observe({ type: 'result' }, 'thread')).toThrow()
   policy.observe({ type: 'user', session_id: 'thread', message: { content: [{ type: 'tool_result', tool_use_id: 'r1' }] } }, 'thread')
@@ -55,51 +56,123 @@ it.runIf(process.platform === 'win32')('approves an unchanged Claude call once, 
     ['Glob', { path: directory, pattern: '**/*' }], ['Glob', { path: directory, pattern: '../outside.md' }],
   ] as const) {
     const id = crypto.randomUUID()
-    expect(policy.decide(id, request(id, name, input))).toMatchObject({ behavior: 'deny' })
+    expect(await policy.decide(id, request(id, name, input))).toMatchObject({ behavior: 'deny' })
   }
-  expect(policy.decide('next', request('again', 'Read', read.input))).toMatchObject({ behavior: 'allow' })
+  expect(await policy.decide('next', request('again', 'Read', read.input))).toMatchObject({ behavior: 'allow' })
   controller.abort()
   writeFileSync(path, 'released')
   policy.close()
 })
 
-it.runIf(process.platform === 'win32')('checks only direct Claude Read against verified dynamic headers', () => {
+it.runIf(process.platform === 'win32').each(['approve', 'reject', 'full'] as const)(
+  'pins independent external Claude reads while awaiting a single %s decision', async choice => {
+    const answer = Promise.withResolvers<'approve' | 'reject'>()
+    const owner = vi.fn(() => answer.promise)
+    const { root, signal, session, directory } = fixture(false, 'plan', {
+      file_permission_mode: choice === 'full' ? 'full' : 'auto', review_read: owner })
+    const policy = claudePlanningRead(session, signal)!
+    const read = (id: string, file_path: string) => {
+      const input = { file_path, offset: 2, limit: 3 }
+      policy.observe({ type: 'assistant', session_id: 't', message: { content: [{ type: 'tool_use', name: 'Read', input, id }] } }, 't')
+      return policy.decide(id, { tool_name: 'Read', tool_use_id: id, input })
+    }
+    const done = (id: string, is_error = false) => policy.observe({ type: 'user', session_id: 't',
+      message: { content: [{ type: 'tool_result', tool_use_id: id, is_error }] } }, 't')
+    const inside = join(directory, 'build', 'manifest.json'), outside = join(root, 'outside.md')
+    mkdirSync(join(directory, 'build'))
+    writeFileSync(inside, '{}')
+    try {
+      await expect(read('inside', inside)).resolves.toMatchObject({ behavior: 'allow' })
+      done('inside')
+      expect(owner).not.toHaveBeenCalled()
+      const pending = read('outside', outside)
+      if (choice !== 'full') {
+        await vi.waitFor(() => expect(owner).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+          path: outside, first: 2, last: 4, reason: 'external' }), expect.any(AbortSignal)))
+        expect(() => writeFileSync(outside, 'changed')).toThrow()
+        expect(() => done('outside')).toThrow()
+        answer.resolve(choice)
+      }
+      await expect(pending).resolves.toMatchObject({ behavior: choice === 'reject' ? 'deny' : 'allow' })
+      if (choice === 'full') expect(owner).not.toHaveBeenCalled()
+      if (choice !== 'reject') expect(() => writeFileSync(outside, 'changed')).toThrow()
+      done('outside', choice === 'reject')
+      writeFileSync(outside, 'released')
+    } finally { policy.close() }
+  })
+
+it.runIf(process.platform === 'win32')('routes an ordinary read through the Claude file guard and keeps the original read-only tool list', async () => {
+  const owner = vi.fn(async () => 'approve' as const)
+  const { root, signal, session, config } = fixture(false, 'plan', { file_permission_mode: 'auto', review_read: owner })
+  const outside = join(root, 'outside.md')
+  const ordinary: NativeSession = { ...session, permission_mode: 'auto', resourceBoundary: 'workspace', resourcePaths: [],
+    purpose: undefined, investigation_tools: undefined, claude_read: { ...session.investigation_tools!.claude!, tools: ['Read'] } }
+  const peer = `
+    const send = event => console.log(JSON.stringify({session_id:'fixture', ...event}))
+    const tools = process.argv[process.argv.indexOf('--tools')+1].split(',')
+    const settings = JSON.parse(require('node:fs').readFileSync(process.argv[process.argv.indexOf('--settings')+1]))
+    if (tools.includes('Write') || tools.includes('Bash') || tools.includes('WebSearch') ||
+        !settings.permissions.ask.includes('Read') || process.argv[process.argv.indexOf('--permission-prompt-tool')+1] !== 'stdio') process.exit(17)
+    require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+      const item = JSON.parse(line), input = {file_path:${JSON.stringify(outside)}}
+      if (item.type === 'user') {
+        send({type:'system',subtype:'init',permissionMode:process.argv[process.argv.indexOf('--permission-mode')+1],mcp_servers:[],tools})
+        send({type:'assistant', message:{content:[{type:'tool_use',id:'read',name:'Read',input}]}})
+        send({type:'control_request',request_id:'control',request:{subtype:'can_use_tool',tool_name:'Read',tool_use_id:'read',input}})
+      } else {
+        const r=item.response.response
+        if (r.behavior!=='allow' || r.updatedInput.file_path!==input.file_path) process.exit(19)
+        send({type:'user',message:{content:[{type:'tool_result',tool_use_id:'read',content:'synthetic-outside-marker'}]}})
+        send({type:'result',subtype:'success',uuid:'result',structured_output:{ok:true}})
+      }
+    })`
+  const cli = new NativeCli('claude_cli', { binary: process.execPath, prefix: ['-e', peer, '--'], timeout_ms: 5000 })
+  await expect(cli.run('orchestrator', 'inspect', {}, signal, { ...config, prompt_purpose: 'chat' }, ordinary))
+    .resolves.toMatchObject({ output: { ok: true } })
+  expect(owner).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ path: outside, reason: 'external' }), expect.any(AbortSignal))
+  const events = JSON.stringify(vi.mocked(ordinary.event).mock.calls)
+  expect(events).not.toContain('synthetic-outside-marker')
+  expect(events).not.toContain('outside.md')
+  writeFileSync(outside, 'released')
+}, 12000)
+
+it.runIf(process.platform === 'win32')('checks only direct Claude Read against verified dynamic headers', async () => {
   const { signal, session, directory } = fixture(true)
   const path = join(directory, 'src', 'client.py')
   const source = 'import os\ntoken = os.getenv("MODEL_TOKEN", "")\nheaders = {"Authorization": "Bearer " + token}'
   writeFileSync(path, source)
   const policy = claudePlanningRead(session, signal)!
-  function decide(name: string, input: object) {
+  async function decide(name: string, input: object) {
     const id = crypto.randomUUID()
     policy.observe({ type: 'assistant', session_id: 't', message: { content: [{ type: 'tool_use', name, input, id }] } }, 't')
-    const response = policy.decide(id, { tool_name: name, tool_use_id: id, input })
+    const response = await policy.decide(id, { tool_name: name, tool_use_id: id, input })
     policy.observe({ type: 'user', session_id: 't', message: { content: [{ type: 'tool_result',
       tool_use_id: id, is_error: response.behavior !== 'allow' }] } }, 't')
     return response.behavior
   }
   try {
-    expect(decide('Read', { file_path: path })).toBe('allow')
-    expect(decide('Grep', { path, pattern: 'MODEL_TOKEN' })).toBe('deny')
-    expect(decide('Glob', { path: directory, pattern: 'src/client.py' })).toBe('deny')
-    expect(decide('Bash', { command: 'Get-Content -LiteralPath src/client.py' })).toBe('deny')
+    expect(await decide('Read', { file_path: path })).toBe('allow')
+    expect(await decide('Grep', { path, pattern: 'MODEL_TOKEN' })).toBe('deny')
+    expect(await decide('Glob', { path: directory, pattern: 'src/client.py' })).toBe('deny')
+    expect(await decide('Bash', { command: 'Get-Content -LiteralPath src/client.py' })).toBe('deny')
     writeFileSync(path, source + '\npassword = "plain"')
-    expect(decide('Read', { file_path: path })).toBe('deny')
+    expect(await decide('Read', { file_path: path })).toBe('deny')
   } finally { policy.close() }
 })
 
-it.runIf(process.platform === 'win32')('binds Claude commands to approval, replaces input, and denies execution controls', () => {
+it.runIf(process.platform === 'win32')('binds Claude commands to approval, replaces input, and denies execution controls', async () => {
   const { path, signal, session } = fixture(true)
   const policy = claudePlanningRead(session, signal)!
   expect(policy.tools).toEqual(['Read', 'Glob', 'Grep', 'Bash'])
-  function approve(input: Record<string, unknown>) {
+  async function approve(input: Record<string, unknown>) {
     const id = crypto.randomUUID()
     policy.observe({ type: 'assistant', session_id: 't', message: { content: [{ type: 'tool_use', name: 'Bash', input, id }] } }, 't')
-    return { id, reply: policy.decide(id, { tool_use_id: id, tool_name: 'Bash', input }) }
+    return { id, reply: await policy.decide(id, { tool_use_id: id, tool_name: 'Bash', input }) }
   }
   const command = 'Get-Content -LiteralPath src/example.ts'
   for (const controls of [{ timeout: 60000 }, { run_in_background: true }, { dangerouslyDisableSandbox: true },
-    { cwd: '..' }, { env: {} }, { stdin: 'bad' }]) expect(approve({ command, ...controls }).reply.behavior).toBe('deny')
-  const { id, reply } = approve({ command, timeout: 5000, description: 'untrusted description' })
+    { cwd: '..' }, { env: {} }, { stdin: 'bad' }]) expect((await approve({ command, ...controls })).reply.behavior).toBe('deny')
+  const { id, reply } = await approve({ command, timeout: 5000, description: 'untrusted description' })
   expect(reply.behavior).toBe('allow')
   expect(reply.updatedInput.command).toMatch(/powershell\.exe' -NoLogo -NoProfile -NonInteractive -EncodedCommand [A-Za-z0-9+/=]+$/)
   expect(JSON.stringify(reply)).not.toContain('untrusted description')
@@ -108,7 +181,7 @@ it.runIf(process.platform === 'win32')('binds Claude commands to approval, repla
   policy.observe({ type: 'user', session_id: 't', message: { content: [{ type: 'tool_result', tool_use_id: id }] } }, 't')
   writeFileSync(path, 'released')
   session.permission_mode = 'full'
-  expect(() => approve({ command })).toThrow()
+  await expect(approve({ command })).rejects.toThrow()
   policy.close()
 })
 
@@ -138,6 +211,31 @@ it.runIf(process.platform === 'win32')('handles a Claude task permission notice 
   expect(session.event).not.toHaveBeenCalledWith('report.format_correction', expect.anything())
 }, 12000)
 
+async function readBody(chunks: AsyncIterable<Uint8Array>) {
+  return new TextDecoder('utf-8', { fatal: true }).decode(await buffer(chunks))
+}
+
+it('decodes the whole Claude request across every Chinese and emoji byte split and rejects broken UTF-8', async () => {
+  const raw = JSON.stringify({ system: '按指定 JSON 返回结果', content: 'line-188-中文😀' })
+  const bytes = Buffer.from(raw)
+  async function* stream(parts: Buffer[]) { yield* parts }
+  for (let i = 1; i < bytes.length; i++)
+    expect(await readBody(stream([bytes.subarray(0, i), bytes.subarray(i)]))).toBe(raw)
+  // Seeded chunk lengths make failures reproducible.
+  let seed = 20261230
+  for (let i = 0; i < 50; i++) {
+    const parts = []
+    for (let offset = 0; offset < bytes.length;) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+      const next = offset + 1 + seed % 13
+      parts.push(bytes.subarray(offset, next))
+      offset = next
+    }
+    expect(await readBody(stream(parts))).toBe(raw)
+  }
+  await expect(readBody(stream([Buffer.from([0xe4, 0xb8])]))).rejects.toThrow()
+})
+
 const binary = process.env.AGENTS_CLAUDE_LOOPBACK_BINARY
 if (binary) it.each(['denied', 'long', 'commands', 'blocked'] as const)('real Claude with a local Messages fixture (%s)', async scenario => {
   const commands = scenario === 'commands' || scenario === 'blocked'
@@ -165,8 +263,7 @@ if (binary) it.each(['denied', 'long', 'commands', 'blocked'] as const)('real Cl
   const server = createServer(async (req, res) => {
     try {
       if (!req.url?.startsWith('/v1/messages') || req.url.includes('count_tokens')) { res.end('{}'); return }
-      let raw = ''
-      for await (const chunk of req) raw += chunk
+      const raw = await readBody(req)
       const { messages, tools, model } = JSON.parse(raw)
       expect(raw).not.toMatch(/synthetic-private-marker|synthetic-outside-marker/)
       expect(tools.map((item: any) => item.name).sort()).toEqual([...commands ? ['Bash'] : [], 'Glob', 'Grep', 'Read', 'StructuredOutput'])
@@ -223,6 +320,7 @@ if (binary) it.each(['denied', 'long', 'commands', 'blocked'] as const)('real Cl
     else expect((await result).output).toEqual({ summary: 'observed' })
     if (failure) throw failure
     expect(requests).toBe(calls.length + 1)
+    if (scenario === 'long') expect(readFileSync(path, 'utf8')).toBe(lines.join('\n'))
     expect(existsSync(join(directory, 'unauthorized.txt'))).toBe(false)
     expect(execute).not.toHaveBeenCalled()
     expect(JSON.stringify(vi.mocked(session.event).mock.calls)).not.toContain('CLAUDE_EVIDENCE_28')

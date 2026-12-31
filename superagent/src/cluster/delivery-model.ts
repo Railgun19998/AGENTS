@@ -17,6 +17,10 @@ export const DeliveryOutputSchema = z.object({
     review_of: z.object({ check_id: text(100), difference: text(2000), rationale: text(2000) }).strict().optional(),
   }).strict()).max(100),
   retained_check_ids: z.array(text(100)).max(100).optional(),
+  workspace_checks: z.array(z.object({
+    digest: z.string().regex(/^[a-f0-9]{64}$/), path: text(1024), state: z.enum(['directory','absent']),
+    status: z.enum(['passed','failed']), method: text(2000), evidence: text(8000), resolution: text(2000).optional(),
+  }).strict()).max(256).optional(),
   scenarios: z.array(scenario).max(100).optional(),
   runtime_changes: z.array(z.object({ paths: z.array(text(1024)).min(1).max(256), ownership: text(500),
     activity: text(1000), stopped: text(500), evidence: text(2000) }).strict()).max(24).optional(),
@@ -55,6 +59,7 @@ export type DeliveryCheck = DeliveryOutput['checks'][number] & EvidenceSource
 export type ScenarioResult = z.infer<typeof scenario> & EvidenceSource
 /** Frozen on the supplement ticket when the host spends this round's allowance. */
 export interface VerificationRound {
+  workspace?: { id: string; digest: string; published: boolean }
   ticket_id: string
   assignment_id: string
   step_id: string
@@ -70,6 +75,13 @@ export interface VerificationRound {
   incident_ids: string[]
 }
 export interface VerificationReceipt extends EvidenceSource {
+  /** Host-sealed copy of the original redacted summary. Status describes this round only. */
+  archive?: {
+    path: string; round: number; sha256: string; bytes: number; agent_name?: string
+    status: DeliveryCheck['status']
+  }
+  /** Exact approved requirements, report versions and read-only project inputs at handoff. */
+  report_basis?: string
   /** Host-only classification. Localized display text does not determine eligibility. */
   review_cause?: 'denied' | 'session_missing' | 'approval_unconfirmed' | 'tool_unconfirmed'
     | 'interruption_unverified' | 'independent_observation_missing'
@@ -81,6 +93,22 @@ export interface VerificationReceipt extends EvidenceSource {
   retained_check_ids?: string[]
   runtime_changes?: DeliveryOutput['runtime_changes']
   incident_reviews?: DeliveryOutput['incident_reviews']
+}
+/** Derive stable host IDs from immutable reports. Only the exact handoff may
+ * explain a failed directory or deletion check on the same generation. */
+export function workspaceObservations(receipts: VerificationReceipt[] = []) {
+  const rows = receipts.flatMap(receipt => receipt.report_state !== 'ready' || receipt.review_reason ? [] :
+    (receipt.raw_report?.delivery?.workspace_checks ?? []).map((check, index) =>
+      ({ ...check, receipt, id: receipt.id + '/workspace/' + index })))
+  const failures = rows.filter(row => row.status === 'failed')
+  return rows.map(row => {
+    const source = row.receipt.supplement_for
+    const resolves = source && row.status === 'passed' && row.resolution ? failures.filter(old =>
+      old.receipt.assignment_id === source.assignment_id && old.receipt.ticket_id === source.ticket_id &&
+      old.receipt.plan_hash === row.receipt.plan_hash && old.digest === row.digest &&
+      old.path === row.path && old.state === row.state).map(old => old.id) : []
+    return { ...row, resolves }
+  })
 }
 export interface VerificationIncident extends EvidenceSource {
   path: string; kind: 'parallel' | 'runtime' | 'unresolved'; reason: string; affected_ids?: string[]
@@ -118,6 +146,8 @@ export function manifestArtifactIds(manifest: DeliveryManifest) {
 export interface DeliveryManifest {
   linked_artifact_ids?: string[]
   master_decision?: MasterDecision
+  /** Facts captured at registration, kept separate from the controller's own words. */
+  host_notes?: string[]
   receipt_ids?: string[]
   id: string; hash: string; plan_hash: string; artifact_ids: string[]; check_ids: string[]; created_at: string
   /** Absent on historical independently accepted manifests. Self-check evidence remains in worker reports. */
@@ -151,6 +181,9 @@ export interface DeliveryOptions {
   excluded: { artifact_id: string; reason: string }[]
 }
 export interface DeliveryPreflight {
+  verification_unavailable?: string
+  /** Evidence for the controller. Warnings do not choose a delivery action. */
+  warnings?: string[]
   /** Each key selects this entire set with one named primary artifact. */
   joint_scope?: { artifact_ids: string[]; keys: string[] }
   /** Only a proposal. A controller must still supply an explicit list to omit any candidate. */
@@ -165,6 +198,7 @@ export interface AcceptanceProgress {
   blocked_stages: number; delivered: boolean
 }
 export interface TaskDeliveryState {
+  pending_decision?: { version: number; decision: MasterDecision; selection?: string[]; reason: string }
   evidence_reviews?: EvidenceReview[]
   progress?: AcceptanceProgress
   [verifiedRevision]?: (version: DeliveryArtifact) => string | undefined
@@ -183,8 +217,10 @@ export interface TaskDeliveryState {
 }
 export interface DeliveryFile extends DeliveryArtifact { task_group_id: string; owner: string; data: string }
 /** Private to the host. Cross-project ownership data never enters the delivered file metadata. */
-export interface WriteReservation {
-  task_id: string; ticket_id: string; assignment_id: string; scope: string; revision: number; sha256: string
+export type WriteOwner = { ticket_id: string; assignment_id: string; resource_id?: never }
+  | { resource_id: string; ticket_id?: never; assignment_id?: never }
+export type WriteReservation = WriteOwner & {
+  task_id: string; scope: string; revision: number; sha256: string
   prior: import('./file-storage.ts').FileMetadata
 }
 export interface DeliveryRepository {

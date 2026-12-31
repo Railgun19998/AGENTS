@@ -8,6 +8,7 @@ import { Button, Icon, Modal } from './controls.tsx'
 import { AgentAvatar } from './agent-avatar.tsx'
 import { codexSpeedLabel } from './codex-speed.tsx'
 import { AcceptanceSummary, currentDeliveryArtifacts, DeliveryResults, hasIndependentReview, stageLabels } from './task-delivery.tsx'
+import { currentBlockers } from '../cluster/preflight-resume.ts'
 import { ChatToolRecords } from './chat-tools.tsx'
 import { AttachmentProgress } from './attachments.tsx'
 import { artifactUrl } from './visuals.tsx'
@@ -284,7 +285,8 @@ function TaskPlanModal({ open, detail, scopeTitle, steps, focusStepId, onClose }
           </StepMeta>
           {detail.delivery?.stages?.filter(s => s.ticket_id === step.ticket).map(s => <p key={s.ticket_id} className="fc-plan-modal-io">
             验收结论 · {stageLabels[s.conclusion]} · {s.reason}{!detail.delivery?.manifest?.master_decision && s.next && ' · ' + s.next}</p>)}
-          {detail.task.blocked_items?.filter(h => h.ticket_id === step.ticket).map(h => <p key={h.kind} className="fc-plan-modal-wait">{h.reason} · {h.resume_when}</p>)}
+          {currentBlockers(detail)?.map((h, i) => h.ticket_id === step.ticket && <p key={h.kind} className="fc-plan-modal-wait">
+            {h.reason}{!h.refreshed && ' · ' + detail.task.blocked_items![i]!.resume_when}</p>)}
           {detail.delivery?.artifacts.filter(a => a.ticket_id === step.ticket).map(a => <p key={a.id} className="fc-plan-modal-io">
             {a.name} · v{a.revision} · {currentDeliveryArtifacts(detail.delivery).some(f => f.id === a.id) ? '当前成果' : '历史成果'} · {a.id}</p>)}
           <StepAcceptance text={step.acceptance} />

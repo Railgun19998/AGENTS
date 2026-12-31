@@ -2,12 +2,12 @@
 import { digest } from './engine.ts'
 const COMMON = 'native_context_delta v1：省略字段沿用同线程已确认值，先清除 cleared_fields 的 JSON Pointer，再应用本次字段。removed_file_ids 删除文件索引。results 按各路径 offset 替换/追加数组，length 为完整长度，truncate_to 删除旧尾部，空增量不是撤销。reset_results 开始新的 input_id 结果账本。权限、当前输入和允许控制始终以本轮宿主提供值为准。'
 const MEETING = 'transcript 按 index 续接，空数组表示无新增发言。resync 重置窗口，omitted_before 为更早条目，truncated_range 为超长省略区间。shared_evidence 按 id 更新，removed_evidence_ids 撤回旧证据。'
-const WORKER = 'dependencies、delivery_candidates 与 reference_artifacts 每轮为完整身份/版本索引，report_continued、report_text_continued 或 report_projection_continued 仅沿用同一身份的已确认正文。worker_bodies.removed 撤回旧正文，不能按数组位置复用。'
+const WORKER = 'dependencies、verification_history、delivery_candidates 与 reference_artifacts 每轮为完整身份/版本索引，report_continued、report_text_continued 或 report_projection_continued 仅沿用同一身份的已确认正文。worker_bodies.removed 撤回旧正文，不能按数组位置复用。'
 export const NATIVE_CONTEXT_DELTA_PROTOCOL = COMMON + MEETING + WORKER
 /** Only host-selected data projections need their delivery instructions. This never changes tool policy. */
 export function contextDeltaProtocol(value?: Record<string, unknown>) {
   if (value?.purpose === 'meeting') return COMMON + MEETING
-  if (value?.worker_authorization || value?.dependencies || value?.delivery_candidates) return COMMON + WORKER
+  if (value?.worker_authorization || value?.dependencies || value?.verification_history || value?.delivery_candidates) return COMMON + WORKER
   if (['task_message', 'master_communication', 'execution_preflight_failure'].includes(String(value?.purpose)))
     return COMMON + 'work_items 默认为完整列表，若有增量说明，按 id 更新并移除 removed，顺序以 order 为准。report_continued 沿用同一工作项同次尝试的报告和内容块，report_from 按工作项 id 引用已提供的报告和内容块。'
   return COMMON
@@ -82,13 +82,14 @@ export function prepareContextDelta(value: Record<string, any>, previous: Contex
   }
   current.worker_bodies = {}
   current.worker_collections = []
-  for (const collection of ['dependencies', 'delivery_candidates', 'reference_artifacts']) {
+  for (const collection of ['dependencies', 'verification_history', 'delivery_candidates', 'reference_artifacts']) {
     const list = value[collection]
     if (!Array.isArray(list)) { if (previous?.worker_collections?.includes(collection)) cleared.push('/' + collection); continue }
     current.worker_collections.push(collection)
+    const ticketReport = collection === 'dependencies' || collection === 'verification_history'
     for (const row of list) {
-      const field = collection === 'dependencies' ? 'report' : row?.report_text !== undefined ? 'report_text' : 'report_projection'
-      const identity = collection === 'dependencies' ? row?.ticket_id && row.assignment_id && `${row.ticket_id}@${row.assignment_id}`
+      const field = ticketReport ? 'report' : row?.report_text !== undefined ? 'report_text' : 'report_projection'
+      const identity = ticketReport ? row?.ticket_id && row.assignment_id && `${row.ticket_id}@${row.assignment_id}`
         : row?.id && row.revision !== undefined && row.sha256 && `${row.id}@${row.revision}:${row.sha256}`
       if (!identity || row[field] === undefined) continue
       const key = `${collection}/${identity}`, hash = digest(row[field])

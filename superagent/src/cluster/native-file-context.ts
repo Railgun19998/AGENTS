@@ -6,13 +6,15 @@ import type { Reasoner } from '../executor/adapters/codex-reasoner.ts'
 import type { ModelAttachment } from './attachment-model.ts'
 import type { TaskAttachments } from './attachments.ts'
 import { ClusterError } from './model.ts'
+import { attachmentTools, withTools } from './communication.ts'
+import { exposedName, READ_ATTACHMENTS, LIST_ATTACHMENTS } from './tool-names.ts'
 import { guardInputs, traceInput } from './input-read-guard.ts'
 import { extendHostEnvelope } from '../executor/adapters/host-envelope.ts'
 import { attachmentDeliveryKey, inlineDelivery, pendingAttachments, type AttachmentDelivery } from '../executor/adapters/native-session.ts'
 
 const actions = z.discriminatedUnion('action', [
-  z.object({ action: z.literal('list_attachments'), offset: z.number().int().min(0) }).strict(),
-  z.object({ action: z.literal('read_attachments'), attachment_ids: z.array(z.string().uuid()).min(1).max(100) }).strict(),
+  z.object({ action: z.literal(LIST_ATTACHMENTS), offset: z.number().int().min(0) }).strict(),
+  z.object({ action: z.literal(READ_ATTACHMENTS), attachment_ids: z.array(z.string().uuid()).min(1).max(100) }).strict(),
 ])
 const missingOriginal = (error: unknown) => error instanceof ClusterError
   ? error.code === 'not_found' : (error as NodeJS.ErrnoException)?.code === 'ENOENT'
@@ -102,6 +104,9 @@ export function nativeFileReasoner(store: Store, scope: string, owner: string, t
         })
         traceInput(turn, 'locked')
         let result
+        const requests = configuration?.output_mode === 'text' && !worker &&
+          attachmentTools(actions.options, () => archive.list(scope, owner).filter(file => canRead(file.id)), 40)
+        const currentSession = requests ? withTools(session, signal, requests.tools) : session
         const sendingFiles: ModelAttachment[] = []
         try {
           for (const file of pendingAttachments(inline, delivered)) {
@@ -126,15 +131,17 @@ export function nativeFileReasoner(store: Store, scope: string, owner: string, t
             return { id, name: file.name, bytes: file.bytes, sha256: file.sha256, media_type: file.media_type,
               path: paths.get(id), state: file.file?.state, visual: sendingFiles.some(item => item.id === id) ? 'inline' : 'path_only' }
           })
-          const instruction = '原件索引不是全文或识图结果。使用运行时自身工具按需读取路径；API 可用 file_inspect、read、read_bytes、search_file、document_read。list_attachments 分页，read_attachments 按 ID 获取本任务原件路径。大文档不默认提取全文；只有本轮最多3张、各不超过1MiB小图直传，后续文字不重发。DSH 无视觉直传，路径索引不能视为识图。'
+          const [list, read] = requests ? requests.tools.map(t => exposedName(configuration!.agent.runtime, t))
+            : actions.options.map(schema => schema.shape.action.value)
+          const instruction = `原件索引不是全文或识图结果。使用本轮可用的文件工具按需读取路径。${list} 分页，${read} 按 ID 获取本任务原件路径。大文档不默认提取全文；只有本轮最多3张、各不超过1MiB小图直传，后续文字不重发。DSH 无视觉直传，路径索引不能视为识图。`
           const context = { files: index, failures, results, instruction }
           let prompt: string
           try { prompt = JSON.stringify({ ...JSON.parse(input), native_file_context: context }) }
           catch { prompt = input + '\n原件索引：' + JSON.stringify(context) }
           traceInput(turn, 'dispatch')
-          result = await adapter.run(role, prompt, transport, signal,
+          result = await adapter.run(role, prompt, requests ? schema : transport, signal,
             { ...configuration!, attachments: sendingFiles, attachment_context: { turn, request: `${turn}:native:${count}`, archived: true } },
-            { ...session, read_paths: allowed ?? [...new Set([...(session.read_paths ?? []), ...paths.values()])] }, live => observe?.(live && { ...live,
+            { ...currentSession, read_paths: allowed ?? [...new Set([...(session.read_paths ?? []), ...paths.values()])] }, live => observe?.(live && { ...live,
               steer: async (text, files, context) => {
                 const sendText = (message: string) => context ? live.steer(message, undefined, context) : live.steer(message)
                 if (!files?.length) return sendText(text)
@@ -158,14 +165,14 @@ export function nativeFileReasoner(store: Store, scope: string, owner: string, t
         for (const item of inlineDelivery(sendingFiles)) delivered.set(attachmentDeliveryKey(item), item)
         const pending = supplemental.filter(item => item.delivered)
         for (const item of pending) supplemental.splice(supplemental.indexOf(item), 1)
+        const value = requests ? requests.take(configuration!, result) : envelope.value(result.output)
         if (pending.length) {
           results.push({ previous_report: result.output, instruction: '已完成工作保留；只继续补充要求，不重跑已完成工具。', guidance: pending.map(item => item.text) })
           for (const item of pending) { item.files.forEach(file => selected.add(file.id)); await prepare(item.files, true) }
-          continue
+          if (!requests || !value) continue
         }
-        const value = envelope.value(result.output)
         const query = actions.safeParse(value)
-        if (!query.success) return { ...result, output: envelope.finish(result.output) }
+        if (!query.success) return requests ? result : { ...result, output: envelope.finish(result.output) }
         if (query.data.action === 'list_attachments') {
           const all = archive.list(scope, owner).filter(file => canRead(file.id)), offset = query.data.offset
           const page = all.slice(offset, offset + 40)

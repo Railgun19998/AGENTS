@@ -27,6 +27,69 @@ function configuration(runtime: 'codex_app_server' | 'antigravity_cli' | 'claude
 const schema = { type: 'object', properties: { state: { type: 'string' }, summary: { type: 'string' } }, required: ['state', 'summary'], additionalProperties: false }
 
 describe('display-only progress boundary', () => {
+  it.each(['provider_api', 'local_api_ollama', 'codex_app_server', 'antigravity_cli', 'claude_cli', 'dsh'] as const)(
+    'keeps a complete %s text-channel preamble outside the diagnostic transcript', runtime => {
+      const rows: ProgressBroadcast[] = [], stream = createProgressBroadcast(row => rows.push(row))
+      const config = configuration()
+      config.agent.runtime = runtime
+      config.output_mode = 'text'
+      config.on_progress = stream.push
+      reportAssistantText(config, false, '我会检查证据。', 'thread', 'message')
+      expect(rows).toMatchObject([{ text: '我会检查证据。', kind: 'progress', assistant_text: true, state: 'completed' }])
+      stream.close()
+    })
+  it('keeps identified messages distinct across interleaved deltas, repeated completions and equal text', () => {
+    const rows: ProgressBroadcast[] = [], stream = createProgressBroadcast(row => rows.push(row))
+    const send = (message_id: string, text: string, state: 'streaming' | 'completed') =>
+      stream.push({ kind: 'progress', thread_id: 'thread', message_id, text, state })
+    send('a', '甲', 'streaming'); send('b', '乙', 'streaming')
+    send('a', '完成', 'completed'); send('b', '完成', 'completed')
+    const config = { ...configuration('antigravity_cli'), on_progress: stream.push }
+    for (const [thread, id] of [['t', 'a'], ['t', 'a'], ['t', 'b'], ['t2', 'a']] as const)
+      reportAssistantText(config, false, '同文', thread, id)
+    stream.close()
+    expect(rows.map(item => [item.message_id, item.text])).toEqual([['a', '甲完成'], ['b', '乙完成'], ['a', '同文'], ['b', '同文'], ['a', '同文']])
+  })
+  it('keeps full assistant prose, fenced examples and formatting separate from private protocol and process limits', () => {
+    const rows: ProgressBroadcast[] = [], stream = createProgressBroadcast(row => rows.push(row), { secrets: ['sensitive-marker'] })
+    const config = { ...configuration('antigravity_cli'), on_progress: stream.push }
+    stream.push({ kind: 'progress', text: 'x '.repeat(24000) })
+    const example = '    code\n\n```json\n{ "action": "resume" }\n```\n' + '文'.repeat(8400) + '\n'
+    reportAssistantText(config, false, example, 'thread', 'example')
+    reportAssistantText(config, true, '收到 sensitive-marker', 'thread', 'ask')
+    for (const text of ['{"tool_calls":[{"function":{"arguments":"private_args"}}]}', '{"response":{"reply":"private_reply"}}',
+      '{"reasoning":"private_thought"}', '<agents-message>{"action":"emit_user_message"}</agents-message>'])
+      reportAssistantText(config, true, text, 'thread', 'private')
+    stream.close()
+    expect(rows.map(item => item.message_id)).toEqual([null, 'example', 'ask'])
+    expect(rows[1]).toMatchObject({ text: example, truncated: false })
+    expect(rows[2]!.text).toBe('收到 [REDACTED]')
+    expect(JSON.stringify(rows)).not.toMatch(/private_|sensitive-marker/)
+  })
+  it('protects an explicit legacy channel from raw envelopes and keeps all independent text replies outside progress limits', () => {
+    const rows: ProgressBroadcast[] = [], stream = createProgressBroadcast(row => rows.push(row))
+    const config = { ...configuration('antigravity_cli'), on_progress: stream.push }
+    const legacy = { ...config, visible_output: { input_id: 'root', emit: vi.fn() } }
+    for (const text of ['{"response":{"reply":"private"}}', '<think>private</think>'])
+      reportAssistantText(legacy, false, text, 't', 'private')
+    for (let index = 0; index < 45; index++) reportAssistantText(config, true, '收到', 't', String(index))
+    stream.close()
+    expect(rows.map(row => row.text)).toEqual(Array(45).fill('收到'))
+  })
+  it('keeps JSON code samples in the public text channel, including steered answers, without displaying runtime envelopes', () => {
+    const rows: ProgressBroadcast[] = [], stream = createProgressBroadcast(row => rows.push(row))
+    const config = { ...configuration('antigravity_cli'), output_mode: 'text' as const, on_progress: stream.push }
+    const sample = '```json\r\n{\r\n  "action": "resume", "items": [0, null]\r\n}\r\n```'
+    reportAssistantText(config, false, sample, 't', 'example')
+    reportAssistantText(config, true, '~~~json\n[1, 2]\n~~~', 't', 'answer')
+    reportAssistantText({ ...config, output_mode: 'record' }, false, sample, 't', 'record')
+    reportAssistantText(config, false, '```` json\n{"tool_calls":[{"arguments":"private"}]}\n````', 't', 'hidden')
+    for (const [id, value] of ['{"response":{"reply":"private"}}', '{"tool_calls":[{"function":{"arguments":"private"}}]}',
+      '{"action":"emit_user_message","text":"private"}', '{"state":"ready","summary":"private"}', '{"reasoning":"private"}'].entries())
+      reportAssistantText(config, true, '```json\n' + value + '\n```', 't', String(id))
+    stream.close()
+    expect(rows.map(row => [row.message_id, row.text])).toEqual([['example', sample], ['answer', '~~~json\n[1, 2]\n~~~']])
+  })
   it('emits each complete assistant message once immediately and keeps system notices separate', () => {
     const rows: ProgressBroadcast[] = [], stream = createProgressBroadcast(row => rows.push(row))
     const config = { ...configuration('antigravity_cli'), on_progress: stream.push }

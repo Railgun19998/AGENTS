@@ -3,7 +3,7 @@ import { Store } from '../src/app/store.ts'
 import { TaskProjects } from '../src/cluster/projects.ts'
 import { digest } from '../src/cluster/engine.ts'
 import { projectFileScope } from '../src/cluster/file-handoff.ts'
-import { enableRuntimePool, nativeOwnerKey } from '../src/cluster/runtime-pool.ts'
+import { enableRuntimePool, nativeOwnerKey, useNativeRuntime } from '../src/cluster/runtime-pool.ts'
 import { exitHoldKey, retiredExitHold, type ExitHold } from '../src/executor/exit-holds.ts'
 import { deliveryHost, deliveryIdentity } from './fixtures/task-delivery.ts'
 
@@ -147,6 +147,46 @@ it.each(['running', 'grant', 'child', 'scope', 'peer', 'active', 'resident', 're
     case 'missing-owner': store.delete(owner); break
   }
   expect(released()).toBe(false)
+})
+
+it.each(['started', 'turn', 'pending'])('releases an interrupted worker claim without resuming it (%s)', async phase => {
+  const calls: string[] = []
+  const h = deliveryHost({ async run(_, raw, _schema, signal, config, session) {
+    const id = JSON.parse(raw).work_item.id
+    calls.push(id)
+    if (id === 'other') return { thread_id: id, turn_id: id, output: { state: 'ready', summary: '完成' } }
+    const lease = await useNativeRuntime(config, 'codex', 'mock', signal, undefined,
+      () => ({ recoveryPid: 1982, healthy: () => true, async close() { throw Error('cleanup interrupted') } }))
+    lease.confirm('original')
+    session!.event('session.started', { thread_id: 'original' })
+    if (phase !== 'started') session!.event('session.turn', { thread_id: 'original', turn_id: 'turn' })
+    if (phase === 'pending') session!.event('item/started', { threadId: 'original', turnId: 'turn',
+      item: { type: 'commandExecution', id: 'pending', status: 'inProgress' } })
+    await lease.release()
+    throw Error('expected unknown exit')
+  } })
+  const pool = enableRuntimePool(h.store)
+  close.push(async () => { await pool.close(); await h.close() })
+  vi.spyOn(console, 'warn').mockImplementation(() => {})
+  const probe = vi.spyOn(process, 'kill').mockImplementation(() => true)
+  const step = { id: 'first', title: '原工作项', role: 'executor' as const, acceptance: '核对', depends_on: [], write_paths: ['shared'] }
+  const { task } = h.prepare([step])
+  h.effects.start()
+  await h.effects.idle()
+  const read = () => h.store.tickets.get(task.ticket_ids[0]!)!
+  const before = read(), attempt = before.assignments[0]!
+  expect(attempt.native).toMatchObject({ state: 'interrupted', thread_id: 'original', exit_unknown: true })
+  const group = h.store.cluster.groups.get(task.id)!
+  const check = () => h.engine.taskResumeEligibility(task.id, task.owner)
+  expect(check()).toMatchObject({ ok: false, code: 'native_exit_unknown' })
+  probe.mockImplementation(() => { throw Object.assign(new Error(), { code: 'ESRCH' }) })
+  expect(check()).toMatchObject({ ok: false, code: phase === 'pending' ? 'native_exit_unknown' : 'exit_released' })
+  const next = h.prepare([{ ...step, id: 'other' }])
+  await h.effects.idle()
+  if (phase === 'pending') expect(next.task.blocked_items?.[0]?.diagnostic?.code).toBe('native_exit_unknown')
+  expect(calls).toEqual(phase === 'pending' ? ['first'] : ['first', 'other'])
+  expect(read()).toEqual(before)
+  expect(h.store.cluster.groups.get(task.id)).toEqual(group)
 })
 
 it('requires the precise reservation and a definitively absent PID', () => {

@@ -19,7 +19,8 @@ it('builds a specific bounded tool overview from request fields while preserving
   expect(card.summary).toContain('研究')
   expect(card.summary).toContain('node scripts/check.mjs')
   expect(card.summary).toContain('核对当前构建')
-  expect(card.summary).toContain('网络：是')
+  expect(card.summary).toContain('写入：1. C:\\Project\\AGENTS\\report.json')
+  expect(card.summary).not.toContain('网络')
   expect(Array.from(card.summary!).length).toBeLessThanOrEqual(1200)
   expect(approvalPages(card).pages.join('\n')).toContain(command)
   const short = toolApprovalCard('item/fileChange/requestApproval', { changes: { 'src/a.ts': { type: 'update', diff: '+x' } } }, '开发')
@@ -41,11 +42,30 @@ it('renders a short scope as one Chinese card without frozen prompt JSON or tran
   expect(rendered.reviewable).toBe(true); expect(rendered.pages).toHaveLength(1)
   expect(rendered.pages[0]).toContain('工作目录：C:\\Project\\AGENTS')
   expect(rendered.pages[0]).toContain('工具权限：原生工具 · 只读')
-  expect(rendered.pages[0]).toContain('允许联网：是')
+  expect(rendered.pages[0]).toContain('操作权限：请求批准')
+  expect(rendered.pages[0]).not.toContain('联网')
+  expect(card.summary).not.toContain('联网')
   expect(rendered.pages[0]).toContain('计划批准上限：1')
   expect(rendered.pages.join('')).toContain('正式成员可在本任务内互相提问')
   expect(rendered.pages[0]).toContain('数据分析员'); expect(rendered.pages[0]).toContain('selected-model')
   expect(rendered.pages[0]).not.toMatch(/INTERNAL_PROMPT|generated_by|thread_id|internal-thread|"bindings"/)
+})
+it('uses the frozen scope permission and reports only explicit offline restrictions as runtime conditions', () => {
+  const current = detail()
+  current.envelope!.permission_mode = 'auto'
+  delete current.envelope!.network_access
+  const execution = () => approvalPages(stageApprovalCard(current, 'execution', () => undefined)).pages.join('\n')
+  expect(execution()).toContain('操作权限：帮我批准')
+  expect(execution()).not.toContain('联网')
+  current.envelope!.network_access = false
+  expect(execution()).toContain('此任务已限制联网。')
+  expect(execution()).not.toContain('允许联网')
+  current.task.network_access = false
+  delete current.envelope
+  const plan = approvalPages(stageApprovalCard(current, 'plan', () => undefined)).pages.join('\n')
+  expect(plan).toContain('操作权限：请求批准')
+  expect(plan).toContain('此任务已限制联网。')
+  expect(plan).not.toContain('允许联网')
 })
 it('preserves every plan step, acceptance and reference, and labels dependencies by step number', () => {
   const card = stageApprovalCard(detail(), 'plan', () => undefined), text = approvalPages(card).pages.join('\n')
@@ -84,14 +104,21 @@ it('requires web review for an indivisible long command without sending a trunca
   expect(result.reviewable).toBe(false); expect(result.pages).toHaveLength(1)
   expect(result.pages[0]).toContain('网页完整审阅'); expect(result.pages[0]).not.toContain('xxx')
 })
-it('preserves full command, path and unknown permission parameters, and omits only transport IDs', () => {
+it('preserves full command, path and unknown permissions without presenting network access as an approval choice', () => {
   const command = 'echo "[source](/private/file)"', cwd = 'C:\\Project\\AGENTS'
-  const card = toolApprovalCard('item/commandExecution/requestApproval', { threadId: 'transport-thread', turnId: 'transport-turn', command, cwd,
-    additionalPermissions: { network: true, write: ['/exact/path'] }, futureField: 'must stay visible' }, '总控')
+  const request = { threadId: 'transport-thread', turnId: 'transport-turn', command, cwd, arguments: { network: 'literal-argument' },
+    permissions: { network: { enabled: true }, futurePermission: 'kept' },
+    additionalPermissions: { network: true, write: ['/exact/path'] }, futureField: 'must stay visible' }
+  const card = toolApprovalCard('item/commandExecution/requestApproval', request, '总控')
   const text = approvalPages(card).pages.join('\n')
   expect(text).toContain(command); expect(text).toContain(cwd); expect(text).toContain('/exact/path')
-  expect(text).toContain('网络：是'); expect(text).toContain('futureField：must stay visible')
-  expect(text).not.toMatch(/transport-thread|transport-turn/)
+  expect(text).toContain('futurePermission：kept'); expect(text).toContain('futureField：must stay visible')
+  expect(text).toContain('参数：网络：literal-argument')
+  expect(text).not.toMatch(/transport-thread|transport-turn|权限：网络|网络：是|enabled/)
+  expect(request.additionalPermissions.network).toBe(true)
+  expect(request.permissions.network).toEqual({ enabled: true })
+  const networkOnly = toolApprovalCard('item/commandExecution/requestApproval', { command, permissions: { network: true } }, '总控')
+  expect([networkOnly.summary, ...networkOnly.blocks].join('\n')).not.toMatch(/申请权限：|网络/)
 })
 it('renders question IDs and option descriptions needed for answering', () => {
   const card = toolApprovalCard('item/tool/requestUserInput', { questions: [{ id: 'color', question: '选择颜色', options: [{ label: '蓝', description: '用于表格' }] }] }, '总控')

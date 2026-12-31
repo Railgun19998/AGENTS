@@ -185,8 +185,14 @@ it.each(['original', 'missing', 'unconfirmed', 'pending tool'])('rechecks rework
     expect(inspections).toEqual(['bad'])
     expect(attempts).toHaveLength(1)
     expect(h.engine.taskGroup(id, 'local-owner').delivery?.stages?.[0]?.conclusion).toBe('failed')
-    h.engine.reworkSteps(id, [{ step_id: 'Android', instruction: '修复 login-broken' },
+    const rework = () => h.engine.reworkSteps(id, [{ step_id: 'Android', instruction: '修复 login-broken' },
       { step_id: 'P1', instruction: '复验登录场景' }], user())
+    if (scenario === 'pending tool') {
+      const before = h.engine.taskGroup(id, 'local-owner')
+      expect(rework).toThrow(/答疑尚未确认结束/)
+      expect(h.engine.taskGroup(id, 'local-owner').task).toEqual(before.task)
+      expect(attempts).toHaveLength(1)
+    } else rework()
     await h.effects.idle()
     if (scenario === 'original' || scenario === 'missing') decideDelivery(h, id)
     const final = h.engine.taskGroup(id, 'local-owner'), ticket = h.store.tickets.get(start.task.ticket_ids[0]!)!

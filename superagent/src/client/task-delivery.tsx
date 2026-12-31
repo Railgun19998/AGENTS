@@ -2,6 +2,7 @@
 import { useState } from 'react'
 import { independentVerification, type TaskGroupDetail } from '../cluster/model.ts'
 import { currentEvidence } from '../cluster/continuity.ts'
+import { currentBlockers } from '../cluster/preflight-resume.ts'
 import { Button, Modal } from './controls.tsx'
 import { Message, useMutation } from './cluster-actions.tsx'
 import { useTaskLive } from './task-live.tsx'
@@ -59,21 +60,26 @@ function EvidenceReview({ detail }: { detail: TaskGroupDetail }) {
 /** Shared host-owned summary for the task overview, task details and file results. */
 export function AcceptanceSummary({ detail, defaultOpen = true }: { detail: TaskGroupDetail; defaultOpen?: boolean }) {
   const state = detail.delivery, holds = detail.task.blocked_items ?? []
+  const currentHolds = currentBlockers(detail)
   const stages = state?.stages?.length ? state.stages : state?.manifest?.stages ?? []
   const events = state?.incidents?.filter(i => currentEvidence(detail.task, detail.plan?.hash ?? '', i)) ?? []
   const open = state?.unresolved_incident_ids ?? []
   const progress = state?.progress, reviews = state?.evidence_reviews ?? []
   if (!stages.length && !holds.length && !events.length && !reviews.length && !progress?.total && !progress?.pending_receipts) return null
   const stale = currentDeliveryArtifacts(state).some(unavailableFile)
-  const scope = stale && state?.manifest ? '历史交付 · 当前版本待复核' :
+  const passed = stages.filter(stage => stage.conclusion === 'passed').length
+  const scope = state?.pending_decision ? '交付等待文件核查' : stale && state?.manifest ? '历史交付 · 当前版本待复核' :
     state?.manifest?.master_decision ? '总控决定' + decisionLabel(state.manifest.master_decision) :
     state?.manifest?.scope === 'engineering_candidate' ? '工程候选版本 · 尚待补验' :
     state?.manifest?.scope === 'full' ? '完整验收版本' : state?.manifest ? '历史交付' :
     detail.task.stage === 'verifying' ? progress?.pending_current || open.length ? '交付暂未完成' : '待总控决定' : '尚未交付'
   const title = (id: string) => detail.plan?.steps.find(s => s.id === id)?.title ?? id
   return <details className="fc-card fc-acceptance" open={defaultOpen}>
-    <summary><strong>阶段验收 · {scope}</strong>{!!open.length && <span> · {open.length} 处待核查</span>}
+    <summary><strong>阶段验收 · {scope}</strong>
+      {!stale && state?.manifest?.master_decision && passed < stages.length && <span> · {passed}/{stages.length} 个阶段通过</span>}
+      {!!open.length && <span> · {open.length} 处待核查</span>}
       {!!progress?.pending_receipts && <span> · {progress.pending_receipts} 份回执待复核</span>}</summary>
+    {state?.pending_decision && <p role="status">{state.pending_decision.reason}</p>}
     {progress && <div aria-label="验收与交付进度">
       {!!progress.total && <p>工作项完成 {progress.completed}/{progress.total}</p>}
       {!!progress.required && <>
@@ -114,7 +120,8 @@ export function AcceptanceSummary({ detail, defaultOpen = true }: { detail: Task
         {g.owner && <> · {g.owner} 负责，{g.condition}后补验，约定节点 {title(g.due_step!)}</>}</p>)}
     </section>)}
     {holds.map((h, i) => <section key={h.ticket_id + i}><strong>{title(h.step_id)} · 暂停</strong>
-      <p>{h.reason}</p>
+      {currentHolds?.[i]?.refreshed && <p>{currentHolds[i]!.reason}</p>}
+      <p>{currentHolds?.[i]?.refreshed && '原始阻塞记录 · '}{h.reason}</p>
       {h.diagnostic && <>
         <p>{phases[h.diagnostic.phase]} · 错误代码 <code>{h.diagnostic.code}</code></p>
         {h.diagnostic.message && !h.reason.includes(h.diagnostic.message) && <p>{h.diagnostic.message}</p>}
@@ -130,7 +137,7 @@ export function AcceptanceSummary({ detail, defaultOpen = true }: { detail: Task
       {!!h.paths?.length && <details><summary>计划声明路径 · {h.paths.length} 项</summary>
         {h.paths.map(path => <p key={path}>{path}</p>)}</details>}
       {!!h.affected_steps.length && <p>影响 {h.affected_steps.map(title).join('、')}</p>}
-      <p>恢复条件 {h.resume_when}</p></section>)}
+      <p>{currentHolds?.[i]?.refreshed ? '当时的恢复条件' : '恢复条件'} {h.resume_when}</p></section>)}
     {!!events.length && <details><summary>验收期间的文件变化 · {events.length} 项</summary>
       {events.map(i => <p key={i.id}>{i.kind === 'parallel' ? '并行产出' : i.kind === 'runtime' ? '运行记录' :
         open.includes(i.id) ? '待核查' : '已复核'} · {i.path} · {i.reason}
@@ -163,6 +170,7 @@ export function DeliveryResults({ detail, compact = false, showAcceptance = true
   const outcomes = new Map(detail.plan?.steps.flatMap(step => step.acceptance_items?.map(item => [item.id, item.outcome] as const) ?? []))
   const partial = state.receipts?.filter(r => current(r) && r.report_state && r.report_state !== 'ready') ?? []
   const decision = state.manifest?.master_decision
+  const hostNotes = state.manifest?.host_notes
   const independent = state.manifest ? state.manifest.verification !== 'not_requested' : hasIndependentReview(detail)
   const finished = !!(state.manifest?.completed_at || state.manifest?.confirmed_at)
   const stale = artifacts.some(unavailableFile)
@@ -186,12 +194,18 @@ export function DeliveryResults({ detail, compact = false, showAcceptance = true
       <p className="fc-preserve">{decision.explanation}</p>
       <small>{new Date(decision.at).toLocaleString('zh-CN', { hour12: false })} · 交付清单 {artifacts.length} 项</small>
     </section>}
+    {!!hostNotes?.length && <details key={state.manifest?.id} className="fc-card" aria-label="宿主交付记录">
+      <summary>交付记录 · 宿主核对</summary>
+      {hostNotes.map((note, index) => <p key={index} className="fc-preserve">{note}</p>)}
+    </details>}
     {showAcceptance && <AcceptanceSummary detail={detail} />}
     {state.receipts?.map(r => r.raw_report && <details key={r.id} className="fc-card">
       <summary>原始验收报告 · {r.agent_id}{!current(r) || r.inputs.some(input =>
         !artifacts.some(a => a.id === input.artifact_id && a.sha256 === input.sha256 && a.revision === input.revision && !unavailableFile(a))) ? ' · 历史记录' : ''}
         {r.review_reason && ' · 原始结论未采信'}</summary>
       <p>工单 {r.ticket_id} · 尝试 {r.assignment_id}</p>
+      {r.archive && <p>第 {r.archive.round} 轮报告 · {r.archive.agent_name && <>{r.archive.agent_name} · </>}
+        {r.archive.status === 'pending' ? '待核实' : status[r.archive.status]} · <code>{r.archive.path}</code></p>}
       {r.review_reason && <p>原始复核原因 {r.review_reason}</p>}
       <p className="fc-preserve">{r.raw_report.summary}</p>
       {r.inputs.map(input => <p key={input.artifact_id}>{artifactLabel(state, input.artifact_id)} · {input.sha256}</p>)}

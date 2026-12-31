@@ -45,7 +45,7 @@ afterEach(async () => {
     await new Promise<void>(resolveClose => server!.close(() => resolveClose()))
     server = undefined
   }
-  rmSync(tempRoot, { recursive: true, force: true })
+  rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5 })
 })
 
 async function startMockServer(handler: (url: string, res: import('node:http').ServerResponse) => void): Promise<string> {

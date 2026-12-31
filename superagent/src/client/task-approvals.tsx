@@ -1,17 +1,22 @@
 /** Shared approval contents and the task-scoped group chat approval inbox. */
 import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { VERIFICATION_REPORTS_DIR } from '../cluster/verification-directory.ts'
 import { usePoll } from './api.ts'
 import { usePanel } from './provider.tsx'
 import { Button, Icon, Input, Modal, Select } from './controls.tsx'
 import { Message, useMutation } from './cluster-actions.tsx'
 import { QuestionDialog, questionList } from './question-form.tsx'
+import { OperationCard } from './operation-approval.tsx'
 import { codexSpeedLabel } from './codex-speed.tsx'
 import { roleName } from '../cluster/configuration-model.ts'
 import { workerCapacity } from '../cluster/collaboration-limits.ts'
-import { acceptanceText, independentVerification, MAX_PLAN_WORKERS, taskStatus, taskTitle, writePaths, type ExecutionScope, type NativeRequest, type PlanRevision, type TaskGroupDetail } from '../cluster/model.ts'
+import { acceptanceText, independentVerification, MAX_PLAN_WORKERS, privateWorkspaceAccess, retiredWorkspaceAccess, taskStatus, taskTitle, writePaths, type ExecutionScope, type NativeRequest, type PlanRevision, type TaskGroupDetail } from '../cluster/model.ts'
 import { artifactLabel, hasIndependentReview } from './task-delivery.tsx'
 import { projectEnvironmentLabel } from './project-environment.tsx'
+import { DIRECT_LOCATION, GIT_LOCATION, executionInputs, executionLocation, needsWorkspace, requiresWorktree, resourceScope } from '../cluster/resource-model.ts'
 import { permissionLabel } from '../cluster/workflow-permissions.ts'
+import { READ_APPROVAL_METHOD } from '../cluster/read-approval.ts'
+import { GIT_APPROVAL_METHOD } from '../cluster/tool-names.ts'
 import { useTaskLive } from './task-live.tsx'
 import { RevisionReview } from './revision-review.tsx'
 import { RevisionElapsed } from './plan-timers.tsx'
@@ -23,14 +28,23 @@ export function EnvelopeEditor({ detail, changed, onBusyChange }: { detail: Task
   const [directory, setDirectory] = useState(scope?.working_directory ?? '')
   const [tools, setTools] = useState(scope?.tools[0] ?? 'native')
   const [external, setExternal] = useState(detail.envelope?.external_data ?? '仅将当前任务资料与批准项目内容发送给所选模型；其他外传须另行确认')
-  const [network, setNetwork] = useState(detail.task.network_access === false ? false : scope?.network_access ?? true)
+  const network = detail.task.network_access !== false && detail.envelope?.network_access !== false
   const [workers, setWorkers] = useState(scope?.max_workers ?? 1)
+  const [inputs, setInputs] = useState(scope?.workspace_inputs?.filter(path => path !== '.').join('\n') ?? '')
+  const steps = detail.plan?.steps ?? []
+  const readOnly = tools === 'native-read-only'
+  const worktree = requiresWorktree(steps, workers, readOnly)
+  const writes = steps.some(step => writePaths(step, readOnly).length)
+  const extraInputs = worktree ? inputs.split(/\r?\n/).map(path => path.trim()).filter(Boolean) : []
+  const rootInput = extraInputs.includes('.')
   const { call } = usePanel(), profiles = usePoll(() => call('GET runtime-profiles'), [])
   const projects = usePoll(() => call('GET projects'), []), project = projects.data?.find(item => item.id === detail.task.project_id)
   const action = useMutation(changed)
   useEffect(() => { onBusyChange?.(action.busy) }, [action.busy, onBusyChange])
-  return <form className="fc-form" onSubmit={event => { event.preventDefault(); void action.mutate('PUT task-groups/:id/execution', { id: detail.task.id,
-    body: { expected_version: detail.task.version, runtime, working_directory: directory, tools: [tools], network_access: network, external_data: external, max_workers: workers } }) }}>
+  return <form className="fc-form" onSubmit={event => { event.preventDefault(); if (rootInput) return
+    void action.mutate('PUT task-groups/:id/execution', { id: detail.task.id,
+    body: { expected_version: detail.task.version, runtime, working_directory: directory, tools: [tools], network_access: network, external_data: external,
+      ...(extraInputs.length > 0 && { workspace_inputs: extraInputs }), max_workers: workers } }) }}>
     <h3>准备执行范围</h3>
     <p>项目执行环境：{projectEnvironmentLabel(project?.environment)}</p>
     <Message>确认后，各工作项使用已保存的 Agent 配置和运行时原生工具。缺少入口或能力时会显示具体原因。</Message>
@@ -40,13 +54,15 @@ export function EnvelopeEditor({ detail, changed, onBusyChange }: { detail: Task
       <label>计划批准上限<Input type="number" min={1} max={MAX_PLAN_WORKERS} required value={workers} onChange={event => setWorkers(Number(event.target.value))} /></label></div>
     <label>工作目录<Input required value={directory} placeholder="C:\Projects\your-project" onChange={event => setDirectory(event.target.value)} /></label>
     <label>允许的工具<Select value={tools}
-      options={[{ value: 'native', label: '运行时原生工具（含已配置的 MCP 与插件）' }, { value: 'native-read-only', label: '运行时原生工具 · 只读模式' }]}
+      options={[{ value: 'native', label: '运行时原生工具' }, { value: 'native-read-only', label: '运行时原生工具 · 只读模式' }]}
       onChange={setTools} /></label>
-    <label><input type="checkbox" checked={network} disabled={detail.task.network_access === false} onChange={event => setNetwork(event.target.checked)} />允许工具联网并使用已配置的 MCP / 插件</label>
-    <small>禁网工具按运行时限制。Claude 在本机 / Conda 下支持项目内文件读取、搜索及按授权编辑，命令和联网集成不启用；Codex 保留原生沙箱内的文件与命令工具。</small>
+    <p>执行位置 · {worktree ? GIT_LOCATION : writes ? DIRECT_LOCATION : '项目原目录，只读'}</p>
+    {worktree && <label>工作区额外输入<textarea rows={3} value={inputs} aria-invalid={rootInput}
+      placeholder="每行一个未跟踪文件或目录的项目相对路径" onChange={event => setInputs(event.target.value)} />
+      <small>并发开发必须启用 Git Worktree。Git 自动检出已跟踪文件。空提交不会纳入已有文件，请补充本轮需要的未跟踪输入，不可填写项目根目录。</small></label>}
     <label>对外数据范围<textarea required rows={3} value={external} maxLength={2000} onChange={event => setExternal(event.target.value)} /></label>
     {action.error && <Message error>{action.error}</Message>}
-    <div className="fc-actions"><Button variant="primary" type="submit" disabled={action.busy || !profiles.data}>保存范围并审阅</Button></div>
+    <div className="fc-actions"><Button variant="primary" type="submit" disabled={action.busy || !profiles.data || rootInput}>保存范围并审阅</Button></div>
   </form>
 }
 type ReviewData = Pick<TaskGroupDetail, 'plan' | 'envelope' | 'delivery' | 'previous_plan' | 'previous_envelope' | 'concurrency'> & {
@@ -71,11 +87,16 @@ export function Scope({ detail, showBindings = true }: { detail: ReviewData; sho
     <div><dt>操作权限</dt><dd>{permissionLabel(envelope.permission_mode ?? detail.task?.permission_mode)}</dd></div>
     <div><dt>执行入口</dt><dd>{envelope.runtime === 'agent_profiles' ? '按各 Agent 配置' : envelope.runtime}</dd></div>
     <div><dt>工作目录</dt><dd>{envelope.working_directory}</dd></div>
+    <div><dt>执行位置</dt><dd>{executionLocation(envelope, detail.plan?.steps) ?? (
+      needsWorkspace(detail.plan?.steps ?? [], envelope.tools.includes('native-read-only')) ? '项目原目录（历史范围）' : '项目原目录，只读')}</dd></div>
+    {envelope.workspace_mode === 'isolated' && <div><dt>工作区输入范围</dt><dd className="fc-preserve">{executionInputs(envelope)}</dd></div>}
+    {privateWorkspaceAccess(envelope) && <div><dt>工作树权限</dt><dd>宿主管理 Git 和工作树，制作成员在各自的工作树中开发。原件仅写回独立验收通过且已授权的修改。</dd></div>}
+    {envelope.verification_reports && <div><dt>验收报告</dt><dd>宿主在项目的 <code>{VERIFICATION_REPORTS_DIR}/</code> 下按任务和轮次保存验收原文。未通过的报告也会留档，其他成员只读。</dd></div>}
     <div><dt>执行环境</dt><dd>{projectEnvironmentLabel(environment)}</dd></div>
     {environment && environment.kind !== 'local' && <div><dt>环境程序</dt><dd>{environment.executable}</dd></div>}
     {environment?.kind === 'docker' && <div><dt>容器 ID</dt><dd>{environment.container_id}</dd></div>}
     <div><dt>工具权限</dt><dd>{envelope.tools.join('、') || '未授权工具'}</dd></div>
-    <div><dt>工具网络</dt><dd>{envelope.network_access ? '允许' : '未授权额外网络访问'}</dd></div>
+    {envelope.network_access === false && <div><dt>工具联网</dt><dd>不允许</dd></div>}
     <div><dt>对外数据</dt><dd>{envelope.external_data}</dd></div>
     <div><dt>计划批准上限</dt><dd>{envelope.max_workers} 个工作项</dd></div>
     {showBindings && detail.concurrency && <div><dt>当前可用并发</dt><dd>{capacity(envelope.max_workers, detail.concurrency)}</dd></div>}
@@ -111,6 +132,7 @@ export function PlanOverview({ detail, viewer = false }: { detail: ReviewData; v
   const { plan, task } = detail
   if (!plan) return null
   const scope = detail.envelope ?? plan.execution
+  const location = scope && executionLocation(scope, plan.steps)
   const writes = [...new Set(plan.steps.flatMap(step => writePaths(step, scope?.tools.includes('native-read-only'))))]
   const reused = new Set(plan.steps.flatMap(step => step.reuse_artifact_ids ?? []))
   const references = [...new Set(plan.steps.flatMap(step => step.reference_artifact_ids ?? []))].filter(id => !reused.has(id))
@@ -119,10 +141,12 @@ export function PlanOverview({ detail, viewer = false }: { detail: ReviewData; v
   if (plan.constraints?.length) sections.push(entries('业务约束', plan.constraints))
   if (plan.approach) sections.push({ title: '技术路线', content: <p className="fc-preserve">{plan.approach}</p> })
   const access = <dl className="fc-scope">
+    {location && <div><dt>执行位置</dt><dd>{location}</dd></div>}
+    {!viewer && scope?.workspace_mode === 'isolated' && <div><dt>工作区输入范围</dt><dd className="fc-preserve">{executionInputs(scope)}</dd></div>}
     <div><dt>写入范围</dt><dd>{writes.length > 1 && !writes.includes('.')
       ? <ul>{writes.map(path => <li key={path}><code>{path}</code></li>)}</ul> : writeRange(writes)}</dd></div>
     {!viewer && scope && <><div><dt>操作权限</dt><dd>{permissionLabel(scope.permission_mode ?? task?.permission_mode)} · {scope.tools.join('、') || '未授权工具'}</dd></div>
-      <div><dt>工具联网</dt><dd>{scope.network_access ? '允许' : '不允许'}</dd></div>
+      {scope.network_access === false && <div><dt>工具联网</dt><dd>不允许</dd></div>}
       <div><dt>外部数据</dt><dd>{scope.external_data}</dd></div></>}
   </dl>
   if (viewer) sections.push({ title: scope ? '执行范围' : '写入范围', content: <>
@@ -188,9 +212,10 @@ function PriorPlan({ detail }: { detail: ReviewData }) {
 }
 
 /** Only a click on this revision's explicit new-session action may acknowledge a restart. */
-export function PlanApprovalButton({ plan, busy, disabled, execution, approve }: {
-  plan?: PlanRevision; busy: boolean; disabled: boolean; execution?: boolean; approve: (restart?: true) => void
+export function PlanApprovalButton({ plan, envelope, busy, disabled, execution, approve }: {
+  plan?: PlanRevision; envelope?: ExecutionScope; busy: boolean; disabled: boolean; execution?: boolean; approve: (restart?: true) => void
 }) {
+  if (envelope && retiredWorkspaceAccess(envelope)) return null
   const fresh = !!plan?.restart_review?.length
   return <Button variant="primary" disabled={busy || disabled} onClick={() => approve(fresh ? true : undefined)}>
     {busy ? '正在提交…' : fresh ? '确认并新建会话执行' : execution ? '授权并开始执行' : '确认计划并开始执行'}
@@ -206,7 +231,10 @@ export function PlanReview({ detail }: { detail: ReviewData }) {
   const steps = <ReviewSteps plan={plan} envelope={envelope} delivery={detail.delivery} />
   return <section className="fc-plan-modal-body fc-plan-review">
     {!!plan.restart_review?.length && <Message>
-      {plan.restart_review.map(row => row.step_id).join('、')} 的原进程已退出，后续尝试在文件交接时中断，未启动新回合。首次执行仍有操作结果待核实。确认后将为这些工作项签发新授权并新建会话，旧授权保持撤销。
+      {plan.restart_review.map(row => row.step_id).join('、')}
+      {plan.restart_review.some(row => row.exit_hold)
+        ? ' 的原进程已退出，资源占用已自动解除。返工在启动前受阻，旧退出回执仍缺失。请先核对已有文件和历史操作。确认后将再次核对退出证据，再用新授权和新会话执行。'
+        : ' 的原进程已退出，后续尝试在文件交接时中断，未启动新回合。首次执行仍有操作结果待核实。确认后将为这些工作项签发新授权并新建会话，旧授权保持撤销。'}
       <details><summary>查看历史操作记录</summary>{plan.restart_review.map(row =>
         <p key={row.step_id}>{row.step_id} · 未结 {row.pending} · 结果未知 {row.unknown}</p>)}</details>
     </Message>}
@@ -236,11 +264,20 @@ export function PlanReview({ detail }: { detail: ReviewData }) {
 }
 
 function ReviewSteps({ plan, envelope, delivery, previous }: { plan: PlanRevision; envelope?: ReviewData['envelope']; delivery: ReviewData['delivery']; previous?: boolean }) {
-  const readOnly = (envelope ?? plan.execution)?.tools.includes('native-read-only')
+  const execution = envelope ?? plan.execution
+  const readOnly = execution?.tools.includes('native-read-only')
+  const retired = execution && retiredWorkspaceAccess(execution)
+  const worktree = !!execution && privateWorkspaceAccess(execution)
+  const direct = execution?.workspace_access === 'direct'
   return <ol className="fc-plan-modal-steps" aria-label={previous ? '原计划步骤' : '正式计划步骤'}>
     {plan.steps.map((step, index) => {
       const binding = envelope?.bindings?.find(binding => binding.step_id === step.id)
       const config = binding?.configuration, delegation = binding?.native_delegation
+      const runtime = config?.agent.runtime ?? execution?.runtime
+      const archive = execution?.verification_reports && independentVerification(step)
+      const scope = !retired && runtime && runtime !== 'agent_profiles' ? resourceScope(step, runtime, !!readOnly, worktree, direct) : undefined
+      const planned = scope?.planned ?? writePaths(step, readOnly)
+      const treeWide = worktree && planned.length > 0 && !independentVerification(step)
       return <li key={step.id}>
         <div className="fc-plan-modal-step-head"><strong>#{index + 1} {step.title}</strong></div>
         <p className="fc-plan-modal-step-meta">{step.phase && step.phase + ' · '}{step.id} · {roleName(step.role)} · {config ? `${config.agent.name}（${config.agent.id}）` : step.agent_id ?? '未保存成员快照'}
@@ -254,7 +291,15 @@ function ReviewSteps({ plan, envelope, delivery, previous }: { plan: PlanRevisio
           : delegation?.reason ?? '本次批准未开放'}</p>}
         <p className="fc-plan-modal-io">输入文件 · {step.input_files?.map(file => file.path + '（来自 ' + file.from_step + '）').join('、') || '无上游文件'}</p>
         <p className="fc-plan-modal-io">输出文件 · {step.output_files?.join('、') || '无'}</p>
-        <p className="fc-plan-modal-io">写入范围 · {writeRange(writePaths(step, readOnly))}</p>
+        <p className="fc-plan-modal-io">计划写入范围 · {writeRange(planned)}</p>
+        {retired ? <p className="fc-plan-modal-io">历史授权已失效，无法继续执行。</p> : <>
+          <p className="fc-plan-modal-io">实际占用范围 · {worktree && 'Git Worktree · '}{archive ? '验收临时目录' : treeWide ? '整个独立工作树' :
+            direct && planned.length ? writeRange(['.']) : scope ? writeRange(scope.actual) : '待核对成员运行时'}</p>
+          <p className="fc-plan-modal-io">{direct ? '原目录操作' : '原件写回范围'} · {archive ? '宿主仅在 ' + VERIFICATION_REPORTS_DIR + '/ 下按任务和轮次新增报告' :
+            worktree && independentVerification(step) && planned.length ? '不自动写回验收工作树' :
+              worktree ? writeRange(planned) : planned.length ? '直接按批准范围编辑' : '无项目写入'}</p>
+        </>}
+        {scope && !archive && <p className="fc-plan-modal-step-meta">{scope.reason}</p>}
         {!!step.exclusive_resources?.length && <p className="fc-plan-modal-io">独占资源 · {step.exclusive_resources.join('、')}</p>}
         <StepArtifacts delivery={delivery} reused={step.reuse_artifact_ids} references={step.reference_artifact_ids} />
         {!!step.references?.length && <details><summary>历史引用</summary>{step.references.map((ref, i) => <p key={i}>{ref.source_task_id} · #{ref.source_ids.join('、')} · {ref.text}</p>)}</details>}
@@ -262,17 +307,6 @@ function ReviewSteps({ plan, envelope, delivery, previous }: { plan: PlanRevisio
       </li>
     })}
   </ol>
-}
-function OperationCard({ request, detail, changed, onBusyChange }: { request: NativeRequest; detail: TaskGroupDetail; changed: () => Promise<unknown>; onBusyChange?: (busy: boolean) => void }) {
-  const action = useMutation(changed)
-  useEffect(() => { onBusyChange?.(action.busy) }, [action.busy, onBusyChange])
-  const respond = (decision: 'approve' | 'reject') => action.mutate('POST task-groups/:id/native-requests/:request/respond', {
-    id: detail.task.id, request: request.id, body: { expected_version: detail.task.version, decision } })
-  return <section className="fc-card"><h3>操作权限确认</h3>
-    <p>{request.method}</p><pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{JSON.stringify(request.params, null, 2)}</pre>
-    <div className="fc-actions"><Button variant="outline" disabled={action.busy} onClick={() => { void respond('reject') }}>拒绝</Button>
-      <Button variant="primary" disabled={action.busy} onClick={() => { void respond('approve') }}>允许本次操作</Button></div>
-    {action.error && <Message error>{action.error}</Message>}</section>
 }
 
 
@@ -283,7 +317,7 @@ function pendingNativeRequests({ task, native_requests }: TaskGroupDetail) {
   if (task.stage === 'cancelling') return []
   const ended = !task.pending_revision && ['cancelled', 'completed', 'replied', 'self_checked'].includes(task.stage)
   return (native_requests ?? []).filter(request => request.state === 'pending' &&
-    (!ended || request.source === 'orchestrator' && request.method === 'item/tool/requestUserInput'))
+    (!ended || request.source === 'orchestrator' && [READ_APPROVAL_METHOD, GIT_APPROVAL_METHOD, 'item/tool/requestUserInput'].includes(request.method)))
 }
 
 function pendingRequests(detail: TaskGroupDetail): ChatRequest[] {
@@ -303,7 +337,8 @@ function pendingRequests(detail: TaskGroupDetail): ChatRequest[] {
     requests.push({ key: `execution:${envelope.hash}:${task.version}`, kind: 'execution', title: '总控请求执行授权' })
   for (const request of pendingNativeRequests(detail))
     requests.push({ key: `native:${request.id}`, kind: 'native', request,
-      title: request.method === 'item/tool/requestUserInput' ? '总控需要你的补充' : '总控请求操作权限' })
+      title: request.method === READ_APPROVAL_METHOD ? '文件读取需要确认' : request.method === 'item/tool/requestUserInput'
+        ? request.params.owner_required === true ? '执行员需要你本人确认' : '总控需要你的补充' : '总控请求操作权限' })
   return requests
 }
 
@@ -353,7 +388,8 @@ export function ChatApprovals({ id, changed, taskDetail, suspended }: {
     if (item) open(item)
   }, [data, review, busy, suspended])
   const stale = !!review && (!current || !data || reviewChanged(data, review.detail) ||
-    isQuestion(review.item) && !sameQuestion(review.item.request, current.request))
+    (isQuestion(review.item) ? !sameQuestion(review.item.request, current.request) :
+      review.item.kind === 'native' && JSON.stringify(review.item.request) !== JSON.stringify(current.request)))
   async function decide(decision: 'approve' | 'reject', acknowledged_restart?: true) {
     if (!review || busy || stale || error) return
     const { detail, item } = review
@@ -383,7 +419,7 @@ export function ChatApprovals({ id, changed, taskDetail, suspended }: {
       } : undefined}
       questions={questions}
       blocked={stale ? '任务版本或请求已变化，请关闭后重新审阅。' : error ? '刷新失败：' + error.message + '。恢复连接后才能确认。' : undefined}
-      error={answer.error ?? action.error} busy={busy} submitLabel={original ? '回复工作项' : '回复总控'} respond={(decision, answers) => {
+      error={answer.error ?? action.error} busy={busy} submitLabel={original || request.params.owner_required === true ? '回复工作项' : '回复总控'} respond={(decision, answers) => {
         if (!selected || decision === 'approve' && !ready && !original || busy || stale || error) return
         void answer.mutate('POST task-groups/:id/native-requests/:request/respond', { id, request: request.id,
           body: { expected_version: task.version, decision, ...(answers ? { answers } : {}) } })
@@ -392,17 +428,17 @@ export function ChatApprovals({ id, changed, taskDetail, suspended }: {
   let content: ReactNode
   if (review && !isQuestion(review.item)) {
     const { detail, item } = review
-    if (item.kind === 'native') content = <OperationCard key={item.key} request={item.request!} detail={detail} changed={answered} onBusyChange={setChildBusy} />
-    else if (item.kind === 'prepare') content = <EnvelopeEditor key={item.key} detail={detail} changed={answered} onBusyChange={setChildBusy} />
+    if (item.kind === 'prepare') content = <EnvelopeEditor key={item.key} detail={detail} changed={answered} onBusyChange={setChildBusy} />
     else if (item.kind === 'plan' || item.kind === 'execution') content = <>
-      <p>{item.kind === 'plan' ? '本次同时确认计划与以下执行范围、Agent 配置。确认后开始执行。' : '本次授权以下执行范围与 Agent 配置。确认后将启动原生工具执行。'}</p>
+      <p>{detail.envelope && retiredWorkspaceAccess(detail.envelope) ? '此授权已失效，请退回修改后重新确认。' : item.kind === 'plan' ? '本次同时确认计划与以下执行范围、Agent 配置。确认后开始执行。' : '本次授权以下执行范围与 Agent 配置。确认后将启动原生工具执行。'}</p>
       <PlanReview detail={{ ...detail, concurrency: stale ? undefined : data?.concurrency }} />
     </>
   }
   return <>
     {!taskDetail && active && !active.pending_plan && <RevisionStatus detail={active} changed={reload} />}
     {taskDetail && active && pending.map(item => item.request && !isQuestion(item) &&
-      <OperationCard key={item.key} request={item.request} detail={active} changed={reload} />)}
+      <OperationCard key={item.key} request={item.request} detail={active} changed={reload}
+        blocked={error ? '刷新失败，请恢复连接后再确认。' : undefined} />)}
     {!!requests.length && <div className="fc-chat-approvals" aria-label="群聊待确认请求">{requests.map(item => isQuestion(item) ? question(item) : <div className="fc-approval-bar" key={item.key}>
       <div className="fc-approval-bar-head">
         <strong className="fc-approval-bar-title"><Icon name="shield" size={16} /> {active?.pending_plan && item.kind === 'plan' ? `主计划 v${active.pending_plan.revision} 待确认` : item.title}</strong>
@@ -417,12 +453,16 @@ export function ChatApprovals({ id, changed, taskDetail, suspended }: {
         {data.envelope && <span className="fc-approval-pill">权限：{permissionLabel(data.envelope.permission_mode ?? data.task.permission_mode)}</span>}
       </div>}
     </div>)}{!review && action.error && <Message error>{action.error}</Message>}</div>}
-    <Modal open={!!review && !isQuestion(review.item)} title={review?.item.title ?? '权限请求'} closeLabel="稍后处理" className="fc-dialog"
+    {review?.item.kind === 'native' && !isQuestion(review.item) &&
+      <OperationCard key={review.item.key} request={review.item.request!} detail={review.detail} changed={answered} onBusyChange={setChildBusy}
+        dialog={{ title: review.item.title, close: () => { if (!busy) setReview(undefined) } }}
+        blocked={stale ? '任务版本或请求已变化，请关闭后重新审阅。' : error ? '刷新失败，请恢复连接后再确认。' : undefined} />}
+    <Modal open={!!review && review.item.kind !== 'native'} title={review?.item.title ?? '权限请求'} closeLabel="稍后处理" className="fc-dialog"
       onClose={() => { if (!busy) setReview(undefined) }} footer={<>
         <Button variant="outline" disabled={busy} onClick={() => setReview(undefined)}>稍后处理</Button>
         {(review?.item.kind === 'plan' || review?.item.kind === 'execution') && <>
           <Button variant="outline" disabled={busy || stale || !!error} onClick={() => { void decide('reject') }}>{review.detail.task.pending_revision ? '拒绝本次修订' : '退回修改'}</Button>
-          <PlanApprovalButton plan={review.detail.plan} busy={busy} disabled={stale || !!error} execution={review.item.kind === 'execution'}
+          <PlanApprovalButton plan={review.detail.plan} envelope={review.detail.envelope} busy={busy} disabled={stale || !!error} execution={review.item.kind === 'execution'}
             approve={restart => { void decide('approve', restart) }} />
         </>}
       </>}>

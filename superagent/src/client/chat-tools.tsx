@@ -3,6 +3,8 @@ import type { ChatToolRequest, ChatToolState } from '../cluster/chat-tools.ts'
 import { Button } from './controls.tsx'
 import { Message, useMutation } from './cluster-actions.tsx'
 import { QuestionDialog, questionList } from './question-form.tsx'
+import { READ_APPROVAL_METHOD } from '../cluster/read-approval.ts'
+import { GIT_APPROVAL_METHOD } from '../cluster/tool-names.ts'
 
 type QuestionState = 'open' | 'later' | 'answered'
 function Request({ id, request, changed, open, setState, error }: {
@@ -19,6 +21,9 @@ function Request({ id, request, changed, open, setState, error }: {
     reason={typeof request.params.reason === 'string' ? request.params.reason : undefined}
     questions={questionList(request.params.questions)} busy={action.busy} error={action.error} submitLabel="提交答复" respond={respond} />
   return <section className="fc-stage" aria-label="普通对话工具请求"><h3>工具需要批准</h3>
+    {request.method === READ_APPROVAL_METHOD && <p><code>{String(request.params.path)}</code> · {String(request.params.range)}</p>}
+    {request.method === GIT_APPROVAL_METHOD && <p>项目目录 <code>{String(request.params.cwd)}</code>
+      {typeof request.params.common_directory === 'string' && <> · 共享 Git 目录 <code>{request.params.common_directory}</code></>}</p>}
     <p>{String(request.params.reason ?? request.params.tool ?? request.params.command ?? '当前运行时请求执行操作。')}</p>
     <details><summary>查看本次操作</summary><pre>{JSON.stringify(request.params, null, 2)}</pre></details>
     <div className="fc-actions"><Button variant="primary" disabled={action.busy} onClick={() => { void respond('approve') }}>允许本次</Button>

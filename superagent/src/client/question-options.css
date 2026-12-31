@@ -1,0 +1,129 @@
+/* Question content only. The common decision dialog owns the header, context and footer. */
+.fc-decision-dialog.fc-question-dialog {
+  --question-error: #cf1322;
+  --question-accent: #0958d9;
+}
+:root[data-cluster-theme='dark'] .fc-decision-dialog.fc-question-dialog {
+  --question-error: #ff7875;
+  --question-accent: #91caff;
+}
+.fc-question-dialog .fc-question-reason {
+  margin: 0 0 16px;
+  font: 400 13px/20px var(--fc-font-sans);
+  color: var(--fc-muted);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.fc-question-dialog p.fc-question-reason { display: flex; gap: 8px; align-items: flex-start; }
+.fc-question-reason > svg { flex: none; margin-top: 2px; color: var(--question-accent); }
+.fc-question-reason summary { color: var(--question-accent); cursor: pointer; }
+.fc-question-reason p { margin: 6px 0 0; }
+.fc-question-dialog .fc-info { margin-block: 8px; }
+.fc-questions { display: grid; grid-template-columns: minmax(0, 1fr); gap: 22px; }
+.fc-questions:empty { display: none; }
+.fc-chat-question { min-width: 0; margin: 0; padding: 0; border: 0; overflow-wrap: anywhere; }
+.fc-chat-question legend { display: block; width: 100%; max-width: 100%; margin-bottom: 10px; padding: 0; }
+.fc-question-heading { display: flex; gap: 8px; align-items: flex-start; font: 600 14px/22px var(--fc-font-sans); }
+.fc-chat-question:only-child .fc-question-heading { font-size: 16px; line-height: 24px; }
+.fc-question-label { flex: 1; min-width: 0; white-space: pre-wrap; color: var(--fc-text); }
+.fc-question-index, .fc-question-kind, .fc-question-recommended {
+  display: inline-block;
+  flex: none;
+  padding-inline: 6px;
+  border-radius: 5px;
+  font: 400 12px/20px var(--fc-font-sans);
+  white-space: nowrap;
+}
+.fc-question-kind { color: var(--fc-muted); background: var(--fc-chip-bg); margin-top: 1px; }
+.fc-chat-question:only-child .fc-question-kind { margin-top: 2px; }
+.fc-question-index, .fc-question-recommended { color: var(--question-accent); background: var(--fc-accent-bg); }
+.fc-question-index { margin-top: 1px; min-width: 20px; text-align: center; font-weight: 600; }
+.fc-question-recommended { margin-inline-start: 8px; vertical-align: 1px; }
+.fc-option-checklist { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.fc-option-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-height: 42px;
+  padding: 9px 12px;
+  background: var(--fc-surface);
+  border: 1px solid var(--fc-stroke-strong);
+  border-radius: 8px;
+  color: var(--fc-text);
+  font: 400 14px/22px var(--fc-font-sans);
+  cursor: pointer;
+  transition: background-color 150ms, border-color 150ms;
+}
+.fc-question-option { flex: 1; min-width: 0; white-space: pre-wrap; }
+.fc-question-option small { display: block; margin-top: 2px; color: var(--fc-muted); font-size: 13px; line-height: 20px; }
+.fc-option-check:hover:has(input:enabled) { border-color: var(--fc-accent-border); background: var(--fc-hover); }
+.fc-option-check:has(input:checked), .fc-option-check:hover:has(input:checked) {
+  border-color: var(--fc-accent);
+  background: var(--fc-accent-bg);
+}
+.fc-option-check:has(input:checked) .fc-question-recommended { background: var(--fc-surface); }
+.fc-option-check:has(input:focus-visible), .fc-question-reason summary:focus-visible {
+  outline: 2px solid var(--question-accent);
+  outline-offset: 2px;
+}
+.fc-option-check:has(input:disabled) { opacity: .65; cursor: not-allowed; }
+.fc-chat-question .fc-option-check input {
+  appearance: none;
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 16px;
+  min-height: 16px;
+  height: 16px;
+  margin: 3px 0;
+  padding: 0;
+  border: 1px solid color-mix(in srgb, var(--fc-muted) 70%, var(--fc-surface));
+  border-radius: 4px;
+  background: var(--fc-surface);
+  box-shadow: none;
+  cursor: inherit;
+}
+.fc-chat-question .fc-option-check input[type='radio'] { border-radius: 50%; }
+.fc-chat-question .fc-option-check:hover input:enabled,
+.fc-chat-question .fc-option-check input:checked { border-color: var(--fc-accent); }
+.fc-chat-question .fc-option-check input:checked { background: var(--fc-accent); }
+.fc-option-check input[type='radio']:checked::before {
+  content: '';
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: white;
+}
+.fc-option-check input[type='checkbox']:checked::before {
+  content: '';
+  width: 4px;
+  height: 8px;
+  border: solid white;
+  border-width: 0 2px 2px 0;
+  transform: translateY(-1px) rotate(45deg);
+}
+.fc-question-dialog .fc-question-clear { display: flex; margin-top: 4px; padding: 2px 0; color: var(--question-accent); }
+.fc-option-checklist ~ .fc-question-answer { margin-top: 8px; }
+.fc-chat-question .fc-question-note { display: grid; gap: 6px; margin-top: 12px; color: var(--fc-muted); }
+.fc-chat-question .dt-input input { min-height: 38px; font-size: 14px; line-height: 22px; padding: 7px 11px; border-radius: 8px; }
+.fc-chat-question .dt-input-icon { position: absolute; inset-inline-start: 13px; color: var(--fc-muted); pointer-events: none; }
+.fc-chat-question .dt-input-icon + input { padding-inline-start: 38px; min-height: 42px; }
+.fc-chat-question .dt-input input::placeholder { color: var(--fc-muted); opacity: .86; }
+.fc-chat-question .dt-input input:hover:enabled { border-color: var(--fc-accent); }
+.fc-chat-question .dt-input input:focus { border-color: var(--fc-accent); box-shadow: 0 0 0 2px var(--fc-accent-bg); }
+.fc-chat-question .dt-input input[aria-invalid='true'] { border-color: var(--question-error); }
+.fc-question-error { display: block; margin-top: 4px; color: var(--question-error); font-size: 13px; }
+@media (max-width: 480px) {
+  .fc-questions { gap: 18px; }
+  .fc-option-check { min-height: 44px; padding: 10px; }
+  .fc-chat-question .dt-input input { min-height: 44px; font-size: 16px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .fc-option-check, .fc-chat-question input { transition: none; }
+}
+@media (forced-colors: active) {
+  .fc-chat-question .fc-option-check input { appearance: auto; }
+  .fc-chat-question .fc-option-check input:checked::before { content: none; }
+  .fc-option-check:has(input:checked) { border-color: Highlight; }
+  .fc-chat-question .dt-input input:focus-visible { outline: 2px solid Highlight; }
+}

@@ -63,7 +63,20 @@ it('uses the runtime default for a blank model and produces a real plan awaiting
   expect(requests[0]!.body.model).toBe('runtime-default'); expect(cli).not.toHaveBeenCalled()
   expect(detail.approvals).toEqual([]); expect(detail.grant).toBeUndefined(); expect(detail.work_items).toEqual([])
 })
+it('keeps JSON examples as text without correction or task control in API chat', async () => {
+  select('orchestrator', 'text-model')
+  const example = { response: { action: 'request_team' } }
+  respond = () => example
+  const detail = await submit('展示 JSON 示例')
+  expect(detail.task).toMatchObject({ stage: 'replied', reply: JSON.stringify(example) })
+  expect(requests).toHaveLength(1)
+  expect(requests[0]!.body.response_format).toBeUndefined()
+  expect(detail.work_items).toEqual([])
+  expect(detail.approvals).toEqual([])
+  expect(cli).not.toHaveBeenCalled()
+})
 it.each(['agent', 'plan'] as const)('corrects malformed %s output within one task job before accepting it', async mode => {
+  if (mode === 'agent') vi.stubEnv('CLUSTER_HOST_TOOLS', '0')
   select('orchestrator', 'correction-model')
   respond = () => requests.length === 1 ? { response: 'wrong field type' }
     : { response: mode === 'plan' ? plan : { title: '纠正后的回复', reply: '已通过字段校验' } }

@@ -43,7 +43,7 @@ createInterface({ input: process.stdin }).on('line', line => {
       if (scenario === 'profile-delayed') setTimeout(record, 70)
       else record()
     }
-    return send({ id, result: { sessionId: thread, modes: { availableModes: [{ id: 'plan' }, { id: 'auto' }] } } })
+    return send({ id, result: { sessionId: thread, modes: { availableModes: [{ id: 'plan' }, { id: 'default' }, { id: 'auto' }] } } })
   }
   if (method === 'session/set_model' && !profileCheck && scenario !== 'submitted' && (first || scenario === 'persistent' || scenario === 'then-invalid')) {
     if (scenario === 'stderr-only') process.stderr.write('loadCodeAssist: EOF\n')

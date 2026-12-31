@@ -1,6 +1,7 @@
 /** Project execution defaults, saved separately from already approved task snapshots. */
 import { useEffect, useRef, useState } from 'react'
 import type { EnvironmentCatalog, ProjectEnvironment, TaskProject } from '../cluster/model.ts'
+import type { GitPreview, GitPreviewInput } from '../cluster/workspace-git.ts'
 import { usePanel } from './provider.tsx'
 import { Button, Icon, Modal, Select } from './controls.tsx'
 import { Message, useMutation } from './cluster-actions.tsx'
@@ -52,6 +53,48 @@ export function EnvironmentFields({ draft, disabled = false, onEdit }: { draft: 
   </>
 }
 
+function ProjectGitSettings({ project }: { project: TaskProject }) {
+  const command = useMutation(async () => {})
+  const [operation, setOperation] = useState<GitPreviewInput['action']>('init')
+  const [selection, setSelection] = useState('')
+  const [preview, setPreview] = useState<GitPreview>()
+  const [saved, setSaved] = useState(false)
+  const labels = { init: '仅初始化本地仓库', initial: '创建首个基线提交', manage: '启用 Git Worktree 执行', disable: '停止工作树管理' }
+  const descriptions = {
+    init: '仅在当前项目根创建空仓库。不会暂存或提交文件。',
+    initial: '仅在空仓库提交下面列出的单个文件。保留原有索引，不会推送。',
+    manage: '并发开发时，宿主使用独立工作树和本地 Git 对象管理版本。保留未提交修改，不切换用户分支，不修改主索引，不推送。',
+    disable: '停用后无法启动新的并发开发。已批准的工作树任务将停止使用该授权，未交付修改继续保留。',
+  }
+  const body = { action: operation, expected_version: project.version ?? 1,
+    files: operation === 'initial' ? selection.split(/\r?\n/).map(p => p.trim()).filter(Boolean) : [] }
+  const reset = () => { setPreview(undefined); setSaved(false); command.clearError() }
+  return <details>
+    <summary>项目 Git 管理</summary>
+    <p>串行开发直接修改项目原目录，取消不会自动回滚。并发开发必须启用 Git Worktree，需要本地仓库已有提交。以下操作由项目所有者确认。</p>
+    <label>操作<Select value={operation} disabled={command.busy}
+      options={Object.entries(labels).map(([value, label]) => ({ value, label }))}
+      onChange={next => { reset(); setOperation(next as GitPreviewInput['action']) }} /></label>
+    <p>{descriptions[operation]}</p>
+    {operation === 'initial' && <label>基线文件，每行一个项目相对路径
+      <textarea rows={4} disabled={command.busy} value={selection} onChange={e => { reset(); setSelection(e.target.value) }} />
+    </label>}
+    {preview && <div style={{ overflowWrap: 'anywhere' }}>
+      <p>{project.name} · {labels[preview.action]} {preview.head?.slice(0, 12) ?? preview.ref}</p>
+      {preview.files.map(f => <p key={f.path}>{f.path} · SHA-256 {f.sha256}</p>)}
+    </div>}
+    {preview ? <Button type="button" variant="primary" disabled={command.busy}
+      onClick={() => { void command.mutate('PUT projects/:id/git', { id: project.id,
+        body: { ...body, approved: true, basis: preview.basis } }, () => { reset(); setSaved(true) }) }}>
+      确认{labels[operation]}</Button> :
+      <Button type="button" variant="outline" disabled={command.busy || operation === 'initial' && !body.files.length}
+        onClick={() => { reset(); void command.mutate('POST projects/:id/git/preview', { id: project.id, body }, setPreview) }}>
+        核对项目和范围</Button>}
+    {command.error && <Message error>{command.error}</Message>}
+    {saved && <Message>已完成{labels[operation]}。</Message>}
+  </details>
+}
+
 function ProjectEnvironmentForm({ project, changed, inModal = false, onClose }: { project: TaskProject; changed: () => Promise<unknown>; inModal?: boolean; onClose?: () => void }) {
   const action = useMutation(changed), draft = useEnvironmentDraft(project)
   const [saved, setSaved] = useState(false)
@@ -66,6 +109,8 @@ function ProjectEnvironmentForm({ project, changed, inModal = false, onClose }: 
     {!inModal && <p>项目文件夹：{project.working_directory ?? '尚未设置'}</p>}
     <EnvironmentFields draft={draft} disabled={action.busy} onEdit={() => setSaved(false)} />
     <p>新任务准备执行时使用此设置。已确认的任务继续使用原环境；环境不可用时停止并报告原因。</p>
+    {project.working_directory && project.environment?.kind !== 'docker' &&
+      <ProjectGitSettings key={project.id + ':' + (project.version ?? 1)} project={project} />}
     {(error || action.error) && <Message error>{error || action.error}</Message>}{saved && <Message>项目执行环境已保存。</Message>}
     <div className="fc-actions">
       {onClose && <Button variant="outline" disabled={action.busy} onClick={onClose}>关闭</Button>}

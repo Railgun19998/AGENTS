@@ -30,7 +30,10 @@ export function chatWindow<T extends { role: string; text: string }>(rows: T[]) 
   return {
     recent: rows.slice(start),
     archive: { count: start, excerpts,
-      instruction: '更早的对话仅展示部分首尾摘录，不能据此推断缺失内容。需要原文时用 read_chat_history 按 index（0 到 count-1）及 offset（初始 0）分页读取该条 JSON。可选 query 从该条起按原文查找，命中后去掉 query 续读。与历史查询共用 8 次额度。' },
+    },
+    instruction(name: string = ReadChatHistory.shape.action.value) {
+      return `更早的对话仅展示部分首尾摘录，不能据此推断缺失内容。需要原文时用 ${name} 按 index（0 到 count-1）及 offset（初始 0）分页读取该条 JSON。可选 query 从该条起按原文查找，命中后去掉 query 续读。与历史查询共用 8 次额度。`
+    },
     read({ index, offset, query }: z.infer<typeof ReadChatHistory>) {
       if (index >= start) return { error: 'invalid_index' }
       if (query) {

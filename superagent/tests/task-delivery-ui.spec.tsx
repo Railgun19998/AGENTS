@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { PanelProvider } from '../src/client/provider.tsx'
 import { DeliveryResults } from '../src/client/task-delivery.tsx'
-import { ChatApprovals } from '../src/client/task-approvals.tsx'
+import { ChatApprovals, Scope } from '../src/client/task-approvals.tsx'
 import { TaskAttachmentList } from '../src/client/attachments.tsx'
 import { TaskConversation } from '../src/client/agents.tsx'
 import { prepareVisuals } from '../src/cluster/visuals.ts'
@@ -68,6 +68,22 @@ function pendingReview() {
   state.receipts = [base, { ...base, id: 'historical', ticket_id: 'prior', assignment_id: 'prior-try' }]
   return state
 }
+it('shows host archive authority and the exact saved path without inventing locations for older reviews', async () => {
+  const state = pendingReview()
+  const receipt = state.receipts![0]!
+  delete receipt.review_reason
+  const path = 'verification-reports/' + detail.task.id + '/round-2.md'
+  receipt.archive = { path, round: 2, agent_name: '独立复核员', status: 'pending', bytes: 21, sha256: 'a'.repeat(64) }
+  const envelope = { ...detail.grant!.scope, id: 'scope', task_group_id: detail.task.id, hash: 'scope',
+    plan_hash: detail.plan!.hash, created_at: '', workspace_mode: 'isolated' as const, workspace_access: 'copy' as const,
+    verification_reports: true as const }
+  await act(async () => root.render(<><Scope detail={{ ...detail, envelope }} /><View /></>))
+  expect(container.querySelector('.fc-scope')?.textContent).toContain('未通过的报告也会留档')
+  expect(container.textContent).toContain('第 2 轮报告 · 独立复核员 · 待核实')
+  expect(container.textContent).toContain(path)
+  expect(container.textContent).not.toContain('round-1.md')
+  expect(posts).toEqual([])
+})
 it('distinguishes reported passes, accepted scenarios, current and older receipts and explicit review without delivering', async () => {
   const state = pendingReview()
   const review = { id: 'review1', ticket_id: 'checker', assignment_id: 'check-attempt', receipt_id: 'receipt',
@@ -222,12 +238,56 @@ it('keeps the original failing report and the controller decision distinct witho
     master_decision: { action: 'deliver_with_issues', explanation: '交付结算器并说明协作问题', thread_id: 'master', turn_id: 'close', basis: 'reviewed', at } }
   await act(async () => root.render(<View />))
   expect(container.querySelector('[aria-label="总控交付决定"]')?.textContent).toContain('带已知问题交付')
+  expect(container.querySelector('[aria-label="宿主交付记录"]')).toBeNull()
   for (const text of ['原始验收报告', '功能正常，会话测试未通过', '会话测试 · 未通过', '新会话完成修改，未能接续', '交付结算器并说明协作问题', '下载交付版本'])
     expect(container.textContent).toContain(text)
   expect(container.textContent).not.toMatch(/已通过独立验收|待总控决定|需返工|下载验收版本/)
   expect(container.querySelector('a')!.href).not.toContain('accepted=1')
   await click('预览')
   expect(document.querySelector('iframe')!.src).not.toContain('accepted=1')
+  expect(posts).toEqual([])
+})
+
+it('keeps host notes out of chat and the master reply while exposing unresolved evidence in Results', async () => {
+  const task = detail.task, state = detail.delivery!, manifest = state.manifest!, at = new Date().toISOString()
+  const explanation = '先交付核查结果，真机验证还没有完成。'
+  const notes = ['验收记录\n真机验证仍需复核。', '本次未选成果\ndraft.txt']
+  task.stage = 'completed'
+  manifest.completed_at = at
+  manifest.verification = 'reported'
+  manifest.scope = 'declared'
+  manifest.master_decision = { action: 'deliver', explanation, thread_id: 'master', turn_id: 'close', basis: 'reviewed', at }
+  manifest.host_notes = notes
+  manifest.check_ids = []
+  manifest.stages = [{ step_id: 'review', ticket_id: 'checker', title: '真机验证', conclusion: 'blocked',
+    reason: '缺少真机', next: '待总控决定', check_ids: [], scenario_ids: [], affected: [], gaps: [] }]
+  state.checks[0]!.review_reason = '工具记录待核查'
+  h.store.cluster.groups.save(task)
+  h.store.cluster.deliveries.save(task.id, state)
+  h.orchestrator.memory.record(task.id, { scope: '', key: 'communication-reply:test', kind: 'agent.reply',
+    role: 'orchestrator', actor: 'orchestrator', trust: 'context', content: explanation })
+  await act(async () => root.render(<PanelProvider loadState={false} t={((key: string) => key) as T}>
+    <TaskConversation id={task.id} chatOnly />
+  </PanelProvider>))
+  await flush()
+  const chat = container.querySelector('.fc-conversation-scroll')!
+  expect(chat.textContent).toContain(explanation)
+  expect(chat.textContent).not.toMatch(/真机验证仍需复核|draft\.txt/)
+  await click('概览')
+  await click('成果 (1)')
+  const header = container.querySelector('.fc-acceptance > summary')!
+  expect(header.textContent).toContain('总控决定正式交付')
+  expect(header.textContent).toContain('0/1 个阶段通过')
+  expect(container.querySelector('[aria-label="总控交付决定"] p')?.textContent).toBe(explanation)
+  const records = container.querySelector<HTMLDetailsElement>('[aria-label="宿主交付记录"]')!
+  expect(records.open).toBe(false)
+  await act(async () => records.querySelector('summary')!.click())
+  expect(records.open).toBe(true)
+  expect([...records.querySelectorAll('p')].map(row => row.textContent)).toEqual(notes)
+  expect(container.textContent).toContain('真机验证 · 受阻')
+  expect(container.textContent).toContain('原始结论未采信')
+  expect(container.textContent).not.toMatch(/已通过独立验收|待总控决定|下载验收版本/)
+  expect(chat.textContent).not.toMatch(/真机验证仍需复核|draft\.txt/)
   expect(posts).toEqual([])
 })
 

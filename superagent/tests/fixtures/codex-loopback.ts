@@ -18,7 +18,7 @@ import type { InvestigationTools } from '../../src/cluster/investigation-tools.t
 import type { ReasoningConfiguration } from '../../src/cluster/configuration-model.ts'
 
 export async function verifyCodexLoopback(directory: string, binary: string, base: ReasoningConfiguration,
-  scenario: 'empty' | 'read' | 'denied' | 'cancel' | 'formal-resume' | 'warm' | 'command' | 'long-command' | 'full-command') {
+  scenario: 'empty' | 'read' | 'denied' | 'cancel' | 'formal-resume' | 'warm' | 'command' | 'long-command' | 'full-command' | 'host-text') {
   const project = join(directory, 'project'), home = join(directory, 'home')
   mkdirSync(project)
   mkdirSync(home)
@@ -82,7 +82,8 @@ export async function verifyCodexLoopback(directory: string, binary: string, bas
       listen.call(this, source, event, listener)
     })
   }
-  const pool = scenario === 'warm' ? enableRuntimePool(store, 60, 2) : undefined
+  const host = scenario === 'host-text'
+  const pool = scenario === 'warm' || host ? enableRuntimePool(store, 60, 2) : undefined
   const controller = new AbortController()
   const probe = new PlanningProbe(project, () => controller.signal.throwIfAborted(), controller.signal, [], file => store.cluster.attachments.importProject(file, 'scope', 'owner'))
   const reads: Array<{ owner?: string; allowed: boolean }> = []
@@ -110,10 +111,10 @@ export async function verifyCodexLoopback(directory: string, binary: string, bas
       const business = users.filter((item: any) => /PARENT_PRIVATE|resume_check/.test(JSON.stringify(item)))
       const receipts = body.input.filter((item: any) => item.type === 'function_call_output')
       // A formal Codex turn also carries one CLI-created workspace context entry.
-      const expectedInputs = 1 + Number(formal && requests === 1 || !!pool && requests === 2)
+      const expectedInputs = 1 + Number(formal && requests === 1 || !!pool && requests >= 2)
       expect(business).toHaveLength(expectedInputs)
       expect(users).toHaveLength(expectedInputs + Number(formal))
-      expect(receipts).toHaveLength(command ? requests : !formal && requests > 0 ? 1 : 0)
+      expect(receipts).toHaveLength(command ? requests : host ? Math.ceil(requests / 2) : !formal && requests > 0 ? 1 : 0)
       expect(msg).not.toMatch(/project_probe_results|inspection_results/)
       expect(raw).not.toContain('delegate_agent')
       expect(names).not.toContain('project_read')
@@ -121,14 +122,22 @@ export async function verifyCodexLoopback(directory: string, binary: string, bas
       if (formal) {
         expect(names).not.toContain('project_snapshot')
         expect(JSON.stringify(body.tools)).not.toMatch(/"name":"(?:spawn_agent|wait_agent|followup_task|send_message|close_agent|resume_agent)"/)
-      } else expect(names).toEqual(command ? ['readonly_command'] : empty ? [] : ['project_snapshot'])
+      } else expect(names).toEqual(command ? ['readonly_command'] : empty ? [] : host ? ['agents_read_progress'] : ['project_snapshot'])
       const id = 'response_' + (++requests)
       const item = (content: unknown) => ({ id: 'msg_' + id, type: 'message', role: 'assistant',
-        content: [{ type: 'output_text', text: JSON.stringify(content) }] })
+        content: [{ type: 'output_text', text: host ? String(content) : JSON.stringify(content) }] })
       const call = (name: string, args: object) => ({ id: 'fc_' + id, type: 'function_call', call_id: 'call_' + id,
         name, arguments: JSON.stringify(args) })
       let output
-      if (msg.includes('resume_check')) output = item({ summary: 'resumed' })
+      if (host) {
+        expect(body.text?.format?.type).not.toBe('json_schema')
+        if (requests % 2) output = call('agents_read_progress', {})
+        else {
+          expect(receipts.at(-1).call_id).toBe('call_response_' + (requests - 1))
+          expect(JSON.stringify(receipts.at(-1))).toContain('sandbox-evidence')
+          output = item(msg.includes('resume_check') ? '再次收到进度。' : '收到进度。')
+        }
+      } else if (msg.includes('resume_check')) output = item({ summary: 'resumed' })
       else if (empty) output = item({ summary: 'EMPTY' })
       else if (formal) output = item({ summary: 'formal' })
       else if (command) {
@@ -215,19 +224,30 @@ export async function verifyCodexLoopback(directory: string, binary: string, bas
       scope.investigation_tools = routeInvestigation(true, config, scope, bound).session!.investigation_tools
       expect(scope.investigation_tools?.command).toBeTypeOf('function')
     }
-    const run = (text: string) => reasoner.run('researcher', text, {
+    const hostCall = vi.fn(async (..._args: unknown[]) => ({ state: 'completed', evidence: 'sandbox-evidence' }))
+    if (host) {
+      config.prompt_purpose = 'task_message'
+      config.output_mode = 'text'
+      scope.investigation_tools = { ...tools, definitions: [] }
+      scope.host_tools = { identity: 'fixture-only', execute: hostCall,
+        definitions: [{ name: 'agents_read_progress', description: 'Read fixture progress',
+          parameters: { type: 'object', properties: {}, additionalProperties: false } }] }
+    }
+    const run = (text: string) => reasoner.run(host ? 'orchestrator' : 'researcher', text, host ? { type: 'string', minLength: 1 } : {
       type: 'object', properties: { summary: { type: 'string' } }, required: ['summary'], additionalProperties: false,
     }, controller.signal, config, scope)
     try {
       if (scenario === 'cancel') await expect(run('PARENT_PRIVATE')).rejects.toThrow('取消')
       else {
         const result = await run('PARENT_PRIVATE')
-        expect(result.output).toEqual({ summary: command ? 'COMMAND_OK' : empty ? 'EMPTY' : formal ? 'formal' : scenario === 'denied' ? 'REFUSED' : 'SNAPSHOT_OK' })
-        expect(reads).toEqual(formal || empty || command ? [] : [{ owner: result.thread_id, allowed: scenario !== 'denied' }])
+        expect(result.output).toEqual(host ? '收到进度。' : { summary: command ? 'COMMAND_OK' : empty ? 'EMPTY' : formal ? 'formal' : scenario === 'denied' ? 'REFUSED' : 'SNAPSHOT_OK' })
+        expect(reads).toEqual(formal || empty || command || host ? [] : [{ owner: result.thread_id, allowed: scenario !== 'denied' }])
         if (formal || pool) {
           if (formal) scope.resumed_thread = result.thread_id
           const next = await run('resume_check')
-          expect(next.output).toEqual({ summary: 'resumed' })
+          expect(next.output).toEqual(host ? '再次收到进度。' : { summary: 'resumed' })
+          if (host) expect(hostCall.mock.calls).toEqual([['agents_read_progress', {}, 'call_response_1', result.thread_id],
+            ['agents_read_progress', {}, 'call_response_3', next.thread_id]])
           expect(next.thread_id).toBe(result.thread_id)
           expect(next.turn_id).not.toBe(result.turn_id)
           if (pool) expect(pool.usage.reused).toBe(1)
@@ -250,7 +270,7 @@ export async function verifyCodexLoopback(directory: string, binary: string, bas
       expect(readFileSync(join(project, 'over.txt'), 'utf8') === overLimit).toBe(true)
     }
     if (scenario !== 'cancel') {
-      expect(requests).toBe(command ? commands.length + 1 : empty ? 1 : pool ? 3 : 2)
+      expect(requests).toBe(command ? commands.length + 1 : empty ? 1 : host ? 4 : pool ? 3 : 2)
       expect(new Set(usage.mock.calls.map(([row]) => row.id)).size).toBe(1)
     } else { expect(requests).toBe(1); expect(reads).toHaveLength(0) }
   } finally {

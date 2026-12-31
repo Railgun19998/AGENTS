@@ -11,6 +11,7 @@ import { purgeProjectMemory } from './project-memory.ts'
 import { ClusterError, type CommandIdentity, type TaskProject, type ProjectFolders } from './model.ts'
 import { allowsProjectChildren, documentsDirectory, localFolderPath, projectDirectory } from './paths.ts'
 import { ProjectEnvironmentSchema } from './project-environment.ts'
+import { PermissionModeSchema } from './workflow-permissions.ts'
 import { purgeMeetings } from './meetings.ts'
 import { purgeConversations } from './conversations.ts'
 import { purgeVisuals } from './visuals.ts'
@@ -24,7 +25,7 @@ import type { WriteReservation } from './delivery-model.ts'
 function existingFolder(requested: string): string {
   if (!localFolderPath(requested)) throw new ClusterError(400, 'invalid_directory', '请输入此电脑上的绝对文件夹路径。')
   try {
-    const path = realpathSync(requested)
+    const path = realpathSync.native(requested)
     if (!localFolderPath(path) || !statSync(path).isDirectory()) throw new Error()
     return path
   } catch { throw new ClusterError(400, 'directory_unavailable', '文件夹不存在或无法访问，请选择其他位置。') }
@@ -49,7 +50,7 @@ export function projectFolders(value?: string): ProjectFolders {
 function existingProjectDirectory(value: string): string {
   if (!projectDirectory(value)) throw new ClusterError(400, 'invalid_project_directory', '请选择具体项目文件夹，不能使用磁盘根、个人目录根或 AppData。')
   try {
-    const path = realpathSync(value)
+    const path = realpathSync.native(value)
     if (!statSync(path).isDirectory() || !projectDirectory(path)) throw new Error()
     return path
   } catch { throw new ClusterError(400, 'directory_unavailable', '项目文件夹不存在或无法访问，请重新选择。') }
@@ -84,6 +85,30 @@ export class TaskProjects {
       this.store.set(key, { hash })
     }
     return projectFolders(path)
+  }
+  /** Version this separately so a settings change cannot invalidate a running project's directory binding. */
+  savePermission(id: string, input: unknown, identity: CommandIdentity): TaskProject {
+    const request = z.object({ expected_version: z.number().int().nonnegative(), permission_mode: PermissionModeSchema }).strict().parse(input)
+    if (!identity.actor || !identity.idempotency_key || identity.idempotency_key.length > 200)
+      throw new ClusterError(400, 'idempotency_key_required', '请提供有效的 Idempotency-Key。')
+    return this.store.atomic(() => {
+      const key = 'cluster-project-command:' + JSON.stringify([identity.actor, identity.idempotency_key])
+      const hash = digest({ operation: 'permission', id, request })
+      const project = this.store.cluster.projects.get(id)
+      if (!project || project.owner !== identity.actor || project.deleted_at)
+        throw new ClusterError(403, 'project_scope', '项目不存在、已删除或无权修改。')
+      const receipt = this.store.get<{ hash: string; result: TaskProject }>(key)
+      if (receipt) {
+        if (receipt.hash !== hash) throw new ClusterError(409, 'idempotency_conflict', '此幂等键已用于其他项目请求。')
+        return receipt.result
+      }
+      if ((project.permission_version ?? 0) !== request.expected_version)
+        throw new ClusterError(409, 'version_conflict', '项目操作权限已变化，请刷新后确认。')
+      const result = { ...project, permission_mode: request.permission_mode, permission_version: request.expected_version + 1 }
+      this.store.cluster.projects.save(result)
+      this.store.set(key, { hash, result })
+      return result
+    })
   }
   /** Change future execution defaults without mutating any existing approved envelope. */
   saveEnvironment(id: string, input: unknown, identity: CommandIdentity): TaskProject {
@@ -196,7 +221,7 @@ export class TaskProjects {
       const owned = new Set(tickets.map(t => t.id)), touched = new Set<string>()
       for (const key of this.store.keys('cluster-file-edit:')) {
         const edit = this.store.get<WriteReservation>(key)
-        if (edit && owned.has(edit.ticket_id) && !groupIds.has(edit.task_id)) touched.add(edit.task_id)
+        if (edit?.ticket_id && owned.has(edit.ticket_id) && !groupIds.has(edit.task_id)) touched.add(edit.task_id)
       }
       for (const task of touched) new TaskDelivery(this.store, () => new Date().toISOString()).refresh(task)
       detachProjectHolds(this.store, tickets)

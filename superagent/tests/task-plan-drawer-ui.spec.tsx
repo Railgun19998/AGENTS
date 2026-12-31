@@ -209,7 +209,9 @@ it('shows permission and acceptance impact above the filters, using the proposed
   expect(review.querySelector('.fc-revision-warning')?.textContent).toContain('device')
   const scope = review.querySelector<HTMLDetailsElement>('.fc-revision-scope-changes')!
   expect(scope.open).toBe(false)
-  for (const text of ['请求批准 → 帮我批准', '联网 不允许 → 允许', '无项目写入 → 1 处可写'])
+  expect(scope.querySelector('[data-field="network_access"]')).toBeNull()
+  expect(review.textContent).toContain('新版本恢复默认联网')
+  for (const text of ['请求批准 → 帮我批准', '无项目写入 → 1 处可写'])
     expect(scope.querySelector('summary')?.textContent).toContain(text)
   expect(scope.querySelector('[data-field="write_paths"] td:last-child')?.textContent).toBe('reports/')
   expect(review.querySelector('[aria-pressed=true]')?.textContent).toBe('复验1')

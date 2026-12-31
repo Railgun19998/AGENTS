@@ -10,6 +10,7 @@ import type { T } from '../src/client/text.ts'
 import type { NativeRequest, PlanStep } from '../src/cluster/model.ts'
 import { clusterHost } from './fixtures/cluster.ts'
 import { agyForm } from '../src/executor/adapters/agy-elicitation.ts'
+import { readApprovalParams, READ_APPROVAL_METHOD } from '../src/cluster/read-approval.ts'
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 let host: ReturnType<typeof clusterHost>, root: Root, container: HTMLDivElement
@@ -278,6 +279,32 @@ it.each(['approve', 'reject', 'stale'] as const)('only acknowledges a reviewed f
   expect(host.store.cluster.groups.get(id)?.stage).toBe('cancelled')
 })
 
+it('distinguishes a reviewed exit hold from cancellation and requires a new-session confirmation', async () => {
+  const { id, job, live } = requestRevision()
+  host.engine.beginTaskPlanning(id, job.id)
+  host.engine.finishTaskPlanning(id, job.id, { steps: [{ id: 'one', title: '补充收尾记录' }],
+    revision_request: { reason: job.feedback, links: [], base_hash: live.plan!.hash,
+      actions: [{ step_id: 'one', action: 'modify', session: 'new' }] } },
+  { role: 'orchestrator', runtime: 'codex_app_server', thread_id: 'test', turn_id: job.id })
+  const real = host.request
+  host.request = async (...args) => {
+    const response = await real(...args)
+    if (args[0] === 'GET' && response.body.pending_plan)
+      response.body.pending_plan.restart_review = [{ step_id: 'one', pending: 0, unknown: 65, evidence: 'proof',
+        exit_hold: { ticket_id: 'old', assignment_id: 'blocked' } }]
+    return response
+  }
+  await render(id)
+  expect(dialog()?.textContent).toContain('旧退出回执仍缺失')
+  expect(dialog()?.textContent).toContain('资源占用已自动解除')
+  expect(dialog()?.textContent).toContain('未结 0 · 结果未知 65')
+  expect(dialog()?.textContent).not.toContain('文件交接时中断')
+  expect(posts).toHaveLength(0)
+  await click('确认并新建会话执行')
+  expect(posts).toHaveLength(1)
+  expect(posts[0]!.body.acknowledged_restart).toBe(true)
+})
+
 it('approves the reviewed plan and frozen execution scope with one confirmation and one request', async () => {
   const detail = planned(), id = detail.task.id
   await render(id)
@@ -300,11 +327,40 @@ it('approves the reviewed plan and frozen execution scope with one confirmation 
   expect(posts[0]!.body).toMatchObject({ target_hash: detail.plan!.hash, execution_hash: detail.envelope!.hash })
 })
 
+it('derives the execution location from concurrent work and does not offer a copy option', async () => {
+  const detail = planned('并发开发', false, [{ ...steps[0]!, write_paths: ['one.txt'] },
+    { ...steps[0]!, id: 'two', write_paths: ['two.txt'] }])
+  await render(detail.task.id)
+  expect(dialog()?.textContent).toContain('项目原目录')
+  const limit = dialog()!.querySelector<HTMLInputElement>('input[type="number"]')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(limit, '2')
+    limit.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  expect(dialog()!.querySelectorAll('input[type="checkbox"]')).toHaveLength(0)
+  expect(dialog()?.textContent).toContain('并发开发必须启用 Git Worktree')
+  expect(dialog()?.textContent).toContain('Git 自动检出已跟踪文件')
+  expect(dialog()?.textContent).not.toContain('副本')
+  const inputs = dialog()!.querySelector<HTMLTextAreaElement>('textarea')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(inputs, '.\nmanifest.json')
+    inputs.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  expect(inputs.getAttribute('aria-invalid')).toBe('true')
+  expect(button('保存范围并审阅').disabled).toBe(true)
+  expect(posts).toHaveLength(0)
+})
+
 it('prepares a legacy scope before the single combined confirmation without granting any authority', async () => {
   const detail = planned('旧计划', false), id = detail.task.id
   await render(id)
   expect(dialog()?.getAttribute('aria-label')).toBe('总控请求准备执行范围')
-  expect(dialog()!.querySelector<HTMLInputElement>('input[type="checkbox"]')!.checked).toBe(true)
+  const toggle = (label: string) => [...dialog()!.querySelectorAll('label')].find(item =>
+    item.textContent?.includes(label))?.querySelector<HTMLInputElement>('input[type="checkbox"]')
+  expect(toggle('允许工具联网')).toBeUndefined()
+  expect(dialog()!.querySelectorAll('input[type="checkbox"]')).toHaveLength(0)
+  expect(toggle('使用独立工作副本')).toBeUndefined()
+  expect(dialog()?.textContent).toContain('项目原目录，修改立即生效，取消不会自动回滚')
   const field = [...dialog()!.querySelectorAll('label')].find(item => item.textContent?.startsWith('工作目录'))!.querySelector('input')!
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, scope.working_directory)
@@ -376,6 +432,73 @@ it.each(['approve', 'reject'] as const)('opens a new native request during polli
   expect(dialog()).toBeTruthy(); expect(button('允许本次操作').disabled).toBe(false)
 })
 
+it('separates a risk recommendation from the owner decision and folds the original parameters', async () => {
+  const task = planned().task
+  task.stage = 'running'; host.store.cluster.groups.save(task)
+  const params = { tool: 'pwsh', arguments: { command: './gradlew.bat assembleDebug' }, cwd: scope.working_directory,
+    escalation: true, harnessTool: true, review: { decision: 'ask', risk: 'medium', recommendation: 'reject', reason: '需要确认构建范围。' } }
+  native.push({ ...request(), params })
+  await render(task.id)
+  const body = dialog()!.querySelector('.fc-operation')!
+  expect(body.querySelector('.fc-operation-command')?.textContent).toBe(params.arguments.command)
+  expect(body.querySelector('dd')?.textContent).toBe(params.cwd)
+  expect(body.querySelector('.fc-operation-notice')?.textContent).toMatch(/中风险.*建议拒绝.*由你决定.*构建范围/)
+  expect(body.querySelector('details')?.open).toBe(false)
+  expect(JSON.parse(body.querySelector('details pre')!.textContent!)).toEqual(params)
+  expect(dialog()!.querySelectorAll('.dt-modal-footer')).toHaveLength(1)
+  await act(async () => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })) })
+  expect(posts).toHaveLength(0)
+  await click('查看请求')
+  await click('允许本次操作')
+  expect(posts.map(p => p.body)).toEqual([{ expected_version: task.version, decision: 'approve' }])
+})
+
+it('shows the requested turn permissions and blocks an altered request even at the same task version', async () => {
+  const task = planned().task
+  task.stage = 'running'; host.store.cluster.groups.save(task)
+  const req = { ...request(), method: 'item/permissions/requestApproval', params: { permissions: {
+    fileSystem: { write: ['outputA'] }, network: { enabled: true }, future: 'keep-this-value' } } }
+  native.push(req)
+  await render(task.id)
+  const details = dialog()!.querySelector('dl')!
+  expect(details.textContent).not.toMatch(/网络权限|允许联网/)
+  expect(details.textContent).toContain('可写路径outputA')
+  expect(details.textContent).toContain('keep-this-value')
+  expect(dialog()?.textContent).toContain('当前轮次内有效')
+  expect(dialog()?.querySelector('.fc-operation-notice')).toBeNull()
+  native[0] = { ...req, params: { permissions: { fileSystem: { write: ['outputB'] } } } }
+  await refresh()
+  expect(dialog()?.textContent).toContain('请求已变化')
+  expect(button('授予本轮权限').disabled).toBe(true)
+  expect(button('拒绝').disabled).toBe(true)
+  await click('稍后处理')
+  expect(posts).toHaveLength(0)
+  await click('查看请求')
+  expect(dialog()?.querySelector('dd')?.textContent).toContain('outputB')
+  expect(button('授予本轮权限').disabled).toBe(false)
+})
+
+it.each(['approve', 'reject'])('keeps a sensitive read separate from an answer or execution grant (%s)', async decision => {
+  const task = planned().task
+  task.stage = 'waiting_input'; host.store.cluster.groups.save(task)
+  native.push({ ...request('master-sensitive'), method: READ_APPROVAL_METHOD, source: 'orchestrator',
+    params: readApprovalParams({ path: 'android/init-dev-signing.ps1', first: 2, last: 9 }) })
+  await render(task.id)
+  expect(dialog()?.getAttribute('aria-label')).toBe('文件读取需要确认')
+  expect(dialog()?.textContent).toContain('android/init-dev-signing.ps1')
+  expect(dialog()?.textContent).toContain('第 2 至 9 行')
+  expect(dialog()?.textContent).toContain('不允许执行脚本')
+  expect(dialog()?.querySelector('.fc-operation-file')?.textContent).toContain('仅本次')
+  expect(dialog()?.querySelector('.dt-modal-footer')?.textContent).toBe('拒绝稍后处理允许本次读取')
+  expect(dialog()?.querySelector('pre')).toBeNull()
+  await click('稍后处理')
+  expect(posts).toHaveLength(0)
+  await click('查看请求')
+  await click(decision === 'approve' ? '允许本次读取' : '拒绝')
+  expect(posts.map(p => [p.path, p.body])).toEqual([[`/orchestrator/api/task-groups/${task.id}/native-requests/master-sensitive/respond`,
+    { expected_version: task.version, decision }]])
+})
+
 it.each([true, false])('allows cancellation after a failed relay and shows only validated originals (%s)', async valid => {
   const task = planned().task
   task.stage = 'running'; host.store.cluster.groups.save(task)
@@ -386,6 +509,23 @@ it.each([true, false])('allows cancellation after a failed relay and shows only 
   expect(dialog()?.textContent?.includes('重试转交')).toBe(valid)
   await click('取消回答')
   expect(posts[0]!.body).toEqual({ expected_version: task.version, decision: 'reject' })
+})
+
+it('shows a structured worker question to the owner as an answer, separate from tool approval', async () => {
+  const task = planned().task
+  task.stage = 'running'; host.store.cluster.groups.save(task)
+  const question = { id: 'q1', question: '如何处理项目外的目录？' }
+  native.push({ ...request('worker-choice'), method: 'item/tool/requestUserInput',
+    params: { owner_required: true, source: 'codex_agent_message', questions: [{ ...question, options: [{ label: '另行申请' }, { label: '暂不处理' }] }] },
+    communication: { state: 'ready', reply: '请直接回答执行员的问题。回答不会改变操作权限。', questions: [question] } })
+  await render(task.id)
+  expect(dialog()?.getAttribute('aria-label')).toBe('执行员需要你本人确认')
+  expect(dialog()?.textContent).toContain('回答不会改变操作权限')
+  expect(dialog()?.textContent).not.toMatch(/允许本次操作|总控正在整理/)
+  await answerOption('另行申请')
+  await click('回复工作项')
+  expect(posts.map(p => [p.path, p.body])).toEqual([[`/orchestrator/api/task-groups/${task.id}/native-requests/worker-choice/respond`,
+    { expected_version: task.version, decision: 'approve', answers: { q1: ['另行申请'] } }]])
 })
 
 it('waits for master question wording and replies through the existing request', async () => {

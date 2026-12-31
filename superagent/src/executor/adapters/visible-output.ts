@@ -5,14 +5,14 @@ import type { ReasoningConfiguration } from '../../cluster/configuration-model.t
 import { extendHostEnvelope } from './host-envelope.ts'
 
 export const VisibleMessageSchema = z.object({ action: z.literal('emit_user_message'), id: z.string().min(1).max(120),
-  reply_to_input_id: z.string().min(1).max(200), text: z.string().trim().min(1).max(16000), completes_input: z.boolean(),
+  reply_to_input_id: z.string().min(1).max(200), text: z.string().min(1).max(16000).refine(text => !!text.trim()), completes_input: z.boolean(),
   revision: z.number().int().min(0).max(1000000).optional(), state: z.enum(['streaming', 'completed']).optional() }).strict()
 export type VisibleMessageAction = z.infer<typeof VisibleMessageSchema>
 export interface VisibleOutputContext {
   input_id: string
   emit(message: VisibleMessageAction, source?: { thread_id?: string; message_id?: string; native_output?: false }): void
 }
-export const VISIBLE_OUTPUT_PROTOCOL = '用户可见中间答复使用 emit_user_message 动作；不把思考、工具参数、附件摘要或最终 JSON 当正文。文本通道的完整动作按 Schema 填写并独立成段：<agents-message>{"action":"emit_user_message","id":"本轮唯一消息编号","reply_to_input_id":"宿主提供的input_id","text":"给用户的正文","completes_input":true}</agents-message>。正文引用的标签不是动作。同一答复更新保留 id 并递增 revision。独立短答完成该输入后继续原目标，最终单独返回指定 JSON，不在 reply 重复已发送答复。禁止猜测输入归属。'
+export const VISIBLE_OUTPUT_PROTOCOL = `用户可见中间答复使用 ${VisibleMessageSchema.shape.action.value} 动作；不把思考、工具参数、附件摘要或最终 JSON 当正文。文本通道的完整动作按 Schema 填写并独立成段：<agents-message>{"action":"${VisibleMessageSchema.shape.action.value}","id":"本轮唯一消息编号","reply_to_input_id":"宿主提供的input_id","text":"给用户的正文","completes_input":true}</agents-message>。正文引用的标签不是动作。同一答复更新保留 id 并递增 revision。独立短答完成该输入后继续原目标，最终单独返回指定 JSON，不在 reply 重复已发送答复。禁止猜测输入归属。`
 const open = '<agents-message>', close = '</agents-message>'
 
 /** Only top-level action blocks are executable. JSON strings and Markdown examples remain ordinary text. */
@@ -95,7 +95,7 @@ export class VisibleOutputParser {
   }
 }
 export function outputParser(configuration?: ReasoningConfiguration, source?: { thread_id?: string; message_id?: string }) {
-  return configuration?.visible_output ? new VisibleOutputParser(configuration.visible_output.emit, source) : undefined
+  return configuration?.output_mode !== 'text' && configuration?.visible_output ? new VisibleOutputParser(configuration.visible_output.emit, source) : undefined
 }
 export function visibleText(text: string, configuration?: ReasoningConfiguration, source?: { thread_id?: string; message_id?: string }) {
   const parser = outputParser(configuration, source)
@@ -107,23 +107,29 @@ export function visibleText(text: string, configuration?: ReasoningConfiguration
 export function visibleReasoner(adapter: Reasoner): Reasoner {
   return { supportsSteering: adapter.supportsSteering, capabilities: adapter.capabilities, async run(role, input, schema, signal, config, session, observe) {
     if (!config?.visible_output) return adapter.run(role, input, schema, signal, config, session, observe)
+    // A text example may contain even a complete legacy action. Keep the channel inert across nested wrappers.
+    if (config.output_mode === 'text') return adapter.run(role, input, schema, signal, { ...config, visible_output: undefined }, session, observe)
     const envelope = extendHostEnvelope(schema, [z.toJSONSchema(VisibleMessageSchema)])
     const transport = envelope.schema
-    const completed: { id: string; input_id: string }[] = []
+    const published: { id: string; input_id: string; state?: VisibleMessageAction['state']; revision?: number }[] = []
     for (let round = 0; round < 64; round++) {
       signal.throwIfAborted()
       let prompt = input
-      if (completed.length) {
-        try { prompt = JSON.stringify({ ...JSON.parse(input), visible_message_results: completed, instruction_after_output: '上述消息已发送，继续尚未完成的原目标；不得重新执行已完成工具或重复发送相同答复。' }) }
-        catch { prompt += '\n已发送消息：' + JSON.stringify(completed) + '\n继续原目标，不重跑已完成工具。' }
+      if (published.length) {
+        try { prompt = JSON.stringify({ ...JSON.parse(input), visible_message_results: published, instruction_after_output: '上述消息已发送，继续尚未完成的原目标；不得重新执行已完成工具或重复发送相同答复。' }) }
+        catch { prompt += '\n已发送消息：' + JSON.stringify(published) + '\n继续原目标，不重跑已完成工具。' }
       }
       const result = await adapter.run(role, prompt, transport, signal, config, session, observe)
       const output = envelope.value(result.output)
       const action = VisibleMessageSchema.safeParse(output)
       if (!action.success) return { ...result, output: envelope.finish(result.output) }
+      const { id, reply_to_input_id: input_id, state, revision } = action.data
+      const prior = published.find(item => item.id === id && item.input_id === input_id)
+      if (prior && (prior.state !== 'streaming' || (revision ?? 0) <= (prior.revision ?? 0)))
+        throw new Error('运行时重复提交已发送的中间消息，已停止继续调用。')
       config.visible_output.emit(action.data, { thread_id: result.thread_id, native_output: result.native_output })
-      if (completed.some(item => item.id === action.data.id && item.input_id === action.data.reply_to_input_id)) throw new Error('运行时重复提交已完成的中间消息，已停止继续调用。')
-      completed.push({ id: action.data.id, input_id: action.data.reply_to_input_id })
+      if (prior) Object.assign(prior, { revision, state })
+      else published.push({ id, input_id, state, revision })
     }
     throw new Error('本轮中间消息动作达到资源保护上限，已保存现有答复。')
   } }

@@ -18,7 +18,11 @@ export interface EnvironmentCatalog {
   conda: { available: boolean; detail: string; environments: { label: string; value: ProjectEnvironment }[] }
   docker: { available: boolean; detail: string; containers: { label: string; value: ProjectEnvironment }[] }
 }
-export interface TaskProject { id: string; name: string; owner: string; created_at: string; version?: number; deleted_at?: string; working_directory?: string; environment?: ProjectEnvironment }
+export interface TaskProject {
+  id: string; name: string; owner: string; created_at: string; version?: number; deleted_at?: string; working_directory?: string; environment?: ProjectEnvironment
+  permission_mode?: import('./workflow-permissions.ts').PermissionMode
+  permission_version?: number
+}
 export interface ProjectFolders { path: string; parent?: string; selectable: boolean; creatable: boolean; directories: { name: string; path: string }[] }
 export interface HistoryReference { text: string; source_task_id: string; source_ids: number[] }
 
@@ -98,12 +102,19 @@ export interface RevisionRequest {
   remove_acceptance_ids?: string[]
 }
 export interface PlanRevision extends PlanBusiness {
+  /** Owner feedback is valid only for this version of the integration conflict. */
+  workspace_choice?: string
+  workspace_feedback?: string
+  workspace_paths?: string[]
   /** Unstarted at preview. Never supersede an operation that started while approval was pending. */
   rebound_steps?: string[]
-  /** Host evidence for new work after cancellation. Never a retry or an input-file receipt. */
-  restart_review?: { step_id: string; pending: number; unknown: number; evidence: string }[]
+  /** Host evidence for a separately authorized fresh operation, never a retry or a file receipt. */
+  restart_review?: { step_id: string; pending: number; unknown: number; evidence: string
+    exit_hold?: { ticket_id: string; assignment_id: string } }[]
   changes?: RevisionRequest & { changed: string[]; removed: string[]; downstream: string[]; preserved: string[] }
   inherited_tickets?: Record<string, string>
+  /** Exact publication and retained versions approved for a fresh isolated review. */
+  inherited_publication?: { id: string; basis: string }
   prior_tickets?: Record<string, string>
   baseline?: { ticket_id: string; step_id: string; attempts: number; outcome?: string }[]
   review_hash?: string
@@ -119,6 +130,8 @@ export interface Reachability {
   checked_at?: string; duration_ms?: number; detail: string; thread_id?: string; turn_id?: string
 }
 export interface PlanningJob {
+  workspace_choice?: string
+  workspace_paths?: string[]
   base_hash?: string
   /** Timestamp of the host's claim, independent of progress on the active plan. */
   started_at?: string
@@ -128,6 +141,17 @@ export interface PlanningJob {
   error?: string; diagnostic?: import('./planning-error.ts').PlanningDiagnostic; checks?: Reachability[]
 }
 export interface ExecutionScope {
+  /** Isolation requires a native Git Worktree and a current project policy. */
+  workspace_mode?: 'isolated'
+  /** Additional Git inputs, including handoffs and write targets. A dot never requests a full project scan. */
+  workspace_inputs?: string[]
+  /** Host-issued. 'copy' is retained solely for displaying old approvals. */
+  workspace_access?: 'direct' | 'copy' | 'worktree'
+  /** Distinguishes Git-native checkout from a historical file-populated worktree. */
+  workspace_git_native?: true
+  workspace_policy?: string
+  /** Host-only archival of independent verification replies. Never inferred for historical grants. */
+  verification_reports?: true
   permission_mode?: import('./workflow-permissions.ts').PermissionMode
   runtime: RuntimeId | 'agent_profiles'
   working_directory: string
@@ -136,6 +160,22 @@ export interface ExecutionScope {
   max_workers: number
   network_access?: boolean
   environment?: ProjectEnvironment
+}
+type WorkspaceAccess = Pick<ExecutionScope, 'workspace_access' | 'workspace_mode' | 'workspace_policy' | 'workspace_git_native'>
+export function privateWorkspaceAccess(scope: WorkspaceAccess) {
+  return scope.workspace_mode === 'isolated' && scope.workspace_access === 'worktree' &&
+    scope.workspace_git_native === true && typeof scope.workspace_policy === 'string' && !!scope.workspace_policy.trim()
+}
+export function retiredWorkspaceAccess(scope: WorkspaceAccess) {
+  return (scope.workspace_mode !== undefined || scope.workspace_access !== undefined && scope.workspace_access !== 'direct' ||
+    scope.workspace_policy !== undefined || scope.workspace_git_native !== undefined) && !privateWorkspaceAccess(scope)
+}
+export function assertWorkspaceAccess(scope: WorkspaceAccess) {
+  if (retiredWorkspaceAccess(scope))
+    throw new ClusterError(409, 'workspace_git_scope', '旧版或不完整的隔离授权已失效，未派发。请重新审阅计划和执行范围。')
+}
+export function workspaceInputLabel(inputs?: string[]) {
+  return !inputs ? '未限定，纳入整个项目的合规文件' : inputs.includes('.') ? '整个项目的合规文件（.）' : inputs.join('\n')
 }
 export interface ExecutionBinding {
   step_id: string; configuration: import('./configuration-model.ts').ReasoningConfiguration
@@ -191,6 +231,8 @@ export interface TaskGroup {
   pending_revision?: { plan_id: string; envelope_id?: string; stage: 'plan' | 'execution'; version: number }
   continuity?: Record<string, { step_id: string; plan_hash: string; grant_id: string; envelope_id: string }>
   recovery_sources?: Record<string, string[]>
+  /** Explicit authorizations to replace interrupted work. Resource release writes nothing here. */
+  reconciled_exits?: Record<string, { plan_id: string; grant_id: string }>
   /** Host-dispatched independent retests only. A retry or revision never advances this counter. */
   verification_retests?: Record<string, number>
   /** Signature of each approved verifier definition produced by an explicit split or merge. */
@@ -204,6 +246,11 @@ export interface TaskGroup {
   memory_boundary?: number
   previous_envelope_id?: string
   automation?: Record<string, { reworks: number; recoveries: Record<string, number> }>
+  /** One reservation per controller request. Before dispatch it holds a slot.
+   * An empty loading list records a proven refusal and holds no budget. */
+  pending_reworks?: { ticket_ids: string[]; reviewers: string[]; source_ticket_id?: string
+    loading?: string[]
+    sessions: { step_id: string; session?: 'new' | 'resume' | 'prefer_resume'; requested?: 'new' | 'resume' | 'prefer_resume' }[] }[]
   rework?: ReworkRound
   parallel_reworks?: ReworkRound[]
   permission_mode?: import('./workflow-permissions.ts').PermissionMode
@@ -238,7 +285,37 @@ export function resumptionLabel(state: unknown): string {
     default: return ''
   }
 }
+/** A current observation. Historical process, operation and delivery receipts remain independent. */
+export interface ExitStatus {
+  assignment_id?: string
+  code: 'native_exit_unknown' | 'exit_released' | 'exit_review_required'
+  protected: boolean
+  can_resume: false
+  revision: boolean
+  reason: string
+  pending?: number
+  unknown?: number
+}
+export interface IntegrationStatus {
+  stale?: boolean
+  state: 'building' | 'conflict' | 'frozen' | 'failed' | 'verified' | 'publishing' | 'review' | 'published'
+  digest?: string
+  basis: string
+  conflicts: { path: string; reason: string; basis?: string }[]
+  count: number
+  can_decide: boolean
+}
+/** A whole-set instruction is valid only while every member is current.
+ * An individual choice stays bound to its own compared objects. */
+export function conflictPaths(status: IntegrationStatus | undefined, basis: string) {
+  if (status?.state !== 'conflict') return
+  if (status.basis === basis && !status.stale) return status.conflicts.map(c => c.path)
+  const matches = status.conflicts.filter(c => c.basis === basis)
+  if (matches.length) return matches.map(c => c.path)
+}
 export interface TaskGroupDetail {
+  integration?: IntegrationStatus
+  workspace_retention?: { id: string; reason: string; paths: string[]; count: number }[]
   resume_check?: { ok: true; fresh_ticket_ids?: string[]; review_ticket_ids?: string[] } | { ok: false; code: string; reason: string }
   concurrency?: import('./collaboration-limits.ts').ConcurrencySnapshot
   /** Union of Agent work intervals in this conversation, including any currently running interval. */
@@ -254,7 +331,7 @@ export interface TaskGroupDetail {
   attachments?: import('./attachment-model.ts').AttachmentRef[]
   task: TaskGroup; plan?: PlanRevision; envelope?: ExecutionEnvelope; grant?: ExecutionGrant; approvals: StageApproval[]
   events: ClusterEvent[]; last_seq: number
-  work_items: { id: string; step_id?: string; supplement?: boolean; reworking?: boolean; title: string; role: AgentRole; agent_id?: string; agent_name?: string; attempts: number; execution_state?: WorkerParticipation['state']; outcome?: string; report?: string; file_wait?: string; blocks?: import('./visual-model.ts').VisualBlock[]; runtime?: RuntimeId; resumption?: NativeResumption; fresh_requested?: true }[]
+  work_items: { id: string; step_id?: string; supplement?: boolean; reworking?: boolean; title: string; role: AgentRole; agent_id?: string; agent_name?: string; attempts: number; execution_state?: WorkerParticipation['state']; outcome?: string; report?: string; file_wait?: string; blocks?: import('./visual-model.ts').VisualBlock[]; runtime?: RuntimeId; resumption?: NativeResumption; fresh_requested?: true; exit_status?: ExitStatus }[]
   native_requests?: NativeRequest[]
 }
 export interface NativeRecovery {
@@ -303,7 +380,7 @@ export interface CommandIdentity { actor: string; idempotency_key: string }
 export interface Versioned { expected_version: number }
 export interface CreateTask { title: string; goal: string; project_id?: string; permission_mode?: import('./workflow-permissions.ts').PermissionMode }
 export interface SubmitGoal { goal: string; mode?: 'agent' | 'plan'; project_id?: string; attachment_ids?: string[]; permission_mode?: import('./workflow-permissions.ts').PermissionMode; network_access?: boolean }
-export interface RequestPlan extends Versioned { feedback: string; attachment_ids?: string[]; intent?: 'diagnose' | 'retry' }
+export interface RequestPlan extends Versioned { feedback: string; attachment_ids?: string[]; intent?: 'diagnose' | 'retry'; workspace_choice?: string }
 export interface TaskMessageInput { text: string; attachment_ids?: string[]; reference_attachment_ids?: string[] }
 export interface TaskMessage {
   submission?: { runtime: RuntimeId; stage: 'startup_timeout' | 'other'; state: 'not_sent' | 'submitted' | 'unknown' }

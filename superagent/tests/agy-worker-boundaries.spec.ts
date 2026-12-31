@@ -94,7 +94,7 @@ it('reloads the original session after incomplete startup and submits once under
   await expect(h.result).resolves.toMatchObject({ thread_id: 'native-cli' })
   expect(h.trace()).toEqual(['prompt'])
   expect(h.events).toHaveBeenCalledWith('session.diagnostic', expect.objectContaining({ category: 'startup_incomplete', prompt_sent: false }))
-  expect(h.events).toHaveBeenCalledWith('session.permissions', { mode: 'auto', native_mode: 'auto' })
+  expect(h.events).toHaveBeenCalledWith('session.permissions', { mode: 'auto', native_mode: 'default', reviewer: 'host' })
 })
 it.each(['partial-always', 'empty-modes'])('stops after two incomplete setups without sending a prompt (%s)', async scenario => {
   const h = fixture(scenario, vi.fn(), undefined, 'auto', 'native-cli')
@@ -102,9 +102,9 @@ it.each(['partial-always', 'empty-modes'])('stops after two incomplete setups wi
   expect(h.events.mock.calls.filter(([type]) => type === 'session.started')).toHaveLength(2)
   expect(h.trace()).toEqual([])
 })
-it('fails closed on a missing auto mode and unsupported client capabilities', async () => {
-  const missing = fixture('missing-auto', async () => ({ decision: 'accept' }), undefined, 'auto')
-  await expect(missing.result).rejects.toThrow('权限模式 auto')
+it('fails closed on a missing interactive mode and unsupported client capabilities', async () => {
+  const missing = fixture('missing-default', async () => ({ decision: 'accept' }), undefined, 'auto')
+  await expect(missing.result).rejects.toThrow('权限模式 default')
   expect(missing.events.mock.calls.filter(([type]) => type === 'session.started')).toHaveLength(1)
   expect(missing.events).toHaveBeenCalledWith('session.diagnostic', expect.objectContaining({ category: 'mode_unavailable' }))
   expect(missing.trace()).toEqual([])

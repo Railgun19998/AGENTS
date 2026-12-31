@@ -6,7 +6,7 @@ import { ResidentCli } from './resident-cli.ts'
 import type { AgentRole } from '../../cluster/model.ts'
 import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
 import { type Reasoner, type ReasoningResult } from './codex-reasoner.ts'
-import { agentInstructions, HOST_ACTION_TEXT_INSTRUCTIONS } from './agent-instructions.ts'
+import { agentInstructions, HOST_ACTION_TEXT_INSTRUCTIONS, HOST_ONLY_TEXT_INSTRUCTIONS } from './agent-instructions.ts'
 import { runtimeEnvironment } from '../../cluster/network.ts'
 import { runtimeEntry } from '../../cluster/runtime-entry.ts'
 import { executionInstructions, nativePrompt, nativeRuleIdentity, NATIVE_INTERMEDIATE_INSTRUCTIONS } from './native-session.ts'
@@ -15,6 +15,7 @@ import { investigationCapability, markInvestigation } from '../../cluster/invest
 import { acquireAgyRules } from './agy-rule-cache.ts'
 import { attachmentImages, attachmentText, rejectImages } from '../../cluster/attachments.ts'
 import { agyCanAsk, agyProfile } from './agy-tool-policy.ts'
+import { AGY_QUESTION, AGY_FINISH } from '../../cluster/tool-names.ts'
 import { agyNative, agyQuotaMessage, agyQuotaNotice } from './agy-native.ts'
 import { cliTokenReporter } from '../../cluster/token-usage.ts'
 import { GuidanceInbox, guidanceAccepted, type GuidanceInput } from './guidance-inbox.ts'
@@ -50,7 +51,7 @@ export function agySchemaDiagnostic() {
 
 /** Strict text agent. Interactive controllers may also ask for a human decision. */
 export class AgyReasoner implements Reasoner {
-  readonly capabilities = { steer: 'next_turn', intermediate: 'native', attribution: 'unknown', streaming: false, investigation: investigationCapability(this.run) } as const
+  get capabilities() { return { steer: 'next_turn', intermediate: 'native', attribution: 'unknown', streaming: false, investigation: investigationCapability(this.run), text: !!investigationCapability(this.run), host_tools: !!investigationCapability(this.run) } as const }
   readonly supportsSteering = true
   constructor(private readonly options: { directory?: string; binary?: string; prefix?: string[]; timeout_ms?: number; startup_timeout_ms?: number; idle_timeout_ms?: number; environment?: ProjectEnvironment } = {}) {}
   async run(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal, configuration?: ReasoningConfiguration,
@@ -58,8 +59,9 @@ export class AgyReasoner implements Reasoner {
     if (signal.aborted) throw new Error('总控请求已取消。')
     if (_session) return formattedRun(schema, signal, runtimeTimeout(_session, this.options.timeout_ms, 15 * 60000), configuration, _session,
       abort => agyNative(attachmentText(input, configuration?.attachments), schema, abort, configuration, _session,
-        { ...this.options, instructions: [executionInstructions(_session), `本次身份：${role}`, agentInstructions(role, configuration),
-          _session.no_subagents ? SINGLE_AGENT_INSTRUCTIONS : '', configuration?.context_protocol].filter(Boolean).join('\n\n') }, observe),
+        { ...this.options, instructions: [executionInstructions(_session, configuration), `本次身份：${role}`, agentInstructions(role, configuration),
+          !_session.formal_worker && _session.no_subagents && configuration?.output_mode !== 'text' ? SINGLE_AGENT_INSTRUCTIONS : '',
+          !_session.formal_worker && configuration?.context_protocol].filter(Boolean).join('\n\n') }, observe),
       (report, abort, config) => this.runRaw(role, report, schema, abort, config, _session))
     return formattedRun(schema, signal, this.options.timeout_ms ?? 15 * 60000, configuration, undefined,
       abort => this.runRaw(role, input, schema, abort, configuration, undefined, observe),
@@ -73,7 +75,8 @@ export class AgyReasoner implements Reasoner {
     if (environment?.kind === 'docker') throw new Error('AGY 尚未提供容器内的受限文本纠正入口；未改用宿主身份或重跑业务工具。')
     const reportUsage = cliTokenReporter(configuration, 'agy')
     // stream-json only accepts text. User-facing turns also need images supplied later by guidance.
-    const multimodal = !!attachmentImages(configuration?.attachments).length
+    const plain = configuration?.output_mode === 'text'
+    const multimodal = plain || !!attachmentImages(configuration?.attachments).length
       || ['chat', 'plan', 'task_message', 'diagnostic', 'preflight_failure', 'result'].includes(configuration?.prompt_purpose ?? '')
     input = attachmentText(input, configuration?.attachments)
     const base = resolve(this.options.directory ?? '.local-cluster/planning')
@@ -85,25 +88,27 @@ export class AgyReasoner implements Reasoner {
     const canAsk = agyCanAsk(undefined, configuration)
     const instructions = agentInstructions(role, configuration)
     const delivery = nativePrompt(configuration, configuration?.text_session?.id,
-      [HOST_ACTION_TEXT_INSTRUCTIONS, role, instructions, configuration?.context_protocol, multimodal].join('\n'), schema,
+      [plain ? HOST_ONLY_TEXT_INSTRUCTIONS : HOST_ACTION_TEXT_INSTRUCTIONS, role, instructions, configuration?.context_protocol, multimodal].join('\n'), schema,
       { purpose: configuration?.prompt_purpose, mode: configuration?.mode })
     const submission = canAsk
-      ? '遇到需要用户决定的问题，使用 ask_question 并等待真实回答。禁止其他原生工具，不索取凭据。回答不构成操作授权，取消不代表同意。最终按 JSON Schema 回复，新问题不能写入转交工作项的 questions。'
+      ? `遇到需要用户决定的问题，使用 ${AGY_QUESTION} 并等待真实回答。禁止其他原生工具，不索取凭据。回答不构成操作授权，取消不代表同意。最终按 JSON Schema 回复，新问题不能写入转交工作项的 questions。`
       : multimodal ? '本轮资料通过消息原文和原图直接输入。阅读图像不需要文件或工具，禁止任何工具调用。最终返回符合 JSON Schema 的对象。'
-        : '结构化结果提交：仅允许原生内部 finish 提交答案。提交参数必须是下方 JSON Schema 要求的对象；对象和数组字段必须保留原类型，不得 JSON.stringify 成字符串。尤其 response 字段要求对象时，直接提交该对象。如果 finish 报参数类型错误，根据原生错误在本轮内修正后重新提交，不能改用其他工具。'
-    ruleFiles['.agents/agents/cluster-text.md'] = agyProfile('cluster-text', canAsk ? ['finish', 'ask_question'] : ['finish'],
-      `本次身份为 ${role}。${multimodal ? NATIVE_INTERMEDIATE_INSTRUCTIONS : '仅输出指定 JSON。'}${HOST_ACTION_TEXT_INSTRUCTIONS}\n${instructions}\n${configuration?.mode === 'agent' && configuration?.prompt_purpose !== 'chat' ? '本次使用普通 Agent 模式，直接回复用户，不生成正式计划或要求阶段确认。' : ''}\n${configuration?.context_protocol ?? ''}\n${submission}\nJSON Schema：\n${JSON.stringify(schema)}`)
-    if (configuration?.auxiliary_instruction) ruleFiles['.agents/agents/cluster-text.md'] = agyProfile('cluster-text', ['finish'],
-      instructions + '\n仅允许用 finish 提交符合下列结构的 JSON。\n' + JSON.stringify(schema))
+        : `结构化结果提交：仅允许原生内部 ${AGY_FINISH} 提交答案。提交参数必须是下方 JSON Schema 要求的对象；对象和数组字段必须保留原类型，不得 JSON.stringify 成字符串。尤其 response 字段要求对象时，直接提交该对象。如果 ${AGY_FINISH} 报参数类型错误，根据原生错误在本轮内修正后重新提交，不能改用其他工具。`
+    ruleFiles['.agents/agents/cluster-text.md'] = agyProfile('cluster-text', canAsk ? [AGY_FINISH, AGY_QUESTION] : [AGY_FINISH],
+      plain ? [HOST_ONLY_TEXT_INSTRUCTIONS, instructions, configuration?.context_protocol,
+        canAsk ? `需要用户选择时可使用 ${AGY_QUESTION}，回答不能代替审批。` : ''].filter(Boolean).join('\n')
+      : `本次身份为 ${role}。${multimodal ? NATIVE_INTERMEDIATE_INSTRUCTIONS : '仅输出指定 JSON。'}${HOST_ACTION_TEXT_INSTRUCTIONS}\n${instructions}\n${configuration?.mode === 'agent' && configuration?.prompt_purpose !== 'chat' ? '本次使用普通 Agent 模式，直接回复用户，不生成正式计划或要求阶段确认。' : ''}\n${configuration?.context_protocol ?? ''}\n${submission}\nJSON Schema：\n${JSON.stringify(schema)}`)
+    if (configuration?.auxiliary_instruction) ruleFiles['.agents/agents/cluster-text.md'] = agyProfile('cluster-text', [AGY_FINISH],
+      instructions + '\n仅允许用 ' + AGY_FINISH + ' 提交符合下列结构的 JSON。\n' + JSON.stringify(schema))
     // Empty tool lists inherit defaults in the real CLI; its init inventory is not an effective permission list.
     // ACP still denies all business tools. Stream-json permits only internal result finalization.
-    ruleFiles['output-schema.json'] = JSON.stringify(agySchema(schema))
+    if (!plain) ruleFiles['output-schema.json'] = JSON.stringify(agySchema(schema))
     const binary = runtimeEntry('antigravity_cli', configuration?.runtime.path || this.options.binary).path || (process.platform === 'win32' ? 'agy.exe' : 'agy')
     const prefix = this.options.prefix ?? []
     const acquire = () => acquireAgyRules(base, nativeRuleIdentity(configuration), ruleFiles, signal)
     const settings = (profile: string) => ['--settings', JSON.stringify({ agentMode: '', toolPermission: 'strict', trustedWorkspaces: [directory, profile],
       permissions: { deny: ['read_file(*)', 'write_file(*)', 'command(*)', 'unsandboxed(*)', 'mcp(*)', 'read_url(*)', 'execute_url(*)'] } })]
-    if (multimodal) return agyNative(`本次身份：${role}\n${input}`, schema, signal, configuration, {
+    if (multimodal) return agyNative(plain ? input : `本次身份：${role}\n${input}`, schema, signal, configuration, {
       directory, resumed_thread: configuration?.text_session?.id, environment,
       read_only: true, permission_mode: 'ask', network_access: false,
       request: async () => ({ decision: 'decline' }),
@@ -113,7 +118,7 @@ export class AgyReasoner implements Reasoner {
     }, { binary, tool_free: { acquire, prefix: profile => [...prefix, ...settings(profile), '--disable-slash-commands'] },
       timeout_ms: this.options.timeout_ms ?? 15 * 60000, startup_timeout_ms: this.options.startup_timeout_ms,
       idle_timeout_ms: this.options.idle_timeout_ms,
-      instructions: [HOST_ACTION_TEXT_INSTRUCTIONS, role, instructions, configuration?.context_protocol, multimodal].join('\n') }, observe)
+      instructions: [plain ? HOST_ONLY_TEXT_INSTRUCTIONS : HOST_ACTION_TEXT_INSTRUCTIONS, role, instructions, configuration?.context_protocol, multimodal].join('\n') }, observe)
     let transferred = false
     const pinned = await acquire()
     try {

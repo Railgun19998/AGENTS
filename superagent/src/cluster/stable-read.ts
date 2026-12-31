@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto'
 import { type BigIntStats, lstatSync, realpathSync } from 'node:fs'
 import { open } from 'node:fs/promises'
+import { toNamespacedPath } from 'node:path'
 import { Readable } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
 import { canonical, fileError, fileIdentity } from './file-storage.ts'
@@ -78,7 +79,7 @@ export async function verifiedHandle(path: string, expected: { sha256: string; b
   signal?.throwIfAborted()
   const api = await (windows ??= windowsFiles()).catch(() => { throw unavailable() })
   // GENERIC_READ, FILE_SHARE_READ only, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT.
-  const h = api.open(path, 0x80000000, 1, null, 3, 0x00200000, null)
+  const h = api.open(toNamespacedPath(path), 0x80000000, 1, null, 3, 0x00200000, null)
   if (h === -1 || h === -1n) {
     const code = api.lastError()
     if (code === 32 || code === 33) throw new ClusterError(409, 'file_locked', '文件被其他程序占用，请关闭对应编辑或占用后重试。')

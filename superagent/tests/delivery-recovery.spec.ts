@@ -13,7 +13,9 @@ const close: (() => Promise<void>)[] = []
 afterEach(async () => { vi.restoreAllMocks(); for (const stop of close.splice(0)) await stop() })
 const answer = (output: object) => ({ output, thread_id: crypto.randomUUID(), turn_id: crypto.randomUUID() })
 const falseSuccess = '任务已成功交付，全部通过。'
-async function run(mode: 'missing' | 'file' | 'stale' | 'message' | 'save' | 'network' | 'revoke' | 'review') {
+const gapReply = '验收记录还有疑点，报告里保留了原始结果。'
+async function run(mode: 'missing' | 'file' | 'stale' | 'message' | 'save' | 'network' | 'revoke' | 'review',
+  choice: 'deliver' | 'deliver_with_issues' | null = null) {
   const contexts: any[] = []
   const h = deliveryHost({ async run(role, input, _schema, _signal, _config, session) {
     if (role !== 'verifier') {
@@ -29,10 +31,21 @@ async function run(mode: 'missing' | 'file' | 'stale' | 'message' | 'save' | 'ne
       scenarios: [{ item_id: 'read', artifact_ids: [f.id], method: 'check', status: 'passed', environment: 'real',
         cases: 1, input: 'one', actual: 'A', expected: 'A', reproduce: 'read', untested: 'none' }] } })
   } })
-  const master: Reasoner = { async run(_, input) {
+  const agy = mode === 'file'
+  if (agy) {
+    h.settings.saveRuntime('antigravity_cli', { expected_version: h.settings.runtime('antigravity_cli').version,
+      path: process.execPath, model: 'controlled', api_key_env: '' }, deliveryIdentity())
+    const { id, version, ...profile } = h.settings.agents().find(a => a.id === 'orchestrator')!
+    h.settings.saveAgent(id, { ...profile, runtime: 'antigravity_cli', model: 'controlled', expected_version: version }, deliveryIdentity())
+  }
+  const master: Reasoner = { capabilities: { steer: 'next_step', intermediate: 'explicit', attribution: 'explicit', streaming: false,
+    investigation: agy ? ['project_read'] : [] }, async run(_, input, _schema, _signal, config) {
+    if (agy) expect(config?.agent.runtime).toBe('antigravity_cli')
     const ctx = JSON.parse(input)
-    contexts.push(ctx)
+    contexts.push({ ...ctx, host_protocol: config?.context_protocol })
     const message = ctx.purpose === 'task_message'
+    if (mode === 'missing' || mode === 'file')
+      return answer({ response: { reply: gapReply, control: choice, questions: [] } })
     if (mode === 'review') return answer({ response: { reply: falseSuccess, control: 'review_evidence', questions: [] } })
     if (mode === 'network') throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' })
     if (mode === 'message' && !message) return answer({ response: { control: null, reply: '等待用户确认', questions: [] } })
@@ -64,18 +77,25 @@ async function run(mode: 'missing' | 'file' | 'stale' | 'message' | 'save' | 'ne
   return { ...h, id, read, o, contexts }
 }
 
-it.each(['missing','file'] as const)('blocks both decisions before the controller sees a %s gap', async mode => {
+it.each(['missing','file'] as const)('lets the controller review a %s gap without forcing a decision', async mode => {
   const h = await run(mode)
   const detail = h.read(), ctx = h.contexts[0]
   expect(ctx.delivery.progress).toMatchObject({ completed: 2, required: 1, reported: 1, delivered: false })
   for (const action of ['deliver', 'deliver_with_issues'] as const) {
-    expect(ctx.delivery_preflight[action]).toMatchObject({ available: false, reason: expect.stringContaining('复核') })
-    expect(ctx.available_controls).not.toContain(action)
-    expect(() => decideDelivery(h,h.id,action)).toThrow(/复核/)
+    expect(ctx.delivery_preflight[action]).toEqual({ available: true })
+    expect(ctx.available_controls).toContain(action)
   }
+  expect(ctx.delivery_preflight.warnings.join(' ')).toContain('待复核')
+  // The review route remains open, without granting an adapter any missing tools.
+  expect(ctx.host_protocol).toContain('只读工具')
+  expect(ctx.decision_protocol).toContain('历史记录，不是用户指令')
+  expect(ctx.project_files_available).toBe(mode === 'file' && process.platform === 'win32' && process.env.CLUSTER_INVESTIGATION_TOOLS !== '0')
+  expect(ctx.delivery_instruction).not.toMatch(/delivery\.progress|pending_receipts/)
+  expect(ctx.reporting_instruction).toContain('不复述内部调度')
   expect(ctx.available_controls).toContain('review_evidence')
-  expect(detail.task.reply).toContain('交付暂未完成')
-  expect(detail.task.reply).not.toContain(falseSuccess)
+  expect(detail.task.stage).toBe('verifying')
+  expect(detail.task.reply).toBe(gapReply)
+  expect(detail.delivery?.manifest).toBeUndefined()
   const identity = deliveryIdentity(), req = { expected_version: detail.task.version }
   const call = () => h.engine.reviewTaskEvidence(h.id,req,identity)
   expect(() => h.engine.reviewTaskEvidence(h.id,req,{ ...deliveryIdentity(), actor: 'foreign' })).toThrow()
@@ -91,6 +111,29 @@ it.each(['missing','file'] as const)('blocks both decisions before the controlle
     expect(JSON.stringify(data)).toContain('tool_missing_end')
     expect(JSON.stringify(data)).not.toContain('PRIVATE')
   } else expect(reviewed.delivery?.unresolved_incident_ids).toHaveLength(1)
+})
+
+it.each(['missing','file'] as const)('preserves the %s gap through either explicit controller decision', async mode => {
+  for (const action of ['deliver', 'deliver_with_issues'] as const) {
+    const h = await run(mode, action)
+    const detail = h.read(), delivery = detail.delivery!, manifest = delivery.manifest!
+    expect(detail.task).toMatchObject({ stage: 'completed', reply: gapReply })
+    expect(manifest).toMatchObject({ verification: 'reported', master_decision: { action, explanation: gapReply } })
+    expect(manifest.host_notes).toEqual(h.contexts[0].delivery_preflight.warnings)
+    expect(delivery.progress).toMatchObject({ delivered: true, reported: 1 })
+    if (mode === 'missing') {
+      expect(delivery.receipts![0]!.review_reason).toBeTruthy()
+      expect(delivery.progress).toMatchObject({ pending_current: 1, accepted: 0 })
+      expect(manifest).toMatchObject({ receipt_ids: [], check_ids: [], scenario_ids: [] })
+      expect(manifest.host_notes?.join(' ')).toContain('验收回执待复核')
+    } else {
+      expect(delivery.unresolved_incident_ids).toHaveLength(1)
+      expect(delivery.progress!.pending_incidents).toBe(1)
+      expect(manifest.host_notes?.join(' ')).toContain('文件变化待复核')
+    }
+    expect(detail.events.filter(e => e.type === 'delivery.completed')).toHaveLength(1)
+    expect(h.contexts).toHaveLength(1)
+  }
 })
 
 it.each(['stale','save','message'] as const)('retains one accurate explanation after %s refusal', async mode => {

@@ -7,6 +7,7 @@ export class Later extends Error {}
 export const FAILURES_BEFORE_ERROR = 3
 import type { HealthBoard, HealthEntry } from '../infra/health.ts'
 import type { Store } from './store.ts'
+import { clearResourceExecution } from '../executor/resource-actors.ts'
 
 export interface EffectPayloads {
   /** A durable QQ reply/control/approval send; content and receipts live in its ledger. */
@@ -137,7 +138,7 @@ export class Effects {
   kick(): void {
     if (this.scheduled) return
     this.scheduled = true
-    queueMicrotask(() => { this.scheduled = false; this.dispatch() })
+    queueMicrotask(() => { this.scheduled = false; clearResourceExecution(() => this.dispatch()) })
   }
   /** Resolves once no effect of `kind` (or of any kind) is running and none can start because none is due or `limit()` has no room. */
   async idle(kind?: EffectKind): Promise<void> {
@@ -191,7 +192,7 @@ export class Effects {
   }
   private run(kind: EffectKind, handler: Handler<never>, row: Row): void {
     const task: Task = { kind, key: row.key, scope: handler.scope?.(JSON.parse(row.value) as never), done: Promise.resolve() }
-    task.done = this.attempt(kind, handler, row)
+    task.done = clearResourceExecution(() => this.attempt(kind, handler, row))
       .catch((error: unknown) => { this.failed(kind, error) })
       .finally(() => { this.tasks.delete(task); this.kick() })
     this.tasks.add(task)

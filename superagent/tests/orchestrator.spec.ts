@@ -1,5 +1,6 @@
 import { resolve } from 'node:path'
-import { afterEach, expect, it, vi } from 'vitest'
+import { mkdirSync } from 'node:fs'
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
 import { clusterHost } from './fixtures/cluster.ts'
 import { CHILD_ROLES, Orchestrator } from '../src/cluster/orchestrator.ts'
 import { CodexReasoner, type Reasoner, type ReasoningResult } from '../src/executor/adapters/codex-reasoner.ts'
@@ -26,12 +27,15 @@ async function settled(id: string) {
   return host!.engine.taskGroup(id, 'local-owner')
 }
 
-it('persists long native chat replies through the Codex protocol, both chat entry points and SQLite', async () => {
+it.each(['long-chat', 'long-chat-text'])('persists long native chat replies through the Codex protocol, both chat entry points and SQLite (%s)', async scenario => {
+  vi.stubEnv('CLUSTER_HOST_TOOLS', scenario === 'long-chat-text' ? '1' : '0')
+  onTestFinished(() => { vi.unstubAllEnvs() })
   const reply = '中文🙂'.repeat(11000) + '末尾'
-  host = clusterHost(new CodexReasoner({ prefix: [resolve('tests/fixtures/native-codex-server.mjs'), 'long-chat'], timeout_ms: 10000 }))
+  host = clusterHost(new CodexReasoner({ prefix: [resolve('tests/fixtures/native-codex-server.mjs'), scenario], timeout_ms: 10000 }))
   new ClusterSettings(host.store).saveRuntime('codex_app_server',
     { expected_version: 0, path: process.execPath, model: 'fixture', api_key_env: '' }, owner('long-codex'))
   const options = { project_id: 'fixture-project', permission_mode: 'ask', network_access: false }
+  mkdirSync(resolve(host.store.cluster.attachments.inputRoot, '../workspace'), { recursive: true })
   host.store.cluster.projects.save({ ...host.store.cluster.projects.get(options.project_id)!,
     working_directory: resolve(host.store.cluster.attachments.inputRoot, '../workspace') })
   const chat = await host.request('POST', 'conversations', { ...options, text: '长回复' }, headers('long-chat'))
@@ -67,16 +71,25 @@ it('keeps an offline agent goal offline in the native tool session and environme
   } finally { verify.mockRestore() }
 })
 
-it('rejects full permissions combined with offline chat before the native runtime starts', async () => {
-  const run = vi.fn<Reasoner['run']>()
+it('keeps the explicit offline restriction while allowing full file permissions in both chat entry points', async () => {
+  const run = vi.fn<Reasoner['run']>(async (_role, _input, _schema, _signal, _config, session) => {
+    expect(session).toMatchObject({ network_access: false, permission_mode: 'full', file_permission_mode: 'full' })
+    await expect(session!.request('item/commandExecution/requestApproval', { networkApprovalContext: { host: 'example.invalid' } }))
+      .resolves.toEqual({ decision: 'decline' })
+    await expect(session!.request('item/fileChange/requestApproval', { tool: 'Write', arguments: { file_path: 'local.txt' } }))
+      .resolves.toEqual({ decision: 'accept' })
+    return result({ title: '检查', reply: '完成' })
+  })
   host = clusterHost({ run })
   const permissions = { project_id: 'fixture-project', network_access: false, permission_mode: 'full' }
   const task = await host.request('POST', 'task-groups', { ...permissions, goal: '检查', mode: 'agent' }, headers('task-full-offline'))
-  expect((await settled(task.body.task.id)).task.planning).toMatchObject({ state: 'failed', diagnostic: { code: 'network_scope' } })
+  expect((await settled(task.body.task.id)).task.stage).toBe('replied')
   const chat = await host.request('POST', 'conversations', { ...permissions, text: '检查' }, headers('chat-full-offline'))
   const page = () => host!.orchestrator.conversations.page(chat.body.conversation.id, 'local-owner')
-  await vi.waitFor(() => expect(page().messages[0]).toMatchObject({ state: 'failed', error: expect.stringContaining('禁止工具联网') }))
-  expect(run).not.toHaveBeenCalled()
+  await vi.waitFor(() => expect(page().messages[0]).toMatchObject({ state: 'replied', reply: '完成' }))
+  expect(run).toHaveBeenCalledTimes(2)
+  for (const id of [task.body.task.id, chat.body.conversation.id])
+    expect(host.orchestrator.conversations.tools.state(id).requests).toEqual([])
 })
 
 it.each(['unbound', 'bound'] as const)('scopes local offline AGY chat and legacy agent tools to the %s project', async binding => {
@@ -472,6 +485,33 @@ it.each([['猫猫你在吗', '重新安排原任务'], ['猫猫不要规划了',
   await vi.waitFor(() => expect(host!.store.cluster.groups.get(id)?.stage).toBe('awaiting_plan_approval'))
   expect(host.store.cluster.plans.count(id)).toBe(count + 1)
   expect(host.engine.taskGroup(id, 'local-owner').grant).toBeUndefined()
+})
+
+it.each(['stop', 'replan'] as const)('keeps the final native answer after its own %s changes a stopped task boundary', async action => {
+  const body = action === 'stop' ? '停止已确认。' : '重新规划已提交，请先核对方案。'
+  const receipts: Record<string, unknown>[] = []
+  const run = vi.fn<Reasoner['run']>(async (_role, input, _schema, _signal, config, session) => {
+    if (JSON.parse(input).purpose !== 'task_message') return result(plan)
+    expect(config!.output_mode).toBe('text')
+    const tools = session!.host_tools!
+    receipts.push(await tools.execute('agents_' + action, {}, 'call', 'native-thread'))
+    session!.assertWork!()
+    session!.event('session.turn', { turn_id: 'native-turn' }, 'native-thread')
+    return result(body)
+  })
+  host = clusterHost({ run, capabilities: { text: true, host_tools: true, steer: 'native', intermediate: 'native', streaming: true, attribution: 'native' } })
+  const id = await create(), first = await settled(id)
+  if (action === 'replan') await host.request('POST', `task-groups/${id}/stop`, { expected_version: first.task.version }, headers('stop-before-chat'))
+  const said = await host.request('POST', `task-groups/${id}/messages`, { text: action === 'stop' ? '现在停止' : '重新安排' }, headers('control'))
+  const read = () => host!.store.cluster.events.recent(id).filter(e => e.type.startsWith('conversation.') && e.data.id === said.body.id).at(-1)
+  await vi.waitFor(() => expect(['failed', 'cancelled', 'replied']).toContain(read()?.data.state), { timeout: 5000 })
+  expect(receipts).toEqual([expect.objectContaining({ state: action === 'stop' ? 'completed' : 'accepted' })])
+  expect(read()?.data).toMatchObject({ state: 'replied', reply: body, control: { action } })
+  if (action === 'replan') await settled(id)
+  const detail = host.engine.taskGroup(id, 'local-owner')
+  expect(detail.task.stage).toBe(action === 'stop' ? 'cancelled' : 'awaiting_plan_approval')
+  expect(detail.approvals).toEqual([])
+  expect(detail.grant).toBeUndefined()
 })
 
 it('retains generic runtime failures, nested codes and redacted diagnostic metadata across HTTP and memory', async () => {

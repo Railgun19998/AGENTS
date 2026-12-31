@@ -1,9 +1,12 @@
 /** Deterministic approval presentation. Frozen domain objects remain authoritative. */
 import type { TaskGroupDetail, ExecutionScope } from './model.ts'
-import { acceptanceText, independentVerification } from './model.ts'
+import { acceptanceText, independentVerification, writePaths } from './model.ts'
+import { executionInputs, executionLocation } from './resource-model.ts'
 import { availableWorkers } from './collaboration-limits.ts'
 import { roleName } from './configuration-model.ts'
 import { permissionLabel } from './workflow-permissions.ts'
+import { READ_APPROVAL_METHOD } from './read-approval.ts'
+import { VERIFICATION_REPORTS_DIR } from './verification-directory.ts'
 
 export interface QQApprovalCard { title: string; blocks: string[]; summary?: string }
 const runtimeName = (value: string) => ({ agent_profiles: '按各 Agent 配置', antigravity_cli: 'Antigravity', codex_app_server: 'Codex', claude_cli: 'Claude', dsh: 'DSH' }[value] ?? value)
@@ -11,10 +14,14 @@ const length = (text: string) => Array.from(text).length
 
 function scopeBlocks(scope: ExecutionScope, detail: TaskGroupDetail): string[] {
   const environment = scope.environment
+  const location = executionLocation(scope, detail.plan?.steps)
   return [
-    ['执行范围', `工作目录：${scope.working_directory}`, `操作权限：${permissionLabel(detail.task.permission_mode ?? scope.permission_mode)}`,
+    ['执行范围', `工作目录：${scope.working_directory}`, `操作权限：${permissionLabel(scope.permission_mode ?? detail.task.permission_mode)}`,
+      ...(location ? ['执行位置　' + location] : []),
+      ...(scope.workspace_mode === 'isolated' ? ['工作区输入范围\n' + executionInputs(scope)] : []),
+      ...(scope.verification_reports ? [`验收报告　宿主按任务和轮次归档至 ${VERIFICATION_REPORTS_DIR}/`] : []),
       `工具权限：${scope.tools.map(tool => ({ native: '原生工具', 'native-read-only': '原生工具 · 只读' }[tool] ?? tool)).join('、') || '未授权工具'}`,
-      `允许联网：${scope.network_access ? '是' : '否'}`, `计划批准上限：${scope.max_workers}`,
+      `计划批准上限：${scope.max_workers}`,
       ...(detail.concurrency ? [`当前可用并发：${availableWorkers(detail.concurrency, scope.max_workers)} 个（仍受依赖和资源占用限制）`] : []), `执行入口：${runtimeName(scope.runtime)}`,
       `执行环境：${!environment || environment.kind === 'local' ? '本机' : environment.kind === 'conda' ? `Conda\n解释器：${environment.executable}\n环境目录：${environment.prefix}` : `容器 ${environment.container_id}\n容器目录：${environment.directory}\n容器入口：${environment.executable}`}`].join('\n'),
     `对外数据范围：${scope.external_data}`,
@@ -25,6 +32,8 @@ export function stageApprovalCard(detail: TaskGroupDetail, stage: 'plan' | 'exec
   const plan = detail.plan, blocks: string[] = []
   const combined = stage === 'plan' && Boolean(plan?.hash) && detail.envelope?.plan_hash === plan?.hash
   const envelope = stage === 'execution' || combined || !plan?.hash ? detail.envelope : undefined
+  const scope = envelope ?? plan?.execution
+  const location = scope && executionLocation(scope, plan?.steps)
   if (stage === 'plan' && plan) {
     if (plan.changes) {
       const { changed, removed, downstream, preserved, reason, links, remove_acceptance_ids, actions } = plan.changes
@@ -59,8 +68,15 @@ export function stageApprovalCard(detail: TaskGroupDetail, stage: 'plan' | 'exec
     }
   }
   blocks.push('正式成员可在本任务内互相提问。答复仅供参考，验收仍须独立核验。')
-  const scope = envelope ?? plan?.execution
   if (scope) blocks.push(...scopeBlocks(scope, detail))
+  else if (detail.task.permission_mode) blocks.push(`操作权限：${permissionLabel(detail.task.permission_mode)}`)
+  if (scope && location && plan && (stage === 'execution' || !plan.changes)) {
+    for (const [i, step] of plan.steps.entries()) {
+      const paths = writePaths(step, scope.tools.includes('native-read-only'))
+      blocks.push(`步骤 ${i + 1} 写入范围　` + (paths.includes('.') ? '整个项目目录（.）' : paths.join('、') || '无项目写入'))
+    }
+  }
+  if (scope?.network_access === false || detail.task.network_access === false) blocks.push('此任务已限制联网。')
   if (stage === 'execution' || combined) for (const binding of envelope?.bindings ?? []) {
     const { agent, runtime } = binding.configuration
     const step = plan?.steps.find(step => step.id === binding.step_id)
@@ -71,6 +87,7 @@ export function stageApprovalCard(detail: TaskGroupDetail, stage: 'plan' | 'exec
   const brief = (text: string) => Array.from(text).slice(0, 70).join('') + (length(text) > 70 ? '…' : '')
   const summary = stage === 'plan' && plan ? [
     `${combined ? '计划与执行范围概览' : '计划概览'} · 共 ${plan.steps.length} 步`,
+    ...(location ? [location] : []),
     plan.steps.some(step => independentVerification(step)) ? '本轮已安排独立验收。' : '本轮未安排独立验收。',
     '正式成员可在本任务内互相提问。',
     ...plan.steps.slice(0, 5).map((step, index) => `${index + 1}. ${brief(step.title)}`),
@@ -78,7 +95,7 @@ export function stageApprovalCard(detail: TaskGroupDetail, stage: 'plan' | 'exec
     combined ? '本次将同时确认计划、执行范围与执行者配置；请查看完整验收标准、参考要求、执行范围及执行者配置后决定。'
       : '请查看完整验收标准、参考要求及执行范围后决定。',
   ].join('\n')
-    : '执行范围包含多项内容，请查看完整目录、工具、联网、对外数据和执行者配置后决定。'
+    : (location ? location + '\n' : '') + '执行范围包含多项内容，请查看工作目录、操作权限、工具、对外数据和执行者配置后决定。'
   return { title: combined ? '待确认：计划与执行范围' : stage === 'plan' ? '待确认：任务计划' : '待确认：执行范围', blocks, summary }
 }
 
@@ -98,13 +115,21 @@ function fields(value: unknown, prefix = ''): string[] {
   return Object.entries(value).flatMap(([key, item]) => fields(item, `${prefix}${labels[key] ?? key}：`))
 }
 export function toolApprovalCard(method: string, params: Record<string, unknown>, actor: string, reply?: string): QQApprovalCard {
-  // Transport IDs never describe the operation being authorized; all other parameters stay visible.
-  const entries = Object.entries(params).filter(([key]) => !['threadId', 'turnId', 'itemId', 'approvalId', 'thread_id', 'turn_id'].includes(key))
+  // Network access is a runtime setting. Keep the original request and actual tool arguments intact.
+  const display = { ...params }
+  for (const key of ['permissions', 'additionalPermissions']) {
+    const value = display[key]
+    if (!value || typeof value !== 'object' || Array.isArray(value) || !Object.hasOwn(value, 'network')) continue
+    const { network, ...other } = value as Record<string, unknown>
+    if (Object.keys(other).length) display[key] = other
+    else delete display[key]
+  }
+  const entries = Object.entries(display).filter(([key]) => !['threadId', 'turnId', 'itemId', 'approvalId', 'thread_id', 'turn_id'].includes(key))
   const brief = (value: unknown, max = 160) => typeof value === 'string' ? Array.from(value.replace(/\s+/g, ' ').trim()).slice(0, max).join('') + (length(value) > max ? '…' : '') : ''
-  const operation = method === 'item/commandExecution/requestApproval' ? '执行命令' : method === 'item/fileChange/requestApproval' ? '修改文件' : method === 'item/tool/requestUserInput' ? '补充回答' : '调用工具'
+  const operation = method === READ_APPROVAL_METHOD ? '单次读取文件' : method === 'item/commandExecution/requestApproval' ? '执行命令' : method === 'item/fileChange/requestApproval' ? '修改文件' : method === 'item/tool/requestUserInput' ? '补充回答' : '调用工具'
   const changes = params.changes && typeof params.changes === 'object' && !Array.isArray(params.changes) ? Object.keys(params.changes) : []
   const paths = [...new Set([params.path, ...(Array.isArray(params.paths) ? params.paths : []), ...changes].filter((item): item is string => typeof item === 'string'))]
-  const permissions = params.additionalPermissions ?? params.permissions
+  const permissions = display.additionalPermissions ?? display.permissions
   const summary = ['审批事项概览', `执行者：${brief(actor, 60)}；申请${operation}。`,
     ...(params.command ? [`命令预览：${brief(params.command, 160)}`] : []),
     ...(params.toolName ?? params.tool ? [`工具：${brief(params.toolName ?? params.tool, 60)}`] : []),
@@ -113,7 +138,7 @@ export function toolApprovalCard(method: string, params: Record<string, unknown>
     ...(paths.length ? [`涉及文件：${paths.slice(0, 3).map(path => brief(path, 60)).join('、')}${paths.length > 3 ? `等 ${paths.length} 项` : ''}`] : []),
     ...(permissions ? [`申请权限：${brief(fields(permissions).join('；'), 120)}`] : []),
   ].join('\n')
-  return { title: method === 'item/tool/requestUserInput' ? '需要你的补充' : method === 'item/commandExecution/requestApproval' ? '待确认：命令执行' : method === 'item/fileChange/requestApproval' ? '待确认：文件修改' : '待确认：工具操作',
+  return { title: method === READ_APPROVAL_METHOD ? '文件读取需要确认' : method === 'item/tool/requestUserInput' ? '需要你的补充' : method === 'item/commandExecution/requestApproval' ? '待确认：命令执行' : method === 'item/fileChange/requestApproval' ? '待确认：文件修改' : '待确认：工具操作',
     summary: summary + '\n完整操作内容与权限见详情，请完整阅读后决定。',
     blocks: [summary, `执行者：${actor}`, ...(['item/tool/requestUserInput', 'item/commandExecution/requestApproval', 'item/fileChange/requestApproval'].includes(method) ? [] : [`请求类型：${method}`]),
       ...(reply ? [reply] : []), ...entries.flatMap(([key, value]) => fields(value, `${labels[key] ?? key}：`))] }

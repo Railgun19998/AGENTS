@@ -156,6 +156,16 @@ div.dt-preview-head { color: var(--dsw-alias-label-secondary); }
 .dt-md { display: flex; flex-direction: column; gap: 6px; font-size: 13px; line-height: 20px; overflow-wrap: anywhere; }
 .dt-md p, .dt-md ul, .dt-md ol { margin: 0; }
 .dt-md ul, .dt-md ol { padding-left: 20px; display: flex; flex-direction: column; gap: 2px; }
+.dt-md em { font-style: italic; }
+.dt-md del { text-decoration: line-through; }
+.dt-md ul > li.dt-md-task { list-style: none; }
+.dt-md .dt-md-task input[type=checkbox] { box-sizing: border-box; width: 1em; height: 1em; min-height: 0; padding: 0; margin: 0 .4em 0 0; font: inherit; vertical-align: -.12em; accent-color: var(--fc-accent, auto); }
+.dt-md ul > .dt-md-task input[type=checkbox] { margin-left: -1.4em; }
+.dt-md .dt-md-notes { border-top: 1px solid var(--fc-stroke, var(--dsw-alias-border-l3)); padding-top: .55em; font-size: .9em; }
+.dt-md .dt-md-notes > li { white-space: pre-wrap; }
+.dt-md .dt-md-note { display: inline; border: 0; background: transparent; padding: 0 .18em; font: inherit; color: var(--fc-link, var(--dsw-alias-label-link)); cursor: pointer; }
+.dt-md .dt-md-note:hover { text-decoration: underline; }
+.dt-md .dt-md-note:focus-visible, .dt-md .dt-md-notes > li:focus { outline: 2px solid var(--fc-accent, currentColor); outline-offset: 2px; border-radius: 2px; }
 .dt-md-heading { font-weight: 500; }
 .dt-md :is(h1, h2, h3, h4, h5, h6) { margin: 6px 0 0; font-size: inherit; line-height: inherit; }
 .dt-md-code { max-width: 100%; margin: 0; padding: 10px 12px; overflow-x: auto; background: var(--dsw-alias-bg-module-platform); border: 1px solid var(--dsw-alias-border-l3); border-radius: 6px; white-space: pre; overflow-wrap: normal; }

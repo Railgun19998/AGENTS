@@ -34,6 +34,16 @@ function OptionLabel({ label }: { label: string }) {
   return recommended?.index ? <>{label.slice(0, recommended.index)}<span className="fc-question-recommended">推荐</span></> : label
 }
 
+function selectionHint(multi: boolean, limits?: UserQuestion['limits']) {
+  if (!multi) return '单选'
+  if (limits?.type !== 'array') return '多选'
+  const { min, max } = limits
+  if (min && min === max) return `选 ${min} 项`
+  if (min && max) return `选 ${min}–${max} 项`
+  if (min && min > 1) return `至少选 ${min} 项`
+  return max ? `最多选 ${max} 项` : '多选'
+}
+
 /** Keep the draft with its pending request, including while the modal is dismissed. */
 export function QuestionDialog({ open, onOpen, onClose, title, context, reason, status, questions, busy, blocked, error, submitLabel, respond, retry }: {
   open: boolean; onOpen: () => void; onClose: () => void; title: string
@@ -68,39 +78,56 @@ export function QuestionDialog({ open, onOpen, onClose, title, context, reason, 
       icon={busy && !cancelling ? <StateDot state="ongoing" /> : undefined}
       onClick={() => { setCancelling(false); respond('approve', answers) }}>{submitLabel}</Button>}
   </>
-  return <>{trigger}<Modal open className="fc-dialog fc-question-dialog" title={title} titleIcon={<Icon name="question" size={20} />}
+  const explanation = reason?.trim() ?? ''
+  const showReason = !!explanation && !primary.some(q => q.question.trim() === explanation)
+  const shortReason = showReason && explanation.length <= 180 && explanation.split('\n').length <= 3
+  return <>{trigger}<Modal open className="fc-dialog fc-question-dialog fc-decision-dialog" title={title} titleIcon={<Icon name="question" size={20} />}
     closeLabel="关闭提问，稍后处理" closeDisabled={busy} onClose={onClose} footer={footer}>
-    {context && <p className="fc-question-context" title={context}>{context}</p>}
-    {reason && (reason.length > 180 || reason.split('\n').length > 3
-      ? <details className="fc-question-reason"><summary>查看总控说明</summary><p>{reason}</p></details>
-      : <p className="fc-question-reason">{reason}</p>)}
+    {context && <p className="fc-question-context fc-decision-context" title={context}>{context}</p>}
+    {showReason && (!shortReason
+      ? <details className="fc-question-reason"><summary>查看提问说明</summary><p>{explanation}</p></details>
+      : <p className="fc-question-reason" id={group + '-reason'}><Icon name="message" size={16} />{explanation}</p>)}
     {blocked && <Message error>{blocked}</Message>}
     {status ? <p role="status">{status}</p> : !questions.length &&
       <Message error>问题内容不完整，请取消本次回答并让总控重新提问。</Message>}
-    <div className="fc-questions">{primary.map(({ id, question, options, multi_select, isOther, allow_custom, optional }, index) => {
+    <div className="fc-questions">{primary.map(({ id, question, options, multi_select, isOther, allow_custom, optional, limits }, index) => {
       const multi = multi_select === true, choices = !!options?.length
       const draft = drafts.get(id) ?? { selected: [], text: '' }
       const update = (next: Draft) => setDrafts(current => new Map(current).set(id, next))
       const error = drafts.has(id) && errors.get(id)
       const errorId = error ? group + '-error-' + index : undefined
-      return <fieldset className="fc-chat-question" key={id} disabled={disabled} aria-describedby={errorId}>
-        <legend>{primary.length > 1 && <span>{index + 1}. </span>}{question}
-          {choices && <small>{multi ? '多选' : '单选'}</small>}{optional && <small>可选</small>}</legend>
+      const hint = [choices && selectionHint(multi, limits), optional && '可选'].filter(Boolean).join(' · ')
+      const describedBy = [shortReason && index === 0 && group + '-reason', errorId].filter(Boolean).join(' ')
+      return <fieldset className="fc-chat-question" key={id} disabled={disabled} aria-describedby={describedBy || undefined}>
+        <legend>
+          <span className="fc-question-heading">
+            {primary.length > 1 && <span className="fc-question-index">{index + 1}</span>}
+            <span className="fc-question-label">{question}</span>
+            {hint && <span className="fc-question-kind">{hint}</span>}
+          </span>
+        </legend>
         {choices && <div className="fc-option-checklist">
-          {options.map(({ label, description }) => <label className="fc-option-check" key={label}>
+          {options.map(({ label, description }, option) => <label className="fc-option-check" key={label}>
             <input type={multi ? 'checkbox' : 'radio'} name={group + '-' + index} value={label}
+              aria-labelledby={group + '-label-' + index + '-' + option}
+              aria-describedby={description ? group + '-description-' + index + '-' + option : undefined}
               checked={draft.selected.includes(label)} onChange={event => {
                 if (!multi) update({ selected: [label], text: '' })
                 else update({ ...draft, selected: event.target.checked
                   ? [...draft.selected, label] : draft.selected.filter(item => item !== label) })
               }} />
-            <span><OptionLabel label={label} />{description && <small>{description}</small>}</span>
+            <span className="fc-question-option">
+              <span id={group + '-label-' + index + '-' + option}><OptionLabel label={label} /></span>
+              {description && <small id={group + '-description-' + index + '-' + option}>{description}</small>}
+            </span>
           </label>)}
         </div>}
         {optional && choices && !multi && !!draft.selected.length &&
           <Button className="fc-question-clear" size="sm" onClick={() => update({ selected: [], text: '' })}>清除选择</Button>}
         {(!choices || isOther !== false && allow_custom !== false) &&
-          <Input aria-label={question} aria-invalid={!!error} aria-describedby={errorId} maxLength={4000} value={draft.text}
+          <Input className="fc-question-answer" aria-label={question} aria-invalid={!!error} aria-describedby={errorId}
+            aria-description={choices ? multi ? '可补充其他答案，保留已选项' : '输入其他答案会清除当前选择' : undefined}
+            aria-required={!choices && !optional} maxLength={4000} value={draft.text}
             icon={choices ? <Icon name="edit" /> : undefined}
             placeholder={!choices ? '请输入回答' : multi ? '补充其他答案' : '或输入其他答案'}
             onChange={event => update({ selected: multi ? draft.selected : [], text: event.target.value })} />}

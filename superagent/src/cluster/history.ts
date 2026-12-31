@@ -1,5 +1,6 @@
 /** On-demand master history reads. Every lookup binds scope from the current task, never caller-supplied project IDs. */
 import { z } from 'zod'
+import { SEARCH_HISTORY, INSPECT_HISTORY, READ_HISTORY } from './tool-names.ts'
 import type { Store } from '../app/store.ts'
 import type { Repositories } from '../core/ports.ts'
 import { ClusterError, type HistoryReference, type TaskGroup } from './model.ts'
@@ -9,13 +10,13 @@ import type { ProjectMemory, ProjectMemoryMatch } from './project-memory.ts'
 import { memorySubject, type MemorySubject } from './memory-source.ts'
 
 export const HistoryQuerySchema = z.discriminatedUnion('action', [
-  z.object({ action: z.literal('search_history'), query: z.string().trim().min(1).max(200), offset: z.number().int().min(0).max(10000) }).strict(),
-  z.object({ action: z.literal('inspect_history'), task_id: z.string().min(1).max(100), after_seq: z.number().int().nonnegative() }).strict(),
-  z.object({ action: z.literal('read_history'), task_id: z.string().min(1).max(100), source_ids: z.array(z.number().int().positive()).min(1).max(6),
+  z.object({ action: z.literal(SEARCH_HISTORY), query: z.string().trim().min(1).max(200), offset: z.number().int().min(0).max(10000) }).strict(),
+  z.object({ action: z.literal(INSPECT_HISTORY), task_id: z.string().min(1).max(100), after_seq: z.number().int().nonnegative() }).strict(),
+  z.object({ action: z.literal(READ_HISTORY), task_id: z.string().min(1).max(100), source_ids: z.array(z.number().int().positive()).min(1).max(6),
     offset: z.number().int().nonnegative().optional(), limit: z.number().int().min(1).max(12000).optional() }).strict(),
 ])
 export type HistoryQuery = z.infer<typeof HistoryQuerySchema>
-export const CURRENT_MEMORY_PROTOCOL = '工具投影的原文引用可用 read_history：task_id 必须等于当前任务/对话，source_ids 每次一个 seq，offset 从0开始，limit 最大12000；按 next_offset 续读，仅已保存片段可查，original_total_length=null 表示原始总长未知。工具索引 next_page 使用 inspect_history 按 after_seq 分页，仅列当前总控可见工具片段。不允许读取其他任务或工作项私有记忆。'
+export const CURRENT_MEMORY_PROTOCOL = `工具投影的原文引用可用 ${READ_HISTORY}：task_id 必须等于当前任务/对话，source_ids 每次一个 seq，offset 从0开始，limit 最大12000；按 next_offset 续读，仅已保存片段可查，original_total_length=null 表示原始总长未知。工具索引 next_page 使用 ${INSPECT_HISTORY} 按 after_seq 分页，仅列当前总控可见工具片段。不允许读取其他任务或工作项私有记忆。`
 export const currentReadSchema = (id: string) => HistoryQuerySchema.options[2].extend({ task_id: z.literal(id) })
 export const currentIndexSchema = (id: string) => HistoryQuerySchema.options[1].extend({ task_id: z.literal(id) })
 export interface HistoryCard { task_id: string; title: string; status: string; kind?: 'conversation'; reports: { seq: number; kind: string; preview: string }[] }

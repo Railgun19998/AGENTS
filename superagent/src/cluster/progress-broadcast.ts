@@ -7,6 +7,8 @@ export interface ProgressUpdate {
   kind: 'progress' | 'thinking' | 'native_message'
   /** Complete unsolicited assistant text. Keep the progress budget separate from user replies. */
   assistant_text?: true
+  /** Set by the host on the way to the broadcaster, never persisted in the event. */
+  plain_text?: true
   text: string
   summary?: string
   state?: 'streaming' | 'completed'
@@ -39,6 +41,7 @@ export function reportProgress(configuration: ReasoningConfiguration | undefined
   if (!configuration?.on_progress || !update.text) return
   try { configuration.on_progress({ kind: update.kind, text: update.text, summary: update.summary ?? '',
     ...(update.assistant_text && { assistant_text: true }),
+    ...(configuration.output_mode === 'text' && (update.kind === 'native_message' || update.assistant_text) && { plain_text: true }),
     state: update.state ?? 'streaming', truncated: update.truncated ?? false,
     thread_id: update.thread_id ?? null, message_id: update.message_id ?? null }) } catch { /* Display failures cannot change execution. */ }
 }
@@ -48,18 +51,41 @@ export function reportThoughtBoundary(configuration?: ReasoningConfiguration, mo
 }
 
 /** A completed assistant text segment belongs to the turn, never implicitly to the last user input. */
-export function nativeMessageText(text: string): boolean {
-  return typeof text === 'string' && !!text.trim()
-    && !/(?:^|\n)\s*(?:\{|\[(?![^\]\n]+\]\()|```(?:json)?\s*[\[{])|<agents-message>|"(?:response|action|tool_calls)"\s*:/i.test(text)
+export function nativeMessageText(text: string, plain = false): boolean {
+  if (typeof text !== 'string' || !text.trim()) return false
+  // A formatted report can itself be fenced. Only the explicit text channel may publish a
+  // standalone JSON example. Inspect it as data without invoking the action or report parsers.
+  if (/^\s*(?:`{3,}|~{3,})(?:[ \t]*json)?\s*[\[{]/i.test(text)) {
+    if (!plain) return false
+    const example = /^\s*(`{3,}|~{3,})[ \t]*(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*\1\s*$/i.exec(text)
+    if (!example) return false
+    try {
+      const json = JSON.stringify(JSON.parse(example[2]!))
+      return !/"(?:response|tool_calls?|tool_use|reasoning|encrypted_?content|attachment_notes|control|jsonrpc)":/i.test(json)
+        && !/"(?:type|action)":"(?:tool_call|tool_use|thinking|emit_user_message)"|<\/?(?:agents-message|think|analysis|tool_call)>/i.test(json)
+        && !(/"state":/.test(json) && /"summary":/.test(json))
+    } catch { return false }
+  }
+  let fence = ''
+  for (const line of text.split('\n')) {
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1]
+    if (fence) {
+      if (marker?.startsWith(fence) && !line.trim().slice(marker.length)) fence = ''
+      continue
+    }
+    if (marker) { fence = marker; continue }
+    if (/^\s*(?:\{|\[(?![^\]\n]+\]\())|<\/?(?:agents-message|think|analysis|tool_call)>|"(?:response|action|tool_calls|reasoning|encrypted_?content)"\s*:/i.test(line)) return false
+  }
+  return true
 }
 
 export function reportAssistantText(configuration: ReasoningConfiguration | undefined, guided: boolean,
   text: string, thread_id: string, message_id?: string): 'native_message' | 'progress' | undefined {
-  if (!text || (!configuration?.visible_output && !nativeMessageText(text))) return undefined
-  // Codex already distinguishes user replies from ordinary commentary by phase.
+  if (!nativeMessageText(text, configuration?.output_mode === 'text')) return undefined
+  // In text mode every completed public segment is dialogue. Structured Codex work still distinguishes commentary.
   const runtime = configuration?.agent?.runtime
   const independent = !configuration?.visible_output &&
-    (runtime === 'antigravity_cli' || runtime === 'claude_cli' || runtime === 'dsh')
+    (configuration?.output_mode === 'text' || runtime === 'antigravity_cli' || runtime === 'claude_cli' || runtime === 'dsh')
   // While a user reply is pending, only an exact answer to an open peer question can be routed.
   const peer = configuration?.on_peer_text
   if (peer && text.trimStart().startsWith('@') && (guided
@@ -104,6 +130,7 @@ function thoughtPrefix(text: string): number {
 export function createProgressBroadcast(emit: (update: ProgressBroadcast) => unknown, options: ProgressOptions = {}) {
   const limits = { ...PROGRESS_LIMITS, ...options }
   const pending: ProgressUpdate[] = []
+  const published = new Set<string>()
   let timer: ReturnType<typeof setTimeout> | undefined, count = 0, chars = 0, closed = false
   // A long tool loop can consume the process budget before the first follow-up arrives.
   let nativeCount = 0, nativeChars = 0
@@ -111,18 +138,20 @@ export function createProgressBroadcast(emit: (update: ProgressBroadcast) => unk
     clearTimeout(timer); timer = undefined
     const retained: ProgressUpdate[] = []
     for (const update of pending) {
-      const native = update.kind === 'native_message'
-      const remaining = limits.round_chars - (native ? nativeChars : chars)
-      if ((native ? nativeCount : count) >= limits.round_messages || remaining <= 0) continue
+      const native = update.kind === 'native_message' || update.assistant_text === true
+      // Complete assistant messages use a separate budget. Progress diagnostics must never truncate a reply.
+      const remaining = native ? (options.round_chars ?? Infinity) - nativeChars : limits.round_chars - chars
+      if (remaining <= 0 || (native ? nativeCount >= (options.round_messages ?? Infinity) : count >= limits.round_messages)) continue
       const translation = update.kind === 'thinking' ? options.translation : undefined
       const end = !final && update.state !== 'completed'
         ? translation ? thoughtPrefix(update.text) : stablePrefix(update.text) : update.text.length
       if (end < update.text.length) retained.push({ ...update, text: update.text.slice(end) })
       // Redact the whole merged paragraph before either length limit. Never copy native objects.
-      const safe = redactText(update.text.slice(0, end), { secrets: options.secrets, maxLength: Number.MAX_SAFE_INTEGER })
-      const budget = Math.min(limits.message_chars, remaining)
-      const segment = safe.slice(0, budget), text = segment.trim()
-      if (!text) continue
+      const safe = redactText(update.text.slice(0, end), { secrets: options.secrets, maxLength: Number.MAX_SAFE_INTEGER,
+        ...(native && { preserveLayout: true, maxArrayItems: Infinity }) })
+      const budget = Math.min(native ? options.message_chars ?? Infinity : limits.message_chars, remaining)
+      const segment = safe.slice(0, budget), text = native ? segment : segment.trim()
+      if (!text.trim()) continue
       const summary = text.split('\n').slice(0, limits.summary_lines).join('\n').slice(0, limits.summary_chars)
       const value: ProgressBroadcast = { kind: update.kind, text, summary,
         ...(update.assistant_text && { assistant_text: true }),
@@ -150,7 +179,13 @@ export function createProgressBroadcast(emit: (update: ProgressBroadcast) => unk
       // Keep individual native messages separate, even when several arrive within the debounce window.
       if ((update?.kind === 'native_message' || update?.kind === 'progress' && update.assistant_text === true)
         && update.state === 'completed' && typeof update.text === 'string') {
-        if (closed || !nativeMessageText(update.text)) return
+        if (closed || !nativeMessageText(update.text, update.plain_text)) return
+        // A replay retains the message ID. Without one, equal text is not evidence of a replay.
+        if (update.message_id) {
+          const key = JSON.stringify([update.thread_id, update.message_id])
+          if (published.has(key)) return
+          published.add(key)
+        }
         flush()
         pending.push(update)
         flush()
@@ -165,8 +200,13 @@ export function createProgressBroadcast(emit: (update: ProgressBroadcast) => unk
         flush()
         if (count >= limits.round_messages || chars >= limits.round_chars) return
       }
-      if (pending.at(-1) && pending.at(-1)!.kind !== update.kind) pending.at(-1)!.state = 'completed'
-      const previous = pending.at(-1)?.kind === update.kind ? pending.at(-1) : undefined
+      // Identified streams can interleave. Keep the first occurrence's position, and use adjacency only for
+      // legacy, anonymous paragraphs in the same thread.
+      const priorIndex = update.message_id ? pending.findLastIndex(item => item.kind === update.kind &&
+        item.thread_id === update.thread_id && item.message_id === update.message_id && item.state !== 'completed')
+        : pending.at(-1)?.kind === update.kind && !pending.at(-1)?.message_id && pending.at(-1)?.thread_id === update.thread_id
+          ? pending.length - 1 : -1
+      const previous = pending[priorIndex]
       if (!previous && pending.length >= limits.round_messages - count) { pending.at(-1)!.truncated = true; return }
       // Keep a bounded raw paragraph so credentials split across chunks are redacted together.
       // On overflow redact the whole paragraph before keeping a bounded prefix.
@@ -177,7 +217,7 @@ export function createProgressBroadcast(emit: (update: ProgressBroadcast) => unk
         ? redactText(combined, { secrets: options.secrets, maxLength: limits.message_chars }) : combined,
         state: update.state ?? 'streaming', truncated: !!previous?.truncated || !!update.truncated || overflow,
         thread_id: update.thread_id, message_id: update.message_id }
-      if (previous) pending[pending.length - 1] = value
+      if (previous) pending[priorIndex] = value
       else pending.push(value)
       if (value.kind === 'thinking' && value.state === 'completed' && options.translation) { flush(); return }
       timer ??= setTimeout(() => flush(false), limits.window_ms)

@@ -260,7 +260,7 @@ it('continues an API chat past 180k and can retrieve an older original without m
   expect(JSON.stringify(last[2])).toContain('read_chat_history')
   expect(JSON.stringify(run.mock.calls[1]![2])).not.toContain('read_chat_history')
 })
-it('freezes resolved chat rules at creation across resume, SQLite reopen and permission rotation', async () => {
+it('uses current chat rules across resume, SQLite reopen, permission changes and legacy conversations', async () => {
   const run = vi.fn<Reasoner['run']>(async () => reply())
   host = clusterHost({ run }, false)
   const settings = new ClusterSettings(host.store)
@@ -274,31 +274,47 @@ it('freezes resolved chat rules at creation across resume, SQLite reopen and per
   const first = await host.request('POST', 'conversations', { text: 'first', permission_mode: 'ask' }, headers())
   const id = first.body.conversation.id
   await settled(id)
+  const blank = host.orchestrator.conversations.create({}, { actor: 'local-owner', idempotency_key: crypto.randomUUID() })
+  expect(blank.messages).toEqual([])
+  expect(host.store.keys('cluster-chat-rules:')).toEqual([])
+  const snapshotKey = 'cluster-chat-rules:' + id + ':master'
+  const snapshot = { agent_md: 'obsolete md', skill_ids: [skill.body.id], skills: run.mock.calls[0]![4]!.agent.skills }
+  host.store.set(snapshotKey, snapshot)
   await host.request('DELETE', 'project-skills/' + skill.body.id, { expected_version: 1 }, headers())
   await change('replacement md', [settings.skills().items[0]!.id])
   await host.request('POST', 'conversations/' + id + '/messages', { text: 'resume', permission_mode: 'ask' }, headers())
   await settled(id)
   const frozen = run.mock.calls[0]![4]!.agent
   expect(frozen.skills.map(s => s.content)).toEqual(['original skill'])
-  expect(run.mock.calls[1]![5]?.resumed_thread).toBe('chat-thread')
-  expect(run.mock.calls[1]![4]?.agent).toMatchObject({ agent_md: 'original md', skills: frozen.skills })
+  const updated = settings.resolveAgentSkills(settings.agents().find(a => a.id === 'orchestrator')!)
+  expect(run.mock.calls[1]![5]?.resumed_thread).toBeUndefined()
+  expect(run.mock.calls[1]![4]?.agent).toEqual(updated)
+  expect(JSON.parse(run.mock.calls[1]![1]).conversation).toContainEqual(expect.objectContaining({ text: 'first' }))
   const reopened = new Store(host.store.path)
   try {
     const cfg = settings.reasoning(settings.agents().find(a => a.id === 'orchestrator')!)
     await persistentReasoner(reopened, id + ':master', { run }).run('orchestrator', '{}', {}, new AbortController().signal,
       { ...cfg, prompt_purpose: 'chat' }, { ...run.mock.calls[0]![5]!, event: vi.fn(), permission_mode: 'auto' })
-    expect(run.mock.calls[2]![4]?.agent).toMatchObject({ agent_md: 'original md', skills: frozen.skills })
+    expect(run.mock.calls[2]![4]?.agent).toEqual(updated)
     expect(run.mock.calls[2]![5]).toMatchObject({ permission_mode: 'auto', no_subagents: true, resumed_thread: undefined })
+    expect(reopened.get(snapshotKey)).toEqual(snapshot)
+    expect(reopened.keys('cluster-chat-rules:')).toEqual([snapshotKey])
   } finally { reopened.close() }
   const next = await host.request('POST', 'conversations', { text: 'new' }, headers())
   await settled(next.body.conversation.id)
   expect(run.mock.calls[3]![4]?.agent.agent_md).toBe('replacement md')
   expect(run.mock.calls[3]![4]?.agent.skills.map(s => s.id)).toEqual([settings.skills().items[0]!.id])
-  host.store.delete('cluster-chat-rules:' + id + ':master')
+  host.store.delete(snapshotKey)
   await host.request('POST', 'conversations/' + id + '/messages', { text: 'legacy', permission_mode: 'ask' }, headers())
   await settled(id)
-  expect(run.mock.calls[4]![4]?.agent).toMatchObject({ agent_md: '', skills: [], skill_ids: [] })
+  expect(run.mock.calls[4]![4]?.agent).toEqual(updated)
   expect(run.mock.calls[4]![5]).toMatchObject({ resumed_thread: 'chat-thread', no_subagents: true, permission_mode: 'ask' })
+  await host.request('POST', 'conversations/' + blank.conversation.id + '/messages', { text: 'first after change' }, headers())
+  await settled(blank.conversation.id)
+  expect(run.mock.calls[5]![4]?.agent).toEqual(updated)
+  expect(host.store.keys('cluster-chat-rules:')).toEqual([])
+  expect(host.orchestrator.conversations.page(id, 'local-owner').messages.map(m => m.text)).toEqual(['first', 'resume', 'legacy'])
+  expect(JSON.stringify(run.mock.calls.slice(1).map(call => [call[1], call[4]?.agent]))).not.toMatch(/obsolete md|original skill/)
 })
 it('saves a chat, continues it with exact originals, reopens it and creates no tasks, grants or planning jobs', async () => {
   const run = vi.fn<Reasoner['run']>(async () => reply())

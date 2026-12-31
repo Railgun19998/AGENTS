@@ -1,0 +1,181 @@
+/* Ant Design X explicit confirmation and follow-up share one modal frame. */
+.dt-modal-root:has(> .fc-decision-dialog) {
+  box-sizing: border-box;
+  padding: max(12px, var(--dsh-frame-top-clearance, 0px)) 12px max(12px, env(safe-area-inset-bottom));
+}
+.dt-modal-root:has(> .fc-decision-dialog) > .dt-modal-mask { background: rgb(0 0 0 / 45%); }
+.fc-dialog.fc-decision-dialog {
+  --decision-pad: 24px;
+  box-sizing: border-box;
+  width: min(560px, 100%);
+  max-height: min(90dvh, 100%);
+  padding: 0;
+  gap: 0;
+  border-radius: 14px;
+  border: 0;
+  overflow-wrap: anywhere;
+  box-shadow: 0 6px 16px rgb(0 0 0 / 12%), 0 3px 6px -4px rgb(0 0 0 / 16%), 0 9px 28px 8px rgb(0 0 0 / 7%);
+}
+.fc-decision-dialog .dt-modal-header { flex: none; padding: 16px 16px 0 var(--decision-pad); }
+.fc-decision-dialog.fc-dialog .dt-modal-header h2 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font: 600 16px/24px var(--fc-font-sans);
+}
+.fc-decision-dialog h2 svg { flex: none; color: var(--fc-link); }
+.fc-decision-dialog .dt-modal-close:hover { background: var(--fc-chip-bg); color: var(--fc-text); }
+.fc-decision-dialog .dt-modal-close:disabled { cursor: default; opacity: .45; }
+.fc-decision-dialog .dt-modal-body {
+  padding: 12px var(--decision-pad) 20px;
+  overscroll-behavior: contain;
+  scroll-padding-block: 12px;
+}
+.fc-decision-dialog .fc-decision-context {
+  margin: 0 0 16px;
+  font: 400 13px/20px var(--fc-font-sans);
+  color: var(--fc-muted);
+  overflow-wrap: anywhere;
+  text-wrap: pretty;
+}
+.fc-decision-dialog.fc-dialog .dt-modal-footer {
+  flex: none;
+  flex-wrap: wrap;
+  padding: 14px var(--decision-pad);
+  background: var(--fc-surface);
+}
+.fc-decision-dialog .dt-modal-footer .dt-btn {
+  min-height: 34px;
+  padding: 5px 15px;
+  font: 400 14px/22px var(--fc-font-sans);
+  border-radius: 6px;
+}
+.fc-decision-dialog .dt-modal-footer .fc-operation-reject { margin-right: auto; color: var(--fc-text); }
+.fc-decision-dialog .dt-modal-footer .fc-question-cancel {
+  margin-right: auto; padding-inline: 4px; color: var(--fc-muted);
+}
+.fc-decision-dialog .dt-modal-footer :is(.fc-operation-reject, .fc-question-cancel):hover {
+  color: var(--decision-danger); background: var(--decision-danger-bg);
+}
+.fc-decision-dialog .dt-modal-footer .fc-operation-reject:hover { border-color: var(--decision-danger); }
+.fc-decision-dialog .dt-modal-footer .dt-btn-primary:disabled:not([aria-busy="true"]) {
+  background: var(--fc-chip-bg); border-color: var(--fc-stroke-strong); color: var(--fc-muted); box-shadow: none; opacity: .85;
+}
+.fc-decision-dialog .dt-spinner { color: currentColor; }
+.fc-decision-dialog :is(button, summary, input):focus-visible, .fc-operation summary:focus-visible {
+  outline: 2px solid var(--fc-link);
+  outline-offset: 2px;
+}
+.fc-decision-dialog, .fc-operation {
+  --decision-warning: #874d00;
+  --decision-warning-bg: #fffbe6;
+  --decision-warning-border: #ffe58f;
+  --decision-danger: #cf1322;
+  --decision-danger-bg: #fff2f0;
+  --decision-danger-border: #ffccc7;
+  --decision-blue: #0958d9;
+}
+:root[data-cluster-theme="dark"] :is(.fc-decision-dialog, .fc-operation) {
+  --decision-warning: #ffd666;
+  --decision-warning-bg: #302717;
+  --decision-warning-border: #594214;
+  --decision-danger: #ff9c96;
+  --decision-danger-bg: #361c22;
+  --decision-danger-border: #702a33;
+  --decision-blue: #91caff;
+}
+.fc-operation {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  overflow-wrap: anywhere;
+}
+.fc-operation :is(p, dl, dd, pre) { margin: 0; }
+.fc-operation :is(code, pre) {
+  color: var(--fc-text);
+  font: 400 13px/21px var(--fc-font-mono);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  word-break: normal;
+}
+.fc-operation-file {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--fc-stroke);
+  border-radius: 8px;
+  background: var(--fc-base);
+}
+.fc-operation-file > svg { flex: none; color: var(--fc-link); }
+.fc-operation-file > div { display: grid; min-width: 0; flex: 1; gap: 2px; color: var(--fc-muted); font-size: 13px; }
+.fc-operation-file code { font-weight: 600; font-size: 14px; }
+.fc-operation-tag {
+  display: inline-block;
+  background: var(--fc-accent-bg);
+  color: var(--decision-blue);
+  border-radius: 5px;
+  padding-inline: 7px;
+  font: 400 12px/22px var(--fc-font-sans);
+  white-space: nowrap;
+}
+.fc-operation-subject { display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr); }
+.fc-operation-heading, .fc-operation-verdict { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
+.fc-operation-heading strong, .fc-operation-verdict strong { font-weight: 600; }
+.fc-operation-heading code { color: var(--fc-muted); }
+.fc-operation-heading .fc-operation-tag { margin-left: auto; }
+.fc-operation-command, .fc-operation-details pre {
+  display: block;
+  border: 1px solid var(--fc-stroke);
+  border-radius: 8px;
+  background: var(--fc-base);
+  padding: 10px 12px;
+  tab-size: 2;
+}
+.fc-operation dl { display: grid; gap: 6px; }
+.fc-operation dl > div { display: grid; grid-template-columns: 4em minmax(0, 1fr); gap: 12px; }
+.fc-operation dt { color: var(--fc-muted); white-space: nowrap; }
+.fc-operation-reason { white-space: pre-wrap; }
+.fc-operation-reason > span { color: var(--fc-muted); margin-right: 12px; }
+.fc-operation-notice > div { text-wrap: pretty; }
+.fc-operation-notice {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 12px 14px;
+  background: var(--decision-warning-bg);
+  border: 1px solid var(--decision-warning-border);
+  border-radius: 8px;
+  --tone: var(--decision-warning);
+}
+.fc-operation-notice[data-tone="danger"] {
+  background: var(--decision-danger-bg);
+  border-color: var(--decision-danger-border);
+  --tone: var(--decision-danger);
+}
+.fc-operation-notice > div { min-width: 0; }
+.fc-operation-notice > svg { margin-top: 2px; color: var(--tone); flex: none; }
+.fc-operation-verdict { margin-bottom: 4px; }
+.fc-operation-verdict strong { color: var(--tone); }
+.fc-operation-details summary { cursor: pointer; color: var(--fc-muted); font-size: 13px; width: fit-content; }
+.fc-operation-details summary:hover { color: var(--decision-blue); }
+.fc-operation-details > code { display: block; color: var(--fc-muted); margin-block: 8px; }
+.fc-operation + .fc-info, .fc-decision-dialog .fc-info:has(+ .fc-operation) { margin-block: 12px; }
+@media (max-width: 480px), (max-height: 480px) {
+  .fc-dialog.fc-decision-dialog { --decision-pad: 16px; max-height: 100%; }
+  .fc-decision-dialog .dt-modal-header { padding: 10px 10px 0 var(--decision-pad); }
+  .fc-decision-dialog .dt-modal-body { padding-block: 8px 16px; }
+  .fc-decision-dialog.fc-dialog .dt-modal-footer { padding-block: 12px; gap: 6px; }
+  .fc-decision-dialog .dt-modal-footer .dt-btn { min-height: 38px; padding: 7px 9px; }
+  .fc-decision-dialog .dt-modal-footer .fc-question-cancel { padding-inline: 0; }
+  .fc-operation-file { display: grid; grid-template-columns: auto minmax(0, 1fr); padding: 12px; gap: 6px 8px; }
+  .fc-operation-file > svg { align-self: start; }
+  .fc-operation-file .fc-operation-tag { grid-column: 2; justify-self: start; }
+  .fc-operation dl > div { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+}
+@media (max-width: 359px) {
+  .fc-decision-dialog .dt-modal-footer .dt-btn { font-size: 13px; padding-inline: 6px; }
+}
+@media (forced-colors: active) {
+  .fc-dialog.fc-decision-dialog, .fc-operation-tag, .fc-operation-notice { border: 1px solid CanvasText; }
+}

@@ -9,7 +9,8 @@ const sessionId = 'planning-read-fixture'
 const agent = args[args.indexOf('--agent') + 1]
 const base = dirname(project)
 const profile = readFileSync(join(process.cwd(), '.agents/agents', agent + '.md'), 'utf8')
-assert.match(agent, /^cluster-read-/)
+const projectBatch = scenario.startsWith('project-batch')
+assert.match(agent, projectBatch ? /^cluster-chat-/ : /^cluster-read-/)
 assert.notEqual(process.cwd(), project)
 assert.ok(!args.includes(project) && args.includes('--sandbox'))
 assert.deepEqual(args.flatMap((arg, i) => arg === '--add-dir' ? [args[i + 1]] : []), [process.cwd()])
@@ -20,7 +21,7 @@ assert.equal(settings.toolPermission, 'strict')
 assert.deepEqual(settings.trustedWorkspaces, [process.cwd()])
 assert.deepEqual(settings.permissions.ask, ['read_file(*)'])
 assert.ok(settings.permissions.deny.includes('command(*)') && settings.permissions.deny.includes('write_file(*)'))
-assert.match(profile, /^tools: \[read_file\]$/m)
+assert.match(profile, projectBatch ? /^tools: \[read_file, ask_question\]$/m : /^tools: \[read_file\]$/m)
 assert.match(profile, /^commandExecutionPolicy: off$/m)
 assert.deepEqual(JSON.parse(/^mcpServers: (.+)$/m.exec(profile)[1]), [])
 assert.doesNotMatch(profile, /project_(?:list|find|search|read)|24000 字符|至多 200 行/)
@@ -32,9 +33,10 @@ const long = scenario === 'wide' || scenario.startsWith('parallel')
 const doubleLimit = scenario.startsWith('parallel-double-')
 const noFinal = scenario === 'no-final' || scenario.startsWith('parallel-limit-')
 const deniedBatch = scenario.startsWith('denied-batch')
-const path = scenario === 'outside' || scenario === 'outside-batch' ? external : join(project, long ? 'guide.txt' : deniedBatch ? 'notes.txt' :
+const ownerBatch = scenario.startsWith('owner-review-batch-')
+const path = scenario === 'outside' || scenario === 'outside-batch' ? external : join(project, scenario.startsWith('review-card-') || ownerBatch ? 'init-dev-signing.ps1' : long ? 'guide.txt' : deniedBatch ? 'notes.txt' :
   ({ secret: 'notes.txt', 'failed-location': 'notes.txt', 'denied-completion': 'notes.txt',
-    'dynamic-python': 'request.py', binary: 'bytes.txt', missing: 'gone.txt',
+    'dynamic-python': 'request.py', 'owner-review': 'init-dev-signing.ps1', binary: 'bytes.txt', missing: 'gone.txt',
     'boundary-secret': 'notes.txt', hardlink: 'alias.txt', linked: 'linked/outside.txt' })[scenario] ?? 'entry.txt')
 const location = path => [{ path: '/' + path.replaceAll('\\', '/') }]
 function read(toolCallId, Path, StartLine, EndLine) {
@@ -45,7 +47,21 @@ const tool = read('read-1', path, long ? 1 : 2, long ? 200 : scenario === 'too-m
 const unexpected = { name: 'run_command', kind: 'execute', toolCallId: 'command-1',
   rawInput: { CommandLine: "Get-Content -LiteralPath '" + path + "'", WaitMsBeforeAsync: 1000, toolSummary: 'read sample' } }
 const calls = [tool]
+if (projectBatch) {
+  calls.length = 0
+  for (const name of ['AGENTS.md', 'AGENTS交接说明.md', 'README.md', '开发文档.md', '开发进度.md',
+    'artifacts/p7-device/build/manifest.json', 'artifacts/p7-device/build/signing-fingerprint.txt'])
+    calls.push(read('read-' + (calls.length + 1), join(project, name), 2, 2))
+}
+if (ownerBatch) calls.push(read('read-2', join(project, 'gone.txt'), 2, 2))
 const sensitivePlan = scenario.startsWith('sensitive-plan-')
+const localReadPlan = scenario.startsWith('local-read-plan-')
+if (localReadPlan) {
+  const other = scenario.endsWith('double') ? 'second.txt' : scenario.endsWith('missing') ? 'gone.txt' : 'build/blocked.txt'
+  const first = scenario.endsWith('two-missing') ? 'also-gone.txt' : 'notes.txt'
+  for (const name of ['guide.txt', first, other])
+    calls.push(read('read-' + (calls.length + 1), join(project, name), 2, 2))
+}
 const abortOnReject = scenario.startsWith('metering-batch-abort-')
 if (scenario.startsWith('metering-batch')) {
   calls.length = 0
@@ -92,7 +108,9 @@ function begin(group, offset) {
     send({ id: prompt, result: { stopReason: 'end_turn' } })
     return
   }
-  const order = abortOnReject ? [0, 2, 1, 3] : scenario.startsWith('metering-batch-first') ? [2, 0, 1, 3]
+  const order = projectBatch ? [4, 3, 0, 6, 2, 5, 1]
+    : scenario === 'owner-review-batch-before' ? [1, 0] : scenario === 'local-read-plan-reverse' ? [3, 2, 0, 1]
+    : abortOnReject ? [0, 2, 1, 3] : scenario.startsWith('metering-batch-first') ? [2, 0, 1, 3]
     : scenario === 'denied-batch-duplicate' ? [0, 2, 1] : group.keys()
   for (const i of order) {
     const call = group[i]
@@ -107,11 +125,12 @@ function begin(group, offset) {
     if (scenario === 'changed-input') toolCall.rawInput = { ...call.rawInput, Path: external }
     if (scenario === 'changed-location') toolCall.locations = [{ path: external }]
     if (scenario === 'sensitive-plan-stale' && i === 21) proposal(false)
-    permission(offset + i, toolCall)
+    if (scenario === 'owner-review-batch-during' && i === 1) setTimeout(() => permission(offset + i, toolCall), 100)
+    else permission(offset + i, toolCall)
   }
 }
-function failed(call) {
-  const text = 'Permission denied: ' + call.rawInput.Path
+function failed(call, reason = 'Permission denied: ') {
+  const text = reason + call.rawInput.Path
   update({ sessionUpdate: 'tool_call_update', toolCallId: call.toolCallId, status: 'failed',
     locations: location(scenario === 'failed-location' ? external : call.rawInput.Path),
     rawOutput: text, content: [{ type: 'content', content: { type: 'text', text } }] })
@@ -123,19 +142,27 @@ function finish(marker) {
     'metering-batch-result-question': { questions: [{ id: 'ask', text: '继续？' }] },
     'metering-batch-result-forward': { forward: { ticket_id: 'unused' } },
   }
-  const output = scenario.startsWith('metering-batch-result')
+  const output = scenario === 'review-card-task_message' ? { response: { reply: '已核对所选文件', forward: null } }
+    : scenario === 'review-card-result' ? { response: { reply: '已核对所选文件', questions: [] } }
+    : scenario.startsWith('metering-batch-result')
     ? { response: { reply: '已核对部分文件', questions: [], ...extra[scenario] } } : { marker }
   const text = JSON.stringify(output).slice(scenario === 'metering-batch-result-early' ? 1 : 0)
   update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
   send({ id: prompt, result: { stopReason: 'end_turn' } })
 }
-function proposal(end = true) {
+function proposal(end = true, finalReceipt) {
   const step = { id: 'inspect', role: 'analyst', agent_id: 'analyst', title: '核查可用资料', acceptance: '整理可核实范围',
     depends_on: [], references: [], reuse_artifact_ids: [], input_files: [], output_files: [], write_paths: [] }
   const response = { title: '核对资料', goal: '核对可用资料', constraints: ['被拒文件未读取'], deliverables: ['核查结论'],
     approach: '只使用已核实的资料', steps: [step], blocks: [], execution: { runtime: 'agent_profiles',
       working_directory: project, tools: ['native'], network_access: false, external_data: '无', max_workers: 1 } }
-  update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify({ response }) } })
+  const text = JSON.stringify({ response })
+  if (finalReceipt) {
+    // A valid combined answer still started before the last terminal read receipt.
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: text.slice(0, 1) } })
+    failed(finalReceipt)
+  }
+  update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: text.slice(finalReceipt ? 1 : 0) } })
   if (end) send({ id: prompt, result: { stopReason: 'end_turn', usage: { totalTokens: 30, outputTokens: 8 } } })
 }
 function complete(call, text) {
@@ -167,10 +194,11 @@ for await (const line of createInterface({ input: process.stdin })) {
         pid: process.pid, id, session: params.sessionId, original: text.includes('inspect-project-fixture-092'),
         forbidsTools: text.includes('禁止') && text.includes('工具'), includesBody: /教材教材|PRIVATE-LINE-27|文{20}/.test(text),
       }) + '\n')
-      if (sensitivePlan && prior !== undefined) {
+      if ((sensitivePlan || localReadPlan) && prior !== undefined) {
         assert.equal(params.prompt.length, 1)
         assert.equal(params.prompt[0].type, 'text')
         assert.ok(!text.includes(project) && !text.includes('notes.txt') && !text.includes('CONFIDENTIAL-MARKER'))
+        if (localReadPlan) assert.doesNotMatch(text, /一个文件因敏感|blocked\.txt|second\.txt|gone\.txt|GUIDE-MARKER/)
         if (scenario === 'sensitive-plan-progress') {
           for (let i = 0; i < 7; i++) {
             await new Promise(resolve => setTimeout(resolve, 100))
@@ -225,6 +253,30 @@ for await (const line of createInterface({ input: process.stdin })) {
       writeFileSync(join(base, id === 100 ? 'permission.txt' : 'permission-'+(id-99)+'.txt'), option ?? 'cancelled', { flag: 'wx' })
       if (option === 'once') update({ sessionUpdate: 'tool_call_update', toolCallId: current.toolCallId, status: 'in_progress' })
       permits.set(current, option)
+        if (projectBatch) {
+          if (option === 'once') complete(current, readFileSync(current.rawInput.Path, 'utf8').split('\n')[1])
+          else failed(current)
+          if (permits.size === calls.length) finish('read-completed')
+          continue
+        }
+      if (localReadPlan) {
+        if (scenario === 'local-read-plan-early' && permits.size === calls.length) {
+          assert.equal(option, 'reject')
+          proposal(true, current)
+          continue
+        }
+        if (current === tool && option === 'once' && scenario !== 'local-read-plan-no-data')
+          complete(current, readFileSync(path, 'utf8').split('\n')[1])
+        else if (current === calls[3] && scenario.endsWith('cancelled'))
+          update({ sessionUpdate: 'tool_call_update', toolCallId: current.toolCallId, status: 'cancelled' })
+        else if (current !== calls[3] || !scenario.endsWith('no-receipt'))
+          failed(current, option === 'once' ? 'Native read unavailable: ' : undefined)
+        if (permits.size === calls.length) {
+          if (scenario === 'local-read-plan-direct') proposal()
+          else send({ id: prompt, result: { stopReason: 'end_turn', usage: { totalTokens: 50, outputTokens: 6 } } })
+        }
+        continue
+      }
       if (abortOnReject) {
         // AGY 1.6.4 stops outstanding siblings as soon as it sees reject_once.
         // A permitted read can finish independently before other decisions arrive.

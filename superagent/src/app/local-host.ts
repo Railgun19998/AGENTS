@@ -1,4 +1,6 @@
 /** Local Windows host. Text reasoning follows Agent runtime selection; native execution remains gated. */
+import { resourcesFor } from '../cluster/resource-coordinator.ts'
+import { recoverIntegrations } from '../cluster/workspace-publish.ts'
 import { listenLocal } from './local-listener.ts'
 import { randomUUID } from 'node:crypto'
 import { dirname, resolve } from 'node:path'
@@ -59,17 +61,14 @@ const updater = new AppUpdater(store, new ClusterSettings(store, secretsFile), {
   onRestartRequired: () => stop(true),
 })
 const handle = managementHandler(clusterRoutes(store, engine, orchestrator, secretsFile, native, qq, updater), port)
-store.cluster.attachments.recoverUploads(); native.recover(); effects.start()
-const tick = setInterval(() => effects.kick(), 1000)
-orchestrator.recover()
+let tick: ReturnType<typeof setInterval> | undefined
 const assets = new LocalAssets(resolve(root, 'app'))
 const instance = { pid: process.pid, port, entrypoint: fileURLToPath(import.meta.url), data_dir: dataDir,
   nonce: randomUUID(), update_run: process.env.CLUSTER_LOCAL_UPDATE_RUN }
 delete process.env.CLUSTER_LOCAL_UPDATE_RUN
-// A full-package rollback restores SQLite. Do not accept new user writes or QQ messages
-// between the candidate first answering HTTP and the updater committing this run.
+// Keep recovery/dispatch, QQ intake and writes behind the same update commit barrier.
 const startupUpdate = instance.update_run ? updater.status().last_update : undefined
-let verifyingBundle = startupUpdate?.mode === 'full' && startupUpdate.state === 'verifying'
+let verifyingBundle = startupUpdate?.state === 'verifying'
   && startupUpdate.target_version === __AGENTS_BUILD_VERSION__
 function canAcceptInput() {
   if (verifyingBundle) {
@@ -159,12 +158,22 @@ const stop = (updating = false) => {
 stopHost = stop
 server.on('error', error => { console.error(error.message); process.exitCode = 1; stop() })
 process.once('SIGINT', () => stop()); process.once('SIGTERM', () => stop())
-if (!verifyingBundle) qq.start()
+function startWork() {
+  recoverIntegrations(store)
+  store.cluster.attachments.recoverUploads()
+  native.recover()
+  resourcesFor(store).probe(true)
+  effects.start()
+  tick = setInterval(() => effects.kick(), 1000)
+  orchestrator.recover()
+  qq.start()
+}
+if (!verifyingBundle) startWork()
 else {
   const ready = setInterval(() => {
     if (!stopping && !canAcceptInput()) return
     clearInterval(ready)
-    if (!stopping) qq.start()
+    if (!stopping) startWork()
   }, 500)
   ready.unref()
 }

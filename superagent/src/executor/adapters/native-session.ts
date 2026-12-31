@@ -50,7 +50,11 @@ export class NativeSessionUnavailable extends Error {
 }
 
 /** A local ephemeral process vanished before initialize. No prompt or RPC has been submitted. */
-export class EphemeralLeaseMiss extends NativeSessionUnavailable {}
+export class EphemeralLeaseMiss extends Error {
+  constructor(readonly thread: string) {
+    super('临时工具会话的原进程已释放，无法在新进程中恢复本轮隔离工具。未发送任务。')
+  }
+}
 
 /** Match complete protocol errors, never arbitrary diagnostics, message fragments or model output. */
 export function missingNativeSession(error: { code?: unknown; message?: unknown; data?: unknown }, thread: string, kind: 'session' | 'thread') {
@@ -73,16 +77,37 @@ export function missingNativeSession(error: { code?: unknown; message?: unknown;
 export class BeforePromptTimeout extends Error {
   constructor(message: string, readonly startupRetryHandled = false) { super(message) }
 }
-/** Distinguishes a confirmed setup disconnect from an explicit model rejection before submission. */
+/** A confirmed pre-submission failure. Only a setup disconnect is transient. */
 export class BeforePromptFailure extends Error {
-  constructor(message: string, readonly kind: 'config_disconnect' | 'model_rejected') { super(message) }
+  constructor(message: string, readonly kind: 'config_disconnect' | 'model_rejected' | 'binding_rejected') { super(message) }
 }
 /** The adapter supplies a fixed, sanitized failure class. This is never proof of safe submission or replay. */
 export class NativeProviderFailure extends Error {
   constructor(message: string, readonly errorClass: NativeRecovery['error_class']) { super(message) }
 }
 
+/** Host-bound capabilities are distinct from project investigation and are never inherited by child scopes. */
+export interface HostTools {
+  readonly identity: string
+  readonly definitions: { name: string; description: string; parameters: Record<string, unknown> }[]
+  execute(name: string, args: unknown, callId: string, thread: string): Promise<Record<string, unknown>>
+}
 export interface NativeSession {
+  host_tools?: HostTools
+  /** The thread registered direct-file definitions. This flag grants no executable capability. */
+  continue_direct_files?: true
+  /** Scoped to the host's current execution. Never supplied by a prompt or a tool argument. */
+  resource?: (event: import('./resource-tools.ts').ResourceToolEvent) => Promise<void>
+  /** Built-in native CLI launch: no tool or privilege may escape the reserved root. */
+  resourceBoundary?: 'workspace'
+  /** Set only after the host has prepared and leased this Git Worktree. */
+  isolated_workspace?: boolean
+  /** Direct editing requires a live host grant on the original project directory. */
+  direct_workspace?: true
+  /** This leased workspace supports a one-shot decision under its project approval policy. */
+  host_review?: true
+  /** Approved project-relative write scopes, including the owned verifier scratch leaf. */
+  resourcePaths?: string[]
   /** Host-managed formal work only. Transport heartbeats, diagnostics and display text cannot call this. */
   activity?: (kind: import('../execution-clock.ts').ExecutionActivity, key?: string) => void
   assertWork?: () => void
@@ -112,7 +137,16 @@ export interface NativeSession {
   investigation_tools?: import('../../cluster/investigation-tools.ts').InvestigationTools
   /** Native policy callbacks carry no project contents. */
   dsh_files?: import('../../cluster/investigation-tools.ts').InvestigationTools['dsh']
+  /** Original DSH session header for a tool-free answer on a verified worker thread. */
+  dsh_preset?: string
+  claude_read?: import('../../cluster/investigation-tools.ts').InvestigationTools['claude']
   agy_read?: import('../../cluster/investigation-tools.ts').InvestigationTools['nativeRead']
+  /** The host will archive AGY's own session images. This grants no project writes. */
+  agy_chat_images?: true
+  /** Only the host can ask the owner about a pending, pinned project read. */
+  review_read?: import('../../cluster/read-approval.ts').ReviewRead
+  /** The workflow policy is distinct from a CLI's mandatory read-only transport mode. */
+  file_permission_mode?: import('../../cluster/workflow-permissions.ts').PermissionMode
   /** Explicit API text-only model, scoped to this chat turn or approved work attempt. */
   compatibility_read?: import('../../cluster/investigation-tools.ts').InvestigationTools
   /** Historical approval metadata for binding and recovery only. No executable child control. */
@@ -126,6 +160,8 @@ export interface NativeSession {
   /** Same grant and identity as the original worker. No separate output repair calls. */
   effective_plan?: string
   peer_answer?: true
+  /** Original sandboxed producer profile for matching a transport. Never a turn permission. */
+  peer_transport?: { permission_mode?: 'ask' | 'auto'; network_access: boolean; no_subagents?: boolean; read_only: boolean }
   /** Bounded application-managed API conversation for the same approved worker only. */
   api_history?: { thread?: string; messages: { role: 'user' | 'assistant'; content: string }[] }
   resumed_thread?: string
@@ -133,11 +169,12 @@ export interface NativeSession {
   fresh_from_thread?: string
   /** Third argument comes from the invocation's confirmed session, never the tool payload. */
   event(type: string, data: Record<string, unknown>, thread_id?: string): void
-  request(method: string, params: Record<string, unknown>): Promise<unknown>
+  request(method: string, params: Record<string, unknown>, requestSignal?: AbortSignal): Promise<unknown>
 }
 /** Only the host can issue a refusal. It carries no decision, question or forwarding request. */
 export function nativePermissionNotice(schema: Record<string, unknown>, purpose: ReasoningConfiguration['prompt_purpose'],
   session: NativeSession, summary: string) {
+  if (schema.type === 'string') return summary
   if (purpose === 'meeting') return { text: summary, next: 'user', draft: '' }
   if (purpose === 'consultation') return { state: 'blocked', reply: summary, evidence: [], read_scope: [],
     limitations: '存在未获批准的只读范围外工具请求，已阻止。' }
@@ -179,7 +216,15 @@ export const EXECUTION_INSTRUCTIONS = `${NATIVE_SAFETY_INSTRUCTIONS}\n使用运�
 export const CHAT_EXECUTION_INSTRUCTIONS = `${NATIVE_SAFETY_INSTRUCTIONS}\n使用本轮授权的原生工具完成用户请求，最终结果按指定 JSON 提交。`
 export const READONLY_EXECUTION_INSTRUCTIONS = `${NATIVE_SAFETY_INSTRUCTIONS}\n当前为只读调查会话：仅可使用本轮允许的只读工具查阅资料，禁止写入文件、执行业务命令或扩大权限。按指定 JSON 返回结果。`
 export const NATIVE_INTERMEDIATE_INSTRUCTIONS = '收到用户插话或引导时，可直接使用自然语言独立回复，无需使用 JSON 包裹。回复后继续尚未完成的原任务。正式工作项的最终报告仍须单独按照指定格式提交。无需为了回复而额外调用工具。多条引导请按顺序分别发独立消息，不要合成一条的多个段落。主动进度和成员问答也可独立发送，不在最终报告中重复。'
-export function executionInstructions(session: NativeSession): string {
+export function executionInstructions(session: NativeSession, configuration?: ReasoningConfiguration): string {
+  // ACP retains the producer's system prompt during peer questions. Turn-specific
+  // report requirements travel with session/prompt, away from the shared profile.
+  if (session.formal_worker && configuration?.agent.runtime === 'antigravity_cli')
+    return NATIVE_SAFETY_INSTRUCTIONS + '\n禁止通过命令、插件或团队工具自行委派。已有成员协作仅按本轮宿主协议使用。正式工作项按验收要求实际检查并提交指定报告，受阻时报告 blocked。成员答疑只答当前问题。'
+  if (configuration?.output_mode === 'text') return [NATIVE_SAFETY_INSTRUCTIONS,
+    session.purpose === 'master_readonly' && '当前项目为只读范围，禁止写入文件、执行业务命令或扩大权限。',
+    session.no_subagents && '禁止通过原生子 Agent、命令、插件或团队工具自行委派。协作只能使用本轮明确开放的宿主工具。',
+  ].filter(Boolean).join('\n')
   const base = session.purpose === 'master_readonly' ? READONLY_EXECUTION_INSTRUCTIONS
     : session.no_subagents && !session.formal_worker ? CHAT_EXECUTION_INSTRUCTIONS : EXECUTION_INSTRUCTIONS
   return session.formal_worker
@@ -200,6 +245,7 @@ export function nativeRuleIdentity(configuration?: ReasoningConfiguration, sessi
     runtime: configuration?.agent.runtime, path: configuration?.runtime.path, agent: configuration?.agent.id,
     model: configuration?.agent.model || configuration?.runtime.model, directory: session?.directory, environment: session?.environment,
     read_only: session?.read_only, permission_mode: session?.permission_mode, network_access: session?.network_access, no_subagents: session?.no_subagents,
+    host_tools: session?.host_tools?.identity, output_mode: session?.formal_worker ? undefined : configuration?.output_mode ?? 'legacy',
     tools: session?.investigation_tools?.identity ?? session?.investigation_policy ?? session?.compatibility_read?.identity ?? (session?.agy_read ? 'agy-pin' : session?.dsh_files ? 'dsh-pin' : undefined) }
 }
 type PromptConfiguration = ReasoningConfiguration & { [promptDeliveryKey]?: NativePromptDelivery }
@@ -216,7 +262,7 @@ export function nativePrompt(configuration: ReasoningConfiguration | undefined, 
   const continued = sameScene && previous.instructions === summary.instructions
   const reminder = configuration?.agent.runtime === 'antigravity_cli' && configuration.prompt_purpose === 'meeting'
     ? meetingOutputReminder(schema) : ''
-  return { continued, schemaText: sameScene && previous.schema === summary.schema ? reminder : `自然语言消息与最终结果分开发送。最终结果单独另起一行，只返回符合以下 JSON Schema 的纯 JSON 对象，不要 Markdown 围栏或额外文字：\n${JSON.stringify(schema)}`,
+  return { continued, schemaText: configuration?.output_mode === 'text' ? '' : sameScene && previous.schema === summary.schema ? reminder : `自然语言消息与最终结果分开发送。最终结果单独另起一行，只返回符合以下 JSON Schema 的纯 JSON 对象，不要 Markdown 围栏或额外文字：\n${JSON.stringify(schema)}`,
     confirm(thread_id: string) { if (delivery) delivery.delivered = { thread_id, ...summary } } }
 }
 

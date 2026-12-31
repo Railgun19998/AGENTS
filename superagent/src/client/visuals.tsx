@@ -1,12 +1,26 @@
 /** Visual components never run model HTML or SVG inside the application document. */
-import { createContext, useContext, useEffect, useState, type ReactNode } from 'react'
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import katex from 'katex'
 import type { VisualBlock } from '../cluster/visual-model.ts'
+import type { FenceVisual } from '../cluster/visual-fences.ts'
 import { renderDiagram } from './diagram.ts'
 
 const Resources = createContext<VisualBlock[]>([])
 export function VisualResources({ blocks = [], children }: { blocks?: VisualBlock[]; children: ReactNode }) {
   return <Resources.Provider value={blocks}>{children}</Resources.Provider>
+}
+
+/** Charts are data only. Downloads and interactive previews require a matching host receipt. */
+export function InlineVisual({ block, scopeId, children }: { block: FenceVisual; scopeId: string; children: ReactNode }) {
+  const resources = useContext(Resources)
+  if (block.type === 'chart') return <div className="dt-visual"><Chart block={block} />
+    <details><summary>查看图表源码</summary>{children}</details></div>
+  const resource = resources.find(item => item.inline && (
+    block.type === 'html' ? item.type === 'html' && item.code === block.code
+      : item.type === 'file' && item.name === block.name && item.source === block.source))
+  if (!resource || resource.error || !resource.artifact_id || !/^[a-f0-9-]{36}$/.test(resource.artifact_id))
+    return <>{resource?.error && <p role="status" className="dt-visual-error">可视化内容不可用：{resource.error}</p>}{children}</>
+  return <div className="dt-visual"><VisualBlockView block={{ ...block, artifact_id: resource.artifact_id }} scopeId={scopeId} /></div>
 }
 
 export function artifactUrl(id: string, scopeId: string, action: 'preview' | 'download' = 'preview') {
@@ -49,27 +63,39 @@ type ChartBlock = Extract<VisualBlock, { type: 'chart' }>
 const colors = ['#2563eb', '#e56816', '#16a34a', '#9333ea', '#dc2626', '#0891b2']
 function Chart({ block }: { block: ChartBlock }) {
   const [hidden, setHidden] = useState<number[]>([]), [point, setPoint] = useState<string>()
+  const canvas = useRef<HTMLDivElement>(null), [width, setWidth] = useState(660)
+  useEffect(() => {
+    if (!canvas.current || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry?.contentRect.width) setWidth(Math.max(250, Math.min(660, Math.floor(entry.contentRect.width))))
+    })
+    observer.observe(canvas.current)
+    return () => observer.disconnect()
+  }, [])
   const shown = block.series.map((series, index) => ({ ...series, index })).filter(series => !hidden.includes(series.index))
   const values = shown.flatMap(series => series.values.filter((value): value is number => value !== null))
   const min = Math.min(0, ...values), max = Math.max(0, ...values), range = max - min || 1
   const y = (value: number) => 222 - (value - min) / range * 192
-  const x = (index: number) => 54 + (index + .5) * 580 / block.labels.length
+  const step = (width - 80) / block.labels.length
+  const x = (index: number) => 54 + (index + .5) * step
+  const stride = Math.max(1, Math.ceil(36 / step), Math.ceil(block.labels.length / 8))
+  const chars = Math.max(2, Math.min(12, Math.floor(step * stride / 14)))
   const describe = (series: string, at: number, value: number) => `${series} · ${block.labels[at]}：${value}`
   return <figure className="dt-chart"><figcaption>{block.title}</figcaption>
     <div className="dt-chart-legend">{block.series.map((series, index) => <button key={index} type="button" aria-pressed={!hidden.includes(index)}
-      onClick={() => setHidden(hidden.includes(index) ? hidden.filter(item => item !== index) : [...hidden, index])}>
+      onClick={() => { setPoint(undefined); setHidden(hidden.includes(index) ? hidden.filter(item => item !== index) : [...hidden, index]) }}>
       <span style={{ background: colors[index % colors.length] }} />{series.name}</button>)}</div>
-    <div className="dt-chart-canvas"><svg viewBox="0 0 660 270" role="img" aria-label={block.title || '数据图表'} onMouseLeave={() => setPoint(undefined)}>
-      <line x1="50" x2="638" y1={y(0)} y2={y(0)} stroke="currentColor" opacity=".4" />
-      {[min, max].map((value, index) => <text key={index} x="46" y={y(value) + 4} textAnchor="end">{Number(value.toPrecision(4))}</text>)}
-      {block.labels.map((label, index) => index % Math.max(1, Math.ceil(block.labels.length / 8)) === 0 && <text key={index} x={x(index)} y="250" textAnchor="middle">{label.length > 12 ? label.slice(0, 12) + '…' : label}</text>)}
+    <div className="dt-chart-canvas" ref={canvas}><svg viewBox={`0 0 ${width} 270`} role="img" aria-label={block.title || '数据图表'} onMouseLeave={() => setPoint(undefined)}>
+      <line x1="50" x2={width - 22} y1={y(0)} y2={y(0)} stroke="currentColor" opacity=".4" />
+      {(min === max ? [min] : [min, max]).map(value => <text key={value} x="46" y={y(value) + 4} textAnchor="end">{Number(value.toPrecision(4))}</text>)}
+      {block.labels.map((label, index) => index % stride === 0 && <text key={index} x={x(index)} y="250" textAnchor="middle">{label.length > chars ? label.slice(0, chars - 1) + '…' : label}</text>)}
       {shown.map((series, slot) => <g key={series.index} fill={colors[series.index % colors.length]}>
         {block.chart_type === 'line' && <path fill="none" stroke={colors[series.index % colors.length]} strokeWidth="2" d={series.values.map((value, index) => value === null ? '' : `${index === 0 || series.values[index - 1] === null ? 'M' : 'L'}${x(index)},${y(value)}`).join(' ')} />}
         {series.values.map((value, at) => {
           if (value === null) return null
-          const label = describe(series.name, at, value), width = Math.min(32, 500 / block.labels.length / Math.max(1, shown.length))
+          const label = describe(series.name, at, value), bar = Math.min(32, step * .86 / shown.length)
           const interaction = { tabIndex: 0, 'aria-label': label, onFocus: () => setPoint(label), onBlur: () => setPoint(undefined), onMouseOver: () => setPoint(label) }
-          return block.chart_type === 'bar' ? <rect key={at} x={x(at) + (slot - shown.length / 2) * width} y={Math.min(y(0), y(value))} width={width * .9} height={Math.max(1, Math.abs(y(value) - y(0)))} {...interaction}><title>{label}</title></rect>
+          return block.chart_type === 'bar' ? <rect key={at} x={x(at) + (slot - shown.length / 2) * bar} y={Math.min(y(0), y(value))} width={bar * .9} height={Math.max(1, Math.abs(y(value) - y(0)))} {...interaction}><title>{label}</title></rect>
             : <circle key={at} cx={x(at)} cy={y(value)} r="4" {...interaction}><title>{label}</title></circle>
         })}
       </g>)}

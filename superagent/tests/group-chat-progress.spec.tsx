@@ -122,6 +122,40 @@ it('shows one real session action per startup, preserving the custom dispatch an
   expect(document.querySelector('.fc-message-preview')?.textContent).toContain('实际原生回执')
 })
 
+it('retains first-event order and the highest revision when an input, a stream and its replay share a timestamp', async () => {
+  const reply = { id: 'a', input_id: 'root', seq: 1, agent_id: 'orchestrator', created_at: at(2), text: '开', revision: 1, state: 'streaming' }
+  const question = { id: 'question', actor: 'local-owner', text: '再问', state: 'running', created_at: at(2) }
+  events = [event(1, 'assistant.message', reply, 2),
+    event(2, 'conversation.running', question, 2),
+    event(3, 'assistant.message', { ...reply, state: 'completed', revision: 2, text: '开始检查', blocks: [{ type: 'markdown', text: '**已开始**' }] }, 2),
+    event(4, 'conversation.replied', { ...question, state: 'replied', reply: '答复' }, 2),
+    event(5, 'assistant.message', reply, 3)]
+  await task()
+  expect(rows().map(row => row.dataset.messageKey)).toEqual(['assistant:a', 'message:question', 'message-reply:question'])
+  expect(rows()[0]!.textContent).toContain('开始检查')
+  expect(rows()[0]!.querySelector('.fc-message-body strong')?.textContent).toBe('已开始')
+})
+
+it('renders native Markdown and code once per message identity across repeated delivery without collapsing equal replies', async () => {
+  const text = '**进展**\n\n```json\n{"action":"resume"}\n```'
+  const first = { ...worker(1), ...broadcast(text), kind: 'native_message', state: 'completed' }
+  events = [event(1, 'collaboration.progress', first),
+    event(2, 'collaboration.progress', { ...first, message_id: 'independent' }),
+    event(3, 'collaboration.progress', { ...first, ...worker(2) })]
+  await task()
+  expect(rows()).toHaveLength(3)
+  const original = rows()[0]!
+  events.push(event(4, 'collaboration.progress', first))
+  await refresh()
+  expect(rows()).toHaveLength(3)
+  expect(rows()[0]).toBe(original)
+  for (const row of rows()) {
+    expect(row.querySelector('.fc-message-body strong')?.textContent).toBe('进展')
+    expect(row.querySelector('.fc-message-body code')?.textContent).toContain('{"action":"resume"}')
+    expect(row.querySelector('.fc-copy-reply')).toBeTruthy()
+  }
+})
+
 it('keeps parallel workers, repeated greetings and proactive messages in separate original bubbles after the report', async () => {
   const a = { ...worker(11), agent_id: 'analyst', agent_name: '遥奈', role: 'analyst' }
   const b = { ...worker(12), agent_name: '琴纱月', step_title: '实现G1归属与答疑闭环' }

@@ -7,6 +7,11 @@ import { usePanel, mount, remount, settle, all, click, type, text, field } from 
 import { server, found } from './fixtures/panel-server.ts'
 
 usePanel()
+it.each([['POST', 'projects/fixture/git/preview'], ['PUT', 'projects/fixture/git']])('routes %s %s to the isolated project fixture', async (method, path) => {
+  const response = await fetch('/orchestrator/api/' + path, { method, body: JSON.stringify({}) })
+  expect(response.status).toBe(400)
+  expect(JSON.parse(await response.text())).toEqual({ error: 'Use the cluster integration fixture' })
+})
 it('states why a filtered search result has no Thread instead of opening an empty one', async () => {
   server.search = { items: [found('e9', '2026-09-20T00:00:00Z', { source: 'github', actor: { source: 'github', id: 'someone' },
     preview: 'issue text', threads: ['github:7'],

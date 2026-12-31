@@ -14,6 +14,7 @@ function snapshot() {
     secrets: existsSync('.env.local') ? hash(readFileSync('.env.local')) : null }
 }
 async function idle() {
+  assert.ok(!db.prepare("SELECT 1 FROM kv WHERE (key='schema' AND CAST(value AS INTEGER)>16) OR key GLOB 'resource-lease:*' AND json_extract(value,'$.state') IS NOT 'released' LIMIT 1").get(), 'Resource leases remain active or require review')
   const groups = db.prepare('SELECT value FROM cluster_task_group').all().map(row => JSON.parse(row.value))
   assert(!groups.some(group => ['running', 'delivering', 'cancelling'].includes(group.stage) || ['queued', 'running'].includes(group.planning?.state)), 'Task execution or planning is active')
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM effect').get().n, 0, 'Effects are pending')

@@ -1,6 +1,8 @@
 /** Programmatic file observations, independent of model reports and formal delivery artifacts. */
 import { createHash } from 'node:crypto'
-import { closeSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, watch, type FSWatcher } from 'node:fs'
+import { closeSync, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync, watch, type FSWatcher } from 'node:fs'
+import { loadGitignore } from './project-ignore.ts'
+import { workspaceSelection } from './workspace-inputs.ts'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import type { Store } from '../app/store.ts'
 import type { NativeSession } from '../executor/adapters/native-session.ts'
@@ -44,7 +46,7 @@ const snapshotKey = (id: string, reply: string) => snapshots + id + ':' + encode
 const ignored = /^(?:\.git|\.env(?:\..*)?|\.ssh|\.aws|\.codex|\.agents|\.npmrc|\.pypirc|node_modules|\.pnpm-store|\.local-cluster|\.venv|venv|__pycache__)$/i
 // Large generated trees are observed through native file-tool paths instead of recursive enumeration.
 const generated = /^(?:\.cache|\.artifacts|\.next|\.nuxt|dist|build|out|lib|target|coverage|vendor)$/i
-const MAX_FILES = 2500, MAX_TRACKED = 256, TEXT_DIFF_LIMIT = 65536, GITIGNORE_MAX_BYTES = 256 * 1024
+const MAX_FILES = 2500, MAX_TRACKED = 256, TEXT_DIFF_LIMIT = 65536
 const inside = (root: string, path: string) => { const part = relative(root, path); return part !== '..' && !part.startsWith('..' + (process.platform === 'win32' ? '\\' : '/')) && !isAbsolute(part) }
 const READONLY_TOOLS = new Set([
   'read', 'readfile', 'viewfile', 'viewfileoutline', 'viewcodeitem', 'glob', 'grep', 'grepsearch',
@@ -85,72 +87,6 @@ function isMutationEvent(type: string, data: Record<string, unknown>): boolean {
   return false
 }
 
-function globBody(pattern: string): string {
-  let out = ''
-  for (let i = 0; i < pattern.length; i++) {
-    const ch = pattern[i]!
-    if (ch === '\\' && i + 1 < pattern.length) {
-      out += pattern[++i]!.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    } else if (ch === '*') {
-      if (pattern[i + 1] === '*') {
-        const before = i === 0 || pattern[i - 1] === '/'
-        const after = i + 2 === pattern.length || pattern[i + 2] === '/'
-        if (before && after && pattern[i + 2] === '/') { out += '(?:.*/)?'; i += 2 }
-        else { out += '.*'; i += 1 }
-      } else out += '[^/]*'
-    } else if (ch === '?') {
-      out += '[^/]'
-    } else if (ch === '[') {
-      let end = i + 1
-      if (end < pattern.length && (pattern[end] === '!' || pattern[end] === '^')) end++
-      if (end < pattern.length && pattern[end] === ']') end++
-      while (end < pattern.length && pattern[end] !== ']') end++
-      if (end < pattern.length) {
-        const inner = pattern.slice(i + 1, end)
-        out += '[' + (inner.startsWith('!') ? '^' + inner.slice(1) : inner) + ']'
-        i = end
-      } else out += '\\['
-    } else {
-      out += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    }
-  }
-  return out
-}
-
-function loadGitignore(root: string): (relPath: string, isDir: boolean) => boolean {
-  const rules: { regex: RegExp; negated: boolean; dirOnly: boolean }[] = []
-  try {
-    const file = join(root, '.gitignore')
-    const stat = lstatSync(file)
-    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > GITIGNORE_MAX_BYTES) return () => false
-    const flags = process.platform === 'win32' ? 'i' : ''
-    for (const raw of readFileSync(file, 'utf8').split(/\r?\n/)) {
-      let line = raw.replace(/(?<!\\) +$/, '')
-      if (!line || line.startsWith('#')) continue
-      let negated = false
-      if (line.startsWith('!')) { negated = true; line = line.slice(1) }
-      else if (line.startsWith('\\#') || line.startsWith('\\!')) line = line.slice(1)
-      if (!line) continue
-      const dirOnly = line.endsWith('/')
-      if (dirOnly) line = line.replace(/\/+$/, '')
-      if (!line) continue
-      const leadingSlash = line.startsWith('/')
-      if (leadingSlash) line = line.slice(1)
-      const anchored = leadingSlash || line.includes('/')
-      const body = globBody(line)
-      rules.push({ regex: new RegExp((anchored ? '^' : '(?:^|/)') + body + '$', flags), negated, dirOnly })
-    }
-  } catch { /* No root .gitignore or unreadable; proceed with default ignore lists. */ }
-  if (!rules.length) return () => false
-  return (relPath: string, isDir: boolean) => {
-    let matched = false
-    for (const rule of rules) {
-      if (rule.dirOnly && !isDir) continue
-      if (rule.regex.test(relPath)) matched = !rule.negated
-    }
-    return matched
-  }
-}
 function ownerOf(store: Store, id: string): string | undefined {
   const task = store.cluster.groups.get(id)
   if (task && !task.deleted_at) return task.owner
@@ -253,7 +189,8 @@ function difference(kind: 'added' | 'modified' | 'deleted', path: string, before
 }
 
 /** Observe only the selected project; never initialize Git or read credential trees or aliases. */
-export function observeFileChanges(store: Store, id: string, owner: string, session: Pick<NativeSession, 'directory' | 'environment'>,
+export function observeFileChanges(store: Store, id: string, owner: string,
+  session: Pick<NativeSession, 'directory' | 'environment' | 'direct_workspace' | 'resourcePaths'> & { inputPaths?: string[]; observedPaths?: string[] },
   ignore_paths: ReadonlySet<string> = new Set(), verify = false): { event(type: string, data: Record<string, unknown>): void; finish(): FileChangeSummary | undefined } {
   const noop = { event() {}, finish(): undefined { return undefined } }
   if (!verify && session.environment?.kind === 'docker') return noop
@@ -277,7 +214,14 @@ export function observeFileChanges(store: Store, id: string, owner: string, sess
   }
   const internal = (path: string) => [database, database + '-wal', database + '-shm'].some(file => relative(file, resolve(root, path)) === '')
   const gitignored = loadGitignore(root)
-  const safePath = (relPath: string): string | undefined => {
+  const include = !verify && !session.direct_workspace && session.inputPaths ? workspaceSelection(session.inputPaths) : undefined
+  // On the source tree a broad grant does not imply that every historical
+  // artifact belongs to this attempt. Observe specific outputs, verification
+  // inputs and live tool paths. A command with no file events may be partial.
+  const targets = session.direct_workspace
+    ? new Set([...(session.resourcePaths ?? []), ...(session.observedPaths ?? [])].filter(path => path !== '.'))
+    : undefined
+  const safePath = (relPath: string, missing?: () => void): string | undefined => {
     try {
       if (!relPath || internal(relPath) || realpathSync(root) !== root) return
       const parts = relPath.replaceAll('\\', '/').split('/').filter(Boolean)
@@ -285,7 +229,9 @@ export function observeFileChanges(store: Store, id: string, owner: string, sess
       let current = root
       for (const part of parts) {
         current = resolve(current, part)
-        if (lstatSync(current).isSymbolicLink()) return
+        const stat = lstatSync(current, { throwIfNoEntry: false })
+        if (!stat) { missing?.(); return }
+        if (stat.isSymbolicLink()) return
       }
       const actual = realpathSync(current)
       if (!inside(root, actual) || canonical(actual) !== canonical(current)) return
@@ -345,8 +291,9 @@ export function observeFileChanges(store: Store, id: string, owner: string, sess
         if (entry.isSymbolicLink() || ignored.test(entry.name)) continue
         const full = resolve(directory, entry.name)
         if (scratch(full)) continue
-        if (!verify && ++count > MAX_FILES) { limited = true; return }
         const path = relative(root, full).replaceAll('\\', '/')
+        if (include && !include(path)) continue
+        if (!verify && ++count > MAX_FILES) { limited = true; return }
         if (internal(path)) continue
         if (entry.isDirectory()) {
           if (!generated.test(entry.name) && !gitignored(path, true)) walk(full)
@@ -360,7 +307,28 @@ export function observeFileChanges(store: Store, id: string, owner: string, sess
         } catch { unknown.add(path); markUnreadable(path) }
       }
     }
-    walk(root)
+    if (!targets) walk(root)
+    else for (const target of targets) {
+      let path: string
+      try { path = normalizeFilePath(target) } catch { markUnreadable(target); continue }
+      if (scratch(path) || internal(path)) continue
+      let missing = false
+      const actual = safePath(path, () => { missing = true })
+      if (!actual) {
+        // A future output has no pre-image. A link or inaccessible object
+        // must never be interpreted as a verified absence.
+        if (missing) continue
+        unknown.add(path); markUnreadable(path); continue
+      }
+      try {
+        if (lstatSync(actual).isDirectory()) walk(actual)
+        else {
+          const meta = statMeta(path)
+          if (meta) files.set(path, meta)
+          else { unknown.add(path); markUnreadable(path) }
+        }
+      } catch { unknown.add(path); markUnreadable(path) }
+    }
     return { files, unknown }
   }
   const before = scanMeta()
@@ -381,11 +349,11 @@ export function observeFileChanges(store: Store, id: string, owner: string, sess
       for (const value of paths) {
         if (typeof value !== 'string' || !inside(root, resolve(root, value))) continue
         const path = relative(root, resolve(root, value)).replaceAll('\\', '/')
-        if (!path || scratch(path) || path.split('/').some(part => ignored.test(part)) || hints.has(path)) continue
+        if (!path || include && !include(path) || scratch(path) || path.split('/').some(part => ignored.test(part)) || hints.has(path)) continue
         if (hints.size >= MAX_TRACKED) { limited = true; break }
         hints.add(path)
         // Capture pre-execution version on demand so edited/deleted files still produce exact diffs.
-        if (['item/started', 'native.tool', 'tool.call'].includes(type)) {
+        if (['item/started', 'native.tool', 'tool.call'].includes(type) || targets && type === 'tool.approval') {
           if (!before.files.has(path)) {
             const meta = statMeta(path)
             if (meta) before.files.set(path, meta)
@@ -401,11 +369,12 @@ export function observeFileChanges(store: Store, id: string, owner: string, sess
       if (finished) return completed
       finished = true
       if (ownerOf(store, id) !== owner) return
-      if (!verify && sawLifecycle && !sawMutation) {
+      if (!verify && !targets?.size && sawLifecycle && !sawMutation) {
         completed = { scope_id: id, files: [], partial: false, updated_at: new Date().toISOString() }
         return completed
       }
       const after = scanMeta()
+      if (!verify && targets && !targets.size && !hints.size) limited = true
       for (const path of hints) {
         if (after.files.has(path)) continue
         const meta = statMeta(path)
@@ -460,6 +429,13 @@ export function observeDeliveryFiles(store: Store) {
   const watchers = new Map<string, FSWatcher>(), pending = new Map<string, ReturnType<typeof setTimeout>>()
   let closed = false
   const delivery = new TaskDelivery(store, () => new Date().toISOString())
+  // A committed manifest clears the marker in the very same transaction.
+  // On a cold start no live caller owns an outstanding review. Do not replay it.
+  for (const row of store.db.prepare(`SELECT key, value ->> '$.pending_decision.decision.turn_id' turn
+      FROM kv WHERE key GLOB 'cluster-delivery:*' AND value -> '$.pending_decision' IS NOT NULL`).all()) {
+    const group = store.cluster.groups.get(String(row.key).slice('cluster-delivery:'.length))
+    if (group && row.turn) delivery.clearPendingDecision(group, String(row.turn))
+  }
   const sync = () => {
     if (closed) return
     const roots = new Set<string>()

@@ -342,7 +342,7 @@ it.each([project_id, undefined])('promotes a legacy team request once without pa
   })
   host = clusterHost({ run })
   const upload = await post('attachments', { name: 'goal.txt', data: Buffer.from('project requirements').toString('base64') })
-  const { body } = await post('conversations', { project_id, text: '完成项目', mode: 'chat', attachment_ids: [upload.body.id], network_access: false })
+  const { body } = await post('conversations', { project_id, text: '完成项目', mode: 'chat', attachment_ids: [upload.body.id], network_access: false, permission_mode: 'auto' })
   const message = () => host.orchestrator.conversations.page(body.conversation.id, owner).messages[0]!
   if (!project_id) {
     await vi.waitFor(() => expect(message().team_requested).toBe(true))
@@ -356,6 +356,7 @@ it.each([project_id, undefined])('promotes a legacy team request once without pa
   expect(host.store.cluster.groups.list()).toHaveLength(1)
   const task = host.store.cluster.groups.list()[0]!
   expect(task.goal).toBe('完成项目')
+  expect(task.permission_mode).toBe(project_id ? 'auto' : 'ask')
   expect(task.planning?.attachment_ids).toEqual([upload.body.id])
   expect(task.network_access).toBe(false)
   expect(task.grant_id).toBeUndefined()

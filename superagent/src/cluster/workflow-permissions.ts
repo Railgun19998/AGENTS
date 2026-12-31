@@ -3,9 +3,9 @@ import { z } from 'zod'
 export const PermissionModeSchema = z.enum(['ask', 'auto', 'full'])
 export type PermissionMode = z.infer<typeof PermissionModeSchema>
 export const PERMISSION_MODES = [
-  { id: 'ask', label: '请求批准', description: '在工作区内操作，工具默认可联网；编辑外部文件等超出执行范围的操作时请求批准。' },
-  { id: 'auto', label: '帮我批准', description: '保留工作区沙箱，由风险审查处理请求；需要人工处理时在群聊提示。' },
-  { id: 'full', label: '完全访问权限', description: '不限制文件访问和网络，不再请求操作批准；仍受系统及所选执行环境限制。' },
+  { id: 'ask', label: '请求批准', description: '需要授权的操作逐次交给你决定。' },
+  { id: 'auto', label: '帮我批准', description: '项目文件夹或获准工作树内的操作自动批准。涉及外部文件或无法确认范围时，由你决定。' },
+  { id: 'full', label: '完全访问权限', description: '所有可用操作直接批准，包括访问项目外文件。任务类型和运行环境限制仍然有效。' },
 ] as const
 export const permissionMode = (value?: PermissionMode): PermissionMode => value ?? 'ask'
 export const permissionLabel = (value?: PermissionMode): string => PERMISSION_MODES.find(item => item.id === permissionMode(value))!.label

@@ -1,5 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { outputParser, VisibleOutputParser, visibleReasoner, type VisibleMessageAction } from '../src/executor/adapters/visible-output.ts'
+import { outputParser, visibleText, VisibleOutputParser, visibleReasoner, type VisibleMessageAction } from '../src/executor/adapters/visible-output.ts'
+import { taskSteering } from '../src/cluster/steering.ts'
+import type { ReasoningConfiguration } from '../src/cluster/configuration-model.ts'
 import { createVisibleRun, assistantMessages, getOutputInput, recoverAssistantMessages, recordAssistantFinal } from '../src/cluster/assistant-messages.ts'
 import { clusterHost } from './fixtures/cluster.ts'
 import { saveConversationMessage } from '../src/cluster/conversation-store.ts'
@@ -9,6 +11,99 @@ let host: ReturnType<typeof clusterHost>
 afterEach(() => { host?.close(); host = undefined! })
 const action = (id = 'hello', input = 'root'): VisibleMessageAction => ({ action: 'emit_user_message', id, reply_to_input_id: input, text: '你好。', completes_input: true })
 const frame = (value: VisibleMessageAction) => '<agents-message>' + JSON.stringify(value) + '</agents-message>'
+it('passes plain text through the steering and adapter boundaries without interpreting examples or asking for another turn', async () => {
+  host = clusterHost(); host.orchestrator.close()
+  const scope = host.orchestrator.conversations.create({}, { actor: 'local-owner', idempotency_key: 'plain' }).conversation.id
+  const example = frame(action()) + '\n' + JSON.stringify({ control: { action: 'resume' } })
+  const emit = vi.fn()
+  const config: ReasoningConfiguration = { input_id: 'root', output_mode: 'text', visible_output: { input_id: 'root', emit },
+    runtime: { version: 1, path: '', model: '', api_key_env: '' },
+    agent: { id: 'orchestrator', role: 'orchestrator', runtime: 'provider_api', enabled: true, version: 1,
+      model: '', name: '总控', description: '', agent_md: '', skills: [], prompts: [] } }
+  const schema = { type: 'string', minLength: 1 }
+  const adapter = vi.fn<Reasoner['run']>(async (_role, input, format, _signal, configuration) => {
+    expect(input).toBe('{"goal":"show an example"}')
+    expect(format).toBe(schema)
+    expect(configuration?.context_protocol ?? '').not.toMatch(/emit_user_message|agents-message|最终.*JSON/)
+    expect(configuration?.visible_output).toBeUndefined()
+    return { output: example, thread_id: 'thread', turn_id: 'turn' }
+  })
+  expect(visibleText(example, config)).toBe(example)
+  const args: Parameters<Reasoner['run']> = ['orchestrator', '{"goal":"show an example"}', schema, new AbortController().signal, config]
+  expect((await visibleReasoner({ run: adapter }).run(...args)).output).toBe(example)
+  const result = await taskSteering(host.store).run(scope, { agent_id: 'orchestrator', label: '总控', runtime: 'provider_api' }, () => {}, { run: adapter }, args)
+  expect(result.output).toBe(example)
+  expect(emit).not.toHaveBeenCalled()
+  expect(adapter).toHaveBeenCalledTimes(2)
+})
+it('retains indentation and message identity across interleaved revisions and stops accepting events after recovery', () => {
+  host = clusterHost(); host.orchestrator.close()
+  const store = host.store, scope = 'interleaved'
+  const run = createVisibleRun(store, scope, 'root', 'orchestrator', new AbortController().signal, () => {})
+  const first = { ...action('a'), state: 'streaming' as const, text: '    first\n', completes_input: false }
+  run.context.emit(first, { thread_id: 'thread', message_id: 'one' })
+  run.context.emit({ ...first, id: 'b' }, { thread_id: 'thread', message_id: 'two' })
+  run.context.emit({ ...first, revision: 1, state: 'completed', text: '    first\n    second\n' })
+  run.context.emit(first)
+  expect(assistantMessages(store, scope).map(({ text, state, native_message_id }) => [text, state, native_message_id]))
+    .toEqual([['    first\n    second\n', 'completed', 'one'], ['    first\n', 'streaming', 'two']])
+  recoverAssistantMessages(store)
+  expect(() => run.context.emit(action('late'))).toThrow()
+  expect(assistantMessages(store, scope).map(item => item.state)).toEqual(['completed', 'interrupted'])
+  expect(getOutputInput(store, scope, 'root')?.state).toBe('unknown')
+})
+it('keeps a delivered plain-text interjection inert and never sends it again for a missing legacy reply marker', async () => {
+  const release = Promise.withResolvers<void>()
+  const steer = vi.fn(async (_input: string) => ({ state: 'delivered' as const, code: 'runtime_accepted', message: 'accepted' }))
+  const run = vi.fn<Reasoner['run']>(async (_role, _input, _schema, _signal, _config, _session, observe) => {
+    observe?.({ thread_id: 'native', turn_id: 'turn', delivery: 'next_step', steer })
+    await release.promise
+    return { thread_id: 'native', turn_id: 'turn', output: '收到。' }
+  })
+  host = clusterHost({ supportsSteering: true, run,
+    capabilities: { text: true, host_tools: true, intermediate: 'explicit', attribution: 'explicit', streaming: false, steer: 'next_step' } })
+  const identity = () => ({ actor: 'local-owner', idempotency_key: crypto.randomUUID() })
+  const chats = host.orchestrator.conversations
+  const scope = chats.start({ text: '原问题' }, identity()).conversation.id
+  const page = () => chats.page(scope, 'local-owner')
+  try {
+    await vi.waitFor(() => expect(page().guidance?.targets[0]?.available).toBe(true))
+    const text = '解释示例 ' + frame(action())
+    chats.send(scope, { text, delivery: 'steer' }, identity())
+    await vi.waitFor(() => expect(page().messages[1]?.steering?.state).toBe('delivered'))
+    expect(steer.mock.calls[0]?.[0]).toBe(text)
+  } finally { release.resolve() }
+  await vi.waitFor(() => expect(page().messages[0]?.state).toBe('replied'))
+  expect(page().messages[1]?.state).toBe('steered')
+  expect(steer).toHaveBeenCalledOnce()
+  expect(run).toHaveBeenCalledOnce()
+})
+it('accepts newer revisions from a strict-schema runtime without creating duplicate rows', async () => {
+  host = clusterHost(); host.orchestrator.close()
+  const signal = new AbortController().signal
+  const run = createVisibleRun(host.store, 'scope', 'root', 'orchestrator', signal, () => {})
+  const config: ReasoningConfiguration = { input_id: 'root', output_mode: 'legacy', visible_output: run.context,
+    runtime: { version: 1, path: '', model: '', api_key_env: '' },
+    agent: { id: 'orchestrator', role: 'orchestrator', runtime: 'provider_api', enabled: true, version: 1,
+      model: '', name: '总控', description: '', agent_md: '', skills: [], prompts: [] } }
+  const outputs = [{ ...action(), text: '你', state: 'streaming' }, { ...action(), revision: 1 }, { reply: '完成' }]
+  const adapter = visibleReasoner({ async run() {
+    return { thread_id: 't', turn_id: String(outputs.length), output: { response: outputs.shift() } }
+  } })
+  const result = await adapter.run('orchestrator', '{}', { type: 'object' }, signal, config)
+  run.finish('ended')
+  expect(result.output).toEqual({ reply: '完成' })
+  expect(assistantMessages(host.store, 'scope')).toMatchObject([{ text: '你好。', state: 'completed', revision: 2 }])
+})
+it('interrupts unfinished sibling streams when an explicit reply closes their input', () => {
+  host = clusterHost(); host.orchestrator.close()
+  const run = createVisibleRun(host.store, 'scope', 'root', 'orchestrator', new AbortController().signal, () => {})
+  run.context.emit({ ...action('old'), state: 'streaming', completes_input: false })
+  run.context.emit(action('new'))
+  run.finish('ended')
+  expect(getOutputInput(host.store, 'scope', 'root')?.state).toBe('answered')
+  expect(assistantMessages(host.store, 'scope').map(item => item.state)).toEqual(['interrupted', 'completed'])
+})
 it('preserves protocol tags and complete frame examples inside final JSON strings at every chunk boundary', () => {
   const report = JSON.stringify({ response: { title: '解析复现', reply: '`<agents-message>` 中间消息帧与最终 JSON 分离正常。\n示例：' + frame(action()) + '\n结束标记：</agents-message>' } })
   for (let split = 0; split <= report.length; split++) {

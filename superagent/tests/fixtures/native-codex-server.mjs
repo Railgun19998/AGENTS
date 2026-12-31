@@ -35,6 +35,43 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (scenario.startsWith('steer')) appendFileSync(`${process.cwd()}/protocol.jsonl`, JSON.stringify({ pid: process.pid, id, method, params, result }) + '\n')
   if (method === 'initialize') send({ id, result: {} })
   if (method === 'model/list') send({ id, result: { data: [{ model: 'fixture', isDefault: true, inputModalities: ['text', 'image'] }] } })
+  // Both chat routes use host-owned workspace reservations. Codex implicitly
+  // includes cwd in workspaceWrite and may omit it from the returned roots.
+  if (scenario === 'long-chat' || scenario === 'long-chat-text') {
+    const flags = ['features.hooks=false', 'features.apps=false', 'features.plugins=false', 'features.remote_plugin=false',
+      'features.multi_agent=false', 'notify=[]', ...process.platform === 'win32' ? ['windows.sandbox=unelevated'] : []]
+    const noRoots = roots => Array.isArray(roots) && roots.length === 0
+    if (method === 'config/read') {
+      if (params.cwd !== process.cwd() || !flags.every(flag => process.argv.includes(flag))) process.exit(47)
+      const windows = { sandbox: 'unelevated' }
+      send({ id, result: { config: { windows, mcp_servers: { original: {} }, plugins: { original: {} } },
+        ...params.includeLayers ? { layers: [{ name: { type: 'sessionFlags' }, config: { windows } }] } : {} } })
+      return
+    }
+    if (method === 'thread/start' || method === 'thread/resume') {
+      const cfg = params.config, scope = cfg?.sandbox_workspace_write
+      if (params.cwd !== process.cwd() || params.sandbox !== 'read-only' || params.approvalPolicy !== 'never' ||
+          params.approvalsReviewer !== 'user' || params.ephemeral || params.baseInstructions ||
+          (scenario === 'long-chat-text' ? !params.developerInstructions?.includes('本轮明确开放的宿主工具') ||
+            !params.dynamicTools?.some(tool => tool.name === 'agents_skills') ||
+            params.dynamicTools.some(tool => ['agents_display', 'agents_install_skill', 'agents_uninstall_skill'].includes(tool.name))
+            : !params.developerInstructions?.includes('原生工具')) ||
+          cfg?.features?.shell_tool === false || cfg?.features?.apply_patch_freeform === false || cfg?.web_search !== 'disabled' ||
+          cfg?.features?.apps !== false || cfg?.features?.hooks !== false || cfg?.features?.multi_agent !== false ||
+          cfg?.mcp_servers?.original?.enabled !== false || cfg?.plugins?.original?.enabled !== false ||
+          !noRoots(scope?.writable_roots) || scope.network_access !== false || scope.exclude_tmpdir_env_var !== true ||
+          scope.exclude_slash_tmp !== true) process.exit(48)
+      directory = params.cwd
+      send({ id, result: { thread: { id: 'native-thread' }, cwd: directory, approvalPolicy: 'never', approvalsReviewer: 'user',
+        sandbox: { type: 'readOnly', networkAccess: false } } })
+      return
+    }
+    if (method === 'turn/start') {
+      const policy = params.sandboxPolicy
+      if (!directory || params.cwd !== directory || params.approvalPolicy !== 'never' || policy?.type !== 'readOnly' ||
+          policy.writableRoots !== undefined || policy.networkAccess !== false) process.exit(49)
+    }
+  }
   if (method === 'config/read') send({ id, result: { config: { mcp_servers: { original: {} }, plugins: { original: {} } } } })
   if (method === 'thread/start' || method === 'thread/resume') {
     if (method === 'thread/resume' && scenario === 'missing-thread') {
@@ -44,11 +81,10 @@ createInterface({ input: process.stdin }).on('line', line => {
     directory = params.cwd
     if (scenario === 'single-agent' && (params.config?.features?.multi_agent !== false || params.config.mcp_servers || params.config.plugins || params.config.web_search === 'disabled')) process.exit(35)
     if (permissionScenario) {
-      const full = scenario === 'permission-full', auto = scenario.startsWith('permission-auto')
-      if (params.sandbox !== (full ? 'danger-full-access' : 'workspace-write') || params.approvalPolicy !== (full ? 'never' : 'on-request') || params.approvalsReviewer !== (auto ? 'auto_review' : 'user')) { send({ id, error: { code: -32003 } }); return }
+      if (params.sandbox !== 'workspace-write' || params.approvalPolicy !== 'on-request' || params.approvalsReviewer !== 'user') { send({ id, error: { code: -32003 } }); return }
       send({ id, result: { thread: { id: 'native-thread' }, approvalPolicy: params.approvalPolicy,
-        approvalsReviewer: scenario === 'permission-auto-unsupported' ? 'user' : params.approvalsReviewer,
-        sandbox: { type: full ? 'dangerFullAccess' : 'workspaceWrite' } } }); return
+        approvalsReviewer: scenario === 'permission-auto-unsupported' ? 'auto_review' : params.approvalsReviewer,
+        sandbox: { type: 'workspaceWrite' } } }); return
     }
     answer = scenario === 'native-input' && params.config?.features?.hooks === false
     if (answer && (params.config.features.apply_patch_freeform !== false || params.config.web_search !== 'disabled' ||
@@ -63,12 +99,13 @@ createInterface({ input: process.stdin }).on('line', line => {
     responseEnvelope = !!params.outputSchema?.properties?.response
     const response = params.outputSchema?.properties?.response
     const report = response?.anyOf?.find(branch => branch.properties?.blocks) ?? response ?? params.outputSchema
-    if (scenario === 'long-chat') {
-      if (report?.properties?.reply?.type !== 'string' || !report.required.includes('reply')) process.exit(36)
+    if (scenario === 'long-chat' || scenario === 'long-chat-text') {
+      const plain = scenario === 'long-chat-text'
+      if (plain ? params.outputSchema != null : report?.properties?.reply?.type !== 'string' || !report.required.includes('reply')) process.exit(36)
       const answer = { response: { title: '长回复', reply: '中文🙂'.repeat(11000) + '末尾', blocks: null } }
       send({ id, result: { turn: { id: 'native-turn' } } })
       send({ method: 'turn/completed', params: { threadId: 'native-thread', turn: { id: 'native-turn', status: 'completed',
-        items: [{ id: 'reply', type: 'agentMessage', phase: 'final_answer', text: JSON.stringify(answer) }] } } })
+        items: [{ id: 'reply', type: 'agentMessage', phase: 'final_answer', text: plain ? answer.response.reply : JSON.stringify(answer) }] } } })
       return
     }
     if (workerSchema && (!strictSchema(params.outputSchema) || !report.properties.blocks.anyOf?.some(item => item.type === 'null'))) process.exit(36)
@@ -76,8 +113,8 @@ createInterface({ input: process.stdin }).on('line', line => {
       const output = params.outputSchema.properties.response
       if (!output.required.includes('blocks') || !output.properties.blocks.anyOf.some(item => item.type === 'null') || JSON.stringify(output).includes('"oneOf"')) process.exit(36)
     }
-    if (permissionScenario && params.approvalsReviewer !== (scenario.startsWith('permission-auto') ? 'auto_review' : 'user')) { send({ id, error: { code: -32004 } }); return }
-    if (params.sandboxPolicy.type === 'workspaceWrite' && (params.sandboxPolicy.writableRoots[0] !== directory || params.sandboxPolicy.networkAccess !== ['online', 'single-agent', 'single-agent-schema'].includes(scenario))) { send({ id, error: { code: -32002 } }); return }
+    if (permissionScenario && params.approvalsReviewer !== 'user') { send({ id, error: { code: -32004 } }); return }
+    if (params.sandboxPolicy.type === 'workspaceWrite' && (params.sandboxPolicy.writableRoots[0] !== directory || params.sandboxPolicy.networkAccess !== ['online', 'single-agent', 'single-agent-schema', 'permission-full'].includes(scenario))) { send({ id, error: { code: -32002 } }); return }
     send({ id, result: { turn: { id: 'native-turn' } } })
     if (attachmentEnvelope) { finish(); return }
     if (scenario === 'peer-standalone') {

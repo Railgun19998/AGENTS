@@ -230,7 +230,7 @@ rl.createInterface({input:process.stdin}).on('line',line=>{
      require('node:fs').writeFileSync('overlap','thread/resume');
      send({id,error:{code:-32600,message:'synthetic peer still owns thread'}});return
    }
-   model++;send({id,result:{thread:{id:thread},serviceTier:tier,sandbox:{type:'workspaceWrite'},approvalPolicy:'on-request',approvalsReviewer:'auto_review'}});return
+   model++;send({id,result:{thread:{id:thread},serviceTier:tier,sandbox:{type:'workspaceWrite'},approvalPolicy:'on-request',approvalsReviewer:params.approvalsReviewer}});return
  }
  if(method==='turn/start'){
    if(params.serviceTier!==tier)process.exit(73);
@@ -447,6 +447,55 @@ it('attaches only a valid prior owner to a pre-spawn conflict and keeps it out o
   expect(conflict({ pid: process.pid })).toBeUndefined()
   expect(create).not.toHaveBeenCalled()
   expect(pool.hasNativeOwner('codex_app_server', 'thread')).toBe(false)
+})
+
+it.each([false, true])('attributes failed same-host cleanup only before spawn and while the exact inner owner matches (resumed=%s)', async resumed => {
+  const { pool, store } = host('codex')
+  const runtime = 'codex_app_server', identity = runtime + ':binding', thread = 'held', key = nativeOwnerKey(runtime, thread)
+  const warning = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  const create = vi.fn(() => ({ healthy: () => true, close: async () => {} }))
+  const lease = pool.acquire('worker', identity, resumed ? thread : undefined, () => ({
+    child: { pid: 121 }, recoveryPid: undefined, wrappedRecoveryPid: () => process.pid,
+    healthy: () => true, close: async () => { throw new Error('private close error') },
+  }))
+  lease.confirm(thread)
+  const original = store.get<{ pid: number; token: string; instance: string }>(key)!
+  const expected = { key, token: original.token, pid: process.pid }
+  const conflict = async (operation: () => unknown) => {
+    try { await operation() }
+    catch (error) {
+      expect(error).toBeInstanceOf(NativeExitUnconfirmed)
+      expect(String(error) + JSON.stringify(error)).not.toContain(original.token)
+      return (error as NativeExitUnconfirmed).priorOwner
+    }
+    throw new Error('Expected an ownership conflict')
+  }
+  const retry = () => pool.retiring('worker', thread, identity)
+  const acquire = () => pool.acquire('worker', identity, thread, create)
+  try {
+    await lease.release(thread)
+    const closing = conflict(() => pool.release('worker'))
+    expect(await conflict(retry)).toEqual(expected)
+    expect(await closing).toBeUndefined()
+    expect(await conflict(retry)).toEqual(expected)
+    expect(await conflict(acquire)).toEqual(expected)
+    expect(pool.exitPending(runtime, thread)).toBe(true)
+    expect(create).not.toHaveBeenCalled()
+    const spawned = pool.acquire('other', identity, undefined, create)
+    expect(await conflict(() => spawned.confirm(thread))).toBeUndefined()
+    await spawned.release()
+    for (const replacement of [{ ...original, token: 'other' }, { ...original, instance: crypto.randomUUID() },
+      { ...original, pid: process.pid + 1 }, { ...original, pid: undefined }]) {
+      store.set(key, replacement)
+      expect(await conflict(retry)).toBeUndefined()
+      expect(await conflict(acquire)).toBeUndefined()
+    }
+    store.delete(key)
+    expect(await conflict(retry)).toBeUndefined()
+    expect(await conflict(acquire)).toBeUndefined()
+    expect(create).toHaveBeenCalledOnce()
+    expect(JSON.stringify(warning.mock.calls)).not.toContain(original.token)
+  } finally { warning.mockRestore() }
 })
 
 it('requires a confirmed process exit after reopening the same database and reclaims only the stale PID', async () => {

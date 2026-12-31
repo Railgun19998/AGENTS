@@ -64,7 +64,7 @@ it.each(['worker', 'master', ...process.platform === 'win32' ? ['conda' as const
     }
     expect(h.trace('session/new')).toHaveLength(1)
     expect(h.trace('session/load')).toEqual([{ method: 'session/load', session: 'original' }])
-    expect(h.trace('session/set_mode').map(row => row.mode)).toEqual(Array(2).fill(kind === 'master' ? 'plan' : 'auto'))
+    expect(h.trace('session/set_mode').map(row => row.mode)).toEqual(Array(2).fill(kind === 'master' ? 'plan' : 'default'))
     expect(h.trace('session/prompt')).toHaveLength(1)
     if (kind !== 'master') expect(h.submission.mock.calls.flat()).toEqual(['starting', 'sending', 'accepted'])
     expect(JSON.stringify([h.progress.mock.calls, h.event.mock.calls])).not.toContain('private.invalid')
@@ -150,7 +150,7 @@ it.each(['master', 'executor', 'verifier', ...process.platform === 'win32' ? ['c
     expect(h.trace('session/new')).toHaveLength(0)
     expect(h.trace('session/load').map(row => row.session)).toEqual(['original', 'original'])
     expect(h.trace('session/set_model').map(row => row.model)).toEqual(['synthetic', 'synthetic'])
-    expect(h.trace('session/set_mode').map(row => row.mode)).toEqual(Array(2).fill(kind === 'master' || kind === 'verifier' ? 'plan' : 'auto'))
+    expect(h.trace('session/set_mode').map(row => row.mode)).toEqual(Array(2).fill(kind === 'master' || kind === 'verifier' ? 'plan' : 'default'))
     expect(h.trace('session/prompt')).toEqual([{ method: 'session/prompt', session: 'original' }])
     expect(h.decisions()).toMatchObject([{ rpc_evidence: 'model_rejected', log_match: 'network', classification: 'network',
       prompt_sent: false, retry_count: 0, retry_delay_ms: 500, no_retry_reason: null }])

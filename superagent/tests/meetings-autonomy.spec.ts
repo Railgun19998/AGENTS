@@ -22,6 +22,8 @@ import { Orchestrator } from '../src/cluster/orchestrator.ts'
 import { Store } from '../src/app/store.ts'
 import { Engine } from '../src/core/engine.ts'
 import { AgyProfileError } from '../src/executor/adapters/agy-tool-policy.ts'
+import { AgyReasoner } from '../src/executor/adapters/agy-reasoner.ts'
+import { NativeCli } from '../src/executor/adapters/cli-native.ts'
 
 let host: ReturnType<typeof clusterHost> | undefined
 const tempDirs: string[] = []
@@ -213,12 +215,74 @@ describe('meeting autonomous speaking and termination', () => {
         finally { server.close() }
       })
     ` })
-    const { body } = await post('meetings', { project_id, text: '@规划 验证本地服务', permission_mode: mode })
+    const saved = await host.request('PUT', 'projects/' + project_id + '/permission', { expected_version: 0, permission_mode: mode },
+      { 'idempotency-key': 'set-project-mode' })
+    expect(saved.status).toBe(200)
+    const { body } = await post('meetings', { project_id, text: '@规划 验证本地服务', permission_mode: 'ask' })
+    if (mode === 'auto') {
+      await vi.waitFor(() => expect(get(body.id).check?.state).toBe('pending'))
+      const current = get(body.id)
+      expect(current.check).toMatchObject({ command: 'node service.cjs' })
+      expect((await post('meetings/' + body.id, { action: 'decide_test', expected_version: current.version, request_id: current.check!.id, decision: 'approve' })).status).toBe(200)
+    }
     await vi.waitFor(() => expect(get(body.id).state).toBe('idle'), { timeout: 15000 })
     expect(received).toMatchObject({ exit_code: 0, status: 'completed', stdout: { text: expect.stringContaining('service-ok') } })
-    expect(reviewed).toBe(mode === 'auto' ? 1 : 0)
+    expect(reviewed).toBe(0)
     expect(host.store.cluster.groups.list()).toHaveLength(0)
   }, 20000)
+
+  it.each(['approve', 'reject', 'pause', 'expiry', 'changed'] as const)(
+    'isolates the pending AGY read from command approvals and stale decisions (%s)', async decision => {
+      const calls: string[] = []
+      const lifetime = new AbortController()
+      const runCommand = vi.spyOn(checks, 'runMeetingCheck').mockRejectedValue(new Error('unexpected command'))
+      const fixture = resolve('tests/fixtures/agy-planning-read.mjs')
+      // Meetings with a working directory select NativeCli independently of
+      // clusterHost's default reasoner. Never resolve a configured/system CLI.
+      vi.spyOn(AgyReasoner.prototype, 'run').mockRejectedValue(new Error('unexpected text invocation'))
+      const invoke = vi.spyOn(NativeCli.prototype, 'run').mockImplementation(async (role, _input, _schema, _signal, config, session) => {
+        expect(config?.runtime.path).toBe(fixture)
+        expect(session?.read_only).toBe(true)
+        try {
+          calls.push(await session!.review_read!({ path: 'src/setup.ps1', first: 4, last: 8, byteOffset: 24 }, lifetime.signal))
+        } catch { calls.push('expired') }
+        return reply({ text: '已核对审批状态。', next: 'done', draft: '' }, role)
+      })
+      host = clusterHost()
+      const config = new ClusterSettings(host.store).read()
+      config.runtimes.antigravity_cli = { version: 1, path: fixture, api_key_env: '', model: 'fixture' }
+      config.agents.find(agent => agent.id === 'orchestrator')!.runtime = 'antigravity_cli'
+      host.store.set('cluster-configuration', config)
+      const dir = makeProjectDir({})
+      const { body } = await post('meetings', { project_id, text: '只读核对脚本', permission_mode: 'auto', network_access: false })
+      const id = body.id, path = 'meetings/' + id
+      await vi.waitFor(() => expect(get(id).check?.state).toBe('pending'), { timeout: 5000 })
+      const { check, version } = get(id)
+      expect(check).toMatchObject({ kind: 'read', path: 'src/setup.ps1', range: '第 4 至 8 行，字节偏移 24' })
+      expect(Object.keys(check!).sort()).toEqual(['description', 'id', 'kind', 'path', 'range', 'state'])
+      expect(JSON.stringify(check)).not.toContain(dir)
+      expect(calls).toEqual([])
+      const request = { action: 'decide_read', request_id: check!.id, expected_version: version,
+        decision: decision === 'reject' ? 'reject' : 'approve' }
+      expect((await post(path, { ...request, action: 'decide_test' })).status).toBe(409)
+      expect((await post(path, { ...request, request_id: crypto.randomUUID() })).status).toBe(409)
+      expect((await post(path, { ...request, expected_version: version + 1 })).status).toBe(409)
+      expect(calls).toEqual([])
+      if (decision === 'pause') await post(path, { action: 'pause', expected_version: version })
+      else if (decision === 'expiry') lifetime.abort()
+      else if (decision === 'changed') {
+        config.agents.find(agent => agent.id === 'orchestrator')!.model = 'other-model'
+        host.store.set('cluster-configuration', config)
+        expect((await post(path, request)).status).toBe(409)
+        lifetime.abort()
+      } else expect((await post(path, request)).status).toBe(200)
+      await vi.waitFor(() => expect(get(id).check).toBeUndefined())
+      await vi.waitFor(() => expect(calls).toEqual([decision === 'approve' || decision === 'reject' ? decision : 'expired']))
+      expect((await post(path, { ...request, expected_version: get(id).version })).status).toBe(409)
+      expect(JSON.stringify(get(id).entries)).not.toContain('setup.ps1')
+      expect(runCommand).not.toHaveBeenCalled()
+      expect(invoke).toHaveBeenCalledOnce()
+    })
 
   it('binds one command to its meeting and speaker, executes only after approval and returns real output', async () => {
     const results: any[] = []
@@ -247,6 +311,7 @@ describe('meeting autonomous speaking and termination', () => {
     expect(results[0].readonly).toBe(true)
     const path = 'meetings/' + id
     expect((await post(path, { ...decision, request_id: crypto.randomUUID() })).status).toBe(409)
+    expect((await post(path, { ...decision, action: 'decide_read' })).status).toBe(409)
     expect((await post(path, decision, 'decision')).status).toBe(200)
     expect((await post(path, decision, 'decision')).status).toBe(200)
     expect((await post(path, decision)).status).toBe(409)
@@ -328,7 +393,8 @@ describe('meeting autonomous speaking and termination', () => {
     const { body } = await post('meetings', { project_id, text: '测试', permission_mode: 'auto' })
     const id = body.id
     await vi.waitFor(() => expect(get(id).check?.state).toBe('pending'))
-    expect(reviews).toEqual(['node test.cjs'])
+    expect(reviews).toEqual([])
+    expect(get(id).check).toMatchObject({ command: 'node test.cjs' })
     const { version, check } = get(id)
     await post('meetings/' + id, { action: 'pause', expected_version: version })
     expect(get(id).check).toBeUndefined()
@@ -945,7 +1011,7 @@ describe('meeting autonomous speaking and termination', () => {
     expect(masterPrompt).toContain('Skill: 自定义Skill\n保留内容')
     expect(masterPrompt).toContain('Prompt: 自定义Prompt\n保留提示')
     expect(masterPrompt).toContain('不存在强制轮流或审批复审关系')
-    expect(masterPrompt).toContain('done')
+    expect(masterPrompt).not.toContain('done') // The selected meeting protocol owns the routing fields.
     expect(MEETING_PROTOCOL_INSTRUCTIONS).toContain('done=')
 
     // Custom planner agent_md is never overwritten

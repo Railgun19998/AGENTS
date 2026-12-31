@@ -6,6 +6,8 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import koffi from 'koffi'
 import type { ProjectEnvironment } from '../../cluster/model.ts'
 import { environmentOutput } from '../../cluster/project-environment.ts'
+import { resourceExecution } from '../resource-actors.ts'
+import { beginResourceOperation, completeResourceOperation, executableStamp } from '../resource-operations.ts'
 
 const cleanup = new WeakMap<ChildProcess, () => Promise<void>>()
 const condaLaunches = new WeakMap<ChildProcess, { path: string; token: string; launchedAt: number; binary?: string }>()
@@ -92,12 +94,30 @@ child.once('close',code=>{process.exitCode=Number.isInteger(code)?code:1});
     cleanup.set(child, async () => { if (dirname(directory) === base) rmSync(directory, { recursive: true, force: true }) })
     return child as ChildProcessWithoutNullStreams
   }
-  const marker = `/tmp/agents-${randomUUID()}.pid`
+  const execution = randomUUID()
+  const marker = `/tmp/agents-${execution}.pid`
+  const target = resourceExecution()
+  const identity = { kind: 'docker' as const, target: environment.container_id, mount: environment.directory, execution,
+    executableStamp: target ? executableStamp(environment.executable) : undefined }
+  const token = target && beginResourceOperation(target.store, target.id, identity)
   const child = spawn(environment.executable, ['exec', '-i', '--workdir', environment.directory, environment.container_id,
-    'setsid', 'sh', '-c', 'umask 077; echo $$ > "$1"; shift; exec "$@"', 'sh', marker, binary, ...args], options)
+    'setsid', 'sh', '-c', 'umask 077; set -C; export AGENTS_EXECUTION="$2"; ' +
+    'born=$(cut -d " " -f 22 /proc/$$/stat) && test -n "$born" && echo "$$ $born" > "$1" || exit 126; shift 2; exec "$@"',
+    'sh', marker, execution, binary, ...args], options)
   cleanup.set(child, async () => {
     await environmentOutput(environment.executable, ['exec', environment.container_id, 'sh', '-c',
-      'if [ -f "$1" ]; then read -r p < "$1"; case "$p" in ""|*[!0-9]*) exit 1;; esac; kill -TERM -- "-$p" 2>/dev/null; sleep 0.2; kill -KILL -- "-$p" 2>/dev/null; rm -f -- "$1"; fi', 'sh', marker])
+      // Never terminate a reused group, a process selected only by a writable file or a shared service.
+      'test -f "$1" && test ! -L "$1" && read -r p born < "$1" || exit 1; ' +
+      'case "$p" in ""|*[!0-9]*) exit 1;; esac; test "$p" -gt 1 || exit 1; ' +
+      'ours() { test "$(cut -d " " -f 22 /proc/$p/stat)" = "$born" && ' +
+      'tr "\\000" "\\n" < /proc/$p/environ | grep -Fqx "AGENTS_EXECUTION=$2"; }; ' +
+      'if test -d /proc/$p; then ours "$1" "$2" || exit 1; kill -TERM "-$p" 2>/dev/null; sleep 0.2; ' +
+      'if test -d /proc/$p; then ours "$1" "$2" || exit 1; kill -KILL "-$p" 2>/dev/null; sleep 0.2; fi; fi; ' +
+      'test -r /proc/self/stat || exit 1; for file in /proc/[0-9]*/stat; do ' +
+      'record=$(cat "$file") || { test ! -e "$file" && continue; exit 1; }; ' +
+      'group=$(printf "%s" "${record##*) }" | cut -d " " -f 3); test -n "$group" && test "$group" != "$p" || exit 1; done; ' +
+      'rm -f -- "$1"', 'sh', marker, execution])
+    if (target && token) completeResourceOperation(target.store, target.id, token, identity, 'exited')
   })
   return child as ChildProcessWithoutNullStreams
 }

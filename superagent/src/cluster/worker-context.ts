@@ -5,12 +5,14 @@ import type { Store } from '../app/store.ts'
 import type { Reasoner } from '../executor/adapters/codex-reasoner.ts'
 import { extendHostEnvelope } from '../executor/adapters/host-envelope.ts'
 import { rejectReference } from './verification-scope.ts'
-import { ClusterError, isApiRuntime } from './model.ts'
+import { ClusterError, independentVerification, isApiRuntime, type PlanStep } from './model.ts'
+import { hostRules } from './host-rules.ts'
+import { verificationProtocol } from './verification-protocol.ts'
 import { TaskMemory } from './memory.ts'
 import { TaskDelivery } from './delivery.ts'
 import type { DeliveryArtifact, DeliveryOutput } from './delivery-model.ts'
 import { digest } from './engine.ts'
-import { currentTicket } from './continuity.ts'
+import { currentEvidence, currentTicket } from './continuity.ts'
 import { workerExecution } from './worker-continuation.ts'
 import { executionRecordsReasoner } from './execution-records.ts'
 
@@ -18,6 +20,16 @@ export const WORKER_REPORT_ITEM_LIMIT = 3200
 export const WORKER_REPORT_TOTAL_LIMIT = 18000
 export const WORKER_ORIGINAL_PAGE_LIMIT = 6000
 const ORIGINAL_ROUNDS = 128
+
+/** Formal submission only. Ordinary work has no verification report or empty status checklist. */
+export function workerReportInstructions(step: PlanStep, recheck: boolean, supplement: boolean) {
+  const verifying = independentVerification(step)
+  return hostRules(
+    ['worker.record', '按批准分工完成本工作项，不得自行拆分正式工作项、创建正式执行员或改派。按本轮格式提交 state 和 summary，保留实际结果、依据和影响判断的失败、风险或未测范围。ready 仅表示此工作项结束，不代表正式交付已完成。'],
+    !verifying && ['worker.production', '制作步骤在原路径继续编辑。delivery.files 列出 output_files 和最终交付文件的项目内相对路径与 name。纯文本成果将保存 summary 快照。'],
+    verifying && ['worker.checks', '独立验收不得制作或修改被验收成果。delivery.files 返回空数组，逐项独立检查 delivery_candidates 的确定版本，在 delivery.checks 原样填写 artifact_id、sha256，以及 status、method、evidence。只有实际检查通过才能填写 passed。发现缺陷填 failed，未完成填 pending，不适用填 not_applicable，后两者不会自动通过。报告类成果可核查 report_text，文件成果使用获准工具读取 path 并核对摘要。'],
+    verifying && ['worker.evidence', verificationProtocol(step, recheck, supplement)])
+}
 
 /** Merge overlapping UTF-16 intervals. Reslicing an already supplied page adds no coverage. */
 function recordRange(ranges: [number, number][], start: number, end: number) {
@@ -32,12 +44,12 @@ function recordRange(ranges: [number, number][], start: number, end: number) {
   ranges.push([start, end])
   return true
 }
-export const WORKER_ORIGINAL_PROTOCOL = '工作项报告投影仅是索引，不代替原文验收。read_worker_original 按本轮 ref、sha256、offset、length 读取宿主授权的确定版本，单页最多6000个UTF-16单元。worker_original_results 返回原文、版本及 next_offset；分片按offset还原。冻结文本候选必须完整读取后才能填 passed；读不到则填 pending。引用不扩大工具、网络、文件或执行授权。'
 const readSchema = z.object({ action: z.literal('read_worker_original'), ref: z.string().min(1).max(500), sha256: z.string().regex(/^[a-f0-9]{64}$/),
   offset: z.number().int().min(0), length: z.number().int().min(1).max(WORKER_ORIGINAL_PAGE_LIMIT) }).strict()
 const batchSchema = z.object({ action: z.literal('read_worker_originals'),
   pages: z.array(readSchema.omit({ action: true })).min(1).max(5) }).strict()
-const batchProtocol = '多份报告优先用 read_worker_originals，pages 每次1至5项，每项含 ref、sha256、offset、length，可来自不同报告。结果按请求顺序返回。本工作项最多128轮（含最后提交）。紧凑索引中 report_original 未重复的 sha256 取同一候选的 sha256。'
+export const WORKER_ORIGINAL_PROTOCOL = `工作项报告投影仅是索引。${readSchema.shape.action.value} 按本轮 ref、sha256、offset、length 读取宿主授权的确定版本，单页最多6000个UTF-16单元。worker_original_results 返回原文、版本及 next_offset，分片按 offset 还原。引用不扩大工具、网络、文件或执行授权。`
+const batchProtocol = `多份报告优先用 ${batchSchema.shape.action.value}，pages 每次1至5项，每项含 ref、sha256、offset、length，可来自不同报告。结果按请求顺序返回。本工作项最多128轮（含最后提交）。紧凑索引中 report_original 未重复的 sha256 取同一候选的 sha256。`
 const hash = (text: string) => createHash('sha256').update(text).digest('hex')
 interface Original { ref: string; sha256: string; utf16_length: number; utf8_bytes: number }
 interface Source { original: Original; text: string; validate(): void; artifact?: string; requires_read?: boolean; read: [number, number][] }
@@ -130,7 +142,7 @@ export function workerContextReasoner(store: Store, ticketId: string, assignment
         if (version) receipts.set(version, read)
         sources.set(ref, { original, text, validate, artifact: artifact?.id, read }); return original
       }
-      const seen = new Map<string, Original>(), dependencySources = new Map<string, Original>()
+      const seen = new Map<string, Original>(), dependencySources = new Map<object, Original>()
       for (const dependency of value.dependencies ?? []) if (dependency.report !== undefined && dependency.ticket_id && dependency.assignment_id) {
         const text = JSON.stringify(dependency.report), original = register('dependency', `${dependency.ticket_id}@${dependency.assignment_id}`, text, () => {
           const source = store.tickets.get(dependency.ticket_id)
@@ -145,12 +157,28 @@ export function workerContextReasoner(store: Store, ticketId: string, assignment
             throw new Error('工作项依赖报告版本已变化。')
         })
         seen.set(hash(text), original)
-        dependencySources.set(dependency.ticket_id, original)
+        dependencySources.set(dependency, original)
       }
+      const history = value.verification_history ?? []
+      for (const row of history) {
+        const text = JSON.stringify(row.report)
+        const original = register('verification', row.assignment_id, text, () => {
+          const receipt = delivery.state(group.id).receipts?.find(r => r.assignment_id === row.assignment_id && r.ticket_id === row.ticket_id)
+          const current = store.cluster.groups.get(group.id)
+          const currentPlan = current?.plan_id && store.cluster.plans.get(current.plan_id)
+          if (!receipt?.archive || receipt.review_reason || !current || !currentPlan || !currentEvidence(current, currentPlan.hash, receipt) ||
+              receipt.archive.sha256 !== row.verification_report.sha256 ||
+              !receipt.raw_report || JSON.stringify({ summary: receipt.raw_report.summary }) !== text)
+            throw new Error('关联验收报告已变化。')
+        })
+        dependencySources.set(row, original)
+        seen.set(hash(text), original)
+      }
+      const reportRows = [...value.dependencies ?? [], ...history]
       let remaining = WORKER_REPORT_TOTAL_LIMIT
       const memoryReports = (value.memory?.recent ?? []).filter((row: any) => ['worker.report', 'handoff', 'file.handoff'].includes(row.kind))
       const rawReports: string[] = [
-        ...(value.dependencies ?? []).filter((row: any) => row.report !== undefined).map((row: any) => JSON.stringify(row.report)),
+        ...reportRows.filter(row => row.report !== undefined).map(row => JSON.stringify(row.report)),
         ...reports.filter((row: any) => typeof row.report_text === 'string').map((row: any) => JSON.stringify(row.report_text)),
         ...memoryReports.map((row: any) => JSON.stringify(row.content)),
       ]
@@ -193,8 +221,8 @@ export function workerContextReasoner(store: Store, ticketId: string, assignment
         remaining -= encoded ? JSON.stringify(JSON.stringify(result)).length : JSON.stringify(result).length
         return result
       }
-      for (const dependency of value.dependencies ?? []) if (dependency.report !== undefined && dependency.ticket_id && dependency.assignment_id) {
-        const text = JSON.stringify(dependency.report), original = dependencySources.get(dependency.ticket_id)!
+      for (const dependency of reportRows) if (dependency.report !== undefined && dependency.ticket_id && dependency.assignment_id) {
+        const text = JSON.stringify(dependency.report), original = dependencySources.get(dependency)!
         if (compact) {
           dependency.report = { state: dependency.report.state, at: dependency.report.at, original: index(original) }
         } else if (projectAll || text.length > WORKER_REPORT_ITEM_LIMIT) {
@@ -249,7 +277,7 @@ export function workerContextReasoner(store: Store, ticketId: string, assignment
       }
       referenceFrozenSummaries(value)
       const reportZone = (): string[] => [
-        ...(value.dependencies ?? []).filter((row: any) => row.report !== undefined).map((row: any) => JSON.stringify(row.report)),
+        ...reportRows.filter(row => row.report !== undefined).map(row => JSON.stringify(row.report)),
         ...reports.filter((row: any) => row.report_original || typeof row.report_text === 'string').map((row: any) => row.report_original
           ? JSON.stringify({ report_original: row.report_original, report_projection: row.report_projection }) : JSON.stringify(row.report_text)),
         ...memoryReports.map((row: any) => JSON.stringify(row.content)),
@@ -270,19 +298,23 @@ export function workerContextReasoner(store: Store, ticketId: string, assignment
       // AGY pins context_protocol into immutable process rules. Original reads belong
       // to this work turn's schema only. A peer answer on this session has neither
       // the read action nor its instructions, and must retain the same static rules.
-      const originalProtocol = [WORKER_ORIGINAL_PROTOCOL, batch && batchProtocol].filter(Boolean).join('\n')
+      const originalProtocol = hostRules(['original.read', WORKER_ORIGINAL_PROTOCOL], batch && ['original.batch', batchProtocol],
+        independentVerification(step) && ['original.verify', '冻结文本候选必须完整读取后才能填 passed，读不到则填 pending。'])
       const agy = configuration.agent.runtime === 'antigravity_cli'
       // The existing instruction field is resent after a rebind and deduplicated
       // only after confirmed delivery on subsequent pages in this same session.
-      if (agy) value.instruction = [value.instruction, originalProtocol].filter(Boolean).join('\n')
+      const instruction = value.instruction
+      if (agy) value.instruction = hostRules(['worker', instruction], ['original', originalProtocol])
       const config = agy ? configuration : { ...configuration,
-        context_protocol: [configuration.context_protocol, originalProtocol].filter(Boolean).join('\n') }
+        context_protocol: hostRules(['worker', configuration.context_protocol], ['original', originalProtocol]) }
       for (let round = 0; round < ORIGINAL_ROUNDS; round++) {
         authorize()
         if (round) session?.assertWork?.()
         const remaining = ORIGINAL_ROUNDS - round
+        if (remaining === 1 && agy) value.instruction = instruction
         const result = await adapter.run(role, JSON.stringify({ ...value, worker_original_results: results,
-          worker_original_rounds_remaining: remaining }), remaining > 1 ? envelope.schema : schema, signal, config, session, observe)
+          worker_original_rounds_remaining: remaining }), remaining > 1 ? envelope.schema : schema, signal,
+          remaining > 1 ? config : configuration, session, observe)
         authorize()
         const output = envelope.value(result.output), action = readSchema.safeParse(output)
         const pages = action.success ? [action.data] : batch ? batchSchema.safeParse(output).data?.pages : undefined

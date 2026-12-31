@@ -20,6 +20,17 @@ export function observeReportValidation(result: ReasoningResult, observer: Valid
   validationObservers.set(result, observer)
 }
 const LegacyTeamRequest = z.object({ action: z.literal('request_team'), reason: z.string().trim().min(1).max(1000) }).strict()
+/** Only the host protocol's top-level selectors can request an operation.
+ * Nested examples and formal records (e.g. plan steps) remain ordinary data. */
+export function operation(value: unknown): boolean {
+  const selects = (body: any) => body && typeof body === 'object' &&
+    (body.action != null || body.control != null || body.forward != null || body.invite_planner != null)
+  return !!(selects(value) || selects((value as any)?.response))
+}
+export function textReply(value: unknown) {
+  if (typeof value !== 'string' || !value.trim()) throw new OutputFormatError('没有收到有效正文。', undefined, false)
+  return value
+}
 /** Resumed ordinary chats can still send the former request shape. Keep all malformed actions intact for rejection. */
 export function stripLegacyTeamReason(value: unknown): unknown {
   if (!value || typeof value !== 'object' || !('action' in value) || value.action !== 'request_team' || !('reason' in value)) return value
@@ -248,7 +259,7 @@ function localValidator(schema: Schema) {
 /** Validates structured replies and coordinates format correction. */
 export class OutputFormat {
   private readonly validators = new Map<Schema, z.ZodType>()
-  constructor(private readonly schema: Schema) { this.validator(schema) }
+  constructor(private readonly schema: Schema, private readonly codex = false) { this.validator(schema) }
   private resolve(schema: Schema): Schema {
     if (typeof schema.$ref !== 'string' || !schema.$ref.startsWith('#/')) return schema
     const target = schema.$ref.slice(2).split('/').reduce((value: any, key: string) => value?.[key.replaceAll('~1', '/').replaceAll('~0', '~')], this.schema)
@@ -271,7 +282,7 @@ export class OutputFormat {
   private acceptsNormalized(schema: Schema, value: unknown, depth = 0): boolean {
     try { return this.accepts(schema, this.normalize(schema, value, depth)) } catch { return false }
   }
-  private normalize(schema: Schema, value: unknown, depth = 0): unknown {
+  private normalize(schema: Schema, value: unknown, depth = 0, action = operation(value)): unknown {
     if (depth > 64) throw new OutputFormatError('报告嵌套超过限制。', undefined)
     if (this.accepts(schema, value)) return value
     schema = this.resolve(schema)
@@ -297,7 +308,7 @@ export class OutputFormat {
     if (isHostEnvelope(schema) && schema.type === 'object' && schema.properties?.response && Object.keys(schema.properties).length === 1
       && schema.required?.length === 1 && schema.required[0] === 'response'
       && value && typeof value === 'object' && !('response' in value) && this.accepts(schema.properties.response, value)) return { response: value }
-    if (typeof value === 'string' && (schema.type === 'object' || schema.properties || schema.type === 'array' || schema.items)) {
+    if (!action && typeof value === 'string' && (schema.type === 'object' || schema.properties || schema.type === 'array' || schema.items)) {
       try {
         const decoded = parse(value, candidate => this.acceptsNormalized(schema, candidate, depth + 1))
         if (typeof decoded === 'object' && decoded !== null) value = decoded
@@ -305,21 +316,22 @@ export class OutputFormat {
     }
     const variants: Schema[] | undefined = schema.anyOf ?? schema.oneOf
     if (variants) {
-      const candidates = variants.map(variant => this.normalize(variant, value, depth + 1)).filter((candidate, index) => this.accepts(variants[index]!, candidate))
+      const candidates = variants.map(variant => this.normalize(variant, value, depth + 1, action)).filter((candidate, index) => this.accepts(variants[index]!, candidate))
       const unique = candidates.filter((candidate, index) => !candidates.slice(0, index).some(previous => isDeepStrictEqual(previous, candidate)))
       return unique.length === 1 ? unique[0] : value
     }
     if (Array.isArray(schema.allOf)) {
-      const candidate = schema.allOf.reduce((current: unknown, branch: Schema) => this.normalize(branch, current, depth + 1), value)
+      const candidate = schema.allOf.reduce((current: unknown, branch: Schema) => this.normalize(branch, current, depth + 1, action), value)
       return this.accepts(schema, candidate) ? candidate : value
     }
-    if (Array.isArray(value) && schema.items && !Array.isArray(schema.items)) return value.map(item => this.normalize(schema.items, item, depth + 1))
+    if (Array.isArray(value) && schema.items && !Array.isArray(schema.items)) return value.map(item => this.normalize(schema.items, item, depth + 1, action))
     if (value && typeof value === 'object' && !Array.isArray(value) && schema.properties) {
       return Object.fromEntries(Object.entries(value).flatMap(([name, item]) => {
         const property = schema.properties[name]
         if (!property) return [[name, item]]
-        if (item === null && !schema.required?.includes(name) && !this.accepts(property, null)) return []
-        return [[name, this.normalize(property, item, depth + 1)]]
+        // Only Codex's strict wire schema changes optional action fields into required nullable ones.
+        if ((!action || this.codex) && item === null && !schema.required?.includes(name) && !this.accepts(property, null)) return []
+        return [[name, this.normalize(property, item, depth + 1, action)]]
       }))
     }
     return value
@@ -332,13 +344,26 @@ export class OutputFormat {
       if (!text.trim()) throw new OutputFormatError('返回内容为空。', raw, false)
       try { value = parse(text, candidate => this.acceptsNormalized(this.schema, candidate)) } catch { throw new OutputFormatError('输出不是合法 JSON。', raw) }
     }
+    const decoded = value
     value = this.normalize(this.schema, value)
+    if (operation(value)) {
+      // An action must be an actual JSON object. Never create one by quote repair
+      // or decoding a string inside the report.
+      let strict = decoded
+      if (typeof raw === 'string') {
+        try { strict = JSON.parse(raw) }
+        catch { throw new OutputFormatError('操作请求必须为有效 JSON，未执行。', raw, false) }
+      }
+      if (!operation(strict))
+        throw new OutputFormatError('操作请求必须逐项匹配定义，未执行。', decoded, false)
+    }
     const result = this.validator(this.schema).safeParse(value)
     if (!result.success) throw new OutputFormatError(JSON.stringify(result.error.issues).slice(0, 2000), value, raw !== null)
     // Do not use validator.data: schema defaults must never fabricate missing report fields.
     return value
   }
   preserve(before: unknown, after: unknown, schema = this.schema, depth = 0): void {
+    if (!depth && operation(after)) throw new OutputFormatError('格式纠正不能生成操作或授权。', undefined, false)
     if (depth > 64 || before === undefined) return
     // A malformed unwrapped proposal may require both a field repair and a
     // response envelope. Compare the actual proposal against the same branch.
@@ -373,13 +398,18 @@ export class OutputFormat {
 export async function formattedRun(schema: Schema, signal: AbortSignal, timeoutMs: number, configuration: ReasoningConfiguration | undefined,
   session: NativeSession | undefined, invoke: (signal: AbortSignal) => Promise<ReasoningResult>,
   correct: (input: string, signal: AbortSignal, configuration?: ReasoningConfiguration) => Promise<ReasoningResult>): Promise<ReasoningResult> {
-  const format = new OutputFormat(schema), deadline = AbortSignal.timeout(timeoutMs), combined = AbortSignal.any([signal, deadline])
+  const format = new OutputFormat(schema, configuration?.agent?.runtime === 'codex_app_server'), deadline = AbortSignal.timeout(timeoutMs), combined = AbortSignal.any([signal, deadline])
   let observer: ValidationObserver | undefined
   try {
     combined.throwIfAborted()
     const original = await invoke(combined)
     observer = validationObservers.get(original)
     session?.activity?.('report')
+    if (configuration?.output_mode === 'text') {
+      const output = textReply(original.output)
+      observer?.('passed')
+      return { ...original, output }
+    }
     let raw = typeof original.output === 'string' ? visibleText(original.output, configuration, { thread_id: original.thread_id }) : original.output, baseline: unknown, captured = false
     // AGY and Claude synthesize a three-field notice when a permission request is declined.
     // It carries neither a review nor a request to consult. Never infer those for model output.
@@ -400,10 +430,11 @@ export async function formattedRun(schema: Schema, signal: AbortSignal, timeoutM
         observer?.(captured ? 'corrected' : 'passed')
         return { ...original, output, ...(captured ? { native_output: false as const } : {}) }
       } catch (error) {
-        if (session?.peer_answer || configuration?.auxiliary_instruction || !(error instanceof OutputFormatError)) throw error
+        if (session?.peer_answer || configuration?.auxiliary_instruction || configuration?.prompt_purpose === 'permission_review' || !(error instanceof OutputFormatError)) throw error
         if (!error.repairable) throw error
         if (rejectedProjectAction(error.value))
           throw new Error('本轮未授权此项目文件动作或参数无效，未重试或切换工具。')
+        if (operation(error.value)) throw new OutputFormatError('操作请求校验失败，未执行或重试。', undefined, false)
         if (!captured) { baseline = error.value; captured = true }
         if (attempt >= 2) throw new OutputFormatError(`${error.detail} 本轮已达到 3 次提交上限，未重放已执行工具或原任务。`, undefined)
         combined.throwIfAborted()

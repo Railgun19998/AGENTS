@@ -93,7 +93,7 @@ describe('native static delivery', () => {
       expect(next.args).toContain('--sandbox')
       expect(next.args).not.toContain('--agent')
       expect(next.args).not.toContain('--dangerously-skip-permissions')
-      expect(next.mode).toBe('auto')
+      expect(next.mode).toBe('default')
     }
     expect(JSON.parse(second.prompt.replace(/^本次身份：executor\n/, ''))).toMatchObject({ goal: 'second input', state_delta: 2 })
     const bytes = [first, second, third].map(turn => Buffer.byteLength(turn.prompt))
@@ -115,7 +115,9 @@ describe('native static delivery', () => {
     expect(instructions.prompt).toContain('JSON Schema') // Returning from the plan scene restores its background.
     expect(instructions.agent).toContain('新职责')
     const rulesOnly = await h.run(input, largeSchema, { ...h.config, agent: { ...h.config.agent, agent_md: '再次更新职责。' } })
-    expect(rulesOnly.prompt).not.toContain('JSON Schema')
+    expect(rulesOnly.prompt).toContain('JSON Schema') // Changed immutable profiles require the full schema on their new thread.
+    expect(rulesOnly.agent).toContain('再次更新职责')
+    expect(rulesOnly.agent).not.toContain('新职责，仍须遵守批准范围')
     const state = JSON.stringify(h.store.keys('cluster-runtime-session:').map(key => h.store.get(key)))
     expect(state).not.toContain('固定宿主规则')
     expect(state).not.toContain('schema-field-description')
@@ -177,7 +179,7 @@ describe('native static delivery', () => {
     expect(raw.mock.calls[1]![1]).toBe(JSON.stringify(value))
     expect(raw.mock.calls[1]![5]).toBe(h.native)
     const first = await h.run(value)
-    expect(first.mode).toBe('auto')
+    expect(first.mode).toBe('default')
     expect(first.args).toContain('--sandbox')
     const ask = await h.run(value, largeSchema, h.config, { ...h.native, permission_mode: 'ask' })
     expect(ask.mode).toBe('default')
@@ -236,7 +238,7 @@ rl.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(li
 const rl=require('node:readline'),a=process.argv.slice(1),send=v=>process.stdout.write(JSON.stringify(v)+'\n');
 const system=a[a.indexOf('--append-system-prompt')+1],schema=JSON.parse(a[a.indexOf('--json-schema')+1]);
 rl.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line);if(m.type!=='user')return;
- send({type:'system',subtype:'init',session_id:'claude-slim',permissionMode:'auto'});
+ send({type:'system',subtype:'init',session_id:'claude-slim',permissionMode:'default'});
  send({type:'result',subtype:'success',session_id:'claude-slim',structured_output:{state:'ready',summary:JSON.stringify({input:m.message.content,system,schema})}});});`
     const options = { directory: path, binary: process.execPath, prefix: ['-e', runtime === 'codex_app_server' ? codex : claude, '--'], timeout_ms: 10000 }
     const raw = runtime === 'codex_app_server' ? new CodexReasoner(options) : new NativeCli('claude_cli', options)

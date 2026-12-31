@@ -59,12 +59,22 @@ it.each(['passed', 'pending', 'failed', 'not_applicable'])('a %s joint finding i
   expect(detail.events.some(e => e.type === 'execution.rework')).toBe(false)
 })
 
-it('binds one controller turn, preserves a failed scenario and does not claim a pass', async () => {
-  const h = await checkout('failed', ctx => ({ control: 'deliver_with_issues', artifact_ids: ctx.current_artifacts.slice(0, 1) }))
+it.each(['deliver', 'deliver_with_issues'] as const)('records the controller choice %s without rewriting the reply or a failed scenario', async control => {
+  const reply = '运费程序已做好。两项并行时还有一个问题，详见独立报告。'
+  const h = await checkout('failed', ctx => ({ control, reply, artifact_ids: ctx.current_artifacts.slice(0, 1) }))
   const detail = h.read()
   expect(h.contexts.map(c => c.stage)).toEqual(['verifying'])
+  expect(h.contexts[0].available_controls).toEqual(expect.arrayContaining(['deliver', 'deliver_with_issues']))
+  expect(h.contexts[0].delivery_preflight.warnings.join(' ')).toContain('overlap')
+  expect(h.contexts[0].delivery_instruction).not.toContain('delivery.progress')
   expect(detail.task.stage, JSON.stringify(detail.events.slice(-4))).toBe('completed')
-  expect(detail.delivery!.manifest).toMatchObject({ verification: 'reported', master_decision: { action: 'deliver_with_issues' } })
+  expect(detail.task.reply).toBe(reply)
+  expect(h.store.memory.entries.list(h.id, undefined, 0, 1000).filter(row => row.kind === 'agent.reply' && !row.scope)
+    .map(row => row.content)).toEqual([reply])
+  expect(detail.delivery!.manifest).toMatchObject({ verification: 'reported', master_decision: { action: control, explanation: reply },
+    stages: [{ conclusion: 'failed' }] })
+  expect(detail.delivery!.manifest!.host_notes).toEqual(expect.arrayContaining([
+    expect.stringContaining('overlap'), expect.stringContaining('联合验收范围整组交付')]))
   expect(detail.delivery!.manifest!.artifact_ids).toHaveLength(1)
   expect(h.contexts[0].delivery_preflight.joint_scope.artifact_ids).toHaveLength(2)
   expect(detail.delivery!.manifest!.linked_artifact_ids).toHaveLength(1)
@@ -76,6 +86,25 @@ it('binds one controller turn, preserves a failed scenario and does not claim a 
   h.orchestrator!.recover()
   await h.effects.idle()
   expect(h.contexts).toHaveLength(1)
+})
+
+it('answers a later progress question from the registered facts without repeating delivery', async () => {
+  const reply = '程序已交付。两个模块一起运行时还有一个问题。'
+  const h = await checkout('failed', ctx => {
+    if (ctx.purpose !== 'task_message') return { control: 'deliver_with_issues', reply }
+    const p = ctx.delivery.progress
+    return { control: null, reply: `工作项完成了 ${p.completed}/${p.total}，验收场景通过了 ${p.accepted}/${p.required}。` }
+  })
+  const before = h.read()
+  expect(before.task.reply).toBe(reply)
+  h.orchestrator!.message(h.id, { text: '具体完成了多少个工作项？验收通过了几个场景？' }, deliveryIdentity())
+  await h.effects.idle()
+  const after = h.read()
+  expect(h.contexts.map(c => c.stage)).toEqual(['verifying', 'completed'])
+  expect(after.events.findLast(e => e.type === 'conversation.replied')?.data.reply).toBe('工作项完成了 3/3，验收场景通过了 0/1。')
+  expect(after.events.filter(e => e.type === 'delivery.completed')).toHaveLength(1)
+  expect(after.delivery?.manifest).toEqual(before.delivery?.manifest)
+  expect(h.calls).toHaveLength(3)
 })
 
 it('takes no action on a changed file during decision', async () => {
@@ -117,12 +146,20 @@ it('runs only named rework and retest once after an unattributed joint failure',
 })
 
 it('lets a controller ask first, then resume the decision on a user reply', async () => {
-  const h = await checkout('pending', ctx => ctx.purpose === 'task_message' ? { control: 'deliver_with_issues' } : { control: null })
+  const reply = '报告已交付，并行执行的情况还没有验证。'
+  const h = await checkout('pending', ctx => ctx.purpose === 'task_message' ? { control: 'deliver_with_issues', reply } : { control: null })
   expect(h.read().task.stage).toBe('verifying')
   h.orchestrator!.message(h.id, { text: '保留待验证项并交付报告。' }, deliveryIdentity())
   await h.effects.idle()
   expect(h.read().task.stage, JSON.stringify(h.read().events.slice(-3))).toBe('completed')
   expect(h.read().delivery!.scenarios![0]!.status).toBe('pending')
+  expect(h.contexts[1].available_controls).toEqual(expect.arrayContaining(['deliver', 'deliver_with_issues']))
+  expect(h.contexts[1].delivery_instruction).not.toContain('delivery.progress')
+  expect(h.read().events.findLast(e => e.type === 'conversation.replied')?.data.reply).toBe(reply)
+  expect(h.read().delivery!.manifest!.master_decision!.explanation).toBe(reply)
+  expect(h.read().delivery!.manifest!.host_notes?.join(' ')).toContain('overlap')
+  expect(h.store.memory.entries.list(h.id, undefined, 0, 1000).filter(row => row.kind === 'conversation.reply')
+    .map(row => row.content)).toEqual([reply])
   expect(h.contexts).toHaveLength(2)
 })
 

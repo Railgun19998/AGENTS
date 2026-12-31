@@ -17,9 +17,12 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   const {id,method,params} = JSON.parse(line)
   if (method === 'thread/start' || method === 'thread/resume') {
     thread = params.threadId || crypto.randomUUID()
-    return send({id,result:{thread:{id:thread},sandbox:{type:'workspaceWrite'},approvalPolicy:'on-request',approvalsReviewer:'auto_review'}})
+    return send({id,result:{thread:{id:thread},sandbox:{type:'workspaceWrite'},approvalPolicy:'on-request',approvalsReviewer:params.approvalsReviewer}})
   }
   if (method === 'turn/start') {
+    if (JSON.parse(params.input[0].text).peer_question && (params.sandboxPolicy?.type !== 'readOnly' ||
+        params.sandboxPolicy.networkAccess !== false || params.approvalPolicy !== 'never'))
+      return send({id,error:{code:-32602,message:'unsafe answer policy'}})
     const turn = {id:crypto.randomUUID(),status:'completed',items:[{type:'agentMessage',id:'a',text:JSON.stringify({pid:process.pid})}]}
     send({id,result:{turn:{id:turn.id}}})
     return send({method:'turn/completed',params:{threadId:thread,turn}})
@@ -114,6 +117,35 @@ function scenario(mode: 'warm' | 'cold' | 'stay' | 'missing' | 'lost-first' | 'g
     askAgain() { step = 0; verifierThread = crypto.randomUUID() } }
 }
 
+const deliveryActions = ['deliver', 'deliver_with_issues'] as const
+
+function expectReleaseWarning(h: ReturnType<typeof scenario>, action: typeof deliveryActions[number]) {
+  const [decision] = h.decisions
+  for (const key of deliveryActions) {
+    expect(decision.available_controls).toContain(key)
+    expect(decision.delivery_preflight[key].available).toBe(true)
+  }
+  const warning = expect.stringContaining('退出回执')
+  expect(decision.delivery_preflight.warnings).toContainEqual(warning)
+  const result = decideDelivery(h, h.task, action)
+  expect(result.task.stage).toBe('completed')
+  expect(result.delivery?.manifest?.master_decision?.action).toBe(action)
+  expect(result.delivery?.manifest?.master_decision?.explanation).not.toContain('退出回执')
+  expect(result.delivery?.manifest?.host_notes).toContainEqual(warning)
+}
+
+function expectPendingPeer(h: ReturnType<typeof scenario>) {
+  const { preflight } = h.engine.decisionOptions(h.task, 'local-owner')
+  for (const action of deliveryActions) {
+    expect(preflight[action]).toMatchObject({ available: false, reason: expect.stringContaining('未决操作') })
+    expect(() => decideDelivery(h, h.task, action)).toThrow('未决操作')
+  }
+  const detail = h.engine.taskGroup(h.task, 'local-owner')
+  expect(detail.task.stage).toBe('verifying')
+  expect(detail.delivery?.manifest).toBeUndefined()
+  expect(detail.grant?.revoked_at).toBeUndefined()
+}
+
 it.each(['not-sent', 'not-loaded', 'not-submitted', 'lost-unsent', 'submitted-timeout'] as const)(
   'separates the question submission from actual process ownership (%s)', async mode => {
     const h = scenario(mode)
@@ -128,17 +160,16 @@ it.each(['not-sent', 'not-loaded', 'not-submitted', 'lost-unsent', 'submitted-ti
       expect(h.replies()).toHaveLength(0)
       expect(status).toMatchObject({ resume: 'confirmed', peer_pending: true })
       expect(releases).toEqual([false])
-      expect(decision.available_controls).not.toContain('deliver')
+      for (const action of deliveryActions) expect(decision.available_controls).not.toContain(action)
       expect(audit).toMatchObject({ submission: 'unknown', unresolved: true })
+      expectPendingPeer(h)
       return
     }
     expect(h.replies()).toHaveLength(1)
     expect(releases).toEqual(mode === 'not-sent' ? [true] : [true, mode !== 'lost-unsent', true])
     expect(audit).toMatchObject({ submission: 'not_sent', unresolved: false, process_state: mode === 'not-sent' ? 'none' : 'created' })
-    if (mode === 'lost-unsent') {
-      expect(decision.available_controls).not.toContain('deliver')
-      expect(() => decideDelivery(h, h.task)).toThrow('退出回执')
-    } else expect(decideDelivery(h, h.task).task.stage).toBe('completed')
+    if (mode === 'lost-unsent') expectReleaseWarning(h, 'deliver')
+    else expect(decideDelivery(h, h.task).task.stage).toBe('completed')
   })
 
 it('keeps a proven answer and exit if returning it to the original questioner failed', async () => {
@@ -179,16 +210,16 @@ it.each(['warm', 'cold', 'stay', 'missing', 'lost-first'] as const)('tracks both
   }
   if (mode === 'missing' || mode === 'lost-first') {
     expect(decision.worker_releases.map((r: { exit_confirmed: boolean }) => r.exit_confirmed)).toEqual(cold ? [false, true] : [false])
-    expect(decision.available_controls).not.toContain('deliver')
     expect(a!.process_state).toBe('unknown')
     expect(b!.process_state).toBe(cold ? 'released' : 'unknown')
-    expect(() => decideDelivery(h, h.task)).toThrow('退出回执')
+    expectReleaseWarning(h, cold ? 'deliver_with_issues' : 'deliver')
     return
   }
   expect(exits).toHaveLength(mode === 'cold' ? 2 : 1)
   expect(decision.worker_releases).toMatchObject(exits.map(exit => ({ step_id: 'shipping', process_instance: exit.process_instance,
     exit_confirmed: true, release_seq: exit.seq })))
   expect(decision.available_controls).toContain('deliver')
+  expect(decision.delivery_preflight.warnings ?? []).not.toContainEqual(expect.stringContaining('退出回执'))
   for (const answer of [a!, b!]) {
     const exit = exits.find(e => e.process_instance === answer.process_instance)!
     expect(answer).toMatchObject({ process_state: 'released', exit_confirmed: true, release_seq: exit.seq })
@@ -209,7 +240,7 @@ it('does not reclaim a resident on stale review or an unresolved question', asyn
   expect(h.replies()[1]?.process_state).toBe('resident')
   await h.pool.release(h.task + ':worker:executor:shipping')
   expect(h.replies()[1]?.process_state).toBe('released')
-  expect(() => decideDelivery(h, h.task)).toThrow('退出回执')
+  expectPendingPeer(h)
 }, 15000)
 
 it('only reopens the verifier and releases the retained producer under the new approval', async () => {

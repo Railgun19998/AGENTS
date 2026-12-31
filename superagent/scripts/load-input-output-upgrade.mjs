@@ -13,6 +13,7 @@ const hash = data => createHash('sha256').update(data).digest('hex')
 const db = new DatabaseSync(resolve('.local-cluster/data/orchestrator.sqlite'), { readOnly: true })
 const parsed = table => db.prepare(`SELECT value FROM ${table}`).all().map(row => JSON.parse(row.value))
 async function idle(online = true) {
+  assert.ok(!db.prepare("SELECT 1 FROM kv WHERE (key='schema' AND CAST(value AS INTEGER)>16) OR key GLOB 'resource-lease:*' AND json_extract(value,'$.state') IS NOT 'released' LIMIT 1").get(), 'Resource leases remain active or require review')
   const groups = parsed('cluster_task_group'), interrupted = new Set()
   assert.ok(!groups.some(row => ['queued', 'running'].includes(row.planning?.state) || ['running', 'verifying', 'delivering', 'cancelling', 'preparing_execution'].includes(row.stage)), 'Task work active')
   assert.ok(!parsed('cluster_memory_job').some(row => ['queued', 'running'].includes(row.state)), 'Memory work active')

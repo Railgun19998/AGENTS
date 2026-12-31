@@ -6,7 +6,7 @@ export function serveAgy(scenario, args, auditPath) {
   const audit = event => { if (auditPath) appendFileSync(auditPath, JSON.stringify({ event }) + '\n') }
   if (args[0] !== 'acp' || args.includes('--json-schema') || args.includes('--mode')) process.exit(20)
   const full = scenario === 'permission-full' || scenario === 'auth-required-full'
-  if (args.includes('--dangerously-skip-permissions') !== full || args.includes('--sandbox') === full) process.exit(21)
+  if (args.includes('--dangerously-skip-permissions') || !args.includes('--sandbox')) process.exit(21)
   const send = value => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\n')
   const configOptions = [{ id: 'thought_level', type: 'select', currentValue: 'high', options: [{ value: 'high', name: 'High' }] }]
   let promptId, sessionId = 'native-cli', mode, model, effort, prompts = 0, guidedText = ''
@@ -86,15 +86,15 @@ export function serveAgy(scenario, args, auditPath) {
       }
       const incomplete = scenario === 'partial-always' || scenario === 'partial-once' && message.method === 'session/new'
       if (scenario.startsWith('partial-') && sessionId !== 'native-cli') process.exit(51)
-      const modes = incomplete || scenario === 'missing-auto' ? ['default', 'plan'] : ['default', 'auto', 'plan']
+      const modes = incomplete || scenario === 'missing-default' ? ['auto', 'plan'] : ['default', 'auto', 'plan']
       send({ id: message.id, result: { ...message.method === 'session/new' ? { sessionId } : scenario === 'resume-invalid-id' ? { sessionId: '' } : {},
         ...scenario === 'empty-modes' ? {} : { modes: { currentModeId: 'default', availableModes: modes.map(id => ({ id, name: id })) } },
         models: { availableModels: incomplete ? [] : [{ modelId: 'fixture' }],
           ...(scenario === 'translation' && { currentModelId: 'gemini-acp-default' }) }, configOptions } })
     } else if (message.method === 'session/set_mode') {
       mode = p.modeId
-      if (scenario.startsWith('partial-') && mode !== 'auto') process.exit(52)
-      if (scenario.startsWith('permission-') && mode !== (full ? 'auto' : scenario === 'permission-ask' ? 'default' : 'auto')) process.exit(22)
+      if (scenario.startsWith('partial-') && mode !== 'default') process.exit(52)
+      if (scenario.startsWith('permission-') && mode !== 'default') process.exit(22)
       send({ id: message.id, result: {} })
     } else if (message.method === 'session/set_model') { model = p.modelId; send({ id: message.id, result: {} }) }
     else if (message.method === 'session/set_config_option') {

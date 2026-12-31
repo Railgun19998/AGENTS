@@ -1,5 +1,13 @@
 # 007 Architecture
 
+## AGY planning with partial evidence (post-1.6.2)
+
+The project probe distinguishes a name excluded inside the project from an escape across the root. Both are refused. Only a file-specific refusal keeps the already registered independent reads eligible for their own checks. Each refused operation needs a matching failed receipt. A completed read with an invalid receipt blocks reuse of the batch. The adapter computes eligibility and the public counts from the same call records. A valid plan based on verified evidence goes through normal validation and approval. An empty native turn can request one tool-free conclusion in the same session, without replaying the task or the refused calls.
+
+## Execution location and publication (1.7.1)
+
+Chat edits and serial development write directly to the leased project. Cancellation or failed verification leaves existing edits in place. Plans with parallel development or verification require managed Git worktrees. The host checks scope, combines compatible changes, obtains independent verification and rechecks the original before writing back. Extra untracked inputs must be named explicitly. Schema marker 160004 protects active grants, worktrees and unresolved publication records from older hosts.
+
 ## Host recovery, work isolation and evidence (2026-12-29 candidate)
 
 The engine projects first-launch eligibility into task details. The panel and controller consume the same result. A new resume command revalidates ownership, scope, pause and the attempt's evidence in its transaction. Revision approval preserves completed work and its original authorization trail. A never-started item with a changed execution binding receives a new ticket under the new grant. A refused launch remains visible after the effect is acknowledged.
@@ -24,7 +32,7 @@ The host joins an original answer to its question and audit before pagination. A
 
 Each native pool entry gets an opaque instance ID at creation. A warm turn keeps it. A new child gets a new ID even when it restores the same thread. Only a successful close with an observed child exit produces a release receipt. An idle resident, a missing pool entry and a confirmed release are separate observations. Several answers can share one receipt.
 
-An independent verifier can list direct non-verifier dependencies in `release_after_verification` for the owner to review. The approved host action runs before the final controller decision, once all work has finished. It rechecks authority, the current assignment, pending questions and the exact idle instance. A missing receipt for any required instance prevents a clean delivery. Reading records has no release side effects. A subsequent revision needs its own approved request.
+An independent verifier can list direct non-verifier dependencies in `release_after_verification` for the owner to review. The approved host action runs before the final controller decision, once all work has finished. It rechecks authority, the current assignment, pending questions and the exact idle instance. Missing exit receipts stay unconfirmed and are disclosed to the controller. A pending peer operation still prevents registration. Reading records has no release side effects. A subsequent revision needs its own approved request.
 
 ## Controller decisions and independent verification, 2026-12-26
 
@@ -67,6 +75,10 @@ Only completed reviewers can grant stage acceptance. A queued or active review r
 The host saves verification incidents separately from the receipt transaction. A rejected registration retains redacted failure details, observed paths, affected versions, dependency impact and recovery conditions. Rejected reports carry no acceptance credit. An ACP terminal tool call may be complete in its first frame. Unknown effects still prevent replay. Workers release their processes and handles. The host checks directory identities before cleanup and tolerates an already removed private leaf without treating its absence as proof of safe replay.
 
 ## Stage acceptance, concurrent work and interrupted execution, 2026-12-25
+
+An ordinary supplement for an unchanged handoff can continue the original verifier's native thread. The supplemental ticket retains its own assignment, turn, prompt and evidence. In isolated mode the host references the original verifier's sealed copy and its candidate, gives the verifier a separate scratch directory, then verifies both trees again. Prior turns cannot stand in for new observations. Incident and approval reviews remain separate.
+
+For an explicitly paused isolated writer, the host captures a private file inventory before cancellation and checks the same inventory after exit, at resume and before sending. The original worker receives the changed paths and decides how to handle partial changes. The usual integration and acceptance gates still apply. Unknown operations, conflicting receipts, stale grants and changed trees block continuation.
 
 One host-resolved input list feeds the handoff, paged context, worker candidates and verification receipt. Ordinary readers share paths with writers. Overlapping writers still serialize. Accepted downloads retain strict stable reads. A verification window records writer provenance, explained runtime additions and unresolved changes separately. An observed replacement invalidates the affected evidence even after the original bytes return.
 
@@ -138,6 +150,8 @@ Task activity exposes a read-only `communication` snapshot for current result an
 After execution finishes, a durable communication effect asks the controller for a decision before task completion. Its key binds the task version. The host checks for changes to the approved scope, attempts, receipts and candidate files before applying the decision. Recovery preserves queued calls and reports interrupted calls without blindly replaying them. Earlier manifest-bound notices remain readable.
 
 TaskDelivery records the actual selection, explanation and controller turn in the manifest. An assigned independent review requires an authentic attempt, report and input versions. The reported marker means a report exists. Plans without independent review use not_requested. A delivery can retain known issues, failed checks and unverified scenarios. Completion, grant revocation and the delivery.status memory record share a transaction. Legacy accepted manifests retain their meaning.
+
+Both the task inbox and the automatic completion turn expose the same registration checks. The controller chooses the action after seeing `delivery_preflight.warnings` and the underlying evidence. Pending reviews remain excluded from accepted receipt IDs even if every report awaits review. Chat and `master_decision.explanation` keep the controller's reply. The optional `manifest.host_notes` field holds the separate registration notes, including warnings, omitted files and joint selections. These notes are covered by the manifest hash and displayed in the results panel. Historical records are read unchanged.
 
 The header file menu groups persisted inputs, ordinary-chat resources, delivery results and collapsed tool records. Owner-checked metadata and frozen previews/downloads remain available, with history and verification evidence. Delivery confirmation dialogs have been removed; completed results stay in the menu. Plan-memory disclosures and stored originals retain their existing behavior. Historical browser coverage is recorded in `docs/acceptance-files-toolbar-2026-12-01.md`; current delivery checks are listed in the candidate checklist.
 
@@ -584,6 +598,12 @@ New local file results and file blocks register their working path, host-generat
 
 Text/CSV/code becomes source-labelled text; DOCX/XLSX/PPTX use bounded Office extraction, with PPTX presentation-order text and notes rather than layout rendering. Codex sends native image URL blocks, compatible APIs use `image_url`, Claude uses base64 image sources, and AGY reasoning uses its guarded ACP image path. DSH still explicitly rejects image/PDF-page input; sharing the attachment archive does not add visual support to a runtime. The new project-file tests use controlled model adapters across six runtime selections and validate actual original-image/PDF-page payloads, without claiming live-account inference acceptance. Earlier account evidence and UI checks retain their dated scope; current build verification checks isolated served-resource hashes. See `docs/acceptance-planning-files-2026-12-03.md`.
 
+## Shared write coordination
+
+The local host restores outstanding resource leases before starting Effects. A Store owns one coordinator for conversations, task chat jobs and formal launches. Execution identity, file ownership, thread reuse, authorization and delivery receipts remain independent. Physical host paths reconcile container mounts and Windows aliases. Full-access modes cannot bypass the enforced boundary. Durable FIFO effects retain their generation until the handler can actually run.
+
+A verifier holds its stable reads during the versioned handoff. After installing the input monitor it drops those read claims while keeping the dedicated scratch path and any declared report or device claims. The existing independent verification window and final object and digest checks still govern acceptance. A changed input invalidates only the relevant evidence. Historical exit holds remain independently reviewable and a compatibility fence rejects older hosts until new leases drain.
+
 ## Modules
 
 Path input cleanup follows the existing project/conversation purge transaction: it records `cluster-file-input-gc:` entries atomically, removes bytes only after commit, and preserves another row referencing the same original locator. Locked cleanup remains durable and is retried at store open or after an active original download closes. Cleanup metadata is scanned in bounded pages and never authorizes deleting working-project files. Rollback leaves original bytes and references intact.
@@ -592,6 +612,28 @@ AGY text sessions include the requested JSON Schema in their instructions and us
 
 | Path | Responsibility |
 | --- | --- |
+| `src/app/resource-schema.ts` | Transactional compatibility fences for outstanding resource records and approved isolated execution |
+| `src/cluster/communication.ts`, `host-rules.ts`, `operation-ledger.ts`, `read-approval.ts` | Current communication policy, tool operation ledger and owner-approved reads |
+| `src/cluster/tool-names.ts` | Shared action identifiers and runtime-visible names derived from registered tools |
+| `src/executor/adapters/codex-worker-questions.ts`, `host-tools.ts` | Worker questions and host tool routing |
+| `src/client/decision-dialog.css`, `operation-approval.tsx`, `question-options.css` | Approval dialogs, one-operation decisions and question choices |
+| `src/cluster/workspace-files.ts`, `workspace-store.ts`, `workspace-git.ts` | Checked byte inventories, physical identities, worktree lifecycle, owner approvals, Git operations and recovery |
+| `src/cluster/master-git.ts`, `workspace-worktree.ts`, `native-worktree.ts` | Controller Git setup, registered checkouts, private indexes, snapshots and three-way Git integration |
+| `src/cluster/workspace-inputs.ts`, `project-ignore.ts` | Input selection and project exclusions |
+| `src/cluster/verification-archive.ts`, `verification-directory.ts` | Host-owned reports, reserved directories and per-round archive receipts |
+| `src/cluster/operation-scope.ts`, `pinned-read.ts`, `skill-tools.ts`, `visual-fences.ts` | Operation scope, stable reads, Skill tools and visual block boundaries |
+| `src/executor/adapters/direct-files.ts`, `native-workspace.ts`, `worktree-runtime.ts` | File-specific writes in the original project, directory grants and Git metadata protection |
+| `src/cluster/workspace-handles.ts` | Windows directory and file handles for identity-preserving collection |
+| `src/cluster/workspace-merge.ts`, `workspace-integration.ts`, `workspace-publish.ts` | Per-attempt three-way comparison, immutable candidates, evidence and journalled Windows publication |
+| `src/executor/workspace-execution.ts` | Direct project execution, mandatory concurrent worktrees, handoff and host verification |
+| `src/cluster/workspace-reports.ts` | Provenance, revisions, reference inputs and independent review evidence for text deliverables |
+| `src/executor/workspace-continuation.ts` | Validate original private trees and native identities for read-only answers and interrupted turns |
+| `src/cluster/resource-coordinator.ts`, `resource-session.ts`, `resource-model.ts` | Host-wide grouped reservations, fair conflict queues, scoped tool authorization, release, ownership checks and redacted views |
+| `src/cluster/workspace-status.ts` | Per-attempt exit review shared by dispatch and the task UI, scoped integration conflicts and version-bound owner feedback |
+| `src/executor/resource-actors.ts`, `resource-job.ts`, `resource-observer.ts` | Execution context and process tree tracking across host interruption |
+| `src/executor/resource-evidence.ts`, `resource-exit.ts`, `resource-operations.ts` | Exit review, external operation receipts, environment identity and retained ownership |
+| `src/executor/adapters/resource-tools.ts`, `resource-batch.ts` | IPC, file baselines, guarded publication, commands and multi-target changes |
+| `src/client/resource-wait.tsx` | Scoped task and conversation wait notices, cancellation and exit rechecks |
 | `src/cluster/preflight-resume.ts` | Project first-launch recovery from the current task and engine eligibility |
 | `src/executor/exit-holds.ts` | Recheck process ownership, child runs and stale resource holds without altering original receipts |
 | `src/cluster/master-questions.ts` | Task-owned controller prompts, committed responses, expiration and continuation through the task inbox for a previously submitted report |
@@ -899,6 +941,30 @@ AGY text sessions include the requested JSON Schema in their instructions and us
 
 | Test | Covers |
 | --- | --- |
+| `tests/resource-scheduling.spec.ts` | Cross-entry dispatch, fairness, cancellation, stale authorization, version checks and concurrent writes |
+| `tests/communication-channels.spec.ts`, `communication-rollback.spec.ts`, `communication-wire.spec.ts` | Communication modes, rollback and wire contracts |
+| `tests/codex-worker-questions.spec.ts`, `operation-ledger.spec.ts`, `runtime-text-tools.spec.ts` | Worker questions, durable operation evidence and text-mode tools |
+| `tests/workspace-cold-review.spec.ts` | Independent review of edited moves, directory membership, multiple reviews, approved deletions and final decisions |
+| `tests/workspace-continuation.spec.ts` | Peer questions, original-thread resume, rework admission, dispatch accounting and recovery |
+| `tests/workspace-retention.spec.ts`, `workspace-lifecycle.spec.ts` | Late edits, capacity checks, pending reviews, cross-project collection and repeated store reopens |
+| `tests/workspace-text-verification.spec.ts` | Independent text review, supplemental checks and version changes without a file integration |
+| `tests/workspace-inherited-review.spec.ts`, `workspace-report-rework.spec.ts` | Reusing published files across approved revisions and resolving failed checks after report-only rework |
+| `tests/tool-names.spec.ts` | Runtime-specific prompt names and invocation through the available registrations |
+| `tests/workspace-joint-repair.spec.ts`, `workspace-mixed-recheck.spec.ts` | Concurrent conflicts, failed evidence resolution, independent checks following publication and delivery races |
+| `tests/workspace-leases.spec.ts`, `workspace-concurrency.spec.ts` | Spawn and tool ownership across generations, writer barriers and conversation ordering |
+| `tests/workspace-store.spec.ts`, `workspace-fence.spec.ts` | Private copies, synthetic repositories, quotas, transactional takeover fences |
+| `tests/direct-execution.spec.ts`, `execution-location-ui.spec.tsx`, `workspace-policy.spec.ts` | Dependency-aware execution policy, approvals, in-place editing and legacy authorization |
+| `tests/master-git.spec.ts`, `master-on-demand.spec.ts`, `native-worktree.spec.ts`, `workspace-worktree-execution.spec.ts` | Controller tools, staged and unstaged inputs, parallel checkouts, conflict handling and collection |
+| `tests/native-workspace.spec.ts`, `worktree-runtime.spec.ts`, `codex-isolated-access.spec.ts` | Native command grants, file-only edits and worktree registration guards |
+| `tests/plan-workspace-inputs.spec.ts`, `workspace-baseline.spec.ts`, `workspace-scoped-git.spec.ts`, `workspace-shared-baseline.spec.ts` | Input scopes, Git baseline identity, fail-closed legacy grants and recycling |
+| `tests/verification-report-policy.spec.ts`, `verification-reports.spec.ts`, `workspace-verification-directory.spec.ts` | Verifier scope, report handoff, archive protection and recovery |
+| `tests/permissions-independent.spec.ts`, `project-permissions.spec.ts`, `agy-chat-images.spec.ts`, `markdown-formatting.spec.tsx` | Project permissions, agent image capture and rendered Markdown |
+| `tests/workspace-update-status.spec.ts` | Windows reader contention during atomic status replacement and protection against a different update run |
+| `tests/workspace-integration.spec.ts`, `workspace-flow.spec.ts` | Three-way integration, guarded writes, interrupted receipts and independent retest after failed contracts |
+| `tests/workspace-publication-review.spec.ts`, `workspace-conflict-review.spec.ts` | Independent drift, conflict ownership and stale approval checks |
+| `tests/resource-tools.spec.ts` | Real file mutations, sandbox boundaries and worker IPC under competing claims |
+| `tests/resource-panel.spec.tsx` | Workbench navigation, inline waits, approval scope, owner isolation, historical holds and API actions |
+| `tests/resource-recovery.spec.ts` | Crash injection, process evidence, migration, old host compatibility and safe rollback |
 | `tests/host-autonomy.spec.ts` | First launch, local rework, approval identity, verifier availability and idle maintenance |
 | `tests/host-delivery.spec.ts` | Delivery selection, incident reviews and immutable evidence across verification rounds |
 | `tests/exit-holds.spec.ts` | Exit classification, conflicting roots, process instances, child runs, restarts and deletion |
@@ -1049,6 +1115,7 @@ AGY text sessions include the requested JSON Schema in their instructions and us
 | `tests/dsh-files-independent.spec.ts` | Independent DSH registration, content and permission checks |
 | `tests/native-files-acceptance.spec.ts` | Independent runtime routing, context isolation and native denial evidence |
 | `tests/native-files-api-independent.spec.ts` | Independent API authorization, invalid ranges and rejected actions |
+| `tests/fixtures/workspace-git.ts` | Offline Git repositories and project authorization for Worktree tests |
 | `tests/fixtures/file-api.ts` | Explicit text-only API fixture for orchestrated file interactions |
 | `tests/agy-planning-native-read.spec.ts` | Native read coverage, historical budget reproduction, content validation, single-use approvals and cleanup |
 | `tests/agy-audit-independent.spec.ts` | Independent formal AGY read, recovery, delivery, cancellation and reassignment checks through the MCP relay |

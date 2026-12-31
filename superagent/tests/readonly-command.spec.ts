@@ -8,6 +8,7 @@ import { projectFileActions } from '../src/cluster/investigation-tools.ts'
 import { routeInvestigation } from '../src/cluster/investigation-routing.ts'
 import { readonlyInvestigation } from '../src/cluster/master-readonly.ts'
 import { PlanningProbe } from '../src/cluster/planning-probe.ts'
+import { codexCalls, codexTools } from '../src/executor/adapters/codex-tools.ts'
 import type { NativeSession } from '../src/executor/adapters/native-session.ts'
 
 const cleanup: (() => void)[] = []
@@ -42,7 +43,107 @@ async function fixture() {
   return { controller, directory, root, path, config, session, probe, project, store, route, permit: route.session!.investigation_tools!.command! }
 }
 
+async function codexRead(mode: 'ask' | 'auto' | 'full') {
+  const h = await fixture()
+  const outside = join(h.root, '外部 text.txt')
+  writeFileSync(outside, 'first\nsecond\nthird')
+  const owner = vi.fn<NonNullable<NativeSession['review_read']>>().mockResolvedValue('approve')
+  const route = routeInvestigation(true, h.config, { ...h.session, review_read: owner, file_permission_mode: mode }, h.probe)
+  const session = route.session!
+  const ledger = codexCalls(codexTools(session))
+  const exec = vi.fn().mockResolvedValue({ exitCode: 0, stdout: 'first', stderr: '' })
+  const call = (command: string, callId: string = crypto.randomUUID()) =>
+    ledger.call({ tool: 'readonly_command', arguments: { command }, callId },
+      { parent: 'codex-fixture', session, signal: h.controller.signal, exec })
+  return { ...h, session, outside, owner, ledger, exec, call }
+}
+
 describe.runIf(process.platform === 'win32')('scoped native command authorization', () => {
+  it.each(['ask', 'auto', 'full'] as const)('uses the %s file policy for an exact Codex Get-Content target', async mode => {
+    const h = await codexRead(mode)
+    expect(codexTools(h.session).dynamicTools.find(tool => tool.name === 'readonly_command')!.description).toContain('项目外文本文件')
+    expect(h.session.investigation_tools!.child().reviewCommand).toBeUndefined()
+    const query = "Get-Content -LiteralPath '" + h.outside + "' -TotalCount 1"
+    h.exec.mockImplementationOnce(async () => {
+      expect(() => writeFileSync(h.outside, 'locked')).toThrow()
+      return { exitCode: 0, stdout: 'first', stderr: '' }
+    })
+    const first = h.call(query, 'only-once')
+    expect(h.call(query, 'only-once')).toBe(first)
+    expect((await first).success).toBe(true)
+    expect(h.owner).toHaveBeenCalledTimes(mode === 'full' ? 0 : 1)
+    if (mode !== 'full') expect(h.owner.mock.calls[0]![0]).toMatchObject({ path: h.outside, first: 1, last: 1, reason: 'external' })
+    expect(h.exec).toHaveBeenCalledTimes(1)
+    expect(h.exec.mock.calls[0]![0]).toMatchObject({ cwd: h.directory, sandboxPolicy: { type: 'readOnly', networkAccess: false } })
+    expect(h.exec.mock.calls[0]![0].command.slice(-6)).toEqual(['--max-count', '1', '-e', '^', '--', h.outside])
+    writeFileSync(h.outside, 'unlocked')
+    expect((await h.call("Get-Content -LiteralPath 'src/例 😀.ts'")).success).toBe(true)
+    expect(h.owner).toHaveBeenCalledTimes(mode === 'full' ? 0 : 1)
+    h.owner.mockClear()
+    expect((await h.call("Get-Content -LiteralPath '.env'")).success).toBe(true)
+    expect(h.owner).toHaveBeenCalledTimes(mode === 'ask' ? 1 : 0)
+    if (mode === 'ask') expect(h.owner.mock.calls[0]![0]).toMatchObject({ path: '.env', first: 1, reason: 'excluded' })
+    await h.ledger.stop()
+  })
+
+  it('binds a Codex approval to its exact line range and never runs an explicitly rejected read', async () => {
+    const h = await codexRead('auto')
+    const decision = Promise.withResolvers<'approve' | 'reject'>()
+    h.owner.mockReturnValueOnce(decision.promise)
+    const result = h.call("Get-Content -LiteralPath '" + h.outside + "' | Select-Object -Skip 1 -First 2")
+    await vi.waitFor(() => expect(h.owner).toHaveBeenCalledOnce())
+    expect(h.owner.mock.calls[0]![0]).toMatchObject({ path: h.outside, first: 2, last: 3 })
+    expect(() => writeFileSync(h.outside, 'locked')).toThrow()
+    expect(h.exec).not.toHaveBeenCalled()
+    decision.resolve('reject')
+    const rejected = await result
+    expect(rejected.success).toBe(false)
+    expect(rejected.contentItems[0]!.text).toContain('用户明确拒绝')
+    expect(h.exec).not.toHaveBeenCalled()
+    writeFileSync(h.outside, 'unlocked')
+    await h.ledger.stop()
+  })
+
+  it('rechecks the Codex owner permission after a grant and drops a stale pin', async () => {
+    const h = await codexRead('auto')
+    h.owner.mockImplementationOnce(async () => {
+      h.session.file_permission_mode = 'full'
+      return 'approve'
+    })
+    const result = await h.call("Get-Content -LiteralPath '" + h.outside + "'")
+    expect(result.success).toBe(false)
+    expect(h.owner).toHaveBeenCalledOnce()
+    expect(h.exec).not.toHaveBeenCalled()
+    writeFileSync(h.outside, 'unlocked')
+    await h.ledger.stop()
+  })
+
+  it('cancels a pending Codex approval and releases its file on tool disconnect', async () => {
+    const h = await codexRead('auto')
+    h.owner.mockImplementationOnce((_scope, signal) => new Promise((_resolve, reject) =>
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true })))
+    const outcome = h.call("Get-Content -LiteralPath '" + h.outside + "'").catch(error => error)
+    await vi.waitFor(() => expect(h.owner).toHaveBeenCalledOnce())
+    expect(() => writeFileSync(h.outside, 'locked')).toThrow()
+    await h.ledger.stop()
+    expect(await outcome).toHaveProperty('name', 'AbortError')
+    expect(h.owner.mock.calls[0]![1].aborted).toBe(true)
+    expect(h.exec).not.toHaveBeenCalled()
+    writeFileSync(h.outside, 'unlocked')
+  })
+
+  it('does not broaden Codex command scope to external searches, hashes, links or unsupported inputs in full', async () => {
+    const h = await codexRead('full')
+    for (const input of ["Get-ChildItem -Name '" + h.root + "'", "rg --files '" + h.root + "'",
+      "rg -n -F first '" + h.outside + "'", "Get-FileHash -LiteralPath '" + h.outside + "'",
+      "Get-Content -LiteralPath '" + join(h.root, 'external.ts') + "'", "Get-Content -LiteralPath 'outside/external.ts'",
+      "Get-Content -LiteralPath '" + h.outside + "' | Out-File bad", 'Get-Content -LiteralPath ordinary.ts'])
+      expect((await h.call(input)).success, input).toBe(false)
+    expect(h.owner).not.toHaveBeenCalled()
+    expect(h.exec).not.toHaveBeenCalled()
+    await h.ledger.stop()
+  })
+
   it.each(['plan', 'task_message', 'meeting', 'consultation'] as const)('uses one native transport in %s with no child or project function', async purpose => {
     const { config, session, probe } = await fixture()
     const execute = vi.spyOn(probe, 'execute')
@@ -134,6 +235,22 @@ describe.runIf(process.platform === 'win32')('scoped native command authorizatio
       "rg -n -F 'a\"b' src", "rg -n -F 'a’b' src", 'rg -n -F "$(Get-Location)"', 'rg --files && echo bad'])
       expect(() => permit(query), query).toThrow()
     writeFileSync(path, 'still unlocked')
+  })
+  it('W08 W10 includes long authorized paths in the pinned file set without admitting aliases or protected files', async () => {
+    const { permit, root, directory } = await fixture()
+    const deep = join(directory, 'src', 'deep'.repeat(25), 'branch'.repeat(18))
+    mkdirSync(deep, { recursive: true })
+    const file = join(deep, 'selected.md')
+    expect(file.length).toBeGreaterThan(260)
+    writeFileSync(file, 'checked')
+    writeFileSync(join(deep, 'private.md'), 'synthetic-guarded-text')
+    linkSync(join(root, 'external.ts'), join(deep, 'alias.md'))
+    const lease = permit("rg --files -g '*.md' src")
+    try {
+      expect(lease.args.slice(lease.args.indexOf('--') + 1)).toEqual([file.replaceAll('\\', '/')])
+      expect(() => writeFileSync(file, 'blocked')).toThrow()
+    } finally { lease.close() }
+    writeFileSync(file, 'released')
   })
   it('distinguishes an unverified empty selection from excessive scope and releases all pins', async () => {
     const { permit, directory } = await fixture()

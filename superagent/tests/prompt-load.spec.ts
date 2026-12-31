@@ -102,7 +102,7 @@ async function chat(scenario: string, runtime: Runtime, network: boolean[]) {
     const unexpected = () => { throw new Error('Unexpected collaboration') }
     conversations.bind({ meetings: new Meetings(store, effects, engine, conversations, unexpected),
       consultations: new Consultations(store, effects, conversations.tools, unexpected) })
-    const session = vi.spyOn(conversations.tools, 'session').mockImplementation(async (_id, _message, _owner, _project, mode, _signal, _review, options) => ({
+    const session = vi.spyOn(conversations.tools, 'session').mockImplementation(async (_id, _message, _owner, _project, mode, _signal, options) => ({
       directory: 'C:/mock', permission_mode: mode, no_subagents: true, read_only: false, network_access: options?.network_access ?? true,
       event() {}, finish_files: () => undefined, async request() { throw new Error('Unexpected tool request') },
     }))

@@ -1,23 +1,28 @@
 /** Native tool loops follow the owner's frozen workflow permission mode. */
+import { commandGrant, nativeWorkspace } from './native-workspace.ts'
+import { executionGit, spawnWithGitGuard } from './worktree-runtime.ts'
 import { spawnEnvironment } from './environment-process.ts'
 import { useNativeRuntime } from '../../cluster/runtime-pool.ts'
 import { ResidentCli } from './resident-cli.ts'
 import { mkdirSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { channel } from 'node:diagnostics_channel'
 import type { AgentRole } from '../../cluster/model.ts'
 import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
 import { runtimeEnvironment } from '../../cluster/network.ts'
 import { runtimeEntry } from '../../cluster/runtime-entry.ts'
+import { networkOnly } from '../../cluster/operation-scope.ts'
 import { type Reasoner, type ReasoningResult, type SteeringAck } from './codex-reasoner.ts'
-import { agentInstructions, HOST_ACTION_TEXT_INSTRUCTIONS } from './agent-instructions.ts'
+import { agentInstructions, HOST_ACTION_TEXT_INSTRUCTIONS, HOST_ONLY_TEXT_INSTRUCTIONS } from './agent-instructions.ts'
 import { executionInstructions, nativePermissionNotice, nativePrompt, NativeSessionMismatch, type NativeSession } from './native-session.ts'
 import { attachmentImages, attachmentText } from '../../cluster/attachments.ts'
 import { cliTokenReporter } from '../../cluster/token-usage.ts'
 import { claudePlanningRead } from './claude-planning-read.ts'
 import { claudeOfflineEnvironment, claudeOfflinePolicy } from './claude-offline.ts'
 import { answerValues, UserQuestionsSchema } from './user-questions.ts'
+import { CLAUDE_QUESTION } from '../../cluster/tool-names.ts'
 import { agyNative } from './agy-native.ts'
 import { SINGLE_AGENT_INSTRUCTIONS, CLAUDE_DELEGATION_TOOLS, delegationTool, workerDelegationTool } from './single-agent.ts'
 import { GuidanceInbox, guidanceAccepted, type GuidanceInput } from './guidance-inbox.ts'
@@ -26,10 +31,58 @@ import { runtimeTimeout } from '../execution-clock.ts'
 import { visibleText } from './visible-output.ts'
 import { AgyReasoner } from './agy-reasoner.ts'
 import { commandPurpose, investigationCapability, markInvestigation } from '../../cluster/investigation-tools.ts'
-import { investigationServer, openInvestigationMcp } from './investigation-mcp.ts'
+import { claudeMcpName, investigationServer, openInvestigationMcp, type McpObserver } from './investigation-mcp.ts'
+import { hostDefinitions, isHostTool } from './host-tools.ts'
 import { nativeMessageText, reportAssistantText, reportProgress, reportThoughtBoundary, type ProgressUpdate } from '../../cluster/progress-broadcast.ts'
 
 interface PendingClaudeInput { receipt?: GuidanceInput; timer?: NodeJS.Timeout; shownText?: string }
+/** stream-json and MCP have independent id spaces. Bind exactly one open tool_use before executing. */
+function claudeCalls(session: NativeSession, fail: (message: string) => void) {
+  const calls = new Map<string, { name: string; args: unknown; stage: 'open' | 'sent' | 'returned' | 'done' }>()
+  const reject = () => fail('Claude 宿主工具回执与当前请求不一致，未自动重试。')
+  const waiting = new Set<() => void>()
+  const open = (name: string, args: unknown) => [...calls].filter(([, item]) =>
+    item.name === name && item.stage === 'open' && isDeepStrictEqual(item.args, args))
+  const observer: McpObserver = {
+    reject,
+    async waitForStart(name, args) {
+      if (open(name, args).length) return
+      await new Promise<void>(resolve => {
+        const finish = () => { clearTimeout(timer); waiting.delete(check); resolve() }
+        const check = () => { if (open(name, args).length) finish() }
+        const timer = setTimeout(finish, 1500)
+        waiting.add(check)
+      })
+    },
+    begin(_thread, name, args) {
+      if (!isHostTool(session, name)) return () => {}
+      const matches = open(name, args)
+      if (matches.length !== 1) throw new Error('找不到唯一的原生调用。')
+      const [callId, call] = matches[0]!
+      call.stage = 'sent'
+      return Object.assign(() => { call.stage = 'returned' }, { callId })
+    },
+  }
+  const prefix = claudeMcpName('')
+  return { observer, complete: () => [...calls.values()].every(item => item.stage === 'done'),
+    observe(event: any, thread: string) {
+      if (event.isReplay || !Array.isArray(event.message?.content)) return
+      for (const block of event.message.content) {
+        if (event.type === 'assistant' && block.type === 'tool_use' && block.name?.startsWith(prefix + 'agents_')) {
+          const name = block.name.slice(prefix.length)
+          if (!thread || thread !== event.session_id || event.parent_tool_use_id != null || !isHostTool(session, name) ||
+            !block.id || calls.has(block.id) || calls.size >= 128) return reject()
+          calls.set(block.id, { name, args: block.input, stage: 'open' })
+          for (const check of waiting) check()
+        } else if (event.type === 'user' && block.type === 'tool_result') {
+          const call = calls.get(block.tool_use_id)
+          if (!call) continue
+          if (event.session_id !== thread || call.stage !== 'returned') return reject()
+          call.stage = 'done'
+        }
+      }
+    } }
+}
 const claudeEvents = channel('agents.claude.lifecycle')
 function plainClaudeReply(value: unknown): value is string {
   return typeof value === 'string' && nativeMessageText(value) && !/^\s*"/.test(value)
@@ -57,7 +110,7 @@ export function claudeProgress(event: any): ProgressUpdate[] {
 
 /** Streams the official CLI's own tools and retains its permission decisions and session identity. */
 export class NativeCli implements Reasoner {
-  readonly capabilities = { steer: 'native', intermediate: 'native', attribution: 'unknown', streaming: false, investigation: investigationCapability(this.run) } as const
+  get capabilities() { return { steer: 'native', intermediate: 'native', attribution: 'unknown', streaming: false, investigation: investigationCapability(this.run), text: !!investigationCapability(this.run), host_tools: !!investigationCapability(this.run) } as const }
   readonly supportsSteering = true
   constructor(private readonly runtime: 'claude_cli' | 'antigravity_cli',
     private readonly options: { directory?: string; binary?: string; prefix?: string[]; timeout_ms?: number; startup_timeout_ms?: number; idle_timeout_ms?: number; steering_timeout_ms?: number } = {}) {}
@@ -72,6 +125,7 @@ export class NativeCli implements Reasoner {
   private async runRaw(role: AgentRole, input: string, schema: Record<string, unknown>, signal: AbortSignal,
     configuration?: ReasoningConfiguration, session?: NativeSession, observe?: Parameters<Reasoner['run']>[6], textContext?: Pick<NativeSession, 'directory' | 'environment'>): Promise<ReasoningResult> {
     if (signal.aborted) throw new Error('原生执行会话已取消。')
+    const plain = configuration?.output_mode === 'text'
     const textOnly = !session
     if (!session) {
       if (this.runtime !== 'claude_cli') throw new Error('原生执行会话未授权。')
@@ -80,20 +134,31 @@ export class NativeCli implements Reasoner {
         event: (type, data) => { if (type === 'session.started' && typeof data.thread_id === 'string') configuration?.text_session?.started(data.thread_id) },
         request: async () => ({ decision: 'decline' }) }
     }
+    if (session.resourceBoundary && session.resourcePaths?.length === 0) session = { ...session, read_only: true }
     const agy = this.runtime === 'antigravity_cli', model = configuration?.agent.model || configuration?.runtime.model
     const mode = session.permission_mode ?? 'ask', full = mode === 'full'
-    const managed = session.investigation_tools
+    const managed = session.investigation_tools, host = hostDefinitions(session)
     const answering = !agy && !!session.peer_answer
+    const bounded = !!session.resourceBoundary && !agy && !managed && !answering
+    const workspace = bounded && !session.read_only && session.network_access && commandGrant(session)
+      ? await nativeWorkspace(session, signal, 'Claude') : undefined
+    if (bounded && !workspace && (full && !session.isolated_workspace && !session.direct_workspace || session.environment?.kind === 'docker' ||
+        !session.read_only && session.network_access && !(session.resource && session.assertWork && session.resourcePaths?.length)))
+      throw new Error('Claude 原生命令需要可核验的授权工作区，本次未启动。')
     if (answering && (!session.resumed_thread || managed)) throw new Error('Claude 答疑缺少可核验的原会话，工具和用户提问未获准。')
     const canAsk = !agy && !answering && !configuration?.auxiliary_instruction
       && (!!configuration?.ask_user || !textOnly && session.purpose !== 'master_readonly')
-    const offline = !managed && !textOnly && !answering && !agy && !full && !session.network_access && session.environment?.kind !== 'docker' ? claudeOfflinePolicy(session, canAsk) : undefined
+    const offline = !managed && !textOnly && !answering && !agy && !workspace &&
+      (bounded || !session.network_access || session.claude_read) && session.environment?.kind !== 'docker' ? claudeOfflinePolicy(session, canAsk) : undefined
+    if (offline && host.length && !bounded) { offline.close(); throw new Error('Claude 禁网配置未开放 MCP，未改用其他通道。') }
     input = attachmentText(input, configuration?.attachments)
     const agent = configuration?.agent
-    const instructions = textOnly && configuration?.auxiliary_instruction ? configuration.auxiliary_instruction : [textOnly ? HOST_ACTION_TEXT_INSTRUCTIONS : executionInstructions(session),
-      `本次身份：${role}`, agentInstructions(role, configuration), offline?.instructions,
-      canAsk ? '需要用户选择时可用 AskUserQuestion。同伴答疑期间禁止提问。回答只用于澄清，不能替代授权。' : '',
-      !textOnly && session.no_subagents ? SINGLE_AGENT_INSTRUCTIONS : '', configuration?.context_protocol].filter(Boolean).join('\n\n')
+    const instructions = textOnly && configuration?.auxiliary_instruction ? configuration.auxiliary_instruction : [textOnly ? plain ? HOST_ONLY_TEXT_INSTRUCTIONS : HOST_ACTION_TEXT_INSTRUCTIONS : executionInstructions(session, configuration),
+      !agy && `本次身份：${role}`, agentInstructions(role, configuration), offline?.instructions,
+      workspace?.instructions,
+      canAsk ? `需要用户选择时可用 ${CLAUDE_QUESTION}。同伴答疑期间禁止提问。回答只用于澄清，不能替代授权。` : '',
+      !textOnly && !(agy && session.formal_worker) && session.no_subagents && configuration?.output_mode !== 'text' ? SINGLE_AGENT_INSTRUCTIONS : '',
+      !(agy && session.formal_worker) && configuration?.context_protocol].filter(Boolean).join('\n\n')
     if (agy) return agyNative(`本次身份：${role}\n${input}`, schema, signal, configuration, session, { ...this.options, instructions }, observe)
     const delivery = nativePrompt(configuration, session.resumed_thread, instructions, schema, { role, purpose: configuration?.prompt_purpose, textOnly })
     const reportUsage = cliTokenReporter(configuration, 'claude')
@@ -101,20 +166,31 @@ export class NativeCli implements Reasoner {
     if (managed?.command && (agent?.runtime !== 'claude_cli' || !commandPurpose(configuration)))
       throw new Error('Claude 只读命令未获本轮授权。')
     const reads = claudePlanningRead(session, signal)
-    const mcp = await openInvestigationMcp(session, signal)
-    const mcpTools = managed?.definitions.map(t => 'mcp__' + investigationServer + '__' + t.name) ?? []
-    const builtins = [...reads?.tools ?? [], ...canAsk ? ['AskUserQuestion'] : []]
+    const mcp = await openInvestigationMcp(session, signal, !!workspace)
+    const mcpTools = [...managed?.definitions ?? [], ...host].map(t => claudeMcpName(t.name))
+    const builtins = [...reads?.tools ?? [], ...canAsk ? [CLAUDE_QUESTION] : []]
     const masterTools = [...mcpTools, ...builtins]
+    const projectTools = ['Read', 'Glob', 'Grep', 'Write', 'Edit', 'Bash', 'PowerShell', 'WebSearch', 'WebFetch']
+    const copyTools = workspace ? [...projectTools, ...builtins] : []
     const textMode = canAsk || reads ? 'default' : 'dontAsk'
-    const args = ['--print', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json', '--json-schema', JSON.stringify(schema),
+    // Keep one interactive channel. Claude's own auto mode can deny a request
+    // outright, before the host can check project scope or ask the owner.
+    const nativeMode = textOnly || managed || answering ? textMode : offline ? offline.permission
+      : session.read_only ? 'plan' : 'default'
+    const hostReview = !managed && !offline && !textOnly && !answering
+    const args = ['--print', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json', ...plain ? [] : ['--json-schema', JSON.stringify(schema)],
+        ...!managed && mcp ? ['--strict-mcp-config', '--mcp-config', JSON.stringify({ mcpServers: { [investigationServer]: mcp.http ?? mcp.config } }), '--allowedTools', ...mcpTools] : [],
+        ...workspace ? ['--tools', copyTools.join(','), '--setting-sources=', '--settings',
+          JSON.stringify({ disableAllHooks: true, autoMemoryEnabled: false, permissions: { ask: projectTools } }), '--no-chrome', '--disable-slash-commands',
+          ...mcp ? [] : ['--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}']] : [],
         ...textOnly || managed || answering ? ['--tools', builtins.join(','), '--strict-mcp-config', '--mcp-config', JSON.stringify({ mcpServers: mcp ? { [investigationServer]: mcp.config } : {} }),
           ...mcp ? ['--allowedTools', ...mcpTools] : [], '--setting-sources=',
           '--settings', JSON.stringify({ disableAllHooks: true, autoMemoryEnabled: false,
-            ...reads ? { permissions: { ask: reads.tools } } : {} }), '--no-chrome', '--disable-slash-commands', '--permission-mode', textMode] : offline ? offline.args : ['--permission-mode', full ? 'bypassPermissions' : session.read_only ? 'plan' : mode === 'auto' ? 'auto' : 'default',
-          ...full ? ['--dangerously-skip-permissions'] : session.permission_mode ? ['--permission-prompt-tool', 'stdio'] : []],
+            ...reads ? { permissions: { ask: reads.tools } } : {} }), '--no-chrome', '--disable-slash-commands', '--permission-mode', textMode] : offline ? offline.args : ['--permission-mode', nativeMode,
+          ...hostReview && !workspace ? ['--settings', JSON.stringify({ permissions: { ask: projectTools } })] : []],
         ...textOnly && configuration?.auxiliary_instruction ? ['--no-session-persistence', '--system-prompt'] : ['--append-system-prompt'],
         instructions, ...session.resumed_thread ? ['--resume', session.resumed_thread] : []]
-    if ((canAsk || reads) && !args.includes('--permission-prompt-tool')) args.push('--permission-prompt-tool', 'stdio')
+    if (canAsk || reads || hostReview || offline) args.push('--permission-prompt-tool', 'stdio')
     for (const directory of new Set((session.read_paths ?? []).map(path => dirname(path)))) args.push('--add-dir', directory)
     if (session.no_subagents || session.formal_worker) args.push('--disallowedTools', ...CLAUDE_DELEGATION_TOOLS)
     const forbidden = (name: string) => session.formal_worker ? workerDelegationTool(name) : session.no_subagents && delegationTool(name)
@@ -124,18 +200,20 @@ export class NativeCli implements Reasoner {
     if (agent?.reasoning_effort) args.push('--effort', agent.reasoning_effort)
     const binary = session.environment?.kind === 'docker' ? 'claude' : this.options.binary || runtimeEntry(this.runtime, configuration?.runtime.path).path
     const environment = runtimeEnvironment(configuration?.proxy)
-    const env = offline || managed || answering ? claudeOfflineEnvironment(environment) : environment
-    if (managed) env.ENABLE_TOOL_SEARCH = 'false'
-    if (reads?.tools.includes('Bash')) {
+    const env = workspace || offline || managed || answering ? claudeOfflineEnvironment(environment) : environment
+    if (managed || mcp) env.ENABLE_TOOL_SEARCH = 'false'
+    if (workspace || reads?.tools.includes('Bash')) {
       env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = '1'
       for (const key of Object.keys(env)) if (/^(BASH_ENV|ENV|PSModulePath)$/i.test(key)) delete env[key]
     }
     let transferred = false
     try {
-      const lease = await useNativeRuntime(configuration, 'claude', [binary, this.options.prefix, instructions, offline?.source, !!observe, env, mcp?.config, managed?.identity, builtins, answering],
+      const lease = await useNativeRuntime(configuration, 'claude', [binary, this.options.prefix, instructions, offline?.source, !!observe, env, mcp?.config, managed?.identity, builtins, answering, plain, workspace?.identity, copyTools, nativeMode, hostReview, mode],
         signal, session.resumed_thread, () => {
-        const child = spawnEnvironment(binary, [...this.options.prefix ?? [], ...args],
-          { cwd: session.directory, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env }, session.environment)
+        const argv = [...this.options.prefix ?? [], ...args]
+        const child = workspace ? workspace.spawn(binary, argv, env) : spawnWithGitGuard(executionGit(session), env,
+          guarded => spawnEnvironment(binary, argv, { cwd: session.directory, windowsHide: true,
+            stdio: ['pipe', 'pipe', 'pipe'], env: guarded }, session.environment))
         const conn = new ResidentCli(child, offline, !session.environment || session.environment.kind === 'local')
         transferred = true
         return conn
@@ -144,7 +222,7 @@ export class NativeCli implements Reasoner {
       let finish!: (code: number | null) => void
       const closed = new Promise<number | null>(resolve => { finish = resolve })
       conn.listen(child, 'close', finish)
-      let retain = false, requests = 0, policyConfirmed = lease.warm || !managed && !session.permission_mode
+      let retain = false, requests = 0, policyConfirmed = lease.warm || !workspace && !managed && !session.permission_mode
       let failure: Error | undefined, bytes = 0, thread = '', initialized = lease.warm && !!offline, initSeen = false
       const primaryId = observe ? randomUUID() : undefined
       const guidance = new GuidanceInbox()
@@ -177,13 +255,24 @@ export class NativeCli implements Reasoner {
           pendingReplies.delete(reply)
         }
       }
-      const questionIds = new Set<string>()
+      let pendingText: { id?: string; body: string; reply?: string; standalone: boolean } | undefined
+      const flushText = () => {
+        if (pendingText) showText(pendingText.body, pendingText.id, pendingText.reply, pendingText.standalone)
+        pendingText = undefined
+      }
+      const requestIds = new Set<string>()
+      const approvals = new AbortController()
+      const approvalSignal = AbortSignal.any([signal, approvals.signal])
       const fail = (message: string | Error) => { failure ??= typeof message === 'string' ? new Error(message) : message; finish(null) }
+      const bound = host.length ? claudeCalls(session, fail) : undefined
       const onAbort = () => fail('原生调用已取消。')
       signal.addEventListener('abort', onAbort, { once: true }); if (signal.aborted) onAbort()
       const timeout = setTimeout(() => fail('原生调用超时，未自动重试。'), runtimeTimeout(session, this.options.timeout_ms, 30 * 60_000))
       conn.listen(child, 'error', () => fail('原生 CLI 无法启动，请检查路径与登录。'))
       conn.listen(child.stdin, 'error', () => fail('原生 CLI 输入连接断开。'))
+      if (workspace) conn.listen(child.stderr, 'data', chunk => {
+        if (String(chunk).includes('windows-acl-run:')) fail('Claude 授权工作区的 Windows 沙箱启动或清理失败，未重试。')
+      })
       child.stderr.resume()
       conn.listen(lines, 'line', line => {
         if (failure) return
@@ -195,6 +284,11 @@ export class NativeCli implements Reasoner {
             claudeEvents.publish({ at: new Date().toISOString(), event: event.type, primary: event.user_message_uuid === primaryId && !!primaryId,
               inputs: Array.isArray(event.user_message_uuids) ? event.user_message_uuids.length : undefined,
               failure: event.is_error || event.error ? claudeFailure(event) : undefined })
+          if (bound && event.type === 'system' && event.subtype === 'init' &&
+            (!mcp?.listed || !Array.isArray(event.tools) || !mcpTools.every(name => event.tools.includes(name)) ||
+            event.mcp_servers?.length !== 1 || event.mcp_servers[0].name !== investigationServer || event.mcp_servers[0].status !== 'connected')) {
+            fail('Claude 未确认本轮宿主工具配置。'); return
+          }
           if (session.purpose === 'master_readonly' && event.type === 'system' && event.subtype === 'init'
             && (!Array.isArray(event.tools) || event.tools.some((tool: string) => ![...masterTools, 'StructuredOutput'].includes(tool))
               || reads && (!Array.isArray(event.mcp_servers) || !reads.tools.every(name => event.tools.includes(name)))
@@ -206,12 +300,19 @@ export class NativeCli implements Reasoner {
             try { reads.observe(event, thread) }
             catch (error) { fail(error instanceof Error ? error : 'Claude 文件工具核验失败。'); return }
           }
+          if (workspace && event.type === 'system' && event.subtype === 'init' &&
+            (!Array.isArray(event.tools) || event.tools.some((name: string) => ![...copyTools, ...mcpTools, 'StructuredOutput'].includes(name))
+              || !event.tools.includes('Read') || !event.tools.includes('Write') || !Array.isArray(event.mcp_servers)
+              || !mcp && event.mcp_servers.length)) { fail('Claude 未确认授权工作区的原生工具范围。'); return }
+          if (workspace && !policyConfirmed && ['assistant', 'result', 'control_request'].includes(event.type)) {
+            fail('Claude 未确认授权工作区的工具配置。'); return
+          }
           if (managed && !policyConfirmed && ['assistant', 'result', 'control_request'].includes(event.type)) {
             fail('Claude 未确认调查工具权限。'); return
           }
           if (session.purpose === 'master_readonly' && event.type === 'assistant' && event.message?.content?.some((block: any) =>
             block.type === 'tool_use' && ![...masterTools, 'StructuredOutput'].includes(block.name))) { fail('Claude 总控返回只读范围外工具，已停止。'); return }
-          const allowedQuestion = (tool: unknown) => canAsk && !session.peer_answer && tool === 'AskUserQuestion'
+          const allowedQuestion = (tool: unknown) => canAsk && !session.peer_answer && tool === CLAUDE_QUESTION
           if ((textOnly || answering) && event.type === 'system' && event.subtype === 'init' && (event.permissionMode !== textMode || !Array.isArray(event.tools)
             || event.tools.some((tool: string) => tool !== 'StructuredOutput' && !allowedQuestion(tool)) || event.mcp_servers?.length)) { fail('Claude 未接受无工具文本策略。'); return }
           if (answering || textOnly && configuration?.auxiliary_instruction) {
@@ -229,24 +330,23 @@ export class NativeCli implements Reasoner {
           }
           if (event.type === 'assistant' && event.message?.content?.some((block: { type?: string; name?: string }) =>
             block.type === 'tool_use' && forbidden(block.name ?? ''))) { fail(prohibition + '，已停止调用。'); return }
-          if (!offline && (managed || session.permission_mode) && event.type === 'system' && event.subtype === 'init') {
-            const expected = managed || answering ? textMode : full ? 'bypassPermissions' : session.read_only ? 'plan' : mode === 'auto' ? 'auto' : 'default'
-            if (event.permissionMode !== expected) { fail('Claude 未接受所选工作流权限档位，未降级或扩大权限。'); return }
+          if (!offline && (workspace || managed || session.permission_mode) && event.type === 'system' && event.subtype === 'init') {
+            if (event.permissionMode !== nativeMode) { fail('Claude 未接受所选工作流权限档位，未降级或扩大权限。'); return }
             policyConfirmed = true
-            session.event('session.permissions', { mode, native_mode: expected })
+            session.event('session.permissions', { mode, native_mode: nativeMode, ...hostReview && { reviewer: 'host' } })
           }
           if (offline && event.type === 'system' && event.subtype === 'init') {
-            if (initSeen || event.permissionMode !== 'dontAsk' || !Array.isArray(event.tools)
-              || event.tools.some((tool: unknown) => typeof tool !== 'string' || ![...offline.tools, 'StructuredOutput'].includes(tool))
-              || !event.tools.includes('Read') || !Array.isArray(event.mcp_servers) || event.mcp_servers.length) {
-              fail('Claude 未接受工具禁网策略，未执行工作项。'); return
+            if (initSeen || event.permissionMode !== offline.permission || !Array.isArray(event.tools)
+              || event.tools.some((tool: unknown) => typeof tool !== 'string' || ![...offline.tools, ...mcpTools, 'StructuredOutput'].includes(tool))
+              || !event.tools.includes('Read') || !Array.isArray(event.mcp_servers) || !mcp && event.mcp_servers.length) {
+              fail(session.network_access ? 'Claude 未接受文件工具限制，未执行工作项。' : 'Claude 未接受工具禁网策略，未执行工作项。'); return
             }
-            initSeen = initialized = true
-            session.event('session.tool_policy', { network_access: false, commands: false, tools: offline.tools, read_only: session.read_only })
+            policyConfirmed = initSeen = initialized = true
+            session.event('session.tool_policy', { network_access: offline.tools.includes('WebSearch'), commands: false, tools: offline.tools, read_only: session.read_only })
           }
           if (offline && event.type === 'assistant' && (!initialized || event.message?.content?.some((block: { type?: string; name?: string }) =>
-            block.type === 'tool_use' && ![...offline.tools, 'StructuredOutput'].includes(block.name ?? '')))) {
-            fail('Claude 返回了禁网范围外的工具调用，已终止。'); return
+            block.type === 'tool_use' && ![...offline.tools, ...mcpTools, 'StructuredOutput'].includes(block.name ?? '')))) {
+            fail(session.network_access ? 'Claude 返回了文件工具范围外的调用，已终止。' : 'Claude 返回了禁网范围外的工具调用，已终止。'); return
           }
           const sessionId = event.session_id
           if (sessionId !== undefined) {
@@ -257,7 +357,8 @@ export class NativeCli implements Reasoner {
             if (!thread && (event.type === 'system' && event.subtype === 'init' || event.type === 'assistant' ||
               event.type === 'result' && !event.is_error && event.subtype === 'success')) {
               lease.confirm(sessionId)
-              mcp?.bind(sessionId)
+              if (bound && (event.type !== 'system' || event.subtype !== 'init')) { fail('Claude 缺少宿主工具初始化确认。'); return }
+              mcp?.bind(sessionId, bound?.observer)
               thread = sessionId; session.event('session.started', { thread_id: thread })
               session.submission?.('accepted')
               session.activity?.('running')
@@ -309,6 +410,8 @@ export class NativeCli implements Reasoner {
             continuing = true
           }
           if (['assistant', 'user', 'system'].includes(event.type)) {
+            bound?.observe(event, thread)
+            if (failure) return
             const progress = claudeProgress(event)
             if (event.type === 'assistant' && typeof event.message?.model === 'string' && event.message.model)
               reportThoughtBoundary(configuration, event.message.model)
@@ -320,7 +423,13 @@ export class NativeCli implements Reasoner {
               const source = { thread_id: thread, message_id: event.message.id ?? event.uuid }
               const blocks = event.message.content.filter((block: any) => block.type === 'text' && typeof block.text === 'string')
               const text = blocks.map((block: any) => visibleText(block.text, configuration, source)).join('')
-              if (plainClaudeReply(text)) {
+              if (plain) {
+                // The last assistant message can be echoed in result. Hold only that one message.
+                if (pendingText && (!source.message_id || pendingText.id !== source.message_id)) flushText()
+                if (text.trim()) pendingText = { id: source.message_id, body: text, reply: pendingReplies.values().next().value,
+                  standalone: blocks.length === 1 && event.message.content.length === 1 && !!source.message_id }
+                if (event.message.content.some((block: any) => block.type === 'tool_use')) flushText()
+              } else if (plainClaudeReply(text)) {
                 assistantTexts.add(text.trim())
                 const standalone = blocks.length === 1 && event.message.content.length === 1 && !!source.message_id
                 showText(text, source.message_id, pendingReplies.values().next().value, standalone)
@@ -337,7 +446,7 @@ export class NativeCli implements Reasoner {
               for (const block of content) if (block.id || block.tool_use_id)
                 session.activity(block.name === 'StructuredOutput' ? 'report' : 'progress', block.type + ':' + (block.id ?? block.tool_use_id))
             }
-            if (content.length) session.event('native.tool', session.investigation_tools ? {
+            if (content.length) session.event('native.tool', reads || session.investigation_tools || bound ? {
               type: event.type, message: { content: content.map(({ type, id, name, tool_use_id, is_error }: any) =>
                 ({ type, id, name, tool_use_id, is_error })) },
             } : { ...event, message: { ...event.message, content } }, thread)
@@ -365,15 +474,23 @@ export class NativeCli implements Reasoner {
                 status: 'failed', pending_guidance: pendingResults.size })
               fail('原生 CLI 未成功结束。'); return
             }
-            const output = value.structured_output ?? value.result
+            if (bound && !bound.complete()) { fail('Claude 宿主工具缺少对应的终态回执，未自动重试。'); return }
+            const output = plain ? value.result ?? pendingText?.body : value.structured_output ?? value.result
+            if (plain) {
+              const final = original || !ids.length && !primary && !unattributed
+              const echo = pendingText && pendingText.body === output
+              if (echo && final) pendingText = undefined
+              else flushText()
+              if (!final && !echo && typeof output === 'string') showText(output, value.uuid, ids[0], false)
+            }
             // Some versions repeat assistant text in result, others supply it
             // only there. Never deduplicate identical independent assistant IDs by text.
-            if (plainClaudeReply(value.result) && !assistantTexts.has(value.result.trim())
+            if (!plain && plainClaudeReply(value.result) && !assistantTexts.has(value.result.trim())
               && !ids.some(id => pendingResults.get(id)?.shownText === value.result.trim())
               && !value.permission_denials?.length && value.session_id === thread && value.parent_tool_use_id == null)
               showText(value.result, value.uuid, ids.length ? ids.find(id => pendingReplies.has(id)) : pendingReplies.values().next().value, false)
             assistantTexts.clear()
-            if (!plainClaudeReply(output) && (original || !ids.length && !primary)) session.activity?.('report')
+            if ((plain || !plainClaudeReply(output)) && (original || !ids.length && !primary)) session.activity?.('report')
             for (const id of ids) if (id !== primaryId) {
               const pending = pendingResults.get(id)!
               clearTimeout(pending.timer)
@@ -389,7 +506,7 @@ export class NativeCli implements Reasoner {
               // A legacy stream can mix plain replies with the report. Preserve the first
               // schema-valid candidate and prefer an explicit primary binding if one arrives.
               try {
-                (format ??= new OutputFormat(schema)).read(candidate.output)
+                if (!plain) (format ??= new OutputFormat(schema)).read(candidate.output)
                 unattributed = candidate
               } catch (error) {
                 if (!(error instanceof OutputFormatError)) throw error
@@ -403,14 +520,19 @@ export class NativeCli implements Reasoner {
           } else if (event.type === 'control_request') {
             if (managed && !reads?.tools.includes(event.request?.tool_name) && !allowedQuestion(event.request?.tool_name)) { fail('只读调查不能临时申请其他工具。'); return }
             if (inputClosed || session.resumed_thread && !thread || event.session_id && event.session_id !== thread) { fail('Claude 权限请求不属于当前轮次。'); return }
-            if (event.request?.subtype !== 'can_use_tool' || typeof event.request_id !== 'string') { fail('CLI 请求了未支持的交互协议。'); return }
+            if (event.request?.subtype !== 'can_use_tool' || typeof event.request_id !== 'string' || !event.request_id.trim() ||
+                requestIds.has(event.request_id)) { fail('CLI 请求了未支持或重复的交互协议。'); return }
+            requestIds.add(event.request_id)
             const request = event.request
             if (reads?.tools.includes(request.tool_name)) {
               if (!thread || !policyConfirmed || inputClosed) { fail('Claude 尚未确认只读会话。'); return }
-              try {
-                const response = reads.decide(event.request_id, request)
+              requests++
+              void reads.decide(event.request_id, request).then(response => {
+                if (failure || signal.aborted || inputClosed) return
+                session.assertWork?.()
                 child.stdin.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: event.request_id, response } }) + '\n')
-              } catch (error) { fail(error instanceof Error ? error : 'Claude 文件工具未获授权。') }
+              }).catch(error => fail(error instanceof Error ? error : 'Claude 文件工具未获授权。'))
+                .finally(() => { requests--; closeIfFinished() })
               return
             }
             if (forbidden(request.tool_name ?? '')) {
@@ -418,14 +540,13 @@ export class NativeCli implements Reasoner {
               child.stdin.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: event.request_id,
                 response: { behavior: 'deny', message: prohibition + '。' } } }) + '\n'); return
             }
-            if (request.tool_name === 'AskUserQuestion') {
-              if (!allowedQuestion(request.tool_name) || !thread || questionIds.has(event.request_id) || !Array.isArray(request.input?.questions)
+            if (request.tool_name === CLAUDE_QUESTION) {
+              if (!allowedQuestion(request.tool_name) || !thread || !Array.isArray(request.input?.questions)
                 || offline && !initialized || !offline && !policyConfirmed) { fail('Claude 用户提问未获准或与已确认的会话不匹配。'); return }
               const questions = UserQuestionsSchema.parse(request.input.questions.map((question: any, index: number) => ({
                 id: String(index), question: question.question, options: question.options, multi_select: question.multiSelect === true,
               })))
               if (new Set(questions.map(q => q.question)).size !== questions.length) { fail('Claude 用户问题重复，无法唯一匹配回答。'); return }
-              questionIds.add(event.request_id)
               requests++
               session.assertWork?.()
               const pending = configuration?.ask_user && !session.formal_worker ? configuration.ask_user(questions) : session.request('item/tool/requestUserInput', { questions })
@@ -438,14 +559,37 @@ export class NativeCli implements Reasoner {
               }, () => fail('CLI 用户答复已失效，未继续调用。')).finally(() => { requests--; closeIfFinished() })
               return
             }
-            if (offline) { fail('Claude 禁网策略不允许额外的操作审批。'); return }
+            if (offline && (!initialized || !offline.eligible(request.tool_name, request.input)) ||
+                workspace && !copyTools.includes(request.tool_name)) {
+              fail(session.network_access ? 'Claude 本轮不允许扩大工具范围。' : 'Claude 禁网策略不允许额外的操作审批。'); return
+            }
+            if (!thread || !policyConfirmed || typeof request.tool_name !== 'string' || !request.tool_name.trim() ||
+                !request.input || typeof request.input !== 'object' || Array.isArray(request.input)) {
+              fail('Claude 操作缺少有效的会话、工具或参数，未执行。'); return
+            }
+            session.assertWork?.()
+            workspace?.validate()
+            const tool = request.tool_name
+            const kind = ['Edit', 'Write', 'MultiEdit', 'NotebookEdit'].includes(tool) ? 'edit'
+              : tool === 'Read' ? 'read' : ['Glob', 'Grep'].includes(tool) ? 'search'
+              : ['WebSearch', 'WebFetch'].includes(tool) ? 'fetch' : ['Bash', 'PowerShell'].includes(tool) ? 'execute' : 'other'
+            const params = { tool, kind, arguments: request.input, reason: request.decision_reason, cwd: session.directory,
+              native_request_id: event.request_id, harnessTool: true,
+              ...offline && session.read_only && (kind === 'read' || kind === 'search') && { guarded_read: true },
+              ...request.blocked_path != null && { blocked_path: request.blocked_path } }
+            const method = kind === 'edit' ? 'item/fileChange/requestApproval' : 'item/commandExecution/requestApproval'
+            if (offline && kind === 'fetch' && !networkOnly(method, params)) { fail('Claude 文件策略不允许附带额外操作的网络访问。'); return }
             requests++
-            void session.request('item/commandExecution/requestApproval', { tool: request.tool_name, arguments: request.input,
-              reason: request.decision_reason, cwd: session.directory }).then((answer: any) => {
+            const pending = session.request(method, params, approvalSignal)
+            void pending.then((answer: any) => {
               if (failure || signal.aborted || inputClosed) return
+              session.assertWork?.()
+              workspace?.validate()
+              if (offline && answer?.decision === 'accept' && !offline.eligible(tool, request.input)) throw new Error('Claude 文件授权已失效。')
+              if (answer?.decision !== 'accept' && answer?.decision !== 'decline') throw new Error('CLI 未取得本次操作的决定。')
               child.stdin.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: event.request_id,
                 response: answer?.decision === 'accept' ? { behavior: 'allow', updatedInput: request.input } : { behavior: 'deny', message: '工作流权限请求未获批准。' } } }) + '\n')
-            }, () => fail('CLI 权限答复失败，未执行待批准操作。')).finally(() => { requests--; closeIfFinished() })
+            }).catch(() => fail('CLI 权限答复失败，未执行待批准操作。')).finally(() => { requests--; closeIfFinished() })
           }
         } catch { fail('原生 CLI 返回无效结构化输出。') }
       })
@@ -454,14 +598,16 @@ export class NativeCli implements Reasoner {
         const images = attachmentImages(configuration?.attachments)
         signal.throwIfAborted()
         session.assertWork?.()
+        workspace?.validate()
         session.submission?.('sending')
         child.stdin.write(`${JSON.stringify({ type: 'user', uuid: primaryId, ...(session.resumed_thread ? { session_id: session.resumed_thread } : {}), message: { role: 'user', content: images.length
           ? [{ type: 'text', text: content }, ...images.map(file => ({ type: 'image', source: { type: 'base64', media_type: file.media_type, data: file.data } }))] : content } })}\n`)
         const code = await closed
         if (failure) throw failure
         const result = primary ?? unattributed ?? malformed
+        if (workspace && !thread) throw new Error('Claude 未能在授权工作区中完成启动，请核对 Windows 沙箱及原生会话目录。')
         if (code !== 0 || !result || !thread || requests || continuing) throw new Error('原生 CLI 没有有效的成功回执。')
-        if (!denied && plainClaudeReply(result.output))
+        if (!plain && !denied && plainClaudeReply(result.output))
           throw new Error('Claude 已输出中间消息，但原任务缺少最终结果，未自动重试。')
         delivery.confirm(thread)
         if (denied && managed && configuration?.prompt_purpose === 'plan')
@@ -476,6 +622,7 @@ export class NativeCli implements Reasoner {
       } finally {
         inputClosed = true
         for (const pending of pendingResults.values()) clearTimeout(pending.timer)
+        approvals.abort()
         guidance.close(); clearTimeout(timeout); signal.removeEventListener('abort', onAbort); conn.detach()
         try { observe?.(undefined) } finally { await lease.release(retain ? thread : undefined) }
       }

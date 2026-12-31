@@ -1,9 +1,9 @@
 /** Context-aware shared UI widgets: page/section headers, timestamps, Markdown rendering, and confirmation actions. */
-import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Fragment, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { SetupProblem } from '../setup.ts'
 import { Button, Icon, InfoTip, Modal, StateDot, type DotState, type IconName } from './controls.tsx'
 import { inlines, isLocalFileLink, linkify, markdownBlocks, type Inline } from './markdown.ts'
-import { Diagram, MathText, VisualImage } from './visuals.tsx'
+import { Diagram, InlineVisual, MathText, VisualImage } from './visuals.tsx'
 import { useAction, usePanel, usePanelData } from './provider.tsx'
 import { settingsRoute, type SettingsGroup } from './route.ts'
 import { errorText, fullTime, readableMarkers, setupText, when } from './text.ts'
@@ -45,17 +45,29 @@ export function KeyValues({ rows }: { rows: [string, ReactNode][] }) {
     style={{ display: 'contents' }}><dt>{key}</dt><dd>{value}</dd></div>)}</dl>
 }
 
-function Inlines({ parts, scopeId }: { parts: Inline[]; scopeId?: string }) {
-  return <>{parts.map((part, index) => part.kind === 'bold' ? <strong key={index}>{part.text.split(/`([^`]+)`/g).map((piece, i) =>
-    i % 2 ? <code key={i} className="dt-code">{piece}</code> : piece)}</strong>
-    : part.kind === 'code' ? <code key={index} className="dt-code">{part.text}</code>
-    : part.kind === 'link' ? isLocalFileLink(part.url)
-      ? scopeId ? <a key={index} className="dt-inline-link" href={`/orchestrator/api/file-links/preview?scope_id=${encodeURIComponent(scopeId)}&path=${encodeURIComponent(part.url)}`} title={part.url} {...external}>{part.text}</a>
-        : <span key={index} title={part.url}>{part.text}</span>
-      : <a key={index} className="dt-inline-link" href={part.url} title={part.url} {...external}>{part.text}</a>
-    : part.kind === 'image' ? <VisualImage key={index} source={part.url} alt={part.text} scopeId={scopeId} />
-    : part.kind === 'math' ? <MathText key={index} code={part.text} />
-    : <Fragment key={index}>{part.text}</Fragment>)}</>
+function renderInlines(parts: Inline[], scopeId?: string, format = (text: string) => text, reference?: (text: string) => ReactNode): ReactNode {
+  return parts.map((part, index) => {
+    if (part.kind === 'bold' || part.kind === 'italic' || part.kind === 'strike') {
+      const Tag = part.kind === 'bold' ? 'strong' : part.kind === 'italic' ? 'em' : 'del'
+      return <Tag key={index}>{part.children ? renderInlines(part.children, scopeId, format, reference) : format(part.text)}</Tag>
+    }
+    if (part.kind === 'code') return <code key={index} className="dt-code">{part.text}</code>
+    if (part.kind === 'reference') return <Fragment key={index}>{reference?.(part.text) ?? part.text}</Fragment>
+    if (part.kind === 'link') return isLocalFileLink(part.url)
+      ? scopeId ? <a key={index} className="dt-inline-link" href={`/orchestrator/api/file-links/preview?scope_id=${encodeURIComponent(scopeId)}&path=${encodeURIComponent(part.url)}`} title={part.url} {...external}>{format(part.text)}</a>
+        : <span key={index} title={part.url}>{format(part.text)}</span>
+      : <a key={index} className="dt-inline-link" href={part.url} title={part.url} {...external}>{format(part.text)}</a>
+    if (part.kind === 'image') return <VisualImage key={index} source={part.url} alt={part.text} scopeId={scopeId} />
+    if (part.kind === 'math') return <MathText key={index} code={part.text} />
+    return <Fragment key={index}>{format(part.text)}</Fragment>
+  })
+}
+
+// Use local targets instead of changing the application's hash route.
+function jumpToNote(id: string) {
+  const target = document.getElementById(id)
+  target?.focus({ preventScroll: true })
+  target?.scrollIntoView?.({ block: 'center' })
 }
 function CodeBlock({ text, language }: { text: string; language: string }) {
   const [highlight, setHighlight] = useState<typeof highlightCode>()
@@ -99,18 +111,40 @@ function CodeBlock({ text, language }: { text: string; language: string }) {
     : <code data-language={language || undefined}>{text}</code>}</pre></div></>
 }
 /** Renders Markdown safely; only the local highlighter generates markup inside fenced code. */
-export function MarkdownLite({ text, className = '', scopeId, staticText }: { text: string; className?: string; scopeId?: string; staticText?: boolean }) {
+export function MarkdownLite({ text, className = '', scopeId, staticText, quoted }: {
+  text: string; className?: string; scopeId?: string; staticText?: boolean; quoted?: boolean
+}) {
   const { t } = usePanel()
-  const blocks = useMemo(() => markdownBlocks(text), [text])
-  const inline = (value: string) => <Inlines parts={inlines(value, staticText).map(part => !staticText && ['text', 'bold', 'link'].includes(part.kind)
-    ? { ...part, text: readableMarkers(t, part.text) } : part)} scopeId={scopeId} />
-  return <div className={'dt-md ' + className}>{blocks.map((block, index) => {
+  const blocks = useMemo(() => markdownBlocks(text, !staticText && !quoted), [text, staticText, quoted])
+  const prefix = useId()
+  const format = (value: string) => staticText ? value : readableMarkers(t, value)
+  type Note = { text: string; index: number; number: number; refs: string[] }
+  const notes = new Map<string, Note>(), cited: Note[] = []
+  if (!staticText) blocks.forEach((block, index) => {
+    if (block.kind === 'footnote' && block.text && !notes.has(block.label))
+      notes.set(block.label, { text: block.text, index, number: 0, refs: [] })
+  })
+  function reference(token: string) {
+    const note = notes.get(token.slice(2, -1).toLowerCase())
+    if (!note) return token
+    if (!note.number) note.number = cited.push(note)
+    const target = prefix + '-note-' + note.number, id = target + '-ref-' + note.refs.length
+    note.refs.push(id)
+    return <sup><button type="button" className="dt-md-note" id={id} aria-controls={target} aria-label={`脚注 ${note.number}`}
+      onClick={() => jumpToNote(target)}>[{note.number}]</button></sup>
+  }
+  const inline = (value: string) => renderInlines(inlines(value, staticText), scopeId, format, reference)
+  const content = blocks.map((block, index) => {
+    if (block.kind === 'footnote') return <p key={index}>{block.source}</p>
     if (staticText && block.kind === 'code') return <pre key={index} className="dt-md-code"><code>{block.text}</code></pre>
+    if (block.kind === 'code' && block.visual) return <InlineVisual key={index} block={block.visual} scopeId={scopeId ?? ''}>
+      <CodeBlock text={block.text} language={block.language} />
+    </InlineVisual>
     if (block.kind === 'code' && block.language === 'mermaid') return <Diagram key={index} code={block.text} />
     if (block.kind === 'math' || block.kind === 'code' && ['math', 'latex'].includes(block.language)) return <MathText key={index} code={block.text} display />
     if (block.kind === 'code') return <CodeBlock key={index} text={block.text} language={block.language} />
     if (block.kind === 'rule') return <hr key={index} />
-    if (block.kind === 'quote') return <blockquote key={index}><MarkdownLite text={block.text} scopeId={scopeId} staticText={staticText} /></blockquote>
+    if (block.kind === 'quote') return <blockquote key={index}><MarkdownLite text={block.text} scopeId={scopeId} staticText={staticText} quoted /></blockquote>
     if (block.kind === 'table') return <div key={index} className="dt-md-table" role="region" aria-label="表格" tabIndex={0}><table>
       <thead><tr>{block.headers.map((header, column) => <th key={column} scope="col" style={{ textAlign: block.align[column] }}>{inline(header)}</th>)}</tr></thead>
       <tbody>{block.rows.map((row, at) => <tr key={at}>{block.headers.map((_, column) => <td key={column} style={{ textAlign: block.align[column] }}>{inline(row[column] ?? '')}</td>)}</tr>)}</tbody>
@@ -120,9 +154,25 @@ export function MarkdownLite({ text, className = '', scopeId, staticText }: { te
       return <Heading key={index} className="dt-md-heading">{inline(block.text)}</Heading>
     }
     if (block.kind === 'paragraph') return <p key={index}>{inline(block.text)}</p>
-    const items = block.items.map((item, at) => <li key={at}>{inline(item)}</li>)
+    const items = block.items.map((item, at) => {
+      const task = !staticText && /^\[([ xX])\](?:\s+|$)(.*)$/.exec(item)
+      if (!task) return <li key={at}>{inline(item)}</li>
+      return <li key={at} className="dt-md-task"><input type="checkbox" checked={task[1] !== ' '} disabled
+        aria-label={task[2] || '任务'} />{inline(task[2]!)}</li>
+    })
     return block.ordered ? <ol key={index} start={block.start}>{items}</ol> : <ul key={index}>{items}</ul>
-  })}</div>
+  })
+  // Only move definitions actually referenced by this message. Keep orphans and duplicates visible.
+  for (const note of cited) content[note.index] = <Fragment key={note.index} />
+  return <div className={'dt-md ' + className}>{content}
+    {!!cited.length && <ol className="dt-md-notes" aria-label="脚注">{cited.map(note => (
+      <li key={note.number} id={prefix + '-note-' + note.number} tabIndex={-1}>
+        {renderInlines(inlines(note.text), scopeId, format)}
+        {note.refs.map((id, at) => <button key={id} className="dt-md-note" type="button" aria-controls={id}
+          aria-label={`返回脚注 ${note.number} 的第 ${at + 1} 处引用`} onClick={() => jumpToNote(id)}>↩{note.refs.length > 1 && at + 1}</button>)}
+      </li>
+    ))}</ol>}
+  </div>
 }
 function MoreToggle({ open, onToggle }: { open: boolean; onToggle: () => void }) {
   const { t } = usePanel()
@@ -133,7 +183,7 @@ export function ClampText({ text }: { text: string }) {
   const [open, setOpen] = useState(false)
   const long = text.length > 480 || text.split('\n').length > 8
   return <>
-    <div className={long && !open ? 'dt-event-text dt-clamp-8' : 'dt-event-text'}><Inlines parts={linkify(text)} /></div>
+    <div className={long && !open ? 'dt-event-text dt-clamp-8' : 'dt-event-text'}>{renderInlines(linkify(text))}</div>
     {long && <MoreToggle open={open} onToggle={() => setOpen(!open)} />}
   </>
 }

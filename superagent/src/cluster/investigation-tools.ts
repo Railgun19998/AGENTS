@@ -36,19 +36,40 @@ export interface ReadonlyCommand {
   powershell: string
   close(): void
 }
+/** Single live native read only. Neither method crosses a provider boundary. */
+export interface NativeReadReview {
+  readonly reason?: import('./read-approval.ts').ReadApprovalScope['reason']
+  readonly path: string
+  readonly first: number
+  readonly last?: number
+  validate(): boolean
+  approve(): boolean
+}
 export interface InvestigationTools {
   readonly command?: (command: string) => ReadonlyCommand
+  /** A live Codex turn can ask its owner to approve one literal Get-Content target. */
+  readonly reviewCommand?: (command: string, signal: AbortSignal) => Promise<ReadonlyCommand>
   readonly commandAsync?: (command: string) => Promise<{ powershell: string; rg?: string[]; close(): Promise<void> }>
   readonly identity: string
   readonly definitions: { name: string; description: string; parameters: Record<string, unknown> }[]
   /** Pre-execution approval, never serialized or inherited by a child. */
-  readonly nativeRead?: (absolute: string, first: number, last?: number) => { close(): void; completed(output: string, byteOffset?: number): boolean }
+  readonly nativeRead?: (absolute: string, first: number, last?: number, review?: true | 'auto' | 'full') => {
+    readonly review?: NativeReadReview
+    close(): void
+    completed(output: string, byteOffset?: number): boolean
+  }
   readonly dsh?: {
     check(absolute: string): void | Promise<void>
-    pin(absolute: string, purpose?: 'read'): { close(): void } | Promise<{ close(): void | Promise<void> }>
+    pin(absolute: string, purpose?: 'read', signal?: AbortSignal,
+      window?: { offset?: number; limit?: number }): { close(): void } | Promise<{ close(): void | Promise<void> }>
   }
   readonly dsh_tools?: readonly string[]
-  readonly claude?: { tools: readonly string[]; check(absolute: string): void; pin(absolute: string, purpose?: 'read'): { close(): void } }
+  readonly claude?: {
+    tools: readonly string[]
+    check(absolute: string): void
+    pin(absolute: string, purpose?: 'read'): { close(): void }
+    pinRead?(absolute: string, signal: AbortSignal, first?: number, last?: number): Promise<{ validate(): boolean; close(): void }>
+  }
   assertScope?(): void
   validate?(name: string, args: unknown): boolean
   execute(name: string, args: unknown, owner?: string): Promise<Record<string, unknown>>

@@ -4,6 +4,7 @@ import { z } from 'zod'
 import type { Store } from '../app/store.ts'
 import type { Ticket } from '../core/model.ts'
 import type { Reasoner } from '../executor/adapters/codex-reasoner.ts'
+import { actionTool, withTools } from './communication.ts'
 import { extendHostEnvelope } from '../executor/adapters/host-envelope.ts'
 import { currentTicket, executionPlan } from './continuity.ts'
 import { revisionEndStates } from './plan-history.ts'
@@ -33,9 +34,10 @@ const budgetError = { error: 'records_budget', message: '本轮查询超过预�
 type Query = z.infer<typeof query>
 type RecordStore = Pick<Store, 'db' | 'cluster'>
 type Worker = { ticketId: string; assignmentId: string }
-const protocol = '按需用 read_execution_records 查本任务。kind 可一次列至多4类，如 ["attempts","peers"]，本轮共8类次。按 step_id、ticket_id、revision 筛选，artifacts、inputs、verification 可按 artifact_id 追溯。detail=true 展开原文，按各自 next 单类续读。' +
+const description = '查询本任务执行记录。kind 可一次列至多4类，如 ["attempts","peers"]，本轮共8类次。按 step_id、ticket_id、revision 筛选，artifacts、inputs、verification 可按 artifact_id 追溯。detail=true 展开原文，按各自 next 单类续读。' +
   'peers 按问答发生版查，sessions 按实际执行版查，继承工单可只给 ticket_id。逐问以 peers 的 resumption=confirmed、原线程和新 turn_id 核实接续，original 单独不足。continued 为常驻复用，restored 为重新加载，证明退出后恢复还需旧实例退出记录。' +
   '同一 process_instance 共用退出回执，resident 表示空闲驻留待释放，active 仍在使用，只有 exit_confirmed=true 证明已退出。unknown 或缺证保留未验证，失败如实报告。'
+const protocol = `按需用 ${action.shape.action.value}。${description}`
 const denied = () => new ClusterError(403, 'execution_records_scope', '本次执行记录的查询权限已失效。')
 
 function scope(store: RecordStore, id: string, owner: string) {
@@ -350,14 +352,9 @@ export function executionRecordsReasoner(store: Store, groupId: string, owner: s
           ticket.assignments.at(-1)?.id !== worker.assignmentId || ticket.assignments.at(-1)?.state !== 'running' || ticket.assignments.at(-1)?.deferred ||
           !independentVerification(ticket.cluster.supplement?.step ?? plan.steps.find(s => s.id === ticket.cluster.stepId))) throw denied()
       }
-      for (;;) {
+      const read = (output: unknown) => {
         check()
-        const result = await adapter.run(role, results.length ? JSON.stringify({ ...JSON.parse(input), execution_records: results }) : input,
-          envelope.schema, signal, { ...config!, context_protocol: [config?.context_protocol, protocol].filter(Boolean).join('\n') }, session, observe)
-        const output = envelope.value(result.output)
-        if (!output || typeof output !== 'object' || !('action' in output) || output.action !== 'read_execution_records')
-          return { ...result, output: envelope.finish(result.output) }
-        check()
+        const start = results.length
         const value = action.parse(output)
         const requests = [value.kind].flat().map(kind => query.parse({ ...value, kind }))
         if (requests.length + results.length > readLimit) throw new Error('本轮执行记录查询达到上限。')
@@ -376,6 +373,22 @@ export function executionRecordsReasoner(store: Store, groupId: string, owner: s
             data: { agent_id: config!.agent.id, ...worker && { ticket_id: worker.ticketId, assignment_id: worker.assignmentId },
               kind: request.kind, count: page.items.length } })
         }
+        return { results: results.slice(start) }
+      }
+      if (config?.output_mode === 'text' && !worker) {
+        check()
+        if (!session) return adapter.run(role, input, schema, signal, config, session, observe)
+        return adapter.run(role, input, schema, signal, config, withTools(session, signal,
+          [actionTool(action, description, read)]), observe)
+      }
+      for (;;) {
+        check()
+        const result = await adapter.run(role, results.length ? JSON.stringify({ ...JSON.parse(input), execution_records: results }) : input,
+          envelope.schema, signal, { ...config!, context_protocol: [config?.context_protocol, protocol].filter(Boolean).join('\n') }, session, observe)
+        const output = envelope.value(result.output)
+        if (!output || typeof output !== 'object' || !('action' in output) || output.action !== 'read_execution_records')
+          return { ...result, output: envelope.finish(result.output) }
+        read(output)
       }
     } }
 }

@@ -105,6 +105,112 @@ it.each(['passed', 'decision', 'pending', 'failed', 'revoked'] as const)('limits
   expect(dispatch).toThrow()
 })
 
+it.each(['normal', 'timeout', 'stale', 'revoked'] as const)('binds one native verification to the original step and reports only its receipt (%s)', async mode => {
+  const h = await run(adapter('failed'))
+  const calls: Record<string, unknown>[] = []
+  const dispatch = vi.spyOn(h.engine, 'dispatchVerification')
+  const master: Reasoner = { capabilities: { host_tools: true, text: true, intermediate: 'native', steer: 'native', streaming: true, attribution: 'native' },
+    async run(_, input, _schema, _signal, _config, session) {
+      const ctx = JSON.parse(input)
+      if (ctx.purpose !== 'task_message') return response({ reply: '保留复核发现，等待决定。', questions: [] })
+      const tools = session!.host_tools!
+      const supplement = ctx.available_controls.find((name: string) => name === 'agents_dispatch_verification')
+      const records = ctx.available_tools.find((name: string) => name === 'agents_read_execution_records')
+      expect(ctx.available_controls).not.toContain('dispatch_verification')
+      expect(tools.definitions.map(item => item.name)).toEqual(expect.arrayContaining([supplement, records]))
+      const invoke = (id: string, args: unknown) => tools.execute(supplement, args, id, 'native')
+      const args = { verification_step_id: 'verify', verification_instruction: '核对结果文件中的实测零和空列' }
+      calls.push(await invoke('wrong-target', { ...args, verification_step_id: 'build' }))
+      calls.push(await invoke('injected', { ...args, actor: 'another' }))
+      calls.push(await tools.execute(records, { kind: 'verification' }, 'read', 'native'))
+      if (mode === 'stale') {
+        const current = h.store.cluster.groups.get(h.id)!
+        h.store.cluster.groups.save({ ...current, version: current.version + 1 })
+      }
+      if (mode === 'revoked') h.store.cluster.grants.revoke(h.final.grant!.id, new Date().toISOString())
+      calls.push(await invoke('verified-call', args), await invoke('verified-call', args))
+      if (mode === 'normal' || mode === 'timeout') calls.push(await invoke('new-transport-id', args))
+      if (mode === 'timeout') throw new Error('lost final response')
+      return response(calls.at(-1)?.state === 'accepted' ? '已安排，尚未完成。' : '本次未安排。')
+    } }
+  const controller = new Orchestrator(h.store, h.engine, master, master, h.effects)
+  clean.push(() => controller.close())
+  const command = deliveryIdentity(), text = { text: '核对结果文件' }
+  const msg = controller.message(h.id, text, command)
+  await h.effects.idle()
+  const events = h.engine.taskGroup(h.id, command.actor).events
+  expect(calls.slice(0, 2)).toEqual([expect.objectContaining({ state: 'failed' }), expect.objectContaining({ state: 'failed' })])
+  expect(calls[2]).toHaveProperty('results')
+  expect(calls[3]).toEqual(calls[4])
+  const accepted = mode === 'normal' || mode === 'timeout'
+  expect(calls[3]).toMatchObject(accepted ? { state: 'accepted', call_id: 'verified-call', verification: 'pending' } : { state: 'failed' })
+  expect(events.filter(item => item.type === 'verification.dispatched')).toHaveLength(accepted ? 1 : 0)
+  expect(controller.message(h.id, text, command).id).toBe(msg.id)
+  await h.effects.idle()
+  expect(dispatch.mock.calls.length).toBeLessThanOrEqual(1)
+  if (accepted) {
+    expect(dispatch).toHaveBeenCalledOnce()
+    expect(calls[5]).toEqual(calls[3])
+  }
+  if (mode === 'timeout') expect(events.find(item => item.type === 'conversation.failed' && item.data.id === msg.id)?.data)
+    .toMatchObject({ control: { action: 'dispatch_verification' } })
+  if (mode === 'normal') expect(events.find(item => item.type === 'conversation.replied' && item.data.id === msg.id)?.data.reply).toBe('已安排，尚未完成。')
+})
+
+it('keeps progress, explanation, scheduling, the result and its evidence in five independent turns', async () => {
+  let checks = 0
+  const h = await run({ run: async (...args) => {
+    if (args[0] === 'verifier') checks++
+    return adapter('failed').run(...args)
+  } })
+  const turns = ['进展如何？', '为何尚未交付？', '请验收员复查一次。', '复查结果呢？', '具体检查了什么？']
+  const hash = createHash('sha256').update(readFileSync(join(h.directory, 'result.csv'))).digest('hex')
+  const evidence: string[] = []
+  const master: Reasoner = { capabilities: { host_tools: true, text: true, intermediate: 'native', steer: 'native', streaming: true, attribution: 'native' },
+    async run(_, input, _schema, _signal, _config, session) {
+      const ctx = JSON.parse(input)
+      if (ctx.purpose !== 'task_message') return response({ reply: '仍有失败项，暂缓交付。', questions: [] })
+      const turn = turns.indexOf(ctx.message)
+      const tools = session!.host_tools!
+      if (turn === 0) {
+        const progress = await tools.execute('agents_read_progress', {}, 'progress', 'master')
+        expect(progress).toMatchObject({ stage: 'verifying', progress: { delivered: false } })
+        return response('文件已生成，验收有记录，尚未交付。')
+      }
+      if (turn === 2) {
+        const receipt = await tools.execute('agents_dispatch_verification', { verification_step_id: 'verify',
+          verification_instruction: '复查结果表' }, 'request', 'master')
+        expect(receipt).toMatchObject({ state: 'accepted', verification: 'pending', ticket_id: expect.any(String) })
+        return response('复查已安排，结果还没回来。')
+      }
+      const record = await tools.execute('agents_read_execution_records', { kind: 'verification', detail: true }, 'evidence', 'master')
+      const payload = JSON.stringify(record)
+      expect(payload).toContain('failed')
+      expect(payload).toContain('未执行 Office 实机检查')
+      if (turn === 1) return response('独立核查有失败项，需要决定是否复查。')
+      expect(payload).toContain(hash)
+      evidence.push(payload)
+      return response(turn === 3 ? '复查仍有失败项，Office 实机未测。' :
+        '|检查|证据|\n|---|---|\n|实测 0 与空白|[结果表](result.csv)|\n\nSHA-256 `' + hash + '`。Office 实机未测。')
+    } }
+  const controller = new Orchestrator(h.store, h.engine, master, master, h.effects)
+  clean.push(() => controller.close())
+  const replies: unknown[] = []
+  for (const [index, text] of turns.entries()) {
+    const message = controller.message(h.id, { text }, deliveryIdentity())
+    await h.effects.idle()
+    const events = h.engine.taskGroup(h.id, 'local-owner').events.filter(e => e.data.id === message.id)
+    expect(events.at(-1)?.data, JSON.stringify(events.at(-1)?.data)).toMatchObject({ state: 'replied' })
+    replies.push(events.at(-1)?.data.reply)
+    expect(checks).toBe(index < 2 ? 1 : 2)
+  }
+  expect(evidence).toHaveLength(2)
+  expect(evidence[0]).toBe(evidence[1])
+  expect(replies).toMatchObject([expect.stringContaining('尚未交付'), expect.stringContaining('失败项'),
+    expect.stringContaining('还没回来'), expect.stringContaining('实机未测'), expect.stringContaining(hash)])
+  expect(h.engine.taskGroup(h.id, 'local-owner').delivery?.manifest).toBeUndefined()
+}, 20000)
+
 it('offers the controller one supplemental review even after a reported failure, without scheduling it', async () => {
   const h = await run(adapter('failed'))
   expect(h.engine.canVerify(h.id)).toBe(true)

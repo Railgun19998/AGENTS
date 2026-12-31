@@ -1,7 +1,8 @@
 import { execFile, spawn } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { basename, delimiter, dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SENSITIVE_ENV_PATTERN, type SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
@@ -9,7 +10,7 @@ import { GIT_LOCATION, agentVariables, credentialHelper, runAsWorker, verifyDire
   from '../src/infra/environment.ts'
 import { CliError } from '../src/infra/commands.ts'
 import { testDeployment } from './fixtures/deployment.ts'
-import { gitEnv } from './fixtures/git.ts'
+import { gitEnv, gitFixtureRoot, checkFixtureRoot } from './fixtures/git.ts'
 
 // Git and shell subprocesses can exceed the 5s default timeout when the test suite runs in parallel.
 vi.setConfig({ testTimeout: 30_000 })
@@ -19,8 +20,18 @@ const program = (path: string, body: string): string => { writeFileSync(path, `#
 /** Worker shell environment after DSH strips credential-shaped variables. */
 const workerEnv = (env: Record<string, string | undefined>): Record<string, string> =>
   Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined && !SENSITIVE_ENV_PATTERN.test(entry[0])))
-beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'environment-')); mkdirSync(join(dir, 'real')) })
-afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+beforeEach(() => { dir = mkdtempSync(join(gitFixtureRoot(), 'environment-')); mkdirSync(join(dir, 'real')) })
+afterEach(async () => {
+  // Git can leave read-only objects and briefly held directory handles on
+  // Windows. Use Node's asynchronous per-entry cleanup, including its EPERM
+  // handling, and wait for removal before another fixture is allowed to run.
+  const target = realpathSync(dir)
+  expect(dirname(target)).toBe(realpathSync(gitFixtureRoot()))
+  expect(basename(target)).toMatch(/^environment-[a-zA-Z0-9]{6}$/)
+  expect(basename(target)).toBe(basename(dir))
+  await rm(target, { recursive: true, maxRetries: 5 })
+  expect(existsSync(dir)).toBe(false)
+})
 
 describe('worker shims', () => {
   const shellTest = it.skipIf(process.platform === 'win32' || !existsSync('/bin/sh'))
@@ -87,7 +98,9 @@ describe('agent git configuration', () => {
     // Operator identity variables and git's fallback from the OS username must not apply to worker commits.
     const env = workerEnv({ PATH: process.env.PATH, HOME: home, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.abbrev', GIT_CONFIG_VALUE_0: '12', GIT_AUTHOR_NAME: 'Operator', GIT_COMMITTER_EMAIL: 'operator@example.com', ...agentVariables(dir) })
     const git = async (...args: string[]): Promise<string> => (await exec('git', args, { cwd: dir, env })).stdout.trim()
+    checkFixtureRoot(dir, 'repo', true)
     await git('init', '-q', 'repo')
+    checkFixtureRoot(dir, 'repo')
     await exec('git', ['-C', 'repo', 'remote', 'add', 'origin', 'git@github.com:acme/widgets.git'], { cwd: dir, env })
     expect(await git('-C', 'repo', 'remote', 'get-url', '--push', 'origin')).toBe('https://github.com/acme/widgets.git')
     expect(await git('config', '-z', '--show-origin', '--get-all', 'credential.https://github.com.helper')).toBe(`file:${workerGitConfig(dir)}\0${credentialHelper('/opt/agent tools/gh')}\0`)
@@ -96,7 +109,9 @@ describe('agent git configuration', () => {
     await expect(git('config', 'core.abbrev')).rejects.toThrow()
     expect(env).not.toHaveProperty('GIT_AUTHOR_NAME')
     expect(env).not.toHaveProperty('GIT_COMMITTER_EMAIL')
+    checkFixtureRoot(dir, 'repo')
     await expect(git('-C', 'repo', 'commit', '--allow-empty', '-q', '-m', 'without identity')).rejects.toMatchObject({ stderr: expect.stringContaining('no email was given') })
+    checkFixtureRoot(dir, 'repo')
     await git('-C', 'repo', '-c', 'user.name=Alice', '-c', 'user.email=alice@example.com', 'commit', '--allow-empty', '-q', '-m', 'with identity')
     expect(await git('-C', 'repo', 'log', '-1', '--format=%an <%ae> / %cn <%ce>')).toBe('Alice <alice@example.com> / Alice <alice@example.com>')
   })
@@ -109,7 +124,9 @@ it('fails instead of asking the operator\'s askpass helpers when the agent\'s cr
   const deployment = testDeployment({ stateDir: dir, github: { ...testDeployment().github, cli: agent } })
   await writeEnvironment(deployment, [])
   const env = workerEnv({ PATH: process.env.PATH, HOME: dir, GIT_ASKPASS: askpass, SSH_ASKPASS: askpass, ...agentVariables(dir) })
+  checkFixtureRoot(dir, 'repo', true)
   await exec('git', ['init', '-q', 'repo'], { cwd: dir, env })
+  checkFixtureRoot(dir, 'repo')
   await exec('git', ['-C', 'repo', 'config', 'core.askPass', askpass], { cwd: dir, env })
   const fill = exec('git', ['-C', 'repo', 'credential', 'fill'], { cwd: dir, env, timeout: 10_000 })
   fill.child.stdin?.end('protocol=https\nhost=github.com\n\n')
@@ -143,19 +160,25 @@ describe('ticket directory check', () => {
   const check = (directory: string) => verifyDirectory(join(dir, directory), subprocess(join(dir, 'global')), signal)
   beforeEach(() => { writeFileSync(join(dir, 'global'), '[credential]\n\thelper = global-helper\n') })
   it('passes a directory whose repository adds no credentials, and one outside any repository', async () => {
+    checkFixtureRoot(dir, 'repo', true)
     await git('init', '-q', 'repo')
+    checkFixtureRoot(dir, 'repo')
     await expect(check('repo')).resolves.toBeUndefined()
     // When no config key matches at all, git config --get-regexp exits with status 1.
     writeFileSync(join(dir, 'global'), '')
     await expect(check('real')).resolves.toBeUndefined()
   })
   it('names the credential settings of the repository\'s own configuration', async () => {
+    checkFixtureRoot(dir, 'repo', true)
     await git('init', '-q', 'repo')
+    checkFixtureRoot(dir, 'repo')
     await git('-C', 'repo', 'config', 'http.https://github.com/.extraheader', 'AUTHORIZATION: basic x')
     await expect(check('repo')).rejects.toThrow('sets http.https://github.com/.extraheader')
   })
   it('fails when git cannot read the repository\'s configuration, instead of passing it', async () => {
+    checkFixtureRoot(dir, 'repo', true)
     await git('init', '-q', 'repo')
+    checkFixtureRoot(dir, 'repo')
     writeFileSync(join(dir, 'repo', '.git', 'config'), '[core\n')
     await expect(check('repo')).rejects.toThrow(/bad config/)
   })
@@ -170,7 +193,9 @@ describe('ticket directory check', () => {
 describe('the repository the host\'s environment names', () => {
   it('is left alone by the tests\' git and named in no worker\'s environment, as when they run inside `git rebase --exec`', async () => {
     // A scratch repository stands for the one under test, which `git rebase --exec` names in GIT_DIR and GIT_WORK_TREE.
+    checkFixtureRoot(dir, 'scratch', true)
     await exec('git', ['init', '-q', 'scratch'], { cwd: dir, env: gitEnv() })
+    checkFixtureRoot(dir, 'scratch')
     const config = () => readFileSync(join(dir, 'scratch', '.git', 'config'), 'utf8')
     const before = config()
     vi.stubEnv('GIT_DIR', join(dir, 'scratch', '.git')); vi.stubEnv('GIT_WORK_TREE', join(dir, 'scratch'))
@@ -178,7 +203,9 @@ describe('the repository the host\'s environment names', () => {
     vi.stubEnv('GIT_CEILING_DIRECTORIES', dir)
     try {
       // What the tests do: a repository of their own, checked as a ticket directory.
+      checkFixtureRoot(dir, 'repo', true)
       await exec('git', ['init', '-q', 'repo'], { cwd: dir, env: gitEnv({ GIT_CONFIG_GLOBAL: join(dir, 'global'), GIT_CONFIG_NOSYSTEM: '1' }) })
+      checkFixtureRoot(dir, 'repo')
       writeFileSync(join(dir, 'global'), '')
       await expect(verifyDirectory(join(dir, 'repo'), subprocess(join(dir, 'global')), new AbortController().signal)).resolves.toBeUndefined()
       expect(readdirSync(join(dir, 'repo'))).toContain('.git')

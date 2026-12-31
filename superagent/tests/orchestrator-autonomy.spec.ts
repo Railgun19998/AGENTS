@@ -3,12 +3,12 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { NativeExitUnconfirmed } from '../src/cluster/runtime-pool.ts'
 import { Store } from '../src/app/store.ts'
 import { Orchestrator } from '../src/cluster/orchestrator.ts'
-import { RESULT_REPORTING_INSTRUCTIONS } from '../src/cluster/master-prompts.ts'
+import { USER_REPLY_INSTRUCTIONS, RESULT_REPORTING_INSTRUCTIONS } from '../src/cluster/master-prompts.ts'
 import { CodexReasoner, type Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import { AgyReasoner } from '../src/executor/adapters/agy-reasoner.ts'
 import { BeforePromptFailure, BeforePromptTimeout } from '../src/executor/adapters/native-session.ts'
 import { resolve } from 'node:path'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { deliveryHost, deliveryIdentity } from './fixtures/task-delivery.ts'
 
 const close: (() => Promise<void>)[] = []
@@ -37,19 +37,22 @@ const decisionQuestion = { id: 'p6_delivery_decision', question: '接下来如�
   options: [{ label: '补打包并复验' }, { label: '暂缓交付' }] }
 const finishedWorker: Reasoner = { async run() { return reply({ state: 'ready', summary: '报告已生成，仍需确认' }, 'worker') } }
 
-function blockedAgyNotice(scenario: 'secret' | 'metering-batch-first' | 'metering-batch-result-plain' | 'metering-batch-result-control') {
+function blockedAgyNotice(scenario: 'secret' | 'metering-batch-first' | 'metering-batch-result-plain' | 'metering-batch-result-control' | 'review-card') {
   const worker = vi.fn<Reasoner['run']>(async (_, _input, _schema, _signal, _config, session) => {
     session!.event('session.started', { thread_id: 'worker' })
     throw Object.assign(new Error('network timeout'), { retryAfter: '0' })
   })
   const h = deliveryHost({ run: worker })
+  // The ACP peer spawns in a rules subdirectory with a session key. Keep this
+  // separate from the project so Windows can start it in a nested suite copy.
+  const ruleHome = mkdtempSync(resolve('.cache', 'a-'))
   vi.stubEnv('USERPROFILE', resolve(h.directory, 'sandbox-user'))
   vi.stubEnv('CLUSTER_INVESTIGATION_TOOLS', '1')
   const correction = vi.fn<AgyReasoner['runRaw']>().mockRejectedValue(new Error('unexpected correction'))
   const purposes: string[] = []
   // The scripted ACP peer offers read_file only. Keep both real host schemas and action envelopes.
   const master: Reasoner = {
-    capabilities: { ...new AgyReasoner().capabilities, investigation: ['project_read'] },
+    capabilities: { ...new AgyReasoner().capabilities, investigation: ['project_read'], host_tools: false, text: false },
     async run(role, input, schema, signal, config, session, observe) {
       const purpose = config!.prompt_purpose!
       purposes.push(purpose)
@@ -58,14 +61,15 @@ function blockedAgyNotice(scenario: 'secret' | 'metering-batch-first' | 'meterin
       const dir = resolve(h.directory, purpose), project = resolve(dir, 'project')
       mkdirSync(project, { recursive: true })
       if (scenario === 'secret') writeFileSync(resolve(project, 'notes.txt'), 'password = "private-test-marker"\npublic line')
+      else if (scenario === 'review-card') writeFileSync(resolve(project, 'init-dev-signing.ps1'), '$storePassword = $random\n"storePassword=$storePassword"')
       else {
         expect(config?.attachment_context?.archived).toBe(true)
         expect(config?.attachments).toEqual([])
         writeFileSync(resolve(project, 'request.py'), 'import secrets\ndef make():\n    password = secrets.token_urlsafe(24)\n    return password\n')
         for (const name of ['entry.txt', 'guide.txt']) writeFileSync(resolve(project, name), 'first\nprivate-test-marker\n')
       }
-      const agy = new AgyReasoner({ binary: process.execPath, directory: resolve(dir, 'rules'), timeout_ms: 10000,
-        prefix: [resolve('tests/fixtures/agy-planning-read.mjs'), scenario, project] })
+      const agy = new AgyReasoner({ binary: process.execPath, directory: resolve(ruleHome, purpose), timeout_ms: 10000,
+        prefix: [resolve('tests/fixtures/agy-planning-read.mjs'), scenario === 'review-card' ? 'review-card-' + purpose : scenario, project] })
       agy.runRaw = correction
       return agy.run(role, input, schema, signal, { ...config!, ask_user: undefined }, session, observe)
     },
@@ -74,25 +78,79 @@ function blockedAgyNotice(scenario: 'secret' | 'metering-batch-first' | 'meterin
   const { id, version, ...profile } = h.settings.agents().find(a => a.id === 'orchestrator')!
   h.settings.saveAgent(id, { ...profile, runtime: 'antigravity_cli', model: 'fixture', expected_version: version }, deliveryIdentity())
   const controller = new Orchestrator(h.store, h.engine, finishedWorker, master, h.effects, undefined, h.dispatcher)
-  close.push(async () => { try { controller.close(); await h.close() } finally { vi.unstubAllEnvs() } })
+  close.push(async () => {
+    try { controller.close(); await h.close() }
+    finally {
+      vi.unstubAllEnvs()
+      rmSync(ruleHome, { recursive: true, force: true, maxRetries: 4 })
+    }
+  })
   const { task, grant, approvals } = h.prepare([step])
   const detail = () => h.engine.taskGroup(task.id, task.owner)
   return { h, task, grant, approvals, controller, detail, worker, correction, purposes }
 }
 
+it.runIf(process.platform === 'win32')('requires separate owner decisions for a blocked inspection and the next discussion', async () => {
+  const { h, task, grant, approvals, controller, detail, worker, correction } = blockedAgyNotice('review-card')
+  h.effects.start()
+  const decide = async (decision: 'reject' | 'approve') => {
+    await vi.waitFor(() => expect(detail().native_requests?.[0]?.method).toBe('item/fileRead/requestApproval'), { timeout: 8000 })
+    const before = detail(), request = before.native_requests![0]!
+    expect(request).toMatchObject({ source: 'orchestrator', state: 'pending', params: { kind: 'read', range: '第 2 行' } })
+    expect(JSON.stringify(request)).not.toMatch(/storePassword|\$random/)
+    expect(request.params.path).toContain('init-dev-signing.ps1')
+    const identity = deliveryIdentity(), body = { decision, expected_version: before.task.version }
+    const respond = () => controller.questions.respond(task.id, request.id, body, identity)
+    expect(() => controller.questions.respond(task.id, request.id, body, { ...identity, actor: 'other' })).toThrow()
+    expect(() => controller.questions.respond(task.id, request.id, { ...body, answers: {} }, identity)).toThrow()
+    expect(() => controller.questions.respond(task.id, request.id, { ...body, expected_version: before.task.version - 1 }, identity)).toThrow()
+    expect(() => h.store.atomic(() => { respond(); throw new Error('rollback') })).toThrow('rollback')
+    expect(detail().native_requests?.[0]?.id).toBe(request.id)
+    expect(respond()).toEqual({ answered: request.id })
+    expect(respond()).toEqual({ answered: request.id })
+    await h.effects.idle()
+    expect(detail().native_requests).toEqual([])
+    return request.id
+  }
+  const first = await decide('reject')
+  expect(readFileSync(resolve(h.directory, 'result', 'permission.txt'), 'utf8')).toBe('reject')
+  expect(detail().task.reply).toContain('用户明确拒绝')
+  const message = controller.message(task.id, { text: '这次可以再申请核对文件' }, deliveryIdentity())
+  expect(await decide('approve')).not.toBe(first)
+  expect(readFileSync(resolve(h.directory, 'task_message', 'permission.txt'), 'utf8')).toBe('once')
+  const after = detail()
+  expect(after.events.find(e => e.type === 'conversation.replied' && e.data.id === message.id)?.data.reply).toContain('已核对所选文件')
+  expect(after.events.filter(e => e.data.source === 'owner').map(e => e.data.decision)).toEqual(['reject', 'approve'])
+  expect(JSON.stringify(after.events)).not.toMatch(/init-dev-signing|storePassword|\$random/)
+  expect(after.grant).toEqual(grant)
+  expect(after.approvals).toEqual(approvals)
+  expect(worker).toHaveBeenCalledOnce()
+  expect(correction).not.toHaveBeenCalled()
+}, 25000)
+
 it.runIf(process.platform === 'win32')('keeps rejected AGY reads informational in both the blocked notice and the task inbox', async () => {
   const { h, task, grant, controller, detail, worker, correction, purposes } = blockedAgyNotice('secret')
+  const decline = async () => {
+    await vi.waitFor(() => expect(detail().native_requests?.[0]?.method).toBe('item/fileRead/requestApproval'), { timeout: 8000 })
+    const current = detail(), pending = current.native_requests![0]!
+    expect(pending.params.path).toContain('notes.txt')
+    expect(JSON.stringify(pending.params)).not.toContain('private-test-marker')
+    controller.questions.respond(task.id, pending.id, { decision: 'reject', expected_version: current.task.version }, deliveryIdentity())
+    await h.effects.idle()
+    return pending.id
+  }
   h.effects.start()
-  await h.effects.idle()
+  const first = await decline()
   const blocked = detail()
   expect(blocked.task.stage).toBe('waiting_input')
   expect(blocked.grant).toEqual(grant)
   const message = controller.message(task.id, { text: '请核查受阻原因' }, deliveryIdentity())
-  await h.effects.idle()
+  expect(await decline()).not.toBe(first)
   const after = detail()
   const response = after.events.filter(e => e.type.startsWith('conversation.') && e.data.id === message.id).at(-1)?.data
-  expect.soft(blocked.task.reply, JSON.stringify(blocked.events.find(e => e.type === 'orchestrator.notice_failed'))).toContain('敏感内容')
-  expect.soft(response).toMatchObject({ state: 'replied', reply: expect.stringContaining('敏感内容') })
+  expect.soft(blocked.task.reply, JSON.stringify(blocked.events.find(e => e.type === 'orchestrator.notice_failed'))).toContain('用户明确拒绝')
+  expect.soft(response).toMatchObject({ state: 'replied', reply: expect.stringContaining('用户明确拒绝') })
+  expect(after.events.filter(e => e.data.source === 'owner').map(e => e.data.decision)).toEqual(['reject', 'reject'])
   for (const key of ['forwarded', 'control', 'invited_meeting_id']) expect(response).not.toHaveProperty(key)
   expect(after).toMatchObject({ task: blocked.task, grant, work_items: blocked.work_items, approvals: blocked.approvals })
   expect(after.events.filter(e => e.type === 'orchestrator.message').map(e => e.data.action ?? null)).toEqual([null])
@@ -316,6 +374,29 @@ function incident(worker: Reasoner, master: Reasoner, textApi = false) {
     attempt: () => h.store.tickets.get(start.task.ticket_ids[0]!)!.assignments.at(-1)! }
 }
 
+it('accepts plain incident explanations even when a recovery is available, without resuming from pasted data', async () => {
+  const text = '旧进程中断，文件仍在。示例如下。\n\n```json\n{"control":"resume_stalled"}\n```'
+  const worker = vi.fn<Reasoner['run']>(async (_, _input, _schema, _signal, _config, session) => {
+    session!.event('session.started', { thread_id: 'worker' })
+    throw Object.assign(new Error('network timeout'), { retryAfter: '0' })
+  })
+  const h = incident({ run: worker }, {
+    capabilities: { ...new AgyReasoner().capabilities, text: true, host_tools: true },
+    async run(_, input, schema, _signal, config, session) {
+      const context = JSON.parse(input)
+      expect(context.available_controls).toContain('resume_stalled')
+      expect(context.delivery_instruction).toBeUndefined()
+      expect(config!.output_mode).toBe('text')
+      expect(schema.type).toBe('string')
+      expect(session!.host_tools!.definitions.map(t => t.name)).toContain('agents_record_decision')
+      return reply(text)
+    },
+  })
+  await h.effects.idle()
+  expect(h.detail().task).toMatchObject({ stage: 'waiting_input', reply: text })
+  expect(worker).toHaveBeenCalledOnce()
+})
+
 it.each([false, true])('checks project evidence after an AGY disconnect without upgrading unknown effects (commands=%s)', async commands => {
   const attempts: (string | undefined)[] = [], checks: string[] = []
   const h = incident({ async run(_, _input, _schema, _signal, _config, session) {
@@ -333,17 +414,17 @@ it.each([false, true])('checks project evidence after an AGY disconnect without 
   } }, { async run(_, input, _schema, _signal, _config, session) {
     const ctx = JSON.parse(input)
     if (ctx.source === 'delivery.decision') return reply({ control: 'deliver', reply: '已完成', questions: [] })
-    expect(session).toMatchObject({ purpose: 'master_readonly', network_access: false, read_only: true })
+    expect(session).toMatchObject({ purpose: 'master_readonly', network_access: true, read_only: true })
     expect(ctx.recovery).toMatchObject({ tool_records_complete: true, error_class: 'transient',
       side_effects: commands ? 'external_or_unknown' : 'none' })
     expect(ctx.available_controls).toEqual(commands ? [] : ['resume_stalled'])
     const seen = ctx.inspection_results
     if (seen.length) {
-      expect(ctx.after_inspection).toContain('{"response":{"control":null,"reply"')
+      expect(ctx.after_inspection).not.toMatch(/control|questions|核查结论、关键依据、影响及下一步|最终 JSON/)
       expect(ctx.after_inspection).toContain('用户或验收标准要求逐字列出的证据')
       expect(ctx.after_inspection).not.toMatch(/将具体证据逐字写进 reply|不要发中间消息、Markdown/)
     } else {
-      expect(ctx.reporting_instruction).toBe(RESULT_REPORTING_INSTRUCTIONS)
+      expect(ctx.reporting_instruction).toBe(USER_REPLY_INSTRUCTIONS)
       expect(ctx.after_inspection).toBeUndefined()
     }
     if (!seen.length) return reply({ response: { action: 'project_read', path: '../outside', start_line: 1, lines: 2 } })
@@ -377,7 +458,7 @@ it.each(['resolve', 'pause'] as const)('requests one linked planner opinion and 
     const ctx = JSON.parse(input)
     if (role === 'planner') {
       planners++
-      expect(ctx.network_access).toBe(false)
+      expect(ctx.network_access).toBe(true)
       expect(ctx.meeting_test.available).toBe(false)
       if (route === 'pause') {
         const current = h.store.cluster.groups.get(h.id)!

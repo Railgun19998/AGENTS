@@ -102,7 +102,10 @@ it.each(['unknown', 'replaced', 'wrong-hash', 'wrong-target', 'failed'] as const
   const { host, id, group, state } = await parallel(mode)
   expect(state.incidents?.find(i => i.path === path)?.kind).toBe('unresolved')
   expect(saveVerifierReportReviews(host.store, group, new Date().toISOString())).toEqual([])
-  expect(() => decideDelivery(host, id)).toThrow()
+  const delivered = decideDelivery(host, id).delivery!
+  expect(delivered.manifest?.host_notes?.join(' ')).toContain('文件变化待复核')
+  expect(delivered.unresolved_incident_ids).toContain(state.incidents!.find(i => i.path === path)!.id)
+  expect(delivered.incidents).toEqual(state.incidents)
 })
 
 it('checks report identity again before either delivery and never silently refreshes a replaced file', async () => {

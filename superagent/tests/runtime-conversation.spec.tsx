@@ -13,6 +13,8 @@ import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import { DEFAULT_CHAT_REPLIES } from '../src/cluster/configuration-model.ts'
 import { WorkspacePage } from '../src/client/workspace.tsx'
 import { useMutation } from '../src/client/cluster-actions.tsx'
+import { saveConversationMessage } from '../src/cluster/conversation-store.ts'
+import { createVisibleRun } from '../src/cluster/assistant-messages.ts'
 
 const STYLES = readFileSync('src/client/fluent.css', 'utf8')
 
@@ -82,6 +84,30 @@ it('loads linked original history by scrolling inside the transcript with one hi
   await vi.waitFor(() => expect([...container.querySelectorAll('.fc-message-body')].some(body => body.textContent === '原始历史-1')).toBe(true))
   expect(sends).toHaveLength(posts)
   expect([...container.querySelectorAll('.fc-message-body')].filter(body => body.textContent === '原始历史-55')).toHaveLength(1)
+})
+
+it('keeps ordinary chat inputs, public progress and replies in emission order at the same millisecond', async () => {
+  host.orchestrator.close()
+  const { conversations } = host.orchestrator
+  const { conversation: { id } } = conversations.create({}, { actor: 'local-owner', idempotency_key: 'ordered' })
+  const stamp = new Date().toISOString(), signal = new AbortController().signal
+  const first = { id: 'first', seq: 1, conversation_id: id, text: '起点', attachment_ids: [], created_at: stamp, state: 'running' as const }
+  const fixed = vi.spyOn(Date.prototype, 'toISOString').mockReturnValue(stamp)
+  try {
+    saveConversationMessage(host.store, first)
+    const run = createVisibleRun(host.store, id, first.id, 'orchestrator', signal, () => {})
+    const progress = conversations.tools.progress(id, first.id, { id: 'orchestrator', name: '总控' }, signal)
+    progress.push({ kind: 'native_message', state: 'completed', message_id: 'a', text: '读取中' })
+    saveConversationMessage(host.store, { ...first, id: 'second', seq: 2, text: '插话', state: 'steered' })
+    run.context.emit({ action: 'emit_user_message', id: 'b', reply_to_input_id: first.id, text: '中途答复', completes_input: false })
+    progress.push({ kind: 'native_message', state: 'completed', message_id: 'c', text: '读取中' })
+    run.finish('ended', true); progress.close()
+    saveConversationMessage(host.store, { ...first, state: 'replied', reply: '最终答复', replied_at: stamp })
+  } finally { fixed.mockRestore() }
+  await act(async () => root.render(<PanelProvider t={((key: string) => key) as T} loadState={false}><WorkspacePage conversationId={id} onSelect={() => {}} /></PanelProvider>))
+  await flush()
+  expect([...container.querySelectorAll('.fc-chat-log .fc-message-body')].map(body => body.textContent))
+    .toEqual(['起点', '读取中', '插话', '中途答复', '读取中', '最终答复'])
 })
 
 it('updates one visible reply in place before final completion and preserves its row through refresh', async () => {

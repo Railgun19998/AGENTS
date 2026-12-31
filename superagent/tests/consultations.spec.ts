@@ -99,6 +99,7 @@ it('2-4) runs master and multiple subagents truly in parallel without creating a
     expect(session?.read_only).toBe(true)
     expect(session?.no_subagents).toBe(true)
     expect(session?.permission_mode).toBe('ask')
+    expect(session?.file_permission_mode).toBe('full')
     config?.on_token_usage?.({ id: 'call-' + role, kind: 'request', counts: { input_tokens: 120, output_tokens: 40, total_tokens: 160 } })
     activeSubagents++
     maxConcurrentSubagents = Math.max(maxConcurrentSubagents, activeSubagents)
@@ -119,8 +120,10 @@ it('2-4) runs master and multiple subagents truly in parallel without creating a
 
   host = clusterHost({ run })
   makeProjectDir({ 'data.csv': 'x,y\n1,12.4\n' })
-  // Even with master permission_mode='full', temporary members stay strictly read-only & permission_mode='ask'.
-  const { body } = await post('conversations', { project_id, text: '分析实验数据并查文献', mode: 'chat', permission_mode: 'full' })
+  const saved = await host.request('PUT', 'projects/' + project_id + '/permission', { expected_version: 0, permission_mode: 'full' },
+    { 'idempotency-key': 'project-full' })
+  expect(saved.status).toBe(200)
+  const { body } = await post('conversations', { project_id, text: '分析实验数据并查文献', mode: 'chat', permission_mode: 'ask' })
   const convId = body.conversation.id
 
   // Wait until master has entered waiting_consultations (proving slot release while subagents are still running).

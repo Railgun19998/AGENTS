@@ -3,10 +3,20 @@ import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { observeTools } from '../src/executor/tool-audit.ts'
 import { CodexReasoner } from '../src/executor/adapters/codex-reasoner.ts'
+import { codexAudit } from '../src/executor/adapters/codex-tools.ts'
 import { Orchestrator } from '../src/cluster/orchestrator.ts'
 import { decideDelivery, deliveryHost, deliveryIdentity } from './fixtures/task-delivery.ts'
 
 const session = { threadId: 'thread', turnId: 'turn' }
+it('attributes a relative native patch to its approved command directory throughout the turn', () => {
+  const root = process.cwd(), directory = join(root, 'deploy')
+  const edit = { type: 'fileChange', id: 'edit', changes: [{ path: 'config.py' }, { path: join(root, 'server', 'config.py') }] }
+  const expected = [{ path: join(directory, 'config.py') }, { path: join(root, 'server', 'config.py') }]
+  for (const event of ['item/started', 'item/completed'])
+    expect(codexAudit(event, { item: edit }, directory).item.changes).toEqual(expected)
+  expect(codexAudit('turn/completed', { turn: { items: [edit] } }, directory).turn.items[0].changes).toEqual(expected)
+  expect(edit.changes[0]!.path).toBe('config.py')
+})
 const item = { id: 'exec-1', type: 'commandExecution', status: 'completed', exitCode: 0 }
 const start = 'item/autoApprovalReview/started', end = 'item/autoApprovalReview/completed'
 const review = (status: string, fields = {}) => ({ ...session, reviewId: 'review-1', targetItemId: item.id,
@@ -92,7 +102,16 @@ it.each(['approved', 'denied', 'timedOut', 'aborted', 'missing', 'recovered'])('
         checks: [{ artifact_id: file.id, sha256: file.sha256, status: 'passed', method: '复核', evidence: '新依据' }] } } }
     }
     late = verdict => session!.event(end, review(verdict))
-    const result = await adapter.run(role, input, { type: 'object' }, signal, config, session)
+    // Review historical Guardian journals after the adapter switch. Only the
+    // old permission record is synthesized. Keep all live protocol checks.
+    const result = await adapter.run(role, input, { type: 'object' }, signal, config, { ...session!,
+      event(type, data, thread) {
+        if (type === 'session.permissions') {
+          expect(data).toMatchObject({ mode: 'auto', reviewer: 'user' })
+          data = { ...data, reviewer: 'auto_review' }
+        }
+        session!.event(type, data, thread)
+      } })
     const file = JSON.parse(input).delivery_candidates[0]
     return { ...result, output: { state: 'ready', summary: '独立核查', delivery: { files: [], checks: [
       { artifact_id: file.id, sha256: file.sha256, status: 'passed', method: '核对', evidence: '实测相符' },
@@ -111,10 +130,10 @@ it.each(['approved', 'denied', 'timedOut', 'aborted', 'missing', 'recovered'])('
       require('node:readline').createInterface({ input:process.stdin }).on('line', line => {
         const {id,method} = JSON.parse(line)
         if (method === 'thread/start') return send({id,result:{thread:{id:'thread'},sandbox:{type:'workspaceWrite'},
-          approvalPolicy:'on-request',approvalsReviewer:'auto_review'}})
+          approvalPolicy:'on-request',approvalsReviewer:'user'}})
         if (method === 'turn/start') {
-          send({id,result:{turn:{id:'turn'}}})
-          for (const frame of ${JSON.stringify(frames)}) send(frame)
+          const chunk = [{id,result:{turn:{id:'turn'}}}, ...${JSON.stringify(frames)}]
+          process.stdout.write(chunk.map(frame => JSON.stringify(frame)).join('\\n') + '\\n')
         } else if (id) send({id,result:{}})
       })`)
     adapter = new CodexReasoner({ binary: process.execPath, prefix: [script], timeout_ms: 8000 })
@@ -124,6 +143,9 @@ it.each(['approved', 'denied', 'timedOut', 'aborted', 'missing', 'recovered'])('
     const task = h.engine.taskGroup(id, 'local-owner'), receipt = task.delivery?.receipts?.[0]
     expect(receipt, task.task.blocker).toBeTruthy()
     const events = h.store.cluster.events.list(0, id, 500)
+    const timeline = events.filter(e => e.data.assignment_id === receipt!.assignment_id).map(e => e.type)
+    expect(timeline.filter(type => type === 'native.session.turn')).toHaveLength(1)
+    expect(timeline.indexOf('native.session.turn')).toBeLessThan(timeline.indexOf('native.item/started'))
     const saved = events.filter(row => row.type.startsWith('native.item/autoApprovalReview/'))
     expect(saved).toHaveLength(status === 'missing' ? 1 : 2)
     const audit = events.find(row => row.type === 'native.tool_audit')?.data
@@ -176,7 +198,10 @@ it.each(['approved', 'denied', 'timedOut', 'aborted', 'missing', 'recovered'])('
           e.data.assignment_id === receipt!.assignment_id).map(e => e.type))).toMatchObject({ outcome: 'supplement', commands: 1 })
         expect(receipt).toMatchObject({ review_cause: 'approval_unconfirmed' })
         expect(h.engine.canVerify(id)).toBe(true)
-        expect(() => decideDelivery(h, id, 'deliver_with_issues')).toThrow('待复核')
+        const options = h.engine.decisionOptions(id, task.task.owner)
+        expect(options.preflight.deliver_with_issues.available).toBe(true)
+        expect(options.preflight.warnings?.join(' ')).toContain('验收回执待复核')
+        expect(options.verification).toContain('verify')
         if (mode === 'recovered') {
           expect(investigations).toBe(1)
           h.engine.dispatchVerification(id, { expected_version: revised.task.version, step_id: 'verify' },

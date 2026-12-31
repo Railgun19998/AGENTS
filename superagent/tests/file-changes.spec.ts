@@ -149,10 +149,11 @@ it.each([false, true])('automatically observes actual ordinary-chat writes even 
   await vi.waitFor(() => expect(h!.orchestrator.conversations.page(id, 'local-owner').messages[0]?.state).toBe(failure ? 'failed' : 'replied'))
   expect(run).toHaveBeenCalledTimes(1)
   const instruction = JSON.parse(run.mock.calls[0]![1]).reporting_instruction
-  for (const rule of ['先说结论', '短答不套模板', 'Markdown 标题', 'SHA-256', '用户或验收标准要求', '风险和未验证项',
+  expect(instruction).not.toMatch(/先说结论|短答不套模板|Markdown 标题|短段落|加粗|无文件变更|无遗留/)
+  for (const rule of ['SHA-256', '用户或验收标准要求', '风险和未验证项',
     '结构化字段和验收证据仍按要求完整提交']) expect(instruction).toContain(rule)
-  expect(instruction).toMatch(/文件汇总卡片展示路径和变更清单，正文及正式交付清单不逐项重复/)
-  expect(instruction).toContain('用户要求或解释问题必要时展开完整路径')
+  expect(instruction).toContain('文件汇总卡片展示路径和变更清单')
+  expect(instruction).toContain('完整路径')
   expect(instruction).toContain('不编造清单或声称统计完整')
   expect(fileChanges(h.store, id, 'local-owner').files).toMatchObject([{ path: 'output.txt', kind: 'added' }])
   const ref = h.orchestrator.conversations.page(id, 'local-owner').messages[0]!.file_changes_ref

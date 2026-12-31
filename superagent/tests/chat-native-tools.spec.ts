@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { clusterHost } from './fixtures/cluster.ts'
@@ -9,6 +9,8 @@ import type { NativeSession } from '../src/executor/adapters/native-session.ts'
 import { delegationTool, workerDelegationTool } from '../src/executor/adapters/single-agent.ts'
 import { z } from 'zod'
 import { ChatOutputSchema, chatOutputSchema } from '../src/cluster/schema.ts'
+import { READ_APPROVAL_METHOD } from '../src/cluster/read-approval.ts'
+import { ClusterSettings } from '../src/cluster/configuration.ts'
 
 let host: ReturnType<typeof clusterHost> | undefined
 const directories: string[] = []
@@ -68,6 +70,79 @@ it('cancels pending requests on stop and rejects a late approval', async () => {
   await host.request('POST', `conversations/${id}/stop`, {}, headers())
   expect((await host.request('POST', `conversations/${id}/tool-requests/${request.id}/respond`, { decision: 'approve' }, headers())).status).toBe(409)
   expect(host.orchestrator.conversations.page(id, 'local-owner').messages[0]).toMatchObject({ state: 'cancelled' })
+})
+it('expires a released chat request without reporting an owner refusal', async () => {
+  host = clusterHost()
+  host.store.cluster.projects.add({ id: 'released', name: '只读样例', owner: 'local-owner', created_at: '', working_directory: directory() })
+  const tools = host.orchestrator.conversations.tools
+  const native = await tools.session('example', 'request', 'local-owner', 'released', 'ask', new AbortController().signal)
+  const pending = native.request('item/commandExecution/requestApproval', { command: 'synthetic operation' })
+  expect(tools.state('example').requests[0]?.state).toBe('pending')
+  tools.release('request')
+  await expect(pending).resolves.toBeUndefined()
+  expect(tools.state('example').requests[0]?.state).toBe('cancelled')
+})
+it.each(['local', 'external', 'mixed', 'escalation', 'reject', 'unknown'] as const)('uses the owner decision for chat when file scope requires it (%s)', async kind => {
+  const result = vi.fn(), reviewed = vi.fn()
+  host = clusterHost({ run: async (_role, _text, _schema, _signal, config, native) => {
+    if (config?.prompt_purpose === 'permission_review') { reviewed(); return reply }
+    const command = kind === 'unknown' ? 'unknown-script' : kind === 'mixed' ? 'Copy-Item a.txt ../a.txt'
+      : kind === 'local' || kind === 'escalation' ? 'Get-Content -LiteralPath build/file.txt' : 'Get-Content ../outside.txt'
+    result(await native!.request('item/commandExecution/requestApproval', { tool: 'pwsh', arguments: { command }, harnessTool: true, escalation: kind === 'escalation' }))
+    return reply
+  } })
+  host.store.cluster.projects.add({ id: 'automatic', name: '权限样例', owner: 'local-owner', created_at: '', working_directory: directory() })
+  const first = await host.request('POST', 'conversations', { text: '运行合成样例', project_id: 'automatic', permission_mode: 'auto' }, headers()), id = first.body.conversation.id
+  const requests = () => host!.orchestrator.conversations.page(id, 'local-owner').tools?.requests
+  if (kind !== 'local') {
+    await vi.waitFor(() => expect(requests()).toHaveLength(1))
+    expect(result).not.toHaveBeenCalled()
+    expect(requests()![0]).toMatchObject({ state: 'pending', params: { review: { decision: 'ask' } } })
+    expect(JSON.stringify(requests())).not.toContain('private-test-value')
+    const decision = kind === 'reject' ? 'approve' : 'reject'
+    expect((await host.request('POST', `conversations/${id}/tool-requests/${requests()![0]!.id}/respond`, { decision }, headers())).status).toBe(200)
+  }
+  await settled(id)
+  expect(reviewed).not.toHaveBeenCalled()
+  expect(result).toHaveBeenCalledExactlyOnceWith({ decision: kind === 'local' || kind === 'reject' ? 'accept' : 'decline' })
+  if (kind === 'local') expect(requests()).toEqual([])
+})
+it.runIf(process.platform === 'win32')('shows only real guarded chat read cards and revokes an expired card independently', async ({ onTestFinished }) => {
+  const cancel = new AbortController(), results = vi.fn(), invalid = vi.fn()
+  const cli = vi.spyOn(NativeCli.prototype, 'run').mockImplementation(async (_role, _text, _schema, _signal, _config, native) => {
+    await native!.request(READ_APPROVAL_METHOD, { kind: 'read', path: 'forged' }).catch(invalid)
+    results(await Promise.allSettled(['cancel', 'allow', 'reject'].map((id, i) =>
+      native!.review_read!({ path: id + '.ps1', first: i + 1 }, i ? new AbortController().signal : cancel.signal))))
+    return reply
+  })
+  onTestFinished(() => cli.mockRestore())
+  host = clusterHost()
+  const base = resolve('.cache/chat-read-requests')
+  mkdirSync(base, { recursive: true })
+  const project = mkdtempSync(join(base, 'review-'))
+  directories.push(project)
+  host.store.cluster.projects.add({ id: 'guarded-project', name: '只读样例', owner: 'local-owner', created_at: '', working_directory: project })
+  const settings = new ClusterSettings(host.store)
+  const identity = { actor: 'local-owner', idempotency_key: crypto.randomUUID() }
+  settings.saveRuntime('antigravity_cli', { expected_version: 0, path: process.execPath, model: 'controlled-agy', api_key_env: '' }, identity)
+  const { id: agentId, version, ...agent } = settings.agents().find(agent => agent.id === 'orchestrator')!
+  settings.saveAgent(agentId, { ...agent, runtime: 'antigravity_cli', expected_version: version }, { ...identity, idempotency_key: crypto.randomUUID() })
+  const first = await host.request('POST', 'conversations', { text: '阅读合成样例', project_id: 'guarded-project', network_access: false, permission_mode: 'auto' }, headers())
+  const id = first.body.conversation.id
+  const page = () => host!.orchestrator.conversations.page(id, 'local-owner')
+  await vi.waitFor(() => expect(page().tools?.requests, page().messages[0]?.error).toHaveLength(3))
+  expect(invalid).toHaveBeenCalledOnce()
+  const [old, allow, deny] = page().tools!.requests
+  expect(allow).toMatchObject({ method: READ_APPROVAL_METHOD, params: { path: 'allow.ps1', kind: 'read' } })
+  cancel.abort()
+  expect(page().tools?.requests.map(item => item.state)).toEqual(['cancelled', 'pending', 'pending'])
+  const answer = async (key: string, decision: string) => (await host!.request('POST', `conversations/${id}/tool-requests/${key}/respond`, { decision }, headers())).status
+  expect(await answer(old!.id, 'approve')).toBe(409)
+  expect(await answer(allow!.id, 'approve')).toBe(200)
+  expect(await answer(deny!.id, 'reject')).toBe(200)
+  await settled(id)
+  expect(results).toHaveBeenCalledExactlyOnceWith([{ status: 'rejected', reason: expect.any(Error) },
+    { status: 'fulfilled', value: 'approve' }, { status: 'fulfilled', value: 'reject' }])
 })
 it('retains Codex native tools, integrations and networking while disabling native multi-agent tools', async () => {
   const native = session()

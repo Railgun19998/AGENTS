@@ -79,6 +79,7 @@ export class Engine {
   cancelRevision(id: string, input: Versioned, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.cancelRevision(id, input, identity)) }
   requestTaskPlan(id: string, input: RequestPlan, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.requestPlan(id, input, identity)) }
   assignTaskProject(id: string, input: unknown, identity: CommandIdentity) { return this.repo.atomic(() => this.cluster.assignProject(id, input, identity)) }
+  withdrawPlanningWait(id: string, jobId: string) { return this.repo.atomic(() => this.cluster.withdrawPlanningWait(id, jobId)) }
   beginTaskPlanning(id: string, jobId: string) { return this.repo.atomic(() => this.cluster.beginPlanning(id, jobId)) }
   finishTaskPlanning(id: string, jobId: string, output: unknown, source: NonNullable<PlanRevision['generated_by']>, blocks?: import('../cluster/visual-model.ts').VisualBlock[]) { return this.repo.atomic(() => this.cluster.finishPlanning(id, jobId, output, source, blocks)) }
   failTaskPlanning(id: string, jobId: string, message: string, diagnostic?: import('../cluster/planning-error.ts').PlanningDiagnostic) { return this.repo.atomic(() => this.cluster.planningFailure(id, jobId, message, diagnostic)) }
@@ -88,6 +89,9 @@ export class Engine {
   authorizePeerQuestion(ticket: Ticket) { return this.cluster.authorizeAssignment(ticket) }
   deferTaskLaunch(ticketId: string, assignmentId: string, failure?: { error: unknown }) { this.repo.atomic(() => this.cluster.deferLaunch(ticketId, assignmentId, failure)) }
   dispatchTaskGroup(id: string) { this.repo.atomic(() => this.cluster.dispatch(id)) }
+  recordReworkDispatch(...args: Parameters<ClusterCommands['recordReworkDispatch']>) {
+    this.repo.atomic(() => this.cluster.recordReworkDispatch(...args))
+  }
   reviewTaskEvidence(...args: Parameters<ClusterCommands['reviewEvidence']>) {
     return this.repo.atomic(() => this.cluster.reviewEvidence(...args))
   }
@@ -355,7 +359,7 @@ export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reeva
 export type EngineForCluster = Pick<Engine, 'onTaskSettled' | 'createTaskGroup' | 'saveTaskPlan' | 'saveTaskEnvelope' | 'approveTaskStage' | 'stopTaskGroup' | 'deleteTaskGroup' | 'taskGroup' | 'assignTaskProject'
   | 'reviewTaskResume' | 'resumeTaskItem'
   | 'deliverTask' | 'reviewTaskEvidence' | 'reworkSteps' | 'decisionOptions' | 'autoResumeStalled' | 'canAutoResumeStalled' | 'taskResumeEligibility' | 'previewMeetingPlan' | 'adoptMeetingPlan'
-  | 'submitTaskGoal' | 'cancelRevision' | 'requestTaskPlan' | 'beginTaskPlanning' | 'finishTaskPlanning' | 'failTaskPlanning' | 'recordTaskCheck' | 'dispatchVerification' | 'canVerify' | 'resumeTaskExecution' | 'pauseTaskExecution' | 'dispatchTaskGroup'>
+  | 'submitTaskGoal' | 'cancelRevision' | 'requestTaskPlan' | 'withdrawPlanningWait' | 'beginTaskPlanning' | 'finishTaskPlanning' | 'failTaskPlanning' | 'recordTaskCheck' | 'dispatchVerification' | 'canVerify' | 'resumeTaskExecution' | 'pauseTaskExecution' | 'dispatchTaskGroup'>
 /** What Settings tells the Engine. */
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */

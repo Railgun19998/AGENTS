@@ -51,6 +51,41 @@ it('accepts more than eight mixed inputs across a chat and sends each source onl
   expect(host.store.cluster.attachments.list(id, 'local-owner')).toHaveLength(10)
 }, 30000)
 
+it('keeps attachment notes, scoped re-reads and display blocks separate from ordinary text', async () => {
+  let source = '', foreign = ''
+  const seen: string[][] = [], receipts: Record<string, unknown>[] = []
+  const capabilities = { text: true, host_tools: true, steer: 'native', intermediate: 'native', streaming: true, attribution: 'native' } as const
+  const example = '{"action":"read_attachments","attachment_ids":[]}'
+  host = clusterHost({ capabilities, async run(_, input, schema, _abort, config, session) {
+    const tools = session!.host_tools!, files = config?.attachments ?? []
+    seen.push(files.map(f => f.id))
+    expect(config?.output_mode).toBe('text')
+    expect(schema.type).toBe('string')
+    expect(input).not.toContain('outside-content')
+    if (files.length) {
+      receipts.push(await tools.execute('agents_attachment_notes', { attachment_notes: [{ attachment_id: source, summary: '实测 0' }] }, 'notes', 'one'))
+    } else {
+      receipts.push(await tools.execute('agents_list_attachments', { offset: 0 }, 'list', 'one'))
+      receipts.push(await tools.execute('agents_read_attachments', { attachment_ids: [foreign] }, 'foreign', 'one'))
+      receipts.push(await tools.execute('agents_read_attachments', { attachment_ids: [source] }, 'read', 'one'))
+    }
+    return { thread_id: 'one', turn_id: crypto.randomUUID(), output: files.length ? example : '等原件。' }
+  } })
+  source = (await upload()).id
+  const first = await host.request('POST', 'conversations', { text: '初次读取', attachment_ids: [source] }, headers()), id = first.body.conversation.id
+  await settled(id, 1)
+  const other = host.orchestrator.conversations.create({}, { actor: 'local-owner', idempotency_key: 'other' }).conversation.id
+  foreign = (await upload('别处.txt', Buffer.from('outside-content'))).id
+  host.store.cluster.attachments.bind([foreign], other, 'local-owner')
+  await host.request('POST', `conversations/${id}/messages`, { text: '核查原件' }, headers())
+  await settled(id, 2)
+  expect(seen).toEqual([[source], [], [source]])
+  expect(receipts.map(item => item.state)).toEqual(['accepted', 'completed', 'failed', 'submitted', 'accepted'])
+  expect(JSON.stringify(receipts)).not.toContain(foreign)
+  expect(host.orchestrator.conversations.page(id, 'local-owner').messages.map(row => row.reply)).toEqual([example, example])
+  expect(host.store.cluster.attachments.list(id, 'local-owner')[0]?.observation?.summary).toBe('实测 0')
+}, 25000)
+
 it('loads an old original only on a model read request and rejects another conversation even for the same owner', async () => {
   let source = '', foreign = ''
   const run = vi.fn<Reasoner['run']>(async (_role, text, _schema, _signal, config) => {

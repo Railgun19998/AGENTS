@@ -11,6 +11,7 @@ import { reportVersion } from './verifier-report-review.ts'
 export { reconcileVerifierReports, saveVerifierReportReviews, writtenReports } from './verifier-report-review.ts'
 
 export interface VerificationWindow {
+  report_basis?: string
   /** Filled by NativeDispatcher after it receives the actual adapter result. */
   report_state?: 'ready' | 'blocked' | 'failed'
   review_reason?: string

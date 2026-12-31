@@ -158,6 +158,29 @@ it('返回项目时恢复选中的旧对话，不回到列表第一条', async (
   expect(transcript()).toContain('项目最新内容')
 })
 
+it('断线后忽略游标内重放的进展和旧消息版本，保留游标外同文进展', async () => {
+  const route = 'conversations/A', initial = hold(route)
+  const event = { type: 'conversation.progress', at: at(2), message_id: 'm1', progress: { kind: 'progress', text: '同文进展' } }
+  const input = page('A', '已完成')
+  await render(<WorkspacePage conversationId="A" onSelect={() => {}} />)
+  await initial({ ...input, messages: [{ ...input.messages[0], revision: 7 }], tools: { requests: [], events: [event] } })
+  const replay = hold(route)
+  await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+  await replay({ ...input, incremental: true, next_tool: 2, tools: { requests: [], events: [event, event] },
+    messages: [{ ...input.messages[0], revision: 5, reply: '旧回复' }] })
+  expect(container.querySelectorAll('.fc-progress-preview')).toHaveLength(2)
+  expect(transcript()).toContain('已完成')
+  expect(transcript()).not.toContain('旧回复')
+  const stale = hold(route)
+  await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+  await stale({ ...input, incremental: true, next_revision: 5, next_tool: 1, messages: [], tools: { requests: [], events: [event] } })
+  const refresh = hold(route)
+  await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+  expect(Object.fromEntries(reads(route).at(-1)!.searchParams)).toMatchObject({ after_revision: '7', after_tool: '2' })
+  await refresh({ ...input, incremental: true, next_revision: 8, next_tool: 2, messages: [], tools: { requests: [], events: [] } })
+  expect(container.querySelectorAll('.fc-progress-preview')).toHaveLength(2)
+})
+
 it('重新打开任务先展示已有进度，再增量读事件和记忆', async () => {
   const task = <TaskConversation id="T" approvals={false} />
   await render(task)

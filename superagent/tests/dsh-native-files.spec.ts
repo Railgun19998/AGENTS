@@ -10,7 +10,10 @@ import { HarnessTools } from '../src/executor/adapters/dsh-runtime.ts'
 import { dshFileLeases, dshWorkerCommand, dshWorkerPermissions } from '../src/executor/adapters/dsh-files.ts'
 import { CommandScopeError } from '../src/cluster/investigation-tools.ts'
 import { routeInvestigation } from '../src/cluster/investigation-routing.ts'
+import { actionTool, withTools } from '../src/cluster/communication.ts'
+import { WorkspaceRequest } from '../src/cluster/chat-tools.ts'
 import { PlanningProbe } from '../src/cluster/planning-probe.ts'
+import { readApprovalParams } from '../src/cluster/read-approval.ts'
 import type { ReasoningConfiguration } from '../src/cluster/configuration-model.ts'
 import type { NativeSession } from '../src/executor/adapters/native-session.ts'
 
@@ -34,7 +37,9 @@ vi.mock('node:child_process', async original => {
           const userMessages = options.messages.filter(item => item.role === 'user')
           const contexts = userMessages.filter(item => item.content[0]?.text?.startsWith('Current runtime context.')).length
           const users = userMessages.length - contexts
-          const calls = options.tools.some(t => t.name === 'pwsh')
+          const host = options.tools.some(t => t.name === 'agents_read_progress')
+          const request = options.tools.some(t => t.name === 'agents_request_workspace')
+          const calls = request ? [['agents_request_workspace', {}]] : host ? [['agents_read_progress', {}]] : options.tools.some(t => t.name === 'pwsh')
             ? [['pwsh', { description: 'Read the approved sample', command: 'Get-Content -LiteralPath notes.md' }],
               ['pwsh', { description: 'Locate the approved marker', command: 'rg -n -F DSH-TAIL notes.md' }]]
             : users > 1 ? [['read', { file_path: 'notes.md', offset: 2, limit: 1 }]]
@@ -49,7 +54,7 @@ vi.mock('node:child_process', async original => {
             yield { type: 'finish', reason: { kind: 'tool-calls' } }
           } else {
             const last = JSON.stringify(options.messages.at(-1))
-            const text = JSON.stringify({ users, requests: this.round, names: options.tools.map(t => t.name).sort(),
+            const text = host && last.includes('host-evidence') ? '已读到进度。' : JSON.stringify({ users, requests: this.round, names: options.tools.map(t => t.name).sort(),
               contexts,
               received: last.includes(users > 1 ? 'REREAD-2' : 'DSH-TAIL') })
             yield { type: 'block-start', index: 0, blockType: 'text' }
@@ -111,6 +116,36 @@ function fixture() {
   }
   return { config, session, probe, signal, abort, base, directory, file, outside, route, tools, event, host, revoke() { revoked = true } }
 }
+
+it.each([true, false])('offers request_workspace in the read-only DSH chat before development (network=%s)', async network_access => {
+  const h = fixture(), request = vi.fn(() => ({ state: 'accepted' })), resource = vi.fn()
+  const session = withTools({ ...h.session, purpose: undefined, network_access,
+    resourceBoundary: 'workspace', resourcePaths: [], resource }, h.signal, [
+    actionTool(WorkspaceRequest, '申请独立工作区', request),
+  ])
+  const adapter = new DshReasoner({ apiKey: () => 'fixture', sessionsDirectory: h.base })
+  const result = await adapter.run('orchestrator', 'fixture', {}, h.signal, { ...h.config, prompt_purpose: 'chat' }, session)
+  const names = (result.output as { names: string[] }).names
+  expect(names).toEqual(expect.arrayContaining(['agents_request_workspace', 'read', 'glob', 'grep', 'ask_user_question']))
+  expect(names.includes('web_fetch')).toBe(network_access)
+  for (const tool of ['write', 'edit', 'pwsh', 'bash', 'run_command']) expect(names).not.toContain(tool)
+  expect(request).toHaveBeenCalledExactlyOnceWith({ action: 'request_workspace' }, { id: 'fixture-1-1', thread: result.thread_id })
+  expect(ipc.methods).toEqual(['agents/host'])
+  expect(resource).not.toHaveBeenCalled()
+}, 16000)
+
+it('routes a native host callback through worker IPC without exposing it to file capabilities', async () => {
+  const h = fixture(), session = h.route(), execute = vi.fn(async (..._args: unknown[]) => ({ result: 'host-evidence' }))
+  session.host_tools = { identity: 'host-fixture', definitions: [{ name: 'agents_read_progress', description: 'fixture',
+    parameters: { type: 'object', properties: {}, additionalProperties: false } }], execute }
+  const adapter = new DshReasoner({ apiKey: () => 'fixture', sessionsDirectory: h.base })
+  const result = await adapter.run('orchestrator', 'fixture', { type: 'string', minLength: 1 }, h.signal,
+    { ...h.config, prompt_purpose: 'task_message', output_mode: 'text' }, session)
+  expect(result.output).toBe('已读到进度。')
+  expect(execute).toHaveBeenCalledExactlyOnceWith('agents_read_progress', {}, 'fixture-1-1', result.thread_id)
+  expect(ipc.methods).toEqual(['agents/host'])
+  expect(h.host).not.toHaveBeenCalled()
+}, 16000)
 
 it.each([['project_read', 'read'], ['project_find', 'glob'], ['project_search', 'grep']])('only registers the declared DSH subset %s', async (operation, name) => {
   const h = fixture()
@@ -236,6 +271,81 @@ it('omits file tools with no declaration, disabled configuration, Docker, stale 
     expect((await tools.execute('legacy', 'project_read', { path: 'notes.md' })).isError).toBe(true)
   }
   expect(h.host).not.toHaveBeenCalled()
+})
+
+it.runIf(process.platform === 'win32').each(['direct', 'ipc'])('binds the DSH %s approval card to the requested native line window', async transport => {
+  const h = fixture()
+  writeFileSync(h.outside, Array.from({ length: 2005 }, (_, i) => 'line-' + (i + 1)).join('\n'))
+  const review = vi.fn<NonNullable<NativeSession['review_read']>>().mockResolvedValue('approve')
+  const scoped = h.route({ file_permission_mode: 'auto', review_read: review })
+  const leases = dshFileLeases(scoped.investigation_tools!.dsh, () => h.signal.throwIfAborted())
+  cleanup.push(() => leases.close())
+  if (transport === 'ipc') scoped.investigation_tools = { ...scoped.investigation_tools!,
+    dsh: dshWorkerPermissions(async (_method, params) => leases.request(params)) }
+  const tools = await h.tools(scoped)
+  for (const [args, first, last, label] of [
+    [{ offset: 2, limit: 1 }, 2, 2, '第 2 行'],
+    [{ limit: 3 }, 1, 3, '第 1 至 3 行'],
+    [{ offset: 4 }, 4, 2003, '第 4 至 2003 行'],
+    [{}, 1, 2000, '第 1 至 2000 行'],
+    [{ offset: 6, limit: 2000 }, 6, 2005, '第 6 至 2005 行'],
+  ] as const) {
+    const result = await tools.execute(label, 'read', { file_path: h.outside, ...args })
+    expect(result.isError, result.error?.message).toBeFalsy()
+    expect(review).toHaveBeenCalledOnce()
+    expect(readApprovalParams(review.mock.calls[0]![0])).toMatchObject({ path: h.outside, range: label })
+    const lines = (result.value as { lines: { number: number; text: string }[] }).lines
+    expect(lines).toHaveLength(last - first + 1)
+    expect(lines[0]).toMatchObject({ number: first, text: 'line-' + first })
+    expect(lines.at(-1)).toMatchObject({ number: last, text: 'line-' + last })
+    review.mockClear()
+  }
+  for (const args of [{ offset: 0 }, { offset: 1.5 }, { limit: 0 }, { limit: 2001 }, { offset: Number.MAX_SAFE_INTEGER, limit: 2 }]) {
+    await expect(leases.request({ operation: 'pin_read', path: h.outside, ...args })).rejects.toThrow('读取行范围无效')
+  }
+  expect(review).not.toHaveBeenCalled()
+  // The native registry snapshots caller input before invoking the guard.
+  const pending = { file_path: h.outside, offset: 2, limit: 1 }
+  review.mockImplementationOnce(async () => { pending.limit = 2; return 'approve' })
+  const original = await tools.execute('snapshot', 'read', pending)
+  expect(review.mock.calls[0]![0]).toMatchObject({ first: 2, last: 2 })
+  expect(original).toMatchObject({ isError: false, value: { lines: [{ number: 2, text: 'line-2' }] } })
+  // A wrapper replacing the live invocation while awaiting the owner must not change the grant.
+  tools.ctx.on('tools/pre-execute', async (exec, next) => {
+    review.mockImplementationOnce(async () => {
+      Object.assign(exec, { arguments: { ...pending, limit: 3 } })
+      return 'approve'
+    })
+    return next()
+  })
+  const changed = await tools.execute('changed-window', 'read', { ...pending, limit: 1 })
+  expect(review.mock.calls[1]![0]).toMatchObject({ first: 2, last: 2 })
+  expect(changed.isError).toBe(true)
+  expect(JSON.stringify(changed)).not.toContain('line-3')
+  writeFileSync(h.outside, 'released')
+})
+
+it.runIf(process.platform === 'win32')('cancels only the outstanding external read approval on DSH IPC disconnect', async () => {
+  const h = fixture()
+  let answer!: (value: 'approve') => void
+  const review = vi.fn<NonNullable<NativeSession['review_read']>>(() => new Promise(resolve => { answer = resolve }))
+  const scoped = h.route({ file_permission_mode: 'auto', review_read: review })
+  const leases = dshFileLeases(scoped.investigation_tools!.dsh, () => h.signal.throwIfAborted())
+  cleanup.push(() => leases.close())
+  const pending = leases.request({ operation: 'pin_read', path: h.outside })
+  await vi.waitFor(() => expect(review).toHaveBeenCalledTimes(1))
+  const [scope, signal] = review.mock.calls[0]!
+  expect(scope).toMatchObject({ path: h.outside, reason: 'external' })
+  expect(() => writeFileSync(h.outside, 'pinned')).toThrow()
+  await leases.close()
+  expect(signal.aborted).toBe(true)
+  expect(h.signal.aborted).toBe(false)
+  writeFileSync(h.outside, 'released before a late response')
+  answer('approve')
+  await expect(pending).rejects.toThrow()
+  const id = await leases.request({ operation: 'pin_read', path: h.file })
+  await leases.request({ operation: 'release', id: String(id) })
+  expect(review).toHaveBeenCalledTimes(1)
 })
 
 it('releases acknowledged and orphaned IPC leases on cancellation and refuses unknown lease ids', async () => {
@@ -461,6 +571,7 @@ windows('retains the restricted command policy through worker IPC and rejects re
 
 it('runs the owned worker with a scripted model, no lookup IPC or user relays, then resumes under the same policy only', async () => {
   const h = fixture(), session = h.route()
+  const pin = vi.spyOn(session.investigation_tools!.dsh!, 'pin')
   const adapter = new DshReasoner({ apiKey: () => undefined, timeout_ms: 30000, sessionsDirectory: join(h.base, 'sessions') })
   const run = (scope: NativeSession) => adapter.run('analyst', 'Inspect', {}, h.signal, h.config, scope)
   const first = await run(session)
@@ -473,6 +584,7 @@ it('runs the owned worker with a scripted model, no lookup IPC or user relays, t
   const resumed = await run({ ...session, resumed_thread: first.thread_id })
   expect(resumed.output).toEqual({ users: 2, contexts: 1, requests: 2, names: ['glob', 'grep', 'read'], received: true })
   expect(resumed.thread_id).toBe(first.thread_id)
+  expect(pin).toHaveBeenLastCalledWith(h.file, 'read', expect.any(AbortSignal), { offset: 2, limit: 1 })
   expect(new Set(ipc.methods)).toEqual(new Set(['agents/dsh-file-permission']))
   expect(h.host).not.toHaveBeenCalled()
   await expect(run({ ...session, resumed_thread: first.thread_id, network_access: true })).rejects.toThrow()

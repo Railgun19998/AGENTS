@@ -6,7 +6,7 @@ import { independentVerification, type TaskGroup, type PlanStep } from './model.
 import { normalizeFilePath } from './file-storage.ts'
 import { digest } from './engine.ts'
 import { reviewedHandoff, stillReviewed } from './receipt-review.ts'
-import { verifiedRevision } from './delivery-model.ts'
+import { verifiedRevision, workspaceObservations } from './delivery-model.ts'
 import type { DeliveryArtifact, DeliveryCheck, EvidenceSource, ScenarioResult, StageConclusion, TaskDeliveryState, VerificationReceipt, VerificationIncident } from './delivery-model.ts'
 
 /** A recorded partial result never completes a ticket. Recheck its real host receipt
@@ -194,6 +194,9 @@ export function evaluateAcceptance(repo: Repositories, group: TaskGroup, state: 
       a.id === record.assignment_id && a.state === 'ended' && (a.report?.state === 'ready' || verifiedPartial(reviewer.ticket, receipt)))
   }
   const receipts = (state.receipts ?? []).filter(item => eligible(item))
+  const workspace = workspaceObservations(receipts)
+  const explained = new Set(workspace.flatMap(row => row.resolves))
+  const workspaceFailures = workspace.filter(row => row.status === 'failed' && !explained.has(row.id))
   // A quarantined receipt supplies only the input binding, never a passing result.
   const retained = new Set(receipts.flatMap(item => item.retained_check_ids ?? []))
   const usable = (id: string, record: EvidenceSource) => {
@@ -292,7 +295,9 @@ export function evaluateAcceptance(repo: Repositories, group: TaskGroup, state: 
     const superseded = (record: EvidenceSource, ids: string[]) =>
       record.ticket_id === ticket_id && !record.review_reason && ids.some(id => !byId.has(id)) &&
       ids.every(id => inputIds.includes(target(id))) && !byAssignment.get(record.assignment_id)?.review_reason
+    const failedPaths = workspaceFailures.filter(row => own(row.receipt))
     const unresolved = [
+      ...failedPaths,
       ...previous.checks.filter(c => !resolved.has(c.id)),
       ...previous.scenarios.filter(s => !retested.has(s.id)),
       ...state.checks.filter(c => c.status === 'failed' && !resolved.has(c.id) && superseded(c, [c.artifact_id])),
@@ -304,6 +309,10 @@ export function evaluateAcceptance(repo: Repositories, group: TaskGroup, state: 
     const pendingReview = receipt?.review_reason && !replaced.has(receipt.assignment_id) ? receipt.review_reason : undefined
     let blocked = partial || !!pendingReview || !inputIds.length || !!missing.length || checks.some(c => c.status !== 'passed')
     const gaps: StageConclusion['gaps'] = [], scenario_ids: string[] = []
+    for (const row of failedPaths) {
+      affected.add(row.path)
+      gaps.push({ item_id: row.id, outcome: row.path, reason: '需独立复核并说明如何解决原失败，涉及 ' + row.path })
+    }
     for (const item of step.acceptance_items ?? []) {
       const facts = scenarios.filter(s => s.item_id === item.id && own(s)
         && s.artifact_ids.length > 0 && s.artifact_ids.every(id => inputIds.includes(id)))

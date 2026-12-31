@@ -323,122 +323,6 @@
 .fc-chat-approvals:has(.fc-question-entry) { grid-template-columns: minmax(0, 1fr); }
 .fc-question-entry svg, .fc-question-dialog h2 svg { color: var(--fc-link); flex: none; }
 .fc-question-entry .dt-btn { margin-left: auto; flex: none; }
-.dt-modal-root:has(> .fc-question-dialog) { padding: max(12px, var(--dsh-frame-top-clearance, 0px)) 12px 12px; }
-.dt-modal-root:has(> .fc-question-dialog) > .dt-modal-mask { background: rgba(0, 0, 0, 0.45); }
-.fc-dialog.fc-question-dialog {
-  --question-padding: 24px;
-  --question-error: #cf1322;
-  box-sizing: border-box;
-  width: min(520px, 100%);
-  max-height: min(88dvh, 100%);
-  gap: 0;
-  padding: 0;
-  border: 0;
-  border-radius: 14px;
-  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.12), 0 3px 6px -4px rgba(0, 0, 0, 0.16), 0 9px 28px 8px rgba(0, 0, 0, 0.07);
-  overflow-wrap: anywhere;
-}
-:root[data-cluster-theme='dark'] .fc-question-dialog { --question-error: #ff7875; }
-.fc-question-dialog .dt-modal-header { flex: none; padding: 16px 16px 0 var(--question-padding); }
-.fc-dialog.fc-question-dialog h2 { display: flex; align-items: center; gap: 8px; font-size: 16px; line-height: 24px; }
-.fc-question-dialog .dt-modal-close:hover { background: var(--fc-chip-bg); color: var(--fc-text); }
-.fc-question-dialog .dt-modal-close:disabled { cursor: default; opacity: 0.45; }
-.fc-question-dialog .dt-modal-body { padding: 16px var(--question-padding) 20px; overscroll-behavior: contain; scroll-padding-block: 16px; }
-.fc-question-dialog p { margin: 0; }
-.fc-question-dialog .fc-question-context { margin-bottom: 8px; color: var(--fc-muted); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fc-question-dialog .fc-question-reason { margin-bottom: 16px; color: var(--fc-muted); white-space: pre-wrap; }
-.fc-question-reason summary { color: var(--fc-link); cursor: pointer; }
-.fc-question-reason[open] summary { margin-bottom: 8px; }
-.fc-question-dialog .fc-info { margin-block: 8px; }
-.fc-questions { display: grid; gap: 22px; min-width: 0; }
-.fc-chat-question { min-width: 0; border: 0; padding: 0; margin: 0; overflow-wrap: anywhere; }
-.fc-chat-question legend { max-width: 100%; padding: 0; margin-bottom: 10px; font-weight: 600; line-height: 24px; white-space: pre-wrap; }
-.fc-chat-question legend small, .fc-question-recommended {
-  display: inline-block;
-  vertical-align: 1px;
-  margin-inline-start: 8px;
-  padding: 0 6px;
-  border-radius: 4px;
-  background: var(--fc-chip-bg);
-  color: var(--fc-muted);
-  font: 400 12px/20px var(--fc-font-sans);
-}
-.fc-question-recommended { color: #0958d9; background: #e6f4ff; }
-:root[data-cluster-theme='dark'] .fc-question-recommended { color: #91caff; background: #15325b; }
-.fc-option-checklist { display: grid; gap: 8px; }
-.fc-option-checklist ~ .dt-input { margin-top: 8px; }
-.fc-question-dialog .dt-input input { font-size: 14px; min-height: 36px; padding: 6px 11px; border-radius: 8px; }
-.fc-question-dialog .dt-input input::placeholder { color: var(--fc-muted); opacity: 0.82; }
-.fc-question-dialog .dt-input-icon { position: absolute; left: 13px; color: var(--fc-muted); pointer-events: none; }
-.fc-question-dialog .dt-input-icon + input { padding-left: 38px; min-height: 42px; }
-.fc-question-dialog .dt-input input:hover:not(:disabled) { border-color: var(--fc-accent); }
-.fc-question-dialog .fc-question-clear { margin-top: 4px; padding: 2px 0; color: var(--fc-link); }
-.fc-chat-question .fc-question-note { display: grid; gap: 6px; margin-top: 12px; color: var(--fc-muted); }
-.fc-question-note input { color: var(--fc-text); }
-.fc-question-error { display: block; margin-top: 4px; color: var(--question-error); font-size: 13px; }
-.fc-question-dialog .dt-input input[aria-invalid="true"] { border-color: var(--question-error); }
-.fc-option-check {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 9px 12px;
-  border-radius: 8px;
-  border: 1px solid var(--fc-stroke-strong);
-  background: var(--fc-surface);
-  cursor: pointer;
-  transition: border-color 0.15s ease, background-color 0.15s ease;
-}
-.fc-option-check > span { min-width: 0; white-space: pre-wrap; }
-.fc-option-check:hover { border-color: var(--fc-accent); background: var(--fc-hover); }
-.fc-option-check:has(input:checked) { border-color: var(--fc-accent); background: var(--fc-accent-bg); }
-.fc-option-check:has(input:focus-visible) { outline: 2px solid var(--fc-link); outline-offset: 2px; }
-.fc-option-check:has(input:disabled) { opacity: 0.65; cursor: default; }
-.fc-chat-question .fc-option-check input {
-  appearance: none;
-  flex: none;
-  width: 16px;
-  height: 16px;
-  min-height: 16px;
-  margin: 3px 0;
-  padding: 0;
-  border-radius: 4px;
-  cursor: inherit;
-  box-shadow: none;
-  accent-color: var(--fc-accent);
-}
-.fc-option-check input[type="radio"] { border-radius: 50%; }
-.fc-option-check:hover input, .fc-option-check input:checked { border-color: var(--fc-accent); }
-.fc-option-check input:checked { background: var(--fc-accent); }
-.fc-option-check input:checked::before { content: ''; display: block; }
-.fc-option-check input[type="radio"]:checked::before { width: 8px; height: 8px; margin: 3px; background: white; border-radius: 50%; }
-.fc-option-check input[type="checkbox"]:checked::before {
-  width: 4px; height: 8px; margin: 1px 4px;
-  border: solid white; border-width: 0 2px 2px 0; transform: rotate(45deg);
-}
-.fc-option-check small { display: block; margin-top: 2px; color: var(--fc-muted); font: 400 13px/20px var(--fc-font-sans); }
-.fc-dialog.fc-question-dialog .dt-modal-footer {
-  flex: none;
-  flex-wrap: wrap;
-  padding: 16px var(--question-padding);
-  background: var(--fc-surface);
-}
-.fc-question-dialog .dt-modal-footer .dt-btn { min-height: 32px; padding: 4px 15px; font-size: 14px; border-radius: 6px; font-weight: 400; }
-.fc-question-dialog .dt-modal-footer .fc-question-cancel { margin-right: auto; padding-inline: 4px; color: var(--fc-muted); }
-.fc-question-dialog .dt-modal-footer .fc-question-cancel:hover { color: var(--question-error); background: rgba(255, 77, 79, 0.08); }
-.fc-question-dialog .dt-modal-footer .dt-btn-primary:disabled:not([aria-busy="true"]) {
-  background: var(--fc-chip-bg); border-color: var(--fc-stroke-strong); color: var(--fc-muted); box-shadow: none; opacity: 0.8;
-}
-.fc-question-dialog .dt-spinner { color: currentColor; }
-@media (max-width: 480px) {
-  .fc-dialog.fc-question-dialog { --question-padding: 16px; max-height: 100%; }
-  .fc-question-dialog .dt-modal-header { padding: 12px 12px 0 16px; }
-  .fc-question-dialog .dt-modal-footer .dt-btn { padding: 6px 9px; }
-  .fc-question-dialog .dt-modal-footer .fc-question-cancel { padding-inline: 0; }
-}
-@media (forced-colors: active) {
-  .fc-chat-question .fc-option-check input { appearance: auto; }
-  .fc-option-check input:checked::before { content: none; }
-}
 
 /* Ant Design X Task Cards */
 .fc-task-list, .fc-plan, .fc-timeline { padding: 0; margin: 0; list-style: none; }
@@ -588,6 +472,12 @@
 .fc-scope > div { display: grid; grid-template-columns: 104px 1fr; gap: 16px; font-size: 13px; }
 .fc-scope dt { color: var(--fc-muted); }
 .fc-scope dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.fc-resource-wait { max-height: 22dvh; overflow: auto; padding: 8px 12px; border-left: 3px solid var(--fc-accent); background: var(--fc-accent-bg); border-radius: 8px; }
+.fc-resource-wait .fc-actions { justify-content: flex-start; font-size: 13px; overflow-wrap: anywhere; }
+.fc-resource-wait .fc-actions + .fc-actions { margin-top: 8px; }
+.fc-workspace-notice { max-height: 24dvh; min-width: 0; overflow: auto; padding: 8px 12px; background: var(--fc-accent-bg); border-radius: 8px; }
+.fc-workspace-notice .fc-actions { justify-content: flex-start; font-size: 13px; overflow-wrap: anywhere; }
+.fc-workspace-notice .fc-actions + .fc-actions { margin-top: 8px; }
 .fc-timeline { display: flex; flex-direction: column; gap: 14px; margin-top: 16px; }
 .fc-timeline li { display: flex; gap: 14px; align-items: flex-start; }
 .fc-timeline li > span { width: 8px; height: 8px; border-radius: 50%; background: var(--fc-accent); margin-top: 7px; }

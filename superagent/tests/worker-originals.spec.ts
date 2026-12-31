@@ -6,6 +6,27 @@ import { deliveryHost, deliveryIdentity } from './fixtures/task-delivery.ts'
 import { TaskAttachments } from '../src/cluster/attachments.ts'
 import { TaskDelivery } from '../src/cluster/delivery.ts'
 
+it('provides scoped original reads for a copy edit without asking for engineering or independent review reports', async () => {
+  const calls: Array<{ role: string; instruction: string; protocol: string }> = []
+  const host = deliveryHost({ async run(role, input, _schema, _signal, config) {
+    const { instruction } = JSON.parse(input)
+    calls.push({ role, instruction, protocol: config?.context_protocol ?? '' })
+    return { thread_id: role, turn_id: crypto.randomUUID(), output: { state: 'ready', summary: '0 MPa 和 null。'.repeat(320) } }
+  } })
+  try {
+    host.prepare([
+      { id: 'source', role: 'researcher', title: '整理记录', acceptance: '保留测量单位', depends_on: [] },
+      { id: 'edit', role: 'document_builder', title: '文案润色', acceptance: '保留原文数字', depends_on: ['source'] },
+    ])
+    host.effects.start(); await host.effects.idle()
+    const edit = calls.find(call => call.role === 'document_builder')!
+    expect(edit.instruction).toContain('summary')
+    expect(edit.instruction).toContain('file_writes')
+    expect(edit.protocol).toContain('read_worker_original')
+    expect(edit.protocol + edit.instruction).not.toMatch(/无文件变更|无遗留事项|程序交接|启动方法|填写 passed|才能填 passed|delivery\.checks|测试用例/)
+  } finally { await host.close() }
+})
+
 it.each(['complete', 'native-file', 'gap', 'changed-version', 'revoked'])('keeps only authorized frozen page receipts across attachment calls (%s)', async scenario => {
   const original = 'verified '.repeat(1000)
   const inputRoot = mkdtempSync(join(tmpdir(), 'worker-input-'))
@@ -18,7 +39,10 @@ it.each(['complete', 'native-file', 'gap', 'changed-version', 'revoked'])('keeps
       output: { response, ...scenario === 'native-file' ? {} : { attachment_notes: [] } } })
     for (const { result } of value.worker_original_results) pages.push(result.offset)
     round++
-    if (round === 1 || round === 3) return result({ action: 'read_worker_original', ref: candidate.report_original.ref,
+    const readOriginal = config?.context_protocol?.match(/工作项报告投影仅是索引。(\w+) 按本轮/)?.[1]
+    expect(readOriginal).toBe('read_worker_original')
+    expect(JSON.stringify(_schema)).toContain(readOriginal!)
+    if (round === 1 || round === 3) return result({ action: readOriginal, ref: candidate.report_original.ref,
       sha256: candidate.sha256, offset: round === 1 ? 0 : scenario === 'gap' ? 6001 : 6000, length: 6000 })
     if (round === 2) return result({ action: 'list_attachments', offset: 0 })
     if (round === 4) return result({ action: 'read_attachments', attachment_ids: [attachment] })

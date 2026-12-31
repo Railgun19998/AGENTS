@@ -1,5 +1,9 @@
 /** Host-owned path versions, provenance and acceptance gates. Ready never proves acceptance. */
 import { createHash, randomUUID } from 'node:crypto'
+import { isVerificationReportPath } from './verification-directory.ts'
+import { artifactEnvelope, integrationHead, publicationCurrent, verificationWorkspace } from './workspace-integration.ts'
+import { sameWorkspaceInputs } from './workspace-inputs.ts'
+import { reportArtifact, reportBasis, reportSource, reportsOnly, staleReport } from './workspace-reports.ts'
 import { checkReviewTargets, emptyReview, rejectReference } from './verification-scope.ts'
 import { independentVerification, writePaths, type ExecutionEnvelope } from './model.ts'
 import { extname } from 'node:path'
@@ -16,9 +20,10 @@ import { executionPlan, currentEvidence, currentTicket, ticketPlan } from './con
 import { readiness, rounds, stalled } from './branch-scheduling.ts'
 import type { VerificationWindow } from './verification-window.ts'
 import { invalidReportProofs } from './verifier-report-review.ts'
+import { verificationProcesses } from './worker-process.ts'
 import { localFile } from './visuals.ts'
 import type { VisualBlock } from './visual-model.ts'
-import { fileError, fileIdentity, fileObjectId, fileRootId, fingerprint, isWithin, locateFile, normalizeFilePath, workingFile, type FileState } from './file-storage.ts'
+import { canonical, fileError, fileIdentity, fileObjectId, fileRootId, fingerprint, isWithin, locateFile, normalizeFilePath, workingFile, type FileState } from './file-storage.ts'
 import { editableInputs, HandoffFileError, projectHostPath, projectRuntimePath, projectFileScope, pathsOverlap } from './file-handoff.ts'
 import type { PlanRevision, PlanStep } from './model.ts'
 import { planError } from './plan-correction.ts'
@@ -180,8 +185,17 @@ export class TaskDelivery {
       if (!currentTicket(group, plan.hash, current) || current.cluster.supplement) continue
       const previousId = plan.prior_tickets?.[current.cluster.stepId]
       const prior = previousId && this.repo.tickets.get(previousId)
-      if (prior && prior.id !== id && prior.cluster?.taskGroupId === group.id && prior.cluster.stepId === current.cluster.stepId)
-        (state.previous_tickets ??= {})[id] = prior.id
+      if (prior && prior.id !== id && prior.cluster?.taskGroupId === group.id && prior.cluster.stepId === current.cluster.stepId) {
+        // A superseded, never-started revision produced no report. Keep the
+        // plan's immediate predecessor, but link delivery to the last real report.
+        const earlierId = plan.inherited_publication && state.previous_tickets?.[prior.id]
+        const earlier = earlierId && this.repo.tickets.get(earlierId)
+        const skipped = earlier && earlier.cluster?.taskGroupId === group.id && earlier.cluster.stepId === prior.cluster.stepId &&
+          prior.assignments.every(a => !a.native && !a.startedAt && !a.deliveredAt && !a.report) &&
+          state.artifacts.some(f => f.ticket_id === earlier.id && reportArtifact(f))
+        const previous = state.previous_tickets ??= {}
+        previous[id] = skipped ? earlier.id : prior.id
+      }
     }
     state.archived_artifact_ids = state.artifacts.filter(file =>
       !currentEvidence(group, plan.hash, file) && !reused.includes(file.id)).map(file => file.id)
@@ -247,6 +261,45 @@ export class TaskDelivery {
     checkInputReferences(plan.steps, latest, (file, from) => retained(file) && plan.inherited_tickets?.[from] === file.ticket_id &&
       this.repo.tickets.get(file.ticket_id)?.cluster?.stepId === from)
   }
+  /** Preview, approval and verifier launch must agree on the exact published inputs.
+   * A completed plan's grant is provenance only, never permission to run again. */
+  inheritedPublication(group: TaskGroup, plan: PlanRevision, envelope: ExecutionEnvelope) {
+    if (envelope.workspace_mode !== 'isolated' || !plan.changes) return
+    const retained = new Set(Object.values(plan.inherited_tickets ?? {}))
+    const files = this.candidates(group.id).filter(f => f.path && retained.has(f.ticket_id))
+    if (!files.length) return
+    const head = integrationHead(this.repo, group.id)
+    // Pending writers and conflicts still follow their own integration path.
+    if (head?.state !== 'published') return
+    if (!sameWorkspaceInputs(head.inputPaths, envelope.workspace_inputs))
+      throw new ClusterError(409, 'workspace_changed', '工作区输入范围已变化。沿用已写回的文件时请保留原输入范围，或将受影响的制作和验收步骤一起修订。')
+    if (!plan.steps.some(s => independentVerification(s) && !plan.inherited_tickets?.[s.id])) return
+    const invalid = () => new ClusterError(409, 'workspace_changed',
+      '沿用的文件、来源或项目依赖已变化，请核对原件并决定是否重新制作。')
+    if (head.taskId !== group.id || head.owner !== group.owner || head.projectId !== group.project_id ||
+        head.root !== canonical(envelope.working_directory) ||
+        !publicationCurrent(this.repo, head)) throw invalid()
+    const versions = files.map(file => {
+      const ticket = this.repo.tickets.get(file.ticket_id)
+      const entry = file.file, path = entry?.relative_path
+      if (!ticket?.cluster || plan.inherited_tickets?.[ticket.cluster.stepId] !== ticket.id ||
+          !ticketPlan(plan, ticket, key => this.repo.cluster!.plans.get(key)) || !this.completedSource(ticket, file) ||
+          ticket.cluster.planHash !== file.plan_hash || !entry || !path || entry.invalidated_at !== undefined ||
+          entry.root_id !== fileRootId(head.root, 'project') || head.mapping?.[path]?.actual !== entry.object_id ||
+          head.manifest[path]?.sha256 !== file.sha256 || head.manifest[path]?.bytes !== file.bytes) throw invalid()
+      this.assertUnchanged(group, file, false)
+      return [file.id, file.ticket_id, file.assignment_id, file.revision, path, entry.object_id, file.sha256]
+    })
+    const basis = digest([head.id, head.digest, head.grantId, head.rootId, versions])
+    // Another approved revision may supersede the plan before its first review.
+    // It can carry forward only the exact publication and versions it approved.
+    if (head.planHash !== plan.changes.base_hash) {
+      const base = plan.previous_plan_id && this.repo.cluster!.plans.get(plan.previous_plan_id)
+      if (!base || base.task_group_id !== group.id || base.hash !== plan.changes.base_hash ||
+          base.inherited_publication?.id !== head.id || base.inherited_publication.basis !== basis) throw invalid()
+    }
+    return { id: head.id, basis }
+  }
   /** Older approved plans may predate the revision check. Keep their declarations immutable. */
   checkStepReferences(group: TaskGroup, plan: PlanRevision, step: PlanStep, latest?: Map<string, DeliveryArtifact>) {
     if (!step.reference_artifact_ids?.length || !step.input_files?.length) return
@@ -265,6 +318,8 @@ export class TaskDelivery {
     return this.candidates(group.id).filter(file => {
       if (!file.file || file.file.invalidated_at !== undefined || rounds(group).some(r => r.processed.includes(ticket.id) && r.invalidated.includes(file.id)) || file.ticket_id !== ticket.id || file.plan_hash !== ticket.cluster!.planHash
         || !ticket.assignments.some(a => a.id === file.assignment_id && a.state === 'ended' && a.report?.state === 'ready')) return false
+      const location = artifactEnvelope(this.repo, group)
+      if (location.workspace_mode && file.file.root_id !== fileRootId(location.working_directory, 'project')) return false
       const current = fingerprint(this.path(group, file))
       return current.sha256 === file.sha256 && current.bytes === file.bytes && (!file.file.object_id || file.file.object_id === fileObjectId(this.path(group, file)))
     })
@@ -273,13 +328,21 @@ export class TaskDelivery {
     const cluster = ticket.cluster!, group = this.repo.cluster!.groups.get(cluster.taskGroupId)!
     const assignment = ticket.assignments.at(-1)!
     if (assignment.id !== assignmentId || (legacy ? ticket.ended?.outcome !== 'completed' : !!ticket.ended) || group.plan_id === undefined) throw new ClusterError(409, 'delivery_source_expired', '成果来源工作项已失效。')
-    const envelope = this.repo.cluster!.envelopes.get(group.envelope_id!)!
+    const envelope = artifactEnvelope(this.repo, group)
     if (!envelope || envelope.plan_hash !== this.repo.cluster!.plans.get(group.plan_id)?.hash
       || !currentTicket(group, envelope.plan_hash, ticket)) throw new ClusterError(409, 'delivery_source_expired', '计划或执行范围已变化。')
     const agent = cluster.supplement?.binding.configuration.agent ?? envelope.bindings?.find(item => item.step_id === cluster.stepId)?.configuration.agent
     if (!agent) throw new ClusterError(409, 'delivery_binding_missing', '缺少成果来源的 Agent 配置。')
     const state = this.state(group.id), structured = output.delivery === undefined ? undefined : DeliveryOutputSchema.parse(output.delivery)
     const step = cluster.supplement?.step ?? this.repo.cluster!.plans.get(group.plan_id)?.steps.find(step => step.id === cluster.stepId)
+    if (structured?.workspace_checks) {
+      const c = envelope.workspace_mode === 'isolated' && verificationWorkspace(this.repo, group, this.repo.cluster!.envelopes.get(group.envelope_id!)!)
+      if (!step || !independentVerification(step) || !c || cluster.supplement && c.id !== cluster.supplement.round?.workspace?.id ||
+          new Set(structured.workspace_checks.map(check => check.path)).size !== structured.workspace_checks.length ||
+          structured.workspace_checks.some(check => check.digest !== c.digest || !c.paths.includes(check.path) ||
+            check.state !== (c.manifest[check.path]?.kind ?? 'absent')))
+        throw new ClusterError(409, 'verification_scope', '目录或删除核验必须属于本次独立验收的冻结版本。')
+    }
     if (step && independentVerification(step)) {
       if (agent.role !== 'verifier') throw new ClusterError(409, 'verification_role_required', '独立验收必须来自已绑定的验证成员。')
       if (structured?.files.length) throw new ClusterError(400, 'verifier_changed_artifacts', '验证角色应提交验收记录，不能同时制作交付成果。')
@@ -304,6 +367,8 @@ export class TaskDelivery {
         if (resource && (resource.owner !== group.owner || resource.scope_id !== group.id)) throw new ClusterError(403, 'delivery_scope', '成果资源不属于当前任务。')
         if (resource?.file && resource.file.root_id !== fileRootId(envelope.working_directory!, 'project')) throw new ClusterError(403, 'delivery_scope', '成果资源不属于本次执行目录。')
         const location = source.path || resource?.file ? locateFile(envelope.working_directory!, projectHostPath(envelope.working_directory!, source.path || resource!.file!.relative_path, envelope.environment)) : undefined
+        if (location && isVerificationReportPath(location.relative_path))
+          throw new ClusterError(409, 'verification_scope', '验收报告不能登记为制作成果。')
         const object_id = location ? fileObjectId(location.path) : undefined
         const registered = location ? fingerprint(location.path) : undefined
         if (location && fileObjectId(location.path) !== object_id)
@@ -346,7 +411,7 @@ export class TaskDelivery {
     const grant = group.grant_id && this.repo.cluster!.grants.get(group.grant_id)
     if (!grant || grant.revoked_at || grant.task_group_id !== group.id || !currentTicket(group, grant.plan_hash, ticket)
       || this.repo.cluster!.plans.get(group.plan_id!)?.hash !== grant.plan_hash) return
-    const envelope = this.repo.cluster!.envelopes.get(group.envelope_id!)!
+    const envelope = artifactEnvelope(this.repo, group)
     const agent = (link.supplement?.binding ?? envelope?.bindings?.find(b => b.step_id === link.stepId))?.configuration.agent
     if (!agent || agent.role !== 'verifier' || envelope?.plan_hash !== grant.plan_hash || envelope.hash !== grant.envelope_hash) return
     const state = this.state(group.id)
@@ -490,6 +555,7 @@ export class TaskDelivery {
     const versions = inputs.map(({ id, sha256, revision, plan_hash, ticket_id, assignment_id }) =>
       ({ artifact_id: id, sha256, revision, plan_hash, ticket_id, assignment_id }))
     ;(state.receipts ??= []).push({ ...source(), inputs: versions, retained_check_ids: [...kept],
+      ...(window?.report_basis && { report_basis: window.report_basis }),
       raw_report: { summary, delivery: structuredClone(output) },
       ...(supplement?.round && { supplement_for: { ticket_id: supplement.round.ticket_id, assignment_id: supplement.round.assignment_id } }),
       report_state: window?.report_state, review_reason: window?.review_reason, review_cause: window?.review_cause,
@@ -511,7 +577,7 @@ export class TaskDelivery {
     }
   }
   private assertUnchanged(group: TaskGroup, artifact: DeliveryArtifact, update = true): void {
-    const envelope = this.repo.cluster!.envelopes.get(group.envelope_id!)!
+    const envelope = artifactEnvelope(this.repo, group)
     try {
       if (artifact.file) {
         const path = this.path(group, artifact), identity = fileObjectId(path), current = fingerprint(path)
@@ -535,7 +601,7 @@ export class TaskDelivery {
     }
   }
   private path(group: TaskGroup, artifact: DeliveryArtifact): string {
-    const envelope = this.repo.cluster!.envelopes.get(group.envelope_id!)
+    const envelope = artifactEnvelope(this.repo, group)
     if (!envelope?.working_directory || artifact.file?.root_id !== fileRootId(envelope.working_directory, 'project'))
       throw new ClusterError(409, 'verified_read_unavailable', '当前环境或文件根无法保证稳定读取此登记版本。')
     return locateFile(envelope.working_directory, artifact.file.relative_path).path
@@ -565,7 +631,7 @@ export class TaskDelivery {
           if (writer && writer.task_id === taskId && writer.revision === artifact.revision && writer.sha256 === artifact.sha256 &&
               writer.prior.root_id === artifact.file!.root_id && writer.prior.relative_path === artifact.file!.relative_path &&
               writer.prior.object_id && writer.prior.object_id === artifact.file!.object_id && editors!.settled(path, writer)) {
-            this.finishWrites(group, [{ ...artifact, file: writer.prior }], writer.assignment_id)
+            this.finishWrites(group, [{ ...artifact, file: writer.prior }], writer.resource_id ?? writer.assignment_id)
             continue
           }
         }
@@ -590,8 +656,10 @@ export class TaskDelivery {
     return matched
   }
   /** Suspend acceptance under the write lock. Only this assignment can release untouched versions. */
-  beginWrite(taskId: string, paths: string[], writer?: { ticket_id: string; assignment_id: string }): () => void {
-    const group = this.repo.cluster!.groups.get(taskId)!, envelope = this.repo.cluster!.envelopes.get(group.envelope_id!)!
+  beginWrite(taskId: string, paths: string[], writer?: import('./delivery-model.ts').WriteOwner): () => void {
+    const group = this.repo.cluster!.groups.get(taskId)!, envelope = artifactEnvelope(this.repo, group)
+    if (envelope.workspace_mode && envelope.working_directory !== this.repo.cluster!.envelopes.get(group.envelope_id!)!.working_directory)
+      return () => {} // the lease touches the original, not the frozen candidate
     const scopes = paths.map(path => projectFileScope(envelope.working_directory, path))
     const held = this.repo.atomic(() => this.candidates(taskId).filter(artifact => {
       const prior = artifact.file
@@ -604,7 +672,7 @@ export class TaskDelivery {
       this.mark(taskId, artifact.id, 'checking', 'editing')
       return true
     }))
-    return () => this.finishWrites(group, held, writer?.assignment_id)
+    return () => this.finishWrites(group, held, writer?.resource_id ?? writer?.assignment_id)
   }
   private finishWrites(group: TaskGroup, held: DeliveryArtifact[], assignment?: string) {
     if (!held.length) return
@@ -614,7 +682,8 @@ export class TaskDelivery {
       for (const prior of held) {
         const current = state.artifacts.find(file => file.id === prior.id)
         if (current?.file?.error_code !== 'editing' || current.file.invalidated_at !== undefined || !prior.file) continue
-        if (editors && editors.get(prior.id)?.assignment_id !== assignment) continue
+        const owner = editors?.get(prior.id)
+        if (editors && (owner?.resource_id ?? owner?.assignment_id) !== assignment) continue
         const reservation = current.file
         try {
           const path = this.path(group, prior), identity = fileIdentity(path)
@@ -697,7 +766,7 @@ export class TaskDelivery {
   }
   async handoff(taskId: string, step: PlanStep, signal?: AbortSignal, files = this.inputs(taskId, step),
     working: ReadonlyMap<string, import('./working-version.ts').WorkingVersion> = new Map()) {
-    const group = this.repo.cluster!.groups.get(taskId)!, envelope = this.repo.cluster!.envelopes.get(group.envelope_id!)!
+    const group = this.repo.cluster!.groups.get(taskId)!, envelope = artifactEnvelope(this.repo, group)
     if (files.length > handoffLimit) throw new ClusterError(409, 'budget_exhausted', '交接文件过多，请拆分工作项。')
     const editable = working.size ? editableInputs(step, envelope, files) : []
     if ([...working.keys()].some(id => !editable.some(file => file.id === id)))
@@ -728,6 +797,7 @@ export class TaskDelivery {
           throw failure
         }
       } else if (file.path) this.assertUnchanged(group, file)
+      else if (envelope.workspace_mode && reportArtifact(file)) reportSource(this.repo, group, file)
       receipts.push({ artifact_id: file.id, revision: file.revision, sha256: edit?.sha256 ?? file.sha256, bytes: edit?.bytes ?? file.bytes, name: file.name,
         source_step: source!.cluster!.stepId, source_ticket_id: file.ticket_id, source_assignment_id: file.assignment_id,
         plan_hash: file.plan_hash, state: edit ? 'working' : 'ready', identity: observed?.identity, object_id: observed?.object_id,
@@ -755,7 +825,7 @@ export class TaskDelivery {
     try {
       const path = this.path(group, file)
       if (working) {
-        const envelope = this.repo.cluster!.envelopes.get(group.envelope_id!)!, stream = workingFile(envelope.working_directory!, file.file.relative_path).stream
+        const envelope = artifactEnvelope(this.repo, group), stream = workingFile(envelope.working_directory!, file.file.relative_path).stream
         delete headers['content-length']; headers['x-agents-file-version'] = 'working-unverified'
         return new StreamFileResponse(stream, headers, () => { stream.destroy() })
       }
@@ -815,9 +885,25 @@ export class TaskDelivery {
   }
   /** One optional supplemental run per verified handoff. A failed or passing
    * finding is data, never authority to spend the allowance. */
-  supplementProposals(group: TaskGroup, launching?: string, incidentReview = false): SupplementProposal[] {
+  supplementProposals(group: TaskGroup, launching?: string, incidentReview = false,
+    unavailable?: (reason: ClusterError) => void): SupplementProposal[] {
     if (launching) incidentReview = !!this.repo.tickets.get(launching)?.cluster?.supplement?.round?.incident_review
-    const files = this.candidates(group.id), state = this.reviewState(group, this.state(group.id)), plan = this.repo.cluster!.plans.get(group.plan_id!)!
+    const envelope = this.repo.cluster!.envelopes.get(group.envelope_id!)
+    let workspace: import('./delivery-model.ts').VerificationRound['workspace']
+    const files = this.candidates(group.id)
+    const reports = envelope?.workspace_mode === 'isolated' && reportsOnly(this.repo, group, files)
+    if (envelope?.workspace_mode === 'isolated' && !reports) {
+      try {
+        const c = verificationWorkspace(this.repo, group, envelope)
+        workspace = { id: c.id, digest: c.digest, published: c.state === 'published' }
+      } catch (error) {
+        const failure = error instanceof ClusterError ? error : new ClusterError(409, 'workspace_changed', '无法核对补验目标，请检查原项目和验收工作区。')
+        if (launching) throw failure
+        unavailable?.(failure)
+        return []
+      }
+    }
+    const state = this.reviewState(group, this.state(group.id)), plan = this.repo.cluster!.plans.get(group.plan_id!)!
     const result = this.assess(group, files, state)
     const tickets = group.ticket_ids.map(id => this.repo.tickets.get(id)!)
     const history = this.repo.decisions.byThread('local:' + group.id).flatMap(d => {
@@ -853,6 +939,7 @@ export class TaskDelivery {
       const needed = new Set(inputIds)
       if (!needed.size || incidents.some(i => i.affected_ids?.some(id => !needed.has(id)))) continue
       const round = verificationRound(group, step, { ...receipt, inputs: handoff.filter(i => !!i) }, inputIds, incidents.map(i => i.id))
+      if (workspace) round.workspace = workspace
       const reviewed = reviewedHandoff(state, group, receipt)
       if (reviewed) {
         if (!stillReviewed(this.repo, group, reviewed)) continue
@@ -871,8 +958,18 @@ export class TaskDelivery {
       if (targets.length !== needed.size || targets.some(f =>
         !this.completedSource(this.repo.tickets.get(f.ticket_id), f) || f.file?.invalidated_at !== undefined ||
         f.file && !['ready', 'verified'].includes(f.file.state))) continue
-      try { for (const f of targets) if (f.path) this.assertUnchanged(group, f, false) }
-      catch { continue }
+      try {
+        for (const f of targets) if (f.path) this.assertUnchanged(group, f, false)
+        else if (envelope?.workspace_mode && reportArtifact(f)) reportSource(this.repo, group, f)
+        if (reports && (digest(receipt.inputs) !== digest(round.inputs) ||
+            !this.currentReportReview(group, envelope, step, receipt, files))) throw staleReport()
+      } catch (error) {
+        if (reports) {
+          if (launching) throw error
+          unavailable?.(error instanceof ClusterError ? error : staleReport())
+        }
+        continue
+      }
       proposals.push({ round, targets, items })
     }
     return proposals
@@ -888,6 +985,10 @@ export class TaskDelivery {
   }
   private assess(group: TaskGroup, files = this.candidates(group.id), state = this.state(group.id)) {
     return evaluateAcceptance(this.repo, group, this.reviewState(group, state), files)
+  }
+  /** Freeze the same requirement and environment checks used for scheduling, at this submission. */
+  verificationConclusion(group: TaskGroup, ticketId: string) {
+    return this.assess(group).stages.find(s => s.ticket_id === ticketId)?.conclusion
   }
   private scenarioInputs(group: TaskGroup, itemId: string) {
     const plan = this.repo.cluster!.plans.get(group.plan_id!)!
@@ -973,7 +1074,7 @@ export class TaskDelivery {
   }
   canRepair(group: TaskGroup, source: Ticket, file: DeliveryArtifact) {
     const plan = this.repo.cluster!.plans.get(group.plan_id!)!
-    const envelope = this.repo.cluster!.envelopes.get(group.envelope_id!)!
+    const envelope = artifactEnvelope(this.repo, group)
     const step = plan.steps.find(s => s.id === source.cluster?.stepId)
     if (!step || !envelope || !currentTicket(group, plan.hash, source) || !this.completedSource(source, file) ||
       source.cluster.planHash !== file.plan_hash || source.cluster.supplement ||
@@ -989,6 +1090,44 @@ export class TaskDelivery {
         isWithin(projectFileScope(root, path), target))
     } catch { return false }
   }
+  /** Persist a submitted decision before yielding to file verification. Only
+   * the original caller may commit it. A rejected or interrupted turn is never replayed. */
+  async withFileReview<T>(group: TaskGroup, decision: import('./delivery-model.ts').MasterDecision,
+    selection: string[] | undefined, signal: AbortSignal, commit: () => T): Promise<T> {
+    const state = this.state(group.id)
+    if (state.pending_decision) throw new ClusterError(409, 'decision_pending', '已有交付决定在等待文件核查，未重复提交。')
+    if (!this.candidates(group.id).some(f => f.file?.state === 'checking' && !f.file.error_code)) return commit()
+    const reason = '已收到总控交付决定，正在核对文件身份、内容和授权，尚未正式交付。'
+    this.repo.atomic(() => {
+      state.pending_decision = { version: group.version, decision, selection, reason }
+      this.save(group.id, state)
+      this.repo.cluster!.events.add({ task_group_id: group.id, version: group.version, at: this.now(),
+        type: 'delivery.waiting_for_files', data: { basis: decision.basis, turn_id: decision.turn_id, reason } })
+    })
+    try {
+      // Rehash on demand. Do not wait for the watcher's debounce, which may
+      // be reset indefinitely by unrelated notifications.
+      await new Promise<void>(done => setImmediate(done))
+      if (signal.aborted) throw new ClusterError(409, 'stale_delivery', '文件核查期间任务中断，未执行交付。')
+      this.refresh(group.id)
+      const pending = this.state(group.id).pending_decision
+      if (pending?.decision.turn_id !== decision.turn_id || pending.decision.basis !== decision.basis)
+        throw new ClusterError(409, 'stale_delivery', '等待核查的交付请求已变化。')
+      return commit()
+    } finally {
+      this.clearPendingDecision(group, decision.turn_id)
+    }
+  }
+  clearPendingDecision(group: TaskGroup, turn: string) {
+    const state = this.repo.cluster!.deliveries.get(group.id)
+    if (state?.pending_decision?.decision.turn_id !== turn) return
+    this.repo.atomic(() => {
+      delete state.pending_decision
+      this.save(group.id, state)
+      this.repo.cluster!.events.add({ task_group_id: group.id, version: group.version, at: this.now(),
+        type: 'delivery.wait_cancelled', data: { turn_id: turn, reason: '文件核查后的交付未提交，请核对执行记录和当前版本。' } })
+    })
+  }
   /** Bind a decision to this exact set of attempts, evidence and registered files.
    * Runtime callbacks can change receipts independently of task.version. */
   decisionBasis(group: TaskGroup): string {
@@ -999,20 +1138,36 @@ export class TaskDelivery {
       try {
         if (file.file) {
           const path = this.path(group, file)
-          return [file.id, fileObjectId(path), fingerprint(path)]
+          return [file.id, fileObjectId(path), fileIdentity(path), fingerprint(path)]
         }
         const root = this.repo.cluster!.envelopes.get(group.envelope_id!)!.working_directory
         return [file.id, sha(localFile({ id: group.id, owner: group.owner, directory: root }, file.path!).data)]
       } catch (error) { return [file.id, fileError(error).code] }
     })
+    // Watch hints and the last observation are not evidence. Editing, failures
+    // and permanent invalidation still participate, as do the actual disk bytes.
+    const registered = artifacts.map(({ file, ...artifact }) => {
+      if (!file || file.invalidated_at || file.error_code || !['verified', 'ready', 'checking'].includes(file.state))
+        return { ...artifact, file }
+      return { ...artifact, file: [file.root_id, file.relative_path, file.object_id] }
+    })
+    const integration = this.repo.cluster!.envelopes.get(group.envelope_id!)?.workspace_mode && integrationHead(this.repo, group.id)
+    // Published dependencies may determine the verdict even if they are not
+    // deliverables. Detect an intervening write that restored the same bytes.
+    const dependencies = integration && integration.state === 'published' && Object.entries(integration.manifest)
+      .filter(([, entry]) => entry.kind === 'file').map(([name]) => {
+        try { return [name, fileIdentity(locateFile(integration.root, name).path)] }
+        catch (error) { return [name, fileError(error).code] }
+      })
     return 'sha256:' + sha(Buffer.from(JSON.stringify([
+      ...integration ? [[integration.id, integration.digest, integration.state, integration.mapping, integration.directoryDigest, integration.proofs, dependencies]] : [],
       group.id, group.owner, group.project_id, group.version, group.plan_id, group.envelope_id, group.grant_id,
       this.repo.cluster!.plans.get(group.plan_id!), this.repo.cluster!.grants.get(group.grant_id!),
       this.repo.cluster!.envelopes.get(group.envelope_id!), group.continuity,
       group.ticket_ids.map(id => {
         const ticket = this.repo.tickets.get(id)
         return [id, ticket?.ended, ticket?.cluster, ticket?.assignments.at(-1)]
-      }), artifacts, archived_artifact_ids, receipts, checks, scenarios, incidents, evidence_reviews, disk,
+      }), registered, archived_artifact_ids, receipts, checks, scenarios, incidents, evidence_reviews, disk,
     ])))
   }
 
@@ -1048,37 +1203,66 @@ export class TaskDelivery {
   }
 
   prepare(group: TaskGroup, decision?: import('./delivery-model.ts').MasterDecision, selection?: string[]): string | undefined {
+    const pending = this.state(group.id).pending_decision
+    if (pending && (pending.version !== group.version || JSON.stringify([pending.decision, pending.selection]) !== JSON.stringify([decision, selection])))
+      return '正在核查另一份交付决定，未覆盖待执行请求。'
+    if (this.candidates(group.id).some(f => f.file?.state === 'checking')) this.refresh(group.id)
+    if (this.repo.cluster!.envelopes.get(group.envelope_id!)?.workspace_mode &&
+        !reportsOnly(this.repo, group, this.candidates(group.id))) {
+      const current = integrationHead(this.repo, group.id)
+      if (!current || current.grantId !== group.grant_id || !publicationCurrent(this.repo, current))
+        return '集成版本、写回文件或依赖已变化，或尚未完成写回核对。请核实当前版本后重新决定。'
+    }
     if (!decision || decision.basis !== this.decisionBasis(group)) return '缺少当前版本的总控交付决定或决定依据已变化。'
-    const inspected = this.inspectDelivery(group, selection, decision.action)
+    const inspected = this.inspectDelivery(group, selection)
     if (typeof inspected === 'string') return inspected
-    if (decision.action === 'deliver' && inspected.limitation) return inspected.limitation
-    const { plan, receipts, stages, artifacts, selected } = inspected
-    const issues = stages.filter(s => s.conclusion !== 'passed').map(s => {
-      const gaps = s.gaps.map(g => g.item_id + '（' + g.reason.slice(0, 120) + '）')
-      return s.title + ' · ' + (gaps.length ? gaps.join('、') : s.reason)
-    })
-    if (decision.action === 'deliver_with_issues' && issues.length)
-      decision = { ...decision, explanation: decision.explanation + '\n\n宿主核对的交付限制\n' + issues.join('\n') }
-    if (inspected.omitted.length)
-      decision = { ...decision, explanation: decision.explanation + '\n\n本次未选成果\n' + inspected.omitted.join('\n') }
+    const { plan, receipts, stages, artifacts, selected, primary, omitted, warnings } = inspected
+    const notes = [...warnings]
+    if (omitted.length) notes.push('本次未选成果\n' + omitted.join('\n'))
     const ids = artifacts.map(item => item.id)
-    const primary = inspected.primary
-    if (primary) decision = { ...decision, explanation: decision.explanation + '\n\n联合验收范围整组交付，已包含全部 ' + ids.length + ' 份成果。' }
+    if (primary) notes.push('联合验收范围整组交付，已包含全部 ' + ids.length + ' 份成果。')
     const manifest = { id: randomUUID(), plan_hash: plan.hash, master_decision: decision, receipt_ids: receipts,
-      verification: receipts.length ? 'reported' as const : 'not_requested' as const, scope: 'declared' as const,
+      ...(notes.length && { host_notes: notes }),
+      verification: inspected.reported ? 'reported' as const : 'not_requested' as const, scope: 'declared' as const,
       stages, scenario_ids: stages.flatMap(stage => stage.scenario_ids), artifact_ids: primary ? [primary] : ids,
       ...(primary && { linked_artifact_ids: ids.filter(id => id !== primary) }),
       check_ids: selected.filter(c => artifacts.some(f => f.id === c.artifact_id)).map(item => item.id),
       created_at: decision.at, completed_at: decision.at }
     const fresh = this.state(group.id)
     fresh.manifest = { ...manifest, hash: 'sha256:' + sha(Buffer.from(JSON.stringify(manifest))) }
+    delete fresh.pending_decision
     delete fresh.rejection
     this.save(group.id, fresh)
   }
+  private currentReportReview(group: TaskGroup, envelope: ExecutionEnvelope, step: PlanStep,
+    receipt: import('./delivery-model.ts').VerificationReceipt, files: DeliveryArtifact[]) {
+    const inputs = receipt.inputs.map(input => {
+      const file = files.find(file => file.id === input.artifact_id)
+      if (!file || file.assignment_id !== input.assignment_id || file.ticket_id !== input.ticket_id ||
+          file.plan_hash !== input.plan_hash || file.revision !== input.revision || file.sha256 !== input.sha256) throw staleReport()
+      return file
+    })
+    const references = this.references(group.id, step)
+    for (const ref of references) if (ref.path) this.assertUnchanged(group, ref, false)
+    return !!receipt.report_basis && receipt.report_basis === reportBasis(this.repo, group, envelope, step, inputs, references)
+  }
+
   /** Shared by both decision prompts and the final transaction. No decision or manifest is created here. */
-  inspectDelivery(group: TaskGroup, selection?: string[], mode?: 'offer' | 'deliver' | 'deliver_with_issues') {
+  inspectDelivery(group: TaskGroup, selection?: string[], mode?: 'offer') {
     const plan = this.repo.cluster!.plans.get(group.plan_id!)!, envelope = this.repo.cluster!.envelopes.get(group.envelope_id!)!
     const state = this.state(group.id), files = this.candidates(group.id)
+    const reports = envelope.workspace_mode === 'isolated' && reportsOnly(this.repo, group, files)
+    if (mode === 'offer' && envelope.workspace_mode === 'isolated' && !reports) {
+      const current = integrationHead(this.repo, group.id)
+      if (!current || current.grantId !== group.grant_id || !publicationCurrent(this.repo, current))
+        return '集成版本尚未通过独立验收与写回核对。'
+    }
+    if (envelope.workspace_mode === 'isolated') {
+      try {
+        if (reports) reportBasis(this.repo, group, envelope, undefined, files, [])
+        else for (const file of files) if (reportArtifact(file)) reportSource(this.repo, group, file)
+      } catch { return staleReport().message }
+    }
     const key = selection?.length === 1 ? selection[0] : undefined
     const primary = key && files.find(f => key === 'joint:' + f.id)?.id
     let artifacts = selection && !primary ? files.filter(f => selection!.includes(f.id)) : files
@@ -1093,7 +1277,8 @@ export class TaskDelivery {
       const step = supplement?.step ?? plan.steps.find(s => s.id === stepId)
       const a = ticket.assignments.at(-1)
       if (!step || !a || a.report?.state !== 'ready' || a.native?.state !== 'completed' ||
-        a.native.exit_unknown || a.native.requests?.some(r => r.state === 'pending') || !a.native.turn_id || !a.native.thread_id)
+        a.native.exit_unknown || a.native.requests?.some(r => r.state === 'pending') || this.repo.cluster?.peerPending?.(a.id) ||
+        !a.native.turn_id || !a.native.thread_id)
         return '缺少已确认的执行终态或存在未决操作。'
       if (!independentVerification(step)) continue
       const agent = (supplement?.binding ?? envelope.bindings?.find(b => b.step_id === stepId))?.configuration.agent
@@ -1104,15 +1289,17 @@ export class TaskDelivery {
           f.sha256 === input.sha256 && f.agent_id !== agent.id && f.revision === input.revision &&
           f.ticket_id === input.ticket_id && f.assignment_id === input.assignment_id && f.plan_hash === input.plan_hash)))
         return '已安排的独立验收缺少真实报告、执行记录或交接版本。'
+      if (reports) {
+        const original = supplement ? plan.steps.find(row => row.id === supplement.round?.step_id) : step
+        try {
+          if (!original || !this.currentReportReview(group, envelope, original, receipt, files)) return staleReport().message
+        } catch { return staleReport().message }
+      }
       receipts.push(receipt.id)
     }
     const { stages, selected, incidents, replaced, scenarios } = this.assess(group, files, state)
     const pending = state.receipts?.filter(r => receipts.includes(r.id) && r.review_reason && !replaced.has(r.assignment_id)) ?? []
-    const blockers: string[] = []
-    if (invalidReportProofs(this.repo, group, state).size) blockers.push('并行验收报告已变化或无法读取，须核查后续写入。')
-    if (incidents.length) blockers.push(`验收操作的副作用尚未核实。${incidents.length} 条文件变化待复核，${incidents[0]!.reason}。`)
-    if (pending.length) blockers.push(`${pending.length} 份当前验收回执待复核，须核查原始记录并独立补齐缺失证据。`)
-    if (blockers.length) return blockers.join('')
+    if (invalidReportProofs(this.repo, group, state).size) return '并行验收报告已变化或无法读取，须核查后续写入。'
     const options = this.deliveryOptions(group, files, state)
     const excluded = new Map(options.excluded.map(row => [row.artifact_id, row.reason]))
     // An offer can list eligible files. A real commit never implicitly shrinks a selection.
@@ -1130,12 +1317,21 @@ export class TaskDelivery {
     if (primary && !joint_scope) return '联合验收范围已变化，请重新选择成果。'
     const omitted = files.filter(file => !artifacts.includes(file)).map(file =>
       file.name + ' · ' + (excluded.get(file.id) ?? '总控未选入本次清单'))
-    const gaps = stages.filter(stage => stage.conclusion !== 'passed')
-    const reasons = gaps.flatMap(s => s.gaps.map(g => `${g.item_id}（${g.reason}）`))
-    const summary = reasons.slice(0, 8).join('、') + (reasons.length > 8 ? `等 ${reasons.length} 项` : '')
-    const limitation = gaps.length ? `${gaps.length} 个验收阶段存在未通过或未验证项目。${summary && summary + '。'}请先核查或如实披露限制后带问题交付。` : undefined
+    // A completed turn can have unsettled evidence. Keep that evidence out of
+    // accepted IDs and disclose it independently of the master's chosen action.
+    const warnings: string[] = []
+    if (incidents.length) warnings.push(`${incidents.length} 条文件变化待复核，${incidents[0]!.reason}。`)
+    if (pending.length) warnings.push(`${pending.length} 份当前验收回执待复核，未计入采信记录。`)
+    if (verificationProcesses(this.repo, group, plan).some(r => !r.exit_confirmed))
+      warnings.push('计划要求核实的工作进程尚缺退出回执。')
+    for (const stage of stages) {
+      if (stage.conclusion === 'passed') continue
+      const gaps = stage.gaps.map(g => g.item_id + '（' + g.reason.slice(0, 120) + '）')
+      warnings.push(stage.title + ' · ' + (gaps.length ? gaps.join('、') : stage.reason))
+    }
     const quarantined = new Set(state.receipts?.filter(r => r.review_reason).map(r => r.id))
-    return { plan, artifacts, stages, selected, primary, joint_scope, receipts: receipts.filter(id => !quarantined.has(id)), limitation, omitted,
+    return { plan, artifacts, stages, selected, primary, joint_scope, reported: receipts.length > 0,
+      receipts: receipts.filter(id => !quarantined.has(id)), warnings, omitted,
       selection: mode === 'offer' && omitted.length ? options : undefined }
   }
   /** Retains validation of legacy reviewed manifests without inventing a user approval for automatic completion. */

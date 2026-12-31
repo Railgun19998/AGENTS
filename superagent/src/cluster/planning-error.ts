@@ -84,7 +84,7 @@ export function planningError(error: unknown, phase: PlanningDiagnostic['phase']
   const diagnostic: PlanningDiagnostic = { phase, runtime, ...describe(error), causes: [] }
   const deniedRead = error instanceof Error && planningReadFailure.get(error)
   if (deniedRead) {
-    diagnostic.read_reason = deniedRead.reason
+    diagnostic.read_reason = deniedRead.kind
     // The owner's task may show a verified locator. The event carries only
     // the classification and summary, even when the source was safe to name.
     const location = deniedRead.location && clean(deniedRead.location, 200) === deniedRead.location ? deniedRead.location : ''

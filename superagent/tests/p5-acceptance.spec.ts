@@ -180,7 +180,7 @@ it('retains a completed supplement on rename and grants one new round for an add
     const ctx = JSON.parse(input), id = session!.resumed_thread ?? ctx.work_item.id
     session!.event('session.started', { thread_id: id })
     calls.push(id)
-    const delivery = ['build', 'verify'].includes(id) ? undefined : { files: [], checks: ctx.delivery_candidates.map(
+    const delivery = ['build', 'verify'].includes(ctx.work_item?.id ?? id) ? undefined : { files: [], checks: ctx.delivery_candidates.map(
       (f: DeliveryArtifact) => ({ artifact_id: f.id, sha256: f.sha256, status: 'passed', method: '独立阅读报告', evidence: '已核实报告' })) }
     return { thread_id: id, turn_id: crypto.randomUUID(), output: { state: 'ready', summary: '本次已完成', delivery } }
   } })
@@ -209,7 +209,7 @@ it('retains a completed supplement on rename and grants one new round for an add
   expect(renamed.delivery!.manifest!.check_ids).toEqual(original.delivery!.manifest!.check_ids)
   expect(calls).toHaveLength(3)
   const changed = await revise({ ...renamed.plan!.steps[1]!, acceptance: '新增边界检查' })
-  expect(changed.task.stage).toBe('verifying')
+  expect(changed.task.stage, changed.task.blocker).toBe('verifying')
   expect(changed.delivery!.manifest).toBeUndefined()
   expect(h.engine.canVerify(id)).toBe(true)
   expect(calls).toHaveLength(4)

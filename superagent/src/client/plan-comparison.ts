@@ -25,6 +25,7 @@ export interface PlanComparison {
 
 const businessFields = [['goal', '业务目标'], ['deliverables', '交付物'], ['approach', '技术路线'], ['constraints', '业务约束']] as const
 const scopeFields = [['working_directory', '工作目录'], ['environment', '执行环境'], ['runtime', '执行入口'], ['permission_mode', '操作权限'],
+  ['workspace_mode', '执行位置'], ['workspace_access', '工作区权限'], ['workspace_git_native', '工作树准备方式'], ['workspace_inputs', '工作区输入范围'],
   ['tools', '工具权限'], ['network_access', '联网'], ['external_data', '对外数据'], ['max_workers', '计划批准上限']] as const
 const stepFields = [['title', '步骤'], ['phase', '阶段'], ['role', '角色'], ['agent_id', '成员'], ['depends_on', '依赖'], ['acceptance', '验收'],
   ['exclusive_resources', '独占资源'], ['acceptance_items', '验收场景'], ['requires_acceptance', '启动条件'],

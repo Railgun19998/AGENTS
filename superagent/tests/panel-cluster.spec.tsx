@@ -127,6 +127,36 @@ it.each(['native_exit_unknown', 'native_binding_changed', 'revoked'])('offers a 
   expect(contents()).not.toContain('已恢复执行')
 })
 
+it.each(['exit_review_required', 'exit_released'])('opens the revision form without resuming or sending anything for %s', async code => {
+  const owner = { actor: LOCAL_OWNER, idempotency_key: crypto.randomUUID() }
+  const { task } = host.engine.createTaskGroup({ title: '受阻收尾', goal: '核对已有工作' }, owner)
+  const request = host.request, writes: string[] = []
+  host.request = async (...args) => {
+    if (args[0] !== 'GET') writes.push(args[1])
+    const response = await request(...args)
+    if (response.body.task?.id === task.id && response.body.work_items) {
+      response.body.task.stage = 'waiting_input'
+      response.body.task.blocked_items = [{ kind: 'worker', step_id: 'one', ticket_id: 'blocked',
+        reason: '原会话无法恢复', affected_steps: [], paths: [], resume_when: '确认新会话' }]
+      response.body.work_items = [{ id: 'blocked', title: '收尾', step_id: 'one', role: 'executor', attempts: 2 }]
+      response.body.resume_check = { ok: false, code, reason: code === 'exit_review_required'
+        ? '请仅修订工作项 one，明确选择新建会话。' : '占用已自动解除，原工作项仍暂停。' }
+    }
+    return response
+  }
+  await render(task.id)
+  expect(contents()).toContain(code === 'exit_review_required' ? '请仅修订工作项 one' : '占用已自动解除，原工作项仍暂停')
+  expect(button('核对并恢复工作项')).toBeUndefined()
+  await click('调整受阻工作项')
+  expect(button('交给总控调整')).toBeTruthy()
+  const draft = button('交给总控调整').closest('form')?.querySelector('textarea')
+  if (code === 'exit_review_required') expect(draft?.value).toContain('one，保留原编号并明确选择新建会话（session=new）')
+  else expect(draft?.value).toBe('')
+  await type('调整意见', '先核对已有文件')
+  expect(draft?.value).toBe('先核对已有文件')
+  expect(writes).toEqual([])
+})
+
 it('deletes a cancelled task from the list after confirmation and keeps it removed on remount', async () => {
   const owner = () => ({ actor: LOCAL_OWNER, idempotency_key: crypto.randomUUID() })
   const created = host.engine.createTaskGroup({ title: '可删除任务', goal: '删除入口验收' }, owner())

@@ -8,6 +8,7 @@ import { AttachmentIds } from './attachments.ts'
 import { PermissionModeSchema } from './workflow-permissions.ts'
 import { VisualBlocksSchema } from './visual-model.ts'
 import { normalizeFilePath } from './file-storage.ts'
+import { normalizeWorkspaceInputs } from './workspace-inputs.ts'
 import { planIssue } from './plan-correction.ts'
 
 export const RuntimeIdSchema = z.union([z.enum(RUNTIME_IDS), z.templateLiteral(['local_api_', z.uuid()])])
@@ -23,17 +24,25 @@ export const HistoryReferenceSchema = z.object({ text: text(2000), source_task_i
 export const ChatOutputSchema = z.object({ title: text(160), reply: text(32000), blocks: VisualBlocksSchema }).strict()
 // Native CLI transports already enforce a 32 MiB protocol guard. Keep their ordinary replies
 // free of a separate character cap in both the model schema and host-side validation.
-const NativeChatOutputSchema = ChatOutputSchema.extend({ reply: z.string().trim().min(1) })
+const NativeChatOutputSchema = ChatOutputSchema.extend({ reply: z.string().min(1).refine(text => !!text.trim()) })
 export function chatOutputSchema(runtime: RuntimeId, kind: PlanningJob['kind'] = 'chat') {
   return kind === 'chat' && (runtime === 'codex_app_server' || runtime === 'antigravity_cli' || runtime === 'claude_cli')
     ? NativeChatOutputSchema : ChatOutputSchema
 }
 export const RequestPlanSchema = z.object({ expected_version: version, feedback: z.string().trim().max(16000), attachment_ids: AttachmentIds.optional(),
+  workspace_choice: z.string().regex(/^[0-9a-f]{64}$/).optional(),
   intent: z.enum(['diagnose', 'retry']).optional() }).strict()
+  .refine(value => !value.workspace_choice || !!value.feedback && !value.intent, { message: '请填写本次冲突的处理意见。', path: ['feedback'] })
   .refine(value => value.intent !== 'diagnose' || !!value.feedback, { message: '请填写需要总控解释的问题。', path: ['feedback'] })
 const planConstraint = (message: string, fact = message) => ({ message, ...planIssue([{ message: fact }]) })
+export const workspaceInputs = z.array(z.string().min(1).max(2048)).min(1).refine(paths => {
+  try { normalizeWorkspaceInputs(paths); return true } catch { return false }
+}, planConstraint('补充工作树输入须列出项目内可用的相对文件或目录路径。'))
+  .describe('并发 Git 工作树需额外纳入的未跟踪文件或源码目录，按项目相对路径逐项列出。已跟踪文件自动检出，勿用点号代表未跟踪内容。串行直接执行不需要此字段。').optional()
 /** The master proposes settings; only owner approval may turn them into an execution grant. */
 export const ExecutionProposalSchema = z.object({ runtime: z.literal('agent_profiles'),
+  workspace_mode: z.literal('isolated').optional(),
+  workspace_inputs: workspaceInputs,
   working_directory: text(1024).refine(projectDirectory, planConstraint('请选择具体项目绝对路径', '工作目录必须是具体项目的绝对路径')),
   tools: z.array(z.enum(['native', 'native-read-only'])).length(1), network_access: z.boolean().default(true),
   external_data: text(2000), max_workers: z.number().int().min(1).max(MAX_PLAN_WORKERS),
@@ -199,7 +208,7 @@ function validateSteps({ steps, execution }: Pick<z.infer<typeof planFields>, 's
       report(['steps', index, 'write_paths'], '只读工具与文件写入或输出声明冲突，请核对交付目标与授权范围',
         'execution.tools 为只读，声明写入 ' + (writes?.length ?? 0) + ' 项，output_files 有 ' + (step.output_files?.length ?? 0) + ' 项')
     if (verifying && step.output_files?.length)
-      report(['steps', index, 'output_files'], '独立验收步骤的 output_files 必须为空，获准写入的独立报告路径仅填入 write_paths',
+      report(['steps', index, 'output_files'], '独立验收步骤的 output_files 必须为空，验收报告不能作为被验收成果提交。宿主归档报告时无需填写 write_paths。',
         '有 ' + step.output_files.length + ' 项，独立验收步骤要求该列表为空')
     if (verifying && writes?.length) {
       // Retain indexed references, never the file names. Bound evidence even for broadly overlapping directories.
@@ -288,12 +297,13 @@ export const PlanningOutputSchema = z.object({ title: GeneratedPlanSchema.shape.
   output_files: PlanSchema.shape.steps.element.shape.output_files.unwrap(),
   write_paths: PlanSchema.shape.steps.element.shape.write_paths.unwrap(),
 })).min(1).max(50).overwrite(normalizeRelease) }).strict()
-/** New plans explicitly declare their network scope. Only ordinary planning renders visual blocks. */
-const formalOutput = PlanningOutputSchema.extend({ ...business.shape,
-  execution: ExecutionProposalSchema.extend({ network_access: z.boolean() }) })
+/** New plans and meetings share the online default. Only ordinary planning renders visual blocks. */
+const formalOutput = PlanningOutputSchema.extend({ ...business.shape, execution: ExecutionProposalSchema })
 export const FormalOutputSchema = formalOutput.superRefine(validateSteps)
 export const MeetingPlanSchema = formalOutput.omit({ blocks: true }).superRefine(validateSteps)
 export const EnvelopeSchema = z.object({ expected_version: version, runtime: z.union([RuntimeIdSchema, z.literal('agent_profiles')]),
+  workspace_mode: z.literal('isolated').optional(),
+  workspace_inputs: workspaceInputs,
   working_directory: text(1024).refine(projectDirectory, '请使用 Windows 项目绝对路径，不能使用个人目录根、磁盘根或 AppData'),
   tools: z.array(text(120)).max(32), external_data: text(2000), max_workers: z.number().int().min(1).max(MAX_PLAN_WORKERS),
   network_access: z.boolean().default(true),

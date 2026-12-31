@@ -1,12 +1,14 @@
 /** Isolated Codex turns only expose explicitly scoped functions. */
+import { callHost, failedReceipt, hostDefinitions, isHostTool } from './host-tools.ts'
 import { randomUUID } from 'node:crypto'
-import { basename, isAbsolute } from 'node:path'
+import { basename, isAbsolute, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { CommandScopeError, projectFileOperation } from '../../cluster/investigation-tools.ts'
-import { commandExamples } from '../../cluster/readonly-command.ts'
+import { ProbeDenied } from '../../cluster/planning-read-error.ts'
+import { commandExamples, externalCommandRead } from '../../cluster/readonly-command.ts'
 import type { NativeSession } from './native-session.ts'
 
-const commandName = 'readonly_command'
+import { CODEX_COMMAND as commandName } from '../../cluster/tool-names.ts'
 function commandApproval(session?: NativeSession) {
   return process.platform === 'win32' && session?.purpose === 'master_readonly' && session.readonly_commands === true &&
     session.read_only && session.no_subagents && session.assertWork && !session.formal_worker && !session.peer_answer &&
@@ -16,7 +18,7 @@ function commandApproval(session?: NativeSession) {
 
 export function codexTools(session?: NativeSession) {
   const investigation = session?.investigation_tools
-  const definitions = investigation?.definitions ?? []
+  const definitions = [...investigation?.definitions ?? [], ...hostDefinitions(session)]
   const names = new Set(definitions.map(tool => tool.name))
   if (definitions.some(tool => projectFileOperation(tool.name)) || names.size !== definitions.length ||
     names.has('delegate_agent') || names.has(commandName)) throw new Error('Codex 动态工具名称冲突。')
@@ -24,7 +26,8 @@ export function codexTools(session?: NativeSession) {
   const dynamicTools = definitions.map(({ name, description, parameters }) => ({ type: 'function', name, description, inputSchema: parameters }))
   if (command) {
     names.add(commandName)
-    dynamicTools.push({ type: 'function', name: commandName, description: '仅限授权项目的一条只读命令。支持 ' + commandExamples.join('、'),
+    const scope = investigation?.reviewCommand ? '执行一条只读命令。' + externalCommandRead : '仅限授权项目的一条只读命令。'
+    dynamicTools.push({ type: 'function', name: commandName, description: scope + '支持 ' + commandExamples.join('、'),
       inputSchema: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'], additionalProperties: false } })
   }
   return { investigation, names, command, dynamicTools }
@@ -57,21 +60,24 @@ function decodeRecords(stdout: string) {
 async function runCommand(tools: ReturnType<typeof codexTools>, input: unknown, turn: Turn) {
   const { session, signal, exec } = turn
   const { command, investigation } = tools
+  const review = investigation?.reviewCommand
   const check = () => {
     signal.throwIfAborted()
     session.assertWork?.()
     investigation?.assertScope?.()
-    if (!command || commandApproval(session) !== command) throw new Error('Codex 只读命令授权已失效。')
+    if (!command || commandApproval(session) !== command || session.investigation_tools?.reviewCommand !== review)
+      throw new Error('Codex 只读命令授权已失效。')
   }
   check()
   if (!command || !exec || !input || typeof input !== 'object' || Array.isArray(input) ||
     Object.keys(input).length !== 1 || !('command' in input) || typeof input.command !== 'string')
     return { error: 'readonly_command_denied' }
   let approved
-  try { approved = command(input.command) }
+  try { approved = review ? await review(input.command, signal) : command(input.command) }
   catch (error) {
     check()
     if (error instanceof CommandScopeError) return { error: 'readonly_command_' + error.code, message: error.message }
+    if (error instanceof ProbeDenied) return { error: 'readonly_command_denied', message: error.message }
     return { error: 'readonly_command_denied' }
   }
   let reply: unknown
@@ -109,11 +115,12 @@ export function codexCalls(tools: ReturnType<typeof codexTools>) {
     turn.signal.throwIfAborted()
     turn.session.assertWork?.()
     const result = params.tool === commandName ? await runCommand(tools, params.arguments, turn)
+      : isHostTool(turn.session, params.tool) ? await callHost(turn.session, params.tool, params.arguments, params.callId, turn.parent)
       : await tools.investigation!.execute(params.tool, params.arguments, turn.parent)
     turn.signal.throwIfAborted()
-    const success = !Object.hasOwn(result, 'error')
+    const success = isHostTool(turn.session, params.tool) ? !failedReceipt(result) : !Object.hasOwn(result, 'error')
     results.set(params.callId, success)
-    if (params.tool === commandName) awaitingReceipt.add(params.callId)
+    if (params.tool === commandName || isHostTool(turn.session, params.tool)) awaitingReceipt.add(params.callId)
     return { success, contentItems: [{ type: 'inputText', text: JSON.stringify(result) }] }
   }
   return {
@@ -181,10 +188,19 @@ export function autoReviewMetadata(params: Record<string, unknown>) {
 }
 
 /** Function arguments, model-supplied subtask text and raw results stay only in the native transport. */
-export function codexAudit(method: string, params: any) {
+export function codexAudit(method: string, params: any, commandDirectory?: string) {
   if (isAutoReview(method)) return autoReviewMetadata(params)
-  const clean = (item: any) => item?.type === 'dynamicToolCall'
-    ? { type: item.type, id: item.id, tool: item.tool, status: item.status, success: item.success } : item
+  const clean = (item: any) => {
+    if (item?.type === 'dynamicToolCall')
+      return { type: item.type, id: item.id, tool: item.tool, status: item.status, success: item.success }
+    // Worker file accounting is project-relative. Native patches can instead
+    // name files relative to the first authorized command directory.
+    if (commandDirectory && item?.type === 'fileChange' && Array.isArray(item.changes))
+      return { ...item, changes: item.changes.map((change: any) =>
+        typeof change?.path === 'string' && change.path && !isAbsolute(change.path)
+          ? { ...change, path: resolve(commandDirectory, change.path) } : change) }
+    return item
+  }
   if (method === 'item/started' || method === 'item/completed') return { ...params, item: clean(params.item) }
   if (method === 'turn/completed' && Array.isArray(params.turn?.items))
     return { ...params, turn: { ...params.turn, items: params.turn.items.map(clean) } }

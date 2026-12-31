@@ -1,5 +1,6 @@
 /** Host-generated AGY profiles. Empty tool arrays can implicitly select defaults. */
 import { canAskForAgyRead } from './agy-planning-read.ts'
+import { AGY_READ, AGY_QUESTION, AGY_FINISH } from '../../cluster/tool-names.ts'
 import type { NativeSession } from './native-session.ts'
 import type { ReasoningConfiguration } from '../../cluster/configuration-model.ts'
 
@@ -10,8 +11,8 @@ export class AgyProfileError extends Error {
 
 /** Interactive writable workers use the ACP approval channel and systemPrompt.append.
  * Read-only and skip-permission grants need an explicit tool inventory before dispatch. */
-export function agyScopedProfile(session: Pick<NativeSession, 'no_subagents' | 'delegation_policy' | 'permission_mode' | 'read_only'>) {
-  return !!(session.no_subagents || session.read_only || session.delegation_policy && session.permission_mode === 'full')
+export function agyScopedProfile(session: Pick<NativeSession, 'no_subagents' | 'delegation_policy' | 'permission_mode' | 'read_only' | 'isolated_workspace' | 'direct_workspace'>) {
+  return !!(session.isolated_workspace || session.direct_workspace || session.no_subagents || session.read_only || session.delegation_policy && session.permission_mode === 'full')
 }
 
 type ProfileSession = Pick<NativeSession, 'read_only' | 'network_access'> & Partial<NativeSession>
@@ -29,17 +30,20 @@ export function agyCanAsk(session?: ProfileSession, config?: ReasoningConfigurat
 }
 
 export function agyTools(session: ProfileSession, config?: ReasoningConfiguration, previewRead = false) {
-  const ask = agyFormCapability(session, config) ? ['ask_question'] : []
+  const ask = agyFormCapability(session, config) ? [AGY_QUESTION] : []
   // AGY 1.6.4 still advertises retired lookup names at init. Its registry
   // explicitly rejects all three. Never add an MCP substitute for them.
   if (session.investigation_tools || session.purpose === 'master_readonly' || session.read_only) {
     const archive = session.read_paths?.length && session.directory && canAskForAgyRead({ ...session, directory: session.directory })
     const native = !!(previewRead || session.investigation_tools?.nativeRead || session.agy_read || archive)
     const web = !session.investigation_tools && session.network_access
-    return [...native ? ['read_file'] : [], ...web ? ['search_web'] : [], ...!native && !web ? ['finish'] : [], ...ask]
+    const images = web && session.agy_chat_images && !session.isolated_workspace && !session.direct_workspace && !session.purpose && !session.peer_answer &&
+      !session.formal_worker && !config?.auxiliary_instruction && config?.prompt_purpose === 'chat'
+    return [...native ? [AGY_READ] : [], ...images ? ['generate_image'] : [], ...web ? ['search_web'] : [], ...!native && !web ? [AGY_FINISH] : [], ...ask]
   }
-  return ['read_file', 'edit_file', 'write_to_file', 'run_command', 'command_status', 'send_command_input',
-    ...session.network_access ? ['generate_image', 'search_web'] : [], ...ask]
+  return [AGY_READ, 'edit_file', 'write_to_file', 'run_command', 'command_status', 'send_command_input',
+    // Image generation has a separate output directory outside the leased workspace.
+    ...session.network_access ? session.isolated_workspace || session.direct_workspace ? ['search_web'] : ['generate_image', 'search_web'] : [], ...ask]
 }
 
 /** The selected worker tools, not the CLI-wide init inventory, govern this prompt. */

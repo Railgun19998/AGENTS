@@ -1,6 +1,6 @@
 /** Synthetic native turns, real host, SQLite, grants, re-planning and file versions. */
 import { afterEach, expect, it } from 'vitest'
-import { writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { DeliveryArtifact } from '../src/cluster/delivery-model.ts'
 import type { PlanStep, RevisionRequest } from '../src/cluster/model.ts'
@@ -113,8 +113,9 @@ it.each(['ready', 'blocked', 'failed', 'unconfirmed'])('rechecks whether the mas
   const h = deliveryHost({ async run(role, input, _, _signal, _config, session) {
     const ctx = JSON.parse(input), id = session!.resumed_thread ?? ctx.work_item.id
     session!.event('session.started', { thread_id: id })
-    const count = calls.filter(x => x === id).length
-    calls.push(id)
+    // The supplement is a different work item on the same verifier thread.
+    const count = calls.filter(x => x === ctx.work_item.id).length
+    calls.push(ctx.work_item.id)
     if (role !== 'verifier') {
       const files = (count ? paths.slice(0, 1) : paths).map(path => {
         writeFileSync(join(session!.directory, path), count ? 'fixed' : path)
@@ -123,7 +124,14 @@ it.each(['ready', 'blocked', 'failed', 'unconfirmed'])('rechecks whether the mas
       return ready(id, { files, checks: [] })
     }
     const files: DeliveryArtifact[] = ctx.delivery_candidates
-    if (id === 'P5') return ready(id, { files: [], checks: count ?
+    for (const file of files) {
+      const tool = { name: 'read_file', call_id: crypto.randomUUID() }
+      session!.event('native.tool', { ...tool, status: 'started' })
+      expect(readFileSync(join(session!.directory, file.path!), 'utf8')).toBe(
+        file.path === 'app.txt' && calls.filter(c => c === 'build').length > 1 ? 'fixed' : file.path)
+      session!.event('native.tool', { ...tool, status: 'completed' })
+    }
+    if (ctx.work_item.id === 'P5') return ready(id, { files: [], checks: count ?
       [{ ...passed(files.find(f => f.path === 'app.txt')!), resolution: '原反例在修复版本独立通过' }] : [] })
     if (calls.filter(c => c === 'P5').length > 1) return ready(id, { files: [], checks: [passed(files.find(f => f.path === 'stable.txt')!)] })
     if (state === 'unconfirmed') session!.event('native.tool', { name: 'external', call_id: 'pending', status: 'started' })

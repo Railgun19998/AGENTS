@@ -1,9 +1,14 @@
 /** Lightweight parser for the Markdown subset used in reports and questions, plus plain-text URL linkification; never interprets raw HTML. */
+import { MAX_FENCE_VISUALS, readMarkdownFence, type MarkdownFence } from '../cluster/visual-fences.ts'
 
-export type Inline = { kind: 'text' | 'bold' | 'code' | 'math'; text: string } | { kind: 'link' | 'image'; text: string; url: string }
+type Style = 'bold' | 'italic' | 'strike'
+export type Inline = { kind: 'text' | 'code' | 'math' | 'reference'; text: string }
+  | { kind: Style; text: string; children?: Inline[] }
+  | { kind: 'link' | 'image'; text: string; url: string }
 export type Block = { kind: 'heading'; level: number; text: string } | { kind: 'paragraph'; text: string } | { kind: 'quote'; text: string }
   | { kind: 'list'; ordered: boolean; items: string[]; start?: number }
-  | { kind: 'code'; text: string; language: string } | { kind: 'rule' } | { kind: 'math'; text: string }
+  | { kind: 'footnote'; label: string; text: string; source: string }
+  | MarkdownFence | { kind: 'rule' }
   | { kind: 'table'; headers: string[]; align: ('left' | 'center' | 'right')[]; rows: string[][] }
 
 function shortUrl(url: string): string {
@@ -14,55 +19,121 @@ function shortUrl(url: string): string {
     return `${parsed.host}${path === '/' ? '' : path}`
   } catch (error) { void error /* Not a URL after all; show it as written. */; return url }
 }
-/** Splits plain text into text and bare-URL link nodes, excluding trailing sentence punctuation from URLs. */
+/** Stop before sentence punctuation. The same URL rule applies to plain events and to Markdown. */
+const bareAddress = /(?:https?:\/\/|file:\/\/\/)[^\s)，。]*[^\s)，。.,;:!?'"]/
+const addressParts = new RegExp('(' + bareAddress.source + ')', 'i')
 export function linkify(text: string): Inline[] {
-  return text.split(/((?:https?:\/\/|file:\/\/\/)[^\s)，。]*[^\s)，。.,;:!?'"])/i).filter(Boolean).map((part): Inline => /^(?:https?:\/\/|file:\/\/\/)/i.test(part)
-    ? { kind: 'link', text: shortUrl(part), url: part } : { kind: 'text', text: part })
+  return text.split(addressParts).map((part, index): Inline => index % 2
+    ? { kind: 'link', text: shortUrl(part), url: part } : { kind: 'text', text: part }).filter(part => part.text)
 }
 export function isLocalFileLink(url: string): boolean {
   return /^file:\/\/(?:\/|localhost\/)/i.test(url) || /^[a-z]:[\\/]/i.test(url)
 }
+// Match code, links, images and math before looking for emphasis inside prose.
+// Keep literal text on each styled node for the collapsed plan preview.
+const inlinePattern = [
+  /\\[*_~`\[]/, /(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)/, // escapes and code spans
+  /!\[[^\]]*\]\([^\s)]+\)/, /\[[^\]]+\]\((?:<[^<>\n]+>|(?:[^()\n]|\([^()\n]*\))+)\)/,
+  /\\\([^\n]+?\\\)/, /(?<![\\$])\$(?![\s$])[^$\n]*?[^\s$\n]\$(?!\d)/,
+  /\[\^[^\s[\]]+\]/, bareAddress, /(?:\b[a-z]:[\\/]|\\\\)[^\s)，。]+/,
+  /\*+|_+|~{2,}/,
+].map(pattern => pattern.source).join('|')
+const styles: Record<string, Style> = { '*': 'italic', '_': 'italic', '**': 'bold', '__': 'bold', '~~': 'strike' }
 export function inlines(text: string, staticText = false): Inline[] {
-  return text.split(/(\*\*[^*]+\*\*|`[^`]+`|!\[[^\]]*\]\([^\s)]+\)|\[[^\]]+\]\((?:<[^<>\n]+>|(?:[^()\n]|\([^()\n]*\))+)\)|\\\([^\n]+?\\\)|(?<![\\$])\$(?![\s$])[^$\n]*?[^\s$\n]\$(?!\d))/).flatMap((part): Inline[] => {
-    if (/^\*\*[^*]+\*\*$/.test(part)) return [{ kind: 'bold', text: part.slice(2, -2) }]
-    if (/^`[^`]+`$/.test(part)) return [{ kind: 'code', text: part.slice(1, -1) }]
-    // Preserve image syntax, links and bare URLs verbatim in read-only plan text.
-    if (staticText) return [{ kind: 'text', text: part }]
-    const image = /^!\[([^\]]*)\]\(([^\s)]+)\)$/.exec(part)
-    if (image) return [{ kind: 'image', text: image[1]!, url: image[2]! }]
-    if (part.startsWith('\\(') && part.endsWith('\\)')) return [{ kind: 'math', text: part.slice(2, -2) }]
-    if (part.startsWith('$') && part.endsWith('$') && part.length > 2) return [{ kind: 'math', text: part.slice(1, -1) }]
-    const link = /^\[([^\]]+)\]\((.+)\)$/.exec(part)
+  let parts: Inline[] = [], at = 0
+  const open: { marker: string; parent: Inline[] }[] = []
+  const literal = (value: string) => {
+    if (!value) return
+    const last = parts.at(-1)
+    if (last?.kind === 'text') last.text += value
+    else parts.push({ kind: 'text', text: value })
+  }
+  const tokens = new RegExp(inlinePattern, 'gi')
+  for (let match; (match = tokens.exec(text));) {
+    const start = match.index
+    let token = match[0]
+    literal(text.slice(at, start))
+    // A closing emphasis marker belongs to the surrounding prose, not to the URL or path.
+    if (open.length && /^(?:https?:\/\/|file:\/\/\/|[a-z]:[\\/]|\\\\)/i.test(token)) {
+      for (const { marker } of open) {
+        if (!token.endsWith(marker)) break
+        token = token.slice(0, -marker.length)
+      }
+      tokens.lastIndex = start + token.length
+    }
+    at = tokens.lastIndex
+    if (match[1]) { parts.push({ kind: 'code', text: match[2]! }); continue }
+    if (/^\\[*_~`\[]/.test(token)) { literal(token.slice(1)); continue }
+    if (/^[*_~]/.test(token)) {
+      const before = text[start - 1] ?? '', after = text[at] ?? ''
+      if (token === '*' && /\d/.test(before) && /\d/.test(after)) { literal(token); continue }
+      const underscore = token[0] === '_'
+      const closes = /\S/.test(before) && !(underscore && /[\p{L}\p{N}]/u.test(after))
+      const opens = /\S/.test(after) && !(underscore && /[\p{L}\p{N}]/u.test(before))
+      let rest = token
+      while (closes && open.length && rest.startsWith(open.at(-1)!.marker)) {
+        const { marker, parent } = open.pop()!
+        const children = parts
+        parts = parent
+        const plain = children.length === 1 && children[0]!.kind === 'text'
+        parts.push({ kind: styles[marker]!, text: children.map(item => item.text).join(''), ...!plain && { children } })
+        rest = rest.slice(marker.length)
+      }
+      if (!rest) continue
+      const markers = rest === '***' || rest === '___' ? [rest[0]!, rest.slice(1)] : [rest]
+      if (!opens || markers.some(marker => !styles[marker] || open.some(frame => frame.marker === marker))) literal(rest)
+      else for (const marker of markers) { open.push({ marker, parent: parts }); parts = [] }
+      continue
+    }
+    if (staticText) { literal(token); continue }
+    const image = /^!\[([^\]]*)\]\(([^\s)]+)\)$/.exec(token)
+    const link = /^\[([^\]]+)\]\((.+)\)$/.exec(token)
     const url = link?.[2]?.replace(/^<(.+)>$/, '$1')
-    return link && url && (/^https?:\/\/\S+$/i.test(url) || isLocalFileLink(url))
-      ? [{ kind: 'link', text: link[1]!, url }] : linkify(part)
-  })
+    if (image) parts.push({ kind: 'image', text: image[1]!, url: image[2]! })
+    else if (link && url && (/^https?:\/\/\S+$/i.test(url) || isLocalFileLink(url))) parts.push({ kind: 'link', text: link[1]!, url })
+    else if (token.startsWith('\\(')) parts.push({ kind: 'math', text: token.slice(2, -2) })
+    else if (token.startsWith('$')) parts.push({ kind: 'math', text: token.slice(1, -1) })
+    else if (!link && token.startsWith('[^')) parts.push({ kind: 'reference', text: token })
+    else if (/^(?:https?:\/\/|file:\/\/\/)/i.test(token)) parts.push({ kind: 'link', text: shortUrl(token), url: token })
+    else literal(token)
+  }
+  literal(text.slice(at))
+  // A partial streaming reply may not have its closing marker yet.
+  while (open.length) {
+    const { marker, parent } = open.pop()!, children = parts
+    parts = parent
+    literal(marker)
+    for (const item of children) {
+      if (item.kind === 'text') literal(item.text)
+      else parts.push(item)
+    }
+  }
+  return parts
 }
 function cells(line: string): string[] {
   return line.trim().replace(/^\|/, '').replace(/(?<!\\)\|$/, '').split(/(?<!\\)\|/).map(cell => cell.trim().replace(/\\\|/g, '|'))
 }
-export function markdownBlocks(text: string): Block[] {
+export function markdownBlocks(text: string, allowVisual = true): Block[] {
   const blocks: Block[] = []
   const lines = text.replace(/\r\n?/g, '\n').split('\n')
+  let visuals = 0
   let list: Extract<Block, { kind: 'list' }> | undefined
   let paragraph: Extract<Block, { kind: 'paragraph' }> | undefined
   for (let at = 0; at < lines.length; at++) {
     const line = lines[at]!
     if (!line.trim()) { list = undefined; paragraph = undefined; continue }
-    const math = /^\s*(\$\$|\\\[)(.*)$/.exec(line)
-    if (math) {
-      const end = math[1] === '$$' ? '$$' : '\\]', content = [math[2]!]
-      while (!content.at(-1)!.trimEnd().endsWith(end) && at + 1 < lines.length) content.push(lines[++at]!)
-      const text = content.join('\n').trim()
-      blocks.push({ kind: 'math', text: text.endsWith(end) ? text.slice(0, -end.length).trim() : text })
+    const fence = readMarkdownFence(lines, at, allowVisual && visuals < MAX_FENCE_VISUALS)
+    if (fence) {
+      if (fence.block.kind === 'code' && fence.block.visual) visuals++
+      blocks.push(fence.block)
+      at = fence.end
       list = undefined; paragraph = undefined; continue
     }
-    const fence = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
-    if (fence) {
-      const content: string[] = [], marker = fence[1]!
-      const end = new RegExp('^ {0,3}' + marker[0] + '{' + marker.length + ',}\\s*$')
-      while (++at < lines.length && !end.test(lines[at]!)) content.push(lines[at]!)
-      blocks.push({ kind: 'code', text: content.join('\n'), language: fence[2]!.trim().split(/\s+/)[0]! })
+    const definition = /^ {0,3}\[\^([^\s[\]]+)\]:[ \t]*(.*)$/.exec(line)
+    if (definition) {
+      const start = at, body = [definition[2]!]
+      while (at + 1 < lines.length && /^(?: {4}|\t)/.test(lines[at + 1]!)) body.push(lines[++at]!.replace(/^(?: {4}|\t)/, ''))
+      blocks.push({ kind: 'footnote', label: definition[1]!.toLowerCase(), text: body.join('\n').trim(), source: lines.slice(start, at + 1).join('\n') })
       list = undefined; paragraph = undefined; continue
     }
     const headers = cells(line), separator = cells(lines[at + 1] ?? '')

@@ -21,12 +21,13 @@ const hooks = (target: string) => ({
       if (files.has(chunk.fileName)) throw new Error(`Duplicate build output: ${chunk.fileName}`)
       files.set(chunk.fileName, chunk.type === 'chunk' ? chunk.code : chunk.source)
     }
+    if (!files.has('resource-observer.js')) throw new Error('Missing process observer for resource recovery.')
     writeBuildManifest(outDir, version, inputs, files)
   },
 })
 const banner = (chunk: { name: string }) => ['local-host', 'local-ui'].includes(chunk.name) ? `/* AGENTS build ${version} */` : ''
 export default defineConfig([
-  { entry: { 'local-host': 'src/app/local-host.ts', 'dsh-worker': 'src/executor/adapters/dsh-worker.ts', 'pdf-worker': 'src/cluster/pdf-worker.ts', 'document-worker': 'src/cluster/document-worker.ts' }, outDir, format: 'esm', fixedExtension: false, platform: 'node', target: 'es2024', dts: false, clean: true,
+  { entry: { 'local-host': 'src/app/local-host.ts', 'dsh-worker': 'src/executor/adapters/dsh-worker.ts', 'pdf-worker': 'src/cluster/pdf-worker.ts', 'document-worker': 'src/cluster/document-worker.ts', 'resource-observer': 'src/executor/resource-observer.ts' }, outDir, format: 'esm', fixedExtension: false, platform: 'node', target: 'es2024', dts: false, clean: true,
     hooks: hooks('host'), define: { __AGENTS_BUILD_VERSION__: JSON.stringify(version) }, outputOptions: { banner },
     deps: { alwaysBundle: [/^@lezer\//], neverBundle: [/^@deepseek-ai\//, 'zod', 'koffi', 'proper-lockfile', 'pdfjs-dist', '@napi-rs/canvas', 'node-pty', 'exceljs', 'mammoth'] } },
   { entry: { 'local-ui': 'src/client/local.tsx' }, outDir, format: 'esm', platform: 'browser', target: 'es2022', dts: false, clean: false,

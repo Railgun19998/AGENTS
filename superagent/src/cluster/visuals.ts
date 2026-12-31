@@ -7,6 +7,7 @@ import { FileResponse } from '../app/file-response.ts'
 import { family } from '../kv.ts'
 import { ClusterError } from './model.ts'
 import { VisualBlocksSchema, type VisualArtifact, type VisualBlock } from './visual-model.ts'
+import { MAX_FENCE_VISUALS, visualFences } from './visual-fences.ts'
 import { fileError, fileRootId, fingerprint, locateFile } from './file-storage.ts'
 import { stableRead } from './stable-read.ts'
 import { StreamFileResponse, fileHeaders } from '../app/file-response.ts'
@@ -15,7 +16,16 @@ const artifacts = family<VisualArtifact>('visual-artifact:')
 const MAX_BYTES = 8 * 1024 * 1024
 const types: Record<string, string> = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp',
   '.svg': 'image/svg+xml', '.pdf': 'application/pdf', '.html': 'text/html', '.txt': 'text/plain', '.csv': 'text/csv', '.json': 'application/json' }
-export interface VisualScope { id: string; owner: string; directory?: string }
+export interface VisualScope {
+  id: string; owner: string; directory?: string
+  /** Only final agent replies may register explicit HTML/file fences. */
+  markdownResources?: boolean
+  /** Host-confirmed destination of a successfully published temporary chat workspace. */
+  publishedDirectory?: string
+}
+function ownsScope(store: Store, id: string, owner: string): boolean {
+  return (store.cluster.groups.get(id)?.owner ?? store.get<{ owner: string }>('master-chat:' + id)?.owner) === owner
+}
 const inside = (root: string, target: string) => { const path = relative(root, target); return path !== '' && !path.startsWith('..') && !isAbsolute(path) }
 function save(store: Store, scope: VisualScope, data: Buffer, name: string, mediaType: string): VisualArtifact {
   if (!data.length || data.length > MAX_BYTES) throw new Error('成果为空或超过 8 MiB。')
@@ -26,14 +36,12 @@ function save(store: Store, scope: VisualScope, data: Buffer, name: string, medi
 }
 export function readArtifact(store: Store, id: string, scopeId: string, owner: string): VisualArtifact {
   const resource = store.get(artifacts(id))
-  const task = store.cluster.groups.get(scopeId), chat = store.get<{ owner: string }>('master-chat:' + scopeId)
-  if (!resource || resource.scope_id !== scopeId || resource.owner !== owner || (task?.owner ?? chat?.owner) !== owner)
+  if (!resource || resource.scope_id !== scopeId || resource.owner !== owner || !ownsScope(store, scopeId, owner))
     throw new ClusterError(404, 'artifact_missing', '成果不存在或不属于当前对话。')
   return resource
 }
 export function listArtifacts(store: Store, scopeId: string, owner: string): Omit<VisualArtifact, 'data' | 'owner'>[] {
-  const task = store.cluster.groups.get(scopeId), chat = store.get<{ owner: string }>('master-chat:' + scopeId)
-  if ((task?.owner ?? chat?.owner) !== owner) throw new ClusterError(404, 'artifact_missing', '成果不存在或不属于当前对话。')
+  if (!ownsScope(store, scopeId, owner)) throw new ClusterError(404, 'artifact_missing', '成果不存在或不属于当前对话。')
   return store.keys(artifacts).flatMap(key => {
     const resource = store.get(key)
     if (!resource || resource.scope_id !== scopeId || resource.owner !== owner) return []
@@ -85,8 +93,7 @@ function imageType(data: Buffer): string | undefined {
   if (/^\s*(?:<\?xml[^>]*>\s*)?<svg[\s>]/i.test(data.toString('utf8'))) return 'image/svg+xml'
 }
 export function saveImageArtifact(store: Store, scope: VisualScope, data: Buffer, name: string): VisualArtifact {
-  const owner = store.cluster.groups.get(scope.id)?.owner ?? store.get<{ owner: string }>('master-chat:' + scope.id)?.owner
-  if (!owner || owner !== scope.owner) throw new ClusterError(404, 'artifact_missing', '图片归档范围无效')
+  if (!scope.owner || !ownsScope(store, scope.id, scope.owner)) throw new ClusterError(404, 'artifact_missing', '图片归档范围无效')
   if (!data.length || data.length > MAX_BYTES) throw new Error('图片为空或超过 8 MiB')
   const declared = types[extname(name).toLowerCase()]
   if (!declared || !['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(declared)
@@ -96,23 +103,34 @@ export function saveImageArtifact(store: Store, scope: VisualScope, data: Buffer
 /** Invalid resources get a visible per-block failure while the model's text remains available. */
 export function prepareVisuals(store: Store, scope: VisualScope, input: unknown, text = ''): VisualBlock[] | undefined {
   const parsed: VisualBlock[] = VisualBlocksSchema.parse(input) ?? []
-  let fence: string | undefined
-  for (const line of text.split('\n')) {
-    const marker = /^\s*(`{3,}|~{3,})/.exec(line)?.[1]
-    if (marker) { if (!fence) fence = marker; else if (marker[0] === fence[0] && marker.length >= fence.length) fence = undefined; continue }
-    if (!fence) for (const match of line.matchAll(/!\[([^\]]*)\]\(([^\s)]+)\)/g)) {
-      if (parsed.length < 24 && !parsed.some(block => block.type === 'image' && block.source === match[2])) parsed.push({ type: 'image', source: match[2]!, alt: match[1]!, inline: true })
+  // Text and charts need no host-side parsing or persisted display data.
+  const needsResources = text.includes('![') || (scope.markdownResources && /agents-(?:html|file)/.test(text))
+  const resources = !needsResources ? [] : visualFences(text, line => {
+    for (const match of line.matchAll(/!\[([^\]]*)\]\(([^\s)]+)\)/g)) {
+      if (parsed.length < MAX_FENCE_VISUALS && !parsed.some(block => block.type === 'image' && block.source === match[2])) parsed.push({ type: 'image', source: match[2]!, alt: match[1]!, inline: true })
+    }
+  })
+  if (scope.markdownResources && resources.length && ownsScope(store, scope.id, scope.owner)) {
+    for (const block of resources) {
+      if (block.type !== 'html' && block.type !== 'file') continue
+      const prior = parsed.find(item => block.type === 'html' ? item.type === 'html' && item.code === block.code
+        : item.type === 'file' && item.source === block.source && item.name === block.name)
+      if (prior) prior.inline = true
+      else if (parsed.length < MAX_FENCE_VISUALS) parsed.push({ ...block, inline: true })
     }
   }
   if (!parsed.length) return
   let total = 0
+  const snapshot = (data: Buffer, name: string, mediaType: string) => {
+    if (total + data.length > 24 * 1024 * 1024) throw new Error('本条成果合计超过 24 MiB。')
+    const artifact = save(store, scope, data, name, mediaType)
+    total += data.length
+    return artifact.id
+  }
   return store.atomic(() => parsed.map((block): VisualBlock => {
     try {
       if (block.type === 'chart' && block.series.some(series => series.values.length !== block.labels.length)) throw new Error('图表系列与标签数量不一致。')
-      if (block.type === 'html') {
-        const artifact = save(store, scope, Buffer.from(block.code), block.title + '.html', 'text/html')
-        return { ...block, artifact_id: artifact.id }
-      }
+      if (block.type === 'html') return { ...block, artifact_id: snapshot(Buffer.from(block.code), block.title + '.html', 'text/html') }
       if (block.type !== 'image' && block.type !== 'file') return block
       if (block.source.startsWith('artifact:')) {
         const artifact = readArtifact(store, block.source.slice(9), scope.id, scope.owner)
@@ -124,23 +142,30 @@ export function prepareVisuals(store: Store, scope: VisualScope, input: unknown,
         if (url.username || url.password) throw new Error('图片地址不能包含凭据。')
         return block
       }
-      if (block.type === 'file' && !/^(?:data:|https?:)/i.test(block.source)) {
+      if (block.type === 'file' && !/^data:/i.test(block.source)) {
         if (!scope.directory) throw new Error('当前对话没有获准读取本地成果文件。')
-        const file = locateFile(scope.directory, block.source), metadata = fingerprint(file.path)
-        const resource: VisualArtifact = { id: randomUUID(), scope_id: scope.id, owner: scope.owner, name: block.name, media_type: file.media_type, ...metadata, data: '', directory: scope.directory,
-          file: { root_id: fileRootId(scope.directory, 'project'), relative_path: file.relative_path, state: 'ready' } }
+        // The private copy disappears after this turn. Never register a different version from the destination.
+        const directory = scope.publishedDirectory ?? scope.directory
+        const source = scope.publishedDirectory && isAbsolute(block.source) && inside(directory, block.source)
+          ? relative(directory, block.source) : block.source
+        const file = locateFile(scope.directory, source), metadata = fingerprint(file.path)
+        if (scope.publishedDirectory) {
+          const published = fingerprint(locateFile(directory, file.relative_path).path)
+          if (published.bytes !== metadata.bytes || published.sha256 !== metadata.sha256)
+            throw new Error('已写回文件与本次工作区版本不一致，未登记下载。')
+        }
+        const resource: VisualArtifact = { id: randomUUID(), scope_id: scope.id, owner: scope.owner, name: block.name, media_type: file.media_type, ...metadata, data: '', directory,
+          file: { root_id: fileRootId(directory, 'project'), relative_path: file.relative_path, state: 'ready' } }
         store.set(artifacts(resource.id), resource)
         return { ...block, artifact_id: resource.id }
       }
       const inline = /^data:([A-Za-z0-9.+-]+\/[A-Za-z0-9.+-]+);base64,([A-Za-z0-9+/]+={0,2})$/.exec(block.source)
+      if (!inline && /^data:/i.test(block.source)) throw new Error('成果编码无效。')
       const file = inline ? { data: Buffer.from(inline[2]!, 'base64'), name: block.type === 'image' ? 'image.' + inline[1]!.split('/')[1]!.replace('svg+xml', 'svg') : block.name, mediaType: inline[1]! }
         : localFile(scope, block.source)
       if (inline && file.data.toString('base64') !== inline[2]) throw new Error('成果编码无效。')
       if (block.type === 'image' && imageType(file.data) !== file.mediaType) throw new Error('图片内容与格式不符。')
-      total += file.data.length
-      if (total > 24 * 1024 * 1024) throw new Error('本条成果合计超过 24 MiB。')
-      const artifact = save(store, scope, file.data, block.type === 'file' ? block.name : file.name, file.mediaType)
-      return { ...block, artifact_id: artifact.id }
+      return { ...block, artifact_id: snapshot(file.data, block.type === 'file' ? block.name : file.name, file.mediaType) }
     } catch (error) { return { ...block, error: error instanceof Error ? error.message : '可视化内容无法读取。' } }
   }))
 }

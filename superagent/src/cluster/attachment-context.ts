@@ -5,6 +5,8 @@ import type { Reasoner, LiveTurn } from '../executor/adapters/codex-reasoner.ts'
 import { getOutputInput } from './assistant-messages.ts'
 import { isApiRuntime } from './model.ts'
 import { noFunctionModel } from './investigation-tools.ts'
+import { attachmentTools, tool, withTools } from './communication.ts'
+import { exposedName, READ_ATTACHMENTS, LIST_ATTACHMENTS } from './tool-names.ts'
 import { nativeFileReasoner, workerOriginal } from './native-file-context.ts'
 import { extendHostEnvelope } from '../executor/adapters/host-envelope.ts'
 import type { ModelAttachment } from './attachment-model.ts'
@@ -13,14 +15,15 @@ import { AttachmentIds, AttachmentError } from './attachments.ts'
 import { attachmentBudget, attachmentRunKey, attachmentView, unreadAttachmentParts, planAttachmentBatches, recordBatchAttempt, saveAttachmentRun, type AttachmentRun } from './attachment-batches.ts'
 
 const query = z.discriminatedUnion('action', [
-  z.object({ action: z.literal('list_attachments'), offset: z.number().int().min(0) }).strict(),
-  z.object({ action: z.literal('read_attachments'), attachment_ids: AttachmentIds.min(1), selections: z.array(z.object({ attachment_id: z.string().uuid(),
+  z.object({ action: z.literal(LIST_ATTACHMENTS), offset: z.number().int().min(0) }).strict(),
+  z.object({ action: z.literal(READ_ATTACHMENTS), attachment_ids: AttachmentIds.min(1), selections: z.array(z.object({ attachment_id: z.string().uuid(),
     pages: z.array(z.number().int().positive()).min(1).describe('跨文件精确比较时选取PDF原始页码').optional(),
     text_start: z.number().int().min(0).describe('原文从0开始的字符起点').optional(), text_end: z.number().int().positive().describe('原文字符终点，不含末尾字符').optional() }).strict()).optional() }).strict(),
   z.object({ action: z.literal('continue_attachments') }).strict(),
 ])
 const notes = z.array(z.object({ attachment_id: z.string().uuid(), summary: z.string().trim().min(1).max(1000) }).strict())
-const protocol = '附件原件保存与模型读取分开。历史只给索引和摘要，细节用 read_attachments 按 ID 读取；list_attachments 分页。新附件全部在 pending 清单，引用优先；只读取与用户目标有关的原件。需要全部资料时用 continue_attachments 逐批继续，直到无待处理项；只需部分资料可直接答复并说明未读范围。预算按编码后的载荷核算，默认24MiB（预留5%）、32张图片/页图、30万字符，明确的运行时限制可收紧。批间只交接原始目标、约束、读过的来源范围、简短结论与待办，前批原图/全文不重传。精确比较需重新读取相关原件，保留ID、哈希、页码/文本范围；摘要不能代替原文。attachment_notes只写本批实际读取部分的简短摘要；不另起总结请求。'
+const observations = z.object({ attachment_notes: notes, attachment_handoff: z.string().max(3000).optional() }).strict()
+const protocol = ([list, read, next]: string[], note?: string) => `附件原件保存与模型读取分开。历史只给索引和摘要，细节用 ${read} 按 ID 读取；${list} 分页。新附件全部在 pending 清单，引用优先；只读取与用户目标有关的原件。需要全部资料时用 ${next} 逐批继续，直到无待处理项；只需部分资料可直接答复并说明未读范围。预算按编码后的载荷核算，默认24MiB（预留5%）、32张图片/页图、30万字符，明确的运行时限制可收紧。批间只交接原始目标、约束、读过的来源范围、简短结论与待办，前批原图/全文不重传。精确比较需重新读取相关原件，保留ID、哈希、页码/文本范围；摘要不能代替原文。${note ? `${note} 只写本批实际读取部分的简短摘要，不另起总结请求。` : ''}`
 
 function unconfirmedGuidance(run: AttachmentRun) {
   return run.guidance?.some(entry => ['pending', 'queued', 'unknown'].includes(entry.state))
@@ -147,7 +150,8 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
     }
     if (configuration?.attachments?.some(file => file.file)) configuration = { ...configuration, attachments: await resolveFiles(configuration.attachments) }
     const budget = attachmentBudget(configuration?.attachment_limits)
-    const dynamic = probe && session?.investigation_tools?.definitions.some(tool => ['project_snapshot', 'project_read'].includes(tool.name))
+    const dynamic = probe && (session?.investigation_tools?.definitions.some(tool => ['project_snapshot', 'project_read'].includes(tool.name))
+      || configuration?.output_mode === 'text' && probe.capability.actions.includes('project_snapshot'))
     if (!configuration?.attachments?.length && !all.length && !dynamic) {
       let result
       try { result = await adapter.run(role, input, schema, signal, { ...configuration!, attachment_context: { turn, request: `${turn}:input`, archived: false } }, session,
@@ -190,6 +194,14 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
     const envelope = extendHostEnvelope(schema, query.options.map(option => z.toJSONSchema(option)), { attachment_notes: z.toJSONSchema(notes),
       attachment_handoff: { type: 'string', maxLength: 3000, description: '批间交接：已有结论、完成工作、约束和待办；保留零/null与来源，不携带原件全文。' } }, dynamic && !all.length ? [] : ['attachment_notes'])
     const transport = envelope.schema
+    const plain = configuration?.output_mode === 'text' && !!session
+    const refreshSnapshots = () => {
+      if (dynamic && probe) for (const id of probe.snapshotIds) if (!visible.has(id)) {
+        const file = archive.list(scope, owner).find(item => item.id === id)
+        if (file) { visible.add(id); all.push(file) }
+      }
+      return all
+    }
     currentFiles ??= run.batches.length === 1 && run.batches[0]!.state === 'pending' ? await materialize(run.batches[0]!) : []
     let files = currentFiles, request = currentRequest, active = run.batches.find(batch => batch.state === 'pending' && files.length && JSON.stringify(batch.files) === JSON.stringify(files.map(({ id, selection }) => ({ id, ...(selection ? { selection } : {}) }))))
     const manual = configuration?.prompt_purpose === 'attachment_read'
@@ -222,7 +234,20 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
           received_guidance_context: guidance, guidance_instruction: guidance?.length ? '已接收引导作为目标和约束交接；已答复的输入不重复回复，不重跑已完成工具。' : undefined })
       }
       catch { prompt = `${input}\n${JSON.stringify({ attachment_capability: capability, attachment_results: results.slice(-8), attachment_handoff: run.handoff })}` }
-      let result
+      let result, submittedNotes: z.infer<typeof observations> | undefined
+      const requests = plain && attachmentTools(query.options, refreshSnapshots, 20)
+      const noteField = observations.keyof().enum.attachment_notes
+      const note = requests && files.length ? tool(noteField, observations, '仅为本批已阅读的原件记下摘要和批间交接。', data => {
+          if (data.attachment_notes.some(note => !files.some(file => file.id === note.attachment_id)))
+            return { state: 'failed', reason: '摘要须对应本批原件。' }
+          submittedNotes = data
+          return { state: 'accepted' }
+        }) : undefined
+      const currentSession = requests && session ? withTools(session, signal, note ? [...requests.tools, note] : requests.tools) : session
+      const names = requests ? requests.tools.map(t => exposedName(configuration!.agent.runtime, t))
+        : query.options.map(schema => schema.shape.action.value)
+      const noteName = note ? exposedName(configuration!.agent.runtime, note) : !plain ? noteField : undefined
+      if (probe && requests) probe.useAttachmentReader(names[1]!)
       try {
         // A blocked-item inspection with only an archive index has no new
         // attachment to summarize. A later read_attachments restores the full
@@ -230,17 +255,14 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
         const indexOnly = session?.on_read_gap && configuration?.prompt_purpose === 'result' &&
           !submittedCount && !run.batches.length && !run.failures.length && !active && !files.length
         const requestSchema = indexOnly ? { ...transport, required: transport.required.filter((k: string) => k !== 'attachment_notes') } : transport
-        result = await adapter.run(role, prompt, requestSchema, signal, { ...configuration!, attachments: files,
+        result = await adapter.run(role, prompt, plain ? schema : requestSchema, signal, { ...configuration!, attachments: files,
           attachment_context: { turn, request, archived: all.length > 0, batch: request },
-          context_protocol: [configuration?.context_protocol, protocol].filter(Boolean).join('\n') }, session, live => observe?.(live && {
+          context_protocol: [configuration?.context_protocol, protocol(names, noteName)].filter(Boolean).join('\n') }, currentSession, live => observe?.(live && {
             ...live, steer: (...args) => steerForBatch(store, scope, owner, turn, input, visible, budget, live, resumePaths, ...args),
           }))
         signal.throwIfAborted()
         // Only snapshots created by this bound probe during the call become visible.
-        if (dynamic && probe) for (const id of probe.snapshotIds) if (!visible.has(id)) {
-          const file = archive.list(scope, owner).find(item => item.id === id)
-          if (file) { visible.add(id); all.push(file) }
-        }
+        refreshSnapshots()
         const activeId = active?.id
         run = store.get<AttachmentRun>(attachmentRunKey(scope, turn)) ?? run
         active = activeId ? run.batches.find(batch => batch.id === activeId) : undefined
@@ -255,7 +277,7 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
         run.state = signal.aborted ? 'cancelled' : 'paused'; saveAttachmentRun(store, run); throw error
       }
       // Batch metadata is a sibling of response in the host envelope. Only actions live inside response.
-      const output = result.output
+      const output = plain ? submittedNotes : result.output
       try { if (output && typeof output === 'object' && 'attachment_notes' in output) {
         const value = output as { attachment_notes: unknown; attachment_handoff?: unknown }, loaded = new Set(files.map(file => file.id))
         if (typeof value.attachment_handoff === 'string') run.handoff = z.string().max(3000).parse(value.attachment_handoff)
@@ -268,10 +290,10 @@ export function attachmentReasoner(store: Store, scope: string, owner: string, t
         run.state = 'paused'; saveAttachmentRun(store, run); throw new AttachmentError('附件批次摘要或交接无效，已暂停；可仅重试此批读取。')
       }
       if (active) { active.state = 'completed'; active.completed_at = new Date().toISOString(); recordBatchAttempt(active); saveAttachmentRun(store, run) }
-      const action = query.safeParse(envelope.value(output))
+      const action = query.safeParse(requests ? requests.take(configuration!, result) : envelope.value(output))
       if (!action.success) {
         finishBatches(run)
-        saveAttachmentRun(store, run); currentFiles = files; currentRequest = request; return { ...result, output: envelope.finish(result.output) }
+        saveAttachmentRun(store, run); currentFiles = files; currentRequest = request; return plain ? result : { ...result, output: envelope.finish(result.output) }
       }
       checkPause(store, run)
       files = []; active = undefined

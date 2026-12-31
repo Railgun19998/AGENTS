@@ -203,9 +203,15 @@ export function meteredReasoner(store: Store, adapter: Reasoner): Reasoner {
     if (ask) timed.ask_user = questions => excludeWait(timed, () => ask(questions))
     const peer = configuration.wait_for_peer
     if (peer) timed.wait_for_peer = () => excludeWait(timed, peer)
-    const monitored = session && { ...session, request(method: string, params: Record<string, unknown>) {
-      return excludeWait(timed, () => session.request(method, params))
-    }, event(type: string, data: Record<string, any>, thread?: string) {
+    const review = session?.review_read
+    const monitored = session && { ...session,
+      ...review && { review_read: ((scope, lifetime) => excludeWait(timed, () => review(scope, lifetime))) as typeof review },
+      request(method: string, params: Record<string, unknown>, requestSignal?: AbortSignal) {
+        // A notification is asynchronous. The worker can keep running other tools while its card is open.
+        if (requestSignal && method === 'item/tool/requestUserInput' && params.source === 'codex_agent_message')
+          return session.request(method, params, requestSignal)
+        return excludeWait(timed, () => requestSignal ? session.request(method, params, requestSignal) : session.request(method, params))
+      }, event(type: string, data: Record<string, any>, thread?: string) {
       session.event(type, data, thread)
       const track = (id: unknown) => { if (typeof id === 'string' && id) toolIds.add(id) }
       if (type === 'native.tool') {

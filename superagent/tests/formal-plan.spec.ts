@@ -107,8 +107,8 @@ it('projects only execution members and binds legacy unambiguous identities with
   const settings = new ClusterSettings(host.store)
   const omitted = { ...execution, network_access: undefined }
   for (const schema of [FormalOutputSchema, MeetingPlanSchema])
-    expect(schema.safeParse({ ...plan, execution: omitted }).success).toBe(false)
-  expect(() => formalPlan({ ...plan, execution: omitted }, settings, new Set())).toThrow('明确填写')
+    expect(schema.parse({ ...plan, execution: omitted }).execution.network_access).toBe(true)
+  expect(formalPlan({ ...plan, execution: omitted }, settings, new Set()).execution?.network_access).toBe(true)
   expect(formalPlan({ title: plan.title, steps: plan.steps, execution: omitted }, settings, new Set()).execution?.network_access).toBe(true)
   const team = executionTeam(settings)
   expect(team.some(agent => ['orchestrator', 'planner'].includes(agent.id))).toBe(false)

@@ -1,5 +1,5 @@
 /** SQLite persistence for domain aggregates, key-value state, settings history, and the channel outbox. */
-import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
+import { DatabaseSync, type SQLInputValue, type StatementSync } from 'node:sqlite'
 import { chmodSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { prepareWindowsState } from './windows-state.ts'
@@ -8,6 +8,8 @@ import { key, threadKey, type ChannelRef, type Decision, type OutboundMessage, t
 import { KV, type Family, type Key } from '../kv.ts'
 import { SettingsSchema, type Settings, type SettingsOrigin, type SettingsSave } from '../policy.ts'
 import { OLDEST_SCHEMA, SCHEMA_VERSION, migrateTo11, tooOld } from './migration.ts'
+import { migrateResourceFence, readStoreVersion } from './resource-schema.ts'
+import { closeResourceObserver } from '../executor/resource-actors.ts'
 import { Versions } from './versions.ts'
 import { storeReads } from './store-read.ts'
 import { runtimePool } from '../cluster/runtime-pool.ts'
@@ -73,7 +75,7 @@ export class Store implements Repositories {
     try {
       if (path !== ':memory:') chmodSync(path, 0o600)
       this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
-      const version = this.get(KV.store.schema)
+      const version = readStoreVersion(this.db, this.get(KV.store.schema))
       if (version !== undefined && version > SCHEMA_VERSION) throw new Error(`Unsupported orchestrator database version ${version}`)
       if (version !== undefined && version < OLDEST_SCHEMA) throw new Error(tooOld(version))
       const migrating = version !== undefined && version < SCHEMA_VERSION
@@ -103,6 +105,7 @@ export class Store implements Repositories {
           migrateCluster(this.db)
           migrateMemory(this.db)
           if (version !== SCHEMA_VERSION) this.set(KV.store.schema, SCHEMA_VERSION)
+          migrateResourceFence(this.db)
         })
       } catch (error) {
         if (!migrating) throw error
@@ -134,8 +137,13 @@ export class Store implements Repositories {
     }
     if (!columns('effect').has('generation')) this.db.exec('ALTER TABLE effect ADD COLUMN generation INTEGER NOT NULL DEFAULT 0')
   }
-  /** Closes the underlying SQLite database connection. */
-  close(): void { this.db.close() }
+  private readonly shutdown = new AbortController()
+  get closing() { return this.shutdown.signal }
+  /** Stop scheduled probes before the underlying SQLite database connection closes. */
+  close(): void {
+    this.shutdown.abort()
+    try { closeResourceObserver(this) } finally { this.db.close() }
+  }
   /** Parses JSON `value` columns returned by `sql`. */
   private values<T>(sql: string, ...parameters: SQLInputValue[]): T[] {
     return this.db.prepare(sql).all(...parameters).map(row => JSON.parse(String(row.value)) as T)
@@ -176,14 +184,22 @@ export class Store implements Repositories {
     if (this.depth) this.committed[this.depth - 1]!.push(action)
     else action()
   }
+  // The lease/workspace fence triggers make recompiling each UPSERT expensive.
+  // Keep only the statements on this connection. Every call still reads or commits
+  // current rows under the caller's transaction and the full durability settings.
+  private kvRead?: StatementSync
+  private kvWrite?: StatementSync
+  private kvKeys?: StatementSync
   /** Reads a typed KV record by its key in `KV`. */
   get<V>(name: Key<V>): V | undefined {
-    const row = this.db.prepare('SELECT value FROM kv WHERE key=?').get(name)
+    this.kvRead ??= this.db.prepare('SELECT value FROM kv WHERE key=?')
+    const row = this.kvRead.get(name)
     return row === undefined ? undefined : JSON.parse(String(row.value)) as V
   }
   /** Writes a typed KV record under `name`. */
   set<V>(name: Key<V>, value: V): void {
-    this.db.prepare('INSERT INTO kv VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(name, JSON.stringify(value))
+    this.kvWrite ??= this.db.prepare('INSERT INTO kv VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+    this.kvWrite.run(name, JSON.stringify(value))
   }
   /** Deletes the KV record at `name`. */
   delete(name: string): void { this.db.prepare('DELETE FROM kv WHERE key=?').run(name) }
@@ -193,7 +209,8 @@ export class Store implements Repositories {
   keys(family: string | { prefix: string }): string[] {
     const prefix = typeof family === 'string' ? family : family.prefix
     const pattern = `${prefix.replace(/[\\%_]/g, match => `\\${match}`)}%`
-    return this.db.prepare("SELECT key FROM kv WHERE key LIKE ? ESCAPE '\\' ORDER BY key").all(pattern).map(row => String(row.key))
+    this.kvKeys ??= this.db.prepare("SELECT key FROM kv WHERE key LIKE ? ESCAPE '\\' ORDER BY key")
+    return this.kvKeys.all(pattern).map(row => String(row.key))
   }
 
   /** Versioned settings snapshots; the current settings are the snapshot of the latest revision. */

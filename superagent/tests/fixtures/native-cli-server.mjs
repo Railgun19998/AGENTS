@@ -7,11 +7,12 @@ if (runtime === 'agy') {
 } else {
 if (scenario === 'single-agent' && (!args.includes('--disallowedTools') || !['Agent', 'Task', 'TeamCreate'].every(tool => args.includes(tool)))) process.exit(30)
 const send = event => process.stdout.write(`${JSON.stringify(scenario === 'offline-resume' && event.session_id ? { ...event, session_id: 'previous-thread' } : event)}\n`)
-if (scenario !== 'permission-full' && args.some(arg => arg.includes('skip-permissions') || arg === 'bypassPermissions')) process.exit(2)
+if (args.some(arg => arg.includes('skip-permissions') || arg === 'bypassPermissions')) process.exit(2)
 if (scenario.startsWith('permission-')) {
-  const mode = scenario.slice('permission-'.length), full = mode === 'full'
-  if (runtime === 'claude' && args[args.indexOf('--permission-mode') + 1] !== ({ ask: 'default', auto: 'auto', full: 'bypassPermissions' })[mode]) process.exit(9)
-  if (args.includes('--dangerously-skip-permissions') !== full) process.exit(11)
+  if (args[args.indexOf('--permission-mode') + 1] !== 'default') process.exit(9)
+  const ask = JSON.parse(args[args.indexOf('--settings') + 1]).permissions.ask
+  if (args[args.indexOf('--permission-prompt-tool') + 1] !== 'stdio' ||
+      !['Write','Bash','Read','WebSearch','WebFetch'].every(tool => ask.includes(tool))) process.exit(10)
 }
 if (scenario.endsWith('-model') && args[args.indexOf('--model') + 1] !== (scenario === 'selected-model' ? 'agent-model' : 'runtime-model')) process.exit(4)
 if (scenario === 'effort' && args[args.indexOf('--effort') + 1] !== 'high') process.exit(5)
@@ -84,13 +85,13 @@ createInterface({ input: process.stdin }).on('line', line => {
     send({ type: 'result', session_id: 'native-cli', subtype: 'success', structured_output: { reply: 'tool-free text' } }); return
   }
     const offline = scenario.startsWith('offline'), tools = offline ? args[args.indexOf('--tools') + 1].split(',') : ['Read', 'Edit', 'Bash']
-    if (!args.includes('--append-system-prompt') || !scenario.startsWith('permission-') && !args.includes(offline ? 'dontAsk' : 'default')) process.exit(3)
+    if (!args.includes('--append-system-prompt') || !scenario.startsWith('permission-') && !args.includes('default')) process.exit(3)
     if (offline && (!args.includes('--strict-mcp-config') || !args.includes('--no-chrome') || !args.includes('--settings')
       || !args.includes('--setting-sources=') || tools.some(tool => ['Bash', 'WebFetch', 'WebSearch'].includes(tool)))) process.exit(7)
     if (scenario === 'offline-resume' && !args.includes('--resume')) process.exit(8)
     if (scenario !== 'offline-no-init') send({ type: 'system', subtype: 'init', session_id: 'native-cli',
       tools: scenario === 'offline-unsafe-init' ? [...tools, 'Bash'] : tools,
-      permissionMode: offline ? 'dontAsk' : args[args.indexOf('--permission-mode') + 1], mcp_servers: scenario === 'offline-mcp' ? [{ name: 'unexpected' }] : [] })
+      permissionMode: args[args.indexOf('--permission-mode') + 1], mcp_servers: scenario === 'offline-mcp' ? [{ name: 'unexpected' }] : [] })
     if (scenario === 'long-chat') {
       send({ type: 'result', session_id: 'native-cli', subtype: 'success',
         structured_output: { response: { title: '长回复', reply: '中文🙂'.repeat(11000) + '末尾' } } })

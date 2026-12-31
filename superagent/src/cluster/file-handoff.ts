@@ -1,7 +1,7 @@
 /** Project paths retain one identity across local, Conda and container tool surfaces. */
 import { lstatSync, realpathSync } from 'node:fs'
 export { writePaths } from './model.ts'
-import { isAbsolute, posix, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, posix, relative, resolve } from 'node:path'
 import { canonical, fileRootId, isWithin, normalizeFilePath } from './file-storage.ts'
 import type { DeliveryArtifact } from './delivery-model.ts'
 import { independentVerification, writePaths, type ExecutionEnvelope, type PlanStep } from './model.ts'
@@ -17,9 +17,20 @@ export class HandoffFileError extends ClusterError {
   }
 }
 
-/** Validate existing ancestors too: missing outputs must not bypass junction/alias checks. */
+// The native call expands Windows short names, even if only a parent exists.
+const physical = (path: string) => process.platform === 'win32' ? realpathSync.native(path) : realpathSync(path)
 export function projectFileScope(directory: string, source: string): string {
-  const root = realpathSync(directory), path = source === '.' ? '.' : normalizeFilePath(source)
+  return scopeFromRoot(physical(directory), source)
+}
+/** Resolve the common physical root once per check, never across a wait or acquisition. */
+export function matchProjectClaims(directory: string, claims: FileClaim[]) {
+  const root = physical(directory)
+  return canonical(root) === directory && claims.every(({ path }) => isWithin(root, path) &&
+    scopeFromRoot(root, relative(root, path) || '.') === path)
+}
+/** Validate existing ancestors too: missing outputs must not bypass junction/alias checks. */
+function scopeFromRoot(root: string, source: string): string {
+  const path = source === '.' ? '.' : normalizeFilePath(source)
   let target = root
   for (const part of path === '.' ? [] : path.split('/')) {
     target = resolve(target, part)
@@ -27,12 +38,32 @@ export function projectFileScope(directory: string, source: string): string {
     try { stat = lstatSync(target) } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; throw error }
     if (stat.isSymbolicLink()) throw new ClusterError(403, 'denied', '文件声明不能经过链接或 junction。')
     if (stat.isFile() && stat.nlink !== 1) throw new ClusterError(403, 'denied', '文件声明不能使用硬链接别名。')
-    target = realpathSync(target)
+    target = physical(target)
+    if (process.platform === 'win32') normalizeFilePath(relative(root, target))
     if (!isWithin(root, target)) throw new ClusterError(403, 'denied', '文件声明超出项目范围。')
   }
   return canonical(target)
 }
-export const pathsOverlap = (a: string, b: string): boolean => isWithin(a, b) || isWithin(b, a)
+/** A schema-16 reservation can still contain a DOS short name, including a
+ * parent of an output which does not exist yet. Never rewrite the old row. */
+export function storedPath(path: string) {
+  if (process.platform !== 'win32' || !/~\d/.test(path) || !isAbsolute(path)) return canonical(path)
+  let existing = path
+  while (true) {
+    try { return canonical(resolve(realpathSync.native(existing), relative(existing, path))) }
+    catch {
+      const parent = dirname(existing)
+      if (parent === existing) return canonical(path)
+      existing = parent
+    }
+  }
+}
+export const pathsOverlap = (a: string, b: string): boolean => {
+  if (a === b || isWithin(a, b) || isWithin(b, a)) return true
+  if (process.platform !== 'win32' || !/~\d/.test(a) && !/~\d/.test(b)) return false
+  const left = storedPath(a), right = storedPath(b)
+  return isWithin(left, right) || isWithin(right, left)
+}
 
 /** Working bytes are only for a declared input edited in place under the same output and write grant. */
 export function editableInputs(step: PlanStep, envelope: ExecutionEnvelope, inputs: DeliveryArtifact[]) {
@@ -48,16 +79,20 @@ export function editableInputs(step: PlanStep, envelope: ExecutionEnvelope, inpu
     return declared.has(path) && outputs.has(path) && writes.some(write => isWithin(write, path))
   })
 }
-export interface FileClaim { path: string; write: boolean }
+export interface FileClaim { path: string; write: boolean; stable?: boolean }
+export function fileConflict(left: FileClaim[], right: FileClaim[]) {
+  return left.some(a => (a.write || a.stable) && right.some(b =>
+    (b.write || b.stable) && (a.write || b.write) && pathsOverlap(a.path, b.path)))
+}
 /** Compare canonical host paths, including directory prefixes and Windows case/short-name aliases. */
 export class FileWriteCoordinator {
   private readonly active = new Map<string, FileClaim[]>()
   conflict(claims: FileClaim[]): boolean {
-    return [...this.active.values()].some(held => held.some(a => a.write && claims.some(b => b.write && pathsOverlap(a.path, b.path))))
+    return [...this.active.values()].some(held => fileConflict(held, claims))
   }
   acquire(id: string, claims: FileClaim[]): void {
     if (this.conflict(claims)) throw new ClusterError(409, 'write_conflict', '文件或目录与其他工作项重叠，正在排队。')
-    this.active.set(id, claims.filter(claim => claim.write))
+    this.active.set(id, claims.filter(claim => claim.write || claim.stable))
   }
   release(id: string): void { this.active.delete(id) }
   ownedByOther(id: string, path: string): boolean {

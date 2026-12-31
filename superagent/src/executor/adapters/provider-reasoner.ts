@@ -6,7 +6,7 @@ import type { ProxySettings, ReasoningConfiguration, RuntimeConfiguration, Runti
 import { httpPool } from '../../cluster/runtime-pool.ts'
 import { DEFAULT_PROXY, networkDispatcher } from '../../cluster/network.ts'
 import { type Reasoner, type ReasoningResult } from './codex-reasoner.ts'
-import { agentInstructions, HOST_ACTION_TEXT_INSTRUCTIONS } from './agent-instructions.ts'
+import { agentInstructions, HOST_ACTION_TEXT_INSTRUCTIONS, HOST_ONLY_TEXT_INSTRUCTIONS } from './agent-instructions.ts'
 import type { NativeSession } from './native-session.ts'
 import { executionInstructions, unverifiedWorkerReady } from './native-session.ts'
 import { AgentsTools } from './dsh-runtime.ts'
@@ -16,15 +16,17 @@ import { attachmentImages, attachmentText, imageUrl, AttachmentError } from '../
 import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 import { apiTokens } from '../../cluster/token-usage.ts'
 import { SINGLE_AGENT_INSTRUCTIONS } from './single-agent.ts'
-import { OutputFormat, OutputFormatError } from './output-format.ts'
+import { callHost, failedReceipt, hostDefinitions, isHostTool } from './host-tools.ts'
+import { OutputFormat, OutputFormatError, operation, textReply } from './output-format.ts'
 import { GuidanceInbox, guidanceAccepted } from './guidance-inbox.ts'
 import { visibleText, VisibleMessageSchema } from './visible-output.ts'
 import { redactValue } from '../../cluster/redaction.ts'
-import { createProgressBroadcast, reportProgress } from '../../cluster/progress-broadcast.ts'
+import { createProgressBroadcast, reportAssistantText, reportProgress } from '../../cluster/progress-broadcast.ts'
 import { runtimeTimeout } from '../execution-clock.ts'
 import { investigationCapability, markInvestigation, noFunctionModel, rejectedProjectAction, toolFreePurpose, type InvestigationTools } from '../../cluster/investigation-tools.ts'
 import { extendHostEnvelope, standalonePeerAction } from './host-envelope.ts'
 import { PlanningProbeActionSchema } from '../../cluster/planning-probe.ts'
+import { ownerFileScope } from '../../cluster/pinned-read.ts'
 import { z } from 'zod'
 
 /** Public diagnostics deliberately omit provider bodies and credentials. */
@@ -243,8 +245,8 @@ export async function providerModels(runtime: RuntimeConfiguration, proxy: Proxy
 /** Runs reasoning requests through a configured model provider. */
 export class ProviderReasoner implements Reasoner {
   readonly supportsSteering = true
-  readonly capabilities = { steer: 'next_step', intermediate: 'explicit', attribution: 'explicit', streaming: false,
-    investigation: investigationCapability(this.run) } as const
+  get capabilities() { return { steer: 'next_step', intermediate: 'explicit', attribution: 'explicit', streaming: false,
+    investigation: investigationCapability(this.run), text: !!investigationCapability(this.run), host_tools: !!investigationCapability(this.run) } as const }
   // A host lookup can break an API loop into several calls. Keep the exact tool exchanges only in
   // memory, scoped to this turn's guarded transport. They must never enter durable api_history.
   private readonly continuations = new WeakMap<InvestigationTools, { binding: string; thread: string; rows: any[]; seen: Set<string> }>()
@@ -263,11 +265,13 @@ export class ProviderReasoner implements Reasoner {
       if (configuration?.agent.runtime !== runtimeId || disabled !== noFunctionModel(configuration))
         throw new ProviderError('本轮模型工具配置已变化，未改用其他入口。')
     }
+    const plain = configuration?.output_mode === 'text'
     const textOnly = session?.peer_answer || toolFreePurpose(configuration)
+    if (session?.host_tools && (disabled || textOnly)) throw new ProviderError('本轮未开放宿主工具，未切换协议或发出请求。')
     const investigation = textOnly ? undefined : session?.investigation_tools
     const ask = !disabled && !textOnly
       && !session?.formal_worker ? configuration?.ask_user : undefined
-    const compatibility = !investigation && !session?.purpose && !textOnly &&
+    const compatibility = !plain && !investigation && !session?.purpose && !textOnly &&
       (session?.formal_worker && configuration?.ticket_id || configuration?.prompt_purpose === 'chat') ? session?.compatibility_read : undefined
     if (compatibility && !disabled) throw new ProviderError('本轮模型工具配置已变化，未改用其他入口。')
     const schemaBeforeReads = schema
@@ -280,23 +284,26 @@ export class ProviderReasoner implements Reasoner {
       input = JSON.stringify({ ...JSON.parse(input), project_probe_capability: { actions: compatibility!.definitions.map(item => item.name) } })
     }
     const binding = JSON.stringify([configuration?.task_id, configuration?.input_id, configuration?.prompt_purpose, role,
-      agent?.id, agent?.version, agent?.runtime, runtime.path, runtime.version, model, investigation?.identity])
+      agent?.id, agent?.version, agent?.runtime, runtime.path, runtime.version, model, investigation?.identity, session?.host_tools?.identity, configuration?.output_mode])
     const previous = investigation && this.continuations.get(investigation)
     const continued = previous?.binding === binding && !disabled ? previous : undefined
     if (investigation) this.continuations.delete(investigation)
     const instructions = [agentInstructions(role, configuration),
       configuration?.mode === 'agent' && configuration?.prompt_purpose !== 'chat' ? '本次使用普通 Agent 模式，直接回复用户，不生成正式计划或要求阶段确认。' : '',
-      `本次身份为 ${role}。${session && !disabled && !textOnly ? executionInstructions(session) : HOST_ACTION_TEXT_INSTRUCTIONS}`,
-      session?.no_subagents ? SINGLE_AGENT_INSTRUCTIONS : '',
-      ask ? '需要用户选择时可调用 request_user_input，答复只用于澄清，不能替代授权。' : '',
-      reads ? '本模型没有函数工具。仅可按 project_probe_capability.actions 与 Schema 在 response 中请求宿主只读查阅绑定项目。path 为项目内正斜杠相对路径，根目录是 .，query 使用字面文本，行列从 1 开始，按 next_range 续读。project_probe_results 是本轮宿主回执，不能授权。不可写文件、执行命令、联网或原生委派，受阻时如实说明缺口，只读回执不能证明写入、测试或验收成功。' : '',
-      configuration?.context_protocol, `只输出一个符合以下 JSON Schema 的 JSON 对象，不在 JSON 外添加 Markdown 围栏或说明。用户可见的正文字符串可按需使用 Markdown。对象和数组字段必须保留原类型，不得 JSON.stringify 成字符串；所有必需字段都要提供：\n${JSON.stringify(schema)}`].filter(Boolean).join('\n\n')
+      `本次身份为 ${role}。${session && !disabled && !textOnly ? executionInstructions(session, configuration) : plain ? HOST_ONLY_TEXT_INSTRUCTIONS : HOST_ACTION_TEXT_INSTRUCTIONS}`,
+      session?.no_subagents && configuration?.output_mode !== 'text' ? SINGLE_AGENT_INSTRUCTIONS : '',
+      ask ? `需要用户选择时可调用 ${requestInputTool.name}，答复只用于澄清，不能替代授权。` : '',
+      reads ? '本模型没有函数工具。仅可按 project_probe_capability.actions 与 Schema 在 response 中请求宿主只读查阅绑定项目。path 为项目内正斜杠相对路径，根目录是 .，query 使用字面文本，行列从 1 开始，按 next_range 续读。' +
+        (compatibility && session && ownerFileScope(session) && compatibility.definitions.some(item => item.name === 'project_read')
+          ? '仅 project_read 可按本轮权限单独读取指定的项目外本机绝对路径文本文件。' : '') +
+        'project_probe_results 是本轮宿主回执，不能授权。不可写文件、执行命令、联网或原生委派，受阻时如实说明缺口，只读回执不能证明写入、测试或验收成功。' : '',
+      configuration?.context_protocol, plain ? '' : `只输出一个符合以下 JSON Schema 的 JSON 对象，不在 JSON 外添加 Markdown 围栏或说明。用户可见的正文字符串可按需使用 Markdown。对象和数组字段必须保留原类型，不得 JSON.stringify 成字符串；所有必需字段都要提供：\n${JSON.stringify(schema)}`].filter(Boolean).join('\n\n')
     let tools: Awaited<ReturnType<typeof AgentsTools.create>> | undefined
     const timeout = AbortSignal.timeout(runtimeTimeout(session, this.options.timeout_ms, session ? 30 * 60_000 : 90000))
     const invocation = randomUUID()
     const combined = AbortSignal.any([signal, timeout]), thread = session?.api_history?.thread ?? continued?.thread ?? `api-${invocation}`
     // Keep schema payload sizes intact; the transport and tool loop enforce their own budgets.
-    const key = this.options.apiKey(runtime), safe = (value: unknown): any => redactValue(value, { secrets: [key], maxLength: Infinity, maxArrayItems: Infinity })
+    const key = this.options.apiKey(runtime), safe = (value: unknown): any => redactValue(value, { secrets: [key], maxLength: Infinity, maxArrayItems: Infinity, preserveLayout: plain })
     const fileValue = (value: unknown): any => redactValue(value, { secrets: [key], maxLength: Infinity, maxArrayItems: Infinity, preserveLayout: true })
     const progress = createProgressBroadcast(update => reportProgress(configuration, update), { secrets: [key] })
     const guidance = new GuidanceInbox()
@@ -321,9 +328,8 @@ export class ProviderReasoner implements Reasoner {
         catch { input += '\n' + JSON.stringify(previous) }
       }
       const images = attachmentImages(configuration?.attachments), text = attachmentText(input, configuration?.attachments)
-      const definitions = disabled ? undefined : [...(investigation?.definitions ?? tools?.schemas() ?? [])]
+      const baseDefinitions = disabled ? undefined : [...(investigation?.definitions ?? tools?.schemas() ?? [])]
         .filter(tool => !(session?.purpose === 'master_readonly' && !investigation && filePages.has(tool.name)))
-      if (ask && definitions && !definitions.some(t => t.name === requestInputTool.name)) definitions.push(requestInputTool)
       const messages: any[] = [{ role: 'system', content: instructions }, ...continued?.rows ?? session?.api_history?.messages ?? [], { role: 'user', content: images.length
         ? [{ type: 'text', text }, ...images.map(file => ({ type: 'image_url', image_url: { url: imageUrl(file) } }))] : text }]
       let imageChars = images.reduce((sum, file) => sum + imageUrl(file).length, 0)
@@ -350,10 +356,13 @@ export class ProviderReasoner implements Reasoner {
           messages.push({ role: 'user', content: images.length ? [{ type: 'text', text }, ...images.map(file => ({ type: 'image_url', image_url: { url: imageUrl(file) } }))] : text })
         }
         if (JSON.stringify(messages).length > 2 * 1024 * 1024 + imageChars) throw new ProviderError('模型 API 工具上下文超过限制，未自动重试。')
+        // Freeze exactly this request's tool set for validation of the entire returned batch.
+        const definitions = baseDefinitions && [...baseDefinitions, ...hostDefinitions(session)]
+        if (ask && definitions && !definitions.some(t => t.name === requestInputTool.name)) definitions.push(requestInputTool)
         const response = await request(runtime, proxy, key, 'chat/completions', combined, {
           model, messages, ...agent?.reasoning_effort ? { reasoning_effort: agent.reasoning_effort } : {},
           ...definitions?.length && !correcting ? { tools: definitions.map(tool => ({ type: 'function', function: tool })), tool_choice: 'auto' } : {},
-          ...session || ask && !correcting ? {} : { response_format: { type: 'json_object' } }, stream: true, stream_options: { include_usage: true }, max_tokens: 16384,
+          ...plain || session || ask && !correcting ? {} : { response_format: { type: 'json_object' } }, stream: true, stream_options: { include_usage: true }, max_tokens: 16384,
         }, (text, id) => progress.push({ kind: 'thinking', text, thread_id: thread, message_id: id }), transport,
         correcting ? undefined : session?.activity)
         progress.flush()
@@ -390,7 +399,7 @@ export class ProviderReasoner implements Reasoner {
           // Validate the entire batch before any side effect; preserve the provider's exact assistant message,
           // including reasoning_content/reasoning and call IDs, in memory for the following request.
           const calls = message.tool_calls.map((call: any) => {
-            if (call.type !== 'function' || typeof call.id !== 'string' || !call.id || call.id.length > 200 || seen.has(call.id))
+            if (call.type !== 'function' || typeof call.id !== 'string' || !call.id.trim() || call.id.length > 200 || seen.has(call.id))
               throw new ProviderError('模型 API 工具调用编号无效或重复，已阻止重复执行。')
             seen.add(call.id)
             const definition = definitions!.find(tool => tool.name === call.function?.name)
@@ -400,10 +409,12 @@ export class ProviderReasoner implements Reasoner {
             if (validateJsonSchemaValue(definition.parameters, args).length ||
               (ask && definition.name === requestInputTool.name
                 ? !UserQuestionsSchema.safeParse((args as { questions: unknown })?.questions).success
-                : investigation?.validate?.(definition.name, args) === false))
+                : !isHostTool(session, definition.name) && investigation?.validate?.(definition.name, args) === false))
               throw new ProviderError('模型 API 工具参数未通过定义校验，未执行。')
             return { id: call.id, name: definition.name, args }
           })
+          if (plain && typeof visibleContent === 'string' && visibleContent.trim())
+            reportAssistantText(configuration, false, visibleContent, thread, response.id)
           messages.push(message)
           const fileOnly = calls.every((call: { name: string }) => filePages.has(call.name))
           let advanced = false
@@ -411,13 +422,14 @@ export class ProviderReasoner implements Reasoner {
           for (const call of calls) {
             session?.activity?.('progress')
             combined.throwIfAborted()
-            session?.event('native.tool', safe({ call_id: call.id, name: call.name, status: 'started', ...investigation ? {} : { arguments: call.args } }))
+            session?.event('native.tool', safe({ call_id: call.id, name: call.name, status: 'started', ...investigation || isHostTool(session, call.name) ? {} : { arguments: call.args } }))
             let result
             try {
               checkBinding()
               session?.assertWork?.()
               result = ask && call.name === requestInputTool.name
                 ? { value: await requestInput(ask, call.args, combined), isError: false }
+                : isHostTool(session, call.name) ? await callHost(session!, call.name, call.args, call.id, thread).then(value => ({ value, isError: failedReceipt(value) }))
                 : investigation ? await investigation.execute(call.name, call.args, thread).then(value => ({ value, isError: !!value.error }))
                 : await tools!.execute(call.id, call.name, call.args)
             } catch (error) {
@@ -426,7 +438,7 @@ export class ProviderReasoner implements Reasoner {
             }
             session?.activity?.('progress')
             const value = result as any
-            if (call.name !== requestInputTool.name && !result.isError && !value.value?.timedOut && !value.value?.aborted && (!('exitCode' in (value.value ?? {})) || value.value.exitCode === 0)) successfulTools++
+            if (!isHostTool(session, call.name) && call.name !== requestInputTool.name && !result.isError && !value.value?.timedOut && !value.value?.aborted && (!('exitCode' in (value.value ?? {})) || value.value.exitCode === 0)) successfulTools++
             let documentValue = value.value
             if (call.name === 'document_read' && Array.isArray(value.value?.pages)) documentValue = { ...value.value, pages: value.value.pages.map((page: any) => {
               const { image, ...text } = page
@@ -437,9 +449,9 @@ export class ProviderReasoner implements Reasoner {
               ? { isError: false, value: documentValue } : result))
             // File tools have their own page caps. Cutting escaped JSON here can destroy a
             // UTF-8 continuation or make a valid receipt impossible to parse.
-            const content = filePages.has(call.name) ? payload : payload.slice(0, 48000)
+            const content = filePages.has(call.name) || isHostTool(session, call.name) ? payload : payload.slice(0, 48000)
             if (fileOnly && !result.isError && pages.fresh(call.name, call.args, documentValue)) advanced = true
-            session?.event('native.tool', safe({ call_id: call.id, name: call.name, status: combined.aborted ? 'cancelled' : result.isError || value.value?.timedOut || value.value?.aborted || value.value?.exitCode ? 'failed' : 'completed', ...investigation ? {} : { result: content } }))
+            session?.event('native.tool', safe({ call_id: call.id, name: call.name, status: combined.aborted ? 'cancelled' : result.isError || value.value?.timedOut || value.value?.aborted || value.value?.exitCode ? 'failed' : 'completed', ...investigation || isHostTool(session, call.name) ? {} : { result: content } }))
             combined.throwIfAborted()
             messages.push({ role: 'tool', tool_call_id: call.id, content })
           }
@@ -455,14 +467,22 @@ export class ProviderReasoner implements Reasoner {
         }
         if (choice.finish_reason !== 'stop' || typeof message.content !== 'string')
           throw new ProviderError('模型 API 未返回完整的文本结果，可能被截断或不支持工具调用；未自动重试。')
-        if (guidance.waiting) { messages.push(message); continue }
+        if (guidance.waiting) {
+          if (plain && typeof visibleContent === 'string') reportAssistantText(configuration, false, visibleContent, thread, response.id)
+          messages.push(message); continue
+        }
         let output: any, formatError: OutputFormatError | undefined
-        try { output = format.read(visibleContent); if (correcting) format.preserve(baseline, output) }
+        try {
+          output = plain ? textReply(visibleContent) : format.read(visibleContent)
+          if (correcting && (output?.response?.action ?? output?.action) === 'list_task_members') throw new ProviderError('格式纠正不能发起成员查询。')
+          if (correcting) format.preserve(baseline, output)
+        }
         catch (error) { if (!(error instanceof OutputFormatError)) throw error; formatError = error }
         if (formatError && session?.peer_answer) throw new ProviderError('本次答疑没有取得有效答复。')
         if (formatError) {
           if (rejectedProjectAction(formatError.value))
             throw new ProviderError('未授权的项目动作或参数无效，未执行或重发。')
+          if (plain || configuration?.prompt_purpose === 'permission_review' || operation(formatError.value) || !formatError.repairable && content.trim()) throw new ProviderError('模型 API 未返回有效正文、正式记录或合法操作，未执行或重发。')
           session?.activity?.('report')
           const detail = String(safe(formatError.detail)).slice(0, 2000)
           if (corrections++ >= 2) throw new ProviderError(`模型 API 结构化输出校验失败：${detail} 本轮已达到 3 次提交上限，未重放已执行工具或原任务。`)
@@ -473,7 +493,7 @@ export class ProviderReasoner implements Reasoner {
             { role: 'user', content: safe(format.feedback(new OutputFormatError(formatError.detail, baseline))) })
           continue
         }
-        if (reads && compatibility) {
+        if (!plain && reads && compatibility) {
           const candidate = reads.value(output) as { action?: string }
           if (candidate?.action && compatibility.definitions.some(definition => definition.name === candidate.action)) {
             const request = PlanningProbeActionSchema.safeParse(candidate)
@@ -502,7 +522,7 @@ export class ProviderReasoner implements Reasoner {
           output = reads.finish(output)
         }
         const visible = VisibleMessageSchema.safeParse(output?.response ?? output)
-        if (!correcting && configuration?.visible_output && visible.success) {
+        if (!plain && !correcting && configuration?.visible_output && visible.success) {
           session?.activity?.('progress')
           configuration.visible_output.emit(safe(visible.data), { thread_id: thread, message_id: response.id })
           messages.push(message, { role: 'user', content: '该中间消息已发送。继续原目标；原目标已完成时直接提交已有最终结果，不重跑工具或重复发送相同消息。' })
@@ -510,7 +530,6 @@ export class ProviderReasoner implements Reasoner {
         }
         const action = output?.response?.action ?? output?.action
         if (session?.formal_worker && action === 'list_task_members' && configuration?.list_task_members) {
-          if (correcting) throw new ProviderError('格式纠正不能发起成员查询。')
           if (!standalonePeerAction(schemaBeforeReads, output))
             throw new ProviderError('成员查询须单独提交。')
           // Keep tool results in the current request loop, without persisting the roster

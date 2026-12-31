@@ -121,6 +121,36 @@ it.each(['agents', 'dsh'] as const)('keeps %s master tools readonly and grants o
   expect(await tools.execute('read-other', 'read', { file_path: sibling })).toMatchObject({ isError: true })
   expect(await tools.execute('write-input', 'write', { file_path: input, content: 'changed' })).toMatchObject({ isError: true })
 })
+it('waits for a guarded input before exposing a requested path in a text session', async () => {
+  const { project } = fixture(), h = clusterHost(); cleanup.push(() => h.close())
+  const files = h.store.cluster.attachments
+  const id = h.engine.createTaskGroup({ title: '原件', goal: '读', project_id: 'fixture-project' },
+    { actor: 'local-owner', idempotency_key: crypto.randomUUID() }).task.id
+  const ref = await files.receive('data.txt', (async function* () { yield Buffer.from('x=0') })(), 'local-owner', crypto.randomUUID())
+  files.bind([ref.id], id, 'local-owner')
+  const original = files.nativePath(ref.id, id, 'local-owner')
+  let calls = 0
+  const adapter = attachmentReasoner(h.store, id, 'local-owner', 'original-text', {
+    async run(_role, input, schema, _signal, _config, bound) {
+      expect(schema.type).toBe('string')
+      if (++calls === 1) {
+        expect(input).not.toContain('data.txt')
+        const receipt = await bound!.host_tools!.execute('agents_read_attachments', { attachment_ids: [ref.id] }, 'read', 'one')
+        expect(receipt).toMatchObject({ state: 'submitted', content_available: false })
+        expect(receipt).not.toHaveProperty('path')
+      } else {
+        expect(bound!.read_paths).toContain(original)
+        if (process.platform === 'win32') expect(() => writeFileSync(original, 'must be denied')).toThrow()
+      }
+      return { thread_id: 'one', turn_id: String(calls), output: calls === 1 ? '等待原件' : '已收到原件路径。' }
+    },
+  })
+  const result = await adapter.run('orchestrator', '{}', { type: 'string' }, signal(),
+    { agent: { runtime: 'codex_app_server' }, attachments: [], output_mode: 'text' } as any, session(project))
+  expect(calls).toBe(2)
+  expect(result.output).toBe('已收到原件路径。')
+})
+
 it('hands a large original to native tools without extraction and sends only three fresh small images once', async () => {
   const { project } = fixture(), h = clusterHost(); cleanup.push(() => h.close())
   const task = h.engine.createTaskGroup({ title: '路径原件', goal: '按需读取', project_id: 'fixture-project' }, { actor: 'local-owner', idempotency_key: crypto.randomUUID() })

@@ -12,8 +12,9 @@ import { appendMemory } from './memory-store.ts'
 import { MASTER_MEMORY_SCOPE, nativeHistory } from './memory-model.ts'
 import { saveConversationMessage } from './conversation-store.ts'
 import { createVisibleRun, updateOutputReceipt } from './assistant-messages.ts'
-import { visibleReasoner, VISIBLE_OUTPUT_PROTOCOL } from '../executor/adapters/visible-output.ts'
+import { visibleReasoner, VisibleMessageSchema, VISIBLE_OUTPUT_PROTOCOL } from '../executor/adapters/visible-output.ts'
 import { NATIVE_INTERMEDIATE_INSTRUCTIONS } from '../executor/adapters/native-session.ts'
+import { hostRules } from './host-rules.ts'
 
 export interface SteeringTarget {
   id: string; agent_id: string; label: string; runtime: RuntimeId; ticket_id?: string; assignment_id?: string
@@ -21,6 +22,8 @@ export interface SteeringTarget {
   thread_id?: string; turn_id?: string; available: boolean; reason: string
   delivery?: LiveTurn['delivery']
   capabilities?: Reasoner['capabilities']
+  /** No explicit-message protocol was offered. Missing a structured reply is never grounds to resend. */
+  plain_text?: true
 }
 export interface SteeringInput { target_id: string; text: string; attachment_ids?: string[] }
 export interface SteeringReceipt {
@@ -78,7 +81,9 @@ export class TaskSteering {
   }
   async run(taskId: string, recipient: Omit<SteeringTarget, 'id' | 'available' | 'reason'>, validate: () => void,
     adapter: Reasoner, args: Parameters<Reasoner['run']>): ReturnType<Reasoner['run']> {
+    const plain = args[4]?.output_mode === 'text'
     const target: SteeringTarget = { ...recipient, id: `${this.host}:${randomUUID()}`, capabilities: adapter.capabilities, available: false,
+      ...(plain && adapter.capabilities?.intermediate !== 'native' && { plain_text: true }),
       reason: adapter.supportsSteering ? '活动轮次正在启动。' : '此运行时尚未验证运行中引导能力。' }
     const root = args[4]?.input_id ?? recipient.assignment_id ?? randomUUID()
     const { ticket_id, assignment_id, step_id, step_index, step_title, attempt } = recipient
@@ -100,14 +105,13 @@ export class TaskSteering {
       // Native event streams own the turn. Never extend their output schema or prompt with a second message protocol.
       const native = target.capabilities?.intermediate === 'native'
       let input = args[1]
-      const configuration = args[4] && { ...args[4], input_id: root, visible_output: native ? undefined : output.context }
-      if (native) {
-        if (args[5] && configuration) configuration.context_protocol = [configuration.context_protocol, NATIVE_INTERMEDIATE_INSTRUCTIONS].filter(Boolean).join('\n')
-      } else {
+      const configuration = args[4] && { ...args[4], input_id: root, visible_output: native || plain ? undefined : output.context }
+      if (!plain && !native) {
         try { input = JSON.stringify({ ...JSON.parse(input), input_id: root }) } catch { input += '\ninput_id: ' + root }
-        if (configuration) configuration.context_protocol = [configuration.context_protocol, VISIBLE_OUTPUT_PROTOCOL].filter(Boolean).join('\n')
       }
-      return await (native ? adapter : visibleReasoner(adapter)).run(args[0], input, args[2], args[3], configuration, args[5], turn => {
+      if (!plain && configuration && (!native || args[5])) configuration.context_protocol = hostRules(
+        ['context', configuration.context_protocol], ['intermediate', native ? NATIVE_INTERMEDIATE_INSTRUCTIONS : VISIBLE_OUTPUT_PROTOCOL])
+      return await (native || plain ? adapter : visibleReasoner(adapter)).run(args[0], input, args[2], args[3], configuration, args[5], turn => {
         // An adapter may start another turn for an attachment batch. Never retarget an old UI handle.
         if (turn && published && (!entry.turn || entry.turn.thread_id !== turn.thread_id || entry.turn.turn_id !== turn.turn_id)) {
           this.active.delete(target.id)
@@ -143,7 +147,8 @@ export class TaskSteering {
       const receipt = this.store.get<SteeringReceipt>(key)!
       receipts.set(receipt.id, receipt)
     }
-    return { targets, receipts: [...receipts.values()].map(receipt => this.recover(receipt)) }
+    // A status query must never write a terminal event, even when another host is observing.
+    return { targets, receipts: [...receipts.values()].map(receipt => this.project(receipt)) }
   }
   private record(receipt: SteeringReceipt): SteeringReceipt {
     const now = new Date().toISOString()
@@ -186,9 +191,13 @@ export class TaskSteering {
       return receipt
     })
   }
-  private recover(receipt: SteeringReceipt): SteeringReceipt {
+  private project(receipt: SteeringReceipt): SteeringReceipt {
     if (!['pending', 'queued'].includes(receipt.state) || this.sending.has(receipt.id) || this.confirming.has(receipt.id)) return receipt
-    return this.record({ ...receipt, state: 'unknown', code: 'host_restarted', message: '宿主重启或发送过程已中断，接收结果未知；没有自动重发。' })
+    return { ...receipt, state: 'unknown', code: 'host_restarted', message: '宿主重启或发送过程已中断，接收结果未知；没有自动重发。' }
+  }
+  private recover(receipt: SteeringReceipt): SteeringReceipt {
+    const current = this.project(receipt)
+    return current === receipt ? receipt : this.record(current)
   }
   async send(taskId: string, input: unknown, identity: CommandIdentity): Promise<SteeringReceipt> {
     const task = this.owned(taskId, identity.actor), body = INPUT.parse(input)
@@ -237,16 +246,20 @@ export class TaskSteering {
     receipt.parent_input_id = entry!.output.context.input_id
     entry!.output.register(receipt.input_id)
     if (body.attachment_ids?.length) receipt.attachment_ids = body.attachment_ids
-    // Persist before writing to stdin. Never put steering into the retrying Effects queue.
-    this.record(receipt)
-    const promise = this.deliver(receipt, entry!.turn!)
-    this.sending.set(receipt.id, promise)
-    try { return await promise } finally { this.sending.delete(receipt.id) }
+    // Publish ownership before any observer or adapter can synchronously query or replay it.
+    // The durable pending record must still precede the first write to stdin.
+    const send = Promise.withResolvers<SteeringReceipt>()
+    this.sending.set(receipt.id, send.promise)
+    try {
+      this.record(receipt)
+      send.resolve(this.deliver(receipt, entry!.turn!))
+    } catch (error) { send.reject(error) }
+    try { return await send.promise } finally { this.sending.delete(receipt.id) }
   }
   private async deliver(receipt: SteeringReceipt, turn: LiveTurn): Promise<SteeringReceipt> {
     let result: Awaited<ReturnType<LiveTurn['steer']>>
     const native = receipt.target.capabilities?.intermediate === 'native'
-    const text = !native && receipt.input_id ? `${receipt.text}\n[AGENTS input_id=${receipt.input_id}; parent_input_id=${receipt.parent_input_id}]\n独立短答请用emit_user_message明确关联本条input_id；答完本条后继续未完成的原任务。` : receipt.text
+    const text = !native && !receipt.target.plain_text && receipt.input_id ? `${receipt.text}\n[AGENTS input_id=${receipt.input_id}; parent_input_id=${receipt.parent_input_id}]\n独立短答请用${VisibleMessageSchema.shape.action.value}明确关联本条input_id；答完本条后继续未完成的原任务。` : receipt.text
     try {
       const files = receipt.attachment_ids?.length ? this.store.cluster.attachments.selected(receipt.attachment_ids, this.attachmentScope(receipt.task_id), receipt.actor) : undefined
       result = await turn.steer(text, files, { input_id: receipt.input_id, original: receipt.text })

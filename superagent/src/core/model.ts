@@ -248,7 +248,7 @@ export interface Assignment {
   resumeReviewToken?: string
   /** Editor checkpoints never replace registered artifacts or count as independent checks. */
   workingVersions?: import('../cluster/working-version.ts').WorkingVersion[]
-  /** The producer attempt selected from an actual failing artifact or a confirmed step revision. */
+  /** Host-selected source for a repair, approved revision or same-handoff verifier turn. */
   resumeSourceId?: string
   /** Previous, provably unsent load of a missing native session. Set only by an explicit owner resume. */
   freshAfter?: string
@@ -256,6 +256,10 @@ export interface Assignment {
   replacedThread?: string
   native?: { runtime: import('../cluster/model.ts').RuntimeId; configuration_hash: string; state: 'starting' | 'running' | 'completed' | 'failed' | 'interrupted' | 'stopped';
     execution?: { plan_id: string; envelope_id: string; grant_id: string; visibility: string; effective_plan?: string }
+    /** Host-proven private tree for this assignment. Never use a worker-supplied path. */
+    workspace?: { id: string; projectRootId: string }
+    /** A direct verifier also needs to detect a different project at the same path. */
+    verificationRootId?: string
     exit_unknown?: true
     late_receipt?: { at: string; thread_id: string; turn_id: string; state?: string; summary?: string }
     resumption?: import('../cluster/model.ts').NativeResumption;

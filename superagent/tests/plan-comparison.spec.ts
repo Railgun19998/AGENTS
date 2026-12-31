@@ -52,6 +52,13 @@ it('compares the effective envelopes and falls back to plan scopes when no envel
   expect(comparePlans({ ...next, execution: candidate }, { ...prior, execution: envelope }).scope).toEqual(result.scope)
 })
 
+it('explains a change of isolation backend even when the logical project directory stays the same', () => {
+  const base = { ...envelope, workspace_mode: 'isolated' as const }
+  const result = comparePlans(plan, prior, { ...base, workspace_access: 'worktree', workspace_policy: 'private-git-policy' },
+    { ...base, workspace_access: 'copy' })
+  expect(result.scope).toEqual([{ key: 'workspace_access', label: '工作区权限', before: 'copy', after: 'worktree' }])
+})
+
 it('retains the raw gate, history and write scope data for comparison, including explicit no-write', () => {
   const before = step('A', { acceptance_items: [{ id: 'device', outcome: '验收' }] })
   const after = step('A', {

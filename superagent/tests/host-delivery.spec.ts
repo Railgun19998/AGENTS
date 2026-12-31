@@ -69,7 +69,9 @@ it('23 offers a scoped decision to the master when a non-required candidate chan
       excluded: [{ artifact_id: h.b, reason: expect.any(String) }] })
     const detail = h.engine.taskGroup(h.id, h.task.owner)
     expect(detail.delivery!.manifest?.artifact_ids, JSON.stringify(detail.events.slice(-2))).toEqual([h.a])
-    expect(detail.delivery!.manifest?.master_decision?.explanation).toContain('b.txt')
+    expect(detail.delivery!.manifest?.host_notes?.join(' ')).toContain('b.txt')
+    expect(detail.delivery!.manifest?.master_decision?.explanation).toBe('交付合格文件，列明未选项')
+    expect(detail.events.findLast(e => e.type === 'conversation.replied')?.data.reply).toBe('交付合格文件，列明未选项')
   } finally { controller.close() }
 })
 
@@ -85,12 +87,22 @@ it('23 permits a verified selection of extra outputs only when the decision name
   })
   const manifest = decide([a]).delivery!.manifest!
   expect(manifest.artifact_ids).toEqual([a])
-  expect(manifest.master_decision?.explanation).toContain('b.txt')
+  expect(manifest.host_notes?.join(' ')).toContain('b.txt')
+  expect(manifest.master_decision?.explanation).toBe('仅选择符合范围的成果')
 })
 
-it.each(['required','joint','incident'] as const)('23 never evades a %s obligation by shrinking scope', async mode => {
+it.each(['required','joint'] as const)('23 never evades a %s obligation by shrinking scope', async mode => {
   const { a, decide } = await setup(mode)
-  expect(() => decide([a])).toThrow(mode === 'incident' ? /复核/ : /必交|联合/)
+  expect(() => decide([a])).toThrow(/必交|联合/)
+})
+
+it('23 keeps the unreviewed incident visible even when only the required file is selected', async () => {
+  const { a, decide } = await setup('incident')
+  const detail = decide([a])
+  expect(detail.delivery?.manifest?.artifact_ids).toEqual([a])
+  expect(detail.delivery?.manifest?.host_notes).toEqual(expect.arrayContaining([
+    expect.stringContaining('文件变化待复核'), expect.stringContaining('b.txt')]))
+  expect(detail.delivery?.unresolved_incident_ids).toHaveLength(1)
 })
 
 it('24 computes the combined limit before confirming a revision and repeats it on exact handoff versions', async () => {
@@ -177,7 +189,9 @@ it.each(['exact', 'legacy', 'pre-round', 'unlinked', 'stale', 'duplicate', 'fore
   const incidentIds = start.delivery!.incidents!.map(i => i.id)
   expect(incidentIds).toHaveLength(changes)
   expect(start.delivery!.unresolved_incident_ids).toEqual(incidentIds)
-  expect(() => decideDelivery(h, id, 'deliver_with_issues')).toThrow(/复核/)
+  const initial = h.engine.decisionOptions(id, 'local-owner').preflight
+  expect(initial.deliver_with_issues.available).toBe(true)
+  expect(initial.warnings?.join(' ')).toContain(changes + ' 条文件变化待复核')
   expect(h.engine.canVerify(id)).toBe(false)
   const identity = deliveryIdentity(), inspect = () => h.engine.reworkSteps(id,
     [{ step_id: 'check', instruction: '独立核对补验所留异常，禁止重放操作' }], identity)
@@ -206,7 +220,7 @@ it.each(['exact', 'legacy', 'pre-round', 'unlinked', 'stale', 'duplicate', 'fore
   expect(first.task.automation?.[first.plan!.hash]?.reworks).toBe(1)
   if (mode === 'batch') {
     expect(first.delivery?.unresolved_incident_ids).toEqual(incidentIds.slice(1))
-    expect(() => decideDelivery(h, id, 'deliver_with_issues')).toThrow(/复核/)
+    expect(h.engine.decisionOptions(id, 'local-owner').preflight.warnings?.join(' ')).toContain((changes - 1) + ' 条文件变化待复核')
     h.engine.reworkSteps(id, [{ step_id: 'check', instruction: '核对剩余异常' }], deliveryIdentity())
     await h.effects.idle()
     expect(observations).toEqual([[], [], incidentIds, incidentIds.slice(1)])
@@ -217,12 +231,20 @@ it.each(['exact', 'legacy', 'pre-round', 'unlinked', 'stale', 'duplicate', 'fore
   expect(h.engine.canVerify(id)).toBe(false)
   if (mode === 'foreign' || mode === 'duplicate' || mode === 'no-tools' || mode === 'empty') {
     expect(done.delivery?.unresolved_incident_ids).toEqual([incident.id])
-    expect(() => decideDelivery(h, id, 'deliver_with_issues')).toThrow()
+    if (mode === 'foreign' || mode === 'duplicate') {
+      // Rejected reports leave an unfinished work item, not just a disputed finding.
+      expect(() => decideDelivery(h, id, 'deliver_with_issues')).toThrow('工单尚未确认完成')
+      expect(detail().delivery?.manifest).toBeUndefined()
+      return
+    }
     if (mode === 'empty') {
       expect(() => h.engine.reworkSteps(id, [{ step_id: 'check', instruction: '重复请求' }], deliveryIdentity())).toThrow()
       await h.effects.idle()
       expect(observations).toHaveLength(3)
     }
+    const delivered = decideDelivery(h, id, 'deliver_with_issues')
+    expect(delivered.delivery?.manifest?.host_notes?.join(' ')).toContain('文件变化待复核')
+    expect(delivered.delivery?.unresolved_incident_ids).toEqual([incident.id])
     return
   }
   expect(done.delivery?.unresolved_incident_ids).toEqual([])

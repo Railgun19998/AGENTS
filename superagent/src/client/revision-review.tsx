@@ -1,5 +1,6 @@
 import { useMemo, useState, type ReactNode } from 'react'
 import { roleName } from '../cluster/configuration-model.ts'
+import { DIRECT_LOCATION, executionInputs, executionLocation } from '../cluster/resource-model.ts'
 import { acceptanceText, writePaths, type AcceptanceItem, type ExecutionEnvelope, type ExecutionScope,
   type HistoryReference, type PlanRevision, type ProjectEnvironment } from '../cluster/model.ts'
 import { permissionLabel } from '../cluster/workflow-permissions.ts'
@@ -7,12 +8,19 @@ import { bindingText, comparePlans, type FieldChange, type ItemChange } from './
 import { PlanText, StepAcceptance, StepFiles, StepHeading, StepMeta } from './plan-step-details.tsx'
 import { projectEnvironmentLabel } from './project-environment.tsx'
 
+
 function stepName(plan: PlanRevision, id: string) {
   const index = plan.steps.findIndex(step => step.id === id)
   return index < 0 ? id : '#' + (index + 1) + ' ' + plan.steps[index]!.title
 }
 
 function valueText(key: string, value: unknown, plan: PlanRevision): string {
+  if (key === 'workspace_mode') return value === 'isolated' ? '独立工作区' : '项目原目录'
+  if (key === 'workspace_git_native') return value ? 'Git 原生检出与合并' : '不使用原生检出与合并'
+  if (key === 'workspace_inputs' && value == null) return '未单独声明输入'
+  if (key === 'workspace_access' && value === 'direct') return DIRECT_LOCATION
+  if (key === 'workspace_access') return value === 'worktree' ? 'Git Worktree 独立工作树，宿主管理 Git 与写回' :
+    value === 'copy' ? '历史隔离文件副本，授权已失效' : '按原授权范围'
   if (value == null) return '未设定'
   // A binding can contain private agent instructions. Never serialize the whole configuration.
   if (key === 'binding') return bindingText(value)
@@ -119,7 +127,7 @@ function ScopeChanges({ fields, plan, prior }: Versions & { fields: FieldChange[
       const a = writeSummary(new Set(before as string[])), b = writeSummary(new Set(after as string[]))
       return a === b ? '写入路径已变化' : a + ' → ' + b
     }
-    if (key === 'tools' || key === 'network_access' || key === 'permission_mode' || key === 'max_workers') {
+    if (key === 'tools' || key === 'permission_mode' || key === 'max_workers') {
       const old = valueText(key, before, prior), next = valueText(key, after, plan)
       return label + ' ' + old + ' → ' + next
     }
@@ -137,9 +145,15 @@ export function RevisionReview({ plan, prior, envelope, previous, permissionMode
   const { business, scope, items, change } = useMemo(() =>
     comparePlans(plan, prior, envelope, previous), [plan, prior, envelope, previous])
   const current = envelope ?? plan.execution
+  const original = previous ?? prior.execution
+  const location = current && executionLocation(current, plan.steps)
   const before = writeSet(prior, previous), after = writeSet(plan, envelope)
   const writeChange = before.size !== after.size || [...after].some(path => !before.has(path))
-  const ranges = writeChange ? [...scope, { key: 'write_paths', label: '有效写入范围', before: [...before], after: [...after] }] : scope
+  const ranges = scope.filter(field => field.key !== 'network_access').map(field => field.key === 'workspace_inputs' ? {
+    ...field, before: original?.workspace_mode && executionInputs(original), after: current?.workspace_mode && executionInputs(current),
+  } : field)
+  if (writeChange) ranges.push({ key: 'write_paths', label: '有效写入范围', before: [...before], after: [...after] })
+  const network = scope.find(field => field.key === 'network_access')
   const groups: ItemChange['kind'][] = change ? ['修改', '新增', '复验', '保留', '取消'] : ['调整', '新增', '取消', '未变']
   for (const { kind } of items) if (!groups.includes(kind)) groups.push(kind)
   const [selected, setSelected] = useState<ItemChange['kind']>()
@@ -149,15 +163,23 @@ export function RevisionReview({ plan, prior, envelope, previous, permissionMode
     <div className="fc-revision-intro">
       <strong>与 v{prior.revision} 相比{change && ' · 修订原因'}</strong>
       {change && <PlanText text={change.reason} label="修订原因" />}
+      {plan.workspace_choice && plan.workspace_feedback && <>
+        <strong>冲突处理意见 · 依据 {plan.workspace_choice.slice(0, 12)}</strong>
+        {plan.workspace_paths?.length && <p>{plan.workspace_paths.join('、')}</p>}
+        <PlanText text={plan.workspace_feedback} label="冲突处理意见" />
+      </>}
       <FieldDetails fields={business} prior={prior} plan={plan} label="计划内容变更" />
     </div>
     {!!removals?.length && <div className="fc-revision-warning"><strong>移除或降为可后补的必要验收条件</strong> · {removals.join('、')}</div>}
     {current && <details className="fc-revision-scope">
       <summary><strong>执行范围</strong>
-        <span>{permissionLabel(current.permission_mode ?? permissionMode)} · {writeSummary(after)} · {current.network_access ? '允许工具联网' : '工具禁网'} · 计划批准上限 {current.max_workers}</span>
+        <span>{permissionLabel(current.permission_mode ?? permissionMode)} · {writeSummary(after)} · 计划批准上限 {current.max_workers}</span>
+        {location && <span>{location}</span>}
       </summary>
       {scopeDetails}
     </details>}
+    {network && <FieldTable fields={[{ ...network, label: network.after ? '新版本恢复默认联网' : '新版本限制联网' }]}
+      prior={prior} plan={plan} label="工具联网变更" />}
     <ScopeChanges fields={ranges} plan={plan} prior={prior} />
     {!!change?.links?.length && <div className="fc-revision-links">{change.links.map((link, index) =>
       <div key={index}><strong>{!link.to.length ? '取消' : link.from.length > 1 ? '合并' : link.to.length > 1 ? '拆分' : '替换'}</strong>

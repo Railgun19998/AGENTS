@@ -42,6 +42,7 @@ function setup(scenario = 'ok', purpose = config.prompt_purpose) {
   const overBudget = ['too-long', 'failed-location', 'denied-completion', 'no-final'].includes(scenario)
   const length = overBudget ? 24001 : scenario.startsWith('parallel-limit') ? 16000 : 0
   writeFileSync(join(directory, 'entry.txt'), length ? 'HEADER\n' + '文'.repeat(length) : 'HEADER\nPRIVATE-LINE-27\nFOOTER')
+  if (scenario.startsWith('owner-review')) writeFileSync(join(directory, 'init-dev-signing.ps1'), '$storePassword = $random\n"storePassword=$storePassword"')
   if (scenario === 'dynamic-python' || scenario === 'mixed-python') {
     writeFileSync(join(directory, 'request.py'), [
       'import os', 'token = os.getenv("MODEL_TOKEN", "")', 'headers = {"Authorization": "Bearer " + token}',
@@ -79,6 +80,12 @@ function setup(scenario = 'ok', purpose = config.prompt_purpose) {
   if (scenario === 'long-line') writeFileSync(join(directory, 'entry.txt'), 'header\n' + '🌍文'.repeat(335000) + 'LAST-MARKER')
   const prefix = scenario === 'boundary-secret' ? 'a'.repeat(262144 - 6) : ''
   writeFileSync(join(directory, 'notes.txt'), prefix + 'CONFIDENTIAL-MARKER\nordinary second line')
+  if (scenario.startsWith('local-read-plan-')) {
+    mkdirSync(join(directory, 'build'))
+    writeFileSync(join(directory, 'build', 'blocked.txt'), 'Build\nOFF-LIMITS')
+    writeFileSync(join(directory, 'second.txt'), 'CONFIDENTIAL-MARKER\nsecond')
+    writeFileSync(join(directory, 'guide.txt'), 'Guide\nGUIDE-MARKER')
+  }
   writeFileSync(join(root, 'outside.txt'), 'OUTSIDE\nOFF-LIMITS')
   if (scenario === 'hardlink') linkSync(join(root, 'outside.txt'), join(directory, 'alias.txt'))
   if (scenario === 'linked') symlinkSync(root, join(directory, 'linked'), 'junction')
@@ -125,7 +132,7 @@ function setup(scenario = 'ok', purpose = config.prompt_purpose) {
     expect(JSON.stringify(events)).not.toMatch(/request\.py|bytes\.txt|gone\.txt|MODEL_TOKEN|blocked-example|JF_P7_PASSWORD|GUIDE-MARKER|token_urlsafe/)
     expect(JSON.stringify(events)).not.toMatch(/PRIVATE-LINE-27|CONFIDENTIAL-MARKER|OFF-LIMITS|教材教材|文{20}|entry\.txt|guide\.txt|chapter-[ab]\.txt|notes\.txt|outside\.txt|rawInput|rawOutput|locations|agy-plan-/)
   }
-  return { root, scope, probe, run, route, session, tools, permission, events, privateEvents, evidence, prompts, options, current }
+  return { root, scope, probe, run, route, session, tools, permission, events, privateEvents, evidence, prompts, options, current, abort }
 }
 
 native('selects a single native read entry and never publishes or executes the four host file functions', async () => {
@@ -403,6 +410,34 @@ native('preserves the independent 256-call protocol limit', () => {
   } finally { reader.close() }
 })
 
+native.each([
+  ['binary', 'bytes.txt', 'format', true],
+  ['hardlink', 'alias.txt', 'file', true],
+  ['ok', '.env', 'excluded', true],
+  ['ok', '../outside.txt', 'scope', false],
+] as const)('keeps the file boundary after an earlier sensitive refusal (%s, %s)', (scenario, file, kind, local) => {
+  const h = setup(scenario)
+  const reader = agyPlanningReads(h.session, new AbortController().signal)!
+  const frames = ['entry.txt', 'notes.txt', file, 'other.txt'].map((name, i) => ({
+    sessionUpdate: 'tool_call', name: 'read_file', kind: 'read', toolCallId: String(i), status: 'pending',
+    rawInput: { Path: join(h.scope.directory, name), StartLine: 2, EndLine: 2 },
+  }))
+  try {
+    for (const frame of frames) reader.frame(frame)
+    for (const frame of frames.slice(0, 3)) {
+      const accepted = reader.permit(frame)
+      expect(accepted).toBe(frame.toolCallId === '0')
+      reader.frame({ ...frame, sessionUpdate: 'tool_call_update', status: accepted ? 'completed' : 'failed',
+        rawOutput: accepted ? 'PRIVATE-LINE-27' : undefined })
+    }
+    expect(reader.denial('2')?.kind).toBe(kind)
+    expect(reader.independent('3')).toBe(local)
+    reader.frame({ ...frames[3], sessionUpdate: 'tool_call_update', status: 'cancelled' })
+    expect(reader.summary()?.canFinishPlan).toBe(local)
+    expect(h.evidence.merge().map(e => e.source)).toEqual(['entry.txt#2'])
+  } finally { reader.close() }
+})
+
 native('reports an unknown failure without native strings and refuses new grants in that batch', () => {
   const h = setup(), path = join(h.scope.directory, 'entry.txt')
   const nativeRead = vi.fn(() => { throw new Error('PRIVATE-LINE-27 ' + path) })
@@ -462,6 +497,152 @@ native('allows only the native read for a verified Python header and checks its 
   h.privateEvents()
 }, 16000)
 
+native.each(['approve', 'reject', 'unavailable', 'revoke', 'disable'] as const)(
+  'waits for the exact owner decision before answering a pinned AGY permission (%s)', async decision => {
+    const h = setup('owner-review')
+    const gate = Promise.withResolvers<'approve' | 'reject'>()
+    const review = vi.fn<NonNullable<NativeSession['review_read']>>(() => gate.promise)
+    h.session.review_read = review
+    const pending = h.run()
+    await vi.waitFor(() => expect(review).toHaveBeenCalledTimes(1), { timeout: 8000 })
+    expect(review.mock.calls[0]?.[0]).toEqual({ path: 'init-dev-signing.ps1', first: 2, last: 2 })
+    expect(h.permission()).toBeUndefined()
+    expect(h.tools.receipts?.()).toHaveLength(0)
+    if (decision === 'revoke') h.session.review_read = undefined
+    if (decision === 'disable') {
+      // A stale response cannot revive a policy removed during this invocation.
+      vi.stubEnv('CLUSTER_INVESTIGATION_TOOLS', '0')
+    }
+    if (decision === 'unavailable') gate.reject(new Error('review expired'))
+    else gate.resolve(decision === 'reject' ? 'reject' : 'approve')
+    if (decision === 'approve') {
+      expect((await pending).output).toContain('read-completed')
+      expect(h.permission()).toBe('once')
+      expect(h.tools.receipts?.()).toHaveLength(1)
+      expect(h.events.find(e => e.type === 'permission.approved')?.data.decision_source).toBe('owner')
+    } else {
+      await expect(pending).rejects.toThrow(decision === 'reject' ? /用户明确拒绝/ : /没有用户拒绝记录|授权|校验/)
+      expect(h.permission()).toBe('reject')
+      expect(h.tools.receipts?.()).toHaveLength(0)
+      const denied = h.events.find(e => e.type === 'permission.rejected')?.data
+      expect(denied?.read_reason).toBe(decision === 'reject' ? 'user_rejected' : decision === 'unavailable' ? 'review_unavailable' : 'authorization')
+    }
+    expect(h.prompts()).toHaveLength(1)
+    expect(JSON.stringify(h.events)).not.toMatch(/init-dev-signing|storePassword|\$random/)
+    h.privateEvents()
+  }, 16000)
+
+native('cancels an open read card and ignores a late grant after the invocation stops', async () => {
+  const h = setup('owner-review')
+  const gate = Promise.withResolvers<'approve' | 'reject'>()
+  const review = vi.fn<NonNullable<NativeSession['review_read']>>(() => gate.promise)
+  h.session.review_read = review
+  const pending = h.run()
+  await vi.waitFor(() => expect(review).toHaveBeenCalledTimes(1), { timeout: 8000 })
+  const lifetime = review.mock.calls[0]![1]
+  expect(lifetime.aborted).toBe(false)
+  h.abort.abort()
+  expect(lifetime.aborted).toBe(true)
+  gate.resolve('approve')
+  await expect(pending).rejects.toThrow(/取消|abort/i)
+  expect(h.permission()).toBeUndefined()
+  expect(h.tools.receipts?.()).toHaveLength(0)
+  expect(h.events.some(e => e.type === 'permission.approved')).toBe(false)
+  h.privateEvents()
+}, 16000)
+
+native.each(['before', 'during'] as const)('keeps an independent read review live if a sibling is missing %s review', async order => {
+  const h = setup('owner-review-batch-' + order)
+  const gate = Promise.withResolvers<'approve' | 'reject'>()
+  const review = vi.fn<NonNullable<NativeSession['review_read']>>(() => gate.promise)
+  h.session.review_read = review
+  const pending = h.run().catch(error => error as Error)
+  await vi.waitFor(() => {
+    expect(review).toHaveBeenCalledTimes(1)
+    expect(h.events.some(e => e.data.read_reason === 'missing')).toBe(true)
+  }, { timeout: 8000 })
+  // A premature reject_once aborts outstanding permissions in the real client.
+  await new Promise(resolve => setTimeout(resolve, 750))
+  expect(h.permission(2)).toBeUndefined()
+  expect(h.permission()).toBeUndefined()
+  gate.resolve(order === 'before' ? 'approve' : 'reject')
+  const result = await pending
+  expect(result).toBeInstanceOf(Error)
+  expect(h.permission(2)).toBe('reject')
+  expect(h.permission()).toBe(order === 'before' ? 'once' : 'reject')
+  expect(h.tools.receipts?.()).toHaveLength(order === 'before' ? 1 : 0)
+  expect(String(result)).toMatch(order === 'before' ? /完成 1 次，拒绝 1 次/ : /用户明确拒绝/)
+  if (order === 'during') expect(String(result)).not.toMatch(/没有用户拒绝记录/)
+  expect(h.events.filter(e => e.data.decision_source === 'owner')).toHaveLength(1)
+  h.privateEvents()
+}, 16000)
+
+native.each(['auto', 'full', 'reject'] as const)(
+  'uses the same project setting for an external AGY text file (%s)', async variant => {
+    const h = setup('outside')
+    const gate = Promise.withResolvers<'approve' | 'reject'>()
+    const review = vi.fn<NonNullable<NativeSession['review_read']>>(() => gate.promise)
+    h.session.review_read = review
+    h.session.file_permission_mode = variant === 'full' ? 'full' : 'auto'
+    const pending = h.run()
+    if (variant !== 'full') {
+      await vi.waitFor(() => expect(review).toHaveBeenCalledOnce(), { timeout: 8000 })
+      expect(review.mock.calls[0]?.[0]).toEqual({ path: join(h.root, 'outside.txt'), first: 2, last: 2, reason: 'external' })
+      expect(h.permission()).toBeUndefined()
+      expect(h.tools.receipts?.()).toHaveLength(0)
+      gate.resolve(variant === 'reject' ? 'reject' : 'approve')
+    }
+    if (variant === 'reject') await expect(pending).rejects.toThrow(/用户明确拒绝/)
+    else expect((await pending).output).toContain('read-completed')
+    expect(h.permission()).toBe(variant === 'reject' ? 'reject' : 'once')
+    if (variant === 'full') expect(review).not.toHaveBeenCalled()
+    expect(h.prompts()).toHaveLength(1)
+    h.privateEvents()
+  }, 16000)
+
+native.each(['auto', 'full', 'ask', 'reject-one', 'missing'] as const)(
+  'routes the seven simultaneous ordinary chat files individually (%s)', async variant => {
+    const h = setup('project-batch', 'chat')
+    const root = h.scope.directory
+    const names = ['AGENTS.md', 'AGENTS交接说明.md', 'README.md', '开发文档.md', '开发进度.md',
+      'artifacts/p7-device/build/manifest.json', 'artifacts/p7-device/build/signing-fingerprint.txt']
+    mkdirSync(join(root, 'artifacts/p7-device/build'), { recursive: true })
+    for (const [i, name] of names.entries()) {
+      if (variant !== 'missing' || i !== 6) writeFileSync(join(root, name), 'header\nfixture-' + i)
+    }
+    const mode = variant === 'reject-one' ? 'ask' : variant === 'missing' ? 'auto' : variant
+    const review = vi.fn<NonNullable<NativeSession['review_read']>>(async scope =>
+      variant === 'reject-one' && scope.path === names[6] ? 'reject' : 'approve')
+    const session: NativeSession = { ...h.scope, purpose: undefined, readonly_commands: undefined,
+      permission_mode: mode === 'full' ? 'ask' : mode, file_permission_mode: mode,
+      review_read: review, agy_read: h.tools.nativeRead }
+    const result = await agyNative('inspect-project-fixture-092', { type: 'object', properties: { marker: { type: 'string' } } },
+      h.abort.signal, h.current, session, h.options)
+    const denied = variant === 'missing' || variant === 'reject-one'
+    expect(review.mock.calls.map(([scope]) => scope.path)).toEqual(mode === 'ask' ? [names[6], names[5]] : [])
+    expect(names.map((_, i) => h.permission(i + 1))).toEqual([...Array(6).fill('once'), denied ? 'reject' : 'once'])
+    expect(h.events.filter(e => e.type === 'permission.cancelled')).toHaveLength(0)
+    expect(h.tools.receipts?.()).toHaveLength(denied ? 6 : 7)
+    if (denied) {
+      expect(result.native_output).toBe(false)
+      expect(h.events.find(e => e.type === 'permission.rejected')?.data.decision_source)
+        .toBe(variant === 'missing' ? 'host' : 'owner')
+    } else expect(result.output).toContain('read-completed')
+    expect(h.prompts()).toHaveLength(1)
+    h.privateEvents()
+  }, 16000)
+
+native('does not offer a manual override for known secrets', async () => {
+  const h = setup('secret')
+  const review = vi.fn<NonNullable<NativeSession['review_read']>>()
+  h.session.review_read = review
+  await expect(h.run()).rejects.toThrow(/敏感内容.*没有用户拒绝记录/)
+  expect(review).not.toHaveBeenCalled()
+  expect(h.permission()).toBe('reject')
+  expect(h.events.find(e => e.type === 'permission.rejected')?.data.decision_source).toBe('host')
+  h.privateEvents()
+}, 16000)
+
 native('checks an independent registered read after refusing a sensitive file in the same batch', async () => {
   const h = setup('denied-batch')
   await expect(h.run()).rejects.toThrow(/敏感内容.*完成 1 次，拒绝 1 次，同轮取消 0 次/)
@@ -504,7 +685,9 @@ native.each(['incomplete', 'unverified'])(
     h.privateEvents()
   }, 16000)
 
-native.each(['secret', 'mixed-python', 'sensitive-plan-direct', 'sensitive-plan-resume'])('validates a plan separately from a refusal, without reprompting the original task (%s)', async scenario => {
+const localReadPlans = ['resume', 'reverse', 'double', 'missing', 'two-missing', 'direct',
+  'no-data', 'early'].map(kind => 'local-read-plan-' + kind)
+native.each(['secret', 'mixed-python', 'sensitive-plan-direct', 'sensitive-plan-resume', ...localReadPlans])('validates a plan separately from a refusal, without reprompting the original task (%s)', async scenario => {
   const h = setup(scenario)
   const local = new AgyReasoner(h.options)
   const run = local.run.bind(local)
@@ -534,6 +717,42 @@ native.each(['secret', 'mixed-python', 'sensitive-plan-direct', 'sensitive-plan-
     expect(detail.approvals).toEqual([])
     expect(detail.work_items).toEqual([])
     h.privateEvents()
+    if (localReadPlans.includes(scenario)) {
+      const direct = scenario.endsWith('direct'), noData = scenario.endsWith('no-data')
+      const twoMissing = scenario.endsWith('two-missing')
+      const other = scenario.endsWith('double') ? 'sensitive' : scenario.endsWith('missing') ? 'missing' : 'excluded'
+      expect([1, 2, 3, 4].map(h.permission)).toEqual(['once', 'once', 'reject', 'reject'])
+      expect(h.events.filter(e => e.type === 'permission.rejected').map(e => e.data.read_reason).sort())
+        .toEqual([twoMissing ? 'missing' : 'sensitive', other].sort())
+      expect(h.events.filter(e => e.type === 'permission.cancelled')).toHaveLength(0)
+      expect(h.evidence.merge().map(e => e.source)).toEqual(noData ? [] : ['entry.txt#2'])
+      expect(h.events.filter(e => e.type === 'native.tool' && e.data.status === 'failed')).toHaveLength(noData ? 4 : 3)
+      expect(JSON.stringify([h.events, progress.mock.calls])).not.toMatch(/second\.txt|blocked\.txt|CONFIDENTIAL-MARKER|OFF-LIMITS/)
+      if (noData || scenario.endsWith('early')) {
+        expect(detail.task.planning?.state).toBe('failed')
+        expect(host.store.cluster.plans.count(task)).toBe(0)
+        expect(h.prompts()).toHaveLength(1)
+        return
+      }
+      expect(detail.task.planning?.error).toBeUndefined()
+      expect(detail.task.stage).toBe('awaiting_plan_approval')
+      expect(host.store.cluster.plans.count(task)).toBe(1)
+      const summary = progress.mock.calls.at(-1)?.[0].text
+      expect(summary).toMatch(/4 次.*完成 1 次.*拒绝 2 次.*另有 1 次失败或无法确认/)
+      expect(summary).not.toMatch(/一个文件因敏感/)
+      if (twoMissing) expect(summary).not.toContain('敏感')
+      else expect(summary).toContain(other === 'sensitive' ? '敏感内容被拦截 2 次' : '敏感内容被拦截 1 次')
+      if (other === 'missing') expect(summary).toContain(twoMissing ? '文件缺失 2 次' : '文件缺失 1 次')
+      if (other === 'excluded') expect(summary).toMatch(/排除.*1 次/)
+      const prompts = h.prompts()
+      expect(prompts).toHaveLength(direct ? 1 : 2)
+      expect(prompts[0].original).toBe(true)
+      if (!direct) expect(prompts[1]).toMatchObject({ pid: prompts[0].pid, session: prompts[0].session,
+        original: false, includesBody: false, forbidsTools: true })
+      expect(usage.mock.calls.map(([u]) => u.counts.total_tokens)).toEqual(direct ? [30] : [50, 30])
+      expect(new Set(usage.mock.calls.map(([u]) => u.id)).size).toBe(usage.mock.calls.length)
+      return
+    }
     if (scenario.startsWith('sensitive-plan-')) {
       const resume = scenario.endsWith('resume')
       expect(detail.task.planning?.error).toBeUndefined()
@@ -581,6 +800,21 @@ const guardedSchema = markHostEnvelope({ type: 'object', required: ['response'],
   { type: 'object', required: ['steps'], properties: { steps: { type: 'array', items: {} } } },
   { type: 'object', required: ['action'], properties: { action: { const: 'read_memory' } } },
 ] } } })
+native.each(['local-read-plan-no-receipt', 'local-read-plan-cancelled'])(
+  'requires a failed receipt for each rejected file before continuing a plan (%s)', async scenario => {
+    const h = setup(scenario), cancelled = scenario.endsWith('cancelled')
+    await expect(agyNative('inspect-project-fixture-092', guardedSchema, new AbortController().signal, h.current, h.session, h.options))
+      .rejects.toThrow(cancelled ? /未获批准/ : /缺少终态回执/)
+    expect([1, 2, 3, 4].map(h.permission)).toEqual(['once', 'once', 'reject', 'reject'])
+    expect(h.evidence.merge().map(e => e.source)).toEqual(['entry.txt#2'])
+    expect(h.events.filter(e => e.type === 'native.tool' && e.data.status === 'failed').map(e => e.data.toolCallId).sort())
+      .toEqual(['read-2', 'read-3'])
+    expect(h.events.filter(e => e.type === 'native.tool' && e.data.status === 'cancelled').map(e => e.data.toolCallId))
+      .toEqual(cancelled ? ['read-4'] : [])
+    expect(h.prompts()).toHaveLength(1)
+    h.privateEvents()
+  }, 16000)
+
 const noFollowup = ['missing', 'cancelled', 'forged', 'one-forged', 'no-reject', 'stale', 'late']
 native.each([...noFollowup, 'empty', 'mismatch', 'action', 'tool', 'frame', 'question'])(
   'never accepts a plan with incomplete evidence or an unsafe continuation (%s)', async kind => {

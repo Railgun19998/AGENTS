@@ -1,11 +1,18 @@
 import { afterEach, expect, it, vi } from 'vitest'
+import { createFixtureWorktree } from './fixtures/workspace-git.ts'
+import { MockAgent } from 'undici'
+import * as network from '../src/cluster/network.ts'
 import { createServer, type Server } from 'node:http'
 import { listenForFetch } from './fixtures/http-listener.ts'
-import { mkdtempSync, mkdirSync, readFileSync, existsSync, rmSync, writeFileSync, symlinkSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, existsSync, rmSync, writeFileSync, symlinkSync, truncateSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AgentsTools, HarnessTools, scopedPath } from '../src/executor/adapters/dsh-runtime.ts'
 import { Store } from '../src/app/store.ts'
+import { ChatTools } from '../src/cluster/chat-tools.ts'
+import { READ_APPROVAL_METHOD } from '../src/cluster/read-approval.ts'
+import { bindProjectCompatibility } from '../src/cluster/investigation-routing.ts'
+import { claudePlanningRead } from '../src/executor/adapters/claude-planning-read.ts'
 import { persistentReasoner } from '../src/cluster/runtime-session.ts'
 import { NativeSessionMismatch, NativeSessionUnavailable } from '../src/executor/adapters/native-session.ts'
 import { ROLES } from '../src/cluster/model.ts'
@@ -303,8 +310,231 @@ it.each([['DSH', registry], ['API local', localRegistry]] as const)('%s routes a
   const tools = await create({ ...session(directory), permission_mode: 'auto', request })
   const result = await tools.execute('review-command', 'pwsh', { description: 'Test denied review', command: 'Set-Content denied.txt no' })
   expect(result.isError).toBe(true); expect(existsSync(join(directory, 'denied.txt'))).toBe(false)
-  expect(request).toHaveBeenCalledWith('item/commandExecution/requestApproval', expect.objectContaining({ harnessTool: true, escalation: false }))
+  expect(request).toHaveBeenCalledWith('item/commandExecution/requestApproval', expect.objectContaining({
+    harnessTool: true, escalation: false, tool: 'pwsh', kind: 'execute', cwd: directory,
+    arguments: { description: 'Test denied review', command: 'Set-Content denied.txt no' },
+  }))
 })
+
+for (const [name, create] of [['DSH', registry], ['API', localRegistry]] as const) {
+  it.runIf(process.platform === 'win32').each(['ask', 'auto', 'full'] as const)(
+    name + ' applies %s to ordinary commands and writes within a leased workspace', async mode => {
+      const directory = createFixtureWorktree(workspace().root)
+      const request = vi.fn().mockResolvedValue({ decision: mode === 'ask' ? 'decline' : 'accept' })
+      const tools = await create({ ...session(directory), permission_mode: mode, file_permission_mode: mode, request,
+        resourceBoundary: 'workspace', resource: async () => {}, resourcePaths: ['.'], isolated_workspace: true })
+      const file = await tools.execute('change', 'write', { file_path: 'write.txt', content: 'written' })
+      const command = await tools.execute('command', 'pwsh', { description: 'Write a project file', command: 'Set-Content shell.txt yes' })
+      expect(request.mock.calls.map(call => call[0])).toEqual(mode === 'full' ? [] :
+        ['item/fileChange/requestApproval', 'item/commandExecution/requestApproval'])
+      for (const result of [file, command]) expect(!!result.isError, JSON.stringify(result)).toBe(mode === 'ask')
+      for (const path of ['write.txt', 'shell.txt']) expect(existsSync(join(directory, path))).toBe(mode !== 'ask')
+    })
+
+  it.each(['ask', 'auto', 'full'] as const)(name + ' keeps network capability separate from %s file approvals', async mode => {
+    const { directory } = workspace(), request = vi.fn()
+    for (const network of [true, false]) {
+      const tools = await create({ ...session(directory, false, network), permission_mode: mode, request })
+      const fetch = vi.spyOn((tools.ctx as any).web, 'fetch').mockResolvedValue({ url: 'https://example.com', statusCode: 200,
+        body: { kind: 'html', content: '<h1>Public fixture</h1>' }, truncated: false })
+      const result = await tools.execute('web', 'web_fetch', { url: 'https://example.com' })
+      expect(fetch).toHaveBeenCalledTimes(network ? 1 : 0)
+      expect(!!result.isError).toBe(!network)
+      expect(request).not.toHaveBeenCalled()
+    }
+  })
+
+  it.runIf(process.platform === 'win32').each(['ask', 'auto', 'full'] as const)(name + ' pins a single project or external file under %s without granting its siblings', async mode => {
+    const { root, directory } = workspace(), project_id = 'project', owner = 'owner'
+    const store = new Store(join(root, 'reads.sqlite'))
+    clean.push(() => store.close())
+    store.cluster.projects.add({ id: project_id, owner, name, working_directory: directory, created_at: '' })
+    const abort = new AbortController(), request = vi.fn(), review = vi.fn().mockResolvedValue('approve')
+    const context: NativeSession = { ...session(directory, true), permission_mode: mode === 'full' ? 'ask' : mode,
+      file_permission_mode: mode, no_subagents: true, assertWork: () => abort.signal.throwIfAborted(),
+      resourceBoundary: 'workspace', resource: async () => {}, resourcePaths: [], request }
+    const settings = config('')
+    settings.agent.runtime = name === 'DSH' ? 'dsh' : 'provider_api'
+    bindProjectCompatibility(store, { project_id, owner }, context, settings, abort.signal, ['WITHHELD-FIXTURE'])
+    context.review_read = review
+    const tools = name === 'DSH' ? await create(context, abort.signal)
+      : await AgentsTools.create(context, abort.signal, undefined, ['WITHHELD-FIXTURE'])
+    if (name === 'API') clean.push(() => tools.close())
+    const outside = join(root, 'outside', 'one.txt')
+    mkdirSync(join(directory, 'build'))
+    writeFileSync(join(directory, 'build', 'manifest.json'), '{"build":"project-input"}')
+    writeFileSync(join(directory, '.env'), 'ordinary-fixture')
+    writeFileSync(join(directory, 'settings.txt'), 'password=sample-value')
+    writeFileSync(join(directory, 'blocked.txt'), 'WITHHELD-FIXTURE')
+    writeFileSync(outside, 'external-input')
+    for (const [file_path, marker] of [['build/manifest.json', 'project-input'], ['.env', 'ordinary-fixture'], ['settings.txt', 'sample-value']] as const) {
+      const result = await tools.execute(file_path, 'read', { file_path })
+      expect(result.isError, JSON.stringify(result)).toBeFalsy()
+      expect(JSON.stringify(result)).toContain(marker)
+    }
+    expect(review).toHaveBeenCalledTimes(mode === 'ask' ? 3 : 0)
+    if (mode === 'ask') expect(review.mock.calls[2]![0]).toMatchObject({ path: 'settings.txt', reason: 'sensitive_literal' })
+    if (mode !== 'ask') {
+      const names = await tools.execute('generated', 'glob', { pattern: '**/manifest.json' })
+      expect(JSON.stringify(names)).toContain('manifest.json')
+      const matches = await tools.execute('hidden', 'grep', { pattern: 'ordinary-fixture', include: '.env' })
+      expect(JSON.stringify(matches)).toContain('ordinary-fixture')
+      expect(review).not.toHaveBeenCalled()
+    }
+    const blocked = await tools.execute('blocked', 'read', { file_path: 'blocked.txt' })
+    expect(blocked.isError).toBeTruthy()
+    expect(JSON.stringify(blocked)).not.toContain('WITHHELD-FIXTURE')
+    review.mockClear()
+    if (name === 'API') {
+      const large = join(root, 'outside', 'large.txt')
+      writeFileSync(large, '')
+      truncateSync(large, 24 * 1024 * 1024 + 1)
+      const oversized = await tools.execute('large', 'read', { file_path: large })
+      expect(oversized.isError).toBeTruthy()
+      expect(JSON.stringify(oversized)).toContain('24 MiB')
+      expect(review).not.toHaveBeenCalled()
+    }
+    const result = await tools.execute('external', 'read', { file_path: outside })
+    expect(result.isError, JSON.stringify(result)).toBeFalsy()
+    expect(JSON.stringify(result)).toContain('external-input')
+    expect(review).toHaveBeenCalledTimes(mode === 'full' ? 0 : 1)
+    if (mode !== 'full') {
+      expect(review.mock.calls[0]![0]).toMatchObject({ path: outside, reason: 'external' })
+      review.mockResolvedValue('reject')
+      const sibling = join(root, 'outside', 'two.txt')
+      writeFileSync(sibling, 'sibling-input')
+      const denied = await tools.execute('second', 'read', { file_path: '../outside/two.txt' })
+      expect(denied.isError).toBeTruthy()
+      expect(JSON.stringify(denied)).not.toContain('sibling-input')
+      expect(review).toHaveBeenCalledTimes(2)
+      expect(review.mock.calls[1]![0]).toMatchObject({ path: sibling, reason: 'external' })
+    }
+    if (name === 'API') {
+      review.mockClear().mockResolvedValueOnce('approve')
+      const search = await tools.execute('external-search', 'search_file', { file_path: outside, query: 'input' })
+      expect(search).toMatchObject({ isError: false, value: { matches: [{ byte_offset: 9 }] } })
+      expect(review).toHaveBeenCalledTimes(mode === 'full' ? 0 : 1)
+      if (mode !== 'full') {
+        expect(review.mock.calls[0]![0]).toMatchObject({ path: outside, reason: 'external' })
+        const denied = await tools.execute('external-denied', 'search_file', { file_path: outside, query: 'input' })
+        expect(denied.isError).toBeTruthy()
+        expect(review).toHaveBeenCalledTimes(2)
+      }
+    }
+    expect(request).not.toHaveBeenCalled()
+    writeFileSync(outside, 'released')
+  })
+
+  it.runIf(process.platform === 'win32')(name + ' rechecks a formal assignment after one read card without a second approval channel', async () => {
+    const { root, directory } = workspace(), project_id = 'project', owner = 'owner'
+    const store = new Store(join(root, 'formal.sqlite')), abort = new AbortController()
+    clean.push(() => store.close(), () => abort.abort())
+    store.cluster.projects.add({ id: project_id, owner, name, working_directory: directory, created_at: '' })
+    const request = vi.fn(), authorize = vi.fn(() => { if (revoked) throw new Error('assignment withdrawn') })
+    let revoked = false
+    const context: NativeSession = { ...session(directory, true), permission_mode: 'auto', file_permission_mode: 'auto',
+      formal_worker: true, assertWork: authorize, resourceBoundary: 'workspace', resource: async () => {}, resourcePaths: [], request }
+    const settings = config('')
+    settings.agent.runtime = name === 'DSH' ? 'dsh' : 'provider_api'
+    bindProjectCompatibility(store, { project_id, owner }, context, settings, abort.signal, [], authorize)
+    const review = vi.fn<NonNullable<NativeSession['review_read']>>(async () => { revoked = true; return 'approve' })
+    context.review_read = review
+    const tools = await create(context, abort.signal)
+    const outside = join(root, 'outside', 'assignment.txt')
+    writeFileSync(outside, 'stale-assignment')
+    const result = await tools.execute('expired', 'read', { file_path: outside })
+    expect(result.isError).toBe(true)
+    expect(JSON.stringify(result)).not.toContain('stale-assignment')
+    expect(review).toHaveBeenCalledTimes(1)
+    expect(request).not.toHaveBeenCalled()
+    writeFileSync(outside, 'released')
+  })
+}
+
+it.runIf(process.platform === 'win32').each(['chat', 'work', 'unbound'] as const)(
+  'describes the one-file API compatibility exception only with an active read grant (%s)', async scene => {
+    const { root, directory } = workspace(), project_id = 'fixture', owner = 'owner', signal = new AbortController().signal
+    const store = new Store(join(root, 'text-model.sqlite'))
+    clean.push(() => store.close(), () => { vi.unstubAllEnvs() })
+    store.cluster.projects.add({ id: project_id, owner, working_directory: directory, name: 'fixture', created_at: '' })
+    vi.stubEnv('CLUSTER_NO_FUNCTION_MODELS', '["provider_api:selected"]')
+    vi.stubEnv('CLUSTER_INVESTIGATION_TOOLS', '1')
+    const settings = config('http://127.0.0.1:43123')
+    if (scene === 'work') settings.ticket_id = 'work'
+    else settings.prompt_purpose = 'chat'
+    const read = vi.fn().mockResolvedValue('approve'), request = vi.fn(), path = join(root, 'outside', 'source.txt')
+    writeFileSync(path, 'approved outside text')
+    const scope: NativeSession = { ...session(directory, true), permission_mode: 'auto', formal_worker: scene === 'work' || undefined,
+      no_subagents: true, assertWork: () => signal.throwIfAborted(), review_read: scene === 'unbound' ? undefined : read, request }
+    bindProjectCompatibility(store, { project_id, owner }, scope, settings, signal, [], scope.assertWork)
+    const transport = new MockAgent()
+    transport.disableNetConnect()
+    const dispatch = vi.spyOn(network, 'networkDispatcher').mockReturnValue(transport as unknown as ReturnType<typeof network.networkDispatcher>)
+    clean.push(() => { dispatch.mockRestore() })
+    const requests: string[] = []
+    transport.get(settings.runtime.path).intercept({ path: '/chat/completions', method: 'POST' }).reply(200, options => {
+      requests.push(String(options.body))
+      const response = requests.length === 1 ? { action: 'project_read', path, start_line: 1, lines: 1 } : { reply: 'checked' }
+      return { id: 'fixture', choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify({ response }) } }] }
+    }).times(2)
+    await new ProviderReasoner({ apiKey: () => 'fixture' }).run('executor', '{}', z.toJSONSchema(z.object({ reply: z.string() }).strict()),
+      signal, settings, scope)
+    expect(requests).toHaveLength(2)
+    const body = JSON.parse(requests[0]!)
+    expect(body.messages[0].content.includes('仅 project_read 可按本轮权限单独读取指定的项目外本机绝对路径文本文件')).toBe(scene !== 'unbound')
+    expect(body.tools).toBeUndefined()
+    expect(read).toHaveBeenCalledTimes(scene === 'unbound' ? 0 : 1)
+    expect(requests[1]!.includes('approved outside text')).toBe(scene !== 'unbound')
+    expect(request).not.toHaveBeenCalled()
+  })
+
+it.runIf(process.platform === 'win32').each(['dsh', 'provider_api', 'claude_cli'] as const)(
+  '%s waits for the live chat owner before granting an automatic external read', async runtime => {
+    const { root, directory } = workspace(), id = 'chat', message = 'turn', project_id = 'project', owner = 'owner'
+    const store = new Store(join(root, 'bound-chat.sqlite')), chat = new ChatTools(store), abort = new AbortController()
+    clean.push(() => store.close(), () => chat.release(message), () => abort.abort())
+    store.cluster.projects.add({ id: project_id, owner, name: 'fixture', working_directory: directory, created_at: '' })
+    store.set('master-chat:' + id, { owner, project_id })
+    store.set('master-chat-message:' + id + ':' + message, { state: 'running', permission_mode: 'auto' })
+    const context = await chat.session(id, message, owner, project_id, 'auto', abort.signal, { runtime })
+    const settings = config('')
+    settings.agent.runtime = runtime
+    bindProjectCompatibility(store, { project_id, owner }, context, settings, abort.signal, [])
+    const claude = runtime === 'claude_cli' ? claudePlanningRead(context, abort.signal)! : undefined
+    if (claude) clean.push(() => claude.close())
+    const tools = claude ? undefined : await (runtime === 'dsh' ? registry : localRegistry)(context, abort.signal)
+    async function read(call: string, file_path: string) {
+      if (tools) {
+        const result = await tools.execute(call, 'read', { file_path })
+        return !result.isError && JSON.stringify(result).includes('sample-value')
+      }
+      const input = { file_path }
+      claude!.observe({ type: 'assistant', session_id: id, message: { content: [{ type: 'tool_use', id: call, name: 'Read', input }] } }, id)
+      const reply = await claude!.decide('permit-' + call, { tool_use_id: call, tool_name: 'Read', input })
+      const allowed = reply.behavior === 'allow'
+      claude!.observe({ type: 'user', session_id: id, message: { content: [{ type: 'tool_result', tool_use_id: call, is_error: !allowed }] } }, id)
+      return allowed
+    }
+    const inside = join(directory, '.env'), outside = join(root, 'outside', 'file.txt')
+    for (const file of [inside, outside]) writeFileSync(file, 'password=sample-value')
+    expect(await read('inside', inside)).toBe(true)
+    expect(chat.state(id).requests).toHaveLength(0)
+    for (const decision of ['approve', 'reject'] as const) {
+      const done = vi.fn()
+      const value = read(decision, outside).then(result => { done(); return result })
+      const pending = () => chat.state(id).requests.filter(row => row.state === 'pending')
+      await vi.waitFor(() => expect(pending()).toHaveLength(1))
+      expect(done).not.toHaveBeenCalled()
+      expect(() => writeFileSync(outside, 'cannot replace')).toThrow()
+      const [card] = pending()
+      expect(card).toMatchObject({ message_id: message, method: READ_APPROVAL_METHOD, params: { path: outside, kind: 'read' } })
+      expect(JSON.stringify(card)).not.toContain('sample-value')
+      chat.answer(id, card!.id, { decision }, owner)
+      expect(await value).toBe(decision === 'approve')
+    }
+    expect(chat.state(id).requests.map(row => row.state)).toEqual(['approved', 'rejected'])
+    writeFileSync(outside, 'released')
+  })
 
 it.each([['DSH', registry], ['API local', localRegistry]] as const)('%s searches the session project and excludes nested credentials and junction escapes', async (_name, create) => {
   const { directory, root } = workspace(), tools = await create(session(directory, true, false))

@@ -261,6 +261,25 @@ it('handles conversation aliases and creates a chat in an empty project without 
   expect(run).toHaveBeenCalledOnce()
   expect(h.orchestrator.conversations.get(target.id, 'local-owner').title).toBe('手机资料核查')
 })
+it('uses the current project permission on each new QQ turn with network access enabled by default', async () => {
+  const run = vi.fn(reply.run), h = host({ run })
+  h.bind()
+  const id = h.chat('项目权限').id
+  await settle(h, id)
+  h.choose(id)
+  const modes = ['auto', 'full', 'ask'] as const
+  for (const [expected_version, permission_mode] of modes.entries()) {
+    const saved = await h.request('PUT', 'projects/fixture-project/permission', { expected_version, permission_mode },
+      { 'idempotency-key': 'qq-permission-' + expected_version })
+    expect(saved.status).toBe(200)
+    h.bridge.receive(event('查收第 ' + (expected_version + 1) + ' 轮'))
+    await settle(h, id)
+  }
+  const messages = h.orchestrator.conversations.page(id, 'local-owner').messages
+  expect(messages.filter(message => message.qq).map(message => message.permission_mode)).toEqual(modes)
+  expect(run.mock.calls.slice(1).map(call => JSON.parse(call[1]).network_access)).toEqual([true, true, true])
+  expect(run.mock.calls.slice(1).map(call => call[5]?.file_permission_mode)).toEqual(modes)
+})
 it.each(['chat', 'task'] as const)('auto-steers plain QQ messages once to the busy %s master and respects queue ordering', async kind => {
   let finish!: () => void
   const steer = vi.fn(async (_text: string) => ({ state: 'delivered' as const, code: 'accepted', message: 'accepted' }))
@@ -817,6 +836,28 @@ function combinedHost() {
   return { store, engine, orchestrator, effects, bridge, send, acknowledge, start }
 }
 
+it('shows the frozen project permission across QQ stage review after the project default changes', async () => {
+  const h = combinedHost(); await qqIdle(h)
+  const project = h.store.cluster.projects.get('fixture-project')!
+  h.store.cluster.projects.save({ ...project, permission_mode: 'auto', permission_version: 1 })
+  const created = h.engine.createTaskGroup({ title: '权限快照', goal: '核对', project_id: project.id, permission_mode: 'full' }, identity())
+  const detail = h.engine.saveTaskPlan(created.task.id, {
+    expected_version: created.task.version,
+    steps: [{ id: 'one', role: 'executor', agent_id: 'executor', title: '复核', acceptance: '保存结果', depends_on: [] }],
+    execution: { runtime: 'agent_profiles', working_directory: project.working_directory!, tools: ['native'], external_data: '仅项目', max_workers: 1 },
+  }, identity())
+  expect(detail.envelope).toMatchObject({ permission_mode: 'auto', network_access: true })
+  h.store.cluster.projects.save({ ...project, permission_mode: 'full', permission_version: 2 })
+  h.bridge.reconcile(); await qqIdle(h)
+  const card = h.bridge.delivery.list().find(row => row.approval_id)!
+  expect(card.text).toContain('操作权限：帮我批准')
+  expect(card.text).not.toMatch(/完全访问权限|联网/)
+  h.bridge.receive(event('允许 ' + card.approval_id)); await qqIdle(h)
+  const accepted = h.engine.taskGroup(created.task.id, 'local-owner')
+  expect(accepted.grant?.envelope_hash).toBe(detail.envelope!.hash)
+  expect(accepted.envelope?.permission_mode).toBe('auto')
+})
+
 it('shows frozen bindings on combined plan cards without prompt leaks and approves plan + execution in one step', async () => {
   const h = combinedHost(); await qqIdle(h)
   let detail = h.engine.createTaskGroup({ title: '合并审批任务', goal: '一步确认计划与执行范围', project_id: 'fixture-project' }, identity())
@@ -1000,7 +1041,8 @@ it('invalidates the old combined approval card when only the execution scope cha
     h.bridge.receive(event(`查看审批 ${newCode} ${page}`)); await qqIdle(h)
   }
   expect(h.store.get(qqDeliveries(`approval:${newCode}:page:${newAction.pages.length}`))?.text).toContain('C:\\Projects\\scope-v2')
-  expect(h.store.get(qqDeliveries(`approval:${newCode}:page:${newAction.pages.length}`))?.text).toContain('允许联网：否')
+  expect(h.store.get(qqDeliveries(`approval:${newCode}:page:${newAction.pages.length}`))?.text).toContain('此任务已限制联网。')
+  expect(newAction.pages.join('\n')).not.toContain('允许联网')
 
   h.bridge.receive(event('允许 ' + newCode)); await qqIdle(h)
   expect(h.engine.taskGroup(detail.task.id, 'local-owner').grant).toMatchObject({ plan_hash: detail.plan!.hash, envelope_hash: detail.envelope!.hash })

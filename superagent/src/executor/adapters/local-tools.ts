@@ -1,30 +1,36 @@
 /** AGENTS-owned tool definitions for model API sessions; shared services supply sandboxed execution. */
 import type { Context } from '@deepseek-ai/cordis'
-import { mkdir, open, readFile, stat, writeFile } from 'node:fs/promises'
+import { stat } from 'node:fs/promises'
+import { ToolResources, unrestrictedTools } from './resource-tools.ts'
 import { dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { lstatSync } from 'node:fs'
 import { fileVersion, readRange, searchFile } from './file-read-tools.ts'
 import { apiSearch } from './api-file-search.ts'
 import { PlanningProbe } from '../../cluster/planning-probe.ts'
+import { approvalDecision } from '../../cluster/operation-scope.ts'
+import { makePinnedRead, ownerFileScope } from '../../cluster/pinned-read.ts'
 import { readDocument } from '../../cluster/document-read.ts'
 import type { NativeSession } from './native-session.ts'
 import { answerValues, UserQuestionsSchema } from './user-questions.ts'
 import { requestInputTool, waitForAnswer } from './request-input.ts'
 
 export function registerLocalTools(ctx: Context, session: NativeSession, path: (input: string) => string, rg: () => string, readPath = path,
-  signal = new AbortController().signal, secrets: readonly string[] = []): void {
+  signal = new AbortController().signal, secrets: readonly string[] = [], resources = new ToolResources(session.directory),
+  assertActive: () => void = () => { signal.throwIfAborted(); session.assertWork?.() }): void {
   const output = { schema: { type: 'object' as const }, render: (_args: unknown, value: unknown) => [{ type: 'text' as const, text: JSON.stringify(value) }] }
   const version = { type: 'string', pattern: '^[0-9a-f]{64}$' }
   let guarded: PlanningProbe | undefined
+  const fileMode = session.file_permission_mode ?? session.permission_mode
+  const pin = makePinnedRead(session, assertActive, 'api')
   const authorizedRoot = (file: string) => {
     const delta = relative(session.directory, file)
-    if (session.permission_mode === 'full' && session.purpose !== 'master_readonly' &&
+    if (unrestrictedTools(session) &&
       (isAbsolute(delta) || delta === '..' || delta.startsWith('..' + sep))) return lstatSync(file).isDirectory() ? file : dirname(file)
     return session.directory
   }
   const project = (file: string) => {
     const root = authorizedRoot(file)
-    if (!guarded?.boundTo(root)) guarded = new PlanningProbe(root, () => session.assertWork?.(), signal, secrets)
+    if (!guarded?.boundTo(root)) guarded = new PlanningProbe(root, () => session.assertWork?.(), signal, secrets, undefined, fileMode)
     return guarded
   }
   const target = (input: string, read = false) => {
@@ -33,25 +39,42 @@ export function registerLocalTools(ctx: Context, session: NativeSession, path: (
     return selected
   }
   const positions = new Map<string, string>()
-  function approved(args: { file_path: string; byte_offset?: number; version?: string }, operation: string) {
-    const file = target(args.file_path, true)
+  function approved(args: { file_path: string; byte_offset?: number; version?: string }, operation: string, lock?: Awaited<ReturnType<typeof pin>>) {
+    const file = lock ? resolve(session.directory, args.file_path) : target(args.file_path, true)
     const key = JSON.stringify([operation, file, args.byte_offset])
     const prior = args.version ?? positions.get(key)
     const input = session.read_paths?.some(p => resolve(p) === file)
-    const stamp = input ? prior : fileVersion(project(file).apiText(file).stat)
+    const stamp = lock ? fileVersion(lock.stat) : input ? prior : fileVersion(project(file).apiText(file).stat)
     if (prior && stamp !== prior) throw new Error('project_version_changed: 文件版本已变化，旧定位已失效。')
     return { file, stamp, remember(value: { version: string; next_byte_offset: number | null }) {
       signal.throwIfAborted()
       session.assertWork?.()
-      if (!input && fileVersion(project(file).apiText(file).stat) !== value.version) throw new Error('project_version_changed: 文件已变化，未交付。')
+      if (lock ? !lock.validate() || value.version !== stamp : !input && fileVersion(project(file).apiText(file).stat) !== value.version)
+        throw new Error('project_version_changed: 文件已变化，未交付。')
       if (value.next_byte_offset !== null) positions.set(JSON.stringify([operation, file, value.next_byte_offset]), value.version)
     } }
   }
+  function pinFile(args: { file_path: string; offset?: number; limit?: number; byte_offset?: number }, signal: AbortSignal) {
+    const file = resolve(session.directory, args.file_path)
+    const delta = relative(session.directory, file)
+    const external = isAbsolute(delta) || delta === '..' || delta.startsWith('..' + sep)
+    const first = args.offset ?? 1
+    return ownerFileScope(session) && !session.read_paths?.includes(file) &&
+      (external || approvalDecision(fileMode, 'project') === 'ask')
+      ? pin(project(session.directory), file, signal, first,
+        args.byte_offset === undefined && args.limit ? first + args.limit - 1 : undefined, args.byte_offset)
+      : undefined
+  }
   async function readPage(args: { file_path: string; offset?: number; limit?: number; byte_offset?: number; byte_length?: number; version?: string }, signal: AbortSignal) {
-    const approval = approved(args, 'read')
-    const page = await readRange(approval.file, { ...args, version: approval.stamp }, signal)
-    approval.remember(page)
-    return { path: args.file_path, ...page }
+    // Keep the eventual read bound to exactly the request shown to the owner.
+    args = { ...args }
+    const lock = await pinFile(args, signal)
+    try {
+      const approval = approved(args, 'read', lock)
+      const page = await readRange(approval.file, { ...args, version: approval.stamp }, signal)
+      approval.remember(page)
+      return { path: args.file_path, ...page }
+    } finally { lock?.close() }
   }
   ctx.tools.register({ name: 'read', description: 'Read a UTF-8 file in the project, with one-based line offset and bounded output.',
     parameters: { type: 'object', properties: { file_path: { type: 'string' }, offset: { type: 'integer', minimum: 1 },
@@ -63,18 +86,21 @@ export function registerLocalTools(ctx: Context, session: NativeSession, path: (
   ctx.tools.register({ name: 'search_file', description: 'Literal UTF-8 search across a file, with exact byte offsets and explicit coverage/continuation. Budget or match caps do not mean no matches in the unsearched remainder.',
     parameters: { type: 'object', properties: { file_path: { type: 'string' }, version, query: { type: 'string', minLength: 1, maxLength: 4096 }, byte_offset: { type: 'integer', minimum: 0 }, max_matches: { type: 'integer', minimum: 1, maximum: 100 } }, required: ['file_path', 'query'], additionalProperties: false }, output,
     execute: async (args, exec) => {
-      const value = args as { file_path: string; query: string; version?: string; byte_offset?: number; max_matches?: number }
-      const approval = approved(value, 'search:' + value.query)
-      const result = await searchFile(approval.file, value.query, value.byte_offset ?? 0, value.max_matches ?? 100, exec.signal, approval.stamp)
-      approval.remember(result)
-      return result
+      const value = { ...args as { file_path: string; query: string; version?: string; byte_offset?: number; max_matches?: number } }
+      const lock = await pinFile(value, exec.signal)
+      try {
+        const approval = approved(value, 'search:' + value.query, lock)
+        const result = await searchFile(approval.file, value.query, value.byte_offset ?? 0, value.max_matches ?? 100, exec.signal, approval.stamp)
+        approval.remember(result)
+        return result
+      } finally { lock?.close() }
     } })
   const cursor = { type: 'string', maxLength: 64 }
   ctx.tools.register({ name: 'list_directory', description: 'List an approved directory. Continue with the returned next_cursor as cursor.',
     parameters: { type: 'object', properties: { path: { type: 'string' }, cursor }, required: ['path'], additionalProperties: false }, output,
     execute: async (args, exec) => {
       const value = args as { path: string; cursor?: string }
-      const directory = target(value.path)
+      const directory = target(value.path, true)
       const path = relative(authorizedRoot(directory), directory).split(sep).join('/') || '.'
       exec.signal.throwIfAborted()
       const result = await project(directory).execute({ action: 'project_list', path, cursor: value.cursor })
@@ -90,35 +116,24 @@ export function registerLocalTools(ctx: Context, session: NativeSession, path: (
       section: { type: 'string', enum: ['paragraphs', 'tables'] }, sheet: { type: 'string' }, start_column: { type: 'integer', minimum: 1, maximum: 16384 }, end_column: { type: 'integer', minimum: 1, maximum: 16384 }, render: { type: 'boolean' } }, required: ['file_path', 'start', 'end'], additionalProperties: false }, output,
     execute: async (args, exec) => { const { file_path, ...query } = args as { file_path: string } & import('../../cluster/document-range.ts').DocumentQuery
       return readDocument(readPath(file_path), query, exec.signal) } })
-  ctx.tools.register({ name: 'write', description: 'Create or overwrite a UTF-8 project file. Parent directories are created as needed.',
+  ctx.tools.register({ name: 'write', description: 'Create a UTF-8 project file. Read an existing file first before replacing it. Parent directories are created as needed.',
     parameters: { type: 'object', properties: { file_path: { type: 'string' }, content: { type: 'string', maxLength: 500000 } }, required: ['file_path', 'content'], additionalProperties: false }, output,
     execute: async (args, exec) => {
-      const value = args as { file_path: string; content: string }, target = path(value.file_path)
-      await mkdir(dirname(target), { recursive: true }); exec.signal.throwIfAborted()
-      await writeFile(path(value.file_path), value.content, { encoding: 'utf8', signal: exec.signal })
-      return { path: value.file_path, bytes: Buffer.byteLength(value.content) }
+      const value = args as { file_path: string; content: string }
+      const { bytes } = await resources.mutate(session, exec.callId, 'write', value,
+        () => { assertActive(); exec.signal.throwIfAborted(); path(value.file_path) })
+      return { path: value.file_path, bytes }
     } })
-  ctx.tools.register({ name: 'edit', description: 'Replace an exact string in a project file. Ambiguous matches require replace_all=true.',
+  ctx.tools.register({ name: 'edit', description: 'Read a project file first, then replace an exact string. Ambiguous matches require replace_all=true.',
     parameters: { type: 'object', properties: { file_path: { type: 'string' }, old_string: { type: 'string', minLength: 1 },
       new_string: { type: 'string' }, replace_all: { type: 'boolean' } }, required: ['file_path', 'old_string', 'new_string'], additionalProperties: false }, output,
     execute: async (args, exec) => {
-      const value = args as { file_path: string; old_string: string; new_string: string; replace_all?: boolean }, target = path(value.file_path)
-      const file = await open(target, 'r')
-      let text: string
-      try {
-        if ((await file.stat()).size > 2 * 1024 * 1024) throw new Error('文件超过 2 MiB，未修改')
-        text = await file.readFile({ encoding: 'utf8', signal: exec.signal })
-      } finally { await file.close() }
-      if (text.includes('\0')) throw new Error('不支持二进制文件')
-      const count = text.split(value.old_string).length - 1
-      if (!count || count > 1 && !value.replace_all) throw new Error('原文未找到或匹配不唯一，未修改')
-      const updated = value.replace_all ? text.replaceAll(value.old_string, value.new_string) : text.replace(value.old_string, value.new_string)
-      if (Buffer.byteLength(updated) > 2 * 1024 * 1024) throw new Error('修改后文件超过 2 MiB，未修改')
-      if (await readFile(path(value.file_path), 'utf8') !== text) throw new Error('文件已变化，请重新读取后修改')
-      await writeFile(path(value.file_path), updated, { encoding: 'utf8', signal: exec.signal })
-      return { path: value.file_path, replacements: value.replace_all ? count : 1 }
+      const value = args as { file_path: string; old_string: string; new_string: string; replace_all?: boolean }
+      const { replacements } = await resources.mutate(session, exec.callId, 'edit', value,
+        () => { assertActive(); exec.signal.throwIfAborted(); path(value.file_path) })
+      return { path: value.file_path, replacements }
     } })
-  const search = apiSearch(ctx, session.directory, project, rg, target)
+  const search = apiSearch(ctx, session.directory, project, rg, input => target(input, true))
   for (const name of ['glob', 'grep'] as const) ctx.tools.register({ name,
     description: (name === 'glob' ? 'Find project files matching a glob pattern.' : 'Search approved text with a ripgrep regular expression.') +
       ' Continue with the original arguments and cursor=next_cursor. Skipped entries remain unverified.',
@@ -132,7 +147,7 @@ export function registerLocalTools(ctx: Context, session: NativeSession, path: (
     execute: async (args, exec) => {
       const value = args as { command: string; workdir?: string; timeoutMs?: number }
       const spec = (ctx as any).shell.resolve({ command: value.command, workdir: path(value.workdir ?? '.'), timeoutMs: value.timeoutMs ?? 60000,
-        signal: exec.signal, sandboxPolicy: { mode: session.permission_mode === 'full' ? 'danger-full-access' : session.read_only ? 'read-only' : 'workspace-write', workspaceRoot: session.directory } })
+        signal: exec.signal, sandboxPolicy: { mode: unrestrictedTools(session) ? 'danger-full-access' : session.read_only ? 'read-only' : 'workspace-write', workspaceRoot: session.directory } })
       const result = await (await (ctx as any).shell.execute(spec)).result()
       return { cwd: spec.workdir, exitCode: result.exitCode, stdout: { text: result.stdout.text, truncated: result.stdout.truncated },
         stderr: { text: result.stderr.text, truncated: result.stderr.truncated }, timedOut: result.timedOut, aborted: result.aborted,

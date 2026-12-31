@@ -1,4 +1,5 @@
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
+import { approvalDecision, networkOnly, projectOperation } from '../src/cluster/operation-scope.ts'
 import { resolve } from 'node:path'
 import { NativeCli } from '../src/executor/adapters/cli-native.ts'
 import type { LiveTurn } from '../src/executor/adapters/codex-reasoner.ts'
@@ -128,4 +129,67 @@ it('answers Claude permission control requests over the original process connect
   const result = await adapter.run('analyst', 'check approval', {}, new AbortController().signal, undefined,
     { directory: resolve('.'), permission_mode: 'ask', read_only: false, network_access: true, event: () => {}, request: async (method, params) => { requests.push({ method, params }); return { decision: 'accept' } } })
   expect(result.output).toMatchObject({ state: 'ready' }); expect(requests).toHaveLength(1)
+})
+it.each(['edit', 'command', 'search', 'mixed', 'full'])('routes Claude %s once to its bound host', async scenario => {
+  const requests: { method: string; params: Record<string, unknown> }[] = []
+  const edit = scenario === 'edit' || scenario === 'full'
+  const tool = edit ? 'Write' : scenario === 'command' ? 'Bash' : 'WebFetch'
+  const input = edit ? { file_path: resolve('sample.txt'), content: 'fixture' } : scenario === 'command'
+    ? { command: 'synthetic-command' } : { url: 'https://example.invalid', prompt: 'read', ...scenario === 'mixed' && { file_path: 'out' } }
+  const script = `
+    const send = event => console.log(JSON.stringify({session_id:'native-cli', ...event}))
+    const permissionMode = process.argv[process.argv.indexOf('--permission-mode') + 1]
+    require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+      const item=JSON.parse(line)
+      if(item.type==='user') {
+        send({type:'system',subtype:'init',permissionMode,tools:['Write','Bash','WebFetch'],mcp_servers:[]})
+        send({type:'control_request',request_id:'pending',request:{subtype:'can_use_tool',tool_name:'${tool}',input:${JSON.stringify(input)}}})
+      } else {
+        if(item.response.response.behavior!=='allow')process.exit(73)
+        send({type:'result',subtype:'success',structured_output:{ok:true}})
+      }
+    })`
+  const adapter = new NativeCli('claude_cli', { binary: process.execPath, prefix: ['-e', script, '--'], timeout_ms: 5000 })
+  await expect(adapter.run('analyst', 'check', {}, new AbortController().signal, undefined, {
+    directory: resolve('.'), permission_mode: scenario === 'full' ? 'full' : 'auto', read_only: false, network_access: true, event() {},
+    request: async (method, params) => { requests.push({ method, params }); return { decision: 'accept' } },
+  })).resolves.toMatchObject({ output: { ok: true } })
+  expect(requests).toMatchObject([{ method: edit ? 'item/fileChange/requestApproval' : 'item/commandExecution/requestApproval',
+    params: { harnessTool: true, native_request_id: 'pending', tool, arguments: input, cwd: resolve('.') } }])
+})
+
+it.each(['offline-file','online-search','outside-file','mixed-search','guarded-read'])('keeps the Claude guard and routes permitted %s requests once', async scenario => {
+  const web = scenario.endsWith('search'), read = scenario === 'guarded-read', normal = read || ['offline-file','online-search'].includes(scenario)
+  const input = read ? { file_path: resolve('package.json') } : web ? { url: 'https://example.invalid', prompt: 'inspect', ...!normal && { file_path: '../outside.txt' } }
+    : { file_path: resolve(normal ? 'sample.txt' : '../outside.txt'), content: 'fixture' }
+  const peer = `
+    const send = event => console.log(JSON.stringify({session_id:'claude-guard', ...event}))
+    const arg = key => process.argv[process.argv.indexOf(key)+1]
+    const tools=arg('--tools').split(','), tool_name='${read ? 'Read' : web ? 'WebFetch' : 'Write'}'
+    const settings=JSON.parse(require('node:fs').readFileSync(arg('--settings')))
+    if (!settings.permissions.ask.includes(tool_name) || arg('--permission-prompt-tool')!=='stdio') process.exit(41)
+    require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+      const item=JSON.parse(line)
+      if(item.type==='user') {
+        send({type:'system',subtype:'init',permissionMode:arg('--permission-mode'),tools,mcp_servers:[]})
+        send({type:'control_request',request_id:'permission',request:{subtype:'can_use_tool',tool_name,input:${JSON.stringify(input)}}})
+      } else {
+        if(item.response.response.behavior!=='allow')process.exit(73)
+        send({type:'result',subtype:'success',structured_output:{ok:true}})
+      }
+    })`
+  const request = vi.fn(async (method: string, params: Record<string, unknown>) => {
+    const scope = networkOnly(method, params) ? 'network' : projectOperation(resolve('.'), method, params) ? 'project' : 'unknown'
+    return { decision: approvalDecision('auto', scope) === 'approve' ? 'accept' : 'decline' }
+  })
+  const adapter = new NativeCli('claude_cli', { binary: process.execPath, prefix: ['-e', peer, '--'], timeout_ms: 5000 })
+  const result = adapter.run('analyst', 'check', {}, new AbortController().signal, undefined, {
+    directory: resolve('.'), resourceBoundary: 'workspace', resourcePaths: read || web ? [] : ['.'],
+    permission_mode: 'auto', read_only: read || web, network_access: web, request, event() {},
+  })
+  if (normal) await expect(result).resolves.toMatchObject({ output: { ok: true } })
+  else await expect(result).rejects.toThrow(/禁网|额外操作/)
+  expect(request).toHaveBeenCalledTimes(normal ? 1 : 0)
+  if (read) expect(request.mock.calls[0]![1]).toMatchObject({ tool: 'Read', kind: 'read', guarded_read: true,
+    harnessTool: true, native_request_id: 'permission', arguments: input })
 })

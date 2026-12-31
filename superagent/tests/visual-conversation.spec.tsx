@@ -6,6 +6,7 @@ import { WorkspacePage } from '../src/client/workspace.tsx'
 import { TaskConversation } from '../src/client/agents.tsx'
 import { PanelProvider } from '../src/client/provider.tsx'
 import { MessageContent } from '../src/client/message-content.tsx'
+import { MarkdownLite } from '../src/client/widgets.tsx'
 import { readFileSync } from 'node:fs'
 import { renderDiagram } from '../src/client/diagram.ts'
 import { prepareVisuals } from '../src/cluster/visuals.ts'
@@ -94,6 +95,83 @@ it('renders Markdown images, formulas and Mermaid while preserving ordinary HTML
   expect(container.querySelectorAll('math')).toHaveLength(3)
   expect(container.querySelector('img')).toBeTruthy(); expect(container.querySelector('iframe[title="Mermaid 图表"]')).toBeTruthy()
   expect(container.querySelector('pre code')?.textContent).toBe('<script>unsafe()</script>'); expect(container.querySelector('script')).toBeNull()
+})
+it('renders single and multi-series charts in place from Markdown alone and keeps null distinct from zero', async () => {
+  const text = [
+    '第一批', '```chart', '{"type":"bar","labels":["A","B","C"],"values":[0,null,-2]}', '```',
+    '第二批', '~~~chart', '{"chart_type":"line","title":"对照","labels":["A","B"],"series":[{"name":"甲","values":[0,null]},{"name":"乙","values":[null,4]}]}', '~~~',
+  ].join('\r\n')
+  await act(async () => root.render(wrap(<MessageContent text={text} scopeId="scope" />)))
+  expect([...container.querySelectorAll('.dt-md > *')].map(el => el.tagName)).toEqual(['P', 'DIV', 'P', 'DIV'])
+  expect(container.querySelectorAll('.dt-chart rect')).toHaveLength(2)
+  expect(container.querySelectorAll('.dt-chart circle')).toHaveLength(2)
+  expect([...container.querySelectorAll('.dt-chart tbody td')].map(el => el.textContent)).toEqual(['0', '缺失', '-2', '0', '缺失', '缺失', '4'])
+  expect(container.querySelectorAll('.dt-chart-legend button')).toHaveLength(3)
+  await act(async () => root.render(wrap(<MarkdownLite text={text} staticText />)))
+  expect(container.querySelectorAll('.dt-chart')).toHaveLength(0)
+  expect(container.querySelectorAll('pre code')).toHaveLength(2)
+})
+it('only embeds matched host-registered HTML and file fences in place, leaving unregistered or failed content visible', async () => {
+  const code = '<title>示例</title><script>window.fixture=1</script>', id = '11111111-1111-4111-8111-111111111111'
+  const text = ['开始', '```agents-html', code, '```', '结束', '```agents-file', '{"source":"out.txt","name":"结果"}', '```'].join('\n')
+  const view = (entries?: VisualBlock[]) => wrap(<MessageContent text={text} scopeId="scope" blocks={entries} />)
+  await act(async () => root.render(view()))
+  expect(container.querySelector('iframe,script,a')).toBeNull()
+  expect(container.querySelectorAll('pre code')).toHaveLength(2)
+  await act(async () => root.render(view([
+    { type: 'html', title: '示例', code: '<p>other</p>', inline: true, artifact_id: id },
+    { type: 'file', name: '结果', source: 'out.txt', inline: true, error: '未获授权' },
+  ])))
+  expect(container.querySelector('iframe,script,a')).toBeNull()
+  expect(container.querySelectorAll('pre code')).toHaveLength(2)
+  expect(container.textContent).toContain('未获授权')
+  await act(async () => root.render(view([
+    { type: 'html', title: '示例', code, inline: true, artifact_id: id },
+    { type: 'file', name: '结果', source: 'out.txt', inline: true, artifact_id: id },
+  ])))
+  expect(container.querySelectorAll('iframe')).toHaveLength(1)
+  expect(container.querySelector('iframe')?.getAttribute('sandbox')).toBe('allow-scripts')
+  expect(container.querySelector('iframe')?.src).toContain('/' + id + '/preview?scope_id=scope')
+  expect(container.querySelectorAll('a')).toHaveLength(1)
+  expect(container.querySelector('a')?.href).toContain('/' + id + '/download?scope_id=scope')
+  expect(container.querySelector('script')).toBeNull()
+  expect([...container.querySelectorAll('.dt-md > *')].map(el => el.tagName)).toEqual(['P', 'DIV', 'P', 'DIV'])
+})
+it('shows unfinished, invalid, nested and non-special examples as copyable code', async () => {
+  const data = '{"type":"bar","labels":["A"],"values":[0]}'
+  const text = ['```chart', data.replace('[0]', '[]'), '```', '```json', data, '```',
+    '````markdown', '```chart', data, '```', '````', '```chart', data].join('\n')
+  await act(async () => root.render(wrap(<MessageContent text={text} scopeId="scope" />)))
+  expect(container.querySelector('.dt-chart,iframe')).toBeNull()
+  expect(container.querySelectorAll('.dt-code-copy')).toHaveLength(4)
+})
+it('persists a single text reply with charts and scoped attachments and reopens it without a display tool', async () => {
+  const text = ['结果', '```chart', '{"type":"bar","labels":["甲","乙"],"values":[0,null]}', '```',
+    '```agents-html', '<title>独立预览</title><b>结果</b>', '```',
+    '```agents-file', '{"source":"data:text/plain;base64,MA==","name":"value.txt"}', '```'].join('\n')
+  host.close()
+  const names: string[][] = []
+  host = clusterHost({ capabilities: { text: true, host_tools: true, steer: 'native', intermediate: 'native', attribution: 'native', streaming: false },
+    async run(_role, _input, _schema, _signal, _config, session) {
+      names.push(session?.host_tools?.definitions.map(item => item.name) ?? [])
+      return { thread_id: 'markdown', turn_id: 'text', output: text }
+    } })
+  const result = await host.request('POST', 'conversations', { text: '画图并展示下载' }, { 'idempotency-key': crypto.randomUUID() })
+  const id = result.body.conversation.id
+  await vi.waitFor(() => expect(host.orchestrator.conversations.page(id, 'local-owner').messages[0]?.reply).toBe(text))
+  for (let i = 0; i < 2; i++) {
+    await act(async () => root.render(wrap(<WorkspacePage conversationId={id} onSelect={() => {}} />))); await flush()
+    expect(container.querySelectorAll('.dt-chart')).toHaveLength(1)
+    expect(container.querySelectorAll('.dt-chart rect')).toHaveLength(1)
+    expect(container.querySelectorAll('iframe[title="独立预览"]')).toHaveLength(1)
+    expect(container.querySelector('iframe[title="独立预览"]')?.getAttribute('src')).toContain('scope_id=' + id)
+    expect(container.querySelectorAll('a.dt-visual-file')).toHaveLength(1)
+    expect(container.querySelector('a.dt-visual-file')?.getAttribute('href')).toContain('scope_id=' + id)
+    await act(async () => root.render(<div />))
+  }
+  expect(names).toHaveLength(1)
+  expect(names[0]).toContain('agents_request_team')
+  expect(names[0]).not.toContain('agents_display')
 })
 it('keeps the same paragraph spacing in both the reply and its Markdown visual blocks', async () => {
   const styles = ['client', 'visuals', 'fluent'].map(name => readFileSync('src/client/' + name + '.css', 'utf8')).join('\n')

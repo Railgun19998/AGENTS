@@ -1,5 +1,5 @@
-import { createContext, Fragment, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import type { Meeting, MeetingCommand, MeetingReceipt, MeetingView } from '../cluster/meetings.ts'
+import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import type { Meeting, MeetingCommand, MeetingQueuedMessage, MeetingReceipt, MeetingView } from '../cluster/meetings.ts'
 import type { AssistantMessage } from '../cluster/assistant-messages.ts'
 import type { AgentProfile } from '../cluster/configuration-model.ts'
 import { usePanel } from './provider.tsx'
@@ -465,28 +465,51 @@ export function MeetingsPage({ project, selected, source }: { project: string; s
   </div>
 }
 
-function IntermediateReplies({ items, scopeId }: { items?: AssistantMessage[]; scopeId: string }) {
-  if (!items?.length) return null
-  return <>{items.map(msg => {
-    const authorId = msg.agent_id === 'planner' ? 'planner' : 'orchestrator'
-    const name = msg.agent_name || (authorId === 'planner' ? '规划' : '总控')
-    return <article key={'assistant:' + msg.id} className={`fc-room-entry is-${authorId} is-intermediate`}>
-      <AgentAvatar name={name} agentId={authorId} className="fc-room-avatar" />
-      <div className="fc-room-entry-main">
-        <header>
-          <strong>{name}</strong>
-          <span className="fc-room-role-tag">{authorId === 'planner' ? '规划' : '总控'}</span>
-          <span className="fc-room-intermediate-tag">中间答复</span>
-          <time dateTime={msg.created_at}>{new Date(msg.created_at).toLocaleTimeString('zh-CN', { hour12: false })}</time>
-        </header>
-        <div className="fc-room-bubble">
-          <MessageContent text={msg.text} scopeId={scopeId} />
-        </div>
-        {msg.state === 'streaming' && <small className="fc-room-entry-status">正在回复…</small>}
-        {msg.state === 'interrupted' && <small className="fc-room-entry-status">答复生成已中断，已产生正文保留</small>}
+/** Final entries own the saved intermediate rows. Their place in the transcript is the original emission time. */
+function meetingTranscript(meeting: MeetingView) {
+  type Row = { at: string } & ({ entry: Meeting['entries'][number]; index: number } | { item: MeetingQueuedMessage } | { msg: AssistantMessage })
+  const rows: Row[] = [], replies = new Map<string, { at: string; msg: AssistantMessage }>()
+  function add(messages?: AssistantMessage[]) {
+    for (const msg of messages ?? []) {
+      const previous = replies.get(msg.id)
+      if (!previous) {
+        const row = { at: msg.created_at, msg }
+        replies.set(msg.id, row); rows.push(row)
+      } else if (msg.revision > previous.msg.revision) previous.msg = msg
+    }
+  }
+  meeting.entries.forEach((entry, index) => {
+    if (entry.author !== 'user') add(entry.assistant_messages)
+    rows.push({ at: entry.at, entry, index })
+    if (entry.author === 'user') add(entry.assistant_messages)
+  })
+  for (const item of meeting.queued_messages ?? []) if (item.state === 'steered' || item.state === 'unknown') {
+    rows.push({ at: item.created_at, item })
+    add(item.assistant_messages)
+  }
+  add(meeting.active_assistant_messages)
+  return rows.sort((a, b) => a.at.localeCompare(b.at))
+}
+
+function IntermediateReply({ msg, scopeId }: { msg: AssistantMessage; scopeId: string }) {
+  const authorId = msg.agent_id === 'planner' ? 'planner' : 'orchestrator'
+  const name = msg.agent_name || (authorId === 'planner' ? '规划' : '总控')
+  return <article className={`fc-room-entry is-${authorId} is-intermediate`}>
+    <AgentAvatar name={name} agentId={authorId} className="fc-room-avatar" />
+    <div className="fc-room-entry-main">
+      <header>
+        <strong>{name}</strong>
+        <span className="fc-room-role-tag">{authorId === 'planner' ? '规划' : '总控'}</span>
+        <span className="fc-room-intermediate-tag">中间答复</span>
+        <time dateTime={msg.created_at}>{new Date(msg.created_at).toLocaleTimeString('zh-CN', { hour12: false })}</time>
+      </header>
+      <div className="fc-room-bubble">
+        <MessageContent text={msg.text} blocks={msg.blocks} scopeId={scopeId} />
       </div>
-    </article>
-  })}</>
+      {msg.state === 'streaming' && <small className="fc-room-entry-status">正在回复…</small>}
+      {msg.state === 'interrupted' && <small className="fc-room-entry-status">答复生成已中断，已产生正文保留</small>}
+    </div>
+  </article>
 }
 
 function meetingFiles(names: string[] = [], ids: string[] = []) {
@@ -545,7 +568,7 @@ function Room({ project, id, source, open, toggle, membersOpen, toggleMembers, p
   const speakerName = (author: Meeting['speaker']) => author === 'planner' ? plannerName : masterName
   const refresh = async () => { await Promise.all([page.reload(), reload()]) }
   const action = useMutation(refresh)
-  const files = useAttachmentDraft(action.busy), permissions = usePermissionDraft()
+  const files = useAttachmentDraft(action.busy), permissions = usePermissionDraft(id ? undefined : project)
   const scroll = useRef<HTMLDivElement>(null), follow = usePageScroll(cacheKey, scroll, !!m)
   const composerRef = useRef<HTMLDivElement>(null), inputRef = useRef<HTMLTextAreaElement>(null)
   const mentionListId = useId()
@@ -579,7 +602,7 @@ function Room({ project, id, source, open, toggle, membersOpen, toggleMembers, p
   }
   const pendingQueue = useMemo(() => (m?.queued_messages ?? []).filter(item => ['queued', 'steering'].includes(item.state)), [m?.queued_messages])
   const entryFiles = useMemo(() => m ? entryAttachmentIds(m) : [], [m])
-  const steeredMessages = useMemo(() => (m?.queued_messages ?? []).filter(item => ['steered', 'unknown'].includes(item.state)), [m?.queued_messages])
+  const transcript = useMemo(() => m ? meetingTranscript(m) : [], [m])
   const activeAssistant = m?.active_assistant_messages ?? []
   const scopeId = m ? (m.task_id ?? m.conversation_id ?? m.id) : (source ?? project)
   useLayoutEffect(() => { if (scroll.current && follow.current) scroll.current.scrollTop = scroll.current.scrollHeight }, [m?.version, m?.check?.id, m?.check?.state, m?.queued_messages?.length, activeAssistant.length])
@@ -597,12 +620,12 @@ function Room({ project, id, source, open, toggle, membersOpen, toggleMembers, p
       if (result) { setText(''); setCursor(0); setDismissedStart(null); setNewTopic(false); files.clear() }
     }
   }
-  async function decideTest(decision: 'approve' | 'reject') {
+  async function decideCheck(decision: 'approve' | 'reject') {
     if (!m?.check || m.check.state !== 'pending' || action.busy) return
-    await action.mutate('POST meetings/:id', { id: m.id, body: { action: 'decide_test',
+    await action.mutate('POST meetings/:id', { id: m.id, body: { action: m.check.kind === 'read' ? 'decide_read' : 'decide_test',
       expected_version: m.version, request_id: m.check.id, decision } })
   }
-  async function act(kind: Exclude<MeetingCommand['action'], 'send' | 'decide_test' | 'resume_answer' | 'confirm' | 'back'>) {
+  async function act(kind: Exclude<MeetingCommand['action'], 'send' | 'decide_test' | 'decide_read' | 'resume_answer' | 'confirm' | 'back'>) {
     if (!m) return
     const result = await action.mutate('POST meetings/:id', { id: m.id, body: { action: kind, expected_version: m.version,
       ...(kind === 'finalize' || kind === 'summarize' ? { speaker: 'orchestrator' } : {}) } })
@@ -641,40 +664,46 @@ function Room({ project, id, source, open, toggle, membersOpen, toggleMembers, p
           </div>
         </div>
       </section>}
-      {!!(m?.entries.length || steeredMessages.length || activeAssistant.length) && <div className="fc-room-log">{m?.entries.map((entry, i) => <Fragment key={entry.id ?? i}><article className={'fc-room-entry is-' + entry.author}>
-        {entry.author !== 'user' && <AgentAvatar name={entry.name ?? ''} agentId={entry.author} className="fc-room-avatar" />}
-        <div className="fc-room-entry-main">
-          <header>
-            <strong>{entry.author === 'user' ? '你' : entry.name}</strong>
-            {entry.author === 'planner' && <span className="fc-room-role-tag">规划</span>}
-            {entry.author === 'orchestrator' && <span className="fc-room-role-tag">总控</span>}
-            <time dateTime={entry.at}>{new Date(entry.at).toLocaleTimeString('zh-CN', { hour12: false })}</time>
-          </header>
-          <div className="fc-room-bubble">
-            <MessageContent text={entry.text} scopeId={scopeId} />
+      {m && !!transcript.length && <div className="fc-room-log">{transcript.map(row => {
+        if ('msg' in row) return <IntermediateReply key={'assistant:' + row.msg.id} msg={row.msg} scopeId={scopeId} />
+        if ('entry' in row) {
+          const { entry, index: i } = row
+          return <article key={entry.id ?? i} className={'fc-room-entry is-' + entry.author}>
+            {entry.author !== 'user' && <AgentAvatar name={entry.name ?? ''} agentId={entry.author} className="fc-room-avatar" />}
+            <div className="fc-room-entry-main">
+              <header>
+                <strong>{entry.author === 'user' ? '你' : entry.name}</strong>
+                {entry.author === 'planner' && <span className="fc-room-role-tag">规划</span>}
+                {entry.author === 'orchestrator' && <span className="fc-room-role-tag">总控</span>}
+                <time dateTime={entry.at}>{new Date(entry.at).toLocaleTimeString('zh-CN', { hour12: false })}</time>
+              </header>
+              <div className="fc-room-bubble">
+                <MessageContent text={entry.text} scopeId={scopeId} />
+              </div>
+              {!!entry.files?.length && <MeetingFiles names={entry.files} ids={entryFiles[i]} />}
+              {entry.steering && <SteeringStatus receipt={entry.steering} className="fc-room-entry-status" />}
+              {entry.draft && <details className="fc-room-draft"><summary><Icon name="file" size={15} />查看本轮草稿{entry.draft_version ? `（v${entry.draft_version}）` : ''}<Icon name="chevron-down" size={13} /></summary><MessageContent text={entry.draft} scopeId={m.id} />
+                {entry.draft_version && <DraftReviews meeting={m} version={entry.draft_version} />}
+              </details>}
+            </div>
+          </article>
+        }
+        const { item } = row
+        return <article key={item.id} className="fc-room-entry is-user">
+          <div className="fc-room-entry-main">
+            <header>
+              <strong>你</strong>
+              <time dateTime={item.created_at}>{new Date(item.created_at).toLocaleTimeString('zh-CN', { hour12: false })}</time>
+            </header>
+            <div className="fc-room-bubble">
+              <MessageContent text={item.text} scopeId={scopeId} />
+            </div>
+            {!!item.files?.length && <MeetingFiles names={item.files} ids={attachmentIds(item)} />}
+            {item.steering ? <SteeringStatus receipt={item.steering} targets={m?.guidance?.targets} className="fc-room-entry-status" />
+              : <small className={'fc-room-entry-status' + (item.state === 'unknown' ? ' is-warning' : '')}>{item.state === 'unknown' ? (item.error || messageLabels.unknown) : messageLabels.steering}</small>}
           </div>
-          {!!entry.files?.length && <MeetingFiles names={entry.files} ids={entryFiles[i]} />}
-          {entry.steering && <SteeringStatus receipt={entry.steering} className="fc-room-entry-status" />}
-          {entry.draft && <details className="fc-room-draft"><summary><Icon name="file" size={15} />查看本轮草稿{entry.draft_version ? `（v${entry.draft_version}）` : ''}<Icon name="chevron-down" size={13} /></summary><MessageContent text={entry.draft} scopeId={m.id} />
-            {entry.draft_version && <DraftReviews meeting={m} version={entry.draft_version} />}
-          </details>}
-        </div>
-      </article><IntermediateReplies items={entry.assistant_messages} scopeId={scopeId} /></Fragment>)}
-      {steeredMessages.map(item => <Fragment key={'steered:' + item.id}><article className="fc-room-entry is-user">
-        <div className="fc-room-entry-main">
-          <header>
-            <strong>你</strong>
-            <time dateTime={item.created_at}>{new Date(item.created_at).toLocaleTimeString('zh-CN', { hour12: false })}</time>
-          </header>
-          <div className="fc-room-bubble">
-            <MessageContent text={item.text} scopeId={scopeId} />
-          </div>
-          {!!item.files?.length && <MeetingFiles names={item.files} ids={attachmentIds(item)} />}
-          {item.steering ? <SteeringStatus receipt={item.steering} targets={m?.guidance?.targets} className="fc-room-entry-status" />
-            : <small className={'fc-room-entry-status' + (item.state === 'unknown' ? ' is-warning' : '')}>{item.state === 'unknown' ? (item.error || messageLabels.unknown) : messageLabels.steering}</small>}
-        </div>
-      </article><IntermediateReplies items={item.assistant_messages} scopeId={scopeId} /></Fragment>)}
-      <IntermediateReplies items={activeAssistant} scopeId={scopeId} />
+        </article>
+      })}
       </div>}
       {!!m?.recovery_items?.length && <div className="fc-room-notice" role="status">
         <strong>本次复核范围{m.state === 'discussing' && !m.conclusion_version && ' · 等待会议结论'}</strong>
@@ -685,15 +714,22 @@ function Room({ project, id, source, open, toggle, membersOpen, toggleMembers, p
         <strong>待决事项{m.draft_version ? ` · 草稿 v${m.draft_version}` : ''}</strong>
         <ul>{m.unresolved.map((item, i) => <li key={i}>{item}</li>)}</ul>
       </div>}
-      {running && m?.check && <section className="fc-room-notice fc-room-check" aria-label="会议测试" aria-live="polite">
-        <strong>{m.speaker === 'planner' ? '规划 Agent' : '总控'} · {{ review: '正在审查测试命令', pending: '请求运行测试', running: '正在运行测试' }[m.check.state]}</strong>
-        <p>{m.check.description}</p>
-        <small>{m.check.shell} · {m.check.directory}</small>
-        <pre dir="ltr">{m.check.command}</pre>
-        <p>项目只读，临时目录可写。命令可联网，最长运行 120 秒。</p>
+      {running && m?.check && <section className="fc-room-notice fc-room-check" aria-label={m.check.kind === 'read' ? '单次文件读取' : '会议测试'} aria-live="polite">
+        <strong>{m.speaker === 'planner' ? '规划 Agent' : '总控'} · {m.check.kind === 'read' ? '请求单次读取项目文件'
+          : { review: '正在审查测试命令', pending: '请求运行测试', running: '正在运行测试' }[m.check.state]}</strong>
+        {m.check.kind === 'read' ? <>
+          <pre dir="ltr">{m.check.path}</pre>
+          <small>{m.check.range}</small>
+          <p>{m.check.description}</p>
+        </> : <>
+          <p>{m.check.description}</p>
+          <small>{m.check.shell} · {m.check.directory}</small>
+          <pre dir="ltr">{m.check.command}</pre>
+          <p>项目只读，临时目录可写。命令可联网，最长运行 120 秒。</p>
+        </>}
         {m.check.state === 'pending' && <div className="fc-actions">
-          <Button variant="primary" size="sm" disabled={action.busy} onClick={() => void decideTest('approve')}>批准本次测试</Button>
-          <Button variant="outline" size="sm" disabled={action.busy} onClick={() => void decideTest('reject')}>拒绝测试</Button>
+          <Button variant="primary" size="sm" disabled={action.busy} onClick={() => void decideCheck('approve')}>{m.check.kind === 'read' ? '批准本次读取' : '批准本次测试'}</Button>
+          <Button variant="outline" size="sm" disabled={action.busy} onClick={() => void decideCheck('reject')}>{m.check.kind === 'read' ? '拒绝读取' : '拒绝测试'}</Button>
         </div>}
       </section>}
       {running && !m?.check && <div className="fc-room-status-row" role="status" aria-live="polite"><MessageStatus text={`${m?.speaker === 'planner' ? plannerName : masterName} ${m?.progress ?? (m?.finalizing ? '正在制定正式执行计划' : '正在发言')}`} active /></div>}
@@ -796,7 +832,7 @@ function Room({ project, id, source, open, toggle, membersOpen, toggleMembers, p
               onClick={() => { setNewTopic(!newTopic); inputRef.current?.focus() }}>{newTopic ? '取消新议题' : '另起议题'}</Button>}
             {newTopic && running && <small>将在本轮结束后单独讨论</small>}
             {running && !newTopic && <FollowupMenu value={delivery} onChange={setDelivery} disabled={action.busy} />}
-            {!id && !source && <PermissionSelect value={permissions.value} onChange={permissions.onChange} disabled={action.busy || permissions.blocked} />}
+            {!id && !source && <PermissionSelect key={project} {...permissions} disabled={action.busy || permissions.blocked} />}
             <div className="fc-composer-context-end">
               {!id && !source && <label className="fc-context-chip fc-room-budget">
                 <span>每轮最多</span>
@@ -808,6 +844,7 @@ function Room({ project, id, source, open, toggle, membersOpen, toggleMembers, p
               <Button variant="primary" disabled={blocked} aria-label={action.busy ? messageLabels.sending : '发送会议消息'} className="fc-composer-send" onClick={() => void send()} icon={<Icon name="arrow-up" size={18} />}><span className="fc-sr-only">{action.busy ? messageLabels.sending : '发送'}</span></Button>
             </div>
           </div>
+          {!id && permissions.error && <Message error>{permissions.error}</Message>}
         </div>}
       </div>
     </div>

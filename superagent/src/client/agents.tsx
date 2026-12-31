@@ -15,6 +15,7 @@ import type { ClusterApi } from '../app/cluster-http.ts'
 import STYLES from './fluent.css?raw'
 import type { ChatToolEvent } from '../cluster/chat-tools.ts'
 import { ChatApprovals } from './task-approvals.tsx'
+import { ResourceWait, WorkspaceNotice } from './resource-wait.tsx'
 import { MessageContent } from './message-content.tsx'
 import type { VisualBlock } from '../cluster/visual-model.ts'
 import { MessageStatus } from './chat-status.tsx'
@@ -51,8 +52,8 @@ function profileName(profiles: readonly AgentProfile[], agentId?: string): strin
 }
 export function assistantChatMessage(message: AssistantMessage): ChatMessage {
   const agentId = message.agent_id ?? 'orchestrator'
-  return { key: 'assistant:' + message.id, sourceKey: 'assistant:' + message.id, order: 1000000000 + message.seq, at: message.created_at,
-    author: message.agent_name || roleName(message.role ?? agentId), agentId, text: message.text, kind: '中间答复', scopeId: message.scope,
+  return { key: 'assistant:' + message.id, sourceKey: 'assistant:' + message.id, order: message.seq, at: message.created_at,
+    author: message.agent_name || roleName(message.role ?? agentId), agentId, text: message.text, blocks: message.blocks, kind: '中间答复', scopeId: message.scope,
     source: '助手消息 ' + message.id + ' · 输入 ' + message.input_id, busy: message.state === 'streaming',
     status: message.state === 'interrupted' ? '答复生成已中断，已产生正文保留' : undefined }
 }
@@ -491,10 +492,18 @@ function TaskConversationContent({ id, chatOnly = false, compose = false, approv
     const work = taskWork(data?.events ?? [], detail)
     for (const message of originalMessages(entries, profiles.data ?? [], images, task?.project_id)) messages.set(message.key, message)
     const assignments = new Map<string, ClusterEvent['data']>()
+    const revisions = new Map<string, number>()
+    const addEvent = (message: ChatMessage, order: number) => {
+      // A revision or receipt updates its original row. A later event must not move it past a user interjection.
+      const first = messages.get(message.key)
+      messages.set(message.key, { ...message, order: first?.order ?? order, at: first?.at ?? message.at })
+    }
     for (const event of data?.events ?? []) {
       if (event.type === 'assistant.message') {
         // Older worker replies identify their assignment by the root input, even when replying to guidance.
         const reply = event.data as unknown as AssistantMessage
+        if ((revisions.get(reply.id) ?? 0) > (reply.revision ?? 0)) continue
+        if (reply.revision) revisions.set(reply.id, reply.revision)
         const replyAgentId = reply.agent_id ?? 'orchestrator'
         const saved = assignments.get(reply.parent_input_id)
         const run = saved && saved.agent_id === replyAgentId ? saved : undefined
@@ -503,14 +512,14 @@ function TaskConversationContent({ id, chatOnly = false, compose = false, approv
           || profiles.data?.find(profile => profile.id === replyAgentId)?.name
         const message = assistantChatMessage({ ...reply, agent_name: name })
         message.workItem = chatWorkItem(reply.step_index === undefined && run ? run : event.data)
-        messages.set(message.key, message)
+        addEvent(message, event.seq)
         continue
       }
       if (event.type.startsWith('collaboration.') && typeof event.data.assignment_id === 'string' && typeof event.data.agent_id === 'string')
         assignments.set(event.data.assignment_id, event.data)
       if (!chatOnly || ['execution.rework', 'planning.failed', 'self_check.result', 'orchestrator.notice_failed', 'native.session.paused', 'native.rework_session_unavailable'].includes(event.type) ||
           event.type === 'delivery.completed' && event.data.master_decision || /^(collaboration|conversation|steering|revision)\./.test(event.type))
-        for (const message of eventMessages(event, profiles.data ?? [], images, work, detail?.task.project_id)) messages.set(message.key, message)
+        for (const message of eventMessages(event, profiles.data ?? [], images, work, detail?.task.project_id)) addEvent(message, event.seq)
     }
     const settled = new Set<string>()
     let latest: ClusterEvent | undefined
@@ -535,6 +544,8 @@ function TaskConversationContent({ id, chatOnly = false, compose = false, approv
       <div className="fc-chat-stage-main">
         {task?.project_id && <TaskMeetingNotice project={task.project_id} task={id} planAt={detail?.plan?.created_at} running={task.stage === 'running'} />}
         {approvals && <ChatApprovals key={'approvals:' + id} id={id} changed={reload} />}
+        {task && (planning || ['running', 'verifying', 'waiting_input', 'cancelling'].includes(task.stage)) && <ResourceWait key={id} id={id} />}
+        {detail && <WorkspaceNotice key={'workspace:' + id} detail={detail} reload={refresh} stale={!!progress.error || progress.restoring} />}
         <div className="fc-conversation-scroll" ref={scroll} onScroll={event => {
           const element = event.currentTarget
           // A question near the top can trigger a scroll event without the user asking for another page.
@@ -716,6 +727,7 @@ export function GroupChatMessages({ id, messages, detail, active = false, onRese
     type ChainSegment = { kind: 'chain'; key: string; items: ChatMessage[]; end?: WorkState; exchanges: number }
     const groups: ({ kind: 'message'; message: ChatMessage } | ChainSegment)[] = []
     const questions = new Set<string>()
+    const nativeMessages = new Set<string>()
     let exchanges = 0
     const chainKey = (owner: string, workItem?: ChatMessage['workItem']) =>
       workItem ? `${owner}::${workItem.id}::${workItem.attempt}` : owner
@@ -735,6 +747,12 @@ export function GroupChatMessages({ id, messages, detail, active = false, onRese
       openChains.clear()
     }
     for (const message of ordered) {
+      if (message.progress?.message_id && isAssistantMessage(message.progress) && message.progress.state === 'completed') {
+        const key = JSON.stringify([message.scopeId ?? id, message.agentId, message.inputId, message.workItem?.id,
+          message.workItem?.attempt, message.progress.thread_id, message.progress.message_id])
+        if (nativeMessages.has(key)) continue
+        nativeMessages.add(key)
+      }
       if (message.progress && !isAssistantMessage(message.progress)) {
         const key = chainKey(message.agentId ?? message.author, message.workItem)
         const existing = openChains.get(key)
@@ -768,7 +786,7 @@ export function GroupChatMessages({ id, messages, detail, active = false, onRese
       }
     }
     return { segments: groups, questions }
-  }, [messages])
+  }, [id, messages])
   return <><InvitedMeetings key={id} messages={messages}><ol className="fc-chat-log" aria-live="polite" aria-relevant="additions text">{segments.map(segment => segment.kind === 'chain'
     ? <ThoughtChainCard key={segment.key} items={segment.items} translations={translations} {...chainActivity(segment.items[0]!, segment.end, active, detail)}
       collapsed={collapsed.has(segment.key)} toggle={() => toggleChain(segment.key)}
@@ -795,7 +813,9 @@ export function GroupChatMessages({ id, messages, detail, active = false, onRese
               data-peer-question={peer?.type === 'question' ? peer.questionId : undefined}>{addressed}</p>
             : message.displayText !== undefined ? <button type="button" className="fc-message-body fc-message-mask fc-preserve" title="点击查看原文" aria-haspopup="dialog"
             onClick={() => setSelected(message)}>{message.displayText}</button>
-            : message.user || message.progress && isAssistantMessage(message.progress) ? <p className="fc-message-body fc-preserve">{message.text}{message.progress?.truncated && '…（已截断）'}</p> : <MessageContent text={message.text} blocks={message.blocks} scopeId={message.scopeId ?? id} />}
+            : message.user ? <p className="fc-message-body fc-preserve">{message.text}</p>
+            : <MessageContent text={message.text} blocks={message.blocks} scopeId={message.scopeId ?? id} />}
+          {message.progress?.truncated && <small className="fc-field-note">…（已截断）</small>}
           <AttachmentImages images={message.images} />
           {message.kind === '状态记录' && message.detail && <details className="fc-chat-source">
             <summary>查看校验详情</summary><pre>{message.detail}</pre></details>}

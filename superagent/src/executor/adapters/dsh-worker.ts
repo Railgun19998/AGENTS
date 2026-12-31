@@ -4,6 +4,7 @@ import { DshInProcess } from './dsh-reasoner.ts'
 import { markHostEnvelope } from './host-envelope.ts'
 import { dshPlugin } from './dsh-runtime.ts'
 import { dshHostTools, dshWorkerCommand, dshWorkerPermissions } from './dsh-files.ts'
+import { dshWorkerResource } from './resource-tools.ts'
 import { randomUUID } from 'node:crypto'
 import type { LiveTurn } from './codex-reasoner.ts'
 import { finishWorker } from '../../infra/worker-reply.ts'
@@ -65,7 +66,7 @@ if (process.send) process.on('message', async (message: any) => {
     let lastProgress = -Infinity
     let thread: string | undefined
     const request = (method: string, params: Record<string, unknown>) => new Promise((resolve, reject) => {
-      if (abort.signal.aborted) { reject(new Error('权限请求已取消')); return }
+      if (abort.signal.aborted || active !== abort || !process.connected) { reject(new Error('权限请求已取消')); return }
       const id = randomUUID(); requests.set(id, { resolve, reject }); send({ type: 'request', id, method, params })
     })
     const adapter = new DshInProcess({ apiKey: () => message.key, sessionsDirectory: message.sessionsDirectory, timeout_ms: message.timeout_ms },
@@ -86,6 +87,14 @@ if (process.send) process.on('message', async (message: any) => {
           send({ type: 'event', event, data, thread_id })
         },
         dsh_files: message.session.dsh_files === true ? dshWorkerPermissions(request) : undefined,
+        resource: message.session.resource === true
+          ? dshWorkerResource(request, () => active === abort && !!process.connected && !abort.signal.aborted) : undefined,
+        assertWork: () => {
+          if (active !== abort || !process.connected || abort.signal.aborted) throw new Error('DSH 宿主连接已中断。')
+        },
+        host_tools: message.session.host_tools && { ...message.session.host_tools,
+          execute: (name: string, args: unknown, callId: string, owner: string) => owner && owner === thread
+            ? request('agents/host', { name, args, callId, thread }) : Promise.reject(new Error('DSH 宿主工具身份不匹配。')) },
         investigation_tools: message.session.investigation_tools && { ...message.session.investigation_tools,
           command: undefined,
           commandAsync: message.session.investigation_tools.command === true ? dshWorkerCommand(request) : undefined,

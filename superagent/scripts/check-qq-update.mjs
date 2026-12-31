@@ -9,6 +9,7 @@ mkdirSync(cache, { recursive: true })
 const db = new DatabaseSync(resolve('.local-cluster/data/orchestrator.sqlite'), { readOnly: true })
 const hash = value => createHash('sha256').update(value).digest('hex')
 function idle() {
+  assert.ok(!db.prepare("SELECT 1 FROM kv WHERE (key='schema' AND CAST(value AS INTEGER)>16) OR key GLOB 'resource-lease:*' AND json_extract(value,'$.state') IS NOT 'released' LIMIT 1").get(), 'Resource leases remain active or require review')
   const counts = {
     tasks: db.prepare("SELECT COUNT(*) AS n FROM cluster_task_group WHERE value ->> '$.planning.state' IN ('queued','running') OR value ->> '$.stage' IN ('running','verifying','delivering','cancelling')").get().n,
     memory: db.prepare("SELECT COUNT(*) AS n FROM cluster_memory_job WHERE value ->> '$.state' IN ('queued','running')").get().n,

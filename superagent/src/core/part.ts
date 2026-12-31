@@ -15,13 +15,23 @@ export interface EngineOptions {
   prepareTicket?: (ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>) => Ticket
   authorizeExecution?: (ticket: Ticket) => void
   clusterExecution?: {
+    /** The local host selects direct execution or Git worktrees. Injected executors supply their own execution boundary. */
+    workspacePolicy?: 'host' | 'external'
+    worktreePolicy?(projectId: string, owner: string): string | undefined
+    exitStatus?(ticket: Ticket, envelope: import('../cluster/model.ts').ExecutionEnvelope): import('../cluster/model.ts').ExitStatus | undefined
+    integrationStatus?(task: import('../cluster/model.ts').TaskGroup): import('../cluster/model.ts').IntegrationStatus | undefined
+    retentionStatus?(task: import('../cluster/model.ts').TaskGroup): import('../cluster/model.ts').TaskGroupDetail['workspace_retention']
+    releaseWorkspaces?(taskId: string): void
     active?(assignmentId: string): boolean
     canReplaceUnsent?(ticket: Ticket, fresh: boolean): boolean
     reviewCancelledHandoff?(ticket: Ticket, envelope: import('../cluster/model.ts').ExecutionEnvelope):
       { pending: number; unknown: number; evidence: string } | undefined
+    reviewReworkExit?(ticket: Ticket, envelope: import('../cluster/model.ts').ExecutionEnvelope):
+      { pending: number; unknown: number; evidence: string } | undefined
     prepare(plan: import('../cluster/model.ts').PlanRevision, scope: import('../cluster/model.ts').ExecutionScope,
       task?: import('../cluster/model.ts').TaskGroup): import('../cluster/model.ts').ExecutionBinding[]
-    validate(ticket: Ticket, envelope: import('../cluster/model.ts').ExecutionEnvelope, phase?: 'delivery'): void
+    validate(ticket: Ticket, envelope: import('../cluster/model.ts').ExecutionEnvelope,
+      phase?: 'delivery' | 'rework' | { round: import('../cluster/delivery-model.ts').VerificationRound }): void
     reviewResume?(ticket: Ticket, envelope: import('../cluster/model.ts').ExecutionEnvelope, manual?: boolean): import('../cluster/working-version.ts').ResumeReview
     validateResume?(ticket: Ticket, envelope: import('../cluster/model.ts').ExecutionEnvelope, thread: string, freshAfter?: string): void
     blocked?(task: import('../cluster/model.ts').TaskGroup): void

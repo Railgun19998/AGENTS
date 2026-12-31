@@ -18,6 +18,7 @@ import { useAttachmentDraft } from './attachments.tsx'
 import { attachmentIds, AttachmentThumbnail, imageIndex, imageName, messageImages } from './attachment-images.tsx'
 import { PermissionSelect, usePermissionDraft } from './workflow-permissions.tsx'
 import { ChatToolInbox } from './chat-tools.tsx'
+import { ResourceWait } from './resource-wait.tsx'
 import type { ConversationMessage, ConversationPage, ChatInput } from '../cluster/conversations.ts'
 import type { Consultation } from '../cluster/consultations.ts'
 import { FollowupMenu, QueuedMessage } from './task-steering.tsx'
@@ -71,7 +72,7 @@ function chatMessages(messages: ConversationMessage[], images: ReturnType<typeof
   }
   const cards = conclusionCards(messages.flatMap(message => message.meeting_id ? [{
     id: message.meeting_id, version: message.conclusion_version ?? 1, replaced: message.superseded_by,
-    text: message.text, at: message.created_at, order: message.seq * 2, key: 'chat:' + message.id,
+    text: message.text, at: message.created_at, order: message.transcript_order ?? message.seq * 2, key: 'chat:' + message.id,
   }] : []))
   return messages.flatMap<ChatMessage>(message => {
     if (message.meeting_id) return cards.filter(card => card.key === 'chat:' + message.id)
@@ -82,14 +83,14 @@ function chatMessages(messages: ConversationMessage[], images: ReturnType<typeof
       detail: receipt.state === 'unknown' || receipt.state === 'rejected' ? receipt.message || message.error : undefined }
       : { busy: message.state === 'running', status: message.state === 'queued' ? messageLabels.queued : message.state === 'steering' ? messageLabels.steering
         : message.state === 'withdrawn' ? messageLabels.withdrawn : message.state === 'running' ? (message.waiting_consultations ? '正在协同成员处理' : '总控正在回复') : message.state === 'cancelled' ? '已停止回复' : message.state === 'unknown' ? messageLabels.unknown : message.state === 'failed' ? '回复失败' : undefined }
-    return [{ key: 'chat:' + message.id, sourceKey: 'chat:' + message.id, order: message.seq * 2, at: message.created_at, author: '你', recipient: masterName, recipientAgentId: 'orchestrator',
+    return [{ key: 'chat:' + message.id, sourceKey: 'chat:' + message.id, order: message.transcript_order ?? message.seq * 2, at: message.created_at, author: '你', recipient: masterName, recipientAgentId: 'orchestrator',
       text: message.text, user: true, kind: message.qq ? '来自 QQ' : '用户消息', source: '对话原文 #' + message.seq, ...status,
       images: messageImages(message, images),
       pending: ['queued', 'steering', 'withdrawn'].includes(message.state),
       ...(!hasReply && msgConsultations.length ? { consultations: msgConsultations } : {}) },
       ...(message.assistant_messages ?? []).map(item => assistantChatMessage({ ...item,
         agent_name: item.agent_name || profiles?.find(profile => profile.id === (item.agent_id ?? 'orchestrator'))?.name })),
-      ...(hasReply ? [{ key: 'reply:' + message.id, sourceKey: 'reply:' + message.id, inputId: message.id, order: message.seq * 2 + 1, at: message.failed_at ?? message.replied_at ?? message.created_at,
+      ...(hasReply ? [{ key: 'reply:' + message.id, sourceKey: 'reply:' + message.id, inputId: message.id, order: message.reply_order ?? message.seq * 2 + 1, at: message.failed_at ?? message.replied_at ?? message.created_at,
         author: message.error ? '系统' : masterName, agentId: message.error ? undefined : 'orchestrator', text: message.reply ?? message.error!, blocks: message.blocks, scopeId: message.conversation_id, fileChangesRef: message.file_changes_ref, kind: message.error ? '回复失败' : '总控回复',
         ...(msgConsultations.length ? { consultations: msgConsultations } : {}),
         ...(message.invited_meeting_id && projectId ? { invitedMeeting: { projectId, id: message.invited_meeting_id, topic: message.invited_meeting_topic } } : {}),
@@ -177,6 +178,7 @@ function ConversationView({ id, outbox }: { id: string; outbox: MessageOutbox })
     {!chat && messages.length > 0 && <section className="fc-conversation is-chat" aria-label="Agent 对话"><div className="fc-conversation-scroll" ref={scroll}><GroupChatMessages id={id} messages={messages} active={busy} /></div></section>}
     {chat && <>
       {!chat.task_id && !page.restoring && <ChatToolInbox id={id} tools={page.data?.tools} error={page.error} changed={page.reload} />}
+      {!chat.task_id && !page.restoring && (busy || rows.at(-1)?.state === 'unknown') && <ResourceWait key={id} id={id} />}
       {chat.task_id || chat.history_task_id ? <TaskConversation key={chat.task_id ?? chat.history_task_id} id={(chat.task_id ?? chat.history_task_id)!} chatOnly compose={!!chat.task_id} approvals={!!chat.task_id} title={chat.title} headerActions={meetingLinks} intro={messages} toolEvents={page.data?.tools?.events}
         goalSourceMessageId={chat.task_id ? chat.task_source_message_id : undefined}
         originalHistory={{ has_older: !!olderAvailable, loading: loadingOlder, load: older }} />
@@ -224,7 +226,8 @@ function ChatComposer({ id, projectId, latest, created, changed = async () => {}
   const showProjectControls = !id || !!project || meeting || !!latest?.team_requested || !!latest?.planner_requested
   const form = useRef<HTMLFormElement>(null), locked = useRef(false), retrySend = useRef<(send: ChatSubmission) => void>()
   const mutation = useMutation(async () => {})
-  const action = { ...mutation, busy: mutation.busy || posting }, attachments = useAttachmentDraft(action.busy, scope), permissions = usePermissionDraft()
+  const action = { ...mutation, busy: mutation.busy || posting }, attachments = useAttachmentDraft(action.busy, scope)
+  const permissions = usePermissionDraft(project, projects)
   retrySend.current = send => { void submit({ preventDefault() {} } as FormEvent, send) }
   async function submit(event: FormEvent, resend?: ChatSubmission) {
     event.preventDefault()
@@ -280,26 +283,26 @@ function ChatComposer({ id, projectId, latest, created, changed = async () => {}
     if (result && mounted.current) created(result.conversation.id, result.conversation.project_id)
   }
   async function startTeam() {
-    if (!id || !project || !latest?.team_requested) return
+    if (!id || !project || !latest?.team_requested || permissions.blocked) return
     const result = await action.mutate('POST conversations/:id/plan', { id, body: { text: latest.text, project_id: project,
       source_message_id: latest.id, network_access: latest.network_access,
-      permission_mode: latest.permission_mode, reference_attachment_ids: [...new Set([...latest.attachment_ids, ...latest.reference_attachment_ids ?? []])] } })
+      permission_mode: permissions.value, reference_attachment_ids: [...new Set([...latest.attachment_ids, ...latest.reference_attachment_ids ?? []])] } })
     if (result) { void changed(); nav?.runtime(project, id) }
   }
   async function startInvitedMeeting() {
-    if (!id || !project || !latest?.planner_requested) return
+    if (!id || !project || !latest?.planner_requested || permissions.blocked) return
     const topic = latest.planner_requested.topic + (latest.planner_requested.focus ? '\n关注点：' + latest.planner_requested.focus : '')
     const room = await action.mutate('POST meetings', { body: { project_id: project, conversation_id: id, text: topic,
       invitation_message_id: latest.id, network_access: latest.network_access,
-      permission_mode: latest.permission_mode, reference_attachment_ids: [...new Set([...latest.attachment_ids, ...latest.reference_attachment_ids ?? []])] } })
+      permission_mode: permissions.value, reference_attachment_ids: [...new Set([...latest.attachment_ids, ...latest.reference_attachment_ids ?? []])] } })
     if (room) { void changed(); nav?.room(room.project_id, room.id) }
   }
   return <div className="fc-command-input">{queue}
     {latest?.team_requested && !busy && <div className="fc-actions">
-      <Button variant="outline" disabled={!project || action.busy} onClick={() => void startTeam()}>在所选项目发起协作</Button>
+      <Button variant="outline" disabled={!project || action.busy || permissions.blocked} onClick={() => void startTeam()}>在所选项目发起协作</Button>
     </div>}
     {latest?.planner_requested && !busy && <div className="fc-actions">
-      <Button variant="outline" disabled={!project || action.busy} onClick={() => void startInvitedMeeting()}>在所选项目发起讨论</Button>
+      <Button variant="outline" disabled={!project || action.busy || permissions.blocked} onClick={() => void startInvitedMeeting()}>在所选项目发起讨论</Button>
     </div>}<div className="fc-sender-shell"><form ref={form} className="fc-composer fc-chat-composer" aria-label="群聊消息" onDragOver={attachments.onDragOver} onDrop={attachments.onDrop} onSubmit={event => { void submit(event) }}>
     {attachments.picker}
     <textarea aria-label="给总控的指令" rows={2} required={!attachments.hasFiles && !references.length} maxLength={16000} value={text} disabled={action.busy} onPaste={attachments.onPaste}
@@ -327,7 +330,7 @@ function ChatComposer({ id, projectId, latest, created, changed = async () => {}
       onConfirm={value => { setProject(value); setPlanning(true); setSetupOpen(false) }} />
     {busy && !meeting && <FollowupMenu compact value={delivery} onChange={setDelivery} disabled={action.busy} />}
     <div className="fc-composer-context-end">
-      <PermissionSelect value={permissions.value} onChange={permissions.onChange} disabled={action.busy || permissions.blocked} />
+      <PermissionSelect key={project} {...permissions} disabled={action.busy || permissions.blocked} />
       <AgentModelPicker disabled={action.busy} onBusyChange={setModelBusy} />
       {busy && stop && <Button className="fc-composer-pause" aria-label="停止回复" title="停止回复" disabled={action.busy} onClick={stop} icon={<Icon name="pause" size={16} />}><span className="fc-sr-only">停止回复</span></Button>}
       <Button className="fc-composer-send" variant="primary" aria-label={action.busy ? messageLabels.sending : '发送指令'} onClick={() => void submit({ preventDefault() {} } as FormEvent)} disabled={action.busy || modelBusy || attachments.blocked || permissions.blocked || meeting && (!project || busy) || !text.trim() && !attachments.hasFiles && !references.length} icon={<Icon name="arrow-up" size={18} />}><span className="fc-sr-only">{action.busy ? messageLabels.sending : '发送'}</span></Button>
@@ -335,6 +338,7 @@ function ChatComposer({ id, projectId, latest, created, changed = async () => {}
   </div></div>
   {meeting && busy && <p className="fc-composer-hint" role="status">请等待当前回复结束，再进入会议室。</p>}
   {meeting && !project && <p className="fc-composer-hint" role="status">请选择所属项目，再进入会议室。</p>}
+  {permissions.error && <Message error>{permissions.error}</Message>}
   {action.error && <Message error>{action.error}</Message>}
   </div>
 }

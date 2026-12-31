@@ -1,9 +1,12 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, symlinkSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { clusterHost } from './fixtures/cluster.ts'
+import { deliveryHost, deliveryIdentity } from './fixtures/task-delivery.ts'
+import { Conversations } from '../src/cluster/conversations.ts'
+import { RuntimeSecrets } from '../src/cluster/runtime-secrets.ts'
 import { prepareVisuals, readArtifact, artifactFile, artifactContent } from '../src/cluster/visuals.ts'
 import { CHAT_VISUAL_PROTOCOL, VISUAL_PROTOCOL, VisualBlockSchema, type VisualBlock } from '../src/cluster/visual-model.ts'
 import { managementHandler } from '../src/app/http.ts'
@@ -70,6 +73,122 @@ it('snapshots local Markdown images without rewriting text, skips literal code a
   expect(blocks).toHaveLength(1); expect(blocks[0]).toMatchObject({ inline: true, source: 'figure.png', artifact_id: expect.any(String) })
   const inline = prepareVisuals(h.store, { id: h.scope.id, owner: h.scope.owner }, [{ type: 'file', name: 'container.csv', source: 'data:text/csv;base64,' + Buffer.from('x,y\n0,1').toString('base64') }])![0]!
   expect(inline.error).toBeUndefined(); expect(readArtifact(h.store, inline.artifact_id!, h.scope.id, h.scope.owner).media_type).toBe('text/csv')
+})
+const fence = (kind: string, body: string) => ['```' + kind, body, '```'].join('\n')
+const download = (source: string) => fence('agents-file', JSON.stringify({ source, name: '结果.txt' }))
+it('registers only opted-in final Markdown resources, deduplicates them and preserves their original versions', async () => {
+  const h = setup(), html = '<title>对照</title><button>显示结果</button>'
+  writeFileSync(join(h.directory, 'result.txt'), 'original')
+  const text = [fence('agents-html', html), download('result.txt'), download('result.txt'), fence('agents-html', html)].join('\n')
+  expect(prepareVisuals(h.store, h.scope, undefined, text)).toBeUndefined()
+  const scope = { ...h.scope, markdownResources: true }
+  const result = prepareVisuals(h.store, scope, undefined, text)!
+  expect(result).toEqual([
+    expect.objectContaining({ type: 'html', inline: true, code: html, artifact_id: expect.any(String) }),
+    expect.objectContaining({ type: 'file', inline: true, source: 'result.txt', name: '结果.txt', artifact_id: expect.any(String) }),
+  ])
+  const reopened = new Store(h.store.path)
+  try {
+    const page = await artifactContent(reopened, result[0]!.artifact_id!, scope.id, scope.owner, true)
+    expect(page.headers['content-security-policy']).toContain('sandbox allow-scripts')
+    expect(page.headers['content-security-policy']).toContain("connect-src 'none'")
+    const id = result[1]!.artifact_id!
+    const file = readArtifact(reopened, id, scope.id, scope.owner)
+    expect(file.file?.relative_path).toBe('result.txt')
+    expect(file.data).toBe('')
+    writeFileSync(join(h.directory, 'result.txt'), 'changed')
+    await expect(artifactContent(reopened, id, scope.id, scope.owner, false)).rejects.toMatchObject({ code: 'hash_mismatch' })
+  } finally { reopened.close() }
+  expect(h.store.keys('visual-artifact:')).toHaveLength(2)
+})
+it('keeps quoted, ordinary, incomplete and nested examples inert without suppressing valid Markdown images', () => {
+  const h = setup(), scope = { ...h.scope, markdownResources: true }
+  const example = [fence('agents-html', '<button>示例</button>'), download('result.txt'), '![示例](hidden.png)'].join('\n')
+  const text = [fence('html', '<script>window.example=1</script>'), fence('json', '{"source":"result.txt","name":"结果.txt"}'),
+    '````markdown', example, '````', example.split('\n').map(line => '> ' + line).join('\n'),
+    '![图](https://example.com/a.png)', '```agents-html', '![示例](hidden.png)', '<p>未结束'].join('\n')
+  expect(prepareVisuals(h.store, scope, undefined, text)).toEqual([{ type: 'image', source: 'https://example.com/a.png', inline: true, alt: '图' }])
+  expect(h.store.keys('visual-artifact:')).toHaveLength(0)
+})
+it('does not grant extra file access from Markdown and checks the owner before registration', () => {
+  const h = setup(), scope = { ...h.scope, markdownResources: true }
+  const project = join(h.directory, 'project')
+  mkdirSync(project)
+  writeFileSync(join(project, '.env.local'), 'private')
+  writeFileSync(join(h.directory, 'outside.txt'), 'outside')
+  const files = ['../outside.txt', '.env.local', 'artifact:' + crypto.randomUUID()].map(download).join('\n')
+  const denied = prepareVisuals(h.store, { ...scope, directory: project }, undefined, files)!
+  expect(denied).toHaveLength(3)
+  expect(denied.every(block => block.inline && block.error && !block.artifact_id)).toBe(true)
+  const textOnly = prepareVisuals(h.store, { ...scope, directory: undefined }, undefined, download('outside.txt'))!
+  expect(textOnly[0]?.error).toContain('没有获准')
+  prepareVisuals(h.store, { ...scope, owner: 'other-owner' }, undefined, [download('outside.txt'), fence('agents-html', '<button>测试</button>')].join('\n'))
+  expect(h.store.keys('visual-artifact:')).toHaveLength(0)
+})
+it('links only exact published versions and keeps downloads available after removing a private copy', async () => {
+  const h = setup(), directory = join(h.directory, 'copy'), publishedDirectory = join(h.directory, 'project')
+  const scope = { ...h.scope, markdownResources: true, directory, publishedDirectory }
+  for (const root of [directory, publishedDirectory]) {
+    mkdirSync(root)
+    writeFileSync(join(root, 'result.txt'), 'delivered')
+    writeFileSync(join(root, 'changed.txt'), root === directory ? 'old' : 'new')
+  }
+  writeFileSync(join(publishedDirectory, 'extra.txt'), 'other')
+  const sources = ['result.txt', join(directory, 'result.txt'), join(publishedDirectory, 'result.txt'), 'changed.txt', 'extra.txt']
+  const blocks = prepareVisuals(h.store, scope, undefined, sources.map(download).join('\n'))!
+  expect(blocks).toHaveLength(5)
+  expect(blocks.slice(3).every(block => block.error && !block.artifact_id)).toBe(true)
+  expect(h.store.keys('visual-artifact:')).toHaveLength(3)
+  rmSync(join(directory, 'result.txt'))
+  for (const block of blocks.slice(0, 3)) {
+    const artifact = readArtifact(h.store, block.artifact_id!, scope.id, scope.owner)
+    expect(artifact).toMatchObject({ directory: publishedDirectory, file: { relative_path: 'result.txt' } })
+    if (process.platform !== 'win32') continue
+    const download = await artifactContent(h.store, artifact.id, scope.id, scope.owner, false)
+    if (!('stream' in download)) throw new Error('预期为已登记的文件下载。')
+    try {
+      const chunks = []
+      for await (const data of download.stream) chunks.push(data)
+      expect(Buffer.concat(chunks).toString('utf8')).toBe('delivered')
+    } finally { await download.close() }
+  }
+})
+it('keeps plain chat downloads linked to the project after releasing the direct lease', async () => {
+  const h = deliveryHost({ run: async () => { throw new Error('Unexpected dispatch') } }, undefined, true)
+  vi.stubEnv('CLUSTER_HOST_TOOLS', '1')
+  vi.stubEnv('CLUSTER_NO_FUNCTION_MODELS', '[]')
+  const secrets = vi.spyOn(RuntimeSecrets.prototype, 'read').mockReturnValue(undefined)
+  try {
+    const chats = new Conversations(h.store, h.effects, h.engine)
+    const { conversation, sent_message_id } = chats.start({ project_id: 'delivery-project', permission_mode: 'auto', text: '生成文件并提供下载' }, deliveryIdentity())
+    const answer = (output: string) => ({ output, thread_id: crypto.randomUUID(), turn_id: crypto.randomUUID() })
+    let directory = ''
+    await chats.run(conversation.id, sent_message_id!, () => ({
+      capabilities: { text: true, host_tools: true, steer: 'unsupported', attribution: 'native', intermediate: 'native', streaming: false },
+      async run(_role, _input, _schema, _signal, _config, session) {
+        expect(session!.host_tools!.definitions.map(tool => tool.name)).not.toContain('agents_display')
+        if (!session!.direct_workspace) {
+          expect(await session!.host_tools!.execute('agents_request_workspace', {}, 'ask', 'thread')).toMatchObject({ state: 'submitted' })
+          return answer('开始。')
+        }
+        directory = session!.directory
+        writeFileSync(join(directory, 'result.txt'), 'published')
+        return answer(download('result.txt'))
+      },
+    }), h.settings, new AbortController().signal)
+    const message = chats.page(conversation.id, 'local-owner').messages[0]!
+    expect(message, message.error).toMatchObject({ state: 'replied', reply: download('result.txt'),
+      blocks: [{ type: 'file', inline: true, artifact_id: expect.any(String) }] })
+    expect(directory).toBe(h.directory)
+    expect(existsSync(directory)).toBe(true)
+    expect(readFileSync(join(h.directory, 'result.txt'), 'utf8')).toBe('published')
+    expect(readArtifact(h.store, message.blocks![0]!.artifact_id!, conversation.id, 'local-owner'))
+      .toMatchObject({ directory: h.directory, file: { relative_path: 'result.txt', state: 'ready' } })
+  } finally {
+    secrets.mockRestore()
+    vi.unstubAllEnvs()
+    await h.close()
+  }
 })
 it('retains visual plan messages while keeping plan approval and execution separate', async () => {
   const h = clusterHost({ run: async () => ({ thread_id: 'plan-visual', turn_id: 'plan', output: { title: '图示计划', steps: [

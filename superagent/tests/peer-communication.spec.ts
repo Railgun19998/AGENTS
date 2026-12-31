@@ -36,7 +36,7 @@ it('routes a follow-up to the completed producer and resumes the verifier withou
     if (value.peer_question) {
       calls.push('answer')
       answering.push({ agent: config?.agent.id, role, prompt: value.peer_question, thread: session?.resumed_thread,
-        readOnly: session?.read_only, mode: session?.permission_mode,
+        readOnly: session?.read_only, mode: session?.permission_mode, network: session?.network_access, writable: session?.resourcePaths,
         mayDelegate: !!value.peer_agents?.length, grants: value.worker_authorization })
       return reply({ answer: answers[answering.length - 1] }, session?.resumed_thread)
     }
@@ -64,7 +64,8 @@ it('routes a follow-up to the completed producer and resumes the verifier withou
     expect(question_id).toEqual(expect.any(String))
     expect(event).toMatchObject({ agent_id: 'verifier', recipient_agent_id: 'executor', step_index: 2, text: question })
     expect(answering[i]).toMatchObject({ agent: 'executor', role: 'executor', prompt: expect.stringContaining(question),
-      readOnly: false, thread: 'build', mayDelegate: false, grants: { ticket_id: h.initial.task.ticket_ids[0], valid: true } })
+      readOnly: true, mode: 'ask', network: false, writable: [], thread: 'build', mayDelegate: false,
+      grants: { ticket_id: h.initial.task.ticket_ids[0], valid: true } })
     expect(JSON.stringify(answering[i])).not.toContain(question_id as string)
     expect(events[2 * i + 1]!.data).toMatchObject({ question_id, agent_id: 'executor', recipient_agent_id: 'verifier', step_index: 1, text: answers[i] })
     expect(reviews[i + 1].peer_note).toContain(answers[i])

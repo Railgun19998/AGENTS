@@ -184,7 +184,7 @@ it.each(['pure', 'mixed'] as const)('runs a fixed %s investigation with only ini
   expect(metrics).toMatchObject({ new_user_inputs: users.length, tool_calls: receipts.length, model_requests: requests.length,
     first_ms: expect.any(Number), elapsed_ms: expect.any(Number) })
   for (const req of requests) {
-    expect(req.tools.map((t: any) => t.function.name).sort()).toEqual(['project_find', 'project_list', 'project_read', 'project_search', 'project_snapshot', 'request_user_input'])
+    expect(req.tools.map((t: any) => t.function.name).sort()).toEqual(['agents_project_git', 'project_find', 'project_list', 'project_read', 'project_search', 'project_snapshot', 'request_user_input'])
     expect(req.messages[0].content).not.toMatch(/"const":"project_read"|按 Schema 返回 project_list/)
     expect(JSON.stringify(req.messages.filter((m: any) => m.role === 'user'))).not.toMatch(/project_probe_(capability|results)/)
   }

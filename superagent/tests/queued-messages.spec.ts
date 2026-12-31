@@ -7,6 +7,25 @@ import { steeringHost, identity } from './fixtures/steering.ts'
 import { GuidanceInbox, guidanceAccepted } from '../src/executor/adapters/guidance-inbox.ts'
 
 const hosts: ReturnType<typeof steeringHost>[] = []
+it('keeps the queue claim live through synchronous status queries and a replay from the adapter', async () => {
+  const { h, id, target, message, steer, finish } = await busyMaster()
+  const command = identity(), promote = () => h.orchestrator.steerMessage(id, message.id, { target_id: target.id }, command)
+  let observed: string | undefined, replay: ReturnType<typeof promote> | undefined
+  steer.mockImplementationOnce(async () => {
+    observed = h.orchestrator.queuedMessages(id, command.actor).items.find(m => m.id === message.id)?.state
+    replay = promote()
+    return guidanceAccepted
+  })
+  try {
+    const result = await promote()
+    expect(observed).toBe('steering')
+    expect(result).toMatchObject({ state: 'steered', steering: { state: 'delivered' } })
+    expect(await replay).toEqual(result)
+    expect(steer).toHaveBeenCalledOnce()
+    expect(h.store.cluster.events.recent(id).some(e => e.data.id === message.id && e.type === 'conversation.unknown')).toBe(false)
+  } finally { finish(); await h.effects.idle() }
+})
+
 it('persists queued guidance and later updates the promoted task message without repeating delivery', async () => {
   const inbox = new GuidanceInbox(), { h, id, target, message, steer, finish } = await busyMaster()
   steer.mockImplementationOnce(async text => inbox.enqueue(text))

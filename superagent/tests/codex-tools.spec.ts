@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { CodexReasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import type { NativeSession } from '../src/executor/adapters/native-session.ts'
-import { NativeSessionUnavailable } from '../src/executor/adapters/native-session.ts'
+import { EphemeralLeaseMiss, NativeSessionUnavailable } from '../src/executor/adapters/native-session.ts'
 import type { InvestigationTools } from '../src/cluster/investigation-tools.ts'
 import { codexCalls, codexTools } from '../src/executor/adapters/codex-tools.ts'
 
@@ -172,7 +172,9 @@ it('cancels an in-flight investigation without starting another process', async 
 it('cannot restore ephemeral investigation state from disk or a replacement process', async () => {
   const h = harness('cold')
   h.session.resumed_thread = 'stale'
-  await expect(h.run()).rejects.toBeInstanceOf(NativeSessionUnavailable)
+  const failure = h.run()
+  await expect(failure).rejects.toBeInstanceOf(EphemeralLeaseMiss)
+  await expect(failure).rejects.not.toBeInstanceOf(NativeSessionUnavailable)
   expect(h.session.event).not.toHaveBeenCalled()
   expect(h.execute).not.toHaveBeenCalled()
 })
@@ -209,7 +211,7 @@ it('releases the process if authorization is revoked at the starting receipt', a
   expect(cli.child.exitCode != null || cli.child.signalCode != null).toBe(true)
 })
 
-if (loopbackBinary) it.each(['empty', 'read', 'denied', 'cancel', 'formal-resume', 'warm', 'command', 'long-command'] as const)('real Codex CLI with a local Responses fixture (%s)', async scenario => {
+if (loopbackBinary) it.each(['empty', 'read', 'denied', 'cancel', 'formal-resume', 'warm', 'command', 'long-command', 'host-text'] as const)('real Codex CLI with a local Responses fixture (%s)', async scenario => {
   const { verifyCodexLoopback } = await import('./fixtures/codex-loopback.ts')
   const h = harness(scenario)
   await verifyCodexLoopback(h.directory, loopbackBinary, h.configuration, scenario)

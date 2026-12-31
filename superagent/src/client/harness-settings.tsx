@@ -26,7 +26,7 @@ const groups = [
     { id: 'residency', name: '运行时驻留', icon: 'session', hint: '设置空闲进程的保留时间和数量', keywords: '内存 会话 回收 空闲 运行时 进程' },
     { id: 'auxiliary', name: '辅助模型', icon: 'sparkles', hint: '为摘要翻译、标题生成和记忆整理指定模型', keywords: '思考强度 并发 回退 接口 语言' },
     { id: 'collaboration', name: '内部设置', icon: 'settings', hint: '工作项并发、成员提问次数和答疑等待时间', keywords: '问答 交流 全局 单任务 限额' },
-    { id: 'permissions', name: '工作流操作权限', icon: 'shield', hint: '设置新工作流中所有 Agent 的默认权限', keywords: '审批 批准 完全访问 沙箱' },
+    { id: 'permissions', name: '工作流操作权限', icon: 'shield', hint: '为未单独设置权限的项目和普通对话设置默认值', keywords: '项目 审批 批准 完全访问 沙箱' },
     { id: 'qq', name: 'QQ 机器人', icon: 'message', hint: '配置单聊接入、账号绑定与消息投递', keywords: '通知 推送 appid appsecret 回执' },
   ] },
   { name: '网络', items: [
@@ -179,14 +179,14 @@ function HarnessEditor({ kind, saved, reload }: {
     } })
     if (result) {
       setDraft(undefined)
-      setNotice('设置已保存。' + (kind === 'permissions' ? '新工作流将使用此权限。'
+      setNotice('设置已保存。' + (kind === 'permissions' ? '已有独立权限设置的项目保持不变。'
         : kind === 'proxy' ? '新的连接将使用此代理设置。' : '已预留端口，局域网服务尚未启用。'))
     }
   }
   return <form className="fc-form" data-unsaved={dirty || undefined} aria-busy={action.busy} onSubmit={submit}>
     <fieldset className="fc-editor-fields" disabled={action.busy}>
       {kind === 'permissions' && <>
-        <p>总控与所有子 Agent 继承此权限。已批准和运行中的工作流保持原有授权，计划确认与正式交付分别处理。</p>
+        <p>未单独设置权限的项目和普通对话默认使用此权限。可在项目输入框中为所有 Agent 统一选择权限。已批准和运行中的工作流保留原授权。</p>
         <div className="fc-permission-choices" role="radiogroup" aria-label="新工作流默认权限">
           {PERMISSION_MODES.map(mode => <label key={mode.id}>
             <input type="radio" name="permission" aria-label={mode.label} value={mode.id}

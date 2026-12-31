@@ -1,6 +1,19 @@
 import { expect, it } from 'vitest'
 import { prepareContextDelta } from '../src/cluster/native-context-delta.ts'
 
+it('retains the review identity on continuation and withdraws the report when rework ends', () => {
+  const history = () => ({ verification_history: [{ ticket_id: 'check', assignment_id: 'a',
+    verification_report: { round: 1, status: 'failed' }, report: { summary: '需要返工' } }] })
+  const prior = prepareContextDelta(history(), undefined, 'one'), next = history()
+  const resumed = prepareContextDelta(next, prior, 'two')
+  expect(next.verification_history[0]).toEqual({ ticket_id: 'check', assignment_id: 'a',
+    verification_report: { round: 1, status: 'failed' }, report_continued: true })
+  const removed: any = {}
+  prepareContextDelta(removed, resumed, 'three')
+  expect(removed.native_context_delta.cleared_fields).toContain('/verification_history')
+  expect(removed.native_context_delta.worker_bodies.removed).toContain('verification_history/check@a')
+})
+
 const base = () => ({ work_item: { id: 'work-one', acceptance: '完整验收' }, dependencies: [{ ticket_id: 'dep', assignment_id: 'a', report: { summary: '0 MPa; null' } }],
   delivery_candidates: [{ id: 'candidate', revision: 1, sha256: 'one', report_text: 'frozen' }], approved_scope: { permission_mode: 'ask' },
   file_writes: ['output.txt'], file_handoff: [{ path: 'input.txt', revision: 1 }], worker_authorization: { plan_hash: 'p', grant_id: 'g', valid: true } })

@@ -94,8 +94,9 @@ export function WorkerSession({ detail, ticket, record, planStatus }: { detail: 
   const stats = ['执行 ' + item.attempts + ' 次', '返工 ' + (session.reworks === null ? '待核实' : session.reworks + ' 次'),
     '成员答疑 ' + session.answers + ' 次' + (session.peer_pending ? ' · 答疑结果待核实' : '')].join(' · ')
   const sameState = state === 'running' && planStatus === '执行中'
+  const historical = item.exit_status && item.exit_status.assignment_id === session.assignment_id
   const { task } = detail
-  const blocked = !record && task.stage === 'waiting_input' && !task.paused && !task.pending_revision &&
+  const blocked = !record && !item.exit_status && task.stage === 'waiting_input' && !task.paused && !task.pending_revision &&
     !['queued', 'running'].includes(task.planning?.state ?? '') && !item.supplement && !item.reworking &&
     item.runtime && !api && item.runtime !== 'claude_cli' && !independentVerification(detail.plan?.steps.find(step => step.id === item.step_id)) &&
     !detail.native_requests?.some(r => r.ticket_id === ticket && r.state === 'pending') && !task.pending_inputs?.includes(ticket) &&
@@ -103,12 +104,12 @@ export function WorkerSession({ detail, ticket, record, planStatus }: { detail: 
   return <><details className="fc-worker-session">
     {planStatus ? <summary>
       <Icon name="session" /><span>会话详情</span>
-      <small>{[!sameState && states[state], startup, runtime].filter(Boolean).join(' · ')}
+      <small>{[historical && '历史回执', !sameState && states[state], startup, runtime].filter(Boolean).join(' · ')}
         {(session.reworks !== 0 || session.answers > 0 || session.peer_pending) && <span>{stats}</span>}
       </small>
     </summary> : <summary>
       {record && <strong>{item.title}{item.outcome === 'completed' ? ' · 已完成' : item.reworking ? ' · 返工中' : ''}</strong>}
-      <span>会话状态 {states[state]}</span>
+      <span>{historical && '历史回执 · '}会话状态 {states[state]}</span>
       {startup && <span>{startup}</span>}
       <small>{[item.agent_name, runtime, stats].filter(Boolean).join(' · ')}</small>
     </summary>}
@@ -118,6 +119,7 @@ export function WorkerSession({ detail, ticket, record, planStatus }: { detail: 
         {item.agent_name && <><dt>执行成员</dt><dd>{item.agent_name}</dd></>}
         {session.reworks === 0 && session.answers === 0 && <><dt>执行统计</dt><dd>{stats}</dd></>}
       </>}
+      {historical && <><dt>当前核查</dt><dd>{item.exit_status!.reason}</dd></>}
       <dt>工单</dt><dd>{ticket}</dd>
       <dt>执行尝试</dt><dd>{session.assignment_id}</dd>
       <dt>{api ? '会话编号' : '原生会话 ID'}</dt><dd>{thread_id ?? '尚无回执'}</dd>

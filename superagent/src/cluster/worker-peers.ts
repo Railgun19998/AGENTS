@@ -1,5 +1,6 @@
 /** Formal peer questions are scoped to two approved attempts. They are never user decisions or delivery receipts. */
 import { randomUUID } from 'node:crypto'
+import { resourcesFor } from './resource-coordinator.ts'
 import { beginPeerAnswer } from './worker-session-status.ts'
 import { roleName } from './configuration-model.ts'
 import type { Store } from '../app/store.ts'
@@ -18,12 +19,12 @@ import { readCollaborationSettings } from './collaboration-settings.ts'
 import { currentTicket } from './continuity.ts'
 import { workItemState } from './participants.ts'
 
-const lookupProtocol = '需要确认本任务分工时单独提交 {"response":{"action":"list_task_members"}}，按返回的 task_members 中 contactable 判断当前能否联系。'
+const lookupAction = { type: 'object', properties: { action: { type: 'string', const: 'list_task_members' } },
+  additionalProperties: false, required: ['action'] }
+const lookupProtocol = `需要确认本任务分工时单独提交 {"response":{"action":"${lookupAction.properties.action.const}"}}，按返回的 task_members 中 contactable 判断当前能否联系。`
 export const peerProtocol = '技术疑问先查交接，仍缺信息可直接咨询本任务成员。' + lookupProtocol +
   '已知目标可直接单独发中间消息“@step_id 问题？”或“@成员·工作项名 问题？”。答疑期间不得转问。名单和答复仅供参考，不能授权、派工、变更范围或代替独立验收。'
 const agyQuestion = '优先用独立自然语言消息提问。仅在无法发中间消息时单独提交 {"response":{"message":"@step_id 技术问题？"}}。收到答复后继续原任务。写在 blocked、summary 或最终报告中的问题不会发送。'
-const lookupAction = { type: 'object', properties: { action: { type: 'string', const: 'list_task_members' } },
-  additionalProperties: false, required: ['action'] }
 const messageAction = { type: 'object', properties: { message: { type: 'string', maxLength: 2000 } },
   additionalProperties: false, required: ['message'] }
 const lookupLimit = 8
@@ -54,6 +55,7 @@ interface Pending {
 }
 interface Options {
   authorize(ticket: Ticket): ReturnType<Engine['authorizePeerQuestion']>
+  answerIssue?(member: PeerMember): string | undefined
   answer: PeerRequest
   clean(value: unknown): unknown
   enabled(): Set<string>
@@ -227,6 +229,8 @@ export class WorkerPeers {
       if (receipt?.thread === destination.thread_id && receipt?.result === 'unavailable') return unavailable
       if (this.store.get('native-peer-pending:' + to.attempt.id) && !this.busy(to.group.id, destination.runtime, destination.thread_id))
         return '上次答疑的操作结果待核实。'
+      const issue = this.options.answerIssue?.(to)
+      if (issue) return issue
     }
     if (this.hasCycle(from.attempt.id, to.attempt.id)) return '成员正等待你的答复，请先处理已有问题。'
     if ([...this.pending.values()].some(p => p.to === from.attempt.id))
@@ -253,9 +257,12 @@ export class WorkerPeers {
           ticket.cluster.role !== step.role || step.agent_id && step.agent_id !== agent.id) return []
       const attempt = ticket.assignments.at(-1)
       const target = others.find(m => m.ticket.id === ticket.id)
-      const contactable = canAsk && !!target && !this.contactIssue(from, target, this.turns.get(target.attempt.id))
+      const issue = target ? this.contactIssue(from, target, this.turns.get(target.attempt.id))
+        : ticket.ended?.outcome === 'completed' && ticket.id !== from.ticket.id ? '成员授权、角色或原执行记录不可用。' : undefined
+      const contactable = canAsk && !!target && !issue
       return [{ step_id: step.id, agent_id: agent.id, name: agent.name, title: step.title,
-        state: attempt ? workItemState(group, ticket, attempt) : 'pending', contactable }]
+        state: attempt ? workItemState(group, ticket, attempt) : 'pending', contactable,
+        ...(issue && ticket.ended && { reason: issue }) }]
     })
     // Resolve configured secrets once per snapshot, not once per field.
     return this.options.clean(rows) as typeof rows
@@ -301,8 +308,9 @@ export class WorkerPeers {
     const interrupted = Promise.withResolvers<never>()
     const interrupt = () => interrupted.reject(work.reason)
     const thread = active ? undefined : JSON.stringify([to.group.id, destination.runtime, destination.thread_id])
-    let end: (() => void) | undefined
+    let end: (() => void) | undefined, unlink: (() => void) | undefined
     try {
+      unlink = resourcesFor(this.store).depend(from.attempt.id, to.attempt.id)
       this.routes.set(id, { from: from.attempt.id, to: to.attempt.id, cancel })
       work.addEventListener('abort', interrupt, { once: true })
       await Promise.race([interrupted.promise, this.slots.acquire(id, thread, check, cancel)])
@@ -343,6 +351,7 @@ export class WorkerPeers {
       this.pending.get(id)?.reject(new Error('本次答疑已关闭。'))
       this.pending.delete(id)
       this.routes.delete(id)
+      unlink?.()
       end?.()
       this.slots.release(id)
     }
@@ -440,7 +449,7 @@ export class WorkerPeers {
             return question ? [{ m, question }] : []
           }), row => row.question)
           if (targets.size === 1 && !targets.has(current.from.step.id) && !candidates.length)
-            return denied('该工作项当前不可联系，可用 list_task_members 查询分工和状态。')
+            return denied(`该工作项当前不可联系，可用 ${lookupAction.properties.action.const} 查询分工和状态。`)
           if (targets.size > 1 || candidates.length !== 1) {
             const choices = candidates.length ? candidates.map(c => c.m) : current.others
             return denied('请明确工作项。' + choices.slice(0, 6).map(m => '@' + address(m) + '（@' + m.step.id + '）').join('、'))
@@ -556,7 +565,7 @@ export class WorkerPeers {
             if (live) peers.closing.add(live)
             const output = envelope.value(result.output) as { message?: string; action?: string } | undefined
             const standalone = result.native_output !== false && standalonePeerAction(envelope.schema, result.output)
-            if (output?.action === 'list_task_members') {
+            if (output?.action === lookupAction.properties.action.const) {
               if (!standalone) throw new Error('成员查询须单独提交，不能与其他动作或格式纠正合并。')
               roster = lookupMembers(result.thread_id, result.turn_id)
               peers.turns.delete(attemptId)

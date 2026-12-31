@@ -2,22 +2,32 @@ import { afterEach, expect, it } from 'vitest'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { join, relative, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
+import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 import JSZip from 'jszip'
 import { inputDigest, manifestName, readVerifiedBuild, writeBuildManifest } from '../scripts/build-manifest.ts'
 
 const temporaryRoot = resolve('.cache/rc'), directories: string[] = []
+// A second level of isolation can put SQLite's generated backup path past MAX_PATH.
+// Keep the package fixture under the project so it still resolves its dependencies.
+const backupPath = join(temporaryRoot, 'case-XXXXXX', '.cache/input-output-upgrade',
+  'delivery-plan-isolation-backup-0000000000000', 'orchestrator.sqlite')
+// SQLite also needs room for a sibling rollback journal.
+const databaseRoot = process.platform === 'win32' && (backupPath + '-journal').length >= 260
+  ? resolve(tmpdir()) : temporaryRoot
 afterEach(() => {
   for (const directory of directories.splice(0)) {
-    const child = relative(temporaryRoot, directory)
-    if (!child || child.startsWith('..') || resolve(temporaryRoot, child) !== directory) throw new Error('Unsafe test cleanup')
-    rmSync(directory, { recursive: true, force: true })
+    const base = dirname(directory)
+    const child = relative(base, directory)
+    if (![databaseRoot, temporaryRoot].includes(base) || !/^(?:case|build)-[a-zA-Z0-9]{6}$/.test(child) ||
+        resolve(base, child) !== directory) throw new Error('Unsafe test cleanup')
+    rmSync(directory, { recursive: true, force: true, maxRetries: 5 })
   }
 })
 function fixture(phaseName = 'native-result-deltas') {
-  mkdirSync(temporaryRoot, { recursive: true })
-  const root = mkdtempSync(join(temporaryRoot, 'case-')); directories.push(root)
+  mkdirSync(databaseRoot, { recursive: true })
+  const root = mkdtempSync(join(databaseRoot, 'case-')); directories.push(root)
   const app = join(root, '.local-cluster/app'), phase = join(root, '.cache/input-output-upgrade', phaseName)
   const candidate = join(phase, 'app'), manifest = join(phase, 'release.json')
   mkdirSync(app, { recursive: true }); mkdirSync(candidate, { recursive: true }); mkdirSync(join(root, 'scripts'))

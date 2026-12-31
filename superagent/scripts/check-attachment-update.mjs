@@ -15,6 +15,7 @@ function snapshot() {
 }
 try {
   if (mode === 'before') {
+    assert.ok(!db.prepare("SELECT 1 FROM kv WHERE (key='schema' AND CAST(value AS INTEGER)>16) OR key GLOB 'resource-lease:*' AND json_extract(value,'$.state') IS NOT 'released' LIMIT 1").get(), 'Resource leases remain active or require review')
     const busy = db.prepare("SELECT COUNT(*) AS n FROM cluster_task_group WHERE json_extract(value,'$.planning.state') IN ('queued','running') OR json_extract(value,'$.stage') IN ('running','verifying','delivering','cancelling')").get().n
     const memory = db.prepare("SELECT COUNT(*) AS n FROM cluster_memory_job WHERE json_extract(value,'$.state') IN ('queued','running')").get().n
     assert.equal(busy, 0, 'Host has active task work'); assert.equal(memory, 0, 'Host has active memory work')

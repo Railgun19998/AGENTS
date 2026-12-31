@@ -3,6 +3,10 @@ import { linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, sym
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fixedVolume, PlanningProbe } from '../src/cluster/planning-probe.ts'
+import { bindProjectCompatibility, routeInvestigation } from '../src/cluster/investigation-routing.ts'
+import { inspectionReasoner } from '../src/cluster/master-readonly.ts'
+import type { NativeSession } from '../src/executor/adapters/native-session.ts'
+import type { ReviewRead } from '../src/cluster/read-approval.ts'
 import { clusterHost } from './fixtures/cluster.ts'
 import type { Reasoner } from '../src/executor/adapters/codex-reasoner.ts'
 import { AgyReasoner } from '../src/executor/adapters/agy-reasoner.ts'
@@ -58,6 +62,20 @@ function fixture(workspace = false) {
   return { directory, root, probe: new PlanningProbe(root, () => {}, new AbortController().signal) }
 }
 const read = (path: string) => ({ action: 'project_read', path, start_line: 1, lines: 10 })
+it.runIf(process.platform === 'win32')('rejects excluded and external paths before opening either file, preserving the scope boundary', () => {
+  const { root, directory, probe } = fixture()
+  mkdirSync(join(root, 'build'))
+  writeFileSync(join(root, 'build/manifest.json'), '{}')
+  const denied = (path: string, kind: string) => expect(() => probe.authorizeNativeText(path, 1).close())
+    .toThrow(expect.objectContaining({ reason: 'scope', kind }))
+  denied(join(root, 'build/manifest.json'), 'excluded')
+  denied(join(root, 'src/.env'), 'excluded')
+  denied(join(directory, 'build/manifest.json'), 'scope')
+  denied(join(directory, 'outside.txt'), 'scope')
+  denied(join(root, 'README.md:stream'), 'scope')
+  expect(io.reads).toBe(0)
+})
+
 it.runIf(process.platform === 'win32')('isolates a missing native read only beneath verified project directories', () => {
   const { root, probe } = fixture()
   const open = (path: string) => () => probe.authorizeNativeText(join(root, path), 1).close()
@@ -69,6 +87,370 @@ it.runIf(process.platform === 'win32')('isolates a missing native read only bene
     .toThrow(expect.objectContaining({ reason: 'file' }))
 })
 const search = (query: string, path = '.') => ({ action: 'project_search', path, query })
+
+it.runIf(process.platform === 'win32')('pins a dynamic reference for exactly one reviewed native read without exposing source or relaxing other readers', async () => {
+  const { root, probe } = fixture()
+  const name = 'src/init-dev-signing.ps1', file = join(root, name)
+  const source = ['$storePassword = $random', '"storePassword=$storePassword"', "'keyPassword=$storePassword'"].join('\n')
+  writeFileSync(file, source)
+  const request = () => probe.authorizeNativeText(file, 2, 2, true, 'read', true)
+  expect(() => probe.authorizeNativeText(file, 2, 2).close()).toThrow(expect.objectContaining({ kind: 'sensitive' }))
+  expect(() => probe.authorizeNativeText(file, 2, 2, true, 'search', true).close()).toThrow()
+  expect(() => probe.authorizeNativeText(file, 2, 2, false, 'read', true).close()).toThrow()
+  expect(() => probe.checkCommandText(source)).toThrow()
+  expect(await probe.execute(read(name))).toEqual({ error: 'project_probe_denied' })
+  expect(await probe.execute(search('storePassword'))).toMatchObject({ matches: [] })
+  const publish = vi.fn(), publisher = new PlanningProbe(root, () => {}, new AbortController().signal, [], publish)
+  expect(await publisher.execute({ action: 'project_snapshot', path: name })).toEqual({ error: 'project_probe_denied' })
+  expect(publish).not.toHaveBeenCalled()
+  const lock = request(), line = '"storePassword=$storePassword"'
+  try {
+    expect(JSON.parse(JSON.stringify(lock.review))).toEqual({ path: name, first: 2, last: 2 })
+    expect(lock.review?.validate()).toBe(true)
+    expect(lock.verify(line)).toBe(false)
+    expect(() => writeFileSync(file, 'replace')).toThrow()
+    expect(lock.review?.approve()).toBe(true)
+    expect(lock.review?.approve()).toBe(false)
+    expect(lock.verify(source)).toBe(false)
+    expect(lock.verify(line)).toBe(true)
+  } finally { lock.close() }
+  expect(lock.verify(line)).toBe(false)
+  const next = request()
+  try { expect(next.verify(line)).toBe(false) } finally { next.close() }
+  expect(next.review?.approve()).toBe(false)
+  writeFileSync(file, 'ordinary')
+  const ordinary = probe.authorizeNativeText(file, 1, undefined, true, 'read', true)
+  try { expect(ordinary.review).toBeUndefined(); expect(ordinary.verify('ordinary')).toBe(true) } finally { ordinary.close() }
+})
+it.runIf(process.platform === 'win32')('distinguishes references from possible literals and keeps all of them blocked without owner policy', () => {
+  const { root, directory } = fixture()
+  const probe = new PlanningProbe(root, () => {}, new AbortController().signal, ['pinned-marker'])
+  const open = (file: string) => probe.authorizeNativeText(file, 1, 1, true, 'read', true)
+  const valid = [
+    ['source.ps1', '$password = [Convert]::ToBase64String($bytes)'],
+    ['script.ps1', '$password = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))'],
+    ['configure.sh', 'password="$DYNAMIC_VALUE"'], ['run.ps1', '$keyPassword = $env:PASS'],
+    ['settings.py', 'password = os.environ["DYNAMIC_VALUE"]'],
+    ['config.ts', 'const apiKey = process.env.DYNAMIC_VALUE;'],
+    ['options.kt', 'val password = System.getenv("DYNAMIC_VALUE")'],
+  ] as const
+  for (const [name, source] of valid) {
+    const path = join(root, name)
+    writeFileSync(path, source)
+    const lock = open(path)
+    try {
+      expect(lock.review?.path, name).toBe(name)
+      expect(lock.review?.reason).toBeUndefined()
+      expect(lock.verify(source)).toBe(false)
+    } finally { lock.close() }
+  }
+  const dynamic = '$password = $random'
+  const denied = (file: string) => expect(() => probe.authorizeNativeText(file, 1, 1).close(), file).toThrow()
+  const reviewed = (file: string, source: string, reason: string) => {
+    denied(file)
+    const lock = open(file)
+    try {
+      expect(lock.review?.reason, file).toBe(reason)
+      expect(JSON.stringify(lock.review)).not.toContain('$random')
+      expect(lock.verify(source)).toBe(false)
+      expect(lock.review?.approve()).toBe(true)
+      expect(lock.review?.approve()).toBe(false)
+      expect(lock.verify(source)).toBe(true)
+    } finally { lock.close() }
+  }
+  for (const suffix of ['password = plain', 'password = "plain"', 'password = $random + "suffix"',
+    'password = "$random-suffix"', "password = '$random'", 'password = $env:VALUE ?? "fallback"',
+    '$random = "plaintext"', "$env:VALUE = 'plaintext'\n$keyPassword = $env:VALUE",
+    'password = $ghp_abcdefghijklmnopqrstuvwx', 'Bearer abcdefghijklmn', 'sk-abcdefghijklmnopqrstuvwx',
+    'https://user:pass@example.test', '-----BEGIN PRIVATE KEY-----', '-----BEGIN CERTIFICATE-----', 'pinned-marker']) {
+    const file = join(root, 'mixed.ps1')
+    writeFileSync(file, dynamic + '\n' + suffix)
+    if (suffix === 'pinned-marker') {
+      denied(file)
+      expect(() => open(file).close()).toThrow(expect.objectContaining({ kind: 'sensitive' }))
+    } else reviewed(file, dynamic, 'sensitive_literal')
+  }
+  for (const name of ['../external.ps1', '.private.ps1', 'credentials.ps1', 'unsafe\u202e.ps1', 'secretdata.ps1',
+    'config.json', 'reference.txt', 'template.ps1.psd1']) {
+    const file = join(root, name)
+    writeFileSync(file, dynamic)
+    if (name.includes('\u202e')) {
+      denied(file)
+      expect(() => open(file).close()).toThrow(expect.objectContaining({ kind: 'scope' }))
+    } else reviewed(file, dynamic, name.startsWith('../') ? 'external_sensitive'
+      : name === '.private.ps1' || name === 'credentials.ps1' ? 'excluded_sensitive' : 'sensitive_literal')
+  }
+  const fallback = 'password = os.getenv("OPTION", "literal")', assigned = "process.env.VALUE = 'literal';"
+  writeFileSync(join(root, 'fallback.py'), fallback)
+  reviewed(join(root, 'fallback.py'), fallback, 'sensitive_literal')
+  writeFileSync(join(root, 'assigned.ts'), assigned + '\nconst apiKey = process.env.VALUE;')
+  reviewed(join(root, 'assigned.ts'), assigned, 'sensitive_literal')
+  linkSync(join(directory, 'external.ps1'), join(root, 'alias.ps1'))
+  denied(join(root, 'alias.ps1'))
+  expect(() => open(join(root, 'alias.ps1')).close()).toThrow()
+})
+
+it.runIf(process.platform === 'win32')('applies the selected owner policy to one pinned file and never broadens other readers', async () => {
+  const { root, directory, probe } = fixture()
+  mkdirSync(join(root, 'build', '.meta'), { recursive: true })
+  mkdirSync(join(directory, 'project-extra'))
+  for (const [name, first, reason] of [
+    ['build/.meta/output-metadata.json', 'build-output', 'excluded'],
+    ['.local.env', 'password=sample-value', 'excluded_sensitive'],
+    ['src/config.txt', 'password=sample-value', 'sensitive_literal'],
+    ['src/config.ps1', '$password = $env:VALUE', undefined],
+    ['../project-extra/report.txt', 'outside', 'external'],
+    ['../project-extra/.env', 'password=sample-value', 'external_sensitive'],
+  ] as const) {
+    const path = join(root, name), external = name.startsWith('../')
+    writeFileSync(path, first + '\nrequested-line')
+    const open = (mode?: true | 'auto' | 'full') => probe.authorizeNativeText(path, 2, 2, true, 'read', mode)
+    for (const mode of [true, 'auto', 'full'] as const) {
+      const lock = open(mode)
+      try {
+        expect(lock.external).toBe(external)
+        expect(lock.stat.isFile()).toBe(true)
+        expect(lock.locator.path).toBe(external ? name.split('/').at(-1) : name)
+        expect(() => writeFileSync(path, 'changed')).toThrow()
+        if (mode === true || mode === 'auto' && external) {
+          expect(JSON.parse(JSON.stringify(lock.review))).toEqual({
+            path: external ? path : name, first: 2, last: 2, ...(reason && { reason }),
+          })
+          expect(lock.verify('requested-line')).toBe(false)
+          expect(lock.review?.approve()).toBe(true)
+          expect(lock.review?.approve()).toBe(false)
+        } else expect(lock.review).toBeUndefined()
+        expect(lock.verify(first)).toBe(false)
+        expect(lock.verify('requested-line')).toBe(true)
+      } finally { lock.close() }
+      expect(lock.verify('requested-line')).toBe(false)
+      expect(() => probe.authorizeNativeText(path, 2, 2, false, 'read', mode).close()).toThrow()
+      expect(() => probe.authorizeNativeText(path, 2, 2, true, 'search', mode).close()).toThrow()
+    }
+    expect(() => open().close()).toThrow()
+    const next = open(true)
+    try { expect(next.verify('requested-line')).toBe(false) } finally { next.close() }
+    expect(() => probe.apiText(path)).toThrow()
+    expect(await probe.execute(read(name))).toEqual({ error: 'project_probe_denied' })
+  }
+})
+
+it.each(['ask', 'auto', 'full'] as const)('binds %s to the project reader without enabling external traversal or exposing host keys', async mode => {
+  const { root, directory } = fixture()
+  const publish = vi.fn(file => { const { data: _data, text: _text, pages: _pages, ...ref } = file; return ref })
+  const probe = new PlanningProbe(root, () => {}, new AbortController().signal, ['registered-marker'], publish, mode)
+  const name = 'build/.metadata/test.env', path = join(root, name), source = 'password=fixture-value'
+  mkdirSync(join(root, 'build/.metadata'), { recursive: true })
+  writeFileSync(path, source)
+  writeFileSync(join(root, 'build/.metadata/restricted.txt'), 'password=registered-marker')
+  writeFileSync(join(root, 'src/ordinary.ts'), source)
+  const listing = await probe.execute({ action: 'project_list', path: '.' })
+  const found = await probe.execute({ action: 'project_find', path: '.', query: '.env' })
+  const matches = await probe.execute(search('password'))
+  const request = await probe.execute(read(name))
+  const snapshot = await probe.execute({ action: 'project_snapshot', path: name })
+  const ordinary = await probe.execute(read('src/ordinary.ts'))
+  if (mode === 'ask') {
+    expect(listing.entries).not.toContainEqual({ path: 'build', kind: 'directory' })
+    expect(found.entries).toEqual([])
+    expect(matches.matches).toEqual([])
+    for (const result of [request, snapshot, ordinary]) expect(result).toEqual({ error: 'project_probe_denied' })
+    expect(() => probe.apiText(path)).toThrow()
+    expect(() => probe.checkNativePath(path)).toThrow()
+    expect(publish).not.toHaveBeenCalled()
+  } else {
+    expect(listing.entries).toContainEqual({ path: 'build', kind: 'directory' })
+    expect(found.entries).toEqual([{ path: name, kind: 'text' }])
+    expect(matches.matches).toEqual(expect.arrayContaining([
+      { path: name, line: 1, text: source }, { path: 'src/ordinary.ts', line: 1, text: source },
+    ]))
+    expect(matches.matches).toHaveLength(2)
+    for (const result of [request, ordinary]) expect(result).toMatchObject({ content: source })
+    expect(snapshot).toMatchObject({ path: name, attachment: expect.any(Object) })
+    expect(publish).toHaveBeenCalledOnce()
+    expect(probe.apiText(path, 'search').text).toBe(source)
+    expect(() => probe.checkNativePath(path)).not.toThrow()
+    if (process.platform === 'win32') {
+      const lock = probe.authorizeNativeText(path, 1, undefined, false)
+      try { expect(lock.validate()).toBe(true) } finally { lock.close() }
+    }
+  }
+  const before = publish.mock.calls.length
+  for (const blocked of ['build/.metadata/restricted.txt', '../outside.txt', 'build/../../outside.txt',
+    join(directory, 'outside.txt'), 'README.md:stream']) {
+    expect(await probe.execute(read(blocked))).toEqual({ error: 'project_probe_denied' })
+    expect(await probe.execute({ action: 'project_snapshot', path: blocked })).toEqual({ error: 'project_probe_denied' })
+  }
+  expect(publish).toHaveBeenCalledTimes(before)
+  for (const blocked of ['..', directory]) {
+    expect(await probe.execute({ action: 'project_list', path: blocked })).toEqual({ error: 'project_probe_denied' })
+    expect(await probe.execute(search('outside', blocked))).toEqual({ error: 'project_probe_denied' })
+  }
+  expect(await probe.execute({ ...read(name), permission_mode: 'full' })).toEqual({ error: 'project_probe_denied' })
+  expect(() => probe.apiText(join(directory, 'outside.txt'))).toThrow()
+  expect(() => probe.checkNativePath(directory)).toThrow()
+  expect(() => probe.apiText(join(root, 'build/.metadata/restricted.txt'))).toThrow()
+  expect(JSON.stringify({ listing, found, matches })).not.toContain('registered-marker')
+})
+
+function apiReadFixture(mode: 'ask' | 'auto' | 'full' = 'ask') {
+  const { root, directory } = fixture()
+  host = clusterHost(); bind(root)
+  const settings = new ClusterSettings(host.store), agent = settings.agents().find(item => item.id === 'orchestrator')!
+  const config = { ...settings.reasoning(agent), agent: { ...agent, runtime: 'provider_api' as const, model: 'read-fixture' }, prompt_purpose: 'plan' as const }
+  const controller = new AbortController(), { signal } = controller
+  const live = vi.fn(), review = vi.fn<ReviewRead>(async () => 'approve')
+  const session: NativeSession = { purpose: 'master_readonly', read_only: true, directory: root, network_access: false,
+    assertWork: live, review_read: review, file_permission_mode: mode, permission_mode: 'ask', no_subagents: true,
+    event: vi.fn(), request: async () => ({ decision: 'decline' }) }
+  const probe = new PlanningProbe(root, live, signal, ['host-key-marker'], undefined, mode)
+  mkdirSync(join(root, 'build'))
+  writeFileSync(join(root, 'build/.env'), 'hidden-line\r\npassword=fixture\r\nhidden-tail')
+  writeFileSync(join(root, 'src/reference.ps1'), '$password = $env:VALUE')
+  writeFileSync(join(root, 'src/private.txt'), 'host-key-marker')
+  const outside = join(directory, 'outside.txt')
+  const tools = routeInvestigation(true, config, session, probe).session!.investigation_tools!
+  const args = (path: string) => ({ path, start_line: 1, lines: 1 })
+  return { root, directory, outside, probe, tools, review, config, signal, controller, session, args }
+}
+
+it.runIf(process.platform === 'win32')('holds a single API read pin through approval, limits the page and never reuses a decision', async () => {
+  const { tools, probe, root, args, review } = apiReadFixture()
+  const path = 'build/.env', file = join(root, path)
+  const answer = Promise.withResolvers<'approve' | 'reject'>()
+  review.mockReturnValueOnce(answer.promise)
+  io.reads = 0
+  const request = { ...args(path), start_line: 2, start_column: 10 }
+  const pending = tools.execute('project_read', request)
+  request.start_line = 1
+  await vi.waitFor(() => expect(review).toHaveBeenCalledOnce())
+  expect(review.mock.calls[0]![0]).toEqual({ path, first: 2, last: 2, reason: 'excluded_sensitive' })
+  expect(io.reads).toBe(1)
+  expect(() => writeFileSync(file, 'changed')).toThrow()
+  expect(tools.receipts?.()).toEqual([])
+  answer.resolve('approve')
+  const result = await pending
+  expect(result).toMatchObject({ path, content: 'fixture\r\n', start_line: 2, next_range: { start_line: 3, sha256: expect.any(String) } })
+  expect(JSON.stringify(result)).not.toContain('hidden-')
+  expect(io.reads).toBe(1)
+  expect(await probe.execute(read(path))).toEqual({ error: 'project_probe_denied' })
+  expect(await tools.child!().execute('project_read', args(path))).toEqual({ error: 'project_probe_denied' })
+  expect(review).toHaveBeenCalledOnce()
+  review.mockResolvedValueOnce('reject')
+  expect(await tools.execute('project_read', args(path))).toMatchObject({ error: 'project_probe_denied', reason: 'user_rejected' })
+  expect(review).toHaveBeenCalledTimes(2)
+  writeFileSync(file, 'new-version')
+  expect(await tools.execute('project_read', { ...args(path), sha256: result.sha256 })).toMatchObject({ error: 'project_version_changed' })
+  expect(review).toHaveBeenCalledTimes(3)
+})
+
+it.runIf(process.platform === 'win32').each(['ask', 'auto', 'full'] as const)('uses %s for eligible API project reads only', async mode => {
+  const { tools, root, directory, outside, args, review, probe } = apiReadFixture(mode)
+  expect(await tools.execute('project_read', args('src/reference.ps1'))).toMatchObject({ content: '$password = $env:VALUE' })
+  expect(await tools.execute('project_read', args('build/.env'))).toMatchObject({ content: 'hidden-line\r\n' })
+  expect(review).toHaveBeenCalledTimes(mode === 'ask' ? 2 : 0)
+  review.mockClear()
+  const result = await tools.execute('project_read', args(outside))
+  expect(result).toMatchObject({ external: true, name: 'outside.txt', content: 'outside-marker' })
+  expect(result).not.toHaveProperty('path')
+  expect(JSON.stringify([result, tools.receipts?.()])).not.toContain(JSON.stringify(directory).slice(1, -1))
+  if (mode === 'full') expect(review).not.toHaveBeenCalled()
+  else expect(review.mock.calls[0]![0]).toEqual({ path: outside, first: 1, last: 1, reason: 'external' })
+  review.mockClear()
+  for (const path of ['../outside.txt', 'src/../../outside.txt', 'src/private.txt', join(directory, 'outside.txt:stream'), outside + '.']) {
+    expect(await tools.execute('project_read', args(path))).toEqual({ error: 'project_probe_denied' })
+  }
+  expect(await tools.execute('project_list', { path: directory })).toEqual({ error: 'project_probe_denied' })
+  expect(await tools.execute('project_search', { path: directory, query: 'outside' })).toEqual({ error: 'project_probe_denied' })
+  expect(await tools.execute('project_snapshot', { path: outside })).toEqual({ error: 'investigation_denied' })
+  expect(await tools.child!().execute('project_read', args(outside))).toEqual({ error: 'project_probe_denied' })
+  expect(await tools.execute('project_read', { ...args('build/.env'), permission_mode: 'full' })).toEqual({ error: 'project_probe_denied' })
+  expect(review).not.toHaveBeenCalled()
+  const lock = probe.authorizeNativeText(join(root, 'build/.env'), 1, 1, true, 'read', true)
+  try { expect(lock.review?.reason).toBe('excluded_sensitive'); expect(lock.verify('hidden-line')).toBe(false) } finally { lock.close() }
+  expect(() => probe.authorizeNativeText(outside, 1, 1, true, 'read', 'invalid' as never).close()).toThrow()
+})
+
+it.runIf(process.platform === 'win32')('uses the same owner review for text-only API chat and inspection without echoing an external path', async () => {
+  const { config, signal, session, probe, review, outside, args } = apiReadFixture()
+  vi.stubEnv('CLUSTER_NO_FUNCTION_MODELS', JSON.stringify(['provider_api:read-fixture']))
+  const chat = { ...session, purpose: undefined }
+  bindProjectCompatibility(host!.store, { owner: 'local-owner', project_id: 'fixture-project' }, chat, { ...config, prompt_purpose: 'chat' }, signal, [])
+  expect(await chat.compatibility_read!.execute('project_read', args('build/.env'))).toMatchObject({ content: 'hidden-line\r\n' })
+  let calls = 0
+  const adapter = inspectionReasoner({ async run(_role, input) {
+    if (!calls++) return result({ response: read(outside) })
+    const receipts = JSON.parse(input).inspection_results
+    expect(receipts[0]).toMatchObject({ request: { action: 'project_read' }, result: { name: 'outside.txt', external: true, content: 'outside-marker' } })
+    expect(JSON.stringify(receipts)).not.toContain(JSON.stringify(outside).slice(1, -1))
+    return result({ response: { reply: 'ok' } })
+  } }, probe, undefined)
+  const answer = await adapter.run('orchestrator', '{}', { type: 'object' }, signal, { ...config, prompt_purpose: 'meeting' }, session)
+  expect(answer.output).toEqual({ reply: 'ok' })
+  expect(review.mock.calls.map(([request]) => request.path)).toEqual(['build/.env', outside])
+})
+
+it.runIf(process.platform === 'win32')('retains path, identity, format and registered-secret checks in every owner mode', () => {
+  const { root, directory } = fixture()
+  const probe = new PlanningProbe(root, () => {}, new AbortController().signal, ['registered-marker'])
+  const folder = join(root, 'build')
+  mkdirSync(folder)
+  const file = join(folder, 'manifest.json')
+  writeFileSync(file, '{}')
+  writeFileSync(join(folder, '.env'), 'visible\nregistered-marker')
+  writeFileSync(join(directory, 'outside.env'), 'registered-marker')
+  writeFileSync(join(folder, 'binary.txt'), Buffer.from([0xff, 0xff]))
+  linkSync(join(directory, 'outside.txt'), join(folder, 'link.txt'))
+  symlinkSync(folder, join(directory, 'junction'), 'junction')
+  symlinkSync(directory, join(root, 'junction'), 'junction')
+  for (const mode of [true, 'auto', 'full'] as const) {
+    for (const path of [
+      root, folder, join(folder, 'missing.txt'), file + ':stream', file + '.', file + ' ',
+      folder + '\\.\\manifest.json', folder + '\\..\\README.md', folder + '\\..\\..\\outside.txt',
+      '\\\\?\\' + file, 'build\\manifest.json', join(folder, '.env'), join(directory, 'outside.env'),
+      join(folder, 'binary.txt'), join(directory, 'outside.txt'), join(folder, 'link.txt'),
+      join(directory, 'junction/manifest.json'), join(root, 'junction/outside.env'),
+    ]) expect(() => probe.authorizeNativeText(path, 1, 1, true, 'read', mode).close(), path).toThrow()
+  }
+})
+
+it.runIf(process.platform === 'win32')('keeps the project authorization live while reviewing an external file', () => {
+  const { root, directory } = fixture()
+  const file = join(directory, 'outside.txt')
+  let live = true
+  const controller = new AbortController()
+  const probe = new PlanningProbe(root, () => { if (!live) throw new Error('revoked') }, controller.signal)
+  const pending = () => probe.authorizeNativeText(file, 1, 1, true, 'read', 'auto')
+  const revoked = pending()
+  live = false
+  expect(revoked.review?.approve()).toBe(false)
+  live = true
+  expect(revoked.review?.approve()).toBe(false)
+  const cancelled = pending()
+  controller.abort()
+  expect(cancelled.review?.approve()).toBe(false)
+  expect(cancelled.verify('outside-marker')).toBe(false)
+  writeFileSync(file, 'released')
+})
+
+it.runIf(process.platform === 'win32')('cannot approve a pending reference after revocation or cancellation', () => {
+  const { root } = fixture(), path = join(root, 'cli.ps1')
+  writeFileSync(path, '$password = $env:PASS')
+  const controller = new AbortController()
+  let live = true
+  const probe = new PlanningProbe(root, () => { if (!live) throw new Error('revoked') }, controller.signal)
+  const pending = () => probe.authorizeNativeText(path, 1, 1, true, 'read', true)
+  const revoked = pending()
+  live = false
+  expect(revoked.review?.approve()).toBe(false)
+  live = true
+  expect(revoked.review?.approve()).toBe(false)
+  const cancelled = pending()
+  controller.abort()
+  expect(cancelled.review?.validate()).toBe(false)
+  expect(cancelled.review?.approve()).toBe(false)
+  writeFileSync(path, 'released')
+})
 
 it('lists, reads and searches bounded project text, preserving zero/null and literal search', async () => {
   const { root, probe } = fixture(), before = readFileSync(join(root, 'README.md'))
@@ -523,6 +905,44 @@ async function start() {
   await vi.waitFor(() => expect(['completed', 'failed']).toContain(host!.store.cluster.groups.get(id)?.planning?.state), { timeout: 15000 })
   return host!.engine.taskGroup(id, 'local-owner')
 }
+it.runIf(process.platform === 'win32')('delivers one reviewed API planning page without granting execution or persisting its source', async () => {
+  const { root, directory } = fixture(true)
+  const outside = join(directory, 'outside.txt')
+  writeFileSync(outside, 'not-requested\nselected-only')
+  vi.stubEnv('CLUSTER_NO_FUNCTION_MODELS', JSON.stringify(['provider_api:read-fixture']))
+  const run = vi.spyOn(ProviderReasoner.prototype, 'run').mockImplementation(async (_role, input) => {
+    const pages = JSON.parse(input).project_probe_results
+    if (!pages?.length) return result({ response: { ...read(outside), start_line: 2, lines: 1 } })
+    expect(pages[0]).toMatchObject({ request: { action: 'project_read' }, result: { external: true, name: 'outside.txt', content: 'selected-only' } })
+    expect(JSON.stringify(pages)).not.toContain('not-requested')
+    expect(JSON.stringify(pages)).not.toContain(JSON.stringify(outside).slice(1, -1))
+    return result({ response: { ...plan, execution: { runtime: 'agent_profiles', working_directory: root, tools: ['native-read-only'],
+      network_access: true, external_data: '仅经批准的资料', max_workers: 1 } } })
+  })
+  host = clusterHost(); bind(root)
+  const settings = new ClusterSettings(host.store), { id, version, ...agent } = settings.agents().find(row => row.id === 'orchestrator')!
+  settings.saveAgent(id, { ...agent, runtime: 'provider_api', model: 'read-fixture', expected_version: version },
+    { actor: 'local-owner', idempotency_key: 'review-runtime' })
+  const created = await host.request('POST', 'task-groups', { project_id: 'fixture-project', goal: '核对指定资料', mode: 'plan' },
+    { 'idempotency-key': 'review-plan' })
+  const taskId = created.body.task.id, current = () => host!.engine.taskGroup(taskId, 'local-owner')
+  await vi.waitFor(() => expect(current().native_requests?.[0]?.method).toBe('item/fileRead/requestApproval'), { timeout: 8000 })
+  const request = current().native_requests![0]!
+  expect(request.params).toMatchObject({ path: outside, range: '第 2 行' })
+  expect(JSON.stringify(request.params)).not.toMatch(/selected-only|not-requested/)
+  expect(run).toHaveBeenCalledOnce()
+  expect(() => writeFileSync(outside, 'changed')).toThrow()
+  host.orchestrator.questions.respond(taskId, request.id, { decision: 'approve', expected_version: current().task.version },
+    { actor: 'local-owner', idempotency_key: 'review-decision' })
+  await vi.waitFor(() => expect(current().task.stage).toBe('awaiting_plan_approval'), { timeout: 8000 })
+  expect(run).toHaveBeenCalledTimes(2)
+  expect(current().grant).toBeUndefined()
+  expect(current().approvals).toEqual([])
+  const records = host.store.memory.entries.list(taskId).filter(entry => entry.kind === 'planning.project_probe')
+  expect(records).toHaveLength(1)
+  expect(JSON.stringify(records)).not.toMatch(/outside\.txt|selected-only|not-requested/)
+  writeFileSync(outside, 'released')
+}, 20000)
 it.each(['codex_app_server', 'antigravity_cli', 'claude_cli', 'provider_api', 'local_api', 'dsh'] as const)('delivers project Office/image/PDF snapshots through existing %s attachment batches', async runtime => {
   const { root } = fixture(true), image = createCanvas(10, 10).toBuffer('image/png'), pdf = scanPdf()
   mkdirSync(join(root, 'sources')); writeFileSync(join(root, 'sources/slides.pptx'), await pptx())

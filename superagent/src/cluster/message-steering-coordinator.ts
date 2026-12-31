@@ -85,7 +85,6 @@ export class MessageSteeringCoordinator<M extends Message> {
     }
     if (message.state !== 'queued') throw new ClusterError(409, 'message_claimed', '消息已开始处理，无法转为引导。')
     queue.beforeSend?.()
-    queue.save({ ...message, state: 'steering', steering_key: key, steering_target_id: body.target_id, steering: undefined, error: undefined })
 
     const apply = (receipt?: SteeringReceipt, confirmingId?: string) => {
       const fresh = queue.read()
@@ -122,8 +121,13 @@ export class MessageSteeringCoordinator<M extends Message> {
       }
       return result
     }
-    const promise = deliver()
-    this.sending.set(message.id, { id, promise })
-    try { return await promise } finally { this.sending.delete(message.id); queue.kick() }
+    // Publish the in-flight promotion before a queue observer or the live adapter can re-enter recovery.
+    const promotion = Promise.withResolvers<M>()
+    this.sending.set(message.id, { id, promise: promotion.promise })
+    try {
+      queue.save({ ...message, state: 'steering', steering_key: key, steering_target_id: body.target_id, steering: undefined, error: undefined })
+      promotion.resolve(deliver())
+    } catch (error) { promotion.reject(error) }
+    try { return await promotion.promise } finally { this.sending.delete(message.id); queue.kick() }
   }
 }

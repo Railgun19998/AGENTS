@@ -510,7 +510,9 @@ rl.createInterface({input:process.stdin}).on('line',line=>{
  }
  if(method==='session/set_mode'){currentMode=params.modeId;return send({id,result:{}})}
  if(method==='session/prompt'){
-   send({method:'session/update',params:{sessionId:thread,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:JSON.stringify(reply(params.prompt[0].text))}}}})
+   const input=params.prompt[0].text, out=reply(input)
+   const text=out.answer&&input.includes('仅答疑，不生成工作项报告。')&&!input.includes('JSON Schema')?out.answer:JSON.stringify(out)
+   send({method:'session/update',params:{sessionId:thread,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text}}}})
    return send({id,result:{sessionId:thread,stopReason:'end_turn'}})
  }
  if(method==='thread/start'||method==='thread/resume'){
@@ -526,14 +528,16 @@ rl.createInterface({input:process.stdin}).on('line',line=>{
 })
 `
 
-it('keeps the AGY producer process through a peer answer and a strictly approved revision without granting reads to the answer', async () => {
+it.each([false, true])('keeps the AGY producer process through a peer answer and a strictly approved revision without granting reads to the answer (text=%s)', async text => {
   let native: NativeCli
   const turns: { grant: string; instructions: boolean; tools: boolean; rules: string }[] = []
-  const h = deliveryHost({ supportsSteering: true, capabilities: { steer: 'native', intermediate: 'native', attribution: 'unknown', streaming: false },
+  const h = deliveryHost({ supportsSteering: true, capabilities: { steer: 'native', intermediate: 'native', attribution: 'unknown', streaming: false, text },
     async run(...args) {
       const [role, input, schema, , config] = args, data = JSON.parse(input)
       if (role === 'document_builder') return { thread_id: 'docs', turn_id: crypto.randomUUID(), output: { response:
         data.peer_note ? { state: 'ready', summary: '已收到答复' } : { message: '@shipping 依据是什么？' } } }
+      if (data.peer_question) expect(args[5]).toMatchObject({ peer_answer: true, read_only: true,
+        permission_mode: 'ask', network_access: false, no_subagents: true, resourcePaths: [] })
       turns.push({ grant: data.worker_authorization.grant_id, instructions: String(data.instruction).includes('read_worker_original'),
         tools: JSON.stringify(schema).includes('read_worker_original'), rules: config!.context_protocol ?? '' })
       return native.run(...args)
@@ -571,7 +575,9 @@ it('keeps the AGY producer process through a peer answer and a strictly approved
   expect(pool.usage).toEqual({ started: 1, reused: 2 })
   expect(turns.map(t => t.tools)).toEqual([true, false, true])
   expect(turns.map(t => t.instructions)).toEqual([true, false, true])
-  expect(new Set(turns.map(t => t.rules)).size).toBe(1)
+  expect(turns[2]!.rules).toBe(turns[0]!.rules)
+  if (text) expect(turns[1]!.rules).toContain('仅答疑，不生成工作项报告。')
+  else expect(new Set(turns.map(t => t.rules)).size).toBe(1)
   expect(turns[2]!.grant).not.toBe(turns[0]!.grant)
 }, 30000)
 

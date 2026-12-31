@@ -4,7 +4,9 @@ import { createRequire } from 'node:module'
 import { isAbsolute, join, matchesGlob, resolve } from 'node:path'
 import { CommandScopeError, type ReadonlyCommand } from './investigation-tools.ts'
 import type { PlanningProbe } from './planning-probe.ts'
+import type { makePinnedRead } from './pinned-read.ts'
 
+export const externalCommandRead = '仅 Get-Content -LiteralPath 可按本轮权限读取指定的项目外文本文件。须提供该文件的本机绝对路径。'
 export const commandExamples = [
   'Get-Location', 'Get-ChildItem -Name [目录]', "Get-Content -LiteralPath '文件' [-TotalCount 行数]",
   "Get-Content -LiteralPath '文件' | Select-Object -Skip 跳过行数 -First 读取行数",
@@ -89,14 +91,35 @@ function parse(input: string) {
   return { kind, path, pattern, query, count, selection: selection && { skip: Number(selection[1]), first: Number(selection[2]) } }
 }
 
-export function approveReadonlyCommand(root: string, probe: PlanningProbe, check: () => void, input: string): ReadonlyCommand {
+function requestedCommand(root: string, probe: PlanningProbe, check: () => void, input: string) {
   check()
   if (!probe.boundTo(root) || process.platform !== 'win32' || !process.env.SystemRoot) deny()
-  const { kind, path, query, pattern, count, selection } = parse(input)
+  const request = parse(input)
   probe.checkCommandText(input)
-  const target = resolve(root, path)
-  probe.checkNativePath(target)
-  const locks: ReturnType<PlanningProbe['authorizeNativeText']>[] = []
+  return { ...request, target: resolve(root, request.path) }
+}
+
+export function approveReadonlyCommand(root: string, probe: PlanningProbe, check: () => void, input: string): ReadonlyCommand {
+  return buildCommand(probe, check, requestedCommand(root, probe, check, input))
+}
+
+/** Pin exactly one file before the owner sees the requested line range. Directory,
+ * hash and search operations keep the ordinary project-only preflight. */
+export async function reviewReadonlyCommand(root: string, probe: PlanningProbe, check: () => void,
+  input: string, signal: AbortSignal, pinRead: ReturnType<typeof makePinnedRead>): Promise<ReadonlyCommand> {
+  signal.throwIfAborted()
+  const request = requestedCommand(root, probe, check, input)
+  const { target, selection, count } = request
+  const first = (selection?.skip ?? 0) + 1
+  const lock = request.kind === 'read' ? await pinRead(probe, target, signal, first,
+    selection ? selection.skip + selection.first : count) : undefined
+  return buildCommand(probe, () => { signal.throwIfAborted(); check() }, request, lock)
+}
+
+function buildCommand(probe: PlanningProbe, check: () => void, request: ReturnType<typeof requestedCommand>,
+  readLock?: ReturnType<PlanningProbe['authorizeNativeText']>): ReadonlyCommand {
+  const { kind, target, query, pattern, count, selection } = request
+  const locks = readLock ? [readLock] : []
   const pin = (file: string) => locks.push(probe.authorizeNativeText(file, 1, undefined, false))
   const release = () => { for (const lock of locks.splice(0)) lock.close() }
   let released = false
@@ -105,11 +128,14 @@ export function approveReadonlyCommand(root: string, probe: PlanningProbe, check
     released = true
     try {
       check()
-      probe.checkNativePath(target)
+      if (!readLock) probe.checkNativePath(target)
       if (!locks.every(lock => lock.validate())) throw new Error('文件版本变化，不能确认命令结果。')
     } finally { release() }
   }
   try {
+    check()
+    if (!readLock) probe.checkNativePath(target)
+    else if (!readLock.validate()) deny()
     const directory = lstatSync(target).isDirectory()
     const command = (powershell: string, executable = ps(), args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', powershell]) => {
       if (!isAbsolute(executable) || !lstatSync(executable).isFile()) return deny()
@@ -129,7 +155,7 @@ export function approveReadonlyCommand(root: string, probe: PlanningProbe, check
     }
     if (kind === 'location') return encodedOutput('(Get-Location).Path')
     if (kind === 'hash' || kind === 'read') {
-      pin(target)
+      if (!readLock) pin(target)
       const selected = quote(target.replaceAll('\\', '/'))
       if (kind === 'hash') return command('(Get-FileHash -LiteralPath ' + selected + ').Hash')
       const read = 'Get-Content -LiteralPath ' + selected + ' -Encoding UTF8'

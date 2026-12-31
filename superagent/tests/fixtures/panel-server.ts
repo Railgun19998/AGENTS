@@ -293,6 +293,9 @@ const ticketOf = (id: string) =>
 const SourceSave = z.object({ enabled: z.boolean(), config: z.unknown() })
 
 const ROUTES: { [K in keyof Api]: Route<K> } = {
+  'GET resource-occupancy': { query: ['project_id', 'scope_id'], answer: () => [] },
+  'POST resource-occupancy/:id/review': { body: true, answer: () => refuse(404, 'Occupancy missing') },
+  'POST resource-occupancy/:id/cancel': { body: true, answer: () => refuse(404, 'Wait missing') },
   'GET app-update': { answer: () => ({ supported: true, repo: 'Railgun19998/AGENTS', current_version: '1.3.1', runtime_major: 22, lockfile_sha256: null, config: { mirror_url: '', version: 0 }, phase: 'idle' }) },
   'PUT app-update/config': { body: true, answer: () => refuse(500, 'Use the app-update fixture') },
   'POST app-update/check': { body: true, answer: () => refuse(500, 'Use the app-update fixture') },
@@ -367,6 +370,9 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'POST project-folders': { body: true, answer: () => refuse(400, 'Use the cluster integration fixture') },
     'GET projects/:id/environments': { answer: () => ({ conda: { available: false, detail: '未安装', environments: [] }, docker: { available: false, detail: '未安装', containers: [] } }) },
     'PUT projects/:id/environment': { body: true, answer: () => refuse(400, 'Use the cluster integration fixture') },
+  'PUT projects/:id/permission': { body: true, answer: () => refuse(400, 'Use the cluster integration fixture') },
+  'POST projects/:id/git/preview': { body: true, answer: () => refuse(400, 'Use the cluster integration fixture') },
+  'PUT projects/:id/git': { body: true, answer: () => refuse(400, 'Use the cluster integration fixture') },
   'POST projects': { body: true, answer: () => refuse(400, 'Use the cluster integration fixture') },
   'DELETE projects/:id': { body: true, answer: () => refuse(400, 'Use the cluster integration fixture') },
   'POST projects/:id/restore': { body: true, answer: () => refuse(400, 'Use the cluster integration fixture') },

@@ -7,6 +7,7 @@ import { ClusterError, independentVerification, writePaths, type ExecutionEnvelo
 import { reportedBlock } from './branch-scheduling.ts'
 import { ExecutionProposalSchema, PlanSchema, RevisionInputSchema } from './schema.ts'
 import { parsePlanInput, planError } from './plan-correction.ts'
+import { normalizeWorkspaceInputs } from './workspace-inputs.ts'
 
 function conflict(message: string): never { throw new ClusterError(409, 'revision_conflict', message) }
 // Only defects in a submitted delta qualify for the meeting's existing correction.
@@ -15,8 +16,20 @@ function deltaConflict(description: string, field: string, message: string, step
   throw planError(new ClusterError(409, 'revision_conflict', description), { scope: 'delta', field, message, stepId })
 }
 
+/** All attempts, integration and acceptance use one set of project inputs. A file
+ * handed off by ID may have no corresponding output_files in the current plan. */
+export function planWorkspaceInputs(steps: PlanStep[], declared: string[], artifacts: TaskDeliveryState['artifacts'], readOnly = false, nativeGit = false) {
+  const ids = new Set(steps.flatMap(step => [...step.reuse_artifact_ids ?? [], ...step.reference_artifact_ids ?? []]))
+  const targets = steps.flatMap(step => [...writePaths(step, readOnly), ...step.output_files ?? [],
+    ...step.input_files?.map(input => input.path) ?? []])
+  const historical = artifacts.flatMap(file => ids.has(file.id) && file.file ? [file.file.relative_path] : [])
+  const paths = [...declared, ...targets, ...historical].filter(path => !nativeGit || path !== '.')
+  return normalizeWorkspaceInputs(paths.length || !nativeGit ? paths : ['.'])
+}
+
 /** Role-only legacy definitions use their actual approved binding, never the current first member of a role. */
-export function boundBase(base: PlanRevision, envelope?: ExecutionEnvelope, hasProjectDirectory = true): PlanRevision {
+export function boundBase(base: PlanRevision, envelope?: ExecutionEnvelope, hasProjectDirectory = true,
+  artifacts: TaskDeliveryState['artifacts'] = []): PlanRevision {
   // A user can edit a proposed scope before approval. Never revive superseded tool or network choices.
   let execution = base.execution
   if (envelope) {
@@ -25,7 +38,12 @@ export function boundBase(base: PlanRevision, envelope?: ExecutionEnvelope, hasP
     // A projectless, two-stage plan retains its separate envelope. Never turn it into a directory proposal.
     if (base.execution || hasProjectDirectory) {
       const { runtime, working_directory, tools, network_access, external_data, max_workers } = envelope
-      const approved = ExecutionProposalSchema.safeParse({ runtime, working_directory, tools, network_access: network_access ?? false, external_data, max_workers })
+      // Re-derive automatic targets after removals. Keep a separately edited, approved scope authoritative.
+      const declared = base.execution?.workspace_inputs
+      const inputs = declared && isDeepStrictEqual(planWorkspaceInputs(base.steps, declared, artifacts, tools.includes('native-read-only'), envelope.workspace_git_native), envelope.workspace_inputs)
+        ? declared : envelope.workspace_inputs
+      const approved = ExecutionProposalSchema.safeParse({ ...(envelope.workspace_mode && { workspace_mode: envelope.workspace_mode }),
+        ...(inputs && { workspace_inputs: inputs }), runtime, working_directory, tools, network_access: network_access ?? false, external_data, max_workers })
       execution = approved.success ? approved.data : undefined
     }
   }
@@ -39,7 +57,8 @@ export function boundBase(base: PlanRevision, envelope?: ExecutionEnvelope, hasP
 export function revisionScope(scope?: PlanRevision['execution']) {
   if (!scope) return
   const { runtime, tools, network_access, external_data, max_workers, permission_mode } = scope
-  return { runtime, tools, network_access: network_access ?? false, external_data, max_workers, permission_mode }
+  return { ...(scope.workspace_mode && { workspace_mode: scope.workspace_mode }), ...(scope.workspace_inputs && { workspace_inputs: scope.workspace_inputs }),
+    runtime, tools, network_access: network_access ?? false, external_data, max_workers, permission_mode }
 }
 
 /** The approved plan is supplied separately. Keep user constraints, feedback and evidence in scope.
@@ -165,6 +184,22 @@ export function previewContinuations(group: TaskGroup, base: PlanRevision, plan:
       deltaConflict('原工作项在接续前已暂停，请明确选择新建会话：' + step.id,
         'revision_request.actions', '请为暂停的工作项明确指定 session=new。', step.id)
     if (action?.session === 'new' || !action?.session && !attempt?.native) continue
+    // A revision receives a new grant. Its private tree can never be the
+    // previous authorized generation, even for the same logical step.
+    if (attempt?.native && (attempt.native.workspace || envelope.workspace_mode)) {
+      const note = '宿主接续预检（' + step.id + '）修订将使用新授权，不能跨目录续写历史版本。'
+      if (action?.session === 'resume')
+        deltaConflict(note, 'revision_request.actions[' + index + '].session', '请核对已交内容并明确选择新建会话。', step.id)
+      if (!action && source.ended?.outcome === 'completed' && attempt.native.state === 'completed') {
+        plan.changes.reason += '\n' + note + '批准后将新建会话。'
+        continue
+      }
+      if (action && (source.ended?.outcome === 'completed' && attempt.native.state === 'completed' ||
+          !source.ended && reportedBlock(source, key => policy.recovery?.(key)))) {
+        actions[index] = { ...action, session: 'new', reason: [action.reason, note + '批准后将新建会话。'].filter(Boolean).join('\n') }
+        continue
+      }
+    }
     const before = base.steps.find(s => s.id === step.id)
     if (before && attempt?.native && action && !sameWorkerScope(before, step)) {
       if (action.session === 'resume')
@@ -187,7 +222,10 @@ export function previewContinuations(group: TaskGroup, base: PlanRevision, plan:
   }
 }
 
-export const executionBoundary = (e: ExecutionScope) => [e.working_directory, e.tools, e.permission_mode, e.environment, e.network_access, e.external_data]
+export const executionBoundary = (e: ExecutionScope) => [e.working_directory, e.tools, e.permission_mode, e.environment,
+  e.network_access, e.external_data, ...e.workspace_mode ? [e.workspace_mode] : [], ...e.workspace_access ? [e.workspace_access] : [],
+  ...e.workspace_policy ? [e.workspace_policy] : [], ...e.workspace_git_native ? ['git-native'] : [], ...e.verification_reports ? [e.verification_reports] : [],
+  ...e.workspace_inputs ? [e.workspace_inputs] : []]
 const binding = (e: ExecutionEnvelope, id: string) => e.bindings?.find(b => b.step_id === id)?.configuration
 /** Keep diagnostic probes in settings, outside new executable snapshots. */
 export function executableBinding(entry: NonNullable<ExecutionEnvelope['bindings']>[number]) {

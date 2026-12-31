@@ -9,6 +9,8 @@ import type { EngineForCluster } from '../core/engine.ts'
 import { type ApproveStage, type SubmitGoal, type RequestPlan, type SaveEnvelope, type TaskGroup,
   type TaskGroupDetail, type Versioned, type ClusterEvent, type RuntimeProfile, type TaskMessage, type TaskMessageInput } from '../cluster/model.ts'
 import { ClusterError } from '../cluster/model.ts'
+import { resourcesFor } from '../cluster/resource-coordinator.ts'
+import type { ResourceRow } from '../cluster/resource-model.ts'
 import { artifactContent, readArtifact, listArtifacts } from '../cluster/visuals.ts'
 import { linkedFile } from '../cluster/file-links.ts'
 import { fileChanges, type FileChangeSummary } from '../cluster/file-changes.ts'
@@ -35,6 +37,7 @@ import type { AgentFields, AgentProfile, RuntimeConfiguration, SaveRuntime, Crea
 import type { InstallSkill, ProjectSkill, SkillLibrary } from '../cluster/configuration-model.ts'
 import type { MemoryContext, MemoryEntry, MemoryJob, MemoryView } from '../cluster/memory-model.ts'
 import { TaskProjects, projectFolders } from '../cluster/projects.ts'
+import { approveProjectGit, previewProjectGit, type GitApprovalInput, type GitPreview, type GitPreviewInput } from '../cluster/workspace-git.ts'
 import { environmentCatalog } from '../cluster/project-environment.ts'
 import type { EnvironmentCatalog, ProjectEnvironment } from '../cluster/model.ts'
 import type { TaskProject, ProjectFolders } from '../cluster/model.ts'
@@ -51,6 +54,9 @@ import { emptyAppUpdateStatus, type AppUpdater, type AppUpdateStatus, type SaveA
 
 interface Mutation { idempotency_key: string }
 export interface ClusterApi {
+  'GET resource-occupancy': { query?: { project_id?: string; scope_id?: string }; response: ResourceRow[] }
+  'POST resource-occupancy/:id/review': Mutation & { body: Record<string, never>; response: { reviewed: string } }
+  'POST resource-occupancy/:id/cancel': Mutation & { body: Record<string, never>; response: { cancelled: string } }
   'GET collaboration-settings': { response: CollaborationSettings }
   'PUT collaboration-settings': Mutation & { body: CollaborationSettings; response: CollaborationSettings }
   'GET app-update': { response: AppUpdateStatus }
@@ -110,6 +116,9 @@ export interface ClusterApi {
   'POST project-folders': Mutation & { body: { parent: string; name: string }; response: ProjectFolders }
   'GET projects/:id/environments': { response: EnvironmentCatalog }
   'PUT projects/:id/environment': Mutation & { body: Versioned & { environment: ProjectEnvironment }; response: TaskProject }
+  'PUT projects/:id/permission': Mutation & { body: Versioned & { permission_mode: NonNullable<TaskProject['permission_mode']> }; response: TaskProject }
+  'POST projects/:id/git/preview': Mutation & { body: GitPreviewInput; response: GitPreview }
+  'PUT projects/:id/git': Mutation & { body: GitApprovalInput; response: Pick<GitPreview, 'action'> }
   'DELETE projects/:id': Mutation & { body: Versioned; response: { deleted: string } }
   'POST projects/:id/restore': Mutation & { body: Versioned & { name?: string }; response: TaskProject }
   'DELETE projects/:id/permanent': Mutation & { body: Versioned & { confirm_name: string }; response: { purged: string } }
@@ -203,6 +212,43 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
     return { actor: LOCAL_OWNER, idempotency_key: key }
   }
   return {
+    'GET resource-occupancy': ({ query }) => {
+      const { project_id, scope_id } = z.object({ project_id: z.string().min(1).optional(), scope_id: z.string().min(1).optional() }).strict().parse(query)
+      if (project_id && store.cluster.projects.get(project_id)?.owner !== LOCAL_OWNER)
+        throw new ClusterError(403, 'project_scope', '项目不存在或无权查看。')
+      const rows = resourcesFor(store).view(LOCAL_OWNER, project_id, !scope_id)
+      if (!scope_id) return rows
+      const visible = new Map(rows.map(row => [row.id, row]))
+      return rows.filter(row => row.task_id === scope_id || row.conversation_id === scope_id).map(row => {
+        if (!row.blockers?.length) return row
+        // Only name an owner-visible blocker in the same project. Other scopes
+        // don't need its lease ID, private paths or the contents of its request.
+        const labels = new Set(row.blockers.flatMap(id => {
+          const current = visible.get(id)
+          if (!current || !current.project_id || current.project_id !== row.project_id) return ['其他任务']
+          const task = current.task_id && store.cluster.groups.get(current.task_id)
+          if (task && task.owner === LOCAL_OWNER && !task.deleted_at && task.project_id === row.project_id)
+            return ['任务 ' + task.id.slice(0, 8) + (current.agent ? ' · ' + current.agent : '')]
+          return [current.conversation_id ? '同项目对话' : '其他任务']
+        }))
+        return { ...row, blockers: row.blockers.filter(id => {
+          const blocker = visible.get(id)
+          return blocker?.task_id === scope_id || blocker?.conversation_id === scope_id
+        }), blocker_labels: [...labels] }
+      })
+    },
+    'POST resource-occupancy/:id/review': async ({ params, body, headers }) => {
+      const { actor } = identity(headers)
+      z.object({}).strict().parse(await body())
+      resourcesFor(store).review(params.id!, actor)
+      return { reviewed: params.id! }
+    },
+    'POST resource-occupancy/:id/cancel': async ({ params, body, headers }) => {
+      const { actor } = identity(headers)
+      z.object({}).strict().parse(await body())
+      resourcesFor(store).cancel(params.id!, actor)
+      return { cancelled: params.id! }
+    },
     'GET app-update': () => updater?.status() ?? emptyAppUpdateStatus(store),
     'PUT app-update/config': async ({ body, headers }) => { identity(headers); return updateService().saveConfig(await body()) },
     'POST app-update/check': async ({ headers }) => { identity(headers); return updateService().check() },
@@ -297,6 +343,9 @@ export function clusterRoutes(store: Store, engine: EngineForCluster, orchestrat
       return environmentCatalog(project.working_directory)
     },
     'PUT projects/:id/environment': async ({ params, body, headers }) => projects.saveEnvironment(params.id!, await body(), identity(headers)),
+    'PUT projects/:id/permission': async ({ params, body, headers }) => projects.savePermission(params.id!, await body(), identity(headers)),
+    'POST projects/:id/git/preview': async ({ params, body, headers }) => previewProjectGit(store, params.id!, await body(), identity(headers)),
+    'PUT projects/:id/git': async ({ params, body, headers }) => approveProjectGit(store, params.id!, await body(), identity(headers)),
     'POST projects': async ({ body, headers }) => projects.create(await body(), identity(headers)),
     'DELETE projects/:id': async ({ params, body, headers }) => projects.remove(params.id!, await body(), identity(headers)),
     'POST projects/:id/restore': async ({ params, body, headers }) => projects.restore(params.id!, await body(), identity(headers)),

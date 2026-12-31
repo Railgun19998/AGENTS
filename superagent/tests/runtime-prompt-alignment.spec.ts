@@ -37,9 +37,8 @@ const sampleConfig = (role: string, id = role, runtime: ReasoningConfiguration['
 
 it('13) aligns prompts across ordinary chat, meeting, consultation, and formal execution without contradicting host actions', () => {
   // Single-agent native ban explicitly permits host-structured actions
-  expect(SINGLE_AGENT_INSTRUCTIONS).toContain('consult_agents')
-  expect(SINGLE_AGENT_INSTRUCTIONS).toContain('invite_planner')
-  expect(SINGLE_AGENT_INSTRUCTIONS).toContain('request_team')
+  expect(SINGLE_AGENT_INSTRUCTIONS).toContain('明确提供的结构化协作动作不受此原生工具限制')
+  expect(SINGLE_AGENT_INSTRUCTIONS).not.toMatch(/consult_agents|invite_planner|request_team/)
   expect(SINGLE_AGENT_INSTRUCTIONS).not.toContain('所有工作由当前 Agent 自己完成')
 
   // Master chat instructions expose all 4 autonomous modes cleanly
@@ -60,7 +59,10 @@ it('13) aligns prompts across ordinary chat, meeting, consultation, and formal e
     expect(text).toContain('Prompt: 风格\n简洁准确')
     expect(text).toContain(MEETING_READONLY_INSTRUCTIONS)
     expect(text).toContain('不得派发正式执行任务、委派、代为授权或模拟他人发言')
-    expect(text).toContain('实际测试只能使用本轮 Schema 提供的宿主 meeting_test 动作')
+    expect(text).toContain('实际测试仅可使用本轮明确开放的宿主测试工具')
+    expect(text).not.toContain('meeting_test')
+    expect(text).toContain('禁止直接调用原生业务命令')
+    expect(text).not.toContain('本轮 Schema 提供')
   }
 
   // Consultation prompt preserves custom text and sets readonly non-delegating boundary
