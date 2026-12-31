@@ -642,6 +642,7 @@ AGY text sessions include the requested JSON Schema in their instructions and us
 | `src/cluster/readonly-command.ts` | Single-operation grammar, project checks, frozen file sets and fixed native arguments for explicitly authorized Windows investigations |
 | `src/cluster/investigation-tools.ts`, `investigation-routing.ts` | Runtime and permission gates, API function or explicit text protocol, bounded evidence and missing operations |
 | `src/cluster/native-delegation.ts`, `child-records.ts` | Disabled delegation snapshots, outstanding exit checks and owner-scoped historical receipts |
+| `src/executor/adapters/codex-direct.ts` | Validate the registered tools before resuming a direct Codex worker and isolate its temporary files |
 | `src/executor/adapters/codex-tools.ts`, `investigation-mcp.ts` | Isolated Codex functions and scoped MCP for separately authorized operations only |
 | `src/client/native-children.tsx` | Expandable child evidence grouped by parent and attempt |
 | `src/client/plan-step-details.tsx` | Read-only plan step and acceptance text layout without changes to the approved snapshot |
@@ -955,6 +956,7 @@ AGY text sessions include the requested JSON Schema in their instructions and us
 | `tests/workspace-store.spec.ts`, `workspace-fence.spec.ts` | Private copies, synthetic repositories, quotas, transactional takeover fences |
 | `tests/direct-execution.spec.ts`, `execution-location-ui.spec.tsx`, `workspace-policy.spec.ts` | Dependency-aware execution policy, approvals, in-place editing and legacy authorization |
 | `tests/master-git.spec.ts`, `master-on-demand.spec.ts`, `native-worktree.spec.ts`, `workspace-worktree-execution.spec.ts` | Controller tools, staged and unstaged inputs, parallel checkouts, conflict handling and collection |
+| `tests/codex-direct-loopback.spec.ts` | Opt-in Windows checks for Codex file access and thread resumption using a local model stub |
 | `tests/native-workspace.spec.ts`, `worktree-runtime.spec.ts`, `codex-isolated-access.spec.ts` | Native command grants, file-only edits and worktree registration guards |
 | `tests/plan-workspace-inputs.spec.ts`, `workspace-baseline.spec.ts`, `workspace-scoped-git.spec.ts`, `workspace-shared-baseline.spec.ts` | Input scopes, Git baseline identity, fail-closed legacy grants and recycling |
 | `tests/verification-report-policy.spec.ts`, `verification-reports.spec.ts`, `workspace-verification-directory.spec.ts` | Verifier scope, report handoff, archive protection and recovery |
